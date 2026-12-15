@@ -129,13 +129,13 @@ code,
     border-right: 1px solid var(--border);
 }
 
-/* The app's name starts after the traffic lights (x 18, about 52px wide). */
+/* The app's name starts after the traffic lights (x 18, about 52px wide), on their middle line, 24px down. */
 .sidebar-top {
     display: flex;
     flex-shrink: 0;
     align-items: center;
     height: 52px;
-    padding: 6px 12px 0 84px;
+    padding: 0 12px 4px 84px;
 }
 
 .main {
@@ -2254,9 +2254,10 @@ h1 {
 }
 
 .task-quiet {
-    padding: 10px 10px;
+    padding: 8px 10px;
     color: var(--faint);
     font-size: 12px;
+    line-height: 1.5;
 }
 
 /* Working and Settled, pinned under the list */
@@ -2453,7 +2454,8 @@ h1 {
     justify-content: space-between;
     gap: 16px;
     height: 52px;
-    padding: 8px 14px 0 22px;
+    /* Its middle line is the traffic lights': 24px down. */
+    padding: 0 14px 4px 22px;
 }
 
 .crumbs {
@@ -3061,12 +3063,14 @@ button.panel-row:hover {
     color: var(--faint);
 }
 
+/* The pickers' labels line up with the message above them: their padding hangs into the composer's. */
 .composer-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     min-width: 0;
+    margin-left: -11px;
 }
 
 .composer-meta {
@@ -3679,10 +3683,10 @@ a.panel-row {
     align-items: center;
     gap: 5px;
     height: 26px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
+    padding: 0 11px;
+    border: 1px solid transparent;
     border-radius: 13px;
-    background: var(--surface-2);
+    background: transparent;
     color: var(--muted);
     font: inherit;
     font-size: 11.5px;
@@ -3695,7 +3699,8 @@ a.panel-row {
 }
 
 .lead-toggle:hover {
-    border-color: color-mix(in srgb, var(--accent) 50%, var(--border-strong));
+    background: var(--surface-3);
+    color: var(--text);
 }
 
 .lead-toggle.on {

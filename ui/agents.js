@@ -180,11 +180,11 @@ function renderTaskList() {
     }
     const visible = Agents.filterAgents(agentState.agents, agentState.projects, agentState.search);
     if (agentState.agents.length === 0) {
-        list.innerHTML = '<div class="task-empty">No agents yet. Describe a task to start one.</div>';
+        list.innerHTML = '<div class="task-quiet">No agents yet.</div>';
         return;
     }
     if (visible.length === 0) {
-        list.innerHTML = '<div class="task-empty">No agents match your search.</div>';
+        list.innerHTML = '<div class="task-quiet">No agents match your search.</div>';
         return;
     }
 
