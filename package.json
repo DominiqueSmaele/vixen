@@ -1,8 +1,8 @@
 {
     "private": true,
     "scripts": {
-        "test": "node --test ui/tests/*.test.js && cd src-tauri && cargo test",
-        "test:claude": "cd src-tauri && cargo test real_claude -- --ignored --nocapture",
+        "test": "node --test ui/tests/*.test.js && cd src-tauri && cargo nextest run",
+        "test:claude": "cd src-tauri && cargo nextest run --run-ignored only --no-capture real_claude",
         "fmt": "cd src-tauri && cargo fmt",
         "lint": "typos && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",
         "check": "npm run lint && npm test"

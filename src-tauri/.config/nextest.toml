@@ -1,0 +1,8 @@
+# cargo nextest run: every test in its own process, in parallel.
+
+[profile.default]
+# A test that fails and then passes on a retry is reported as FLAKY, not hidden.
+retries = 2
+# Say which tests are slow after 30s; stop one that hangs after 2 minutes.
+slow-timeout = { period = "30s", terminate-after = 4 }
+failure-output = "immediate-final"
