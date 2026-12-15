@@ -137,6 +137,11 @@ function choiceMenuHtml({ toggle, option, value, label, groups, open, className 
         </div>`;
 }
 
+/** The bare address in "Name <address>". */
+function emailAddress(address) {
+    return /<(.+)>$/.exec(address ?? '')?.[1] ?? address ?? '';
+}
+
 function displayName(address) {
     const match = /^(.*?)\s*<(.+)>$/.exec(address ?? '');
     return match ? match[1] || match[2] : address || 'Unknown sender';
@@ -386,6 +391,16 @@ function renderMailBody() {
                 event.preventDefault();
                 call('open_url', { url: link.href }).catch(() => {});
             });
+            // The preview is its own page, so it gets Vixen's menu too: links and selected text.
+            frame.contentDocument?.addEventListener('contextmenu', (event) => {
+                if (event.altKey) return;
+                event.preventDefault();
+                const box = frame.getBoundingClientRect();
+                const selection = frame.contentWindow.getSelection()?.toString() ?? '';
+                const link = event.target.closest?.('a[href]');
+                ContextMenu.open(box.left + event.clientX, box.top + event.clientY, ContextMenu.join(ContextMenu.linkAndSelectionItems(link, selection.trim() ? selection : '')));
+            });
+            frame.contentDocument?.addEventListener('mousedown', () => ContextMenu.close());
         });
         frame.srcdoc = detail.html;
     } else if (state.tab === 'headers') {
@@ -416,7 +431,17 @@ async function selectMail(id) {
 }
 
 async function deleteSelectedMail() {
-    if (!state.selectedId) return;
+    if (state.selectedId) await deleteMail(state.selectedId);
+}
+
+/** Delete a mail; deleting the open one moves on to the next. */
+async function deleteMail(id) {
+    if (id !== state.selectedId) {
+        await call('delete_mail', { id });
+        state.mails = state.mails.filter((mail) => mail.id !== id);
+        renderMailList();
+        return;
+    }
 
     const visible = filteredMails();
     const index = visible.findIndex((mail) => mail.id === state.selectedId);
@@ -497,7 +522,7 @@ function serviceCard(service) {
             <button class="button button-primary" data-install="${service.id}" ${status === 'installing' ? 'disabled' : ''}>${status === 'installing' ? 'Installing…' : 'Install'}</button>`;
 
     return `
-        <article class="service-card ${status === 'running' ? 'running' : ''}">
+        <article class="service-card ${status === 'running' ? 'running' : ''}" data-service="${service.id}">
             <div class="service-main">
                 <div class="service-icon" style="background:${serviceColors[service.id]}">${icons[service.id]}</div>
                 <div class="service-info">
@@ -809,3 +834,86 @@ async function init() {
 }
 
 init();
+
+// ---- Right-click menus ----------------------------------------------------------------------
+
+ContextMenu.register('.mail-item[data-id]', (item) => {
+    const mail = state.mails.find((candidate) => candidate.id === item.dataset.id);
+    if (!mail) return [];
+    return [
+        { label: 'Open', hidden: mail.id === state.selectedId, run: () => selectMail(mail.id) },
+        ContextMenu.SEPARATOR,
+        { label: 'Copy Sender Address', run: () => copyText(emailAddress(mail.from)) },
+        { label: 'Copy Subject', disabled: !mail.subject, run: () => copyText(mail.subject) },
+        ContextMenu.SEPARATOR,
+        { label: 'Mark All as Read', disabled: !state.mails.some((candidate) => !candidate.read), run: () => $('#mark-all-read').click() },
+        ContextMenu.SEPARATOR,
+        { label: 'Delete', shortcut: mail.id === state.selectedId ? '⌫' : '', danger: true, run: () => deleteMail(mail.id) },
+        { label: 'Delete All Mail…', danger: true, run: () => $('#clear-mails').click() },
+    ];
+});
+
+ContextMenu.register('.attachment', (attachment) => {
+    const index = Number(attachment.querySelector('[data-open-attachment]')?.dataset.openAttachment);
+    return [
+        { label: 'Open', run: () => call('open_attachment', { id: state.selectedId, index }) },
+        { label: 'Save to Downloads', run: () => call('save_attachment', { id: state.selectedId, index }).then(() => toast('Saved to Downloads')) },
+    ];
+});
+
+/** Stop a service, wait for it to have stopped, and start it again. */
+async function restartService(id) {
+    await call('stop_service', { id });
+    const deadline = Date.now() + 20000;
+    while (serviceById(id)?.status.state !== 'stopped' && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    await call('start_service', { id });
+}
+
+ContextMenu.register('.service-card[data-service]', (card) => {
+    const service = serviceById(card.dataset.service);
+    if (!service) return [];
+    const status = service.status.state;
+    const busy = ['installing', 'starting', 'stopping'].includes(status);
+    const running = status === 'running';
+    if (!service.installed) {
+        return [
+            { label: status === 'installing' ? 'Installing…' : `Install ${service.name}`, disabled: status === 'installing', run: () => call('install_service', { id: service.id }).then(() => toast('Installed')) },
+            { label: 'Show Progress', hidden: status !== 'installing', run: () => openLogs(service.id) },
+        ];
+    }
+    const env = service.env.map(([key, value]) => `${key}=${value}`).join('\n');
+    return [
+        { label: running || status === 'starting' ? 'Stop' : 'Start', disabled: busy && status !== 'starting', run: () => toggleService(service.id) },
+        { label: 'Restart', hidden: !running, run: () => restartService(service.id) },
+        ContextMenu.SEPARATOR,
+        { label: 'Show Logs', run: () => openLogs(service.id) },
+        { label: 'Show .env Lines', run: () => showEnv(service.id) },
+        { label: 'Copy .env Lines', disabled: !env, run: () => copyText(env) },
+        { label: 'New Database…', hidden: !service.can_create_database, disabled: !running, run: () => createDatabase(service.id) },
+        ContextMenu.SEPARATOR,
+        { label: 'Copy Port', run: () => copyText(String(service.port)) },
+        { label: 'Change Port…', disabled: running || busy, run: () => changePort(service.id) },
+        { label: 'Open Data Folder', run: () => call('open_data_folder', { id: service.id }) },
+        ContextMenu.SEPARATOR,
+        { label: service.autostart ? "Don't Start with Vixen" : 'Start with Vixen', run: () => call('set_service_autostart', { id: service.id, autostart: !service.autostart }) },
+    ];
+});
+
+ContextMenu.register('.env-block', (block) => [{ label: 'Copy All Lines', run: () => copyText(block.querySelector('[data-copy]').dataset.copy) }]);
+
+ContextMenu.register('#log-output', (output) => [
+    { label: 'Copy Whole Log', disabled: !output.innerText.trim(), run: () => copyText(output.innerText) },
+    { label: 'Clear Log', run: () => $('#log-clear').click() },
+]);
+
+ContextMenu.register('.headers-table tr', (row) => {
+    const [name, value] = [...row.cells].map((cell) => cell.innerText);
+    return [
+        { label: `Copy ${name}`, run: () => copyText(value) },
+        { label: 'Copy Header Line', run: () => copyText(`${name}: ${value}`) },
+    ];
+});
+
+ContextMenu.register('.code-view', (view) => [{ label: 'Copy All', run: () => copyText(view.innerText) }]);

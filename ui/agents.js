@@ -583,14 +583,14 @@ function toolGroupHtml(entries, indices, agent, isLast) {
         </div>`;
 }
 
-function entryHtml(entry) {
+function entryHtml(entry, index) {
     switch (entry.kind) {
         case 'user':
-            return `<div class="block message-user"><div class="bubble">${escapeHtml(entry.text)}</div></div>`;
+            return `<div class="block message-user" data-entry="${index}"><div class="bubble">${escapeHtml(entry.text)}</div></div>`;
         case 'assistant':
             // A reply being written can be empty for a moment (a retried request).
             if (!entry.text.trim()) return '';
-            return `<div class="block message-assistant markdown">${Agents.renderMarkdown(entry.text)}</div>`;
+            return `<div class="block message-assistant markdown" data-entry="${index}">${Agents.renderMarkdown(entry.text)}</div>`;
         case 'permission': {
             const decided = entry.decision != null;
             return `
@@ -634,7 +634,7 @@ function renderTranscript(jumpToBottom = false) {
 
     body.innerHTML = `<div class="transcript">${blocks
         .map((block, position) =>
-            block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent, position === blocks.length - 1) : entryHtml(entries[block.index]),
+            block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent, position === blocks.length - 1) : entryHtml(entries[block.index], block.index),
         )
         .join('')}</div>`;
     body.scrollTop = stick ? body.scrollHeight : previousScroll;
@@ -707,7 +707,7 @@ function fileDiffHtml(file) {
 
     return `
         <details class="diff-file" ${lineCount <= 400 ? 'open' : ''}>
-            <summary>
+            <summary data-path="${escapeHtml(file.path)}">
                 <span class="diff-status ${file.status}">${fileStatusLetters[file.status]}</span>
                 <span class="diff-path mono">${file.old_path ? `${escapeHtml(file.old_path)} → ` : ''}${escapeHtml(file.path)}</span>
                 <span class="additions">+${file.additions}</span>
@@ -1172,3 +1172,109 @@ async function initAgents() {
 }
 
 initAgents();
+
+// ---- Right-click menus ----------------------------------------------------------------------
+
+const openInItems = (open, disabled = false) => [
+    { label: 'Open in VS Code', disabled, run: () => open('editor') },
+    { label: 'Open in Terminal', disabled, run: () => open('terminal') },
+    { label: 'Show in Finder', disabled, run: () => open('finder') },
+];
+
+/** Select the agent first: the merge, pull request and discard dialogs act on the selected one. */
+async function withAgent(id, action) {
+    if (agentState.selectedAgentId !== id) await selectAgent(id);
+    return action();
+}
+
+ContextMenu.register('.task-card[data-agent]', (card) => {
+    const agent = agentState.agents.find((candidate) => candidate.id === card.dataset.agent);
+    if (!agent) return [];
+    const busy = agent.status === 'working' || agent.status === 'needs_you';
+    const finish = Agents.canFinish(agent);
+    return [
+        { label: 'Open', hidden: agent.id === agentState.selectedAgentId, run: () => selectAgent(agent.id) },
+        ContextMenu.SEPARATOR,
+        ...openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit),
+        { label: 'Open Pull Request', hidden: !agent.pull_request, run: () => call('open_url', { url: agent.pull_request }) },
+        ContextMenu.SEPARATOR,
+        { label: 'Copy Branch Name', run: () => copyText(agent.branch) },
+        { label: 'Copy Worktree Path', disabled: !agent.base_commit, run: () => copyText(agent.worktree) },
+        ContextMenu.SEPARATOR,
+        { label: 'Stop', hidden: !busy, run: () => call('stop_agent', { id: agent.id }) },
+        { label: 'Commit, Merge & Push…', disabled: !finish, run: () => withAgent(agent.id, mergeAgent) },
+        { label: agent.pull_request ? 'Commit & Push to Pull Request…' : 'Commit, Push & Open Pull Request…', disabled: !finish, run: () => withAgent(agent.id, openPullRequest) },
+        ContextMenu.SEPARATOR,
+        { label: 'Discard…', danger: true, run: () => withAgent(agent.id, discardAgent) },
+    ];
+});
+
+ContextMenu.register('.project-chip[data-choose-project]', (chip) => {
+    const project = agentState.projects.find((candidate) => candidate.id === chip.dataset.chooseProject);
+    if (!project) return [];
+    const hasAgents = agentState.agents.some((agent) => agent.project_id === project.id);
+    return [
+        { label: `New Agent in ${project.name}`, hidden: newTaskProject()?.id === project.id, run: () => showNewTask(project.id) },
+        ContextMenu.SEPARATOR,
+        ...openInItems((target) => call('open_project_in', { projectId: project.id, target })),
+        { label: 'Copy Path', run: () => copyText(project.path) },
+        ContextMenu.SEPARATOR,
+        { label: hasAgents ? 'Remove from Vixen (has agents)' : 'Remove from Vixen…', danger: true, disabled: hasAgents, run: () => removeProject(project.id) },
+    ];
+});
+
+/** The transcript entry a chat message shows. */
+function entryOf(block) {
+    const agent = selectedAgent();
+    return agent ? agentState.transcripts[agent.id]?.[Number(block.dataset.entry)] : null;
+}
+
+ContextMenu.register('.message-assistant pre', (pre) => [{ label: 'Copy Code', run: () => copyText(pre.innerText.replace(/\n$/, '')) }]);
+
+ContextMenu.register('.message-assistant[data-entry]', (block) => {
+    const entry = entryOf(block);
+    return entry ? [{ label: 'Copy Reply as Markdown', run: () => copyText(entry.text) }] : [];
+});
+
+ContextMenu.register('.message-user[data-entry]', (block) => {
+    const entry = entryOf(block);
+    if (!entry) return [];
+    return [
+        { label: 'Copy Message', run: () => copyText(entry.text) },
+        {
+            label: 'Edit as New Message',
+            hidden: !$('#agent-input'),
+            run: () => {
+                const input = $('#agent-input');
+                input.value = entry.text;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.focus();
+            },
+        },
+    ];
+});
+
+ContextMenu.register('.diff-file summary[data-path]', (summary) => {
+    const agent = selectedAgent();
+    const path = summary.dataset.path;
+    return [
+        { label: 'Copy Path', run: () => copyText(path) },
+        { label: 'Copy Full Path', hidden: !agent, run: () => copyText(`${agent.worktree}/${path}`) },
+        ContextMenu.SEPARATOR,
+        { label: summary.parentElement.open ? 'Collapse' : 'Expand', run: () => (summary.parentElement.open = !summary.parentElement.open) },
+        {
+            label: 'Collapse All Files',
+            run: () => document.querySelectorAll('.diff-file').forEach((file) => (file.open = false)),
+        },
+    ];
+});
+
+ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
+    const agent = selectedAgent();
+    return agent
+        ? [
+              { label: 'Copy Branch Name', run: () => copyText(agent.branch) },
+              { label: `Copy Base Branch (${agent.base_branch})`, run: () => copyText(agent.base_branch) },
+          ]
+        : [];
+});

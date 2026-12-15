@@ -215,3 +215,24 @@ test("Ollama's key is optional: only its cloud needs one", () => {
     assert.equal(logic.needsKey({ auth: 'bearer' }), true);
     assert.equal(logic.takesKey({ auth: 'none' }), false);
 });
+
+const menu = require('../context-menu.js');
+
+test('right-click menus drop hidden items and stray separators', () => {
+    const item = (label, extra = {}) => ({ label, run() {}, ...extra });
+    const tidied = menu.tidy(['-', item('Open'), '-', '-', item('Hidden', { hidden: true }), '-', item('Copy'), '-']);
+    assert.deepEqual(tidied.map((entry) => (entry === '-' ? '-' : entry.label)), ['Open', '-', 'Copy']);
+    assert.deepEqual(menu.tidy([item('Gone', { hidden: true }), '-']), []);
+});
+
+test('right-click sections are joined with one separator between them', () => {
+    const item = (label) => ({ label, run() {} });
+    const joined = menu.join([[item('Copy')], [], [item('Open'), '-'], [item('Delete')]]);
+    assert.deepEqual(joined.map((entry) => (entry === '-' ? '-' : entry.label)), ['Copy', '-', 'Open', '-', 'Delete']);
+});
+
+test('a right-click menu opens away from the window edges', () => {
+    assert.deepEqual(menu.place(100, 100, 200, 150, 1000, 800), { left: 100, top: 100 });
+    assert.deepEqual(menu.place(900, 100, 200, 150, 1000, 800), { left: 700, top: 100 }, 'flips left near the right edge');
+    assert.deepEqual(menu.place(100, 750, 200, 150, 1000, 800), { left: 100, top: 644 }, 'moves up near the bottom');
+});

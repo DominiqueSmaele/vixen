@@ -340,6 +340,20 @@ fn open_agent_in(app: AppHandle, manager: State<Arc<AgentManager>>, id: String, 
     open_with_system(&settings::open_arguments(&target, &worktree, &preferences(&app)))
 }
 
+/// Open a project's own folder in the chosen editor, terminal or Finder.
+#[tauri::command]
+fn open_project_in(app: AppHandle, manager: State<Arc<AgentManager>>, project_id: String, target: String) -> Result<(), String> {
+    let project = manager.projects().into_iter().find(|project| project.id == project_id).ok_or("That project is no longer in Vixen.")?;
+    open_with_system(&settings::open_arguments(&target, &project.path, &preferences(&app)))
+}
+
+/// The clipboard's text, for Paste in Vixen's own right-click menu (the web view may not read it).
+#[tauri::command]
+fn read_clipboard() -> Result<String, String> {
+    let output = std::process::Command::new("/usr/bin/pbpaste").output().map_err(|e| format!("Couldn't read the clipboard: {e}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 // ---- Settings ---------------------------------------------------------------
 
 #[derive(Serialize)]
@@ -826,6 +840,8 @@ fn main() {
             set_agent_model,
             project_branches,
             open_pull_request,
+            open_project_in,
+            read_clipboard,
             set_agent_permission_mode,
             set_search_key,
             agent_diff,

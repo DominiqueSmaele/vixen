@@ -910,3 +910,27 @@ async function initSettings() {
 }
 
 initSettings();
+
+// ---- Right-click menus ----------------------------------------------------------------------
+
+ContextMenu.register('.provider-card[data-provider]', (card) => {
+    const provider = findProvider(card.dataset.provider);
+    if (!provider) return [];
+    const kind = Settings.kindOf(provider, settingsState.view.provider_kinds);
+    const open = settingsState.openProvider === provider.id;
+    const toggleOpen = () => {
+        settingsState.openProvider = open ? null : provider.id;
+        settingsState.entering.provider = settingsState.openProvider;
+        renderSettings();
+    };
+    return [
+        { label: open ? 'Collapse' : 'Show Settings', run: toggleOpen },
+        ContextMenu.SEPARATOR,
+        { label: 'Refresh Models', hidden: kind?.builtin, disabled: Settings.needsKey(kind) && !provider.key_hint, run: () => refreshModels(provider.id) },
+        { label: provider.enabled ? 'Switch Off' : 'Switch On', hidden: kind?.builtin, run: () => changeProvider(provider.id, { enabled: !provider.enabled }) },
+        { label: 'Copy Base URL', hidden: kind?.builtin, run: () => copyText(provider.base_url || kind.default_base_url) },
+        ContextMenu.SEPARATOR,
+        { label: 'Remove API Key', hidden: !provider.key_hint, danger: true, run: () => removeProviderKey(provider.id) },
+        { label: 'Remove Provider…', hidden: kind?.builtin, danger: true, run: () => removeProvider(provider.id) },
+    ];
+});
