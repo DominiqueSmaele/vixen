@@ -231,7 +231,8 @@ export function installContextMenu() {
         restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
         const sections: MenuEntry[][] = [];
-        if (isTextField(target)) {
+        // xterm.js reads keys through a hidden textarea: the terminal offers its own items.
+        if (isTextField(target) && !target.closest('.xterm')) {
             sections.push(fieldItems(target));
         } else {
             const selection = window.getSelection()?.toString() ?? '';

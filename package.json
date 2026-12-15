@@ -11,6 +11,10 @@
         "lint": "typos && sh scripts/rust-types.sh check && vp check --deny-warnings && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",
         "check": "npm run lint && npm test"
     },
+    "dependencies": {
+        "@xterm/addon-fit": "0.11.0",
+        "@xterm/xterm": "6.0.0"
+    },
     "devDependencies": {
         "vite-plus": "1.10.0"
     }

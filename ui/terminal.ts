@@ -1,0 +1,165 @@
+// The built-in terminal: a shell per agent, in its worktree, in a column beside the
+// conversation. Each agent's screen is kept while you look at another, so switching back
+// finds it as it was; the shell itself lives in Rust and outlives the screen.
+// Uses the helpers app.ts defines (call, invoke, listen, copyText).
+
+import { FitAddon } from '@xterm/addon-fit';
+import { Terminal } from '@xterm/xterm';
+import { call, copyText, invoke, listen } from './app.ts';
+import { ContextMenu } from './context-menu.ts';
+import type { AgentRemoved } from './rust/AgentRemoved.ts';
+import type { TerminalExited } from './rust/TerminalExited.ts';
+import type { TerminalOutput } from './rust/TerminalOutput.ts';
+import * as TerminalLogic from './terminal-logic.ts';
+
+type Session = {
+    term: Terminal;
+    fit: FitAddon;
+    /** The element the screen is drawn in, moved into the panel each time it's drawn. */
+    host: HTMLDivElement;
+    /** idle: no shell yet; starting: asked for one; running; ended: its shell has exited. */
+    shell: 'idle' | 'starting' | 'running' | 'ended';
+    /** Output that arrived while the shell was starting, written after what it printed before. */
+    early: string[];
+};
+
+const sessions = new Map<string, Session>();
+const dark = window.matchMedia('(prefers-color-scheme: dark)');
+
+function theme() {
+    const style = getComputedStyle(document.documentElement);
+    return TerminalLogic.terminalTheme(dark.matches, (name) => style.getPropertyValue(name).trim());
+}
+
+function sessionFor(agentId: string): Session {
+    const existing = sessions.get(agentId);
+    if (existing) return existing;
+    const host = document.createElement('div');
+    host.className = 'terminal-screen';
+    host.dataset.terminal = agentId;
+    const term = new Terminal({
+        fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--mono').trim() || 'Menlo, monospace',
+        fontSize: 12.5,
+        lineHeight: 1.2,
+        cursorBlink: true,
+        scrollback: 5000,
+        macOptionIsMeta: true,
+        theme: theme(),
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    const session: Session = { term, fit, host, shell: 'idle', early: [] };
+    term.onData((data) => {
+        if (session.shell === 'ended') {
+            // Any key starts a new shell once the last one has ended.
+            void start(agentId, session);
+            return;
+        }
+        // Typing never shows an error toast: a shell that just ended says so on its screen.
+        invoke('write_terminal', { id: agentId, data }).catch(() => {});
+    });
+    term.onResize(({ cols, rows }) => {
+        if (session.shell === 'running') invoke('resize_terminal', { id: agentId, cols, rows }).catch(() => {});
+    });
+    sessions.set(agentId, session);
+    return session;
+}
+
+async function start(agentId: string, session: Session): Promise<void> {
+    if (session.shell === 'starting' || session.shell === 'running') return;
+    session.shell = 'starting';
+    session.early = [];
+    fitNow(session);
+    try {
+        const shown = await call<string>('open_terminal', { id: agentId, cols: session.term.cols, rows: session.term.rows });
+        session.shell = 'running';
+        if (shown) session.term.write(shown);
+        for (const data of session.early) session.term.write(data);
+    } catch {
+        // The toast says why; drawing the panel again tries again.
+        session.shell = 'idle';
+    }
+    session.early = [];
+}
+
+function fitNow(session: Session): void {
+    // A hidden or detached screen has no size to fit to.
+    if (session.host.isConnected && session.host.clientWidth > 0) session.fit.fit();
+}
+
+const resizes = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+        const agentId = entry.target instanceof HTMLElement ? entry.target.dataset.terminal : undefined;
+        const session = agentId ? sessions.get(agentId) : undefined;
+        if (session) fitNow(session);
+    }
+});
+
+/** Show the agent's terminal in `slot`, starting its shell unless it runs already. */
+function mountTerminal(agentId: string, slot: HTMLElement, { focus = false }: { focus?: boolean } = {}): void {
+    const session = sessionFor(agentId);
+    slot.replaceChildren(session.host);
+    if (!session.term.element) session.term.open(session.host);
+    resizes.observe(session.host);
+    fitNow(session);
+    if (session.shell === 'idle') void start(agentId, session);
+    if (focus) session.term.focus();
+}
+
+/** Put the keyboard in the agent's terminal, if it's shown. */
+function focusTerminal(agentId: string): void {
+    sessions.get(agentId)?.term.focus();
+}
+
+/** End the agent's shell; its screen says so, and a key starts a new one. */
+function endShell(agentId: string): void {
+    void call('close_terminal', { id: agentId });
+}
+
+async function initTerminals(): Promise<void> {
+    dark.addEventListener('change', () => {
+        for (const session of sessions.values()) session.term.options.theme = theme();
+    });
+
+    ContextMenu.register('.terminal-screen', (screen) => {
+        const agentId = screen.dataset.terminal ?? '';
+        const session = sessions.get(agentId);
+        if (!session) return [];
+        const selection = session.term.getSelection();
+        return [
+            { label: 'Copy', shortcut: '⌘C', disabled: !selection, run: () => copyText(selection) },
+            {
+                label: 'Paste',
+                shortcut: '⌘V',
+                run: async () => {
+                    session.term.paste(await navigator.clipboard.readText());
+                    session.term.focus();
+                },
+            },
+            { label: 'Select All', shortcut: '⌘A', run: () => session.term.selectAll() },
+            ContextMenu.SEPARATOR,
+            { label: 'Clear', run: () => session.term.clear() },
+            { label: 'End Shell', hidden: session.shell !== 'running', danger: true, run: () => endShell(agentId) },
+        ];
+    });
+
+    await listen<TerminalOutput>('terminal-output', ({ payload }) => {
+        const session = sessions.get(payload.agent_id);
+        if (session?.shell === 'starting') session.early.push(payload.data);
+        else if (session?.shell === 'running') session.term.write(payload.data);
+    });
+
+    await listen<TerminalExited>('terminal-exited', ({ payload }) => {
+        const session = sessions.get(payload.agent_id);
+        if (!session) return;
+        session.shell = 'ended';
+        session.term.write('\r\n\x1b[2mThe shell ended. Press any key to start a new one.\x1b[0m\r\n');
+    });
+
+    await listen<AgentRemoved>('agent-removed', ({ payload }) => {
+        sessions.get(payload.id)?.term.dispose();
+        sessions.delete(payload.id);
+    });
+}
+
+export { endShell, focusTerminal, initTerminals, mountTerminal };

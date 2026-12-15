@@ -24,6 +24,7 @@ import type { Provider } from './rust/Provider.ts';
 import type { Template } from './rust/Template.ts';
 import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
+import { focusTerminal, mountTerminal } from './terminal.ts';
 
 /** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
 type Upload = { media_type: string; data: string; url: string };
@@ -57,6 +58,8 @@ type AgentState = {
     drafts: Record<string, string>;
     search: string;
     panelOpen: boolean;
+    /** The built-in terminal shows beside the conversation. */
+    terminalOpen: boolean;
     groupsOpen: { working: boolean; settled: boolean };
     modelGroups: ChoiceGroup[];
     defaultModel: string;
@@ -97,6 +100,7 @@ const agentState: AgentState = {
     drafts: {},
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
+    terminalOpen: localStorage.getItem('vixen.terminal') === 'open',
     /** Which of the sidebar's pinned groups are open: Working is unless closed, Settled isn't unless opened. */
     groupsOpen: { working: localStorage.getItem('vixen.working') !== 'closed', settled: localStorage.getItem('vixen.settled') === 'open' },
     /** What agents can run on, from the Settings page; Claude Code's sign-in until it has loaded. */
@@ -328,14 +332,21 @@ function renderAgentMain(): void {
                     <button data-agent-view="chat" class="${agentState.view === 'chat' ? 'active' : ''}" title="Conversation">${agentIcons.chat}</button>
                     <button data-agent-view="changes" class="${agentState.view === 'changes' ? 'active' : ''}" title="Changes">${agentIcons.diff}</button>
                 </div>
+                <button class="icon-button ${agentState.terminalOpen ? 'active' : ''}" data-action="toggle-terminal" title="Terminal (⌘J)">${agentIcons.terminal}</button>
                 <button class="icon-button ${agentState.panelOpen ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
             </div>
         </header>
-        <div class="agent-stage ${agentState.panelOpen ? 'with-panel' : ''}">
-            <div class="agent-body" id="agent-body"></div>
-            ${agentState.panelOpen ? `<aside class="side-panel" id="side-panel">${sidePanelHtml(agent)}</aside>` : ''}
-        </div>
-        ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line">${statusLineHtml(agent)}</div>${composerHtml(agent)}</div>` : ''}`;
+        <div class="agent-split">
+            <div class="agent-column">
+                <div class="agent-stage ${agentState.panelOpen ? 'with-panel' : ''}">
+                    <div class="agent-body" id="agent-body"></div>
+                    ${agentState.panelOpen ? `<aside class="side-panel" id="side-panel">${sidePanelHtml(agent)}</aside>` : ''}
+                </div>
+                ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line">${statusLineHtml(agent)}</div>${composerHtml(agent)}</div>` : ''}
+            </div>
+            ${agentState.terminalOpen ? `<aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
+        </div>`;
+    renderTerminalPanel(agent);
 
     if (agentState.view === 'chat') {
         renderTranscript(true);
@@ -343,6 +354,26 @@ function renderAgentMain(): void {
     } else {
         renderDiff();
     }
+}
+
+/** The terminal column: the agent's shell, once its worktree exists. */
+function renderTerminalPanel(agent: AgentView, { focus = false }: { focus?: boolean } = {}): void {
+    const panel = $('#terminal-panel');
+    if (!panel) return;
+    const folder = agent.worktree.split('/').pop() ?? agent.worktree;
+    panel.innerHTML = `
+        <header class="terminal-head">
+            ${agentIcons.terminal}<span class="terminal-title">Terminal</span>
+            <span class="terminal-path mono" title="${escapeHtml(agent.worktree)}">${escapeHtml(folder)}</span>
+            <button class="icon-button" data-action="toggle-terminal" title="Hide the terminal (⌘J). Its shell keeps running.">${agentIcons.cross}</button>
+        </header>
+        ${
+            agent.base_commit
+                ? '<div class="terminal-slot" id="terminal-slot"></div>'
+                : '<div class="terminal-waiting"><span class="spinner"></span> The terminal opens in the agent’s worktree once it’s ready.</div>'
+        }`;
+    const slot = $('#terminal-slot');
+    if (slot) mountTerminal(agent.id, slot, { focus });
 }
 
 function parentOf(agent: AgentView | null): AgentView | null {
@@ -1642,6 +1673,14 @@ function handleAction(action: string, agent: AgentView | null): void {
                     .then(() => selectAgent(agent.parent_id))
                     .catch(() => {});
             break;
+        case 'toggle-terminal':
+            if (!agent) break;
+            agentState.terminalOpen = !agentState.terminalOpen;
+            localStorage.setItem('vixen.terminal', agentState.terminalOpen ? 'open' : 'closed');
+            renderAgentMain();
+            if (agentState.terminalOpen) focusTerminal(agent.id);
+            else $<HTMLTextAreaElement>('#agent-input')?.focus();
+            break;
         case 'toggle-panel':
             agentState.panelOpen = !agentState.panelOpen;
             localStorage.setItem('vixen.panel', agentState.panelOpen ? 'open' : 'closed');
@@ -1807,7 +1846,8 @@ function bindAgentEvents(): void {
 
     main.addEventListener('keydown', (event) => {
         const target = event.target;
-        if (!(target instanceof HTMLElement)) return;
+        // The terminal takes its own keys, Enter included.
+        if (!(target instanceof HTMLElement) || target.closest('.terminal-panel')) return;
         if (target.id === 'comment-input' && event.key === 'Escape') {
             handleAction('cancel-comment', selectedAgent());
             return;
@@ -1837,7 +1877,7 @@ function bindAgentEvents(): void {
 
     main.addEventListener('input', (event) => {
         const target = event.target;
-        if (!(target instanceof HTMLTextAreaElement)) return;
+        if (!(target instanceof HTMLTextAreaElement) || target.closest('.terminal-panel')) return;
         autosize(target);
         const key = target.id === 'new-agent-input' ? `new:${closest(event, 'form')?.dataset.project}` : selectedAgent()?.id;
         if (key) agentState.drafts[key] = target.value;
@@ -1853,6 +1893,10 @@ function bindAgentEvents(): void {
         if (event.metaKey && event.key === 'k') {
             event.preventDefault();
             need('#task-search').focus();
+        }
+        if (event.metaKey && event.key === 'j' && state.view === 'agents' && selectedAgent()) {
+            event.preventDefault();
+            handleAction('toggle-terminal', selectedAgent());
         }
     });
 
@@ -1909,6 +1953,7 @@ async function listenToAgents(): Promise<void> {
             if (input) input.placeholder = isBusy(payload) ? 'Add to this task. The agent reads it as soon as it can…' : 'Ask a follow-up…';
         }
         if (finished || (!previous?.base_commit && payload.base_commit)) void loadDiff();
+        if (!previous?.base_commit && payload.base_commit) renderTerminalPanel(payload);
         markSeenIfLooking();
     });
 

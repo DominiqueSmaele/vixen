@@ -133,6 +133,8 @@ impl Fixture {
         let env = vec![
             ("PATH".to_string(), format!("{}:/usr/bin:/bin", test.root.join("bin").display())),
             ("FAKE_CLAUDE_LOG".to_string(), test.root.join("claude.log").display().to_string()),
+            // The terminal's shell: plain, so the tests don't run anyone's own shell setup.
+            ("SHELL".to_string(), "/bin/sh".to_string()),
         ];
         let claude = test.root.join("fake-claude");
         AgentManager::new(host, test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env })
@@ -1224,6 +1226,58 @@ async fn gives_each_agent_its_own_app_database_and_setup() {
     assert_eq!(fixture.host.databases.lock().unwrap().last().map(String::as_str), Some("drop shop_add_a_checkout_page"), "its database goes with it");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(reqwest::get(&url).await.is_err(), "its app stopped");
+}
+
+/// Everything the agent's terminal has printed, from its events.
+fn terminal_output(fixture: &Fixture, id: &str) -> String {
+    let events = fixture.host.events.lock().unwrap();
+    events.iter().filter(|(event, payload)| event == "terminal-output" && payload["agent_id"] == id).filter_map(|(_, payload)| payload["data"].as_str()).collect()
+}
+
+fn terminal_exited(fixture: &Fixture, id: &str) -> bool {
+    fixture.host.events.lock().unwrap().iter().any(|(event, payload)| event == "terminal-exited" && payload["agent_id"] == id)
+}
+
+#[tokio::test]
+async fn the_terminal_runs_a_shell_in_the_agents_worktree_with_its_environment() {
+    let fixture = Fixture::new("terminal");
+    let id = fixture.manager.create(&fixture.project.id, "Fix the login form").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let worktree = view.agent.worktree.canonicalize().unwrap().display().to_string();
+    let expected = format!("[{}] [xterm-256color]", view.agent.branch);
+
+    assert_eq!(fixture.manager.open_terminal(&id, 80, 24).unwrap(), "", "a new shell has printed nothing yet");
+    fixture.manager.write_terminal(&id, "echo \"[$VIXEN_BRANCH] [$TERM]\"; pwd -P\n").unwrap();
+    fixture.wait_until(|| terminal_output(&fixture, &id).contains(&expected) && terminal_output(&fixture, &id).contains(&worktree)).await;
+
+    fixture.manager.resize_terminal(&id, 100, 30).unwrap();
+    fixture.manager.write_terminal(&id, "stty size\n").unwrap();
+    fixture.wait_until(|| terminal_output(&fixture, &id).contains("30 100")).await;
+    let shown = fixture.manager.open_terminal(&id, 100, 30).unwrap();
+    assert!(shown.contains(&expected) && shown.contains("30 100"), "opening it again shows what it printed: {shown}");
+
+    fixture.manager.discard(&id).await.unwrap();
+    fixture.wait_until(|| terminal_exited(&fixture, &id)).await;
+    assert!(fixture.manager.write_terminal(&id, "ls\n").is_err(), "the shell went with its agent");
+}
+
+#[tokio::test]
+async fn closing_the_terminal_ends_its_shell_and_opening_it_starts_a_new_one() {
+    let fixture = Fixture::new("terminal-close");
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    fixture.manager.open_terminal(&id, 80, 24).unwrap();
+    fixture.manager.write_terminal(&id, "echo before-closing\n").unwrap();
+    fixture.wait_until(|| terminal_output(&fixture, &id).contains("before-closing\r\n")).await;
+    fixture.manager.close_terminal(&id);
+    fixture.wait_until(|| terminal_exited(&fixture, &id)).await;
+
+    let shown = fixture.manager.open_terminal(&id, 80, 24).unwrap();
+    assert_eq!(shown, "", "a new shell starts with a clean screen");
+    fixture.manager.write_terminal(&id, "echo after-opening\n").unwrap();
+    fixture.wait_until(|| terminal_output(&fixture, &id).contains("after-opening\r\n")).await;
+    fixture.manager.close_terminal(&id);
 }
 
 #[tokio::test]

@@ -6,6 +6,7 @@ mod hub;
 mod mail;
 mod process;
 mod providers;
+mod pty;
 mod secrets;
 mod services;
 mod settings;
@@ -351,6 +352,26 @@ async fn preview_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Res
 #[tauri::command]
 fn stop_agent_dev_server(manager: State<Arc<AgentManager>>, id: String) {
     manager.stop_dev_server(&id);
+}
+
+#[tauri::command]
+fn open_terminal(manager: State<Arc<AgentManager>>, id: String, cols: u16, rows: u16) -> Result<String, String> {
+    manager.inner().open_terminal(&id, cols, rows)
+}
+
+#[tauri::command]
+fn write_terminal(manager: State<Arc<AgentManager>>, id: String, data: String) -> Result<(), String> {
+    manager.write_terminal(&id, &data)
+}
+
+#[tauri::command]
+fn resize_terminal(manager: State<Arc<AgentManager>>, id: String, cols: u16, rows: u16) -> Result<(), String> {
+    manager.resize_terminal(&id, cols, rows)
+}
+
+#[tauri::command]
+fn close_terminal(manager: State<Arc<AgentManager>>, id: String) {
+    manager.close_terminal(&id);
 }
 
 #[tauri::command]
@@ -1009,6 +1030,10 @@ fn main() {
             send_review,
             preview_agent,
             stop_agent_dev_server,
+            open_terminal,
+            write_terminal,
+            resize_terminal,
+            close_terminal,
             open_pull_request,
             open_project_in,
             read_clipboard,

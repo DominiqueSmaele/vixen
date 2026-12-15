@@ -204,6 +204,7 @@ impl AgentManager {
         self.clear_children_for_merge(id).await?;
         self.kill(id);
         self.stop_dev_server(id);
+        self.close_terminal(id);
         let message = message.to_string();
         let (repo, from, into, branch) = (project.path.clone(), worker.worktree.clone(), lead.worktree.clone(), worker.branch.clone());
         let outcome = tokio::task::spawn_blocking(move || -> Result<(), String> {

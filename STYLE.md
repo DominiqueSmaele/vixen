@@ -165,7 +165,7 @@ This applies to code comments, UI copy, error messages and commit messages alike
 
 ### Structure [review]
 
-- **No framework and no npm runtime dependencies.** The files are TypeScript ES modules; `main.ts` imports every view and then starts them, so views may import from each other. Vite+ serves them in development (`vp dev`, which `cargo tauri dev` starts) and builds them into `dist/`. Talk to Tauri through `window.__TAURI__`.
+- **No framework, and one npm runtime dependency: xterm.js**, which draws the built-in terminal. Add another only when writing it ourselves would be unreasonable, with the reason in the commit. The files are TypeScript ES modules; `main.ts` imports every view and then starts them, so views may import from each other. Vite+ serves them in development (`vp dev`, which `cargo tauri dev` starts) and builds them into `dist/`. Talk to Tauri through `window.__TAURI__`.
 - **Pure logic goes in `*-logic.ts`** (`agents-logic.ts`, `settings-logic.ts`, `env-logic.ts`). These files export typed functions, touch no DOM and no Tauri, and are tested with Vitest in `ui/tests/`. If you can test something without a browser, it belongs there.
 - The views (`app.ts`, `agents.ts`, `settings.ts`) render and handle events. Each begins with a comment saying what it draws and which helpers from `app.ts` it uses.
 - **The type checker is strict and has the last word** **[tool: `vp check`]**. Type what crosses a boundary (parameters, state, what `call<T>()` and `listen<T>()` return), and let the rest be inferred. Narrow with a check instead of a cast: an `as` needs a reason the checker can't see.
@@ -201,4 +201,4 @@ This applies to code comments, UI copy, error messages and commit messages alike
 - Pin the major version (`"1.1"`, not `"*"`) **[tool: cargo-deny bans wildcards]**.
 - Licences must be on the allowlist in `deny.toml` **[tool]**.
 - An advisory against a dependency is fixed by upgrading or replacing it, as was done with chrono → jiff. Ignore it in `deny.toml` only with a reason and a date.
-- UI tooling (`vite-plus`, which brings Vite, Vitest, Oxlint and Oxfmt) is an exact-pinned `devDependency`. The UI itself ships no npm packages.
+- UI tooling (`vite-plus`, which brings Vite, Vitest, Oxlint and Oxfmt) is an exact-pinned `devDependency`. The UI ships only xterm.js (`@xterm/xterm` and `@xterm/addon-fit`), exact-pinned too.

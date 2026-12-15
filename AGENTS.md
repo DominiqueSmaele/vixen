@@ -25,7 +25,8 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
 | Path | What's there |
 |---|---|
 | `src-tauri/src/main.rs` | Tauri setup and thin `#[tauri::command]` functions |
-| `src-tauri/src/agents/` | `AgentManager`: worktrees, the Claude Code runtime, teams (`team.rs`), queue, sync |
+| `src-tauri/src/agents/` | `AgentManager`: worktrees, the Claude Code runtime, teams (`team.rs`), the built-in terminal (`terminal.rs`), queue, sync |
+| `src-tauri/src/pty.rs` | Pseudo-terminals for the built-in terminal |
 | `src-tauri/src/engine/` | Vixen's own agent engine: provider wire formats, streaming, tools |
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |

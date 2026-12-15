@@ -14,6 +14,7 @@ pub mod shell_env;
 pub mod stream;
 mod sync;
 pub mod team;
+pub mod terminal;
 pub mod tickets;
 
 use crate::clock::Stamp;
@@ -341,6 +342,8 @@ pub struct AgentManager {
     usage: Mutex<Option<Usage>>,
     /// Agents' apps running for a preview. Never locked while `agents` is wanted.
     dev: Mutex<HashMap<String, DevServer>>,
+    /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
+    terminals: Mutex<HashMap<String, terminal::Terminal>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Itself, for work it starts from places that only borrow it.
     this: Weak<AgentManager>,
@@ -506,6 +509,7 @@ impl AgentManager {
             options: Mutex::new(AgentOptions::default()),
             usage: Mutex::new(usage),
             dev: Mutex::new(HashMap::new()),
+            terminals: Mutex::new(HashMap::new()),
             tools: OnceLock::new(),
         })
     }
@@ -1066,6 +1070,7 @@ impl AgentManager {
         self.clear_children_for_merge(id).await?;
         self.kill(id);
         self.stop_dev_server(id);
+        self.close_terminal(id);
 
         let message = message.to_string();
         let repo = project.path.clone();
@@ -1121,6 +1126,7 @@ impl AgentManager {
         let repo = self.project(&agent.project_id).map(|project| project.path).ok();
         self.kill(id);
         self.stop_dev_server(id);
+        self.close_terminal(id);
         if let Some(repo) = repo {
             tokio::task::spawn_blocking(move || {
                 git::drop_checkpoints(&repo, &agent.id);
@@ -1311,6 +1317,10 @@ impl AgentManager {
         let servers: Vec<String> = self.dev.lock().unwrap().keys().cloned().collect();
         for id in servers {
             self.stop_dev_server(&id);
+        }
+        let terminals: Vec<String> = self.terminals.lock().unwrap().keys().cloned().collect();
+        for id in terminals {
+            self.close_terminal(&id);
         }
     }
 
@@ -1977,6 +1987,7 @@ impl AgentManager {
     }
 
     fn forget(&self, id: &str) {
+        self.close_terminal(id);
         self.agents.lock().unwrap().remove(id);
         self.start_queued();
         let _ = std::fs::remove_file(self.agent_file(id));
