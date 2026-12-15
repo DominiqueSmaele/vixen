@@ -421,7 +421,13 @@ impl Provider {
 
     pub fn base_url(&self) -> String {
         let url = if self.base_url.trim().is_empty() { self.kind().default_base_url } else { self.base_url.trim() };
-        url.trim_end_matches('/').to_string()
+        let url = url.trim_end_matches('/');
+        // Ollama's paths (/api/tags, /v1/chat/completions) start at the server's root, but its
+        // OpenAI-style address ends in /v1, so either is accepted.
+        if self.kind == "ollama" {
+            return url.strip_suffix("/v1").unwrap_or(url).trim_end_matches('/').to_string();
+        }
+        url.to_string()
     }
 
     /// Check a provider sent back by the Settings page against the one Vixen has.
@@ -844,7 +850,8 @@ mod tests {
         assert!(kind.takes_key());
 
         let mut cloud = provider("ollama");
-        cloud.base_url = "https://ollama.com".into();
+        cloud.base_url = "https://ollama.com/v1/".into();
+        assert_eq!(cloud.base_url(), "https://ollama.com", "its OpenAI-style address works too");
         let (url, headers) = models_request(&cloud, Some("ollama-key"));
         assert_eq!(url, "https://ollama.com/api/tags");
         assert_eq!(headers, vec!["Authorization: Bearer ollama-key".to_string()]);
