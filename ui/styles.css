@@ -3721,3 +3721,24 @@ a.panel-row {
     width: 14px;
     height: 14px;
 }
+
+/* ---- Conflict warnings ---------------------------------------------------------- */
+
+.warning-row,
+.warning-row svg {
+    color: var(--amber);
+}
+
+.warning-row .panel-value {
+    color: var(--amber);
+}
+
+.overlap-hint {
+    display: inline-flex;
+    color: var(--amber);
+}
+
+.overlap-hint svg {
+    width: 12px;
+    height: 12px;
+}

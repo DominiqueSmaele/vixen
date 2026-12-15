@@ -55,6 +55,55 @@ pub fn diff(worktree: &Path, base_commit: &str) -> Result<String, String> {
     run(worktree, &["diff", "--find-renames", "--no-color", base_commit])
 }
 
+/// The files the agent changed since `base_commit`, new ones included.
+/// Only reads: it takes no lock, so it can run while the agent or a merge uses git.
+pub fn changed_files(worktree: &Path, base_commit: &str) -> Result<Vec<String>, String> {
+    let tracked = run(worktree, &["--no-optional-locks", "diff", "--name-only", "--no-renames", base_commit])?;
+    let new = run(worktree, &["--no-optional-locks", "ls-files", "--others", "--exclude-standard"])?;
+    let mut files: Vec<String> = tracked.lines().chain(new.lines()).map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// Where the worktree stands against its base branch: the commit they last shared, how many
+/// commits the base branch has gained since `base_commit`, and the files those changed.
+pub struct Standing {
+    pub merge_base: String,
+    pub behind: u32,
+    pub base_files: Vec<String>,
+}
+
+pub fn standing(worktree: &Path, base_commit: &str, base_branch: &str) -> Result<Standing, String> {
+    let merge_base = run(worktree, &["--no-optional-locks", "merge-base", "HEAD", base_branch])?.trim().to_string();
+    // The branch took in its base since (a rebase or merge): count from there.
+    let from = if !merge_base.is_empty() && merge_base != base_commit && run(worktree, &["merge-base", "--is-ancestor", base_commit, &merge_base]).is_ok() { merge_base.as_str() } else { base_commit };
+    let behind = run(worktree, &["rev-list", "--count", &format!("{from}..{base_branch}")])?.trim().parse().unwrap_or(0);
+    let files = run(worktree, &["diff", "--name-only", "--no-renames", from, base_branch])?;
+    Ok(Standing { merge_base: from.to_string(), behind, base_files: files.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect() })
+}
+
+/// Put the worktree's work, committed or not, on top of `base_branch`. Uncommitted work is
+/// committed for the rebase and uncommitted again after. On a conflict nothing changes and
+/// the error names the files.
+pub fn rebase_onto(worktree: &Path, base_branch: &str) -> Result<String, String> {
+    let parked = commit_all(worktree, "Vixen: work in progress")?;
+    let unpark = || {
+        if parked {
+            let _ = run(worktree, &["reset", "--mixed", "--quiet", "HEAD~1"]);
+        }
+    };
+    if let Err(error) = run(worktree, &["rebase", base_branch]) {
+        let conflicted = run(worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+        let _ = run(worktree, &["rebase", "--abort"]);
+        unpark();
+        let files: Vec<&str> = conflicted.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        return Err(if files.is_empty() { format!("It conflicts with {base_branch}.\n\n{error}") } else { format!("It conflicts with {base_branch} in {}.", files.join(", ")) });
+    }
+    unpark();
+    Ok(run(worktree, &["rev-parse", base_branch])?.trim().to_string())
+}
+
 /// Stage and commit everything; `false` when there was nothing to commit.
 pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, String> {
     run(worktree, &["add", "--all"])?;

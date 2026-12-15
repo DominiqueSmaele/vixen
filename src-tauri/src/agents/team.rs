@@ -152,6 +152,9 @@ impl AgentManager {
             permission_mode: author.permission_mode.clone(),
             pull_request: None,
             env: AgentEnv::default(),
+            changed_files: Vec::new(),
+            behind: 0,
+            base_files: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -212,6 +215,7 @@ impl AgentManager {
                 self.emit_entry(&lead.id, index);
                 self.release(id).await;
                 self.forget(id);
+                self.refresh_project(&project.id);
                 Ok(summary)
             }
             Err(error) => {

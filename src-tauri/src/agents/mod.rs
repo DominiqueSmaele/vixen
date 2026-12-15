@@ -8,6 +8,7 @@ pub mod git;
 pub mod setup;
 pub mod shell_env;
 pub mod stream;
+mod sync;
 pub mod team;
 
 use chrono::{DateTime, Local};
@@ -149,6 +150,14 @@ pub struct Agent {
     /// The port, database and mail username its app was given.
     #[serde(default)]
     pub env: AgentEnv,
+    /// The files it changed, as of its last turn: other agents changing them too may conflict.
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    /// Commits its base branch gained since it branched off, and the files they changed.
+    #[serde(default)]
+    pub behind: u32,
+    #[serde(default)]
+    pub base_files: Vec<String>,
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
 }
@@ -605,6 +614,9 @@ impl AgentManager {
             permission_mode,
             pull_request: None,
             env: AgentEnv::default(),
+            changed_files: Vec::new(),
+            behind: 0,
+            base_files: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -867,6 +879,7 @@ impl AgentManager {
             Ok(summary) => {
                 self.release(id).await;
                 self.forget(id);
+                self.refresh_project(&project.id);
                 Ok(summary)
             }
             Err(error) => {
@@ -1497,6 +1510,7 @@ impl AgentManager {
             }
             if matches!(event, Event::TurnEnded { .. }) {
                 self.report_after_turn(id);
+                self.refresh_standing(id);
             }
         }
     }

@@ -231,3 +231,18 @@ test('agents started by another agent are listed under it, in its most urgent se
     assert.equal(logic.roleLabel(agents[0]), 'Lead');
     assert.equal(logic.roleLabel(agents[3]), '');
 });
+
+test('agents changing the same files are warned about, reviewers aside', () => {
+    const agent = { id: 'a', project_id: 'p', worktree: '/w/a', changed_files: ['src/app.js', 'README.md'], base_files: ['README.md', 'other.txt'] };
+    const agents = [
+        agent,
+        { id: 'b', project_id: 'p', worktree: '/w/b', changed_files: ['src/app.js', 'x.js'] },
+        { id: 'c', project_id: 'p', worktree: '/w/c', changed_files: ['y.js'] },
+        { id: 'r', project_id: 'p', worktree: '/w/a', role: 'reviewer', changed_files: ['src/app.js'] },
+        { id: 'd', project_id: 'q', worktree: '/w/d', changed_files: ['src/app.js'] },
+    ];
+    const found = logic.overlaps(agent, agents);
+    assert.deepEqual(found.map((overlap) => [overlap.agent.id, overlap.files]), [['b', ['src/app.js']]]);
+    assert.deepEqual(logic.baseClashes(agent), ['README.md']);
+    assert.equal(logic.fileList(['a/b/one.rs', 'two.rs', 'three.rs', 'four.rs', 'five.rs']), 'one.rs, two.rs, three.rs and 2 more');
+});

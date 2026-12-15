@@ -274,6 +274,33 @@
         return sections;
     }
 
+    /**
+     * Other agents of the project that changed some of the same files as this one, as of
+     * their last turns: merging both may conflict. A reviewer shares its author's worktree,
+     * so it never counts.
+     */
+    function overlaps(agent, agents) {
+        if (!agent?.changed_files?.length || agent.role === 'reviewer') return [];
+        const mine = new Set(agent.changed_files);
+        return agents
+            .filter((other) => other.id !== agent.id && other.project_id === agent.project_id && other.role !== 'reviewer' && other.worktree !== agent.worktree)
+            .map((other) => ({ agent: other, files: (other.changed_files ?? []).filter((file) => mine.has(file)) }))
+            .filter((overlap) => overlap.files.length > 0);
+    }
+
+    /** Files both the agent and its base branch changed since it branched off. */
+    function baseClashes(agent) {
+        const theirs = new Set(agent?.base_files ?? []);
+        return (agent?.changed_files ?? []).filter((file) => theirs.has(file));
+    }
+
+    /** "a.rs, b.rs and 3 more". */
+    function fileList(files, shown = 3) {
+        const names = files.slice(0, shown).map((file) => file.split('/').pop());
+        const rest = files.length - names.length;
+        return rest > 0 ? `${names.join(', ')} and ${rest} more` : names.join(', ');
+    }
+
     /** The short label a card shows for what an agent is, if anything. */
     function roleLabel(agent) {
         return { lead: 'Lead', worker: 'Worker', reviewer: 'Review' }[agent?.role] ?? '';
@@ -330,6 +357,9 @@
         sectionAgents,
         sectionFamilies,
         roleLabel,
+        overlaps,
+        baseClashes,
+        fileList,
         filterAgents,
         projectBadge,
     };

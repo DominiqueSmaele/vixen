@@ -976,7 +976,8 @@ async fn waits_for_permission_and_continues_after_allowing() {
     let view = fixture.wait_for(&id, AgentStatus::NeedsYou).await;
     assert_eq!(view.pending_permissions, 1);
     assert_eq!(fixture.manager.attention_count(), 1);
-    assert!(fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Allow Bash?"));
+    // The notification follows the status change.
+    fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Allow Bash?")).await;
     assert!(fixture.manager.merge(&id, "Too early").await.unwrap_err().contains("still working"));
 
     fixture.manager.answer_permission(&id, "req-1", true).unwrap();
@@ -1251,6 +1252,9 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
         });
         let saved = Saved {
             agent: Agent {
+                changed_files: Vec::new(),
+                behind: 0,
+                base_files: Vec::new(),
                 parent_id: None,
                 role: Role::Solo,
                 reports: false,
@@ -1538,4 +1542,39 @@ async fn a_lead_runs_its_team_through_its_tools() {
     fixture.wait_for(&worker.id, AgentStatus::Idle).await;
     assert!(call(&fixture.manager, &lead.id, "agent_discard", &json!({ "id": worker.id })).await.is_ok());
     assert!(fixture.manager.children(&lead.id).is_empty());
+}
+
+#[tokio::test]
+async fn agents_see_what_others_change_and_catch_up_with_their_base_branch() {
+    let fixture = Fixture::new("standing");
+    let a = fixture.manager.create(&fixture.project.id, "please-write it").unwrap().agent.id;
+    let b = fixture.manager.create(&fixture.project.id, "Something else").unwrap().agent.id;
+    let c = fixture.manager.create(&fixture.project.id, "A clashing thing").unwrap().agent.id;
+    for id in [&a, &b, &c] {
+        fixture.wait_for(id, AgentStatus::Idle).await;
+    }
+    fixture.wait_until(|| fixture.agent(&a).agent.changed_files == ["made.txt"]).await;
+    let (b_tree, c_tree) = (fixture.agent(&b).agent.worktree, fixture.agent(&c).agent.worktree);
+    std::fs::write(b_tree.join("b.txt"), "b\n").unwrap();
+    std::fs::write(c_tree.join("made.txt"), "mine\n").unwrap();
+    let c_head = git::run(&c_tree, &["rev-parse", "HEAD"]).unwrap();
+
+    fixture.manager.merge(&a, "Add made.txt").await.unwrap();
+    fixture.wait_until(|| fixture.agent(&b).agent.behind == 1 && fixture.agent(&c).agent.behind == 1).await;
+    assert_eq!(fixture.agent(&b).agent.base_files, ["made.txt"]);
+
+    // No clash: its work goes on top of main, still uncommitted.
+    fixture.manager.update_from_base(&b).await.unwrap();
+    let after = fixture.agent(&b).agent;
+    assert_eq!((after.behind, after.changed_files.clone()), (0, vec!["b.txt".to_string()]));
+    assert!(b_tree.join("made.txt").exists() && b_tree.join("b.txt").exists());
+    assert!(git::run(&b_tree, &["status", "--porcelain"]).unwrap().contains("b.txt"), "still uncommitted");
+    assert!(fixture.manager.diff(&b).await.unwrap().iter().all(|file| file.path != "made.txt"), "main's change isn't the agent's");
+
+    // A clash: nothing changes, and it says where.
+    let error = fixture.manager.update_from_base(&c).await.unwrap_err();
+    assert!(error.contains("made.txt"), "{error}");
+    assert_eq!(std::fs::read_to_string(c_tree.join("made.txt")).unwrap(), "mine\n");
+    assert_eq!(git::run(&c_tree, &["rev-parse", "HEAD"]).unwrap(), c_head);
+    assert_eq!(fixture.agent(&c).agent.behind, 1);
 }

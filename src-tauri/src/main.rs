@@ -297,6 +297,11 @@ fn create_agent(
 }
 
 #[tauri::command]
+async fn update_agent_from_base(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<String, String> {
+    manager.update_from_base(&id).await
+}
+
+#[tauri::command]
 fn review_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<AgentView, String> {
     manager.review(&id)
 }
@@ -865,6 +870,7 @@ fn main() {
             let hub = hub::Hub::new(app.state::<Arc<MailStore>>().inner().clone(), manager.clone());
             hub.set_agents(&agents);
             agents.set_tools(Arc::new(hub::HubTools(hub.clone())));
+            agents.refresh_all();
             let started = hub.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = started.start(hub::DEFAULT_PORT).await {
@@ -932,6 +938,7 @@ fn main() {
             save_project_settings,
             agent_dev_server,
             review_agent,
+            update_agent_from_base,
             send_review,
             preview_agent,
             stop_agent_dev_server,

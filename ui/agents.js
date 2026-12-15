@@ -137,11 +137,18 @@ function taskCard(agent) {
                 ${badgeHtml(project?.name ?? '?')}
                 <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
                 ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
+                ${overlapHint(agent)}
                 ${cardStatus(agent)}
             </span>
             <span class="task-title">${escapeHtml(agent.title)}</span>
             <span class="task-line task-branch">${agentIcons.branch}<span>${escapeHtml(agent.branch)}</span></span>
         </button>`;
+}
+
+function overlapHint(agent) {
+    const overlaps = Agents.overlaps(agent, agentState.agents);
+    if (!overlaps.length) return '';
+    return `<span class="overlap-hint" title="Changes files ${escapeHtml(overlaps.map((overlap) => overlap.agent.title).join(', '))} also changed">${agentIcons.alert}</span>`;
 }
 
 /** A worker or reviewer under the agent that started it: one line. */
@@ -308,6 +315,7 @@ function sidePanelHtml(agent) {
             <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
         </div>
         ${appSectionHtml(agent, ready)}
+        ${standingHtml(agent)}
         <div class="panel-section">
             <div class="panel-row static" title="Branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
             ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(pullRequestNumber(agent.pull_request))}</span></a>` : ''}
@@ -347,6 +355,54 @@ function panelActionsHtml(agent, finish) {
             ${review}
             <button class="button button-ghost danger-text" data-action="discard">${agentIcons.trash} Discard</button>
         </div>`;
+}
+
+/** Warnings about conflicts to come: other agents changing the same files, and a base branch that moved on. */
+function standingHtml(agent) {
+    if (agent.role === 'reviewer') return '';
+    const overlaps = Agents.overlaps(agent, agentState.agents);
+    const clashes = Agents.baseClashes(agent);
+    if (!overlaps.length && !agent.behind) return '';
+    const rows = overlaps.map(
+        (overlap) => `
+            <button class="panel-row warning-row" data-open-agent="${escapeHtml(overlap.agent.id)}" title="Also changed by ${escapeHtml(overlap.agent.title)}: ${escapeHtml(overlap.files.join(', '))}">
+                ${agentIcons.alert}<span>Also changed by ${escapeHtml(overlap.agent.title)}</span><span class="panel-value mono">${escapeHtml(Agents.fileList(overlap.files, 2))}</span>
+            </button>`,
+    );
+    if (agent.behind) {
+        const commits = `${agent.behind} new ${agent.behind === 1 ? 'commit' : 'commits'}`;
+        rows.push(`
+            <div class="panel-row static ${clashes.length ? 'warning-row' : ''}" title="${escapeHtml(clashes.length ? `Both changed ${clashes.join(', ')}` : `Changed since: ${(agent.base_files ?? []).join(', ')}`)}">
+                ${agentIcons.branch}<span>${escapeHtml(agent.base_branch)} has ${commits}</span>${clashes.length ? `<span class="panel-value mono">${escapeHtml(Agents.fileList(clashes, 2))}</span>` : ''}
+            </div>
+            <div class="panel-buttons">
+                <button class="button button-small" data-action="update-from-base" ${Agents.canFinish(agent) ? '' : 'disabled'} title="Put this work on top of ${escapeHtml(agent.base_branch)}'s latest commit">Update</button>
+                <button class="button button-small button-ghost" data-action="ask-update" ${agent.base_commit ? '' : 'disabled'} title="Ask the agent to update and resolve conflicts itself">Ask agent</button>
+            </div>`);
+    }
+    return `<div class="panel-section">${rows.join('')}</div>`;
+}
+
+async function updateFromBase(agent) {
+    const button = document.querySelector('[data-action="update-from-base"]');
+    if (button) {
+        button.disabled = true;
+        button.innerHTML = '<span class="spinner"></span>';
+    }
+    try {
+        toast(await call('update_agent_from_base', { id: agent.id }));
+    } catch {
+        renderSidePanel();
+    }
+}
+
+function askToUpdate(agent) {
+    const clashes = Agents.baseClashes(agent);
+    const text =
+        `${agent.base_branch} has moved on since you started (${agent.behind} new ${agent.behind === 1 ? 'commit' : 'commits'}). ` +
+        `Bring this branch up to date: commit your work, run \`git rebase ${agent.base_branch}\`, resolve any conflicts keeping what both sides meant, and run the tests.` +
+        (clashes.length ? ` It changed some of the files you did: ${clashes.join(', ')}.` : '');
+    call('send_to_agent', { id: agent.id, text }).catch(() => {});
 }
 
 /** The agent's app: where it runs, its own database and mail username, and the dev server. */
@@ -1154,6 +1210,12 @@ function handleAction(action, agent) {
         case 'project-settings':
             editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
             break;
+        case 'update-from-base':
+            if (agent) updateFromBase(agent);
+            break;
+        case 'ask-update':
+            if (agent) askToUpdate(agent);
+            break;
         case 'toggle-lead':
             agentState.leadChoice = !agentState.leadChoice;
             document.querySelector('.lead-toggle')?.classList.toggle('on', agentState.leadChoice);
@@ -1198,9 +1260,9 @@ function bindAgentEvents() {
     const main = $('#agent-main');
 
     main.addEventListener('click', (event) => {
-        const parent = event.target.closest('.crumb-link[data-agent]');
+        const parent = event.target.closest('.crumb-link[data-agent], [data-open-agent]');
         if (parent) {
-            selectAgent(parent.dataset.agent);
+            selectAgent(parent.dataset.agent ?? parent.dataset.openAgent);
             return;
         }
         const link = event.target.closest('a[data-href]');
@@ -1342,7 +1404,13 @@ async function listenToAgents() {
         renderTaskList();
         renderAgentCounts();
 
-        if (payload.id !== agentState.selectedAgentId) return;
+        // What any agent changed can make or end an overlap with the one shown.
+        const standingMoved = String(previous?.changed_files) !== String(payload.changed_files) || previous?.behind !== payload.behind;
+        if (payload.id !== agentState.selectedAgentId) {
+            if (standingMoved) renderSidePanel();
+            return;
+        }
+        if (standingMoved) renderSidePanel();
         const finished = previous && isBusy(previous) && !isBusy(payload);
         // The first reply settles which models can continue the conversation.
         if (previous?.runtime !== payload.runtime) renderPickers();
