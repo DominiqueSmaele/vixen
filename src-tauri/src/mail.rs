@@ -76,8 +76,8 @@ impl MailStore {
 
     /// Store one message received over SMTP and return its summary.
     pub fn add(&self, raw: Vec<u8>, envelope_to: Vec<String>, smtp_user: Option<String>) -> std::io::Result<MailSummary> {
-        let now = chrono::Local::now();
-        let id = format!("{}-{}", now.timestamp_millis(), self.counter.fetch_add(1, Ordering::Relaxed));
+        let now = crate::clock::Stamp::now();
+        let id = format!("{}-{}", now.millis(), self.counter.fetch_add(1, Ordering::Relaxed));
 
         let parsed = MessageParser::new().parse(&raw);
         let summary = MailSummary {
@@ -87,7 +87,7 @@ impl MailStore {
             envelope_to,
             subject: parsed.as_ref().and_then(|message| message.subject()).unwrap_or("(no subject)").to_string(),
             preview: parsed.as_ref().and_then(|message| message.body_preview(160)).map(|preview| collapse_whitespace(&preview)).unwrap_or_default(),
-            received_at: now.to_rfc3339(),
+            received_at: now.to_string(),
             size: raw.len(),
             has_attachments: parsed.as_ref().is_some_and(|message| message.attachments().len() > 0),
             read: false,

@@ -12,10 +12,10 @@ pub mod stream;
 mod sync;
 pub mod team;
 
+use crate::clock::Stamp;
 use crate::engine::tools::{BoxFuture, Extras};
 use crate::engine::{self, Input};
 use crate::providers::Endpoint;
-use chrono::{DateTime, Local};
 use environment::{AgentEnv, Database};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -164,8 +164,8 @@ pub struct Agent {
     pub behind: u32,
     #[serde(default)]
     pub base_files: Vec<String>,
-    pub created_at: DateTime<Local>,
-    pub updated_at: DateTime<Local>,
+    pub created_at: Stamp,
+    pub updated_at: Stamp,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -600,7 +600,7 @@ impl AgentManager {
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title));
         let starts_now = after.is_none() && self.has_room();
-        let now = Local::now();
+        let now = Stamp::now();
 
         let agent = Agent {
             id: new_id(),
@@ -1655,7 +1655,7 @@ impl AgentManager {
         let saved = agents.get_mut(id).ok_or_else(|| "That agent no longer exists.".to_string())?;
         let result = change(saved);
         if save {
-            saved.agent.updated_at = Local::now();
+            saved.agent.updated_at = Stamp::now();
             self.persist(saved);
         }
         Ok(result)

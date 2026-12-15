@@ -4,7 +4,7 @@
 //! lead as a message, so a lead that ended its turn wakes up to hear of them.
 
 use super::{
-    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, Local, ModelChoice, Picks, Project, Role, Saved, Serialize, Tokens, Transcript, git, json, new_id,
+    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, Saved, Serialize, Stamp, Tokens, Transcript, git, json, new_id,
 };
 
 /// How much of a worker's final message a report quotes.
@@ -129,7 +129,7 @@ impl AgentManager {
         effort: Option<String>,
         reports: bool,
     ) -> Result<AgentView, String> {
-        let now = Local::now();
+        let now = Stamp::now();
         let agent = Agent {
             id: new_id(),
             parent_id: Some(author.id.clone()),

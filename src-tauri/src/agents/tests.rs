@@ -1247,7 +1247,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
     std::fs::create_dir_all(data.join("agents")).unwrap();
 
     let saved = |id: &str, status: AgentStatus| {
-        let now = Local::now();
+        let now = Stamp::now();
         let mut transcript = Transcript::default();
         transcript.push(Entry::Permission { request_id: "r".into(), tool_name: "Bash".into(), summary: "ls".into(), input: json!({}), decision: None });
         let saved = Saved {

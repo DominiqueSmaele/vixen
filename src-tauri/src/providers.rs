@@ -3,7 +3,7 @@
 //!
 //! API keys never go into `config.json`: they live in the macOS Keychain (see `secrets`).
 
-use chrono::{DateTime, Local};
+use crate::clock::Stamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -363,7 +363,7 @@ pub struct Provider {
     #[serde(default)]
     pub key_hint: String,
     #[serde(default)]
-    pub refreshed_at: Option<DateTime<Local>>,
+    pub refreshed_at: Option<Stamp>,
 }
 
 fn yes() -> bool {
@@ -465,7 +465,7 @@ impl Provider {
         }
         self.models.retain(|id| listed.iter().any(|model| &model.id == id));
         self.available = listed;
-        self.refreshed_at = Some(Local::now());
+        self.refreshed_at = Some(Stamp::now());
     }
 }
 
