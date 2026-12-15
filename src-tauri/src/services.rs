@@ -601,13 +601,7 @@ impl ServiceManager {
         let _ = std::fs::remove_file(&pid_file);
 
         // Only stop it when that pid still is our server, not a recycled pid.
-        let command = std::process::Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "comm="])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-            .unwrap_or_default();
-
-        if command.ends_with(def.binary) {
+        if runs_program(pid, def.binary) {
             signal(pid, libc::SIGTERM);
             let deadline = Instant::now() + STOP_TIMEOUT;
             while Instant::now() < deadline && unsafe { libc::kill(pid as i32, 0) } == 0 {
@@ -622,6 +616,18 @@ fn find(id: &str) -> Result<&'static ServiceDef, String> {
         .iter()
         .find(|def| def.id == id)
         .ok_or_else(|| format!("Unknown service “{id}”"))
+}
+
+/// Whether the process runs the program called `binary`. This reads the program's file, not
+/// the name `ps` shows: Redis renames itself to "redis-server 127.0.0.1:6379", for one.
+fn runs_program(pid: u32, binary: &str) -> bool {
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let length = unsafe { libc::proc_pidpath(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    if length <= 0 {
+        return false;
+    }
+    let path = String::from_utf8_lossy(&buffer[..length as usize]).to_string();
+    Path::new(&path).file_name().is_some_and(|name| name == binary)
 }
 
 fn signal(pid: u32, signal: i32) {
@@ -666,4 +672,22 @@ fn env_lines(def: &ServiceDef, port: u16) -> Vec<(String, String)> {
     };
 
     lines.into_iter().map(|(key, value)| (key.to_string(), value)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runs_program;
+
+    #[test]
+    fn knows_a_server_by_its_program_even_when_it_renames_itself() {
+        // `exec -a` gives the process another name, as Redis does to itself.
+        let mut child = std::process::Command::new("/bin/bash").args(["-c", "exec -a 'redis-server 127.0.0.1:6379' /bin/sleep 30"]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let pid = child.id();
+        assert!(runs_program(pid, "sleep"));
+        assert!(!runs_program(pid, "redis-server"), "a recycled pid running something else is left alone");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!runs_program(pid, "sleep"), "a process that's gone runs nothing");
+    }
 }
