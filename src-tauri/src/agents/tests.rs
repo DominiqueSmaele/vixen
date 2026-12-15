@@ -375,7 +375,8 @@ impl MockApi {
                         data.extend_from_slice(&buffer[..read]);
                         let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") else { continue };
                         let head = String::from_utf8_lossy(&data[..end]).to_string();
-                        let length = head.lines().find_map(|line| line.to_lowercase().strip_prefix("content-length:").and_then(|value| value.trim().parse::<usize>().ok())).unwrap_or(0);
+                        let length =
+                            head.lines().find_map(|line| line.to_lowercase().strip_prefix("content-length:").and_then(|value| value.trim().parse::<usize>().ok())).unwrap_or(0);
                         while data.len() < end + 4 + length {
                             let read = socket.read(&mut buffer).await.unwrap_or(0);
                             if read == 0 {
@@ -385,7 +386,8 @@ impl MockApi {
                         }
                         break (head, data[end + 4..].to_vec());
                     };
-                    let headers = head.lines().skip(1).filter_map(|line| line.split_once(':')).map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_string())).collect();
+                    let headers =
+                        head.lines().skip(1).filter_map(|line| line.split_once(':')).map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_string())).collect();
                     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let (status, reply) = if body.to_string().contains(super::NAMING_SYSTEM) {
                         (200, text_reply(&title))
@@ -1064,7 +1066,8 @@ fn fake_gh(fixture: &Fixture) -> PathBuf {
     let bin = fixture.test.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let log = fixture.test.root.join("gh.log");
-    let script = format!("#!/bin/sh\nprintf '%s|' \"$@\" >> '{}'\necho >> '{}'\necho 'Creating pull request...'\necho 'https://github.com/acme/app/pull/7'\n", log.display(), log.display());
+    let script =
+        format!("#!/bin/sh\nprintf '%s|' \"$@\" >> '{}'\necho >> '{}'\necho 'Creating pull request...'\necho 'https://github.com/acme/app/pull/7'\n", log.display(), log.display());
     std::fs::write(bin.join("gh"), script).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1243,13 +1246,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
     let saved = |id: &str, status: AgentStatus| {
         let now = Local::now();
         let mut transcript = Transcript::default();
-        transcript.push(Entry::Permission {
-            request_id: "r".into(),
-            tool_name: "Bash".into(),
-            summary: "ls".into(),
-            input: json!({}),
-            decision: None,
-        });
+        transcript.push(Entry::Permission { request_id: "r".into(), tool_name: "Bash".into(), summary: "ls".into(), input: json!({}), decision: None });
         let saved = Saved {
             agent: Agent {
                 changed_files: Vec::new(),
@@ -1402,7 +1399,9 @@ async fn the_engine_hands_research_to_task_subagents_that_only_look() {
     let id = fixture.manager.create_with(&fixture.project.id, "Look into the readme", on_test("m"), None).unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
-    let offered = |request: &Value| request["tools"].as_array().map(|tools| tools.iter().map(|tool| tool["function"]["name"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+    let offered = |request: &Value| {
+        request["tools"].as_array().map(|tools| tools.iter().map(|tool| tool["function"]["name"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()).unwrap_or_default()
+    };
     assert!(offered(&api.request(0)).contains(&"Task".to_string()));
     let sub = api.request(1);
     assert!(sub["messages"][0]["content"].as_str().unwrap_or_default().contains("research subagent"), "{sub}");
@@ -1422,7 +1421,13 @@ async fn several_task_calls_run_side_by_side() {
         { "id": "b", "type": "function", "function": { "name": "Task", "arguments": json!({ "prompt": "Second question" }).to_string() } }
     ] }, "finish_reason": "tool_calls" }] });
     // The subagents' answers stream slowly: one after the other they'd take twice as long.
-    let slow = |text: &str| Value::String(format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": { "content": text } }] }), json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })));
+    let slow = |text: &str| {
+        Value::String(format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({ "choices": [{ "delta": { "content": text } }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })
+        ))
+    };
     let api = MockApi::start(vec![(200, two), (200, slow("one")), (200, slow("two")), (200, text_reply("Both answered."))]).await;
     let fixture = Fixture::new("engine-tasks");
     fixture.manager.set_options(api.options());
@@ -1441,10 +1446,13 @@ async fn several_task_calls_run_side_by_side() {
 }
 
 fn user_texts(transcript: &[Entry]) -> Vec<String> {
-    transcript.iter().filter_map(|entry| match entry {
-        Entry::User { text } => Some(text.clone()),
-        _ => None,
-    }).collect()
+    transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::User { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]

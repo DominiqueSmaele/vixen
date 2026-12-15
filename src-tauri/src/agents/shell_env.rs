@@ -10,16 +10,7 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Variables that describe the shell itself, or a Claude Code session Vixen
 /// happens to be started from; passing them on would confuse the agents.
-const SKIPPED: &[&str] = &[
-    "PWD",
-    "OLDPWD",
-    "SHLVL",
-    "_",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CLAUDE_CODE_SSE_PORT",
-    "CLAUDE_AGENT_SDK_VERSION",
-];
+const SKIPPED: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CLAUDE_AGENT_SDK_VERSION"];
 
 pub fn login_environment() -> Vec<(String, String)> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
@@ -27,13 +18,7 @@ pub fn login_environment() -> Vec<(String, String)> {
 }
 
 fn capture(shell: &str) -> Option<Vec<u8>> {
-    let mut child = Command::new(shell)
-        .args(["-l", "-i", "-c", "env -0"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = Command::new(shell).args(["-l", "-i", "-c", "env -0"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
 
     let deadline = Instant::now() + SHELL_TIMEOUT;
     loop {
@@ -73,11 +58,7 @@ fn looks_like_key(key: &str) -> bool {
 /// Find an executable on the given PATH, falling back to the usual install spots.
 pub fn find_executable(name: &str, env: &[(String, String)], fallbacks: &[PathBuf]) -> Option<PathBuf> {
     let path = env.iter().find(|(key, _)| key == "PATH").map(|(_, value)| value.as_str()).unwrap_or_default();
-    path.split(':')
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| PathBuf::from(dir).join(name))
-        .chain(fallbacks.iter().cloned())
-        .find(|candidate| is_executable(candidate))
+    path.split(':').filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join(name)).chain(fallbacks.iter().cloned()).find(|candidate| is_executable(candidate))
 }
 
 fn is_executable(path: &std::path::Path) -> bool {
@@ -92,14 +73,7 @@ mod tests {
     #[test]
     fn parses_nul_separated_variables() {
         let env = parse(b"PATH=/usr/bin:/bin\0HOME=/Users/me\0EMPTY=\0");
-        assert_eq!(
-            env,
-            vec![
-                ("PATH".into(), "/usr/bin:/bin".into()),
-                ("HOME".into(), "/Users/me".into()),
-                ("EMPTY".into(), "".into()),
-            ]
-        );
+        assert_eq!(env, vec![("PATH".into(), "/usr/bin:/bin".into()), ("HOME".into(), "/Users/me".into()), ("EMPTY".into(), "".into()),]);
     }
 
     #[test]

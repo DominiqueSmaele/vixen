@@ -2,6 +2,9 @@
     "private": true,
     "scripts": {
         "test": "node --test ui/tests/*.test.js && cd src-tauri && cargo test",
-        "test:claude": "cd src-tauri && cargo test real_claude -- --ignored --nocapture"
+        "test:claude": "cd src-tauri && cargo test real_claude -- --ignored --nocapture",
+        "fmt": "cd src-tauri && cargo fmt",
+        "lint": "cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings",
+        "check": "npm run lint && npm test"
     }
 }

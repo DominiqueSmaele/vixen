@@ -10,20 +10,43 @@ const MAX_OUTPUT_CHARS: usize = 20_000;
 /// One thing Claude Code reported, reduced to what Vixen shows or acts on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    Init { session_id: String },
+    Init {
+        session_id: String,
+    },
     Text(String),
     /// A piece of text still being written; the whole text follows as `Text`.
     TextDelta(String),
     /// Drop the text being written: the request is being made again.
     TextRestart,
-    ToolUse { id: String, name: String, input: Value },
-    ToolResult { tool_use_id: String, output: String, is_error: bool },
-    PermissionRequest { request_id: String, tool_name: String, input: Value },
-    TurnEnded { is_error: bool, cost_usd: f64, tokens: Tokens, duration_ms: u64, summary: String },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        tool_use_id: String,
+        output: String,
+        is_error: bool,
+    },
+    PermissionRequest {
+        request_id: String,
+        tool_name: String,
+        input: Value,
+    },
+    TurnEnded {
+        is_error: bool,
+        cost_usd: f64,
+        tokens: Tokens,
+        duration_ms: u64,
+        summary: String,
+    },
     /// How much of the Claude plan's session and weekly limits is used.
     Usage(Usage),
     /// A line for the user from Vixen's engine, such as a provider's error.
-    Notice { text: String, is_error: bool },
+    Notice {
+        text: String,
+        is_error: bool,
+    },
 }
 
 /// The tokens a turn used, as the provider counted them.
@@ -48,12 +71,7 @@ impl Tokens {
     /// The counts in an Anthropic-style `usage` object, which Claude Code reports too.
     pub fn from_anthropic(usage: &Value) -> Self {
         let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-        Self {
-            input: count("input_tokens"),
-            cache_read: count("cache_read_input_tokens"),
-            cache_write: count("cache_creation_input_tokens"),
-            output: count("output_tokens"),
-        }
+        Self { input: count("input_tokens"), cache_read: count("cache_read_input_tokens"), cache_write: count("cache_creation_input_tokens"), output: count("output_tokens") }
     }
 }
 
@@ -106,16 +124,10 @@ pub fn parse_line(line: &str) -> Vec<Event> {
     }
 
     match value["type"].as_str() {
-        Some("system") if value["subtype"] == "init" => value["session_id"]
-            .as_str()
-            .map(|id| vec![Event::Init { session_id: id.to_string() }])
-            .unwrap_or_default(),
+        Some("system") if value["subtype"] == "init" => value["session_id"].as_str().map(|id| vec![Event::Init { session_id: id.to_string() }]).unwrap_or_default(),
         Some("assistant") => content_blocks(&value)
             .filter_map(|block| match block["type"].as_str() {
-                Some("text") => block["text"]
-                    .as_str()
-                    .filter(|text| !text.trim().is_empty())
-                    .map(|text| Event::Text(text.to_string())),
+                Some("text") => block["text"].as_str().filter(|text| !text.trim().is_empty()).map(|text| Event::Text(text.to_string())),
                 Some("tool_use") => Some(Event::ToolUse {
                     id: block["id"].as_str().unwrap_or_default().to_string(),
                     name: block["name"].as_str().unwrap_or_default().to_string(),
@@ -164,11 +176,7 @@ fn content_blocks(value: &Value) -> impl Iterator<Item = &Value> {
 fn tool_result_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| block["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Value::Array(blocks) => blocks.iter().filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
     }
 }
@@ -188,11 +196,7 @@ pub fn user_message(text: &str) -> String {
 }
 
 pub fn permission_response(request_id: &str, allow: bool, input: &Value) -> String {
-    let decision = if allow {
-        json!({ "behavior": "allow", "updatedInput": input })
-    } else {
-        json!({ "behavior": "deny", "message": "The user denied this in Vixen." })
-    };
+    let decision = if allow { json!({ "behavior": "allow", "updatedInput": input }) } else { json!({ "behavior": "deny", "message": "The user denied this in Vixen." }) };
     json!({
         "type": "control_response",
         "response": { "subtype": "success", "request_id": request_id, "response": decision }
@@ -209,7 +213,9 @@ pub fn interrupt_request(request_id: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Entry {
-    User { text: String },
+    User {
+        text: String,
+    },
     Assistant {
         text: String,
         /// Still being written. Not saved: after a restart the text is final.
@@ -238,7 +244,10 @@ pub enum Entry {
         tokens: Tokens,
         duration_ms: u64,
     },
-    Notice { text: String, is_error: bool },
+    Notice {
+        text: String,
+        is_error: bool,
+    },
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -289,10 +298,7 @@ impl Transcript {
                 is_error: false,
             })),
             Event::ToolResult { tool_use_id, output, is_error } => {
-                let index = self
-                    .entries
-                    .iter()
-                    .rposition(|entry| matches!(entry, Entry::Tool { id, .. } if id == tool_use_id))?;
+                let index = self.entries.iter().rposition(|entry| matches!(entry, Entry::Tool { id, .. } if id == tool_use_id))?;
                 if let Entry::Tool { output: slot, is_error: error_slot, .. } = &mut self.entries[index] {
                     *slot = Some(output.clone());
                     *error_slot = *is_error;
@@ -307,12 +313,9 @@ impl Transcript {
                 decision: None,
             })),
             Event::Notice { text, is_error } => Some(self.push(Entry::Notice { text: text.clone(), is_error: *is_error })),
-            Event::TurnEnded { is_error, cost_usd, tokens, duration_ms, .. } => Some(self.push(Entry::TurnEnded {
-                is_error: *is_error,
-                cost_usd: *cost_usd,
-                tokens: *tokens,
-                duration_ms: *duration_ms,
-            })),
+            Event::TurnEnded { is_error, cost_usd, tokens, duration_ms, .. } => {
+                Some(self.push(Entry::TurnEnded { is_error: *is_error, cost_usd: *cost_usd, tokens: *tokens, duration_ms: *duration_ms }))
+            }
         }
     }
 
@@ -336,10 +339,7 @@ impl Transcript {
     }
 
     pub fn pending_permissions(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| matches!(entry, Entry::Permission { decision: None, .. }))
-            .count()
+        self.entries.iter().filter(|entry| matches!(entry, Entry::Permission { decision: None, .. })).count()
     }
 
     /// Permission cards can't be answered once the process that asked is gone.
@@ -377,11 +377,7 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
         "WebSearch" => field("query"),
         "Task" | "Agent" => field("description"),
         "TodoWrite" => "Updated the task list".to_string(),
-        _ => ["title", "prompt", "service", "id", "to", "subject", "action", "name"]
-            .iter()
-            .map(|key| field(key))
-            .find(|value| !value.is_empty())
-            .unwrap_or_default(),
+        _ => ["title", "prompt", "service", "id", "to", "subject", "action", "name"].iter().map(|key| field(key)).find(|value| !value.is_empty()).unwrap_or_default(),
     };
 
     let summary = summary.lines().next().unwrap_or_default().trim().to_string();
@@ -404,7 +400,8 @@ mod tests {
     const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/w","session_id":"f04eb1eb-fbf2","tools":["Bash"],"model":"claude-haiku-5-5"}"#;
     const TOOL_USE: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"git status --short","description":"Show status"}}]},"parent_tool_use_id":null}"#;
     const PERMISSION: &str = r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"printf 'hello\\n' > b.txt"},"tool_use_id":"toolu_1"}}"#;
-    const TOOL_RESULT: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"?? b.txt","is_error":false}]},"parent_tool_use_id":null}"#;
+    const TOOL_RESULT: &str =
+        r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"?? b.txt","is_error":false}]},"parent_tool_use_id":null}"#;
     const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":2529,"total_cost_usd":0.0053,"usage":{"input_tokens":3,"cache_read_input_tokens":12000,"cache_creation_input_tokens":800,"output_tokens":95},"result":"Created b.txt","session_id":"f04eb1eb-fbf2"}"#;
 
     #[test]
@@ -446,10 +443,7 @@ mod tests {
     #[test]
     fn parses_tool_results_given_as_text_blocks() {
         let line = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"line one"},{"type":"text","text":"line two"}],"is_error":true}]},"parent_tool_use_id":null}"#;
-        assert_eq!(
-            parse_line(line),
-            vec![Event::ToolResult { tool_use_id: "t1".into(), output: "line one\nline two".into(), is_error: true }]
-        );
+        assert_eq!(parse_line(line), vec![Event::ToolResult { tool_use_id: "t1".into(), output: "line one\nline two".into(), is_error: true }]);
     }
 
     #[test]

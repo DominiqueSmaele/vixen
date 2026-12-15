@@ -488,10 +488,8 @@ pub fn validate_base_url(url: &str) -> Result<(), String> {
 
 /// Model ids end up as a `--model` argument, so keep them to what model ids look like.
 pub fn validate_model_id(id: &str) -> Result<(), String> {
-    let ok = !id.is_empty()
-        && id.len() <= 200
-        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@+-".contains(c));
+    let ok =
+        !id.is_empty() && id.len() <= 200 && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && id.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@+-".contains(c));
     if ok {
         Ok(())
     } else {
@@ -567,15 +565,9 @@ pub fn parse_models(listing: Listing, body: &str) -> Result<Vec<Model>, String> 
             .iter()
             .filter(|item| {
                 // Embedding and other models that can't chat are left out.
-                item.get("supportedGenerationMethods")
-                    .and_then(Value::as_array)
-                    .map_or(true, |methods| methods.iter().any(|method| method == "generateContent"))
+                item.get("supportedGenerationMethods").and_then(Value::as_array).map_or(true, |methods| methods.iter().any(|method| method == "generateContent"))
             })
-            .map(|item| Model {
-                id: text(item, "name").trim_start_matches("models/").to_string(),
-                name: text(item, "displayName"),
-                custom: false,
-            })
+            .map(|item| Model { id: text(item, "name").trim_start_matches("models/").to_string(), name: text(item, "displayName"), custom: false })
             .collect(),
         Listing::Ollama => json
             .get("models")
@@ -597,12 +589,9 @@ pub fn parse_models(listing: Listing, body: &str) -> Result<Vec<Model>, String> 
 /// A short reason from an error answer: `{"error": {"message": …}}` and its relatives.
 pub fn error_message(status: u16, body: &str) -> String {
     let json: Option<Value> = serde_json::from_str(body).ok();
-    let message = json.as_ref().and_then(|json| {
-        [json.pointer("/error/message"), json.pointer("/message"), json.get("error")]
-            .into_iter()
-            .flatten()
-            .find_map(|value| value.as_str().map(str::to_string))
-    });
+    let message = json
+        .as_ref()
+        .and_then(|json| [json.pointer("/error/message"), json.pointer("/message"), json.get("error")].into_iter().flatten().find_map(|value| value.as_str().map(str::to_string)));
     let reason = match status {
         401 | 403 => "The key was refused",
         404 => "That address has no model list",
@@ -646,7 +635,11 @@ pub async fn fetch_models(provider: &Provider, key: Option<&str>) -> Result<Vec<
     let status: u16 = status.trim().parse().unwrap_or(0);
     if status == 0 {
         let detail = String::from_utf8_lossy(&output.stderr).trim().trim_start_matches("curl: ").to_string();
-        return Err(if kind.id == "ollama" { format!("Ollama isn't reachable at {}. Is it running?", provider.base_url()) } else { format!("Couldn't reach {}: {detail}", provider.base_url()) });
+        return Err(if kind.id == "ollama" {
+            format!("Ollama isn't reachable at {}. Is it running?", provider.base_url())
+        } else {
+            format!("Couldn't reach {}: {detail}", provider.base_url())
+        });
     }
     if status >= 400 {
         return Err(error_message(status, body));
@@ -682,13 +675,7 @@ pub fn endpoint(provider: &Provider, key: Option<&str>) -> Option<Endpoint> {
     if kind.api == Api::ClaudeCode {
         return None;
     }
-    Some(Endpoint {
-        api: kind.api,
-        kind: kind.id,
-        name: provider.name.clone(),
-        url: format!("{}{}", provider.base_url(), kind.chat_path),
-        headers: auth_headers(kind, key),
-    })
+    Some(Endpoint { api: kind.api, kind: kind.id, name: provider.name.clone(), url: format!("{}{}", provider.base_url(), kind.chat_path), headers: auth_headers(kind, key) })
 }
 
 #[cfg(test)]

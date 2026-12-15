@@ -5,12 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 pub fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| format!("Couldn't run git: {e}"))?;
+    let output = Command::new("git").args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").output().map_err(|e| format!("Couldn't run git: {e}"))?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -33,9 +28,7 @@ pub fn local_branches(repo: &Path) -> Result<Vec<String>, String> {
 
 /// The branch the main checkout is on; agents branch off it and merge back into it.
 pub fn current_branch(repo: &Path) -> Result<String, String> {
-    run(repo, &["symbolic-ref", "--short", "HEAD"])
-        .map(|branch| branch.trim().to_string())
-        .map_err(|_| "The project isn't on a branch (detached HEAD).".to_string())
+    run(repo, &["symbolic-ref", "--short", "HEAD"]).map(|branch| branch.trim().to_string()).map_err(|_| "The project isn't on a branch (detached HEAD).".to_string())
 }
 
 /// Create `worktree` on a new `branch` from the tip of `base`, returning the commit it started from.
@@ -77,7 +70,11 @@ pub struct Standing {
 pub fn standing(worktree: &Path, base_commit: &str, base_branch: &str) -> Result<Standing, String> {
     let merge_base = run(worktree, &["--no-optional-locks", "merge-base", "HEAD", base_branch])?.trim().to_string();
     // The branch took in its base since (a rebase or merge): count from there.
-    let from = if !merge_base.is_empty() && merge_base != base_commit && run(worktree, &["merge-base", "--is-ancestor", base_commit, &merge_base]).is_ok() { merge_base.as_str() } else { base_commit };
+    let from = if !merge_base.is_empty() && merge_base != base_commit && run(worktree, &["merge-base", "--is-ancestor", base_commit, &merge_base]).is_ok() {
+        merge_base.as_str()
+    } else {
+        base_commit
+    };
     let behind = run(worktree, &["rev-list", "--count", &format!("{from}..{base_branch}")])?.trim().parse().unwrap_or(0);
     let files = run(worktree, &["diff", "--name-only", "--no-renames", from, base_branch])?;
     Ok(Standing { merge_base: from.to_string(), behind, base_files: files.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect() })
@@ -118,9 +115,7 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, String> {
 pub fn merge(repo: &Path, worktree: &Path, branch: &str, target: &str) -> Result<(), String> {
     let checked_out = current_branch(repo)?;
     if checked_out != target {
-        return Err(format!(
-            "The project is on '{checked_out}', not '{target}'. Switch back to '{target}' before merging."
-        ));
+        return Err(format!("The project is on '{checked_out}', not '{target}'. Switch back to '{target}' before merging."));
     }
 
     if let Err(error) = run(worktree, &["rebase", target]) {
@@ -229,10 +224,7 @@ pub mod tests {
         assert_eq!(slugify("  Mail → filters  "), "mail-filters");
         assert_eq!(slugify("!!!"), "task");
         assert!(slugify(&"long words ".repeat(20)).len() <= 40);
-        assert_eq!(
-            slugify("Add a function shout(name) to greet.py that returns the greeting"),
-            "add-a-function-shout-name-to-greet-py"
-        );
+        assert_eq!(slugify("Add a function shout(name) to greet.py that returns the greeting"), "add-a-function-shout-name-to-greet-py");
     }
 
     #[test]

@@ -17,7 +17,11 @@ impl AgentManager {
         while self.has_room() {
             let next = {
                 let agents = self.agents.lock().unwrap();
-                agents.values().filter(|saved| saved.agent.status == AgentStatus::Queued && saved.agent.after.is_none()).min_by_key(|saved| saved.agent.created_at).map(|saved| saved.agent.id.clone())
+                agents
+                    .values()
+                    .filter(|saved| saved.agent.status == AgentStatus::Queued && saved.agent.after.is_none())
+                    .min_by_key(|saved| saved.agent.created_at)
+                    .map(|saved| saved.agent.id.clone())
             };
             let Some(id) = next else { return };
             if this.begin(&id).is_err() {
@@ -76,7 +80,9 @@ impl AgentManager {
         let title = self.agent(id).map(|agent| agent.title).unwrap_or_default();
         for follower in self.followers(id) {
             if let Ok(index) = self.update(&follower, |saved| {
-                saved.transcript.push(Entry::Notice { text: format!("“{title}”, which this task waited for, was discarded. Start it anyway, or discard it too."), is_error: true })
+                saved
+                    .transcript
+                    .push(Entry::Notice { text: format!("“{title}”, which this task waited for, was discarded. Start it anyway, or discard it too."), is_error: true })
             }) {
                 self.emit_entry(&follower, index);
                 self.emit_agent(&follower);
@@ -85,6 +91,12 @@ impl AgentManager {
     }
 
     fn followers(&self, id: &str) -> Vec<String> {
-        self.agents.lock().unwrap().values().filter(|saved| saved.agent.status == AgentStatus::Queued && saved.agent.after.as_deref() == Some(id)).map(|saved| saved.agent.id.clone()).collect()
+        self.agents
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|saved| saved.agent.status == AgentStatus::Queued && saved.agent.after.as_deref() == Some(id))
+            .map(|saved| saved.agent.id.clone())
+            .collect()
     }
 }

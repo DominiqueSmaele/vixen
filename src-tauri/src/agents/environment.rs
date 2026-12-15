@@ -65,7 +65,8 @@ pub struct Inputs<'a> {
 }
 
 /// Keys apps of many kinds use for the address they're reached at.
-const URL_KEYS: &[&str] = &["APP_URL", "BASE_URL", "SITE_URL", "PUBLIC_URL", "ROOT_URL", "HOST_URL", "NEXTAUTH_URL", "AUTH_URL", "NEXT_PUBLIC_APP_URL", "NEXT_PUBLIC_SITE_URL", "VITE_APP_URL"];
+const URL_KEYS: &[&str] =
+    &["APP_URL", "BASE_URL", "SITE_URL", "PUBLIC_URL", "ROOT_URL", "HOST_URL", "NEXTAUTH_URL", "AUTH_URL", "NEXT_PUBLIC_APP_URL", "NEXT_PUBLIC_SITE_URL", "VITE_APP_URL"];
 /// Keys for the port the app's own server listens on (Node, Rails, Go, Flask, …).
 const PORT_KEYS: &[&str] = &["PORT", "APP_PORT", "SERVER_PORT", "HTTP_PORT"];
 /// A database name given on its own, by framework: Laravel, Django and most Python, Docker images, libpq.
@@ -346,7 +347,11 @@ pub fn dev_command(own: &str, worktree: &Path) -> Option<String> {
     if has("mix.exs") && std::fs::read_to_string(worktree.join("mix.exs")).is_ok_and(|mix| mix.contains(":phoenix")) {
         return Some("PORT=$PORT mix phx.server".into());
     }
-    if let Some(scripts) = std::fs::read_to_string(worktree.join("package.json")).ok().and_then(|package| serde_json::from_str::<serde_json::Value>(&package).ok()).map(|package| package["scripts"].clone()) {
+    if let Some(scripts) = std::fs::read_to_string(worktree.join("package.json"))
+        .ok()
+        .and_then(|package| serde_json::from_str::<serde_json::Value>(&package).ok())
+        .map(|package| package["scripts"].clone())
+    {
         if scripts["dev"].is_string() {
             return Some("PORT=$PORT npm run dev -- --host 127.0.0.1 --port $PORT".into());
         }

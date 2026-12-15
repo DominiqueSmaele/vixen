@@ -233,8 +233,7 @@ fn line(mail: &MailSummary) -> String {
 fn mail_list(hub: &Hub, agent: &str, input: &Value) -> String {
     let user = if input["all"].as_bool().unwrap_or(false) { None } else { mail_user(hub, agent) };
     let limit = input["limit"].as_u64().map(|limit| limit as usize).unwrap_or(MAIL_LIST_LIMIT).clamp(1, 200);
-    let found: Vec<MailSummary> =
-        hub.mail.list().into_iter().filter(|mail| matches(mail, input["to"].as_str(), input["subject"].as_str(), user.as_deref())).take(limit).collect();
+    let found: Vec<MailSummary> = hub.mail.list().into_iter().filter(|mail| matches(mail, input["to"].as_str(), input["subject"].as_str(), user.as_deref())).take(limit).collect();
     if found.is_empty() {
         return if user.is_some() { "No caught mail from this worktree's app. Set all to see other apps' mail.".into() } else { "No caught mail.".into() };
     }
@@ -310,7 +309,9 @@ async fn mail_wait(hub: &Hub, agent: &str, input: &Value) -> Result<String, Stri
     };
     match tokio::time::timeout(Duration::from_secs(timeout), wait).await {
         Ok(Some(mail)) => mail_read(hub, &mail.id),
-        _ => Err(format!("No matching mail arrived within {timeout} seconds.{}", if user.is_some() { " Only mail from this worktree's app counts unless all is set." } else { "" })),
+        _ => {
+            Err(format!("No matching mail arrived within {timeout} seconds.{}", if user.is_some() { " Only mail from this worktree's app counts unless all is set." } else { "" }))
+        }
     }
 }
 

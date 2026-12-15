@@ -1,8 +1,8 @@
 mod agents;
 mod config;
+mod engine;
 mod hub;
 mod mail;
-mod engine;
 mod providers;
 mod secrets;
 mod services;
@@ -12,8 +12,8 @@ mod smtp;
 use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
 use config::{Config, Preferences};
 use mail::{MailDetail, MailStore, MailSummary};
-use serde::Serialize;
 use providers::Provider;
+use serde::Serialize;
 use serde_json::Value;
 use services::{ServiceManager, ServiceView};
 use std::collections::HashMap;
@@ -55,9 +55,7 @@ fn preferences(app: &AppHandle) -> Preferences {
 }
 
 fn window_is_in_front(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .map(|window| window.is_focused().unwrap_or(false) && window.is_visible().unwrap_or(false))
-        .unwrap_or(false)
+    app.get_webview_window("main").map(|window| window.is_focused().unwrap_or(false) && window.is_visible().unwrap_or(false)).unwrap_or(false)
 }
 
 fn notify(app: &AppHandle, title: &str, body: &str) {
@@ -103,12 +101,7 @@ fn mark_all_read(app: AppHandle, store: State<Arc<MailStore>>) {
 
 #[tauri::command]
 fn open_attachment(app: AppHandle, store: State<Arc<MailStore>>, id: String, index: usize) -> Result<(), String> {
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("attachments")
-        .join(&id);
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("attachments").join(&id);
     let path = store.export_attachment(&id, index, &dir)?;
     open_with_system(&[path.display().to_string()])
 }
@@ -250,9 +243,7 @@ fn list_projects(manager: State<Arc<AgentManager>>) -> Vec<Project> {
 #[tauri::command]
 async fn choose_project_folder() -> Result<Option<String>, String> {
     let output = tokio::task::spawn_blocking(|| {
-        std::process::Command::new("osascript")
-            .args(["-e", "POSIX path of (choose folder with prompt \"Choose a project (a git repository)\")"])
-            .output()
+        std::process::Command::new("osascript").args(["-e", "POSIX path of (choose folder with prompt \"Choose a project (a git repository)\")"]).output()
     })
     .await
     .map_err(|e| e.to_string())?
@@ -528,7 +519,12 @@ struct SearchService {
 fn search_services(state: &AppState) -> Vec<SearchService> {
     engine::SEARCH_SERVICES
         .iter()
-        .map(|(id, name, key_url)| SearchService { id, name, key_url, key_hint: state.key_of(&config::search_account(id)).map(|key| providers::key_hint(&key)).unwrap_or_default() })
+        .map(|(id, name, key_url)| SearchService {
+            id,
+            name,
+            key_url,
+            key_hint: state.key_of(&config::search_account(id)).map(|key| providers::key_hint(&key)).unwrap_or_default(),
+        })
         .collect()
 }
 
@@ -718,11 +714,7 @@ fn open_url(url: String) -> Result<(), String> {
 }
 
 fn open_with_system(args: &[String]) -> Result<(), String> {
-    std::process::Command::new("open")
-        .args(args)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    std::process::Command::new("open").args(args).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Dock badge: unread mail plus agents that need you. Menu bar: the agent count next to the icon.
@@ -817,10 +809,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let mail = MenuItem::with_id(app, "mail", "Mail", true, None::<&str>)?;
     let services = MenuItem::with_id(app, "services", "Services", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Vixen", true, Some("CmdOrCtrl+Q"))?;
-    let menu = Menu::with_items(
-        app,
-        &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &services, &PredefinedMenuItem::separator(app)?, &quit],
-    )?;
+    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &services, &PredefinedMenuItem::separator(app)?, &quit])?;
 
     TrayIconBuilder::with_id("main")
         .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
@@ -850,26 +839,18 @@ fn main() {
             let smtp_port = config.lock().unwrap().smtp_port;
 
             app.manage(Arc::new(MailStore::open(data_dir.join("mails"))));
-            app.manage(MailServer {
-                status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }),
-                task: Mutex::new(None),
-            });
+            app.manage(MailServer { status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }), task: Mutex::new(None) });
             let manager = ServiceManager::new(app.handle().clone(), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
             app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()) });
 
             let home = app.path().home_dir()?;
-            let agents = AgentManager::new(
-                Arc::new(TauriHost { app: app.handle().clone() }),
-                data_dir.clone(),
-                home.join(".vixen").join("worktrees"),
-                move || {
-                    let env = agents::shell_env::login_environment();
-                    let fallback = home.join(".local").join("bin").join("claude");
-                    let claude = agents::shell_env::find_executable("claude", &env, &[fallback.clone()]).unwrap_or(fallback);
-                    Launch { claude, env }
-                },
-            );
+            let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), home.join(".vixen").join("worktrees"), move || {
+                let env = agents::shell_env::login_environment();
+                let fallback = home.join(".local").join("bin").join("claude");
+                let claude = agents::shell_env::find_executable("claude", &env, &[fallback.clone()]).unwrap_or(fallback);
+                Launch { claude, env }
+            });
             // Copy first: apply_preferences locks the config itself.
             let preferences = config.lock().unwrap().preferences.clone();
             apply_preferences(app.handle(), &agents, &preferences);

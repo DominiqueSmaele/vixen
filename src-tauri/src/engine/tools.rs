@@ -19,10 +19,8 @@ const WEB_TIMEOUT: Duration = Duration::from_secs(30);
 const SEARCH_RESULTS: usize = 8;
 
 /// The web search services agents can use, with where to get a key.
-pub const SEARCH_SERVICES: &[(&str, &str, &str)] = &[
-    ("brave", "Brave Search", "https://api-dashboard.search.brave.com/app/keys"),
-    ("tavily", "Tavily", "https://app.tavily.com/home"),
-];
+pub const SEARCH_SERVICES: &[(&str, &str, &str)] =
+    &[("brave", "Brave Search", "https://api-dashboard.search.brave.com/app/keys"), ("tavily", "Tavily", "https://app.tavily.com/home")];
 
 /// The search service picked on the Settings page, and its key.
 #[derive(Clone, PartialEq)]
@@ -50,11 +48,7 @@ pub struct Toolbox {
 
 impl Toolbox {
     pub fn new(root: PathBuf, env: Vec<(String, String)>, search: Option<Search>) -> Self {
-        let web = reqwest::Client::builder()
-            .timeout(WEB_TIMEOUT)
-            .user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"), " (coding agent)"))
-            .build()
-            .unwrap_or_default();
+        let web = reqwest::Client::builder().timeout(WEB_TIMEOUT).user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"), " (coding agent)")).build().unwrap_or_default();
         Self { root, env, search, web, extras: None }
     }
 
@@ -160,7 +154,8 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "WebFetch",
-        description: "Fetch a web page or file over http(s) and return it as plain text: documentation, an issue, an API reference. Only for public pages or the user's local sites.",
+        description:
+            "Fetch a web page or file over http(s) and return it as plain text: documentation, an issue, an API reference. Only for public pages or the user's local sites.",
         schema: || {
             json!({"type": "object", "properties": {
                 "url": {"type": "string", "description": "The full URL, starting with https:// or http://."}
@@ -230,11 +225,54 @@ pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
 pub fn is_risky(command: &str) -> bool {
     let text = format!(" {} ", command.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
     const PATTERNS: &[&str] = &[
-        " rm -r", " rm -f", " rm -rf", " rm -fr", " rmdir ", " sudo ", " su ", " doas ", " git push", " git reset --hard", " git clean",
-        " git checkout -- ", " git branch -d", " git branch -D", " git rebase", " git commit --amend", " --force", " chmod -r", " chown ",
-        " mkfs", " dd ", " shutdown", " reboot", " kill ", " killall ", " pkill ", " ssh ", " scp ", " rsync ", " npm publish", " cargo publish",
-        " drop database", " drop table", " truncate table", ":(){", " > /dev/", " | sh", " | bash", " | zsh", "| sh ", "| bash ", " curl ", " wget ",
-        " eval ", " launchctl ", " defaults write", " security ", " osascript",
+        " rm -r",
+        " rm -f",
+        " rm -rf",
+        " rm -fr",
+        " rmdir ",
+        " sudo ",
+        " su ",
+        " doas ",
+        " git push",
+        " git reset --hard",
+        " git clean",
+        " git checkout -- ",
+        " git branch -d",
+        " git branch -D",
+        " git rebase",
+        " git commit --amend",
+        " --force",
+        " chmod -r",
+        " chown ",
+        " mkfs",
+        " dd ",
+        " shutdown",
+        " reboot",
+        " kill ",
+        " killall ",
+        " pkill ",
+        " ssh ",
+        " scp ",
+        " rsync ",
+        " npm publish",
+        " cargo publish",
+        " drop database",
+        " drop table",
+        " truncate table",
+        ":(){",
+        " > /dev/",
+        " | sh",
+        " | bash",
+        " | zsh",
+        "| sh ",
+        "| bash ",
+        " curl ",
+        " wget ",
+        " eval ",
+        " launchctl ",
+        " defaults write",
+        " security ",
+        " osascript",
     ];
     PATTERNS.iter().any(|pattern| text.contains(&pattern.to_lowercase())) || text.contains(" ~/") || text.contains(" /etc/")
 }
@@ -410,12 +448,8 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 }
 
 async fn glob(root: &Path, pattern: &str) -> Result<String, String> {
-    let output = tokio::process::Command::new("git")
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
-        .current_dir(root)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    let output =
+        tokio::process::Command::new("git").args(["ls-files", "--cached", "--others", "--exclude-standard"]).current_dir(root).output().await.map_err(|e| e.to_string())?;
     let listing = String::from_utf8_lossy(&output.stdout);
     let found: Vec<&str> = listing.lines().filter(|path| glob_match(pattern, path)).collect();
     if found.is_empty() {
@@ -619,7 +653,8 @@ pub fn html_to_text(html: &str) -> String {
                         out.push_str(&format!(" ({href})"));
                     }
                 }
-                "br" | "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "section" | "article" | "header" | "footer" | "table" | "ul" | "ol" | "blockquote" | "hr" => {
+                "br" | "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "section" | "article" | "header" | "footer" | "table" | "ul" | "ol"
+                | "blockquote" | "hr" => {
                     out.push('\n');
                     if name == "li" && !closing {
                         out.push_str("- ");

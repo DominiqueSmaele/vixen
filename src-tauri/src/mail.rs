@@ -63,11 +63,7 @@ impl MailStore {
             .collect();
         mails.sort_by(|a, b| b.received_at.cmp(&a.received_at));
 
-        Self {
-            dir,
-            mails: Mutex::new(mails),
-            counter: AtomicU64::new(0),
-        }
+        Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0) }
     }
 
     pub fn list(&self) -> Vec<MailSummary> {
@@ -81,42 +77,19 @@ impl MailStore {
     /// Store one message received over SMTP and return its summary.
     pub fn add(&self, raw: Vec<u8>, envelope_to: Vec<String>, smtp_user: Option<String>) -> std::io::Result<MailSummary> {
         let now = chrono::Local::now();
-        let id = format!(
-            "{}-{}",
-            now.timestamp_millis(),
-            self.counter.fetch_add(1, Ordering::Relaxed)
-        );
+        let id = format!("{}-{}", now.timestamp_millis(), self.counter.fetch_add(1, Ordering::Relaxed));
 
         let parsed = MessageParser::new().parse(&raw);
         let summary = MailSummary {
             id: id.clone(),
-            from: parsed
-                .as_ref()
-                .and_then(|message| message.from())
-                .map(|list| first_address(&list))
-                .unwrap_or_default(),
-            to: parsed
-                .as_ref()
-                .and_then(|message| message.to())
-                .map(|list| addresses(&list))
-                .filter(|list| !list.is_empty())
-                .unwrap_or_else(|| envelope_to.clone()),
+            from: parsed.as_ref().and_then(|message| message.from()).map(|list| first_address(&list)).unwrap_or_default(),
+            to: parsed.as_ref().and_then(|message| message.to()).map(|list| addresses(&list)).filter(|list| !list.is_empty()).unwrap_or_else(|| envelope_to.clone()),
             envelope_to,
-            subject: parsed
-                .as_ref()
-                .and_then(|message| message.subject())
-                .unwrap_or("(no subject)")
-                .to_string(),
-            preview: parsed
-                .as_ref()
-                .and_then(|message| message.body_preview(160))
-                .map(|preview| collapse_whitespace(&preview))
-                .unwrap_or_default(),
+            subject: parsed.as_ref().and_then(|message| message.subject()).unwrap_or("(no subject)").to_string(),
+            preview: parsed.as_ref().and_then(|message| message.body_preview(160)).map(|preview| collapse_whitespace(&preview)).unwrap_or_default(),
             received_at: now.to_rfc3339(),
             size: raw.len(),
-            has_attachments: parsed
-                .as_ref()
-                .is_some_and(|message| message.attachments().len() > 0),
+            has_attachments: parsed.as_ref().is_some_and(|message| message.attachments().len() > 0),
             read: false,
             smtp_user,
         };
@@ -142,33 +115,19 @@ impl MailStore {
     fn parse(&self, summary: MailSummary) -> Result<MailDetail, String> {
         let id = summary.id.clone();
         let raw = self.raw(&id)?;
-        let message = MessageParser::new()
-            .parse(&raw)
-            .ok_or("This mail could not be parsed")?;
+        let message = MessageParser::new().parse(&raw).ok_or("This mail could not be parsed")?;
 
         Ok(MailDetail {
             cc: message.cc().map(|list| addresses(&list)).unwrap_or_default(),
             html: message.body_html(0).map(|html| inline_cid_images(&message, &html)),
             text: message.body_text(0).map(|text| text.into_owned()),
-            headers: message
-                .headers()
-                .iter()
-                .map(|header| {
-                    (
-                        header.raw_name().to_string(),
-                        collapse_whitespace(&String::from_utf8_lossy(header.raw_value())),
-                    )
-                })
-                .collect(),
+            headers: message.headers().iter().map(|header| (header.raw_name().to_string(), collapse_whitespace(&String::from_utf8_lossy(header.raw_value())))).collect(),
             attachments: message
                 .attachments()
                 .enumerate()
                 .map(|(index, part)| Attachment {
                     index,
-                    name: part
-                        .attachment_name()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("attachment-{}", index + 1)),
+                    name: part.attachment_name().map(str::to_string).unwrap_or_else(|| format!("attachment-{}", index + 1)),
                     content_type: part
                         .content_type()
                         .map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream")))
@@ -184,18 +143,10 @@ impl MailStore {
     /// Write an attachment to `target_dir` and return the file's path.
     pub fn export_attachment(&self, id: &str, index: usize, target_dir: &Path) -> Result<PathBuf, String> {
         let raw = self.raw(id)?;
-        let message = MessageParser::new()
-            .parse(&raw)
-            .ok_or("This mail could not be parsed")?;
-        let part = message
-            .attachments()
-            .nth(index)
-            .ok_or("Attachment not found")?;
+        let message = MessageParser::new().parse(&raw).ok_or("This mail could not be parsed")?;
+        let part = message.attachments().nth(index).ok_or("Attachment not found")?;
 
-        let name = part
-            .attachment_name()
-            .map(sanitize_file_name)
-            .unwrap_or_else(|| format!("attachment-{}", index + 1));
+        let name = part.attachment_name().map(sanitize_file_name).unwrap_or_else(|| format!("attachment-{}", index + 1));
         let path = unique_path(target_dir, &name);
 
         std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
@@ -227,10 +178,7 @@ impl MailStore {
 
     fn mark_read(&self, id: &str) -> Result<MailSummary, String> {
         let mut mails = self.mails.lock().unwrap();
-        let mail = mails
-            .iter_mut()
-            .find(|mail| mail.id == id)
-            .ok_or("Mail not found")?;
+        let mail = mails.iter_mut().find(|mail| mail.id == id).ok_or("Mail not found")?;
 
         if !mail.read {
             mail.read = true;
@@ -268,15 +216,11 @@ fn format_mailbox(name: Option<&str>, address: Option<&str>) -> String {
 }
 
 fn first_address(list: &AddressList) -> String {
-    list.first()
-        .map(|mailbox| format_mailbox(mailbox.name(), mailbox.address()))
-        .unwrap_or_default()
+    list.first().map(|mailbox| format_mailbox(mailbox.name(), mailbox.address())).unwrap_or_default()
 }
 
 fn addresses(list: &AddressList) -> Vec<String> {
-    list.mailboxes()
-        .map(|mailbox| format_mailbox(mailbox.name(), mailbox.address()))
-        .collect()
+    list.mailboxes().map(|mailbox| format_mailbox(mailbox.name(), mailbox.address())).collect()
 }
 
 /// Inline images reference their part as `cid:…`; swap those for data URIs so
@@ -288,16 +232,10 @@ fn inline_cid_images(message: &Message, html: &str) -> String {
         let Some(content_id) = part.content_id() else {
             continue;
         };
-        let content_type = part
-            .content_type()
-            .map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream")))
-            .unwrap_or_else(|| "application/octet-stream".into());
+        let content_type = part.content_type().map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream"))).unwrap_or_else(|| "application/octet-stream".into());
         let data = base64::engine::general_purpose::STANDARD.encode(part.decoded());
 
-        html = html.replace(
-            &format!("cid:{content_id}"),
-            &format!("data:{content_type};base64,{data}"),
-        );
+        html = html.replace(&format!("cid:{content_id}"), &format!("data:{content_type};base64,{data}"));
     }
 
     html
@@ -308,10 +246,7 @@ fn collapse_whitespace(value: &str) -> String {
 }
 
 fn sanitize_file_name(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c })
-        .collect();
+    let cleaned: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect();
     let trimmed = cleaned.trim_start_matches('.').trim();
 
     if trimmed.is_empty() {

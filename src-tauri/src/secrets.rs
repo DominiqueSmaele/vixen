@@ -20,19 +20,9 @@ fn check_account(account: &str) -> Result<(), String> {
 pub fn set(account: &str, secret: &str) -> Result<(), String> {
     check_account(account)?;
     crate::providers::validate_key(secret)?;
-    let mut child = Command::new(SECURITY)
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Couldn't open the Keychain: {e}"))?;
-    child
-        .stdin
-        .take()
-        .ok_or("No stdin")?
-        .write_all(format!("add-generic-password -U -a {account} -s {SERVICE} -l Vixen -w {secret}\n").as_bytes())
-        .map_err(|e| e.to_string())?;
+    let mut child =
+        Command::new(SECURITY).arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Couldn't open the Keychain: {e}"))?;
+    child.stdin.take().ok_or("No stdin")?.write_all(format!("add-generic-password -U -a {account} -s {SERVICE} -l Vixen -w {secret}\n").as_bytes()).map_err(|e| e.to_string())?;
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     // `security -i` exits 0 even when a command fails: read the key back to be sure.
     if get(account).as_deref() == Some(secret) {

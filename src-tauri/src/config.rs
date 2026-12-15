@@ -33,16 +33,13 @@ fn default_smtp_port() -> u16 {
 
 impl Config {
     pub fn load(path: &Path) -> Self {
-        let mut config = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|json| serde_json::from_str::<Config>(&json).ok())
-            .unwrap_or(Config {
-                smtp_port: DEFAULT_SMTP_PORT,
-                services: HashMap::new(),
-                preferences: Preferences::default(),
-                providers: vec![Provider::claude_code()],
-                path: PathBuf::new(),
-            });
+        let mut config = std::fs::read_to_string(path).ok().and_then(|json| serde_json::from_str::<Config>(&json).ok()).unwrap_or(Config {
+            smtp_port: DEFAULT_SMTP_PORT,
+            services: HashMap::new(),
+            preferences: Preferences::default(),
+            providers: vec![Provider::claude_code()],
+            path: PathBuf::new(),
+        });
         config.path = path.to_path_buf();
         config.providers.retain(|provider| providers::kind(&provider.kind).is_some());
         // Claude Code is always there, and always first.
@@ -64,10 +61,7 @@ impl Config {
     }
 
     pub fn service(&self, id: &str, default_port: u16) -> ServiceConfig {
-        self.services.get(id).cloned().unwrap_or(ServiceConfig {
-            port: default_port,
-            autostart: false,
-        })
+        self.services.get(id).cloned().unwrap_or(ServiceConfig { port: default_port, autostart: false })
     }
 }
 
@@ -106,9 +100,7 @@ pub fn is_fun_sound(name: &str) -> bool {
 }
 
 /// The macOS system sounds; an empty sound means silence.
-pub const SOUNDS: &[&str] = &[
-    "", "Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink",
-];
+pub const SOUNDS: &[&str] = &["", "Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink"];
 
 /// The choices on the Settings page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -145,19 +145,13 @@ pub async fn run_script(script: &str, worktree: &Path, env: &[(String, String)])
 /// `cp -c` makes an APFS clone: instant and taking no extra disk space until a file changes.
 fn clone_folder(source: &Path, target: &Path) -> Result<(), String> {
     let attempt = |flags: &str| {
-        Command::new("/bin/cp")
-            .arg(flags)
-            .arg(source)
-            .arg(target)
-            .output()
-            .map_err(|e| e.to_string())
-            .and_then(|output| {
-                if output.status.success() {
-                    Ok(())
-                } else {
-                    Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-                }
-            })
+        Command::new("/bin/cp").arg(flags).arg(source).arg(target).output().map_err(|e| e.to_string()).and_then(|output| {
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+            }
+        })
     };
 
     attempt("-Rc").or_else(|_| {

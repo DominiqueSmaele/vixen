@@ -24,7 +24,13 @@ impl Services for FakeServices {
         }]
     }
     fn start<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move { if id == "mysql" { Ok(()) } else { Err(format!("Unknown service “{id}”")) } })
+        Box::pin(async move {
+            if id == "mysql" {
+                Ok(())
+            } else {
+                Err(format!("Unknown service “{id}”"))
+            }
+        })
     }
     fn stop(&self, _id: &str) -> Result<(), String> {
         Ok(())
@@ -47,14 +53,7 @@ async fn started(name: &str) -> (Arc<Hub>, u16, reqwest::Client) {
 }
 
 async fn rpc(client: &reqwest::Client, port: u16, token: &str, body: Value) -> (u16, Value) {
-    let response = client
-        .post(format!("http://127.0.0.1:{port}/mcp"))
-        .bearer_auth(token)
-        .header("accept", "application/json, text/event-stream")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
+    let response = client.post(format!("http://127.0.0.1:{port}/mcp")).bearer_auth(token).header("accept", "application/json, text/event-stream").json(&body).send().await.unwrap();
     let status = response.status().as_u16();
     (status, response.json().await.unwrap_or(Value::Null))
 }
@@ -82,7 +81,8 @@ async fn speaks_mcp_to_an_agent_with_its_token() {
     assert_eq!(called["result"]["isError"], false);
     assert!(called["result"]["content"][0]["text"].as_str().unwrap().contains("MySQL (mysql): running, port 3306, mysql://root@127.0.0.1:3306"));
 
-    let (_, unknown) = rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "service_start", "arguments": {"service": "oracle"}}})).await;
+    let (_, unknown) =
+        rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "service_start", "arguments": {"service": "oracle"}}})).await;
     assert_eq!(unknown["result"]["isError"], true);
 
     let (_, missing) = rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list"})).await;
@@ -104,7 +104,9 @@ async fn refuses_strangers_and_browsers() {
 #[tokio::test]
 async fn agents_read_and_wait_for_the_mail_their_app_sends() {
     let (hub, _port, _client) = started("mail").await;
-    let raw = |subject: &str| format!("From: Shop <shop@example.com>\r\nTo: ann@example.com\r\nSubject: {subject}\r\nContent-Type: text/html\r\n\r\n<p>Hi Ann</p><a href=\"http://127.0.0.1:8101/reset?token=abc&amp;email=ann\">Reset</a>").into_bytes();
+    let raw = |subject: &str| {
+        format!("From: Shop <shop@example.com>\r\nTo: ann@example.com\r\nSubject: {subject}\r\nContent-Type: text/html\r\n\r\n<p>Hi Ann</p><a href=\"http://127.0.0.1:8101/reset?token=abc&amp;email=ann\">Reset</a>").into_bytes()
+    };
     hub.mail.add(raw("Someone else's"), vec!["ann@example.com".into()], Some("agent-other".into())).unwrap();
 
     // Without an agent manager there is no "own" mail, so every mail counts.

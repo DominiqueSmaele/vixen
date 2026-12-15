@@ -35,15 +35,7 @@ impl AgentManager {
         if agent.parent_id.as_deref() != Some(parent) {
             return Err(format!("Agent {id} isn't one you started."));
         }
-        Ok(ChildView {
-            last_message: self.last_message(id),
-            id: agent.id,
-            title: agent.title,
-            role: agent.role,
-            branch: agent.branch,
-            status: agent.status,
-            error: agent.error,
-        })
+        Ok(ChildView { last_message: self.last_message(id), id: agent.id, title: agent.title, role: agent.role, branch: agent.branch, status: agent.status, error: agent.error })
     }
 
     /// The agent's last message, which after a finished turn is its report.
@@ -89,7 +81,14 @@ impl AgentManager {
         if lead.base_commit.is_empty() {
             return Err("Your worktree isn't set up yet.".into());
         }
-        let picks = Picks { choice: lead.choice.clone(), effort: lead.effort.clone(), permission_mode: lead.permission_mode.clone(), base_branch: Some(lead.branch.clone()), lead: false, after: None };
+        let picks = Picks {
+            choice: lead.choice.clone(),
+            effort: lead.effort.clone(),
+            permission_mode: lead.permission_mode.clone(),
+            base_branch: Some(lead.branch.clone()),
+            lead: false,
+            after: None,
+        };
         let role = if reviewer { Role::Reviewer } else { Role::Worker };
         self.create_agent(&lead.project_id, task, picks, Some(&lead), role, true)
     }
@@ -202,7 +201,9 @@ impl AgentManager {
             git::commit_all(&from, &message)?;
             if let Err(error) = git::run(&into, &["merge", "--no-edit", &branch]) {
                 let _ = git::run(&into, &["merge", "--abort"]);
-                return Err(format!("Its branch conflicts with yours, so nothing was merged. Ask it to merge your branch into its own and resolve the conflicts, then try again.\n\n{error}"));
+                return Err(format!(
+                    "Its branch conflicts with yours, so nothing was merged. Ask it to merge your branch into its own and resolve the conflicts, then try again.\n\n{error}"
+                ));
             }
             git::remove_worktree(&repo, &from, &branch)
         })

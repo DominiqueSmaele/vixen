@@ -63,10 +63,19 @@ pub struct ToolOutput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Item {
-    User { text: String },
+    User {
+        text: String,
+    },
     /// `raw` is the message in `api`'s own format, replayed unchanged to that API.
-    Assistant { api: Api, raw: Value, text: String, calls: Vec<Call> },
-    Results { outputs: Vec<ToolOutput> },
+    Assistant {
+        api: Api,
+        raw: Value,
+        text: String,
+        calls: Vec<Call>,
+    },
+    Results {
+        outputs: Vec<ToolOutput>,
+    },
 }
 
 /// What the agent manager sends a running agent.
@@ -530,10 +539,7 @@ impl Engine {
         self.history.clear();
         self.record(Item::User { text: format!("{SUMMARY_HEADER}\n\n{}", reply.text.trim()) });
         self.last_input = 0;
-        (self.emit)(Event::Notice {
-            text: "The conversation got long, so it was summarized to fit the model. The agent carries on from the summary.".into(),
-            is_error: false,
-        });
+        (self.emit)(Event::Notice { text: "The conversation got long, so it was summarized to fit the model. The agent carries on from the summary.".into(), is_error: false });
         Ok(())
     }
 
@@ -573,7 +579,8 @@ impl Engine {
         let work = join_all(calls.iter().map(|call| Box::pin(self.subtask(call))).collect());
         let finished = until_interrupted(work, inbox, queued).await;
         let stopped = finished.is_none();
-        let results = finished.unwrap_or_else(|| calls.iter().map(|_| (tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true }, Tokens::default(), 0.0)).collect());
+        let results = finished
+            .unwrap_or_else(|| calls.iter().map(|_| (tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true }, Tokens::default(), 0.0)).collect());
         let mut outputs = Vec::new();
         for (call, (outcome, tokens, cost)) in calls.iter().zip(results) {
             self.spent += tokens;
@@ -671,13 +678,7 @@ impl Engine {
     }
 
     fn end(&self, started: Instant, is_error: bool) {
-        (self.emit)(Event::TurnEnded {
-            is_error,
-            cost_usd: self.cost_usd,
-            tokens: self.spent,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary: String::new(),
-        });
+        (self.emit)(Event::TurnEnded { is_error, cost_usd: self.cost_usd, tokens: self.spent, duration_ms: started.elapsed().as_millis() as u64, summary: String::new() });
     }
 
     /// Add a request's tokens and cost to the turn's.
@@ -711,7 +712,8 @@ fn task_spec() -> tools::Spec {
 
 const TASK_SYSTEM: &str = "You are a research subagent for a coding agent. Answer the question you're given by reading and searching the project (and the web, when that tool is offered). You can't change anything. Be thorough but quick: search broadly, then read what matters. Answer with the facts found: file paths with line numbers, names, short code excerpts where they help. No preamble.";
 
-const SUMMARY_SYSTEM: &str = "You summarize coding sessions so another instance of a coding agent can continue the work without the original conversation. Be precise and complete; never invent anything.";
+const SUMMARY_SYSTEM: &str =
+    "You summarize coding sessions so another instance of a coding agent can continue the work without the original conversation. Be precise and complete; never invent anything.";
 
 const SUMMARY_REQUEST: &str = "The coding session below has grown too long for the model's context window. Write a summary the agent will continue from. Include:\n\
 1. The user's requests, quoting the most recent one word for word.\n\
@@ -721,7 +723,8 @@ const SUMMARY_REQUEST: &str = "The coding session below has grown too long for t
 5. What is left to do, in order.\n\
 Write it as notes to yourself. Don't call any tools.";
 
-const SUMMARY_HEADER: &str = "This conversation was summarized because it grew too long for the model. Continue the work from this summary; re-read files when you need their exact contents.";
+const SUMMARY_HEADER: &str =
+    "This conversation was summarized because it grew too long for the model. Continue the work from this summary; re-read files when you need their exact contents.";
 
 /// The conversation as plain text for summarizing: long outputs clipped, and the middle
 /// left out when even that is too long (the first request and the latest steps stay).
@@ -889,7 +892,12 @@ mod tests {
     fn history_round_trips_through_json() {
         let history = vec![
             Item::User { text: "hi".into() },
-            Item::Assistant { api: Api::Google, raw: serde_json::json!({"parts": []}), text: "yo".into(), calls: vec![Call { id: "1".into(), name: "Read".into(), input: serde_json::json!({}) }] },
+            Item::Assistant {
+                api: Api::Google,
+                raw: serde_json::json!({"parts": []}),
+                text: "yo".into(),
+                calls: vec![Call { id: "1".into(), name: "Read".into(), input: serde_json::json!({}) }],
+            },
             Item::Results { outputs: vec![ToolOutput { id: "1".into(), name: "Read".into(), output: "x".into(), is_error: false }] },
         ];
         let json = serde_json::to_string(&history).unwrap();
@@ -918,7 +926,12 @@ mod tests {
     fn condensing_keeps_the_task_and_the_latest_steps() {
         let mut history = vec![Item::User { text: "Build the importer".into() }];
         for i in 0..400 {
-            history.push(Item::Assistant { api: Api::OpenAi, raw: Value::Null, text: format!("Step {i}"), calls: vec![Call { id: i.to_string(), name: "Read".into(), input: serde_json::json!({"file_path": "a.rs"}) }] });
+            history.push(Item::Assistant {
+                api: Api::OpenAi,
+                raw: Value::Null,
+                text: format!("Step {i}"),
+                calls: vec![Call { id: i.to_string(), name: "Read".into(), input: serde_json::json!({"file_path": "a.rs"}) }],
+            });
             history.push(Item::Results { outputs: vec![ToolOutput { id: i.to_string(), name: "Read".into(), output: "x".repeat(5_000), is_error: false }] });
         }
         let text = condense(&history);

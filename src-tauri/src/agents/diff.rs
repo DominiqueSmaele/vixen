@@ -51,15 +51,7 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let path = rest.rsplit_once(" b/").map(|(_, path)| path).unwrap_or(rest).to_string();
-            files.push(FileDiff {
-                path,
-                old_path: None,
-                status: FileStatus::Modified,
-                binary: false,
-                additions: 0,
-                deletions: 0,
-                hunks: Vec::new(),
-            });
+            files.push(FileDiff { path, old_path: None, status: FileStatus::Modified, binary: false, additions: 0, deletions: 0, hunks: Vec::new() });
             continue;
         }
         let Some(file) = files.last_mut() else { continue };
@@ -119,9 +111,7 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
 /// "@@ -12,7 +12,9 @@ fn x" → (12, 12)
 fn hunk_starts(header: &str) -> (u32, u32) {
     let mut parts = header.split_whitespace().skip(1);
-    let start = |part: Option<&str>| {
-        part.and_then(|part| part[1..].split(',').next()?.parse().ok()).unwrap_or(1)
-    };
+    let start = |part: Option<&str>| part.and_then(|part| part[1..].split(',').next()?.parse().ok()).unwrap_or(1);
     let old = start(parts.next());
     let new = start(parts.next());
     (old, new)

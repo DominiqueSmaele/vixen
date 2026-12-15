@@ -337,9 +337,9 @@ impl Assembler {
                 }
                 // Text arrives in pieces; join a piece to the text before it, unless a
                 // signature already closed that part.
-                if let Some(last) = parts.last_mut().filter(|last| {
-                    last["text"].is_string() && last["thought"].as_bool().unwrap_or(false) == thought && last.get("thoughtSignature").is_none()
-                }) {
+                if let Some(last) =
+                    parts.last_mut().filter(|last| last["text"].is_string() && last["thought"].as_bool().unwrap_or(false) == thought && last.get("thoughtSignature").is_none())
+                {
                     append(last, "text", text);
                     if let Some(signature) = part.get("thoughtSignature") {
                         last["thoughtSignature"] = signature.clone();

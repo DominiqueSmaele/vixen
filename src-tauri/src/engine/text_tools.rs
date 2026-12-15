@@ -184,11 +184,18 @@ mod tests {
     fn writes_the_conversation_as_text() {
         let history = vec![
             Item::User { text: "Fix it".into() },
-            Item::Assistant { api: Api::OpenAi, raw: json!({"role": "assistant"}), text: "Looking.".into(), calls: vec![Call { id: "call_1".into(), name: "Read".into(), input: json!({"file_path": "a"}) }] },
+            Item::Assistant {
+                api: Api::OpenAi,
+                raw: json!({"role": "assistant"}),
+                text: "Looking.".into(),
+                calls: vec![Call { id: "call_1".into(), name: "Read".into(), input: json!({"file_path": "a"}) }],
+            },
             Item::Results { outputs: vec![ToolOutput { id: "call_1".into(), name: "Read".into(), output: "no such file".into(), is_error: true }] },
         ];
         let text = as_text(&history);
-        assert!(matches!(&text[1], Item::Assistant { text, calls, raw, .. } if text == "Looking.\n\n<tool name=\"Read\">\n{\"file_path\":\"a\"}\n</tool>" && calls.is_empty() && raw.is_null()));
+        assert!(
+            matches!(&text[1], Item::Assistant { text, calls, raw, .. } if text == "Looking.\n\n<tool name=\"Read\">\n{\"file_path\":\"a\"}\n</tool>" && calls.is_empty() && raw.is_null())
+        );
         assert!(matches!(&text[2], Item::User { text } if text == "<result name=\"Read\" error=\"true\">\nno such file\n</result>"));
     }
 

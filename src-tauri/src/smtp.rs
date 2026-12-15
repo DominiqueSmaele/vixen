@@ -196,10 +196,7 @@ fn angle_address(argument: &str) -> String {
 
     match (start, end) {
         (Some(start), Some(end)) if start <= end => argument[start..end].to_string(),
-        _ => argument
-            .split_once(':')
-            .map(|(_, address)| address.trim().to_string())
-            .unwrap_or_default(),
+        _ => argument.split_once(':').map(|(_, address)| address.trim().to_string()).unwrap_or_default(),
     }
 }
 

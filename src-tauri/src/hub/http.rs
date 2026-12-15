@@ -123,7 +123,12 @@ async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Re
     let mut request = Request {
         method,
         path: percent_decode(path),
-        query: query.split('&').filter(|pair| !pair.is_empty()).map(|pair| pair.split_once('=').unwrap_or((pair, ""))).map(|(k, v)| (percent_decode(k), percent_decode(v))).collect(),
+        query: query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+            .map(|(k, v)| (percent_decode(k), percent_decode(v)))
+            .collect(),
         headers,
         body: Vec::new(),
     };

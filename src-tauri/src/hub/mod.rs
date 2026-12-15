@@ -163,7 +163,9 @@ impl Hub {
                 "instructions": "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app and its fellow agents."
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools::specs(self, agent).iter().map(|spec| json!({ "name": spec.name, "description": spec.description, "inputSchema": spec.schema })).collect::<Vec<_>>() })),
+            "tools/list" => Ok(
+                json!({ "tools": tools::specs(self, agent).iter().map(|spec| json!({ "name": spec.name, "description": spec.description, "inputSchema": spec.schema })).collect::<Vec<_>>() }),
+            ),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
                 let arguments = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };

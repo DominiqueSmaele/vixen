@@ -5,26 +5,26 @@
 pub mod diff;
 pub mod environment;
 pub mod git;
+mod queue;
 pub mod setup;
 pub mod shell_env;
-mod queue;
 pub mod stream;
 mod sync;
 pub mod team;
 
+use crate::engine::tools::{BoxFuture, Extras};
+use crate::engine::{self, Input};
+use crate::providers::Endpoint;
 use chrono::{DateTime, Local};
+use environment::{AgentEnv, Database};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use setup::ProjectSettings;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use crate::engine::tools::{BoxFuture, Extras};
-use crate::engine::{self, Input};
-use crate::providers::Endpoint;
-use environment::{AgentEnv, Database};
-use setup::ProjectSettings;
 use stream::{Entry, Event, Tokens, Transcript, Usage};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -366,10 +366,7 @@ impl AgentManager {
     /// Vixen quit come back idle: their conversation continues with `--resume`.
     pub fn new(host: Arc<dyn Host>, data_dir: PathBuf, worktree_root: PathBuf, launch: impl FnOnce() -> Launch + Send + 'static) -> Arc<Self> {
         let _ = std::fs::create_dir_all(data_dir.join("agents"));
-        let projects = std::fs::read_to_string(data_dir.join("projects.json"))
-            .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default();
+        let projects = std::fs::read_to_string(data_dir.join("projects.json")).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
 
         let mut agents = HashMap::new();
         for entry in std::fs::read_dir(data_dir.join("agents")).into_iter().flatten().flatten() {
@@ -384,10 +381,7 @@ impl AgentManager {
                 }
                 AgentStatus::Working | AgentStatus::NeedsYou => {
                     saved.agent.status = AgentStatus::Idle;
-                    saved.transcript.push(Entry::Notice {
-                        text: "Vixen was closed while this agent was working. Send a message to continue.".into(),
-                        is_error: false,
-                    });
+                    saved.transcript.push(Entry::Notice { text: "Vixen was closed while this agent was working. Send a message to continue.".into(), is_error: false });
                 }
                 AgentStatus::Idle | AgentStatus::Failed | AgentStatus::Queued => {}
             }
@@ -726,14 +720,15 @@ impl AgentManager {
     }
 
     pub fn answer_permission(&self, id: &str, request_id: &str, allow: bool) -> Result<(), String> {
-        let (index, input) = self.update(id, |saved| {
-            let decided = saved.transcript.decide(request_id, allow);
-            if decided.is_some() && saved.transcript.pending_permissions() == 0 {
-                saved.agent.status = AgentStatus::Working;
-            }
-            decided
-        })?
-        .ok_or("That request was already answered.")?;
+        let (index, input) = self
+            .update(id, |saved| {
+                let decided = saved.transcript.decide(request_id, allow);
+                if decided.is_some() && saved.transcript.pending_permissions() == 0 {
+                    saved.agent.status = AgentStatus::Working;
+                }
+                decided
+            })?
+            .ok_or("That request was already answered.")?;
 
         self.emit_entry(id, index);
         self.write(id, Input::Permission { request_id: request_id.to_string(), allow, input });
@@ -1001,8 +996,8 @@ impl AgentManager {
             return Ok(url);
         }
         let project = self.project(&project_id)?;
-        let command = environment::dev_command(&project.settings.dev_command, &worktree)
-            .ok_or("Vixen can't tell how to run this app. Set a dev command in the project's settings.")?;
+        let command =
+            environment::dev_command(&project.settings.dev_command, &worktree).ok_or("Vixen can't tell how to run this app. Set a dev command in the project's settings.")?;
         let variables = self.script_env(id)?;
 
         let mut child = Command::new("/bin/bash")
@@ -1020,7 +1015,13 @@ impl AgentManager {
         let pid = child.id().unwrap_or_default();
         let token = new_token();
         self.dev.lock().unwrap().insert(id.to_string(), DevServer { pid, token, logs: VecDeque::from([format!("$ {command}")]) });
-        for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)].into_iter().flatten() {
+        for stream in [
+            child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+            child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let manager = self.clone();
             let agent = id.to_string();
             tauri::async_runtime::spawn(async move {
@@ -1195,9 +1196,7 @@ impl AgentManager {
         (1..)
             .map(|n| if n == 1 { slug.to_string() } else { format!("{slug}-{n}") })
             .map(|name| (format!("{BRANCH_PREFIX}{name}"), folder.join(&name)))
-            .find(|(branch, worktree)| {
-                !taken.contains(branch) && !worktree.exists() && git::run(&project.path, &["rev-parse", "--verify", "--quiet", branch]).is_err()
-            })
+            .find(|(branch, worktree)| !taken.contains(branch) && !worktree.exists() && git::run(&project.path, &["rev-parse", "--verify", "--quiet", branch]).is_err())
             .expect("an unused branch name")
     }
 
@@ -1268,7 +1267,8 @@ impl AgentManager {
         });
         if env.port.is_none() {
             // Without a port of its own the app keeps its usual address.
-            let address_keys: Vec<String> = plan.changes.iter().filter(|(_, value)| value.starts_with("http://127.0.0.1:") || value.parse::<u16>().is_ok()).map(|(key, _)| key.clone()).collect();
+            let address_keys: Vec<String> =
+                plan.changes.iter().filter(|(_, value)| value.starts_with("http://127.0.0.1:") || value.parse::<u16>().is_ok()).map(|(key, _)| key.clone()).collect();
             plan.changes.retain(|(key, _)| !address_keys.contains(key));
         }
         if let Some(database) = plan.database.take() {
@@ -1312,9 +1312,8 @@ impl AgentManager {
             let run = setup::run_script(&script, worktree, &variables).await;
             self.handle_event(id, Event::ToolResult { tool_use_id: call, output: run.output, is_error: !run.ok });
             if !run.ok {
-                let index = self.update(id, |saved| {
-                    saved.transcript.push(Entry::Notice { text: format!("{name} failed. The agent starts anyway; it can look into it."), is_error: true })
-                })?;
+                let index = self
+                    .update(id, |saved| saved.transcript.push(Entry::Notice { text: format!("{name} failed. The agent starts anyway; it can look into it."), is_error: true }))?;
                 self.emit_entry(id, index);
             }
         }
@@ -1343,10 +1342,9 @@ impl AgentManager {
         let (endpoint, model, fell_back) = options.resolve(choice.as_ref());
         if fell_back {
             let index = self.update(id, |saved| {
-                saved.transcript.push(Entry::Notice {
-                    text: "The provider this agent was started on is gone or switched off, so it continues on your default model.".into(),
-                    is_error: false,
-                })
+                saved
+                    .transcript
+                    .push(Entry::Notice { text: "The provider this agent was started on is gone or switched off, so it continues on your default model.".into(), is_error: false })
             })?;
             self.emit_entry(id, index);
         }
@@ -1382,9 +1380,12 @@ impl AgentManager {
         }
 
         let mut command = Command::new(&launch.claude);
-        command
-            .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
-            .args(["--permission-mode", &permission_mode, "--permission-prompt-tool", "stdio"]);
+        command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]).args([
+            "--permission-mode",
+            &permission_mode,
+            "--permission-prompt-tool",
+            "stdio",
+        ]);
         if let Some(model) = &model {
             command.args(["--model", model]);
         }
@@ -1714,7 +1715,6 @@ fn data_dir_usage(data_dir: &Path) -> PathBuf {
     data_dir.join("usage.json")
 }
 
-
 fn system_prompt(worktree: &Path, branch: &str, base: &str, instructions: &str) -> String {
     let mut prompt = format!(
         "You are running inside Vixen, in a dedicated git worktree at {} on branch `{branch}`, branched from `{base}`. \
@@ -1736,7 +1736,11 @@ fn environment_prompt(env: &AgentEnv) -> String {
         lines.push(format!("- The app in this worktree runs at {url} (its dev server port is {}). Use that address, not the project's usual one.", env.port.unwrap_or_default()));
     }
     if let Some(database) = &env.database {
-        lines.push(format!("- It has its own {} database, `{}`, so migrations and tests can't disturb other agents or the main checkout. Feel free to migrate and seed it.", if database.connection == "pgsql" { "PostgreSQL" } else { "MySQL" }, database.name));
+        lines.push(format!(
+            "- It has its own {} database, `{}`, so migrations and tests can't disturb other agents or the main checkout. Feel free to migrate and seed it.",
+            if database.connection == "pgsql" { "PostgreSQL" } else { "MySQL" },
+            database.name
+        ));
     }
     if let Some(user) = &env.mail_user {
         lines.push(format!("- Mail the app sends is caught by Vixen and tagged with the SMTP username `{user}`."));

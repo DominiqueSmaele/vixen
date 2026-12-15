@@ -27,22 +27,8 @@ pub struct ServiceDef {
 }
 
 pub const SERVICES: &[ServiceDef] = &[
-    ServiceDef {
-        id: "redis",
-        name: "Redis",
-        description: "Cache, sessions and queues",
-        formula: "redis",
-        binary: "redis-server",
-        default_port: 6379,
-    },
-    ServiceDef {
-        id: "mysql",
-        name: "MySQL",
-        description: "Relational database · user root, no password",
-        formula: "mysql",
-        binary: "mysqld",
-        default_port: 3306,
-    },
+    ServiceDef { id: "redis", name: "Redis", description: "Cache, sessions and queues", formula: "redis", binary: "redis-server", default_port: 6379 },
+    ServiceDef { id: "mysql", name: "MySQL", description: "Relational database · user root, no password", formula: "mysql", binary: "mysqld", default_port: 3306 },
     ServiceDef {
         id: "postgres",
         name: "PostgreSQL",
@@ -51,14 +37,7 @@ pub const SERVICES: &[ServiceDef] = &[
         binary: "postgres",
         default_port: 5432,
     },
-    ServiceDef {
-        id: "meilisearch",
-        name: "Meilisearch",
-        description: "Search engine for Laravel Scout",
-        formula: "meilisearch",
-        binary: "meilisearch",
-        default_port: 7700,
-    },
+    ServiceDef { id: "meilisearch", name: "Meilisearch", description: "Search engine for Laravel Scout", formula: "meilisearch", binary: "meilisearch", default_port: 7700 },
 ];
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -114,39 +93,15 @@ pub struct ServiceManager {
 
 impl ServiceManager {
     pub fn new(app: AppHandle, data_root: PathBuf, config: Arc<Mutex<Config>>) -> Arc<Self> {
-        let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|path| path.exists());
-        let brew_prefix = brew
-            .as_ref()
-            .and_then(|brew| brew.parent()?.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("/opt/homebrew"));
+        let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].iter().map(PathBuf::from).find(|path| path.exists());
+        let brew_prefix = brew.as_ref().and_then(|brew| brew.parent()?.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("/opt/homebrew"));
 
-        let manager = Arc::new(Self {
-            app,
-            brew,
-            brew_prefix,
-            data_root,
-            config,
-            runtimes: Mutex::new(HashMap::new()),
-        });
+        let manager = Arc::new(Self { app, brew, brew_prefix, data_root, config, runtimes: Mutex::new(HashMap::new()) });
 
         for def in SERVICES {
             manager.stop_leftover_process(def);
-            let status = if manager.is_installed(def) {
-                Status::Stopped
-            } else {
-                Status::NotInstalled
-            };
-            manager.runtimes.lock().unwrap().insert(
-                def.id,
-                Runtime {
-                    status,
-                    pid: None,
-                    logs: VecDeque::new(),
-                },
-            );
+            let status = if manager.is_installed(def) { Status::Stopped } else { Status::NotInstalled };
+            manager.runtimes.lock().unwrap().insert(def.id, Runtime { status, pid: None, logs: VecDeque::new() });
         }
 
         manager
@@ -324,10 +279,7 @@ impl ServiceManager {
 
     pub async fn install(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let def = find(id)?;
-        let brew = self
-            .brew
-            .clone()
-            .ok_or("Homebrew was not found. Install it from https://brew.sh first.")?;
+        let brew = self.brew.clone().ok_or("Homebrew was not found. Install it from https://brew.sh first.")?;
 
         if self.status(def) == Status::Installing {
             return Ok(());
@@ -336,9 +288,7 @@ impl ServiceManager {
         self.set_status(def, Status::Installing);
         self.log(def, format!("$ brew install {}", def.formula));
 
-        let result = self
-            .run_logged(def, Command::new(brew).args(["install", def.formula]))
-            .await;
+        let result = self.run_logged(def, Command::new(brew).args(["install", def.formula])).await;
 
         if self.is_installed(def) {
             self.log(def, format!("✓ Installed {}", def.name));
@@ -372,9 +322,7 @@ impl ServiceManager {
 
     pub async fn create_database(&self, id: &str, name: &str) -> Result<String, String> {
         let def = find(id)?;
-        let valid = !name.is_empty()
-            && name.len() <= 63
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let valid = !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
             return Err("Use only letters, numbers and underscores (max 63).".into());
         }
@@ -493,10 +441,7 @@ impl ServiceManager {
             }
             "postgres" if !data_dir.join("PG_VERSION").exists() => {
                 let mut command = Command::new(self.binary_path(def, "initdb"));
-                command
-                    .arg("-D")
-                    .arg(data_dir)
-                    .args(["-U", "root", "--auth=trust", "-E", "UTF8", "--locale=C"]);
+                command.arg("-D").arg(data_dir).args(["-U", "root", "--auth=trust", "-E", "UTF8", "--locale=C"]);
                 command
             }
             _ => {
@@ -515,28 +460,16 @@ impl ServiceManager {
         let port = port.to_string();
 
         match def.id {
-            "redis" => vec![
-                "--port".into(), port,
-                "--bind".into(), "127.0.0.1".into(),
-                "--dir".into(), data,
-                "--daemonize".into(), "no".into(),
-            ],
-            "mysql" => vec![
-                format!("--datadir={data}"),
-                format!("--port={port}"),
-                "--bind-address=127.0.0.1".into(),
-                format!("--socket={data}/mysql.sock"),
-                "--mysqlx=OFF".into(),
-            ],
-            "postgres" => vec![
-                "-D".into(), data,
-                "-p".into(), port,
-                "-c".into(), "listen_addresses=127.0.0.1".into(),
-            ],
+            "redis" => vec!["--port".into(), port, "--bind".into(), "127.0.0.1".into(), "--dir".into(), data, "--daemonize".into(), "no".into()],
+            "mysql" => vec![format!("--datadir={data}"), format!("--port={port}"), "--bind-address=127.0.0.1".into(), format!("--socket={data}/mysql.sock"), "--mysqlx=OFF".into()],
+            "postgres" => vec!["-D".into(), data, "-p".into(), port, "-c".into(), "listen_addresses=127.0.0.1".into()],
             "meilisearch" => vec![
-                "--db-path".into(), format!("{data}/data.ms"),
-                "--http-addr".into(), format!("127.0.0.1:{port}"),
-                "--env".into(), "development".into(),
+                "--db-path".into(),
+                format!("{data}/data.ms"),
+                "--http-addr".into(),
+                format!("127.0.0.1:{port}"),
+                "--env".into(),
+                "development".into(),
                 "--no-analytics".into(),
             ],
             _ => vec![],
@@ -646,10 +579,7 @@ impl ServiceManager {
     /// A process from a session that crashed would hold the port and data folder.
     fn stop_leftover_process(&self, def: &ServiceDef) {
         let pid_file = self.pid_file(def);
-        let Some(pid) = std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|pid| pid.trim().parse::<u32>().ok())
-        else {
+        let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|pid| pid.trim().parse::<u32>().ok()) else {
             return;
         };
         let _ = std::fs::remove_file(&pid_file);
@@ -692,10 +622,7 @@ impl ServiceManager {
 }
 
 fn find(id: &str) -> Result<&'static ServiceDef, String> {
-    SERVICES
-        .iter()
-        .find(|def| def.id == id)
-        .ok_or_else(|| format!("Unknown service “{id}”"))
+    SERVICES.iter().find(|def| def.id == id).ok_or_else(|| format!("Unknown service “{id}”"))
 }
 
 /// Whether the process runs the program called `binary`. This reads the program's file, not
@@ -734,30 +661,14 @@ fn connection_url(def: &ServiceDef, port: u16) -> String {
 /// The `.env` lines a Laravel app needs to use this service. The screen offers other stacks too.
 fn env_lines(def: &ServiceDef, port: u16) -> Vec<(String, String)> {
     let lines: Vec<(&str, String)> = match def.id {
-        "redis" => vec![
-            ("REDIS_HOST", "127.0.0.1".into()),
-            ("REDIS_PASSWORD", "null".into()),
-            ("REDIS_PORT", port.to_string()),
-        ],
-        "mysql" => vec![
-            ("DB_CONNECTION", "mysql".into()),
-            ("DB_HOST", "127.0.0.1".into()),
-            ("DB_PORT", port.to_string()),
-            ("DB_USERNAME", "root".into()),
-            ("DB_PASSWORD", String::new()),
-        ],
-        "postgres" => vec![
-            ("DB_CONNECTION", "pgsql".into()),
-            ("DB_HOST", "127.0.0.1".into()),
-            ("DB_PORT", port.to_string()),
-            ("DB_USERNAME", "root".into()),
-            ("DB_PASSWORD", String::new()),
-        ],
-        "meilisearch" => vec![
-            ("SCOUT_DRIVER", "meilisearch".into()),
-            ("MEILISEARCH_HOST", format!("http://127.0.0.1:{port}")),
-            ("MEILISEARCH_KEY", String::new()),
-        ],
+        "redis" => vec![("REDIS_HOST", "127.0.0.1".into()), ("REDIS_PASSWORD", "null".into()), ("REDIS_PORT", port.to_string())],
+        "mysql" => {
+            vec![("DB_CONNECTION", "mysql".into()), ("DB_HOST", "127.0.0.1".into()), ("DB_PORT", port.to_string()), ("DB_USERNAME", "root".into()), ("DB_PASSWORD", String::new())]
+        }
+        "postgres" => {
+            vec![("DB_CONNECTION", "pgsql".into()), ("DB_HOST", "127.0.0.1".into()), ("DB_PORT", port.to_string()), ("DB_USERNAME", "root".into()), ("DB_PASSWORD", String::new())]
+        }
+        "meilisearch" => vec![("SCOUT_DRIVER", "meilisearch".into()), ("MEILISEARCH_HOST", format!("http://127.0.0.1:{port}")), ("MEILISEARCH_KEY", String::new())],
         _ => vec![],
     };
 

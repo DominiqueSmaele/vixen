@@ -96,9 +96,7 @@ fn anthropic_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, Strin
     for item in history {
         match item {
             Item::User { text } => push(&mut messages, "user", "content", vec![json!({ "type": "text", "text": text })]),
-            Item::Assistant { api: Api::Anthropic, raw, .. } if raw.is_array() => {
-                push(&mut messages, "assistant", "content", raw.as_array().cloned().unwrap_or_default())
-            }
+            Item::Assistant { api: Api::Anthropic, raw, .. } if raw.is_array() => push(&mut messages, "assistant", "content", raw.as_array().cloned().unwrap_or_default()),
             Item::Assistant { text, calls, .. } => {
                 let mut blocks = Vec::new();
                 if !text.is_empty() {
@@ -202,11 +200,8 @@ fn openai_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
             }
         }
     }
-    let tools: Vec<Value> = ask
-        .tools
-        .iter()
-        .map(|tool| json!({ "type": "function", "function": { "name": tool.name, "description": tool.description, "parameters": tool.schema } }))
-        .collect();
+    let tools: Vec<Value> =
+        ask.tools.iter().map(|tool| json!({ "type": "function", "function": { "name": tool.name, "description": tool.description, "parameters": tool.schema } })).collect();
     let mut body = json!({ "model": ask.model, "messages": messages, "stream": true });
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
@@ -238,10 +233,8 @@ fn openai_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
 fn openai_message(text: &str, calls: &[Call]) -> Value {
     let mut message = json!({ "role": "assistant", "content": text });
     if !calls.is_empty() {
-        message["tool_calls"] = calls
-            .iter()
-            .map(|call| json!({ "id": call.id, "type": "function", "function": { "name": call.name, "arguments": call.input.to_string() } }))
-            .collect();
+        message["tool_calls"] =
+            calls.iter().map(|call| json!({ "id": call.id, "type": "function", "function": { "name": call.name, "arguments": call.input.to_string() } })).collect();
     }
     message
 }
@@ -310,9 +303,7 @@ fn google_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
     for item in history {
         match item {
             Item::User { text } => push(&mut contents, "user", "parts", vec![json!({ "text": text })]),
-            Item::Assistant { api: Api::Google, raw, .. } if raw["parts"].is_array() => {
-                push(&mut contents, "model", "parts", raw["parts"].as_array().cloned().unwrap_or_default())
-            }
+            Item::Assistant { api: Api::Google, raw, .. } if raw["parts"].is_array() => push(&mut contents, "model", "parts", raw["parts"].as_array().cloned().unwrap_or_default()),
             Item::Assistant { text, calls, .. } => {
                 let mut parts = Vec::new();
                 if !text.is_empty() {
@@ -397,12 +388,7 @@ fn google_reply(body: &Value) -> Result<Reply, String> {
     let usage = &body["usageMetadata"];
     let count = |key: &str| usage[key].as_u64().unwrap_or(0);
     let cached = count("cachedContentTokenCount").min(count("promptTokenCount"));
-    let tokens = Tokens {
-        input: count("promptTokenCount") - cached,
-        cache_read: cached,
-        cache_write: 0,
-        output: count("candidatesTokenCount") + count("thoughtsTokenCount"),
-    };
+    let tokens = Tokens { input: count("promptTokenCount") - cached, cache_read: cached, cache_write: 0, output: count("candidatesTokenCount") + count("thoughtsTokenCount") };
     Ok(Reply { raw, text: join(texts), calls, stop, usage: tokens, cost: None, model: body["modelVersion"].as_str().map(str::to_string) })
 }
 
