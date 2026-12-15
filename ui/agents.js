@@ -33,6 +33,9 @@ const agentState = {
     permissionChoice: null,
     /** The composer menu that is open: 'model', 'effort', 'permission' or null. */
     openMenu: null,
+    /** Branches a new agent can start from, per project, and the one picked (null: the checked-out one). */
+    branches: {},
+    baseChoice: null,
 };
 
 const agentIcons = {
@@ -416,9 +419,42 @@ async function pickEffort(value) {
 }
 
 /** Redraw the composer's permission, effort and model menus. */
+/** Where the next agent's worktree starts: the project's branches, the checked-out one first by default. */
+function basePickerHtml(project) {
+    const known = agentState.branches[project?.id];
+    const current = known?.current ?? project?.base_branch ?? '';
+    const value = agentState.baseChoice ?? current;
+    const branches = known?.branches?.length ? known.branches : [current].filter(Boolean);
+    return choiceMenuHtml({
+        toggle: 'agent-base-menu',
+        option: 'agent-base',
+        value,
+        label: `From ${value}`,
+        groups: [{ label: 'Start from', options: branches.map((branch) => ({ value: branch, label: branch === current ? `${branch} (checked out)` : branch })) }],
+        open: agentState.openMenu === 'base',
+        className: 'model-picker base-picker',
+        align: 'left',
+    });
+}
+
+/** Fetch the project's branches; the list changes as you work, so it's fetched each time. */
+async function loadBranches(projectId) {
+    if (!projectId) return;
+    try {
+        agentState.branches[projectId] = await call('project_branches', { projectId });
+    } catch {
+        return;
+    }
+    const known = agentState.branches[projectId];
+    if (agentState.baseChoice && !known.branches.includes(agentState.baseChoice)) agentState.baseChoice = null;
+    if (agentState.baseChoice === known.current) agentState.baseChoice = null;
+    if (!selectedAgent() && newTaskProject()?.id === projectId) renderPickers();
+}
+
 function renderPickers() {
     const agent = selectedAgent();
     const slots = [
+        ['#base-slot', () => basePickerHtml(newTaskProject())],
         ['#permission-slot', permissionPickerHtml],
         ['#effort-slot', effortPickerHtml],
         ['#model-slot', modelPickerHtml],
@@ -475,9 +511,11 @@ function renderNewTask(main) {
             <form class="composer composer-large" id="new-agent-composer" data-project="${escapeHtml(project?.id ?? '')}">
                 <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a Sentry link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
-                    <span class="composer-meta">${agentIcons.branch} New worktree off <span class="mono">${escapeHtml(project?.base_branch ?? '')}</span></span>
-                    <div class="composer-actions">
+                    <div class="composer-options">
+                        <span id="base-slot">${basePickerHtml(project)}</span>
                         <span id="permission-slot">${permissionPickerHtml(null)}</span>
+                    </div>
+                    <div class="composer-actions">
                         <span id="effort-slot">${effortPickerHtml(null)}</span>
                         <span id="model-slot">${modelPickerHtml(null)}</span>
                         <button class="send-button" type="submit" title="Start agent (Enter)">${agentIcons.send}</button>
@@ -487,6 +525,7 @@ function renderNewTask(main) {
             <div class="composer-hint">Enter to start · Shift+Enter for a new line · ⌘N for another agent</div>
         </div>`;
     autosize($('#new-agent-input'));
+    loadBranches(project?.id);
 }
 
 // ---- Transcript ---------------------------------------------------------------------
@@ -726,6 +765,7 @@ async function selectAgent(id) {
 
 function showNewTask(projectId) {
     agentState.selectedAgentId = null;
+    if (projectId && projectId !== agentState.newTaskProjectId) agentState.baseChoice = null;
     if (projectId) agentState.newTaskProjectId = projectId;
     renderTaskList();
     renderAgentMain();
@@ -774,7 +814,9 @@ async function startAgent(projectId, prompt) {
     const choice = agentState.modelChoice ? ModelChoices.parseChoice(agentState.modelChoice) : null;
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
-    const created = await call('create_agent', { projectId, prompt, choice, effort, permissionMode });
+    const baseBranch = agentState.baseChoice;
+    const created = await call('create_agent', { projectId, prompt, choice, effort, permissionMode, baseBranch });
+    agentState.baseChoice = null;
     agentState.drafts[`new:${projectId}`] = '';
     agentState.modelChoice = null;
     agentState.effortChoice = null;
@@ -917,6 +959,18 @@ function bindAgentEvents() {
         if (!target || target.disabled) return;
         const agent = selectedAgent();
 
+        if (target.dataset.agentBaseMenu) {
+            toggleMenu('base');
+            return;
+        }
+        if (target.dataset.agentBase !== undefined) {
+            agentState.openMenu = null;
+            const current = agentState.branches[newTaskProject()?.id]?.current;
+            agentState.baseChoice = target.dataset.agentBase === current ? null : target.dataset.agentBase;
+            renderPickers();
+            $('#new-agent-input')?.focus();
+            return;
+        }
         if (target.dataset.agentPermissionMenu) {
             toggleMenu('permission');
             return;

@@ -263,8 +263,14 @@ fn create_agent(
     choice: Option<ModelChoice>,
     effort: Option<String>,
     permission_mode: Option<String>,
+    base_branch: Option<String>,
 ) -> Result<AgentView, String> {
-    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode })
+    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch })
+}
+
+#[tauri::command]
+fn project_branches(manager: State<Arc<AgentManager>>, project_id: String) -> Result<agents::Branches, String> {
+    manager.branches(&project_id)
 }
 
 #[tauri::command]
@@ -813,6 +819,7 @@ fn main() {
             claude_usage,
             set_agent_effort,
             set_agent_model,
+            project_branches,
             set_agent_permission_mode,
             set_search_key,
             agent_diff,

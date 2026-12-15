@@ -112,6 +112,17 @@ pub struct Picks {
     pub choice: Option<ModelChoice>,
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
+    /// The branch to start from. None is the branch the project is on.
+    pub base_branch: Option<String>,
+}
+
+/// The branches a new agent can start from.
+#[derive(Debug, Clone, Serialize)]
+pub struct Branches {
+    /// The branch the project's checkout is on: the default.
+    pub current: Option<String>,
+    /// Local branches, most recent first; agents' own branches are left out.
+    pub branches: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -366,6 +377,13 @@ impl AgentManager {
         Ok(())
     }
 
+    /// The branches a new agent in this project can start from.
+    pub fn branches(&self, project_id: &str) -> Result<Branches, String> {
+        let project = self.project(project_id)?;
+        let branches = git::local_branches(&project.path)?.into_iter().filter(|branch| !branch.starts_with(BRANCH_PREFIX)).collect();
+        Ok(Branches { current: git::current_branch(&project.path).ok(), branches })
+    }
+
     fn project(&self, id: &str) -> Result<Project, String> {
         self.projects.lock().unwrap().iter().find(|project| project.id == id).cloned().ok_or_else(|| "That project no longer exists.".to_string())
     }
@@ -409,13 +427,13 @@ impl AgentManager {
     /// An agent on a model and effort of its own.
     #[cfg(test)]
     pub fn create_with(self: &Arc<Self>, project_id: &str, prompt: &str, choice: Option<ModelChoice>, effort: Option<String>) -> Result<AgentView, String> {
-        self.create_picked(project_id, prompt, Picks { choice, effort, permission_mode: None })
+        self.create_picked(project_id, prompt, Picks { choice, effort, ..Picks::default() })
     }
 
     /// Start a new agent on `prompt` in its own worktree, with what the composer picked for it.
     /// Returns at once; the worktree is prepared and the agent started in the background.
     pub fn create_picked(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode } = picks;
+        let Picks { choice, effort, permission_mode, base_branch } = picks;
         check_effort(effort.as_deref())?;
         check_permission_mode(permission_mode.as_deref())?;
         let prompt = prompt.trim();
@@ -426,6 +444,11 @@ impl AgentManager {
             self.options.lock().unwrap().check(choice)?;
         }
         let project = self.project(project_id)?;
+        let base_branch = match base_branch.filter(|branch| !branch.is_empty()) {
+            Some(branch) if git::local_branches(&project.path)?.contains(&branch) => branch,
+            Some(branch) => return Err(format!("There's no branch '{branch}' in {}.", project.name)),
+            None => git::current_branch(&project.path).unwrap_or_else(|_| project.base_branch.clone()),
+        };
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title));
         let now = Local::now();
@@ -436,7 +459,7 @@ impl AgentManager {
             title,
             branch,
             worktree,
-            base_branch: project.base_branch.clone(),
+            base_branch,
             base_commit: String::new(),
             session_id: None,
             status: AgentStatus::Preparing,

@@ -230,6 +230,35 @@ async fn creates_an_agent_in_its_own_prepared_worktree_and_runs_the_prompt() {
 }
 
 #[tokio::test]
+async fn an_agent_can_start_from_another_branch() {
+    let fixture = Fixture::new("base-branch");
+    let repo = fixture.project.path.clone();
+    git::run(&repo, &["checkout", "-q", "-b", "feature"]).unwrap();
+    std::fs::write(repo.join("feature.txt"), "on feature\n").unwrap();
+    git::run(&repo, &["add", "feature.txt"]).unwrap();
+    git::run(&repo, &["commit", "-q", "-m", "Feature"]).unwrap();
+    git::run(&repo, &["checkout", "-q", "-"]).unwrap();
+    let current = git::current_branch(&repo).unwrap();
+
+    let first = fixture.manager.create(&fixture.project.id, "Stay on the current branch").unwrap();
+    assert_eq!(first.agent.base_branch, current, "the branch the project is on, by default");
+    let branches = fixture.manager.branches(&fixture.project.id).unwrap();
+    assert_eq!(branches.current.as_deref(), Some(current.as_str()));
+    assert_eq!(branches.branches[0], "feature", "most recent first");
+    assert!(branches.branches.iter().all(|branch| !branch.starts_with("vixen/")), "{branches:?}");
+
+    let picks = Picks { base_branch: Some("feature".into()), ..Picks::default() };
+    let view = fixture.manager.create_picked(&fixture.project.id, "Build on the feature", picks).unwrap();
+    assert_eq!(view.agent.base_branch, "feature");
+    let view = fixture.wait_for(&view.agent.id, AgentStatus::Idle).await;
+    assert!(view.agent.worktree.join("feature.txt").is_file());
+
+    let missing = Picks { base_branch: Some("nope".into()), ..Picks::default() };
+    assert!(fixture.manager.create_picked(&fixture.project.id, "Anything", missing).unwrap_err().contains("no branch 'nope'"));
+    fixture.wait_for(&first.agent.id, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
 async fn a_model_names_the_task_and_its_branch() {
     let fixture = Fixture::new("naming");
     let created = fixture.manager.create(&fixture.project.id, "Please name-this: the mail filter treats Foo@x.com and foo@x.com as different people").unwrap();
@@ -783,7 +812,7 @@ fn last_start(log: &str) -> String {
 #[tokio::test]
 async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
     let fixture = Fixture::new("switch");
-    let picks = Picks { choice: claude_code("sonnet"), effort: None, permission_mode: Some("default".into()) };
+    let picks = Picks { choice: claude_code("sonnet"), effort: None, permission_mode: Some("default".into()), base_branch: None };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
 
     let id = fixture.manager.create_picked(&fixture.project.id, "Tidy up", picks).unwrap().agent.id;

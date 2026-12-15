@@ -25,6 +25,12 @@ pub fn is_repository(dir: &Path) -> bool {
     run(dir, &["rev-parse", "--show-toplevel"]).is_ok()
 }
 
+/// The local branches, most recently committed to first.
+pub fn local_branches(repo: &Path) -> Result<Vec<String>, String> {
+    let out = run(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])?;
+    Ok(out.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect())
+}
+
 /// The branch the main checkout is on; agents branch off it and merge back into it.
 pub fn current_branch(repo: &Path) -> Result<String, String> {
     run(repo, &["symbolic-ref", "--short", "HEAD"])

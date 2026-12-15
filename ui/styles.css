@@ -3284,11 +3284,27 @@ button.panel-row:hover {
 
 /* Permission, effort and model pickers in the composers */
 
-.composer-actions {
+.composer-actions,
+.composer-options {
     display: flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
+}
+
+.composer-actions {
     margin-left: auto;
+}
+
+.base-picker .dropdown-button-label {
+    font-family: var(--mono, ui-monospace, monospace);
+    font-size: 11px;
+}
+
+.base-picker .dropdown-menu {
+    min-width: 220px;
+    max-height: 280px;
+    overflow-y: auto;
 }
 
 .model-picker .dropdown-button {
