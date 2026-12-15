@@ -1,16 +1,21 @@
 mod agents;
 mod config;
 mod mail;
+mod engine;
+mod providers;
+mod secrets;
 mod services;
 mod settings;
 mod smtp;
 
-use agents::{AgentManager, AgentView, Launch, Project};
+use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
 use config::{Config, Preferences};
 use mail::{MailDetail, MailStore, MailSummary};
 use serde::Serialize;
+use providers::Provider;
 use serde_json::Value;
 use services::{ServiceManager, ServiceView};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::async_runtime::JoinHandle;
@@ -34,6 +39,14 @@ struct MailServer {
 struct AppState {
     config: Arc<Mutex<Config>>,
     data_dir: PathBuf,
+    /// Provider keys read from the Keychain, so it's asked once per key, not on every save.
+    keys: Mutex<HashMap<String, Option<String>>>,
+}
+
+impl AppState {
+    fn key_of(&self, provider_id: &str) -> Option<String> {
+        self.keys.lock().unwrap().entry(provider_id.to_string()).or_insert_with(|| secrets::get(provider_id)).clone()
+    }
 }
 
 fn preferences(app: &AppHandle) -> Preferences {
@@ -47,9 +60,12 @@ fn window_is_in_front(app: &AppHandle) -> bool {
 }
 
 fn notify(app: &AppHandle, title: &str, body: &str) {
-    if let Some((program, args)) = settings::notification_command(window_is_in_front(app), &preferences(app), title, body) {
-        let _ = std::process::Command::new(program).args(args).spawn();
-    }
+    settings::run_notification(settings::notification(window_is_in_front(app), &preferences(app), title, body, &fun_sounds(app)));
+}
+
+/// Where Vixen's own sounds are: in the app bundle's resources.
+fn fun_sounds(app: &AppHandle) -> PathBuf {
+    app.path().resource_dir().map(|dir| dir.join("sounds")).unwrap_or_default()
 }
 
 // ---- Mail -------------------------------------------------------------------
@@ -240,8 +256,15 @@ fn agent_transcript(manager: State<Arc<AgentManager>>, id: String) -> Result<Vec
 }
 
 #[tauri::command]
-fn create_agent(manager: State<Arc<AgentManager>>, project_id: String, prompt: String) -> Result<AgentView, String> {
-    manager.create(&project_id, &prompt)
+fn create_agent(
+    manager: State<Arc<AgentManager>>,
+    project_id: String,
+    prompt: String,
+    choice: Option<ModelChoice>,
+    effort: Option<String>,
+    permission_mode: Option<String>,
+) -> Result<AgentView, String> {
+    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode })
 }
 
 #[tauri::command]
@@ -257,6 +280,26 @@ fn answer_permission(manager: State<Arc<AgentManager>>, id: String, request_id: 
 #[tauri::command]
 fn stop_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.stop(&id)
+}
+
+#[tauri::command]
+fn set_agent_effort(manager: State<Arc<AgentManager>>, id: String, effort: Option<String>) -> Result<(), String> {
+    manager.set_effort(&id, effort)
+}
+
+#[tauri::command]
+fn set_agent_model(manager: State<Arc<AgentManager>>, id: String, choice: Option<ModelChoice>) -> Result<(), String> {
+    manager.set_model(&id, choice)
+}
+
+#[tauri::command]
+fn set_agent_permission_mode(manager: State<Arc<AgentManager>>, id: String, permission_mode: Option<String>) -> Result<(), String> {
+    manager.set_permission_mode(&id, permission_mode)
+}
+
+#[tauri::command]
+fn claude_usage(manager: State<Arc<AgentManager>>) -> Option<agents::stream::Usage> {
+    manager.usage()
 }
 
 #[tauri::command]
@@ -289,12 +332,30 @@ fn open_agent_in(app: AppHandle, manager: State<Arc<AgentManager>>, id: String, 
 // ---- Settings ---------------------------------------------------------------
 
 #[derive(Serialize)]
+struct SoundOption {
+    value: &'static str,
+    label: &'static str,
+    group: &'static str,
+}
+
+/// macOS's own sounds first, then Vixen's fun ones.
+fn sound_options() -> Vec<SoundOption> {
+    let system = config::SOUNDS.iter().map(|name| SoundOption { value: name, label: if name.is_empty() { "None" } else { name }, group: "macOS" });
+    let fun = config::FUN_SOUNDS.iter().map(|(value, label)| SoundOption { value, label, group: "Fun" });
+    system.chain(fun).collect()
+}
+
+#[derive(Serialize)]
 struct SettingsView {
     preferences: Preferences,
     open_at_login: bool,
     editors: Vec<String>,
     terminals: Vec<String>,
-    sounds: &'static [&'static str],
+    sounds: Vec<SoundOption>,
+    providers: Vec<Provider>,
+    provider_kinds: &'static [providers::Kind],
+    /// Web search services and the last four characters of their saved keys.
+    search_services: Vec<SearchService>,
     claude_path: Option<String>,
     worktree_root: String,
     data_dir: String,
@@ -305,7 +366,10 @@ struct SettingsView {
 fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>) -> Result<SettingsView, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     let roots = settings::application_roots(&home);
-    let preferences = state.config.lock().unwrap().preferences.clone();
+    let (preferences, providers) = {
+        let config = state.config.lock().unwrap();
+        (config.preferences.clone(), config.providers.clone())
+    };
     // Keep the chosen app in the list even if it was uninstalled since.
     let with_chosen = |mut apps: Vec<String>, chosen: &str| {
         if !apps.iter().any(|app| app == chosen) {
@@ -317,7 +381,10 @@ fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<Agent
         open_at_login: settings::login_item_path(&home).exists(),
         editors: with_chosen(settings::installed_apps(config::EDITORS, &roots), &preferences.editor),
         terminals: with_chosen(settings::installed_apps(config::TERMINALS, &roots), &preferences.terminal),
-        sounds: config::SOUNDS,
+        sounds: sound_options(),
+        providers,
+        provider_kinds: providers::KINDS,
+        search_services: search_services(&state),
         claude_path: manager.claude_path().map(|path| path.display().to_string()),
         worktree_root: manager.worktree_root().display().to_string(),
         data_dir: state.data_dir.display().to_string(),
@@ -328,9 +395,9 @@ fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<Agent
 
 #[tauri::command]
 fn save_preferences(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>, preferences: Preferences) -> Result<(), String> {
-    preferences.validate()?;
     {
         let mut config = state.config.lock().unwrap();
+        preferences.validate(&config.providers)?;
         config.preferences = preferences.clone();
         config.save();
     }
@@ -338,8 +405,45 @@ fn save_preferences(app: AppHandle, state: State<AppState>, manager: State<Arc<A
     Ok(())
 }
 
+#[derive(Serialize)]
+struct SearchService {
+    id: &'static str,
+    name: &'static str,
+    key_url: &'static str,
+    key_hint: String,
+}
+
+fn search_services(state: &AppState) -> Vec<SearchService> {
+    engine::SEARCH_SERVICES
+        .iter()
+        .map(|(id, name, key_url)| SearchService { id, name, key_url, key_hint: state.key_of(&config::search_account(id)).map(|key| providers::key_hint(&key)).unwrap_or_default() })
+        .collect()
+}
+
+/// Save a web search service's key in the Keychain; an empty key removes it.
+#[tauri::command]
+fn set_search_key(app: AppHandle, service: String, key: String) -> Result<Vec<SearchService>, String> {
+    if service.is_empty() || !config::WEB_SEARCH.contains(&service.as_str()) {
+        return Err(format!("Unknown search service: {service}"));
+    }
+    let key = key.trim().to_string();
+    let account = config::search_account(&service);
+    if key.is_empty() {
+        secrets::delete(&account);
+    } else {
+        providers::validate_key(&key)?;
+        secrets::set(&account, &key)?;
+    }
+    let state = app.state::<AppState>();
+    state.keys.lock().unwrap().insert(account, (!key.is_empty()).then_some(key));
+    apply_preferences(&app, &app.state::<Arc<AgentManager>>(), &preferences(&app));
+    Ok(search_services(&state))
+}
+
 fn apply_preferences(app: &AppHandle, manager: &AgentManager, preferences: &Preferences) {
-    manager.set_options(settings::agent_options(preferences));
+    let state = app.state::<AppState>();
+    let providers = state.config.lock().unwrap().providers.clone();
+    manager.set_options(settings::agent_options(preferences, &providers, |id| state.key_of(id)));
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_theme(match preferences.appearance.as_str() {
             "light" => Some(tauri::Theme::Light),
@@ -347,6 +451,118 @@ fn apply_preferences(app: &AppHandle, manager: &AgentManager, preferences: &Pref
             _ => None,
         });
     }
+}
+
+// ---- AI providers -------------------------------------------------------------
+
+/// What a provider change sends back: every provider, and the preferences, whose default
+/// model may have fallen back to Claude Code's sign-in.
+#[derive(Serialize)]
+struct ProvidersView {
+    providers: Vec<Provider>,
+    preferences: Preferences,
+}
+
+/// Change the providers under the config lock, save, and give agents the new endpoints.
+fn change_providers<T>(app: &AppHandle, change: impl FnOnce(&mut Vec<Provider>) -> Result<T, String>) -> Result<ProvidersView, String> {
+    let state = app.state::<AppState>();
+    let (providers, preferences) = {
+        let mut config = state.config.lock().unwrap();
+        let mut providers = config.providers.clone();
+        change(&mut providers)?;
+        config.preferences.repair(&providers);
+        config.providers = providers.clone();
+        config.save();
+        (providers, config.preferences.clone())
+    };
+    apply_preferences(app, &app.state::<Arc<AgentManager>>(), &preferences);
+    Ok(ProvidersView { providers, preferences })
+}
+
+fn new_provider_id() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    format!("p{nanos:x}")
+}
+
+fn find_provider<'a>(providers: &'a mut [Provider], id: &str) -> Result<&'a mut Provider, String> {
+    providers.iter_mut().find(|provider| provider.id == id).ok_or_else(|| "That provider no longer exists.".to_string())
+}
+
+#[tauri::command]
+fn add_provider(app: AppHandle, kind: String) -> Result<ProvidersView, String> {
+    let kind = providers::kind(&kind).ok_or_else(|| format!("Unknown provider: {kind}"))?;
+    if kind.builtin {
+        return Err(format!("{} is already there.", kind.name));
+    }
+    change_providers(&app, |providers| {
+        let provider = Provider::new(new_provider_id(), kind, providers);
+        providers.push(provider);
+        Ok(())
+    })
+}
+
+/// Name, base URL, switched on, and which models are on. The key and the model list have their own commands.
+#[tauri::command]
+fn save_provider(app: AppHandle, provider: Provider) -> Result<ProvidersView, String> {
+    change_providers(&app, |providers| {
+        let current = find_provider(providers, &provider.id)?;
+        provider.validate(current)?;
+        *current = Provider { name: provider.name.trim().to_string(), base_url: provider.base_url.trim().to_string(), ..provider };
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn remove_provider(app: AppHandle, id: String) -> Result<ProvidersView, String> {
+    if id == providers::CLAUDE_CODE {
+        return Err("Claude Code runs every agent, so it can't be removed.".into());
+    }
+    let view = change_providers(&app, |providers| {
+        let before = providers.len();
+        providers.retain(|provider| provider.id != id);
+        if providers.len() == before {
+            return Err("That provider no longer exists.".to_string());
+        }
+        Ok(())
+    })?;
+    secrets::delete(&id);
+    app.state::<AppState>().keys.lock().unwrap().remove(&id);
+    Ok(view)
+}
+
+/// Save a key in the Keychain; an empty key removes it.
+#[tauri::command]
+fn set_provider_key(app: AppHandle, id: String, key: String) -> Result<ProvidersView, String> {
+    let key = key.trim().to_string();
+    if !app.state::<AppState>().config.lock().unwrap().providers.iter().any(|provider| provider.id == id) {
+        return Err("That provider no longer exists.".into());
+    }
+    if key.is_empty() {
+        secrets::delete(&id);
+    } else {
+        providers::validate_key(&key)?;
+        secrets::set(&id, &key)?;
+    }
+    app.state::<AppState>().keys.lock().unwrap().insert(id.clone(), (!key.is_empty()).then(|| key.clone()));
+    change_providers(&app, |providers| {
+        find_provider(providers, &id)?.key_hint = providers::key_hint(&key);
+        Ok(())
+    })
+}
+
+/// Ask the provider for every model the key can use.
+#[tauri::command]
+async fn refresh_provider_models(app: AppHandle, id: String) -> Result<ProvidersView, String> {
+    let provider = app.state::<AppState>().config.lock().unwrap().providers.iter().find(|provider| provider.id == id).cloned().ok_or("That provider no longer exists.")?;
+    let key = app.state::<AppState>().key_of(&id);
+    let listed = providers::fetch_models(&provider, key.as_deref()).await?;
+    if listed.is_empty() {
+        return Err(format!("{} has no models for this key.", provider.name));
+    }
+    change_providers(&app, |providers| {
+        find_provider(providers, &id)?.take_listing(listed);
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -357,11 +573,12 @@ fn set_open_at_login(app: AppHandle, enabled: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn play_sound(name: String) -> Result<(), String> {
-    if name.is_empty() || !config::SOUNDS.contains(&name.as_str()) {
+fn play_sound(app: AppHandle, name: String) -> Result<(), String> {
+    if name.is_empty() || !(config::SOUNDS.contains(&name.as_str()) || config::is_fun_sound(&name)) {
         return Err(format!("Unknown sound: {name}"));
     }
-    std::process::Command::new("afplay").arg(settings::sound_file(&name)).spawn().map(|_| ()).map_err(|e| e.to_string())
+    settings::run_notification(settings::Notification { banner: None, sound: settings::sound_steps(&name, &fun_sounds(&app)) });
+    Ok(())
 }
 
 /// Show Vixen's worktrees or data folder in Finder.
@@ -524,7 +741,7 @@ fn main() {
             });
             let manager = ServiceManager::new(app.handle().clone(), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
-            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone() });
+            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()) });
 
             let home = app.path().home_dir()?;
             let agents = AgentManager::new(
@@ -538,7 +755,9 @@ fn main() {
                     Launch { claude, env }
                 },
             );
-            apply_preferences(app.handle(), &agents, &config.lock().unwrap().preferences);
+            // Copy first: apply_preferences locks the config itself.
+            let preferences = config.lock().unwrap().preferences.clone();
+            apply_preferences(app.handle(), &agents, &preferences);
             app.manage(agents);
 
             build_tray(app.handle())?;
@@ -591,12 +810,22 @@ fn main() {
             answer_permission,
             stop_agent,
             mark_agent_seen,
+            claude_usage,
+            set_agent_effort,
+            set_agent_model,
+            set_agent_permission_mode,
+            set_search_key,
             agent_diff,
             merge_agent,
             discard_agent,
             open_agent_in,
             get_settings,
             save_preferences,
+            add_provider,
+            save_provider,
+            remove_provider,
+            set_provider_key,
+            refresh_provider_models,
             set_open_at_login,
             play_sound,
             reveal_folder,

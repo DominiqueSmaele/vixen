@@ -1,3 +1,4 @@
+use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,9 @@ pub struct Config {
     pub services: HashMap<String, ServiceConfig>,
     #[serde(default)]
     pub preferences: Preferences,
+    /// AI providers added on the Settings page. Their keys are in the Keychain.
+    #[serde(default)]
+    pub providers: Vec<Provider>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -36,9 +40,20 @@ impl Config {
                 smtp_port: DEFAULT_SMTP_PORT,
                 services: HashMap::new(),
                 preferences: Preferences::default(),
+                providers: vec![Provider::claude_code()],
                 path: PathBuf::new(),
             });
         config.path = path.to_path_buf();
+        config.providers.retain(|provider| providers::kind(&provider.kind).is_some());
+        // Claude Code is always there, and always first.
+        let claude = config.providers.iter().position(|provider| provider.id == providers::CLAUDE_CODE);
+        let mut claude = claude.map(|index| config.providers.remove(index)).unwrap_or_else(Provider::claude_code);
+        claude.add_missing_seeds();
+        config.providers.insert(0, claude);
+        if config.preferences.provider.is_empty() {
+            config.preferences.provider = providers::CLAUDE_CODE.into();
+        }
+        config.preferences.repair(&config.providers);
         config
     }
 
@@ -57,11 +72,37 @@ impl Config {
 }
 
 pub const APPEARANCES: &[&str] = &["system", "light", "dark"];
-/// An empty model means Claude Code's own default.
-pub const MODELS: &[&str] = &["", "opus", "sonnet", "haiku"];
 pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default"];
+/// Web search services for agents in Vixen's engine; empty is off.
+pub const WEB_SEARCH: &[&str] = &["", "brave", "tavily"];
+
+/// The Keychain account of a web search service's key.
+pub fn search_account(service: &str) -> String {
+    format!("search_{service}")
+}
+
+/// Claude Code's `--effort` levels; empty leaves it to Claude Code.
+pub const EFFORTS: &[&str] = &["", "low", "medium", "high", "xhigh", "max"];
 pub const EDITORS: &[&str] = &["Visual Studio Code", "Cursor", "PhpStorm", "Zed", "Sublime Text"];
 pub const TERMINALS: &[&str] = &["Terminal", "iTerm", "Warp", "Ghostty"];
+/// Vixen's own sounds, made by `scripts/make-sounds.py` and shipped in `src-tauri/sounds`.
+pub const FUN_SOUNDS: &[(&str, &str)] = &[
+    ("choo-choo", "Choo choo"),
+    ("ta-da", "Ta-da!"),
+    ("boing", "Boing"),
+    ("slide-whistle", "Slide whistle"),
+    ("sad-trombone", "Sad trombone"),
+    ("ka-ching", "Ka-ching"),
+    ("air-horn", "Air horn"),
+    ("robot", "Robot"),
+    ("good-news", "Good news"),
+    ("drumroll", "Drumroll"),
+];
+
+pub fn is_fun_sound(name: &str) -> bool {
+    FUN_SOUNDS.iter().any(|(id, _)| *id == name)
+}
+
 /// The macOS system sounds; an empty sound means silence.
 pub const SOUNDS: &[&str] = &[
     "", "Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink",
@@ -72,8 +113,16 @@ pub const SOUNDS: &[&str] = &[
 #[serde(default)]
 pub struct Preferences {
     pub appearance: String,
+    /// The provider agents use by default: an id from `Config::providers`.
+    /// `claude_code` (empty in older settings) is Claude Code's own sign-in.
+    pub provider: String,
+    /// Empty is the provider's default: for Claude Code, whatever it is set to.
     pub model: String,
     pub permission_mode: String,
+    /// How hard agents think: one of `EFFORTS`.
+    pub effort: String,
+    /// The web search service engine agents use: one of `WEB_SEARCH`.
+    pub web_search: String,
     /// Added to every agent's system prompt.
     pub instructions: String,
     pub editor: String,
@@ -89,8 +138,11 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             appearance: "system".into(),
+            provider: providers::CLAUDE_CODE.into(),
             model: String::new(),
             permission_mode: "auto".into(),
+            effort: String::new(),
+            web_search: String::new(),
             instructions: String::new(),
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
@@ -103,7 +155,7 @@ impl Default for Preferences {
 
 impl Preferences {
     /// Reject anything the Settings page can't offer, so a bad value never reaches a command line.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self, providers: &[Provider]) -> Result<(), String> {
         let check = |value: &str, allowed: &[&str], what: &str| {
             if allowed.contains(&value) {
                 Ok(())
@@ -112,15 +164,45 @@ impl Preferences {
             }
         };
         check(&self.appearance, APPEARANCES, "appearance")?;
-        check(&self.model, MODELS, "model")?;
+        if providers::is_claude_code(&self.provider) {
+            // Empty runs Claude Code's own default; anything else must be switched on.
+            let claude = providers.iter().find(|provider| provider.id == providers::CLAUDE_CODE);
+            let models = claude.map(|provider| provider.models.clone()).unwrap_or_else(|| Provider::claude_code().models);
+            if !self.model.is_empty() && !models.contains(&self.model) {
+                return Err(format!("Unknown model: {}", self.model));
+            }
+        } else {
+            let provider = providers.iter().find(|provider| provider.id == self.provider).ok_or("That provider no longer exists.")?;
+            if !provider.enabled || !provider.kind().agents() {
+                return Err(format!("{} can't run agents.", provider.name));
+            }
+            if !provider.models.contains(&self.model) {
+                return Err(format!("Unknown model for {}: {}", provider.name, self.model));
+            }
+        }
         check(&self.permission_mode, PERMISSION_MODES, "permission mode")?;
+        check(&self.effort, EFFORTS, "effort")?;
+        check(&self.web_search, WEB_SEARCH, "web search")?;
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
-        check(&self.sound, SOUNDS, "sound")?;
+        if !is_fun_sound(&self.sound) {
+            check(&self.sound, SOUNDS, "sound")?;
+        }
         if self.instructions.len() > 10_000 {
             return Err("Keep the instructions under 10,000 characters.".into());
         }
         Ok(())
+    }
+
+    /// Go back to Claude Code's own sign-in if the default provider or model went away.
+    /// Returns whether anything changed.
+    pub fn repair(&mut self, providers: &[Provider]) -> bool {
+        if self.validate(providers).is_ok() {
+            return false;
+        }
+        self.provider = providers::CLAUDE_CODE.into();
+        self.model.clear();
+        true
     }
 }
 
@@ -166,7 +248,7 @@ mod tests {
 
     #[test]
     fn the_defaults_are_valid() {
-        assert!(Preferences::default().validate().is_ok());
+        assert!(Preferences::default().validate(&[]).is_ok());
     }
 
     #[test]
@@ -175,6 +257,8 @@ mod tests {
             ("appearance", Box::new(|p| p.appearance = "neon".into())),
             ("model", Box::new(|p| p.model = "--dangerously".into())),
             ("permission mode", Box::new(|p| p.permission_mode = "bypassPermissions".into())),
+            ("effort", Box::new(|p| p.effort = "--yolo".into())),
+            ("web search", Box::new(|p| p.web_search = "google".into())),
             ("editor", Box::new(|p| p.editor = "/bin/sh".into())),
             ("terminal", Box::new(|p| p.terminal = "Hyper".into())),
             ("sound", Box::new(|p| p.sound = "../../etc/passwd".into())),
@@ -182,14 +266,83 @@ mod tests {
         for (what, change) in cases {
             let mut preferences = Preferences::default();
             change(&mut preferences);
-            let error = preferences.validate().unwrap_err();
+            let error = preferences.validate(&[]).unwrap_err();
             assert!(error.contains(what), "{what}: {error}");
         }
     }
 
     #[test]
+    fn a_provider_model_must_be_switched_on() {
+        let openrouter = Provider::new("or".into(), providers::kind("openrouter").unwrap(), &[]);
+        let openai = Provider::new("oa".into(), providers::kind("openai").unwrap(), &[]);
+        let all = vec![openrouter.clone(), openai];
+
+        let mut preferences = Preferences { provider: "or".into(), model: "openai/gpt-5".into(), ..Preferences::default() };
+        assert!(preferences.validate(&all).is_ok());
+
+        preferences.model = "opus".into();
+        assert!(preferences.validate(&all).unwrap_err().contains("Unknown model"));
+
+        preferences.provider = "oa".into();
+        preferences.model = "gpt-5".into();
+        assert!(preferences.validate(&all).is_ok(), "every provider runs agents now, through Vixen's engine");
+
+        preferences.provider = "gone".into();
+        assert!(preferences.validate(&all).is_err());
+    }
+
+    #[test]
+    fn a_vanished_default_provider_falls_back_to_claude_codes_sign_in() {
+        let mut openrouter = Provider::new("or".into(), providers::kind("openrouter").unwrap(), &[]);
+        let mut preferences = Preferences { provider: "or".into(), model: "openai/gpt-5".into(), ..Preferences::default() };
+        assert!(!preferences.repair(std::slice::from_ref(&openrouter)));
+
+        openrouter.enabled = false;
+        assert!(preferences.repair(&[openrouter]));
+        assert_eq!((preferences.provider.as_str(), preferences.model.as_str()), (providers::CLAUDE_CODE, ""));
+    }
+
+    #[test]
+    fn providers_survive_a_save_and_load_and_unknown_kinds_are_dropped() {
+        let path = temp_path("providers");
+        let _ = std::fs::remove_file(&path);
+        let mut config = Config::load(&path);
+        assert_eq!(config.providers[0].id, providers::CLAUDE_CODE, "a fresh config starts with Claude Code");
+        config.providers.push(Provider::new("a1".into(), providers::kind("ollama").unwrap(), &[]));
+        config.save();
+        assert_eq!(Config::load(&path).providers, config.providers);
+
+        std::fs::write(&path, r#"{"providers": [{"id": "x", "kind": "skynet", "name": "?"}]}"#).unwrap();
+        let ids: Vec<String> = Config::load(&path).providers.into_iter().map(|provider| provider.id).collect();
+        assert_eq!(ids, [providers::CLAUDE_CODE]);
+    }
+
+    #[test]
+    fn older_settings_move_to_the_claude_code_provider_and_keep_it_first() {
+        let path = temp_path("claude-first");
+        std::fs::write(
+            &path,
+            r#"{"preferences": {"provider": "", "model": "opus"},
+                "providers": [{"id": "or", "kind": "openrouter", "name": "OpenRouter"},
+                              {"id": "claude_code", "kind": "claude_code", "name": "Claude Code", "models": ["opus"], "available": [{"id": "opus"}]}]}"#,
+        )
+        .unwrap();
+        let config = Config::load(&path);
+        let ids: Vec<&str> = config.providers.iter().map(|provider| provider.id.as_str()).collect();
+        assert_eq!(ids, [providers::CLAUDE_CODE, "or"]);
+        assert_eq!(config.providers[0].models, ["fable", "opus", "sonnet", "haiku"], "new aliases arrive switched on");
+        assert_eq!((config.preferences.provider.as_str(), config.preferences.model.as_str()), (providers::CLAUDE_CODE, "opus"));
+    }
+
+    #[test]
+    fn fun_sounds_are_accepted() {
+        let preferences = Preferences { sound: "choo-choo".into(), ..Preferences::default() };
+        assert!(preferences.validate(&[]).is_ok());
+    }
+
+    #[test]
     fn very_long_instructions_are_rejected() {
         let preferences = Preferences { instructions: "x".repeat(10_001), ..Preferences::default() };
-        assert!(preferences.validate().is_err());
+        assert!(preferences.validate(&[]).is_err());
     }
 }

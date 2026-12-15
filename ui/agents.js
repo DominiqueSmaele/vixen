@@ -2,6 +2,7 @@
 // Uses the helpers app.js defines ($, call, toast, showDialog, escapeHtml, relativeTime, state).
 
 const Agents = window.AgentsLogic;
+const ModelChoices = window.SettingsLogic;
 
 const agentState = {
     projects: [],
@@ -18,6 +19,20 @@ const agentState = {
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
     settledOpen: localStorage.getItem('vixen.settled') === 'open',
+    /** What agents can run on, from the Settings page; Claude Code's sign-in until it has loaded. */
+    modelGroups: ModelChoices.modelChoices([], []),
+    /** The Settings default, as a choice value. */
+    defaultModel: ModelChoices.choiceValue({ provider: '', model: '' }),
+    /** The model picked for the next agent; null follows the default. */
+    modelChoice: null,
+    /** The Settings default effort, and the one picked for the next agent (null follows it). */
+    defaultEffort: '',
+    effortChoice: null,
+    /** The Settings permission mode, and the one picked for the next agent (null follows it). */
+    defaultPermission: 'auto',
+    permissionChoice: null,
+    /** The composer menu that is open: 'model', 'effort', 'permission' or null. */
+    openMenu: null,
 };
 
 const agentIcons = {
@@ -42,6 +57,7 @@ const agentIcons = {
     alert: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>',
     shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6Z"/><path d="M12 9v4M12 16h.01"/></svg>',
     chevron: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
+    tokens: '<svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg>',
     coin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M14.5 9.5c-.5-1-1.4-1.5-2.5-1.5-1.5 0-2.5.8-2.5 2s1 1.6 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1.1 0-2-.5-2.5-1.5M12 6.5V8M12 16v1.5"/></svg>',
     tools: {
         Bash: '<svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 16h7"/></svg>',
@@ -158,7 +174,7 @@ function renderAgentMain() {
             <header class="topbar" data-tauri-drag-region></header>
             <div class="empty">
                 <div class="empty-icon">${agentIcons.bot}</div>
-                <div class="empty-title">Run Claude Code agents side by side</div>
+                <div class="empty-title">Run coding agents side by side</div>
                 <div>Add a git project. Every task gets its own agent, worktree and branch.</div>
                 <button class="button button-primary empty-action" data-action="add-project">${agentIcons.folderPlus} Add a project</button>
             </div>`;
@@ -206,8 +222,12 @@ function composerHtml(agent) {
         <form class="composer" id="agent-composer">
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
             <div class="composer-bar">
-                <span class="composer-meta">${agentIcons.shield} Auto mode</span>
-                <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
+                <span id="permission-slot">${permissionPickerHtml(agent)}</span>
+                <div class="composer-actions">
+                    <span id="effort-slot">${effortPickerHtml(agent)}</span>
+                    <span id="model-slot">${modelPickerHtml(agent)}</span>
+                    <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
+                </div>
             </div>
         </form>`;
 }
@@ -244,7 +264,9 @@ function sidePanelHtml(agent) {
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${totals ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
             </button>
-            <div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.formatCost(agent.cost_usd))}</span></div>
+            <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
+            ${agent.cost_usd > 0 ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.formatCost(agent.cost_usd))}</span></div>` : ''}
+            ${Agents.tokenTotal(agent.tokens) > 0 ? `<div class="panel-row static" title="${escapeHtml(Agents.tokenBreakdown(agent.tokens))}">${agentIcons.tokens}<span>Tokens</span><span class="panel-value">${escapeHtml(Agents.formatTokens(Agents.tokenTotal(agent.tokens)))}</span></div>` : ''}
         </div>
         <div class="panel-section panel-actions">
             <button class="button button-primary" data-action="merge" ${finish ? '' : 'disabled'} title="${finish ? `Commit, put on top of ${escapeHtml(agent.base_branch)} and push` : 'Available once the agent has finished'}">${agentIcons.merge} Commit, merge &amp; push</button>
@@ -256,6 +278,175 @@ function renderSidePanel() {
     const panel = $('#side-panel');
     const agent = selectedAgent();
     if (panel && agent) panel.innerHTML = sidePanelHtml(agent);
+}
+
+// ---- Model picker ---------------------------------------------------------------------
+
+/** The model an agent runs on, for its side panel. */
+function agentModelLabel(agent) {
+    if (!agent.choice) return `${ModelChoices.choiceLabel(agentState.defaultModel, agentState.modelGroups) ?? 'Claude Code default'} (default)`;
+    const value = ModelChoices.choiceValue(agent.choice);
+    return ModelChoices.choiceLabel(value, agentState.modelGroups) ?? `${agent.choice.model || 'Default'} (provider unavailable)`;
+}
+
+/** The model for the next agent, or for the open agent from its next message. */
+function modelPickerHtml(agent) {
+    const value = agent ? (agent.choice ? ModelChoices.choiceValue(agent.choice) : agentState.defaultModel) : agentState.modelChoice ?? agentState.defaultModel;
+    const label = agent ? agentModelLabel(agent) : ModelChoices.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default';
+    // An agent's conversation can only go on in the runtime it started in.
+    const groups = agent ? ModelChoices.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
+    return choiceMenuHtml({
+        toggle: 'agent-model-menu',
+        option: 'agent-model',
+        value,
+        label,
+        groups,
+        open: agentState.openMenu === 'model',
+        className: 'model-picker',
+        align: 'right',
+    });
+}
+
+async function pickModel(value) {
+    agentState.openMenu = null;
+    const agent = selectedAgent();
+    if (!agent) {
+        agentState.modelChoice = value === agentState.defaultModel ? null : value;
+        renderPickers();
+        $('#new-agent-input')?.focus();
+        return;
+    }
+    const current = agent.choice ? ModelChoices.choiceValue(agent.choice) : agentState.defaultModel;
+    if (value === current) {
+        renderPickers();
+        return;
+    }
+    const previous = agent.choice;
+    agent.choice = ModelChoices.parseChoice(value);
+    renderPickers();
+    renderSidePanel();
+    try {
+        await call('set_agent_model', { id: agent.id, choice: agent.choice });
+        $('#agent-input')?.focus();
+    } catch {
+        agent.choice = previous;
+        renderPickers();
+        renderSidePanel();
+    }
+}
+
+function permissionLabel(value) {
+    return ModelChoices.permissionModes.find((mode) => mode.value === value)?.label ?? value;
+}
+
+/** What the next agent, or the open agent from its next message, may do without asking. */
+function permissionPickerHtml(agent) {
+    const value = agent ? agent.permission_mode ?? agentState.defaultPermission : agentState.permissionChoice ?? agentState.defaultPermission;
+    return choiceMenuHtml({
+        toggle: 'agent-permission-menu',
+        option: 'agent-permission',
+        value,
+        // The modes read clearly on their own; a shorter label leaves room in the composer.
+        label: value === 'auto' ? 'Auto mode' : permissionLabel(value),
+        groups: [{ label: 'Permissions', options: ModelChoices.permissionModes.map((mode) => ({ value: mode.value, label: mode.label, model: mode.help })) }],
+        open: agentState.openMenu === 'permission',
+        className: 'model-picker permission-picker',
+        align: agent ? 'left' : 'right',
+    });
+}
+
+async function pickPermission(value) {
+    agentState.openMenu = null;
+    const agent = selectedAgent();
+    if (!agent) {
+        agentState.permissionChoice = value === agentState.defaultPermission ? null : value;
+        renderPickers();
+        $('#new-agent-input')?.focus();
+        return;
+    }
+    const previous = agent.permission_mode;
+    agent.permission_mode = value;
+    renderPickers();
+    try {
+        await call('set_agent_permission_mode', { id: agent.id, permissionMode: value });
+        $('#agent-input')?.focus();
+    } catch {
+        agent.permission_mode = previous;
+        renderPickers();
+    }
+}
+
+function effortLabel(value) {
+    return ModelChoices.efforts.find((effort) => effort.value === value)?.label ?? 'Default';
+}
+
+/** Effort for the next agent, or for the open agent from its next message. */
+function effortPickerHtml(agent) {
+    const value = agent ? agent.effort ?? agentState.defaultEffort : agentState.effortChoice ?? agentState.defaultEffort;
+    return choiceMenuHtml({
+        toggle: 'agent-effort-menu',
+        option: 'agent-effort',
+        value,
+        label: `Effort: ${effortLabel(value)}`,
+        groups: [{ label: 'Effort', options: ModelChoices.efforts.map((effort) => ({ value: effort.value, label: effort.label, model: effort.help })) }],
+        open: agentState.openMenu === 'effort',
+        className: 'model-picker effort-picker',
+    });
+}
+
+async function pickEffort(value) {
+    agentState.openMenu = null;
+    const agent = selectedAgent();
+    if (!agent) {
+        agentState.effortChoice = value === agentState.defaultEffort ? null : value;
+        renderPickers();
+        $('#new-agent-input')?.focus();
+        return;
+    }
+    const previous = agent.effort;
+    agent.effort = value;
+    renderPickers();
+    try {
+        await call('set_agent_effort', { id: agent.id, effort: value });
+        $('#agent-input')?.focus();
+    } catch {
+        agent.effort = previous;
+        renderPickers();
+    }
+}
+
+/** Redraw the composer's permission, effort and model menus. */
+function renderPickers() {
+    const agent = selectedAgent();
+    const slots = [
+        ['#permission-slot', permissionPickerHtml],
+        ['#effort-slot', effortPickerHtml],
+        ['#model-slot', modelPickerHtml],
+    ];
+    for (const [selector, html] of slots) {
+        const slot = $(selector);
+        if (!slot) continue;
+        slot.innerHTML = html(agent);
+        slot.querySelector('.dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
+    }
+}
+
+function toggleMenu(menu) {
+    agentState.openMenu = agentState.openMenu === menu ? null : menu;
+    renderPickers();
+}
+
+function takeModelChoices({ providers, kinds, preferences }) {
+    agentState.defaultEffort = preferences.effort ?? '';
+    if (agentState.effortChoice === agentState.defaultEffort) agentState.effortChoice = null;
+    agentState.defaultPermission = preferences.permission_mode ?? 'auto';
+    if (agentState.permissionChoice === agentState.defaultPermission) agentState.permissionChoice = null;
+    agentState.modelGroups = ModelChoices.modelChoices(providers, kinds);
+    agentState.defaultModel = ModelChoices.choiceValue({ provider: preferences.provider, model: preferences.model });
+    const offered = (value) => ModelChoices.choiceLabel(value, agentState.modelGroups) !== null;
+    if (agentState.modelChoice && (!offered(agentState.modelChoice) || agentState.modelChoice === agentState.defaultModel)) agentState.modelChoice = null;
+    renderPickers();
+    renderSidePanel();
 }
 
 function renderNewTask(main) {
@@ -285,7 +476,12 @@ function renderNewTask(main) {
                 <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a Sentry link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
                     <span class="composer-meta">${agentIcons.branch} New worktree off <span class="mono">${escapeHtml(project?.base_branch ?? '')}</span></span>
-                    <button class="send-button" type="submit" title="Start agent (Enter)">${agentIcons.send}</button>
+                    <div class="composer-actions">
+                        <span id="permission-slot">${permissionPickerHtml(null)}</span>
+                        <span id="effort-slot">${effortPickerHtml(null)}</span>
+                        <span id="model-slot">${modelPickerHtml(null)}</span>
+                        <button class="send-button" type="submit" title="Start agent (Enter)">${agentIcons.send}</button>
+                    </div>
                 </div>
             </form>
             <div class="composer-hint">Enter to start · Shift+Enter for a new line · ⌘N for another agent</div>
@@ -350,6 +546,8 @@ function entryHtml(entry) {
         case 'user':
             return `<div class="block message-user"><div class="bubble">${escapeHtml(entry.text)}</div></div>`;
         case 'assistant':
+            // A reply being written can be empty for a moment (a retried request).
+            if (!entry.text.trim()) return '';
             return `<div class="block message-assistant markdown">${Agents.renderMarkdown(entry.text)}</div>`;
         case 'permission': {
             const decided = entry.decision != null;
@@ -372,7 +570,8 @@ function entryHtml(entry) {
                 </div>`;
         }
         case 'turn_ended':
-            return `<div class="block turn ${entry.is_error ? 'error' : ''}">${entry.is_error ? 'Stopped' : 'Worked'} for ${escapeHtml(Agents.formatDuration(entry.duration_ms))} · ${escapeHtml(Agents.formatCost(entry.cost_usd))}</div>`;
+            const tokens = Agents.tokenTotal(entry.tokens);
+            return `<div class="block turn ${entry.is_error ? 'error' : ''}"${tokens ? ` title="${escapeHtml(Agents.tokenBreakdown(entry.tokens))}"` : ''}>${entry.is_error ? 'Stopped' : 'Worked'} for ${escapeHtml(Agents.formatDuration(entry.duration_ms))}${entry.cost_usd > 0 ? ` · ${escapeHtml(Agents.formatCost(entry.cost_usd))}` : ''}${tokens ? ` · ${escapeHtml(Agents.formatTokens(tokens))} tokens` : ''}</div>`;
         case 'notice':
             return `<div class="block notice ${entry.is_error ? 'error' : ''}">${escapeHtml(entry.text)}</div>`;
         default:
@@ -572,8 +771,14 @@ async function removeProject(id) {
 
 async function startAgent(projectId, prompt) {
     if (!projectId || !prompt.trim()) return;
-    const created = await call('create_agent', { projectId, prompt });
+    const choice = agentState.modelChoice ? ModelChoices.parseChoice(agentState.modelChoice) : null;
+    const effort = agentState.effortChoice;
+    const permissionMode = agentState.permissionChoice;
+    const created = await call('create_agent', { projectId, prompt, choice, effort, permissionMode });
     agentState.drafts[`new:${projectId}`] = '';
+    agentState.modelChoice = null;
+    agentState.effortChoice = null;
+    agentState.permissionChoice = null;
     agentState.agents = Agents.upsertById(agentState.agents, created);
     renderAgentCounts();
     await selectAgent(created.id);
@@ -712,6 +917,31 @@ function bindAgentEvents() {
         if (!target || target.disabled) return;
         const agent = selectedAgent();
 
+        if (target.dataset.agentPermissionMenu) {
+            toggleMenu('permission');
+            return;
+        }
+        if (target.dataset.agentPermission !== undefined) {
+            pickPermission(target.dataset.agentPermission).catch(() => {});
+            return;
+        }
+        if (target.dataset.agentEffortMenu) {
+            toggleMenu('effort');
+            return;
+        }
+        if (target.dataset.agentEffort !== undefined) {
+            pickEffort(target.dataset.agentEffort).catch(() => {});
+            return;
+        }
+        if (target.dataset.agentModelMenu) {
+            toggleMenu('model');
+            return;
+        }
+        if (target.dataset.agentModel !== undefined) {
+            pickModel(target.dataset.agentModel).catch(() => {});
+            return;
+        }
+
         if (target.dataset.toggle) {
             agentState.expanded.has(target.dataset.toggle) ? agentState.expanded.delete(target.dataset.toggle) : agentState.expanded.add(target.dataset.toggle);
             renderTranscript();
@@ -763,6 +993,21 @@ function bindAgentEvents() {
         }
     });
 
+    // The Settings page announces which models agents can use.
+    window.addEventListener('vixen:providers-changed', (event) => takeModelChoices(event.detail));
+    document.addEventListener('click', (event) => {
+        if (agentState.openMenu && event.target.isConnected && !event.target.closest('.model-picker')) {
+            agentState.openMenu = null;
+            renderPickers();
+        }
+    });
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && agentState.openMenu) {
+            agentState.openMenu = null;
+            renderPickers();
+        }
+    });
+
     window.addEventListener('focus', markSeenIfLooking);
     document.querySelectorAll('.nav-item[data-view="agents"]').forEach((item) => item.addEventListener('click', () => setTimeout(markSeenIfLooking)));
 
@@ -779,6 +1024,8 @@ async function listenToAgents() {
 
         if (payload.id !== agentState.selectedAgentId) return;
         const finished = previous && isBusy(previous) && !isBusy(payload);
+        // The first reply settles which models can continue the conversation.
+        if (previous?.runtime !== payload.runtime) renderPickers();
         if (!previous || previous.status !== payload.status || previous.running !== payload.running || previous.base_commit !== payload.base_commit) {
             renderStatusLine();
             renderSidePanel();

@@ -12,10 +12,86 @@ const MAX_OUTPUT_CHARS: usize = 20_000;
 pub enum Event {
     Init { session_id: String },
     Text(String),
+    /// A piece of text still being written; the whole text follows as `Text`.
+    TextDelta(String),
+    /// Drop the text being written: the request is being made again.
+    TextRestart,
     ToolUse { id: String, name: String, input: Value },
     ToolResult { tool_use_id: String, output: String, is_error: bool },
     PermissionRequest { request_id: String, tool_name: String, input: Value },
-    TurnEnded { is_error: bool, cost_usd: f64, duration_ms: u64, summary: String },
+    TurnEnded { is_error: bool, cost_usd: f64, tokens: Tokens, duration_ms: u64, summary: String },
+    /// How much of the Claude plan's session and weekly limits is used.
+    Usage(Usage),
+    /// A line for the user from Vixen's engine, such as a provider's error.
+    Notice { text: String, is_error: bool },
+}
+
+/// The tokens a turn used, as the provider counted them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tokens {
+    /// Input read fresh.
+    pub input: u64,
+    /// Input read back from the provider's cache, which costs much less.
+    pub cache_read: u64,
+    /// Input written to the provider's cache.
+    pub cache_write: u64,
+    pub output: u64,
+}
+
+impl Tokens {
+    /// How big the request was.
+    pub fn prompt(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    /// The counts in an Anthropic-style `usage` object, which Claude Code reports too.
+    pub fn from_anthropic(usage: &Value) -> Self {
+        let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+        Self {
+            input: count("input_tokens"),
+            cache_read: count("cache_read_input_tokens"),
+            cache_write: count("cache_creation_input_tokens"),
+            output: count("output_tokens"),
+        }
+    }
+}
+
+impl std::ops::AddAssign for Tokens {
+    fn add_assign(&mut self, other: Self) {
+        self.input += other.input;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.output += other.output;
+    }
+}
+
+/// One limit window of the Claude plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    /// 0.0 to 1.0.
+    pub utilization: f64,
+    /// Unix seconds.
+    pub resets_at: i64,
+    /// "allowed", "allowed_warning" or "rejected".
+    pub status: String,
+}
+
+/// The plan usage Claude Code reports with every turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    /// The five-hour session window.
+    pub session: Option<Window>,
+    /// The seven-day window.
+    pub weekly: Option<Window>,
+}
+
+fn window(value: &Value) -> Option<Window> {
+    Some(Window {
+        utilization: value["utilization"].as_f64()?.clamp(0.0, 1.0),
+        resets_at: value["resetsAt"].as_i64().or_else(|| value["resets_at"].as_i64())?,
+        status: value["status"].as_str().unwrap_or("allowed").to_string(),
+    })
 }
 
 /// Parse one stdout line. Lines Vixen doesn't show (thinking, rate limits,
@@ -56,6 +132,15 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                 is_error: block["is_error"].as_bool().unwrap_or(false),
             })
             .collect(),
+        Some("rate_limit_event") => {
+            let windows = &value["rate_limit_info"]["unifiedWindows"];
+            let usage = Usage { session: window(&windows["five_hour"]), weekly: window(&windows["seven_day"]) };
+            if usage.session.is_some() || usage.weekly.is_some() {
+                vec![Event::Usage(usage)]
+            } else {
+                Vec::new()
+            }
+        }
         Some("control_request") if value["request"]["subtype"] == "can_use_tool" => vec![Event::PermissionRequest {
             request_id: value["request_id"].as_str().unwrap_or_default().to_string(),
             tool_name: value["request"]["tool_name"].as_str().unwrap_or_default().to_string(),
@@ -64,6 +149,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         Some("result") => vec![Event::TurnEnded {
             is_error: value["is_error"].as_bool().unwrap_or(false),
             cost_usd: value["total_cost_usd"].as_f64().unwrap_or(0.0),
+            tokens: Tokens::from_anthropic(&value["usage"]),
             duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
             summary: value["result"].as_str().unwrap_or_default().to_string(),
         }],
@@ -124,7 +210,12 @@ pub fn interrupt_request(request_id: &str) -> String {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Entry {
     User { text: String },
-    Assistant { text: String },
+    Assistant {
+        text: String,
+        /// Still being written. Not saved: after a restart the text is final.
+        #[serde(skip)]
+        live: bool,
+    },
     Tool {
         id: String,
         name: String,
@@ -140,7 +231,13 @@ pub enum Entry {
         input: Value,
         decision: Option<bool>,
     },
-    TurnEnded { is_error: bool, cost_usd: f64, duration_ms: u64 },
+    TurnEnded {
+        is_error: bool,
+        cost_usd: f64,
+        #[serde(default)]
+        tokens: Tokens,
+        duration_ms: u64,
+    },
     Notice { text: String, is_error: bool },
 }
 
@@ -159,8 +256,30 @@ impl Transcript {
     /// added or changed. Tool results land on the tool call they belong to.
     pub fn apply(&mut self, event: &Event, worktree: &str) -> Option<usize> {
         match event {
-            Event::Init { .. } => None,
-            Event::Text(text) => Some(self.push(Entry::Assistant { text: text.clone() })),
+            Event::Init { .. } | Event::Usage(_) => None,
+            Event::Text(text) => match self.live_text() {
+                Some(index) => {
+                    self.entries[index] = Entry::Assistant { text: text.clone(), live: false };
+                    Some(index)
+                }
+                None => Some(self.push(Entry::Assistant { text: text.clone(), live: false })),
+            },
+            Event::TextDelta(piece) => match self.live_text() {
+                Some(index) => {
+                    if let Entry::Assistant { text, .. } = &mut self.entries[index] {
+                        text.push_str(piece);
+                    }
+                    Some(index)
+                }
+                None => Some(self.push(Entry::Assistant { text: piece.clone(), live: true })),
+            },
+            Event::TextRestart => {
+                let index = self.live_text()?;
+                if let Entry::Assistant { text, .. } = &mut self.entries[index] {
+                    text.clear();
+                }
+                Some(index)
+            }
             Event::ToolUse { id, name, input } => Some(self.push(Entry::Tool {
                 id: id.clone(),
                 name: name.clone(),
@@ -187,11 +306,21 @@ impl Transcript {
                 input: input.clone(),
                 decision: None,
             })),
-            Event::TurnEnded { is_error, cost_usd, duration_ms, .. } => Some(self.push(Entry::TurnEnded {
+            Event::Notice { text, is_error } => Some(self.push(Entry::Notice { text: text.clone(), is_error: *is_error })),
+            Event::TurnEnded { is_error, cost_usd, tokens, duration_ms, .. } => Some(self.push(Entry::TurnEnded {
                 is_error: *is_error,
                 cost_usd: *cost_usd,
+                tokens: *tokens,
                 duration_ms: *duration_ms,
             })),
+        }
+    }
+
+    /// The text being written, if the last entry is one.
+    fn live_text(&self) -> Option<usize> {
+        match self.entries.last() {
+            Some(Entry::Assistant { live: true, .. }) => Some(self.entries.len() - 1),
+            _ => None,
         }
     }
 
@@ -269,7 +398,23 @@ mod tests {
     const TOOL_USE: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"git status --short","description":"Show status"}}]},"parent_tool_use_id":null}"#;
     const PERMISSION: &str = r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"printf 'hello\\n' > b.txt"},"tool_use_id":"toolu_1"}}"#;
     const TOOL_RESULT: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"?? b.txt","is_error":false}]},"parent_tool_use_id":null}"#;
-    const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":2529,"total_cost_usd":0.0053,"result":"Created b.txt","session_id":"f04eb1eb-fbf2"}"#;
+    const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":2529,"total_cost_usd":0.0053,"usage":{"input_tokens":3,"cache_read_input_tokens":12000,"cache_creation_input_tokens":800,"output_tokens":95},"result":"Created b.txt","session_id":"f04eb1eb-fbf2"}"#;
+
+    #[test]
+    fn parses_plan_usage_from_rate_limit_events() {
+        let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797339600,"rateLimitType":"five_hour",
+            "unifiedWindows":{"five_hour":{"utilization":0.27,"resetsAt":1797339600,"status":"allowed"},
+                              "seven_day":{"utilization":0.15,"resetsAt":1797814800,"status":"allowed_warning"}}},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line(line),
+            vec![Event::Usage(Usage {
+                session: Some(Window { utilization: 0.27, resets_at: 1797339600, status: "allowed".into() }),
+                weekly: Some(Window { utilization: 0.15, resets_at: 1797814800, status: "allowed_warning".into() }),
+            })]
+        );
+        // Older Claude Code versions without the windows give nothing.
+        assert!(parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#).is_empty());
+    }
 
     #[test]
     fn parses_the_session_id_from_init() {
@@ -304,7 +449,13 @@ mod tests {
     fn parses_the_end_of_a_turn() {
         assert_eq!(
             parse_line(RESULT),
-            vec![Event::TurnEnded { is_error: false, cost_usd: 0.0053, duration_ms: 2529, summary: "Created b.txt".into() }]
+            vec![Event::TurnEnded {
+                is_error: false,
+                cost_usd: 0.0053,
+                tokens: Tokens { input: 3, cache_read: 12000, cache_write: 800, output: 95 },
+                duration_ms: 2529,
+                summary: "Created b.txt".into()
+            }]
         );
     }
 
