@@ -254,6 +254,26 @@
         return { take, problem };
     }
 
+    /** Whether a comment on the diff sits on this line of this file. */
+    function commentOn(comment, path, line) {
+        return comment.path === path && comment.line === line.number && comment.side === line.side;
+    }
+
+    /** Where a diff line is, for comments: its number in the new file, or the old one for a removed line. */
+    function lineSpot(line) {
+        return line.new_number != null ? { number: line.new_number, side: 'new' } : { number: line.old_number, side: 'old' };
+    }
+
+    /** The follow-up that sends comments on the diff to the agent, each with its file, line and code. */
+    function commentsMessage(comments) {
+        const items = comments.map((comment) => {
+            const where = `\`${comment.path}\` ${comment.side === 'old' ? 'removed line' : 'line'} ${comment.line}`;
+            const code = comment.code.trim() ? ` (\`${comment.code.trim().slice(0, 120)}\`)` : '';
+            return `- ${where}${code}: ${comment.text.trim()}`;
+        });
+        return `Comments on your changes:\n\n${items.join('\n')}\n\nWork on each of them, then say what you changed.`;
+    }
+
     /** A pull request in the side panel: its number, and whether it was merged or closed. */
     function pullRequestLabel(agent) {
         const number = (agent.pull_request ?? '').match(/\/pull\/(\d+)/)?.[1];
@@ -433,6 +453,9 @@
 
     return {
         attachable,
+        commentOn,
+        commentsMessage,
+        lineSpot,
         pullRequestLabel,
         budgetState,
         insertTemplate,

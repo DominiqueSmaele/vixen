@@ -3416,7 +3416,8 @@ button.panel-row:hover {
     font-weight: 600;
 }
 
-.diff-summary .button {
+/* What comes after the totals sits at the right, together. */
+.diff-summary > :nth-child(3) {
     margin-left: auto;
 }
 
@@ -3508,6 +3509,7 @@ button.panel-row:hover {
 }
 
 .diff-number {
+    position: relative;
     width: 1%;
     padding: 0 8px;
     color: var(--faint);
@@ -3955,4 +3957,76 @@ a.panel-row {
 .overlap-hint svg {
     width: 12px;
     height: 12px;
+}
+
+/* Comments on the diff: a + on the line's number when you point at it, and notes under the line. */
+.diff-comment-add {
+    position: absolute;
+    top: 50%;
+    left: 2px;
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: var(--accent);
+    color: white;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1;
+    opacity: 0;
+    transform: translateY(-50%);
+    cursor: default;
+}
+
+.diff-line:hover .diff-comment-add,
+.diff-comment-add:focus-visible {
+    opacity: 1;
+}
+
+.diff-comments td {
+    padding: 8px 12px 8px 48px;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    font-family: var(--font);
+    white-space: normal;
+}
+
+.diff-comment {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 10px;
+    border-left: 2px solid var(--accent);
+    border-radius: 4px;
+    background: var(--surface);
+    font-size: 12.5px;
+}
+
+.diff-comment + .diff-comment,
+.diff-comment + .diff-comment-editor {
+    margin-top: 6px;
+}
+
+.diff-comment-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: 640px;
+}
+
+.diff-comment-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+}
+
+.diff-tip {
+    color: var(--faint);
+    font-size: 12px;
+    font-weight: 400;
 }

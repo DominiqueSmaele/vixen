@@ -10,6 +10,10 @@ const agentState = {
     selectedAgentId: null,
     newTaskProjectId: null,
     transcripts: {},
+    /** Comments on an agent's diff, by its id, until sent: {path, line, side, code, text}. */
+    diffComments: {},
+    /** The diff line a comment is being written on: {agentId, path, line, side, code}. */
+    commentDraft: null,
     /** Images pasted or dropped into a composer, by the drafts' keys, until sent. */
     attachments: {},
     /** Attached images in the conversation, as data URLs, by their paths. */
@@ -1013,19 +1017,53 @@ function renderDiff() {
     }
 
     const totals = Agents.diffTotals(files);
+    const comments = agentState.diffComments[agent.id] ?? [];
+    // Keep the place and the files the user folded across the redraw.
+    const scroll = body.scrollTop;
+    const folded = new Set([...body.querySelectorAll('details.diff-file:not([open]) > summary')].map((summary) => summary.dataset.path));
     body.innerHTML = `
         <div class="diff">
             <div class="diff-summary">
                 ${totals.files} ${totals.files === 1 ? 'file' : 'files'} changed
                 <span class="additions">+${totals.additions}</span>
                 <span class="deletions">−${totals.deletions}</span>
+                ${comments.length ? `<button class="button button-primary diff-send" data-action="send-comments">Send ${comments.length === 1 ? 'comment' : `${comments.length} comments`}</button>` : '<span class="diff-tip">Comment on a line with the + beside it</span>'}
                 <button class="button button-ghost" data-action="refresh-diff">Refresh</button>
             </div>
-            ${files.map(fileDiffHtml).join('')}
+            ${files.map((file) => fileDiffHtml(file, comments)).join('')}
         </div>`;
+    body.querySelectorAll('details.diff-file > summary').forEach((summary) => {
+        if (folded.has(summary.dataset.path)) summary.parentElement.open = false;
+    });
+    body.scrollTop = scroll;
+    body.querySelector('#comment-input')?.focus();
 }
 
-function fileDiffHtml(file) {
+/** The comments on one diff line, and the box to write one if it's open there. */
+function lineCommentsHtml(file, line, comments) {
+    const spot = Agents.lineSpot(line);
+    const here = comments.map((comment, index) => ({ comment, index })).filter(({ comment }) => Agents.commentOn(comment, file.path, spot));
+    const draft = agentState.commentDraft;
+    const writing = draft && draft.path === file.path && draft.line === spot.number && draft.side === spot.side;
+    if (!here.length && !writing) return '';
+    return `
+        <tr class="diff-comments"><td colspan="4">
+            ${here.map(({ comment, index }) => `<div class="diff-comment"><span>${escapeHtml(comment.text)}</span><button class="link-button" data-remove-comment="${index}">Remove</button></div>`).join('')}
+            ${
+                writing
+                    ? `<div class="diff-comment-editor">
+                           <textarea class="input" id="comment-input" rows="2" placeholder="What should the agent change here?"></textarea>
+                           <div class="diff-comment-actions">
+                               <button class="button button-ghost" data-action="cancel-comment">Cancel</button>
+                               <button class="button button-primary" data-action="add-comment">Add comment</button>
+                           </div>
+                       </div>`
+                    : ''
+            }
+        </td></tr>`;
+}
+
+function fileDiffHtml(file, comments = []) {
     const lineCount = file.hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0);
     const rows = file.binary
         ? '<tr><td colspan="4" class="diff-note">Binary file</td></tr>'
@@ -1037,11 +1075,11 @@ function fileDiffHtml(file) {
                           .map(
                               (line) => `
                                 <tr class="diff-line ${line.kind}">
-                                    <td class="diff-number">${line.old_number ?? ''}</td>
+                                    <td class="diff-number"><button class="diff-comment-add" data-comment-path="${escapeHtml(file.path)}" data-comment-line="${Agents.lineSpot(line).number}" data-comment-side="${Agents.lineSpot(line).side}" data-comment-code="${escapeHtml(line.text)}" title="Comment on this line">+</button>${line.old_number ?? ''}</td>
                                     <td class="diff-number">${line.new_number ?? ''}</td>
                                     <td class="diff-sign">${line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ''}</td>
                                     <td class="diff-text">${escapeHtml(line.text)}</td>
-                                </tr>`,
+                                </tr>${lineCommentsHtml(file, line, comments)}`,
                           )
                           .join(''),
               )
@@ -1292,6 +1330,25 @@ async function mergeAgent() {
 }
 
 /** "#7" from a GitHub pull request address. */
+function addDiffComment(agent) {
+    const draft = agentState.commentDraft;
+    const text = $('#comment-input')?.value.trim();
+    if (!draft || draft.agentId !== agent.id) return;
+    if (text) agentState.diffComments[agent.id] = [...(agentState.diffComments[agent.id] ?? []), { path: draft.path, line: draft.line, side: draft.side, code: draft.code, text }];
+    agentState.commentDraft = null;
+    renderDiff();
+}
+
+/** Send the comments on the diff as one follow-up, and go back to the conversation. */
+async function sendDiffComments(agent) {
+    const comments = agentState.diffComments[agent.id] ?? [];
+    if (!comments.length) return;
+    await call('send_to_agent', { id: agent.id, text: Agents.commentsMessage(comments) });
+    agentState.diffComments[agent.id] = [];
+    agentState.view = 'chat';
+    renderAgentMain();
+}
+
 /** Open the new-task composer with an agent's task, to change and start again. */
 function runAgain(agent) {
     const draft = Agents.rerunDraft(agent, agentState.transcripts[agent.id]);
@@ -1462,6 +1519,16 @@ function handleAction(action, agent) {
         case 'templates':
             openTemplates(document.querySelector('[data-action="templates"]'));
             break;
+        case 'add-comment':
+            if (agent) addDiffComment(agent);
+            break;
+        case 'cancel-comment':
+            agentState.commentDraft = null;
+            renderDiff();
+            break;
+        case 'send-comments':
+            if (agent) sendDiffComments(agent).catch(() => {});
+            break;
         case 'raise-budget':
             if (agent) call('raise_budget', { id: agent.id, more: agentState.budgetStep ?? 5 }).catch(() => {});
             break;
@@ -1614,6 +1681,17 @@ function bindAgentEvents() {
             if (agentState.view === 'changes') loadDiff();
         }
         if (target.dataset.panelMenu && agent) openPanelMenu(target, agent);
+        if (target.dataset.commentLine && agent) {
+            const { commentPath: path, commentSide: side, commentCode: code } = target.dataset;
+            agentState.commentDraft = { agentId: agent.id, path, line: Number(target.dataset.commentLine), side, code };
+            renderDiff();
+            return;
+        }
+        if (target.dataset.removeComment !== undefined && agent) {
+            agentState.diffComments[agent.id] = (agentState.diffComments[agent.id] ?? []).filter((_, index) => index !== Number(target.dataset.removeComment));
+            renderDiff();
+            return;
+        }
         if (target.dataset.removeAttachment !== undefined) {
             const form = target.closest('form');
             const key = form && composerKey(form);
@@ -1639,9 +1717,14 @@ function bindAgentEvents() {
     });
 
     main.addEventListener('keydown', (event) => {
+        if (event.target.id === 'comment-input' && event.key === 'Escape') {
+            handleAction('cancel-comment', selectedAgent());
+            return;
+        }
         if (event.target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
         event.preventDefault();
-        event.target.closest('form')?.requestSubmit();
+        if (event.target.id === 'comment-input') handleAction('add-comment', selectedAgent());
+        else event.target.closest('form')?.requestSubmit();
     });
 
     main.addEventListener('paste', (event) => {

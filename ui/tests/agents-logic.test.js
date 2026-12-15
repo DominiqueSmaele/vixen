@@ -379,3 +379,17 @@ test('a pull request shows its number, and whether it was merged or closed', () 
     assert.equal(logic.pullRequestLabel({ ...agent, pull_request_watch: { state: 'MERGED', seen: [] } }), '#7 · Merged');
     assert.equal(logic.pullRequestLabel({ ...agent, pull_request_watch: { state: 'OPEN', seen: [] } }), '#7');
 });
+
+test('comments on the diff go to the agent with their file, line and code', () => {
+    const comments = [
+        { path: 'src/app.rs', line: 12, side: 'new', code: '    let x = 1;', text: 'Use a constant here.' },
+        { path: 'old.rs', line: 3, side: 'old', code: '', text: 'Why remove this?' },
+    ];
+    assert.equal(
+        logic.commentsMessage(comments),
+        'Comments on your changes:\n\n- `src/app.rs` line 12 (`let x = 1;`): Use a constant here.\n- `old.rs` removed line 3: Why remove this?\n\nWork on each of them, then say what you changed.',
+    );
+    assert.deepEqual(logic.lineSpot({ old_number: 4, new_number: null }), { number: 4, side: 'old' });
+    assert.equal(logic.commentOn(comments[0], 'src/app.rs', { number: 12, side: 'new' }), true);
+    assert.equal(logic.commentOn(comments[0], 'src/app.rs', { number: 12, side: 'old' }), false);
+});
