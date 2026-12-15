@@ -2,13 +2,21 @@
 // everywhere; each view registers what its elements offer with ContextMenu.register.
 const SEPARATOR = '-';
 
+/** Something a menu offers. */
+export type MenuItem = { label: string; run: () => unknown; shortcut?: string; danger?: boolean; disabled?: boolean; hidden?: boolean };
+
+/** An item, or a line between groups of them. */
+export type MenuEntry = MenuItem | typeof SEPARATOR;
+
+type Provider = { selector: string; build: (element: Element, event: MouseEvent) => MenuEntry[] | null | undefined };
+
 /**
  * The items worth showing: hidden ones dropped, and no separator at either end or next
  * to another. Items: { label, run, shortcut?, danger?, disabled?, hidden? } or '-'.
  */
-function tidy(items) {
-    const shown = items.filter((item) => item && (item === SEPARATOR || !item.hidden));
-    const tidied = [];
+function tidy(items: (MenuEntry | null | undefined | false)[]): MenuEntry[] {
+    const shown = items.filter((item): item is MenuEntry => !!item && (item === SEPARATOR || !item.hidden));
+    const tidied: MenuEntry[] = [];
     for (const item of shown) {
         if (item === SEPARATOR && (tidied.length === 0 || tidied.at(-1) === SEPARATOR)) continue;
         tidied.push(item);
@@ -18,12 +26,12 @@ function tidy(items) {
 }
 
 /** Sections of items joined into one list, a separator between each. */
-function join(sections) {
-    return tidy(sections.filter((section) => section?.length).flatMap((section) => [...section, SEPARATOR]));
+function join(sections: (MenuEntry[] | null | undefined)[]): MenuEntry[] {
+    return tidy(sections.flatMap((section) => (section?.length ? [...section, SEPARATOR] : [])));
 }
 
 /** Where a menu of this size goes so it stays inside the window. */
-function place(x, y, width, height, viewWidth, viewHeight, margin = 6) {
+function place(x: number, y: number, width: number, height: number, viewWidth: number, viewHeight: number, margin = 6): { left: number; top: number } {
     const left = x + width + margin > viewWidth ? Math.max(margin, x - width) : x;
     const top = y + height + margin > viewHeight ? Math.max(margin, viewHeight - height - margin) : y;
     return { left, top };
@@ -31,40 +39,41 @@ function place(x, y, width, height, viewWidth, viewHeight, margin = 6) {
 
 // ---- In the app -------------------------------------------------------------------------
 
-const providers = [];
-let menu = null;
-let restoreFocus = null;
+const providers: Provider[] = [];
+let menu: HTMLDivElement | null = null;
+let restoreFocus: HTMLElement | null = null;
 
-const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const htmlEscapes: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (c) => htmlEscapes[c] ?? c);
 
 /** Offer items for elements matching the selector; build(element, event) returns them. */
-function register(selector, build) {
+function register(selector: string, build: Provider['build']): void {
     providers.push({ selector, build });
 }
 
-function close() {
+function close(): void {
     if (!menu) return;
     menu.remove();
     menu = null;
     document.removeEventListener('keydown', onKey, true);
 }
 
-function enabledButtons() {
-    return [...(menu?.querySelectorAll('.context-item:not(:disabled)') ?? [])];
+function enabledButtons(): HTMLButtonElement[] {
+    return [...(menu?.querySelectorAll<HTMLButtonElement>('.context-item:not(:disabled)') ?? [])];
 }
 
-function onKey(event) {
+function onKey(event: KeyboardEvent): void {
     if (!menu) return;
     const buttons = enabledButtons();
-    const index = buttons.indexOf(document.activeElement);
+    const index = buttons.findIndex((button) => button === document.activeElement);
     if (event.key === 'Escape') {
         close();
-        restoreFocus?.focus?.();
+        restoreFocus?.focus();
     } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         const step = event.key === 'ArrowDown' ? 1 : -1;
         buttons[(index + step + buttons.length) % buttons.length]?.focus();
     } else if (event.key === 'Enter' || event.key === ' ') {
-        if (index >= 0) buttons[index].click();
+        buttons[index]?.click();
     } else {
         return;
     }
@@ -73,12 +82,13 @@ function onKey(event) {
 }
 
 /** Show a menu of items at a point in the window. */
-function open(x, y, items) {
+function open(x: number, y: number, items: MenuEntry[]): void {
     close();
     const list = tidy(items);
     if (!list.length) return;
 
-    menu = document.createElement('div');
+    const shown = document.createElement('div');
+    menu = shown;
     menu.className = 'context-menu';
     menu.setAttribute('role', 'menu');
     menu.innerHTML = list
@@ -92,9 +102,10 @@ function open(x, y, items) {
         .join('');
     menu.addEventListener('mousedown', (event) => event.preventDefault());
     menu.addEventListener('click', (event) => {
-        const button = event.target.closest('.context-item');
+        const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('.context-item') : null;
         if (!button || button.disabled) return;
         const item = list[Number(button.dataset.index)];
+        if (!item || item === SEPARATOR) return;
         close();
         Promise.resolve()
             .then(() => item.run())
@@ -103,15 +114,15 @@ function open(x, y, items) {
     menu.addEventListener('contextmenu', (event) => event.preventDefault());
     document.body.appendChild(menu);
 
-    const { left, top } = place(x, y, menu.offsetWidth, menu.offsetHeight, window.innerWidth, window.innerHeight);
-    menu.style.left = `${left}px`;
-    menu.style.top = `${top}px`;
+    const { left, top } = place(x, y, shown.offsetWidth, shown.offsetHeight, window.innerWidth, window.innerHeight);
+    shown.style.left = `${left}px`;
+    shown.style.top = `${top}px`;
     document.addEventListener('keydown', onKey, true);
 }
 
 // ---- What every element offers ----------------------------------------------------------
 
-async function copyQuietly(text) {
+async function copyQuietly(text: string): Promise<void> {
     try {
         await navigator.clipboard.writeText(text);
     } catch {
@@ -124,11 +135,11 @@ async function copyQuietly(text) {
     }
 }
 
-const isTextField = (element) =>
+const isTextField = (element: Element): element is HTMLInputElement | HTMLTextAreaElement =>
     (element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement && /^(text|search|url|email|number|password|tel|)$/.test(element.type))) && !element.disabled;
 
 /** Cut, Copy, Paste and Select All for a text field, keeping its selection and undo. */
-function fieldItems(field) {
+function fieldItems(field: HTMLInputElement | HTMLTextAreaElement): MenuEntry[] {
     const start = field.selectionStart ?? 0;
     const end = field.selectionEnd ?? 0;
     const selected = end > start;
@@ -166,7 +177,7 @@ function fieldItems(field) {
             shortcut: '⌘V',
             disabled: !editable,
             run: async () => {
-                const text = await window.__TAURI__.core.invoke('read_clipboard');
+                const text = await window.__TAURI__.core.invoke<string | null>('read_clipboard');
                 back();
                 if (text) document.execCommand('insertText', false, text);
             },
@@ -185,8 +196,8 @@ function fieldItems(field) {
 }
 
 /** Open and Copy for a link, plus Copy for selected text: shared with the mail preview. */
-function linkAndSelectionItems(link, selection) {
-    const url = link?.getAttribute('data-href') || link?.href;
+function linkAndSelectionItems(link: Element | null, selection: string): MenuEntry[][] {
+    const url = link?.getAttribute('data-href') || (link instanceof HTMLAnchorElement ? link.href : '');
     return [
         selection ? [{ label: 'Copy', shortcut: '⌘C', run: () => copyQuietly(selection) }] : [],
         url && /^(https?:|mailto:)/.test(url)
@@ -205,11 +216,11 @@ export function installContextMenu() {
         if (event.altKey) return;
         event.preventDefault();
 
-        const target = event.target instanceof Element ? event.target : event.target.parentElement;
+        const target = event.target instanceof Element ? event.target : event.target instanceof Node ? event.target.parentElement : null;
         if (!target) return close();
-        restoreFocus = document.activeElement;
+        restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-        const sections = [];
+        const sections: MenuEntry[][] = [];
         if (isTextField(target)) {
             sections.push(fieldItems(target));
         } else {
@@ -218,8 +229,8 @@ export function installContextMenu() {
         }
 
         // The element's own items, the innermost first: a code block before its message.
-        const used = new Set();
-        for (let element = target; element && element !== document.body; element = element.parentElement) {
+        const used = new Set<Provider>();
+        for (let element: Element | null = target; element && element !== document.body; element = element.parentElement) {
             for (const provider of providers) {
                 if (used.has(provider) || !element.matches(provider.selector)) continue;
                 used.add(provider);
@@ -231,7 +242,7 @@ export function installContextMenu() {
     });
 
     document.addEventListener('mousedown', (event) => {
-        if (menu && !menu.contains(event.target)) close();
+        if (menu && !(event.target instanceof Node && menu.contains(event.target))) close();
     });
     window.addEventListener('blur', close);
     window.addEventListener('resize', close);

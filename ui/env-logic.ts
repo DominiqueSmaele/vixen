@@ -11,15 +11,21 @@ const STACKS = [
     { id: 'generic', label: 'URLs' },
 ];
 
+/** One of the stacks people pick on the mail and services pages. */
+export type Stack = (typeof STACKS)[number];
+
+/** A line of a .env file: its name and value. */
+export type EnvLine = [string, string];
+
 const HOST = '127.0.0.1';
 
-function stackOf(id) {
+function stackOf(id: string | null | undefined): Stack {
     return STACKS.find((stack) => stack.id === id) ?? STACKS[0];
 }
 
 /** Lines for Vixen's mail catcher on `port`. */
-function mailLines(stack, port) {
-    port = String(port ?? 2525);
+function mailLines(stack: string, smtpPort?: number | null): EnvLine[] {
+    const port = String(smtpPort ?? 2525);
     switch (stackOf(stack).id) {
         case 'laravel':
             return [
@@ -62,11 +68,11 @@ function mailLines(stack, port) {
 }
 
 /** The database kind of a service id such as `mysql`, `mysql@8.4` or `postgres@16`. */
-function kindOf(serviceId) {
+function kindOf(serviceId: string | null | undefined): string {
     return String(serviceId ?? '').split('@')[0];
 }
 
-function databaseLines(stack, kind, port) {
+function databaseLines(stack: string, kind: string, port: string): EnvLine[] {
     const pg = kind === 'postgres';
     const scheme = pg ? 'postgresql' : 'mysql';
     switch (stack) {
@@ -104,11 +110,11 @@ function databaseLines(stack, kind, port) {
 }
 
 /** Lines for one of Vixen's services listening on `port`. */
-function serviceLines(stack, serviceId, port) {
-    stack = stackOf(stack).id;
-    port = String(port);
+function serviceLines(chosen: string, serviceId: string, servicePort: number): EnvLine[] {
+    const stack = stackOf(chosen).id;
+    const port = String(servicePort);
     const kind = kindOf(serviceId);
-    const url = (scheme) => `${scheme}://${HOST}:${port}`;
+    const url = (scheme: string) => `${scheme}://${HOST}:${port}`;
     switch (kind) {
         case 'mysql':
         case 'postgres':
@@ -182,7 +188,7 @@ function serviceLines(stack, serviceId, port) {
                 ['TYPESENSE_API_KEY', 'vixen'],
             ];
         case 'soketi': {
-            const pusher = [
+            const pusher: EnvLine[] = [
                 ['PUSHER_APP_ID', 'app-id'],
                 ['PUSHER_APP_KEY', 'app-key'],
                 ['PUSHER_APP_SECRET', 'app-secret'],

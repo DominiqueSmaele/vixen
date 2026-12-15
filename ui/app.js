@@ -1,6 +1,6 @@
-import { ContextMenu } from './context-menu.js';
-import * as EnvLogic from './env-logic.js';
-import * as SettingsLogic from './settings-logic.js';
+import { ContextMenu } from './context-menu.ts';
+import * as EnvLogic from './env-logic.ts';
+import * as SettingsLogic from './settings-logic.ts';
 import { renderSettingsMail } from './settings.js';
 
 const { invoke } = window.__TAURI__.core;

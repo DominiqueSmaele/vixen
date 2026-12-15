@@ -1,27 +1,54 @@
 // Pure helpers for the Agents view: no DOM, no Tauri, so they can be tested without a browser.
-const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+import type { AgentView } from './rust/AgentView.ts';
+import type { Entry } from './rust/Entry.ts';
+import type { FileDiff } from './rust/FileDiff.ts';
+import type { Line } from './rust/Line.ts';
+import type { Project } from './rust/Project.ts';
+import type { Tokens } from './rust/Tokens.ts';
+import type { JsonValue } from './rust/serde_json/JsonValue.ts';
+
+/** A comment on a line of an agent's diff, until it's sent. */
+export type DiffComment = { path: string; line: number; side: 'old' | 'new'; code: string; text: string };
+
+/** Where a diff line is, for comments. */
+export type LineSpot = { number: number | null; side: 'old' | 'new' };
+
+/** A run of the conversation: one entry, or tool calls in a row. */
+export type Block = { kind: 'entry'; index: number } | { kind: 'tools'; indices: number[] };
+
+/** An agent with the agents it started. */
+export type Family = { agent: AgentView; children: AgentView[] };
+
+/** The sidebar's sections of families. */
+export type Sections = Record<'attention' | 'working' | 'queued' | 'ready' | 'settled', Family[]>;
+
+/** How an agent's status shows. */
+export type StatusInfo = { label: string; tone: 'busy' | 'attention' | 'error' | 'ready' | 'idle' };
+
+const htmlEscapes: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const escapeHtml = (value: string | number | boolean | null | undefined): string => String(value ?? '').replace(/[&<>"']/g, (c) => htmlEscapes[c] ?? c);
 
 // ---- Markdown -------------------------------------------------------------
 
 /** Inline markdown on already-escaped text: code, bold, links. */
-function inline(escaped) {
-    const codes = [];
-    let text = escaped.replace(/`([^`]+)`/g, (_, code) => {
+function inline(escaped: string): string {
+    const codes: string[] = [];
+    let text = escaped.replace(/`([^`]+)`/g, (_, code: string) => {
         codes.push(code);
         return `\u0000${codes.length - 1}\u0000`;
     });
     text = text
         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => `<a href="#" data-href="${url}">${label}</a>`);
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label: string, url: string) => `<a href="#" data-href="${url}">${label}</a>`);
     // oxlint-disable-next-line no-control-regex -- NUL marks the code spans set aside above
-    return text.replace(/\u0000(\d+)\u0000/g, (_, index) => `<code>${codes[Number(index)]}</code>`);
+    return text.replace(/\u0000(\d+)\u0000/g, (_, index: string) => `<code>${codes[Number(index)]}</code>`);
 }
 
-function isTableDivider(line) {
+function isTableDivider(line: string): boolean {
     return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line);
 }
 
-function tableCells(line) {
+function tableCells(line: string): string[] {
     return line
         .trim()
         .replace(/^\|/, '')
@@ -30,11 +57,11 @@ function tableCells(line) {
         .map((cell) => cell.trim());
 }
 
-function renderBlocks(text) {
+function renderBlocks(text: string): string {
     const lines = text.split('\n');
-    const html = [];
-    let paragraph = [];
-    let list = null;
+    const html: string[] = [];
+    let paragraph: string[] = [];
+    let list: { tag: 'ul' | 'ol'; items: string[] } | null = null;
 
     const flushParagraph = () => {
         if (paragraph.length) html.push(`<p>${paragraph.map((line) => inline(escapeHtml(line))).join('<br>')}</p>`);
@@ -55,7 +82,7 @@ function renderBlocks(text) {
             flushParagraph();
             flushList();
             const header = tableCells(line);
-            const rows = [];
+            const rows: string[][] = [];
             i += 2;
             while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
                 rows.push(tableCells(lines[i]));
@@ -76,7 +103,7 @@ function renderBlocks(text) {
             const tag = bullet ? 'ul' : 'ol';
             if (list && list.tag !== tag) flushList();
             list ??= { tag, items: [] };
-            list.items.push((bullet ?? numbered)[1]);
+            list.items.push((bullet ?? numbered)?.[1] ?? '');
         } else if (!line.trim()) {
             flushParagraph();
             flushList();
@@ -93,7 +120,7 @@ function renderBlocks(text) {
 }
 
 /** A safe subset of markdown: everything is escaped before any tag is added. */
-function renderMarkdown(text) {
+function renderMarkdown(text: string | null | undefined): string {
     const parts = String(text ?? '').split(/^```([^\n]*)\n([\s\S]*?)^```[ \t]*$/m);
     let html = '';
     for (let i = 0; i < parts.length; i += 3) {
@@ -108,7 +135,7 @@ function renderMarkdown(text) {
 
 // ---- Formatting -----------------------------------------------------------
 
-function formatDuration(ms) {
+function formatDuration(ms: number | null | undefined): string {
     const seconds = Math.round((ms ?? 0) / 1000);
     if (seconds < 60) return `${seconds}s`;
     const minutes = Math.floor(seconds / 60);
@@ -116,7 +143,7 @@ function formatDuration(ms) {
     return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, '0')}m`;
 }
 
-function formatCost(usd) {
+function formatCost(usd: number | null | undefined): string {
     const value = usd ?? 0;
     if (value === 0) return '$0';
     if (value < 0.01) return '<$0.01';
@@ -124,13 +151,13 @@ function formatCost(usd) {
 }
 
 /** Every token a turn or agent used, cached input included. */
-function tokenTotal(tokens) {
+function tokenTotal(tokens: Tokens | null | undefined): number {
     if (!tokens) return 0;
     return (tokens.input ?? 0) + (tokens.cache_read ?? 0) + (tokens.cache_write ?? 0) + (tokens.output ?? 0);
 }
 
 /** 950, 12k, 1.2M. */
-function formatTokens(count) {
+function formatTokens(count: number | null | undefined): string {
     const value = count ?? 0;
     if (value < 1000) return String(value);
     if (value < 1_000_000) return `${Math.round(value / 1000)}k`;
@@ -138,7 +165,7 @@ function formatTokens(count) {
 }
 
 /** The breakdown shown when hovering a token count. */
-function tokenBreakdown(tokens) {
+function tokenBreakdown(tokens: Tokens | null | undefined): string {
     if (!tokens) return '';
     const parts = [`${formatTokens(tokens.input)} new input`];
     if (tokens.cache_read) parts.push(`${formatTokens(tokens.cache_read)} cached`);
@@ -148,7 +175,7 @@ function tokenBreakdown(tokens) {
 }
 
 /** Label and colour for an agent's status dot and pill. */
-function statusInfo(agent) {
+function statusInfo(agent: AgentView): StatusInfo {
     switch (agent.status) {
         case 'preparing':
             return { label: 'Setting up', tone: 'busy' };
@@ -163,26 +190,26 @@ function statusInfo(agent) {
     }
 }
 
-function needsAttention(agent) {
+function needsAttention(agent: AgentView): boolean {
     return agent.status === 'needs_you' || (agent.unseen && agent.status !== 'working' && agent.status !== 'preparing');
 }
 
 /** The agent to open on launch: one asking for permission first, then the most recently finished. */
-function firstNeedingAttention(agents) {
+function firstNeedingAttention(agents: AgentView[]): AgentView | null {
     const waiting = agents.filter(needsAttention);
-    const byRecent = (a, b) => b.updated_at.localeCompare(a.updated_at);
+    const byRecent = (a: AgentView, b: AgentView) => b.updated_at.localeCompare(a.updated_at);
     return waiting.filter((agent) => agent.status === 'needs_you').sort(byRecent)[0] ?? waiting.sort(byRecent)[0] ?? null;
 }
 
 /** Projects in the order they were added, each with its agents oldest first. */
-function groupAgents(projects, agents) {
+function groupAgents(projects: Project[], agents: AgentView[]): { project: Project; agents: AgentView[] }[] {
     return projects.map((project) => ({
         project,
         agents: agents.filter((agent) => agent.project_id === project.id).sort((a, b) => a.created_at.localeCompare(b.created_at)),
     }));
 }
 
-function diffTotals(files) {
+function diffTotals(files: FileDiff[]): { files: number; additions: number; deletions: number } {
     return files.reduce((totals, file) => ({ files: totals.files + 1, additions: totals.additions + file.additions, deletions: totals.deletions + file.deletions }), {
         files: 0,
         additions: 0,
@@ -191,18 +218,18 @@ function diffTotals(files) {
 }
 
 /** Agents can merge once they've stopped working and have a worktree. */
-function canFinish(agent) {
+function canFinish(agent: AgentView): boolean {
     return ['idle', 'failed'].includes(agent.status) && !!agent.base_commit;
 }
 
 /** Insert or replace an entry at its transcript index, as the backend reports it. */
-function applyEntry(entries, index, entry) {
+function applyEntry(entries: Entry[], index: number, entry: Entry): Entry[] {
     const next = entries.slice();
     next[index] = entry;
     return next;
 }
 
-function upsertById(list, item) {
+function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
     const index = list.findIndex((existing) => existing.id === item.id);
     if (index === -1) return [...list, item];
     const next = list.slice();
@@ -214,10 +241,10 @@ function upsertById(list, item) {
  * Collapse runs of consecutive tool calls into one block, so the chat reads as
  * messages with "used 4 tools" in between rather than a wall of commands.
  */
-function groupEntries(entries) {
-    const blocks = [];
+function groupEntries(entries: Entry[]): Block[] {
+    const blocks: Block[] = [];
     entries.forEach((entry, index) => {
-        const last = blocks[blocks.length - 1];
+        const last = blocks.at(-1);
         if (entry.kind === 'tool' && last?.kind === 'tools') {
             last.indices.push(index);
         } else if (entry.kind === 'tool') {
@@ -229,17 +256,16 @@ function groupEntries(entries) {
     return blocks;
 }
 
-/** "Read, Edit, Bash": each tool once, in the order first used. */
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 const MAX_IMAGES = 6;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
 /** Which pasted or dropped files a message can take, with `already` attached, and why any were left out. */
-function attachable(files, already) {
+function attachable<T extends { type: string; size: number }>(files: T[], already: number): { take: T[]; problem: string | null } {
     const images = files.filter((file) => IMAGE_TYPES.includes(file.type));
     const small = images.filter((file) => file.size <= MAX_IMAGE_BYTES);
     const take = small.slice(0, Math.max(0, MAX_IMAGES - already));
-    let problem = null;
+    let problem: string | null = null;
     if (images.length < files.length) problem = 'Only PNG, JPEG, GIF and WebP images can be attached.';
     else if (small.length < images.length) problem = 'Images larger than 5 MB were left out. Crop them, or attach smaller ones.';
     else if (take.length < small.length) problem = `A message can carry up to ${MAX_IMAGES} images. Send the rest with the next one.`;
@@ -247,17 +273,17 @@ function attachable(files, already) {
 }
 
 /** Whether a comment on the diff sits on this line of this file. */
-function commentOn(comment, path, line) {
+function commentOn(comment: DiffComment, path: string, line: LineSpot): boolean {
     return comment.path === path && comment.line === line.number && comment.side === line.side;
 }
 
 /** Where a diff line is, for comments: its number in the new file, or the old one for a removed line. */
-function lineSpot(line) {
+function lineSpot(line: Line): LineSpot {
     return line.new_number != null ? { number: line.new_number, side: 'new' } : { number: line.old_number, side: 'old' };
 }
 
 /** The follow-up that sends comments on the diff to the agent, each with its file, line and code. */
-function commentsMessage(comments) {
+function commentsMessage(comments: DiffComment[]): string {
     const items = comments.map((comment) => {
         const where = `\`${comment.path}\` ${comment.side === 'old' ? 'removed line' : 'line'} ${comment.line}`;
         const code = comment.code.trim() ? ` (\`${comment.code.trim().slice(0, 120)}\`)` : '';
@@ -267,15 +293,16 @@ function commentsMessage(comments) {
 }
 
 /** A pull request in the side panel: its number, and whether it was merged or closed. */
-function pullRequestLabel(agent) {
+function pullRequestLabel(agent: Pick<AgentView, 'pull_request'> & { pull_request_watch?: AgentView['pull_request_watch'] }): string {
     const number = (agent.pull_request ?? '').match(/\/pull\/(\d+)/)?.[1];
     const label = number ? `#${number}` : 'Open';
-    const state = { MERGED: 'Merged', CLOSED: 'Closed' }[agent.pull_request_watch?.state];
+    const states: Record<string, string> = { MERGED: 'Merged', CLOSED: 'Closed' };
+    const state = states[agent.pull_request_watch?.state ?? ''];
     return state ? `${label} · ${state}` : label;
 }
 
 /** What the new-task composer starts with to run an agent's task again: its project, first message and picks. */
-function rerunDraft(agent, entries) {
+function rerunDraft(agent: AgentView, entries: Entry[] | null | undefined) {
     const first = (entries ?? []).find((entry) => entry.kind === 'user');
     return {
         projectId: agent.project_id,
@@ -289,36 +316,38 @@ function rerunDraft(agent, entries) {
 }
 
 /** Put a template's prompt in the composer: in place of nothing, or after what's there. */
-function insertTemplate(current, text) {
+function insertTemplate(current: string, text: string): string {
     return current.trim() ? `${current.trimEnd()}\n\n${text}` : text;
 }
 
 /** An agent's spending against its limit: null without one. `reached` stops it until it's allowed more. */
-function budgetState(agent) {
-    if (!(agent?.budget_usd > 0)) return null;
+function budgetState(agent: Pick<AgentView, 'budget_usd' | 'cost_usd'> | null | undefined): { spent: number; budget: number; reached: boolean; label: string } | null {
+    const budget = agent?.budget_usd ?? 0;
+    if (!agent || !(budget > 0)) return null;
     const spent = agent.cost_usd ?? 0;
-    return { spent, budget: agent.budget_usd, reached: spent >= agent.budget_usd, label: `${formatCost(spent)} of ${formatCost(agent.budget_usd)}` };
+    return { spent, budget, reached: spent >= budget, label: `${formatCost(spent)} of ${formatCost(budget)}` };
 }
 
 /** Whether the files can go back to before the user message at `index`: Vixen took a snapshot then, and the agent is between turns. */
-function canRestore(agent, index) {
+function canRestore(agent: AgentView | null | undefined, index: number): boolean {
     return !!agent && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
 }
 
-function toolNames(entries, indices) {
-    return [...new Set(indices.map((index) => entries[index].name))].join(', ');
+/** "Read, Edit, Bash": each tool once, in the order first used. */
+function toolNames(entries: Entry[], indices: number[]): string {
+    return [...new Set(indices.flatMap((index) => (entries[index]?.kind === 'tool' ? [entries[index].name] : [])))].join(', ');
 }
 
 /** Sidebar sections, each newest first. */
-function sectionAgents(agents) {
-    const sections = { attention: [], working: [], ready: [], settled: [] };
+function sectionAgents(agents: AgentView[]): Record<'attention' | 'working' | 'ready' | 'settled', AgentView[]> {
+    const sections: Record<'attention' | 'working' | 'ready' | 'settled', AgentView[]> = { attention: [], working: [], ready: [], settled: [] };
     for (const agent of agents) {
         if (agent.status === 'needs_you' || (agent.status === 'failed' && agent.unseen)) sections.attention.push(agent);
         else if (agent.status === 'working' || agent.status === 'preparing') sections.working.push(agent);
         else if (agent.unseen) sections.ready.push(agent);
         else sections.settled.push(agent);
     }
-    const byRecent = (a, b) => b.updated_at.localeCompare(a.updated_at);
+    const byRecent = (a: AgentView, b: AgentView) => b.updated_at.localeCompare(a.updated_at);
     Object.values(sections).forEach((list) => list.sort(byRecent));
     return sections;
 }
@@ -328,13 +357,13 @@ function sectionAgents(agents) {
  * them, in the list's sections. A family goes where its most urgent member belongs.
  * An agent whose parent isn't shown stands on its own.
  */
-function sectionFamilies(agents) {
+function sectionFamilies(agents: AgentView[]): Sections {
     const shown = new Set(agents.map((agent) => agent.id));
-    const byCreated = (a, b) => a.created_at.localeCompare(b.created_at);
+    const byCreated = (a: AgentView, b: AgentView) => a.created_at.localeCompare(b.created_at);
     const families = agents
         .filter((agent) => !agent.parent_id || !shown.has(agent.parent_id))
         .map((agent) => ({ agent, children: agents.filter((child) => child.parent_id === agent.id).sort(byCreated) }));
-    const sections = { attention: [], working: [], queued: [], ready: [], settled: [] };
+    const sections: Sections = { attention: [], working: [], queued: [], ready: [], settled: [] };
     for (const family of families) {
         const members = [family.agent, ...family.children];
         if (family.agent.status === 'queued') sections.queued.push(family);
@@ -343,11 +372,11 @@ function sectionFamilies(agents) {
         else if (members.some((agent) => agent.unseen)) sections.ready.push(family);
         else sections.settled.push(family);
     }
-    const latest = (family) =>
+    const latest = (family: Family): string =>
         [family.agent, ...family.children]
             .map((agent) => agent.updated_at)
             .sort((a, b) => a.localeCompare(b))
-            .at(-1);
+            .at(-1) ?? '';
     Object.values(sections).forEach((list) => list.sort((a, b) => latest(b).localeCompare(latest(a))));
     // Queued tasks start oldest first: list them in that order.
     sections.queued.sort((a, b) => a.agent.created_at.localeCompare(b.agent.created_at));
@@ -361,9 +390,14 @@ function sectionFamilies(agents) {
  * in sight: in a closed group it shows on top instead, so a task doesn't vanish into
  * Settled the moment it's looked at.
  */
-function sidebarLayout(sections, searching, selectedId = null, open = { working: true, settled: false }) {
+function sidebarLayout(
+    sections: Sections,
+    searching: boolean,
+    selectedId: string | null = null,
+    open = { working: true, settled: false },
+): { top: Family[]; working: Family[]; settled: Family[] } {
     if (searching) return { top: [...sections.attention, ...sections.working, ...sections.queued, ...sections.ready, ...sections.settled], working: [], settled: [] };
-    const isSelected = (family) => family.agent.id === selectedId || family.children.some((child) => child.id === selectedId);
+    const isSelected = (family: Family) => family.agent.id === selectedId || family.children.some((child) => child.id === selectedId);
     const hidden = [...(open.working ? [] : sections.working), ...(open.settled ? [] : sections.settled)].filter(isSelected);
     return {
         top: [...sections.attention, ...sections.ready, ...sections.queued, ...hidden],
@@ -377,40 +411,44 @@ function sidebarLayout(sections, searching, selectedId = null, open = { working:
  * their last turns: merging both may conflict. A reviewer shares its author's worktree,
  * so it never counts.
  */
-function overlaps(agent, agents) {
+function overlaps(agent: AgentView | null | undefined, agents: AgentView[]): { agent: AgentView; files: string[] }[] {
     if (!agent?.changed_files?.length || agent.role === 'reviewer') return [];
     const mine = new Set(agent.changed_files);
+    const worktree = agent.worktree;
+    const id = agent.id;
+    const projectId = agent.project_id;
     return agents
-        .filter((other) => other.id !== agent.id && other.project_id === agent.project_id && other.role !== 'reviewer' && other.worktree !== agent.worktree)
+        .filter((other) => other.id !== id && other.project_id === projectId && other.role !== 'reviewer' && other.worktree !== worktree)
         .map((other) => ({ agent: other, files: (other.changed_files ?? []).filter((file) => mine.has(file)) }))
         .filter((overlap) => overlap.files.length > 0);
 }
 
 /** Files both the agent and its base branch changed since it branched off. */
-function baseClashes(agent) {
+function baseClashes(agent: AgentView | null | undefined): string[] {
     const theirs = new Set(agent?.base_files ?? []);
     return (agent?.changed_files ?? []).filter((file) => theirs.has(file));
 }
 
 /** "a.rs, b.rs and 3 more". */
-function fileList(files, shown = 3) {
+function fileList(files: string[], shown = 3): string {
     const names = files.slice(0, shown).map((file) => file.split('/').pop());
     const rest = files.length - names.length;
     return rest > 0 ? `${names.join(', ')} and ${rest} more` : names.join(', ');
 }
 
 /** Open tasks of a project a new task can follow: it starts once the chosen one is merged. */
-function followable(agents, projectId) {
+function followable(agents: AgentView[], projectId: string): AgentView[] {
     return agents.filter((agent) => agent.project_id === projectId && !agent.parent_id && agent.role !== 'reviewer');
 }
 
 /** The short label a card shows for what an agent is, if anything. */
-function roleLabel(agent) {
-    return { lead: 'Lead', worker: 'Worker', reviewer: 'Review' }[agent?.role] ?? '';
+function roleLabel(agent: Pick<AgentView, 'role'> | null | undefined): string {
+    const labels: Record<string, string> = { lead: 'Lead', worker: 'Worker', reviewer: 'Review' };
+    return labels[agent?.role ?? ''] ?? '';
 }
 
 /** Agents whose title, branch or project name contains every word of the query. */
-function filterAgents(agents, projects, query) {
+function filterAgents(agents: AgentView[], projects: Project[], query: string | null | undefined): AgentView[] {
     const words = String(query ?? '')
         .toLowerCase()
         .split(/\s+/)
@@ -426,7 +464,7 @@ function filterAgents(agents, projects, query) {
 const badgeColors = ['#e2387f', '#7c6cff', '#0ea5e9', '#16a34a', '#d97706', '#9333ea', '#0d9488', '#dc2626'];
 
 /** A small coloured square with two letters, stable per project name. */
-function projectBadge(name) {
+function projectBadge(name: string | null | undefined): { letters: string; color: string } {
     const words = String(name ?? '')
         .split(/[\s._-]+/)
         .filter(Boolean);
@@ -437,9 +475,9 @@ function projectBadge(name) {
 }
 
 /** Tool input shown on a permission card or an expanded tool call. */
-function describeInput(input) {
+function describeInput(input: JsonValue | undefined): string {
     if (input == null) return '';
-    if (typeof input.command === 'string') return input.command;
+    if (typeof input === 'object' && !Array.isArray(input) && typeof input.command === 'string') return input.command;
     return JSON.stringify(input, null, 2);
 }
 

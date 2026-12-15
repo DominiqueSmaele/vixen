@@ -165,13 +165,13 @@ This applies to code comments, UI copy, error messages and commit messages alike
 ### Structure [review]
 
 - **No framework and no npm runtime dependencies.** The files are ES modules; `main.js` imports every view and then starts them, so views may import from each other. Vite+ serves them in development (`vp dev`, which `cargo tauri dev` starts) and builds them into `dist/`. Talk to Tauri through `window.__TAURI__`.
-- **Pure logic goes in `*-logic.js`** (`agents-logic.js`, `settings-logic.js`, `env-logic.js`). These files export their functions, touch no DOM and no Tauri, and are tested with Vitest in `ui/tests/`. If you can test something without a browser, it belongs there.
+- **Pure logic goes in `*-logic.ts`** (`agents-logic.ts`, `settings-logic.ts`, `env-logic.ts`). These files export typed functions, touch no DOM and no Tauri, and are tested with Vitest in `ui/tests/`. If you can test something without a browser, it belongs there.
 - The view scripts (`app.js`, `agents.js`, `settings.js`) render and handle events. Each begins with a comment saying what it draws and which helpers from `app.js` it uses.
 - Each view keeps its state in one plain object (`settingsState`, `agentState`). Render from state, and don't read state back out of the DOM.
 
 ### Safety [review]
 
-- **Every value interpolated into HTML goes through `escapeHtml()`**, including ids, file names, model output and mail. The one exception is HTML that a tested function in a `*-logic.js` file built and already escaped (`renderMarkdown`).
+- **Every value interpolated into HTML goes through `escapeHtml()`**, including ids, file names, model output and mail. The one exception is HTML that a tested function in a `*-logic.ts` file built and already escaped (`renderMarkdown`).
 - Links from content open through `data-href` and the system browser, never by navigating the web view.
 
 ### Talking to Rust [review]

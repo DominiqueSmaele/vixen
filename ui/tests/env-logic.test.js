@@ -1,6 +1,6 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import * as env from '../env-logic.js';
+import * as env from '../env-logic.ts';
 
 const value = (lines, key) => lines.find(([k]) => k === key)?.[1];
 

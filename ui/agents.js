@@ -1,10 +1,10 @@
 // The Agents view: the sidebar's task list, a quiet chat column, the diff, and a worktree panel.
 // Uses the helpers app.js defines ($, call, toast, showDialog, escapeHtml, relativeTime, state).
 
-import * as Agents from './agents-logic.js';
+import * as Agents from './agents-logic.ts';
 import { $, appendLog, call, choiceMenuHtml, copyText, escapeHtml, invoke, listen, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.js';
-import { ContextMenu } from './context-menu.js';
-import * as Settings from './settings-logic.js';
+import { ContextMenu } from './context-menu.ts';
+import * as Settings from './settings-logic.ts';
 
 const agentState = {
     projects: [],

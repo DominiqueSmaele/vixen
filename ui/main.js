@@ -2,7 +2,7 @@
 // views can use each other's functions.
 import { init } from './app.js';
 import { initAgents } from './agents.js';
-import { installContextMenu } from './context-menu.js';
+import { installContextMenu } from './context-menu.ts';
 import { initSettings } from './settings.js';
 
 installContextMenu();

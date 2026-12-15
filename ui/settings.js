@@ -5,8 +5,8 @@
 
 import { agentState } from './agents.js';
 import { $, call, choiceMenuHtml, copyText, escapeHtml, invoke, relativeTime, renderSmtp, showDialog, stackEnvHtml, state, toast } from './app.js';
-import { ContextMenu } from './context-menu.js';
-import * as Settings from './settings-logic.js';
+import { ContextMenu } from './context-menu.ts';
+import * as Settings from './settings-logic.ts';
 
 const settingsState = {
     view: null,

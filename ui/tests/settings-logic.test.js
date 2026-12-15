@@ -1,7 +1,7 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { ContextMenu as menu } from '../context-menu.js';
-import * as logic from '../settings-logic.js';
+import { ContextMenu as menu } from '../context-menu.ts';
+import * as logic from '../settings-logic.ts';
 
 test('badges hide at zero and cap at 99+', () => {
     assert.equal(logic.badgeText(0), '');

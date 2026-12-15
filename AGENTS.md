@@ -30,7 +30,7 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
 | `src-tauri/src/services.rs` | Homebrew services |
-| `ui/*-logic.js` | Pure, DOM-free logic, tested in `ui/tests/` |
+| `ui/*-logic.ts` | Pure, DOM-free logic, tested in `ui/tests/` |
 | `ui/app.js`, `agents.js`, `settings.js` | Views |
 
 ## Rules you must not break
@@ -47,7 +47,7 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
 - **UI:**
   - Every value put into HTML goes through `escapeHtml()`.
   - Call Rust through `call()`.
-  - Logic you can test without a browser belongs in a `*-logic.js` file, with a test.
+  - Logic you can test without a browser belongs in a `*-logic.ts` file, with a test.
 - **Text the user reads** (errors, buttons, notices): plain full sentences that say what to do next.
 - **Commits:** one feature per commit. The subject is imperative and says what the user gets; the body says why.
 - **Don't push, open pull requests, or run `npm run test:claude` unless the user asks.**
