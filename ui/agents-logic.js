@@ -238,6 +238,11 @@
     }
 
     /** "Read, Edit, Bash": each tool once, in the order first used. */
+    /** Whether the files can go back to before the user message at `index`: Vixen took a snapshot then, and the agent is between turns. */
+    function canRestore(agent, index) {
+        return !!agent && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
+    }
+
     function toolNames(entries, indices) {
         return [...new Set(indices.map((index) => entries[index].name))].join(', ');
     }
@@ -377,6 +382,7 @@
     }
 
     return {
+        canRestore,
         escapeHtml,
         renderMarkdown,
         formatDuration,

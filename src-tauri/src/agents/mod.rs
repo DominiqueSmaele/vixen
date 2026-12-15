@@ -2,6 +2,7 @@
 //! Claude Code CLI (driven headless over stream-json) or in Vixen's own engine on any
 //! provider's API; both report the same events, so Vixen draws the conversation itself.
 
+mod checkpoint;
 pub mod diff;
 pub mod environment;
 pub mod git;
@@ -17,6 +18,7 @@ use crate::engine::rules::{Rules, Ruling};
 use crate::engine::tools::{BoxFuture, Decision, Extras, Toolbox};
 use crate::engine::{self, Input};
 use crate::providers::Endpoint;
+pub use checkpoint::Checkpoint;
 use environment::{AgentEnv, Database};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -182,6 +184,12 @@ pub struct Agent {
     pub behind: u32,
     #[serde(default)]
     pub base_files: Vec<String>,
+    /// Snapshots of its files from before each turn, to go back to.
+    #[serde(default)]
+    pub checkpoints: Vec<Checkpoint>,
+    /// What Vixen tells the agent with the user's next message.
+    #[serde(default)]
+    pub note: Option<String>,
     pub created_at: Stamp,
     pub updated_at: Stamp,
 }
@@ -665,6 +673,8 @@ impl AgentManager {
             changed_files: Vec::new(),
             behind: 0,
             base_files: Vec::new(),
+            checkpoints: Vec::new(),
+            note: None,
             created_at: now,
             updated_at: now,
         };
@@ -710,6 +720,11 @@ impl AgentManager {
                 manager.fail(&id, error);
                 return;
             }
+            // The files as they were before the first turn, to go back to.
+            let first = manager.with_agent(&id, |saved| saved.transcript.entries.iter().position(|entry| matches!(entry, Entry::User { .. }))).ok().flatten();
+            if let Some(first) = first {
+                manager.keep_checkpoint(&id, first, manager.snapshot(&id));
+            }
             // Set up and running: the screen still shows "Setting up" until it hears so.
             manager.emit_agent(&id);
             manager.write(&id, Input::User(prompt));
@@ -735,12 +750,16 @@ impl AgentManager {
             self.kill(id);
         }
 
+        // A message that starts a turn gets a snapshot of the files from before it; one sent
+        // while the agent works joins that turn.
+        let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
         let index = self.update(id, |saved| {
             saved.agent.status = AgentStatus::Working;
             saved.agent.error = None;
             saved.agent.unseen = false;
             saved.transcript.push(Entry::User { text: text.to_string() })
         })?;
+        self.keep_checkpoint(id, index, snapshot);
         self.emit_entry(id, index);
 
         if !self.running.lock().unwrap().contains_key(id)
@@ -749,7 +768,7 @@ impl AgentManager {
             self.fail(id, error.clone());
             return Err(error);
         }
-        self.write(id, Input::User(text.to_string()));
+        self.write(id, Input::User(self.with_note(id, text.to_string())));
         Ok(())
     }
 
@@ -930,7 +949,10 @@ impl AgentManager {
             } else {
                 format!("Merged into {}. There's no remote to push to.", agent.base_branch)
             };
-            git::remove_worktree(&repo, &agent.worktree, &agent.branch)?;
+            {
+                git::drop_checkpoints(&repo, &agent.id);
+                git::remove_worktree(&repo, &agent.worktree, &agent.branch)
+            }?;
             Ok(pushed)
         })
         .await
@@ -969,7 +991,12 @@ impl AgentManager {
         self.kill(id);
         self.stop_dev_server(id);
         if let Some(repo) = repo {
-            tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &agent.worktree, &agent.branch)).await.map_err(|e| e.to_string())??;
+            tokio::task::spawn_blocking(move || {
+                git::drop_checkpoints(&repo, &agent.id);
+                git::remove_worktree(&repo, &agent.worktree, &agent.branch)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
         }
         self.release(id).await;
         self.followers_held(id);

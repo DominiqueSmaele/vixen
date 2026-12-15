@@ -68,6 +68,7 @@ const agentIcons = {
     shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6Z"/><path d="M12 9v4M12 16h.01"/></svg>',
     chevron: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
     refresh: '<svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.6"/><path d="M20 4v4.6h-4.6"/></svg>',
+    undo: '<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
     tokens: '<svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg>',
     globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3Z"/></svg>',
     database: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></svg>',
@@ -890,14 +891,18 @@ function toolGroupHtml(entries, indices, agent, isLast) {
         </div>`;
 }
 
-function entryHtml(entry, index) {
+function entryHtml(entry, index, agent) {
     switch (entry.kind) {
         case 'user':
             if (entry.text.startsWith('[Vixen] ')) {
                 // A report from one of its agents, sent by Vixen.
                 return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.team} From your team</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(8))}</div></div>`;
             }
-            return `<div class="block message-user" data-entry="${index}"><div class="bubble">${escapeHtml(entry.text)}</div></div>`;
+            return `
+                <div class="block message-user" data-entry="${index}">
+                    <div class="bubble">${escapeHtml(entry.text)}</div>
+                    ${Agents.canRestore(agent, index) ? `<button class="message-restore" data-restore="${index}" title="Put the files back to how they were before this message">${agentIcons.undo} Restore files</button>` : ''}
+                </div>`;
         case 'assistant':
             // A reply being written can be empty for a moment (a retried request).
             if (!entry.text.trim()) return '';
@@ -946,7 +951,7 @@ function renderTranscript(jumpToBottom = false) {
 
     body.innerHTML = `<div class="transcript">${blocks
         .map((block, position) =>
-            block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent, position === blocks.length - 1) : entryHtml(entries[block.index], block.index),
+            block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent, position === blocks.length - 1) : entryHtml(entries[block.index], block.index, agent),
         )
         .join('')}</div>`;
     body.scrollTop = stick ? body.scrollHeight : previousScroll;
@@ -1186,6 +1191,21 @@ async function mergeAgent() {
 function pullRequestNumber(url) {
     const number = url.match(/\/pull\/(\d+)/)?.[1];
     return number ? `#${number}` : '';
+}
+
+/** Put the agent's files back to how they were before one of the user's messages. */
+async function restoreFiles(agent, entry) {
+    const result = await showDialog({
+        title: 'Restore the files?',
+        body: `<p class="dialog-text">The files and the branch go back to how they were before this message. Everything the agent changed since is undone, commits too. Files git ignores, like installed dependencies, stay as they are.</p><p class="dialog-text dialog-note">The conversation stays, and the agent hears about it with your next message.</p>`,
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Restore files', value: 'restore', className: 'button-danger' },
+        ],
+    });
+    if (!result) return;
+    await call('restore_checkpoint', { id: agent.id, entry });
+    toast('Files restored.');
 }
 
 async function openPullRequest() {
@@ -1431,6 +1451,7 @@ function bindAgentEvents() {
             if (agentState.view === 'changes') loadDiff();
         }
         if (target.dataset.panelMenu && agent) openPanelMenu(target, agent);
+        if (target.dataset.restore && agent) restoreFiles(agent, Number(target.dataset.restore)).catch(() => {});
         if (target.dataset.openIn && agent) call('open_agent_in', { id: agent.id, target: target.dataset.openIn });
         if (target.dataset.action) handleAction(target.dataset.action, agent);
     });

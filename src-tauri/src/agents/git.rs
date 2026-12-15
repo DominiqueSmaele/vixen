@@ -16,6 +16,63 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Like `run`, with extra environment variables.
+fn run_with(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String, String> {
+    let mut command = Command::new("git");
+    command.args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().map_err(|e| format!("Couldn't run git: {e}"))?;
+    if output.status.success() { Ok(String::from_utf8_lossy(&output.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&output.stderr).trim().to_string()) }
+}
+
+/// Save how the worktree looks now, every file git doesn't ignore, as a commit on top of
+/// HEAD. No branch points at it and nothing in the worktree changes; a ref under
+/// refs/vixen/checkpoints/<agent> keeps git from cleaning it up.
+pub fn checkpoint(worktree: &Path, agent: &str) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let index = run(worktree, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    // A copy of the real index, so git only looks again at files that changed.
+    let temp = std::env::temp_dir().join(format!("vixen-checkpoint-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::copy(index.trim(), &temp);
+    let saved = (|| {
+        let env = [("GIT_INDEX_FILE", temp.as_path())];
+        run_with(worktree, &["add", "-A"], &env)?;
+        let tree = run_with(worktree, &["write-tree"], &env)?;
+        let head = run(worktree, &["rev-parse", "HEAD"])?;
+        let commit = run(worktree, &["-c", "user.name=Vixen", "-c", "user.email=vixen@localhost", "commit-tree", tree.trim(), "-p", head.trim(), "-m", "Vixen checkpoint"])?;
+        let commit = commit.trim().to_string();
+        run(worktree, &["update-ref", &format!("refs/vixen/checkpoints/{agent}/{commit}"), &commit])?;
+        Ok(commit)
+    })();
+    let _ = std::fs::remove_file(&temp);
+    saved.map_err(|error: String| format!("Vixen couldn't save a snapshot of the files: {error}"))
+}
+
+/// Put the worktree's files and branch back as `checkpoint` saved them. Files created since
+/// are removed; files git ignores stay as they are.
+pub fn restore(worktree: &Path, checkpoint: &str) -> Result<(), String> {
+    let restored = (|| {
+        let head = run(worktree, &["rev-parse", &format!("{checkpoint}^")])?;
+        // Every file in the index, so the ones made since are removed with the rest.
+        run(worktree, &["add", "-A"])?;
+        run(worktree, &["read-tree", "-u", "--reset", checkpoint])?;
+        // The branch back where it was; the files stay as restored, untracked ones untracked.
+        run(worktree, &["reset", "-q", head.trim()])?;
+        Ok(())
+    })();
+    restored.map_err(|error: String| format!("Vixen couldn't restore the files: {error}"))
+}
+
+/// Let git clean up an agent's snapshots.
+pub fn drop_checkpoints(repo: &Path, agent: &str) {
+    let Ok(refs) = run(repo, &["for-each-ref", "--format=%(refname)", &format!("refs/vixen/checkpoints/{agent}/")]) else { return };
+    for name in refs.lines().filter(|name| !name.is_empty()) {
+        let _ = run(repo, &["update-ref", "-d", name]);
+    }
+}
+
 pub fn is_repository(dir: &Path) -> bool {
     run(dir, &["rev-parse", "--show-toplevel"]).is_ok()
 }
@@ -212,6 +269,35 @@ pub mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn a_checkpoint_brings_back_files_and_commits_without_touching_ignored_ones() {
+        let test = TestRepo::new("checkpoint");
+        let worktree = test.root.join("wt");
+        create_worktree(&test.repo, &worktree, "vixen/cp", "main").unwrap();
+        std::fs::write(worktree.join(".gitignore"), "deps/\n").unwrap();
+        std::fs::write(worktree.join("notes.txt"), "mine, not committed\n").unwrap();
+        let before_head = run(&worktree, &["rev-parse", "HEAD"]).unwrap();
+        let saved = checkpoint(&worktree, "agent-1").unwrap();
+        assert!(run(&worktree, &["status", "--porcelain"]).unwrap().contains("?? notes.txt"), "taking one changes nothing");
+
+        // A turn: edits, a new file, a commit, and something ignored.
+        std::fs::write(worktree.join("notes.txt"), "rewritten\n").unwrap();
+        std::fs::write(worktree.join("new.txt"), "new\n").unwrap();
+        commit_all(&worktree, "agent's work").unwrap();
+        std::fs::create_dir_all(worktree.join("deps")).unwrap();
+        std::fs::write(worktree.join("deps/lib.js"), "x").unwrap();
+
+        restore(&worktree, &saved).unwrap();
+        assert_eq!(std::fs::read_to_string(worktree.join("notes.txt")).unwrap(), "mine, not committed\n");
+        assert!(!worktree.join("new.txt").exists());
+        assert_eq!(run(&worktree, &["rev-parse", "HEAD"]).unwrap(), before_head, "the commit is undone");
+        assert!(run(&worktree, &["status", "--porcelain"]).unwrap().contains("?? notes.txt"), "still untracked, as it was");
+        assert!(worktree.join("deps/lib.js").exists(), "ignored files stay");
+
+        drop_checkpoints(&test.repo, "agent-1");
+        assert_eq!(run(&test.repo, &["for-each-ref", "refs/vixen/"]).unwrap(), "");
     }
 
     #[test]

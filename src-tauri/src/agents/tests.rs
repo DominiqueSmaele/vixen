@@ -1288,6 +1288,8 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 changed_files: Vec::new(),
                 behind: 0,
                 base_files: Vec::new(),
+                checkpoints: Vec::new(),
+                note: None,
                 parent_id: None,
                 role: Role::Solo,
                 reports: false,
@@ -1866,4 +1868,48 @@ async fn the_hub_refuses_what_the_projects_rules_never_allow() {
         let text = answer["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("never allow this") && !text.contains("SECRET"), "{text}");
     }
+}
+
+#[tokio::test]
+async fn restoring_a_checkpoint_undoes_the_turns_since_and_tells_the_agent() {
+    let fixture = Fixture::new("checkpoint");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "please-write a file").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let worktree = fixture.agent(&id).agent.worktree;
+    assert!(worktree.join("made.txt").exists());
+
+    let users: Vec<usize> = fixture.manager.transcript(&id).unwrap().iter().enumerate().filter(|(_, entry)| matches!(entry, Entry::User { .. })).map(|(index, _)| index).collect();
+    let checkpoints = fixture.agent(&id).agent.checkpoints;
+    assert_eq!(checkpoints.iter().map(|checkpoint| checkpoint.entry).collect::<Vec<_>>(), users, "one before each turn");
+    fixture.manager.restore_checkpoint(&id, users[1]).unwrap();
+    assert!(!worktree.join("made.txt").exists());
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(matches!(transcript.last(), Some(Entry::Notice { text, .. }) if text.contains("before “please-write a file”")), "{transcript:?}");
+
+    fixture.manager.send(&id, "Carry on").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    // The note goes first, with the message, and only once.
+    let note = sent.find("put the worktree's files and branch back").expect(&sent);
+    assert!(note < sent.find("Carry on").unwrap() && sent.matches("put the worktree's").count() == 1, "{sent}");
+}
+
+#[tokio::test]
+async fn files_are_only_restored_between_turns() {
+    let fixture = Fixture::new("checkpoint-busy");
+    let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    let error = fixture.manager.restore_checkpoint(&id, 0).unwrap_err();
+    assert!(error.contains("still working"), "{error}");
+    assert!(fixture.manager.restore_checkpoint(&id, 7).is_err(), "no snapshot for a message that isn't there");
+}
+
+#[test]
+fn an_agent_saved_before_checkpoints_loads_without_any() {
+    let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[{"kind":"user","text":"Hi"}]}}"#;
+    let saved: Saved = serde_json::from_str(saved).unwrap();
+    assert!(saved.agent.checkpoints.is_empty());
+    assert_eq!(saved.agent.note, None);
 }

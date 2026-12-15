@@ -1,0 +1,76 @@
+//! Checkpoints: before each turn Vixen saves a snapshot of the agent's files, so the user
+//! can put them back as they were before any of their messages.
+
+use serde::{Deserialize, Serialize};
+
+use super::{AgentManager, AgentStatus, Entry, git};
+
+/// A snapshot of an agent's files, taken just before the turn its user message started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// The transcript entry of that user message.
+    pub entry: usize,
+    /// The snapshot's commit.
+    pub commit: String,
+}
+
+impl AgentManager {
+    /// A snapshot of the agent's files as they are now; None when git can't take one, as
+    /// a turn shouldn't wait on it.
+    pub(super) fn snapshot(&self, id: &str) -> Option<String> {
+        let worktree = self.with_agent(id, |saved| saved.agent.worktree.clone()).ok()?;
+        git::checkpoint(&worktree, id).ok()
+    }
+
+    /// Remember `commit` as the snapshot from before the user message at `entry`.
+    pub(super) fn keep_checkpoint(&self, id: &str, entry: usize, commit: Option<String>) {
+        if let Some(commit) = commit {
+            let _ = self.update(id, |saved| saved.agent.checkpoints.push(Checkpoint { entry, commit }));
+        }
+    }
+
+    /// Put the agent's files and branch back to how they were before the user message at
+    /// `entry`, and tell the agent so with the next message.
+    pub fn restore_checkpoint(&self, id: &str, entry: usize) -> Result<(), String> {
+        let (status, worktree, commit, message) = self.with_agent(id, |saved| {
+            let commit = saved.agent.checkpoints.iter().find(|checkpoint| checkpoint.entry == entry).map(|checkpoint| checkpoint.commit.clone());
+            let message = match saved.transcript.entries.get(entry) {
+                Some(Entry::User { text }) => excerpt(text),
+                _ => String::new(),
+            };
+            (saved.agent.status, saved.agent.worktree.clone(), commit, message)
+        })?;
+        let commit = commit.ok_or("Vixen has no snapshot of the files from before that message.")?;
+        if matches!(status, AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Preparing) {
+            return Err("The agent is still working. Stop it, or wait for its turn to end, then restore the files.".into());
+        }
+        // How things are now, in case the user wants them back: git keeps it under the agent's checkpoints.
+        let _ = git::checkpoint(&worktree, id);
+        git::restore(&worktree, &commit)?;
+
+        let index = self.update(id, |saved| {
+            saved.agent.note = Some(format!(
+                "[Vixen] The user put the worktree's files and branch back to how they were before their message “{message}”. Everything changed since then is undone, commits too: look at the files again before relying on what you saw earlier."
+            ));
+            saved.transcript.push(Entry::Notice { text: format!("Restored the files to how they were before “{message}”."), is_error: false })
+        })?;
+        self.emit_entry(id, index);
+        self.emit_agent(id);
+        self.refresh_standing(id);
+        Ok(())
+    }
+
+    /// The text to send the agent for a user message: with Vixen's note first, if one waits.
+    pub(super) fn with_note(&self, id: &str, text: String) -> String {
+        match self.update(id, |saved| saved.agent.note.take()) {
+            Ok(Some(note)) => format!("{note}\n\n{text}"),
+            _ => text,
+        }
+    }
+}
+
+/// The start of a message, to name it by.
+fn excerpt(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    if line.chars().count() > 60 { format!("{}…", line.chars().take(60).collect::<String>().trim_end()) } else { line.to_string() }
+}

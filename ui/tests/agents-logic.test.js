@@ -318,3 +318,17 @@ test('the selected task stays in sight instead of hiding in a closed group', () 
     assert.deepEqual(ids(opened.top), [], 'in an open group it stays where it was clicked');
     assert.deepEqual(ids(opened.settled), ['lead', 'old']);
 });
+
+test('files can be restored to before a message with a snapshot, between turns', () => {
+    const agent = {
+        status: 'idle',
+        checkpoints: [
+            { entry: 0, commit: 'a' },
+            { entry: 4, commit: 'b' },
+        ],
+    };
+    assert.equal(logic.canRestore(agent, 4), true);
+    assert.equal(logic.canRestore(agent, 2), false, 'no snapshot for that message');
+    assert.equal(logic.canRestore({ ...agent, status: 'working' }, 4), false, 'not while it works');
+    assert.equal(logic.canRestore({ status: 'idle' }, 0), false, 'an agent saved before checkpoints has none');
+});
