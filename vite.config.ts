@@ -19,7 +19,7 @@ export default defineConfig({
     },
     test: {
         root: '.',
-        include: ['ui/tests/**/*.test.{js,ts}'],
+        include: ['ui/tests/**/*.test.ts'],
     },
     fmt: {
         ignorePatterns: ['dist/**', 'src-tauri/**', 'package-lock.json', '**/*.md', 'ui/rust/**'],

@@ -1,6 +1,7 @@
 // Vixen's own right-click menu. The web view's menu (Reload, Inspect Element) is replaced
 // everywhere; each view registers what its elements offer with ContextMenu.register.
-const SEPARATOR = '-';
+// `as const` keeps it the literal '-' rather than any string inside ContextMenu.
+const SEPARATOR = '-' as const;
 
 /** Something a menu offers. */
 export type MenuItem = { label: string; run: () => unknown; shortcut?: string; danger?: boolean; disabled?: boolean; hidden?: boolean };
@@ -8,7 +9,7 @@ export type MenuItem = { label: string; run: () => unknown; shortcut?: string; d
 /** An item, or a line between groups of them. */
 export type MenuEntry = MenuItem | typeof SEPARATOR;
 
-type Provider = { selector: string; build: (element: Element, event: MouseEvent) => MenuEntry[] | null | undefined };
+type Provider = { selector: string; build: (element: HTMLElement, event: MouseEvent) => MenuEntry[] | null | undefined };
 
 /**
  * The items worth showing: hidden ones dropped, and no separator at either end or next
@@ -46,9 +47,12 @@ let restoreFocus: HTMLElement | null = null;
 const htmlEscapes: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (c) => htmlEscapes[c] ?? c);
 
-/** Offer items for elements matching the selector; build(element, event) returns them. */
-function register(selector: string, build: Provider['build']): void {
-    providers.push({ selector, build });
+/**
+ * Offer items for elements matching the selector; build(element, event) returns them.
+ * `T` is the kind of element the selector matches.
+ */
+function register<T extends HTMLElement = HTMLElement>(selector: string, build: (element: T, event: MouseEvent) => MenuEntry[] | null | undefined): void {
+    providers.push({ selector, build: build as Provider['build'] });
 }
 
 function close(): void {
@@ -197,7 +201,8 @@ function fieldItems(field: HTMLInputElement | HTMLTextAreaElement): MenuEntry[] 
 
 /** Open and Copy for a link, plus Copy for selected text: shared with the mail preview. */
 function linkAndSelectionItems(link: Element | null, selection: string): MenuEntry[][] {
-    const url = link?.getAttribute('data-href') || (link instanceof HTMLAnchorElement ? link.href : '');
+    // A link in the mail preview belongs to the preview's own frame, so check for `href` rather than use instanceof.
+    const url = link?.getAttribute('data-href') || (link && 'href' in link && typeof link.href === 'string' ? link.href : '');
     return [
         selection ? [{ label: 'Copy', shortcut: '⌘C', run: () => copyQuietly(selection) }] : [],
         url && /^(https?:|mailto:)/.test(url)
@@ -231,6 +236,7 @@ export function installContextMenu() {
         // The element's own items, the innermost first: a code block before its message.
         const used = new Set<Provider>();
         for (let element: Element | null = target; element && element !== document.body; element = element.parentElement) {
+            if (!(element instanceof HTMLElement)) continue;
             for (const provider of providers) {
                 if (used.has(provider) || !element.matches(provider.selector)) continue;
                 used.add(provider);

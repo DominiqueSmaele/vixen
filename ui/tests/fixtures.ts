@@ -1,0 +1,114 @@
+// Whole objects of the shapes Rust sends, for tests: each test names only the fields it is about.
+
+import type { AgentView } from '../rust/AgentView.ts';
+import type { Entry } from '../rust/Entry.ts';
+import type { FileDiff } from '../rust/FileDiff.ts';
+import type { Kind } from '../rust/Kind.ts';
+import type { Model } from '../rust/Model.ts';
+import type { Project } from '../rust/Project.ts';
+import type { Provider } from '../rust/Provider.ts';
+import type { SearchService } from '../rust/SearchService.ts';
+
+export function agent(fields: Partial<AgentView> = {}): AgentView {
+    return {
+        pending_permissions: 0,
+        running: false,
+        dev_server: false,
+        runtime: null,
+        id: 'agent',
+        parent_id: null,
+        role: 'solo',
+        reports: false,
+        unreported: false,
+        after: null,
+        project_id: 'project',
+        title: 'A task',
+        branch: 'vixen/a-task',
+        worktree: '/worktrees/a-task',
+        base_branch: 'main',
+        base_commit: '',
+        session_id: null,
+        status: 'idle',
+        error: null,
+        cost_usd: 0,
+        tokens: { input: 0, cache_read: 0, cache_write: 0, output: 0 },
+        unseen: false,
+        choice: null,
+        effort: null,
+        permission_mode: null,
+        pull_request: null,
+        env: { port: null, database: null, redis_db: null, mail_user: null, changed: [] },
+        changed_files: [],
+        behind: 0,
+        base_files: [],
+        checkpoints: [],
+        note: null,
+        interrupted: false,
+        budget_usd: null,
+        pull_request_watch: { state: '', seen: [] },
+        closes: null,
+        created_at: '2026-12-15T09:00:00+01:00',
+        updated_at: '2026-12-15T09:00:00+01:00',
+        ...fields,
+    };
+}
+
+export function project(fields: Partial<Project> = {}): Project {
+    return {
+        id: 'project',
+        name: 'project',
+        path: '/code/project',
+        base_branch: 'main',
+        settings: { copy_files: [], copy_folders: [], setup_script: '', own_database: false, dev_command: '', rules: { allow: [], deny: [] } },
+        ...fields,
+    };
+}
+
+export function fileDiff(fields: Partial<FileDiff> = {}): FileDiff {
+    return { path: 'file.txt', old_path: null, status: 'modified', binary: false, additions: 0, deletions: 0, hunks: [], ...fields };
+}
+
+export function tool(name: string): Entry {
+    return { kind: 'tool', id: name, name, summary: name, input: null, output: null, is_error: false };
+}
+
+export function permission(): Entry {
+    return { kind: 'permission', request_id: 'request', tool_name: 'Bash', summary: 'ls', input: null, decision: null };
+}
+
+export function model(id: string, name = ''): Model {
+    return { id, name, custom: false };
+}
+
+export function kind(fields: Partial<Kind> & Pick<Kind, 'id' | 'name' | 'auth' | 'api'>): Kind {
+    return {
+        default_base_url: '',
+        models_path: '',
+        listing: 'data',
+        key_url: '',
+        chat_path: '',
+        needs_base_url: false,
+        builtin: false,
+        seeds: [],
+        ...fields,
+    };
+}
+
+export function provider(fields: Partial<Provider> = {}): Provider {
+    return {
+        id: 'p',
+        kind: 'openrouter',
+        name: 'OpenRouter',
+        base_url: '',
+        enabled: true,
+        available: [],
+        models: [],
+        key_hint: 'abcd',
+        refreshed_at: null,
+        ...fields,
+    };
+}
+
+export function searchService(id: string, name: string, keyHint = ''): SearchService {
+    return { id, name, key_url: '', key_hint: keyHint };
+}

@@ -1,12 +1,38 @@
 import { ContextMenu } from './context-menu.ts';
 import * as EnvLogic from './env-logic.ts';
+import type { EnvLine } from './env-logic.ts';
+import type { LogLine } from './rust/LogLine.ts';
+import type { MailDetail } from './rust/MailDetail.ts';
+import type { MailServerStatus } from './rust/MailServerStatus.ts';
+import type { MailSummary } from './rust/MailSummary.ts';
+import type { ServiceView } from './rust/ServiceView.ts';
+import type { Status } from './rust/Status.ts';
+import type { Usage } from './rust/Usage.ts';
 import * as SettingsLogic from './settings-logic.ts';
-import { renderSettingsMail } from './settings.js';
+import { renderSettingsMail } from './settings.ts';
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const state = {
+/** The mail and services views, and what the sidebar's footer shows. */
+type AppState = {
+    view: string;
+    mails: MailSummary[];
+    /** Mails that arrived since the list was last drawn, to highlight. */
+    newIds: Set<string>;
+    selectedId: string | null;
+    detail: MailDetail | null;
+    tab: string;
+    device: string;
+    search: string;
+    services: ServiceView[];
+    smtp: MailServerStatus | null;
+    /** What the log drawer shows: a service's id, or `agent:<id>` for an agent's app. */
+    logServiceId: string | null;
+    usage: Usage | null;
+};
+
+const state: AppState = {
     view: 'mail',
     mails: [],
     newIds: new Set(),
@@ -18,13 +44,33 @@ const state = {
     services: [],
     smtp: null,
     logServiceId: null,
+    usage: null,
 };
 
-const $ = (selector) => document.querySelector(selector);
+/** The first element matching `selector`, or null. `T` is the kind of element it is. */
+const $ = <T extends HTMLElement = HTMLElement>(selector: string): T | null => document.querySelector<T>(selector);
 
-const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+/** An element index.html always has. A missing one is a bug in Vixen, so this throws. */
+function need<T extends HTMLElement = HTMLElement>(selector: string): T {
+    const element = document.querySelector<T>(selector);
+    if (!element) throw new Error(`Vixen's page has no ${selector}.`);
+    return element;
+}
 
-const icons = {
+/**
+ * The element an event happened in, or its nearest ancestor, matching `selector`. It asks the
+ * target for `closest` rather than use instanceof, because the mail preview's elements belong
+ * to the preview's own frame.
+ */
+function closest<T extends Element = HTMLElement>(event: Event, selector: string): T | null {
+    const target = event.target as Partial<Element> | null;
+    return (target?.closest?.(selector) as T | null | undefined) ?? null;
+}
+
+const htmlEscapes: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const escapeHtml = (value: string | number | boolean | null | undefined): string => String(value ?? '').replace(/[&<>"']/g, (c) => htmlEscapes[c] ?? c);
+
+const icons: Record<string, string> = {
     mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>',
     paperclip: '<svg viewBox="0 0 24 24"><path d="m21 11-8.6 8.6a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/></svg>',
     trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
@@ -45,7 +91,7 @@ const icons = {
     meilisearch: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/><path d="M8.5 11h5"/></svg>',
 };
 
-const serviceColors = {
+const serviceColors: Record<string, string> = {
     redis: 'linear-gradient(135deg, #ff5a4a, #c9271c)',
     mysql: 'linear-gradient(135deg, #2b9bb8, #00617a)',
     postgres: 'linear-gradient(135deg, #5a8fd0, #2c5b91)',
@@ -56,20 +102,21 @@ const avatarColors = ['#5b47e0', '#e2387f', '#0ea5e9', '#16a34a', '#d97706', '#9
 
 // ---- Helpers ----------------------------------------------------------------
 
-async function call(command, args = {}) {
+/** Call a Tauri command; a failure shows its error and still rejects. */
+async function call<T = unknown>(command: string, args: Record<string, unknown> = {}): Promise<T> {
     try {
-        return await invoke(command, args);
+        return await invoke<T>(command, args);
     } catch (error) {
         toast(String(error), 'error');
         throw error;
     }
 }
 
-function toast(message, kind = 'success') {
+function toast(message: string, kind: 'success' | 'error' = 'success'): void {
     const element = document.createElement('div');
     element.className = `toast ${kind}`;
     element.innerHTML = `<span class="dot"></span><span>${escapeHtml(message)}</span>`;
-    $('#toasts').appendChild(element);
+    need('#toasts').appendChild(element);
 
     setTimeout(
         () => {
@@ -80,7 +127,7 @@ function toast(message, kind = 'success') {
     );
 }
 
-async function copyText(text) {
+async function copyText(text: string): Promise<void> {
     try {
         await navigator.clipboard.writeText(text);
     } catch {
@@ -94,7 +141,7 @@ async function copyText(text) {
     toast('Copied to clipboard');
 }
 
-function envBlock(lines) {
+function envBlock(lines: EnvLine[]): string {
     const text = lines.map(([key, value]) => `${key}=${value}`).join('\n');
     const rows = lines.map(([key, value]) => `<div><span class="env-key">${escapeHtml(key)}</span>=<span class="env-value">${escapeHtml(value)}</span></div>`).join('');
 
@@ -102,23 +149,23 @@ function envBlock(lines) {
 }
 
 /** The stack the user last picked for .env lines: Laravel, Rails, Django, … */
-function currentStack() {
+function currentStack(): string {
     return EnvLogic.stackOf(localStorage.getItem('vixen.stack')).id;
 }
 
-function mailEnvLines() {
+function mailEnvLines(): EnvLine[] {
     return EnvLogic.mailLines(currentStack(), state.smtp?.port ?? 2525);
 }
 
 /** `.env` lines for 'mail' or a service id, in the stack picked. */
-function envLinesFor(source) {
+function envLinesFor(source: string): EnvLine[] {
     if (source === 'mail') return mailEnvLines();
     const service = serviceById(source);
     return service ? EnvLogic.serviceLines(currentStack(), service.id, service.port) : [];
 }
 
 /** A stack picker over the `.env` lines for 'mail' or a service; every one on screen follows the pick. */
-function stackEnvHtml(source) {
+function stackEnvHtml(source: string): string {
     const stack = currentStack();
     const chips = EnvLogic.STACKS.map(
         (choice) => `<button type="button" class="stack-chip ${choice.id === stack ? 'selected' : ''}" data-stack="${choice.id}">${escapeHtml(choice.label)}</button>`,
@@ -126,16 +173,38 @@ function stackEnvHtml(source) {
     return `<div class="stack-env" data-stack-env="${escapeHtml(source)}"><div class="stack-picker">${chips}</div>${envBlock(envLinesFor(source))}</div>`;
 }
 
-function pickStack(stack) {
+function pickStack(stack: string): void {
     localStorage.setItem('vixen.stack', stack);
-    document.querySelectorAll('[data-stack-env]').forEach((element) => (element.outerHTML = stackEnvHtml(element.dataset.stackEnv)));
+    document.querySelectorAll<HTMLElement>('[data-stack-env]').forEach((element) => (element.outerHTML = stackEnvHtml(element.dataset.stackEnv ?? '')));
 }
 
 /**
  * A dropdown with grouped options. `toggle` and `option` are the data attributes the caller
  * listens for: `data-${toggle}` opens it, `data-${option}="value"` picks a value.
  */
-function choiceMenuHtml({ toggle, option, value, label, groups, open, className = '', align = 'right' }) {
+/** A choice in a dropdown; `model` is its tooltip when it differs from the label. */
+type Choice = { value: string; label: string; model?: string };
+
+function choiceMenuHtml({
+    toggle,
+    option,
+    value,
+    label,
+    groups,
+    open,
+    className = '',
+    align = 'right',
+}: {
+    toggle: string;
+    option: string;
+    /** The picked value; null when nothing is picked, as in an "Add …" menu. */
+    value: string | null;
+    label: string;
+    groups: { label: string; options: Choice[] }[];
+    open: boolean;
+    className?: string;
+    align?: 'left' | 'right';
+}): string {
     const chevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>';
     const check = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
     const menu = groups
@@ -162,22 +231,22 @@ function choiceMenuHtml({ toggle, option, value, label, groups, open, className 
 }
 
 /** The bare address in "Name <address>". */
-function emailAddress(address) {
+function emailAddress(address: string | null | undefined): string {
     return /<(.+)>$/.exec(address ?? '')?.[1] ?? address ?? '';
 }
 
-function displayName(address) {
+function displayName(address: string | null | undefined): string {
     const match = /^(.*?)\s*<(.+)>$/.exec(address ?? '');
     return match ? match[1] || match[2] : address || 'Unknown sender';
 }
 
-function initials(address) {
+function initials(address: string | null | undefined): string {
     const name = displayName(address).replace(/@.*/, '');
     const parts = name.split(/[\s._-]+/).filter(Boolean);
     return ((parts[0]?.[0] ?? '?') + (parts[1]?.[0] ?? '')).toUpperCase();
 }
 
-function colorFor(text) {
+function colorFor(text: string | null | undefined): string {
     let hash = 0;
     for (const char of text ?? '') {
         hash = (hash * 31 + char.charCodeAt(0)) | 0;
@@ -185,7 +254,7 @@ function colorFor(text) {
     return avatarColors[Math.abs(hash) % avatarColors.length];
 }
 
-function relativeTime(iso) {
+function relativeTime(iso: string): string {
     const date = new Date(iso);
     const seconds = (Date.now() - date.getTime()) / 1000;
     const today = new Date();
@@ -198,92 +267,116 @@ function relativeTime(iso) {
     return date.toLocaleDateString([], { day: 'numeric', month: 'short' });
 }
 
-function fullDate(iso) {
+function fullDate(iso: string): string {
     return new Date(iso).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
-function fileSize(bytes) {
+function fileSize(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function extension(name) {
+function extension(name: string): string {
     const match = /\.([a-z0-9]{1,4})$/i.exec(name);
     return match ? match[1] : 'file';
 }
 
 // ---- Dialog -----------------------------------------------------------------
 
-function showDialog({ title, body, input, actions }) {
-    return new Promise((resolve) => {
-        const dialog = $('#dialog');
-        $('#dialog-title').textContent = title;
-        $('#dialog-body').innerHTML = body ?? '';
+/** A button of a dialog; a null value cancels it. */
+type DialogAction = { label: string; value: string | null; className?: string };
 
-        let field = null;
+/** The button chosen, and what the field held. Null when the dialog was cancelled. */
+type DialogResult = { action: string; value: string | undefined } | null;
+
+/** A modal dialog with a message, an optional field (input properties, or a few rows with `multiline`) and buttons. */
+function showDialog({
+    title,
+    body,
+    input,
+    actions,
+}: {
+    title: string;
+    body?: string;
+    input?: Partial<HTMLInputElement> & { multiline?: boolean };
+    actions: DialogAction[];
+}): Promise<DialogResult> {
+    return new Promise((resolve) => {
+        const dialog = need('#dialog');
+        need('#dialog-title').textContent = title;
+        need('#dialog-body').innerHTML = body ?? '';
+
+        let field: HTMLInputElement | HTMLTextAreaElement | null = null;
         if (input) {
             // multiline: a few rows; Enter still confirms, Shift+Enter adds a line.
             const { multiline, ...props } = input;
-            field = document.createElement(multiline ? 'textarea' : 'input');
+            if (multiline) {
+                const area = document.createElement('textarea');
+                area.rows = 4;
+                field = area;
+            } else {
+                field = document.createElement('input');
+            }
             field.className = multiline ? 'input dialog-textarea' : 'input';
-            if (multiline) field.rows = 4;
             Object.assign(field, props);
-            $('#dialog-body').appendChild(field);
+            need('#dialog-body').appendChild(field);
         }
 
-        const close = (value) => {
+        const close = (value: DialogResult) => {
             dialog.hidden = true;
             document.removeEventListener('keydown', onKey);
             resolve(value);
         };
-        const onKey = (event) => {
+        const onKey = (event: KeyboardEvent) => {
             if (event.key === 'Escape') close(null);
             // Enter confirms, except in a dialog's own text areas, where it starts a new line.
-            const ownTextarea = event.target.tagName === 'TEXTAREA' && event.target !== field;
-            if (event.key === 'Enter' && !ownTextarea && !(event.shiftKey && field?.tagName === 'TEXTAREA')) {
+            const ownTextarea = event.target instanceof HTMLTextAreaElement && event.target !== field;
+            if (event.key === 'Enter' && !ownTextarea && !(event.shiftKey && field instanceof HTMLTextAreaElement)) {
                 event.preventDefault();
-                close({ action: actions.at(-1).value, value: field?.value });
+                const last = actions.at(-1)?.value;
+                close(last == null ? null : { action: last, value: field?.value });
             }
         };
 
-        $('#dialog-actions').innerHTML = '';
+        need('#dialog-actions').innerHTML = '';
         for (const action of actions) {
             const button = document.createElement('button');
             button.className = `button ${action.className ?? ''}`;
             button.textContent = action.label;
-            button.onclick = () => close(action.value === null ? null : { action: action.value, value: field?.value });
-            $('#dialog-actions').appendChild(button);
+            const chosen = action.value;
+            button.onclick = () => close(chosen === null ? null : { action: chosen, value: field?.value });
+            need('#dialog-actions').appendChild(button);
         }
 
         dialog.hidden = false;
         document.addEventListener('keydown', onKey);
-        (field ?? $('#dialog-actions').lastElementChild).focus();
+        (field ?? need('#dialog-actions').querySelector<HTMLButtonElement>('button:last-of-type'))?.focus();
         field?.select();
     });
 }
 
 // ---- Navigation -------------------------------------------------------------
 
-function setView(view) {
+function setView(view: string): void {
     state.view = view;
-    document.querySelectorAll('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
+    document.querySelectorAll<HTMLElement>('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
     document.querySelectorAll('.view').forEach((section) => section.classList.toggle('active', section.id === `view-${view}`));
 }
 
 function renderCounts() {
     const unread = state.mails.filter((mail) => !mail.read).length;
-    const mailCount = $('#nav-mail-count');
+    const mailCount = need('#nav-mail-count');
     mailCount.hidden = unread === 0;
     mailCount.textContent = SettingsLogic.badgeText(unread);
 
     const running = state.services.filter((service) => service.status.state === 'running').length;
-    const servicesCount = $('#nav-services-count');
+    const servicesCount = need('#nav-services-count');
     servicesCount.hidden = running === 0;
     servicesCount.textContent = SettingsLogic.badgeText(running);
 
     const total = state.mails.length;
-    $('#mail-subtitle').textContent = total === 0 ? '' : unread > 0 ? `${unread} unread` : `${total} ${total === 1 ? 'mail' : 'mails'}`;
+    need('#mail-subtitle').textContent = total === 0 ? '' : unread > 0 ? `${unread} unread` : `${total} ${total === 1 ? 'mail' : 'mails'}`;
 }
 
 // ---- Mail -------------------------------------------------------------------
@@ -296,7 +389,7 @@ function filteredMails() {
 }
 
 function renderMailList() {
-    const list = $('#mail-list');
+    const list = need('#mail-list');
     const mails = filteredMails();
 
     if (state.mails.length === 0) {
@@ -327,7 +420,7 @@ function renderMailList() {
 }
 
 function renderMailDetail() {
-    const container = $('#mail-detail');
+    const container = need('#mail-detail');
     const detail = state.detail;
 
     if (!detail) {
@@ -363,8 +456,9 @@ function renderMailDetail() {
         )
         .join('');
 
-    const tab = (id, label, disabled = false) => `<button data-tab="${id}" class="${state.tab === id ? 'active' : ''}" ${disabled ? 'disabled' : ''}>${label}</button>`;
-    const device = (id) => `<button data-device="${id}" title="${id}" class="${state.device === id ? 'active' : ''}">${icons[id]}</button>`;
+    const tab = (id: string, label: string, disabled = false) =>
+        `<button data-tab="${id}" class="${state.tab === id ? 'active' : ''}" ${disabled ? 'disabled' : ''}>${label}</button>`;
+    const device = (id: string) => `<button data-device="${id}" title="${id}" class="${state.device === id ? 'active' : ''}">${icons[id]}</button>`;
 
     container.innerHTML = `
         <div class="detail-header" data-tauri-drag-region>
@@ -406,10 +500,11 @@ function renderMailBody() {
     if (state.tab === 'html' && detail.html) {
         body.innerHTML = `<div class="preview-stage" style="height:100%"><iframe class="preview-frame ${state.device}" sandbox="allow-same-origin" style="height:100%"></iframe></div>`;
         const frame = body.querySelector('iframe');
+        if (!frame) return;
         frame.addEventListener('load', () => {
             // Links open in the browser instead of inside the preview.
             frame.contentDocument?.addEventListener('click', (event) => {
-                const link = event.target.closest?.('a[href]');
+                const link = closest<HTMLAnchorElement>(event, 'a[href]');
                 if (!link) return;
                 event.preventDefault();
                 call('open_url', { url: link.href }).catch(() => {});
@@ -419,8 +514,8 @@ function renderMailBody() {
                 if (event.altKey) return;
                 event.preventDefault();
                 const box = frame.getBoundingClientRect();
-                const selection = frame.contentWindow.getSelection()?.toString() ?? '';
-                const link = event.target.closest?.('a[href]');
+                const selection = frame.contentWindow?.getSelection()?.toString() ?? '';
+                const link = closest(event, 'a[href]');
                 ContextMenu.open(box.left + event.clientX, box.top + event.clientY, ContextMenu.join(ContextMenu.linkAndSelectionItems(link, selection.trim() ? selection : '')));
             });
             frame.contentDocument?.addEventListener('mousedown', () => ContextMenu.close());
@@ -435,11 +530,11 @@ function renderMailBody() {
     }
 }
 
-async function selectMail(id) {
+async function selectMail(id: string): Promise<void> {
     state.selectedId = id;
     renderMailList();
 
-    const detail = await call('get_mail', { id });
+    const detail = await call<MailDetail>('get_mail', { id });
     if (state.selectedId !== id) return;
 
     state.detail = detail;
@@ -458,7 +553,7 @@ async function deleteSelectedMail() {
 }
 
 /** Delete a mail; deleting the open one moves on to the next. */
-async function deleteMail(id) {
+async function deleteMail(id: string): Promise<void> {
     if (id !== state.selectedId) {
         await call('delete_mail', { id });
         state.mails = state.mails.filter((mail) => mail.id !== id);
@@ -467,11 +562,11 @@ async function deleteMail(id) {
     }
 
     const visible = filteredMails();
-    const index = visible.findIndex((mail) => mail.id === state.selectedId);
+    const index = visible.findIndex((mail) => mail.id === id);
     const next = visible[index + 1] ?? visible[index - 1];
 
-    await call('delete_mail', { id: state.selectedId });
-    state.mails = state.mails.filter((mail) => mail.id !== state.selectedId);
+    await call('delete_mail', { id });
+    state.mails = state.mails.filter((mail) => mail.id !== id);
     state.selectedId = null;
     state.detail = null;
 
@@ -483,7 +578,7 @@ async function deleteMail(id) {
     }
 }
 
-function moveSelection(step) {
+function moveSelection(step: number): void {
     const visible = filteredMails();
     if (visible.length === 0) return;
 
@@ -497,7 +592,7 @@ function moveSelection(step) {
 
 function renderSmtp() {
     const status = SettingsLogic.smtpStatus(state.smtp);
-    const alert = $('#nav-mail-alert');
+    const alert = need('#nav-mail-alert');
     alert.hidden = status.tone !== 'error';
     alert.title = status.detail;
     renderSettingsMail();
@@ -506,7 +601,7 @@ function renderSmtp() {
 
 // ---- Services ---------------------------------------------------------------
 
-const statusLabels = {
+const statusLabels: Record<Status['state'], string> = {
     not_installed: 'Not installed',
     installing: 'Installing…',
     stopped: 'Stopped',
@@ -517,15 +612,15 @@ const statusLabels = {
 };
 
 function renderServices() {
-    const grid = $('#service-grid');
+    const grid = need('#service-grid');
     grid.innerHTML = state.services.map(serviceCard).join('');
 
     const running = state.services.filter((service) => service.status.state === 'running').length;
-    $('#services-subtitle').textContent = `${running} of ${state.services.length} running · installed with Homebrew`;
+    need('#services-subtitle').textContent = `${running} of ${state.services.length} running · installed with Homebrew`;
     renderCounts();
 }
 
-function serviceCard(service) {
+function serviceCard(service: ServiceView): string {
     const status = service.status.state;
     const busy = ['installing', 'starting', 'stopping'].includes(status);
     const on = status === 'running' || status === 'starting';
@@ -556,7 +651,7 @@ function serviceCard(service) {
                 <button class="switch ${on ? 'on' : ''} ${busy ? 'busy' : ''}" data-toggle="${service.id}" title="${on ? 'Stop' : 'Start'}"
                     ${!service.installed || status === 'installing' || status === 'stopping' ? 'disabled' : ''}></button>
             </div>
-            ${status === 'error' ? `<div class="service-error">${escapeHtml(service.status.message)}</div>` : ''}
+            ${service.status.state === 'error' ? `<div class="service-error">${escapeHtml(service.status.message)}</div>` : ''}
             <div class="service-meta">
                 <span>Port <button class="port-button" data-port="${service.id}" ${portLocked ? 'disabled title="Stop the service to change its port"' : 'title="Change port"'}><strong>${service.port}</strong></button></span>
                 <span>Host <strong>127.0.0.1</strong></span>
@@ -565,12 +660,13 @@ function serviceCard(service) {
         </article>`;
 }
 
-function serviceById(id) {
+function serviceById(id: string): ServiceView | undefined {
     return state.services.find((service) => service.id === id);
 }
 
-async function toggleService(id) {
+async function toggleService(id: string): Promise<void> {
     const service = serviceById(id);
+    if (!service) return;
     const running = ['running', 'starting'].includes(service.status.state);
 
     try {
@@ -580,12 +676,13 @@ async function toggleService(id) {
     }
 }
 
-async function changePort(id) {
+async function changePort(id: string): Promise<void> {
     const service = serviceById(id);
+    if (!service) return;
     const result = await showDialog({
         title: `${service.name} port`,
         body: 'Pick the port this service listens on.',
-        input: { type: 'number', min: 1024, max: 65535, value: service.port },
+        input: { type: 'number', min: '1024', max: '65535', value: String(service.port) },
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Save', value: 'save', className: 'button-primary' },
@@ -596,8 +693,9 @@ async function changePort(id) {
     await call('set_service_port', { id, port: Number(result.value) });
 }
 
-async function createDatabase(id) {
+async function createDatabase(id: string): Promise<void> {
     const service = serviceById(id);
+    if (!service) return;
     const result = await showDialog({
         title: `New ${service.name} database`,
         body: 'Letters, numbers and underscores.',
@@ -609,12 +707,13 @@ async function createDatabase(id) {
     });
     if (!result?.value) return;
 
-    const message = await call('create_database', { id, name: result.value.trim() });
+    const message = await call<string>('create_database', { id, name: result.value.trim() });
     toast(message);
 }
 
-function showEnv(id) {
+function showEnv(id: string): void {
     const service = serviceById(id);
+    if (!service) return;
     void showDialog({
         title: `${service.name} in your app`,
         body: `<p>Add these lines to your project's <code>.env</code>:</p>${stackEnvHtml(service.id)}`,
@@ -624,41 +723,45 @@ function showEnv(id) {
 
 // ---- Logs -------------------------------------------------------------------
 
-function logLineHtml(line) {
+function logLineHtml(line: string): string {
     const className = /^[▶■✓$]/.test(line) ? 'log-mark' : /^✕|\b(ERROR|FATAL|PANIC|Error:)\b/.test(line) ? 'log-error' : '';
     return className ? `<span class="${className}">${escapeHtml(line)}</span>\n` : `${escapeHtml(line)}\n`;
 }
 
-async function openLogs(id) {
+async function openLogs(id: string): Promise<void> {
     const service = serviceById(id);
-    const lines = await call('service_logs', { id });
+    if (!service) return;
+    const lines = await call<string[]>('service_logs', { id });
     openLogDrawer({ key: id, title: `${service.name} log`, subtitle: service.data_dir, lines, empty: 'Nothing logged yet. Start the service to see its output.' });
 }
 
 /** Show lines in the log drawer; `appendLog` adds to it while `key` is what it shows. */
-function openLogDrawer({ key, title, subtitle, lines, empty }) {
+function openLogDrawer({ key, title, subtitle, lines, empty }: { key: string; title: string; subtitle: string; lines: string[]; empty: string }): void {
     state.logServiceId = key;
-    $('#log-title').textContent = title;
-    $('#log-subtitle').textContent = subtitle;
-    $('#log-output').innerHTML = lines.length ? lines.map(logLineHtml).join('') : `<span class="log-empty">${escapeHtml(empty)}</span>`;
+    need('#log-title').textContent = title;
+    need('#log-subtitle').textContent = subtitle;
+    need('#log-output').innerHTML = lines.length ? lines.map(logLineHtml).join('') : `<span class="log-empty">${escapeHtml(empty)}</span>`;
 
-    $('#drawer-backdrop').hidden = false;
-    $('#log-drawer').classList.add('open');
-    $('#log-drawer').setAttribute('aria-hidden', 'false');
-    requestAnimationFrame(() => ($('#log-output').scrollTop = $('#log-output').scrollHeight));
+    need('#drawer-backdrop').hidden = false;
+    need('#log-drawer').classList.add('open');
+    need('#log-drawer').setAttribute('aria-hidden', 'false');
+    requestAnimationFrame(() => {
+        const output = need('#log-output');
+        output.scrollTop = output.scrollHeight;
+    });
 }
 
 function closeLogs() {
     state.logServiceId = null;
-    $('#drawer-backdrop').hidden = true;
-    $('#log-drawer').classList.remove('open');
-    $('#log-drawer').setAttribute('aria-hidden', 'true');
+    need('#drawer-backdrop').hidden = true;
+    need('#log-drawer').classList.remove('open');
+    need('#log-drawer').setAttribute('aria-hidden', 'true');
 }
 
-function appendLog({ id, line }) {
+function appendLog({ id, line }: LogLine): void {
     if (state.logServiceId !== id) return;
 
-    const output = $('#log-output');
+    const output = need('#log-output');
     output.querySelector('.log-empty')?.remove();
     const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 40;
     output.insertAdjacentHTML('beforeend', logLineHtml(line));
@@ -668,32 +771,33 @@ function appendLog({ id, line }) {
 // ---- Events -----------------------------------------------------------------
 
 function bindEvents() {
-    document.querySelectorAll('.nav-item').forEach((item) => item.addEventListener('click', () => setView(item.dataset.view)));
-    $('#usage-ring').addEventListener('click', () => toggleUsageCard());
+    document.querySelectorAll<HTMLElement>('.nav-item').forEach((item) => item.addEventListener('click', () => setView(item.dataset.view ?? '')));
+    need('#usage-ring').addEventListener('click', () => toggleUsageCard());
     document.addEventListener('mousedown', (event) => {
-        if (!$('#usage-card').hidden && !event.target.closest('#usage')) toggleUsageCard(false);
+        if (!need('#usage-card').hidden && !closest(event, '#usage')) toggleUsageCard(false);
     });
     document.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape' && !$('#usage-card').hidden) toggleUsageCard(false);
+        if (event.key === 'Escape' && !need('#usage-card').hidden) toggleUsageCard(false);
     });
 
-    $('#mail-search').addEventListener('input', (event) => {
-        state.search = event.target.value;
+    const search = need<HTMLInputElement>('#mail-search');
+    search.addEventListener('input', () => {
+        state.search = search.value;
         renderMailList();
     });
 
-    $('#mail-list').addEventListener('click', (event) => {
-        const item = event.target.closest('.mail-item');
-        if (item) void selectMail(item.dataset.id);
+    need('#mail-list').addEventListener('click', (event) => {
+        const item = closest(event, '.mail-item');
+        if (item?.dataset.id) void selectMail(item.dataset.id);
     });
 
-    $('#mark-all-read').addEventListener('click', async () => {
+    need('#mark-all-read').addEventListener('click', async () => {
         await call('mark_all_read');
         state.mails.forEach((mail) => (mail.read = true));
         renderMailList();
     });
 
-    $('#clear-mails').addEventListener('click', async () => {
+    need('#clear-mails').addEventListener('click', async () => {
         if (state.mails.length === 0) return;
         const result = await showDialog({
             title: 'Delete all mail?',
@@ -713,8 +817,8 @@ function bindEvents() {
         renderMailDetail();
     });
 
-    $('#mail-detail').addEventListener('click', (event) => {
-        const target = event.target.closest('button');
+    need('#mail-detail').addEventListener('click', (event) => {
+        const target = closest<HTMLButtonElement>(event, 'button');
         if (!target) return;
 
         if (target.id === 'delete-mail') void deleteSelectedMail();
@@ -735,8 +839,8 @@ function bindEvents() {
         }
     });
 
-    $('#service-grid').addEventListener('click', (event) => {
-        const target = event.target.closest('button');
+    need('#service-grid').addEventListener('click', (event) => {
+        const target = closest(event, 'button');
         if (!target) return;
 
         if (target.dataset.toggle) void toggleService(target.dataset.toggle);
@@ -751,38 +855,40 @@ function bindEvents() {
         if (target.dataset.folder) void call('open_data_folder', { id: target.dataset.folder });
     });
 
-    $('#service-grid').addEventListener('change', (event) => {
-        const id = event.target.dataset.autostart;
-        if (id) void call('set_service_autostart', { id, autostart: event.target.checked });
+    need('#service-grid').addEventListener('change', (event) => {
+        const box = event.target;
+        if (!(box instanceof HTMLInputElement)) return;
+        const id = box.dataset.autostart;
+        if (id) void call('set_service_autostart', { id, autostart: box.checked });
     });
 
-    $('#start-all').addEventListener('click', () => {
-        state.services.filter((service) => service.installed && ['stopped', 'error'].includes(service.status.state)).forEach((service) => toggleService(service.id));
+    need('#start-all').addEventListener('click', () => {
+        state.services.filter((service) => service.installed && ['stopped', 'error'].includes(service.status.state)).forEach((service) => void toggleService(service.id));
     });
 
-    $('#stop-all').addEventListener('click', () => {
-        state.services.filter((service) => ['running', 'starting'].includes(service.status.state)).forEach((service) => toggleService(service.id));
+    need('#stop-all').addEventListener('click', () => {
+        state.services.filter((service) => ['running', 'starting'].includes(service.status.state)).forEach((service) => void toggleService(service.id));
     });
 
-    $('#log-close').addEventListener('click', closeLogs);
-    $('#drawer-backdrop').addEventListener('click', closeLogs);
-    $('#log-clear').addEventListener('click', async () => {
+    need('#log-close').addEventListener('click', closeLogs);
+    need('#drawer-backdrop').addEventListener('click', closeLogs);
+    need('#log-clear').addEventListener('click', async () => {
         // An agent's app keeps its output; only the drawer clears.
         if (!state.logServiceId?.startsWith('agent:')) await call('clear_service_logs', { id: state.logServiceId });
-        $('#log-output').innerHTML = '';
+        need('#log-output').innerHTML = '';
     });
 
     document.addEventListener('click', (event) => {
-        const copy = event.target.closest('[data-copy]');
-        if (copy) void copyText(copy.dataset.copy);
-        const stack = event.target.closest('[data-stack]');
-        if (stack) pickStack(stack.dataset.stack);
+        const copy = closest(event, '[data-copy]');
+        if (copy) void copyText(copy.dataset.copy ?? '');
+        const stack = closest(event, '[data-stack]');
+        if (stack) pickStack(stack.dataset.stack ?? '');
     });
 
     document.addEventListener('keydown', (event) => {
-        const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
+        const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName ?? '');
         if (event.key === 'Escape' && state.logServiceId) closeLogs();
-        if (typing || !$('#dialog').hidden || state.view !== 'mail') return;
+        if (typing || !need('#dialog').hidden || state.view !== 'mail') return;
 
         if (event.key === 'ArrowDown' || event.key === 'j') {
             event.preventDefault();
@@ -795,7 +901,7 @@ function bindEvents() {
         if (event.key === 'Backspace' || event.key === 'Delete') void deleteSelectedMail();
         if (event.key === '/' || (event.metaKey && event.key === 'f')) {
             event.preventDefault();
-            $('#mail-search').focus();
+            need('#mail-search').focus();
         }
     });
 
@@ -804,7 +910,7 @@ function bindEvents() {
 }
 
 async function listenToBackend() {
-    await listen('mail-received', ({ payload }) => {
+    await listen<MailSummary>('mail-received', ({ payload }) => {
         state.mails.unshift(payload);
         state.newIds.add(payload.id);
         renderMailList();
@@ -812,40 +918,39 @@ async function listenToBackend() {
         if (state.view !== 'mail') toast(`New mail: ${payload.subject}`);
     });
 
-    await listen('mail-server-changed', ({ payload }) => {
+    await listen<MailServerStatus>('mail-server-changed', ({ payload }) => {
         state.smtp = payload;
         renderSmtp();
     });
 
-    await listen('service-changed', ({ payload }) => {
+    await listen<ServiceView>('service-changed', ({ payload }) => {
         const index = state.services.findIndex((service) => service.id === payload.id);
         if (index >= 0) state.services[index] = payload;
         renderServices();
     });
 
-    await listen('service-log', ({ payload }) => appendLog(payload));
-    await listen('usage-changed', ({ payload }) => {
+    await listen<LogLine>('service-log', ({ payload }) => appendLog(payload));
+    await listen<Usage | null>('usage-changed', ({ payload }) => {
         state.usage = payload;
         renderUsage();
     });
-    await listen('navigate', ({ payload }) => setView(payload));
+    await listen<string>('navigate', ({ payload }) => setView(payload));
 }
 
 /** The Claude plan's session and weekly usage: a ring in the sidebar's footer, with a card for the details. */
 function renderUsage() {
-    const usage = $('#usage');
-    if (!usage) return;
+    const usage = need('#usage');
     const meters = SettingsLogic.usageMeters(state.usage, Date.now() / 1000);
     const ring = SettingsLogic.usageRing(meters);
     usage.hidden = !ring;
     if (!ring) return;
     // A circle of radius 7 is about 44 long; the filled part is the session's share.
     const filled = (ring.percent / 100) * 44;
-    const button = $('#usage-ring');
+    const button = need('#usage-ring');
     button.className = `nav-item usage-ring ${ring.tone}`;
     button.title = meters.map((item) => `${item.label === 'Week' ? 'This week' : 'This session'}: ${item.percent}% used`).join('\n');
     button.innerHTML = `<svg viewBox="0 0 18 18"><circle class="usage-track" cx="9" cy="9" r="7"/><circle class="usage-fill" cx="9" cy="9" r="7" stroke-dasharray="${filled.toFixed(1)} 44"/></svg>`;
-    $('#usage-card').innerHTML =
+    need('#usage-card').innerHTML =
         `<div class="usage-card-title">Claude plan</div>` +
         meters
             .map(
@@ -860,16 +965,21 @@ function renderUsage() {
         '<div class="usage-note">Updated whenever an agent runs on Claude Code.</div>';
 }
 
-function toggleUsageCard(open = $('#usage-card').hidden) {
-    $('#usage-card').hidden = !open;
-    $('#usage-ring').setAttribute('aria-expanded', String(open));
+function toggleUsageCard(open = need('#usage-card').hidden): void {
+    need('#usage-card').hidden = !open;
+    need('#usage-ring').setAttribute('aria-expanded', String(open));
 }
 
 async function init() {
     bindEvents();
     await listenToBackend();
 
-    const [mails, services, smtp, usage] = await Promise.all([invoke('list_mails'), invoke('list_services'), invoke('mail_server_status'), invoke('claude_usage')]);
+    const [mails, services, smtp, usage] = await Promise.all([
+        invoke<MailSummary[]>('list_mails'),
+        invoke<ServiceView[]>('list_services'),
+        invoke<MailServerStatus>('mail_server_status'),
+        invoke<Usage | null>('claude_usage'),
+    ]);
     state.mails = mails;
     state.services = services;
     state.smtp = smtp;
@@ -896,15 +1006,15 @@ ContextMenu.register('.mail-item[data-id]', (item) => {
         { label: 'Copy Sender Address', run: () => copyText(emailAddress(mail.from)) },
         { label: 'Copy Subject', disabled: !mail.subject, run: () => copyText(mail.subject) },
         ContextMenu.SEPARATOR,
-        { label: 'Mark All as Read', disabled: !state.mails.some((candidate) => !candidate.read), run: () => $('#mark-all-read').click() },
+        { label: 'Mark All as Read', disabled: !state.mails.some((candidate) => !candidate.read), run: () => need('#mark-all-read').click() },
         ContextMenu.SEPARATOR,
         { label: 'Delete', shortcut: mail.id === state.selectedId ? '⌫' : '', danger: true, run: () => deleteMail(mail.id) },
-        { label: 'Delete All Mail…', danger: true, run: () => $('#clear-mails').click() },
+        { label: 'Delete All Mail…', danger: true, run: () => need('#clear-mails').click() },
     ];
 });
 
 ContextMenu.register('.attachment', (attachment) => {
-    const index = Number(attachment.querySelector('[data-open-attachment]')?.dataset.openAttachment);
+    const index = Number(attachment.querySelector<HTMLElement>('[data-open-attachment]')?.dataset.openAttachment);
     return [
         { label: 'Open', run: () => call('open_attachment', { id: state.selectedId, index }) },
         { label: 'Save to Downloads', run: () => call('save_attachment', { id: state.selectedId, index }).then(() => toast('Saved to Downloads')) },
@@ -912,7 +1022,7 @@ ContextMenu.register('.attachment', (attachment) => {
 });
 
 /** Stop a service, wait for it to have stopped, and start it again. */
-async function restartService(id) {
+async function restartService(id: string): Promise<void> {
     await call('stop_service', { id });
     const deadline = Date.now() + 20000;
     while (serviceById(id)?.status.state !== 'stopped' && Date.now() < deadline) {
@@ -922,7 +1032,7 @@ async function restartService(id) {
 }
 
 ContextMenu.register('.service-card[data-service]', (card) => {
-    const service = serviceById(card.dataset.service);
+    const service = serviceById(card.dataset.service ?? '');
     if (!service) return [];
     const status = service.status.state;
     const busy = ['installing', 'starting', 'stopping'].includes(status);
@@ -957,15 +1067,15 @@ ContextMenu.register('.service-card[data-service]', (card) => {
     ];
 });
 
-ContextMenu.register('.env-block', (block) => [{ label: 'Copy All Lines', run: () => copyText(block.querySelector('[data-copy]').dataset.copy) }]);
+ContextMenu.register('.env-block', (block) => [{ label: 'Copy All Lines', run: () => copyText(block.querySelector<HTMLElement>('[data-copy]')?.dataset.copy ?? '') }]);
 
 ContextMenu.register('#log-output', (output) => [
     { label: 'Copy Whole Log', disabled: !output.innerText.trim(), run: () => copyText(output.innerText) },
-    { label: 'Clear Log', run: () => $('#log-clear').click() },
+    { label: 'Clear Log', run: () => need('#log-clear').click() },
 ]);
 
-ContextMenu.register('.headers-table tr', (row) => {
-    const [name, value] = [...row.cells].map((cell) => cell.innerText);
+ContextMenu.register<HTMLTableRowElement>('.headers-table tr', (row) => {
+    const [name = '', value = ''] = [...row.cells].map((cell) => cell.innerText);
     return [
         { label: `Copy ${name}`, run: () => copyText(value) },
         { label: 'Copy Header Line', run: () => copyText(`${name}: ${value}`) },
@@ -974,4 +1084,25 @@ ContextMenu.register('.headers-table tr', (row) => {
 
 ContextMenu.register('.code-view', (view) => [{ label: 'Copy All', run: () => copyText(view.innerText) }]);
 
-export { $, appendLog, call, choiceMenuHtml, copyText, escapeHtml, init, invoke, listen, openLogDrawer, relativeTime, renderSmtp, setView, showDialog, stackEnvHtml, state, toast };
+export type { Choice, DialogResult };
+export {
+    $,
+    appendLog,
+    call,
+    closest,
+    choiceMenuHtml,
+    copyText,
+    escapeHtml,
+    init,
+    invoke,
+    listen,
+    need,
+    openLogDrawer,
+    relativeTime,
+    renderSmtp,
+    setView,
+    showDialog,
+    stackEnvHtml,
+    state,
+    toast,
+};

@@ -3,7 +3,7 @@
 Vixen is a macOS developer toolkit built with Tauri 2. It runs coding agents in git worktrees, catches mail over SMTP, and runs local services (MySQL, Postgres, Redis and more) through Homebrew.
 
 - **Backend:** Rust in `src-tauri/src`.
-- **UI:** JavaScript modules in `ui/`, with no framework, built by Vite+ (`vp`).
+- **UI:** TypeScript modules in `ui/`, with no framework, built by Vite+ (`vp`).
 
 **Read [STYLE.md](STYLE.md) before changing code.** It holds the project's coding rules. Below are the ones broken most often.
 
@@ -31,7 +31,7 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
 | `src-tauri/src/services.rs` | Homebrew services |
 | `ui/*-logic.ts` | Pure, DOM-free logic, tested in `ui/tests/` |
-| `ui/app.js`, `agents.js`, `settings.js` | Views |
+| `ui/app.ts`, `agents.ts`, `settings.ts` | Views; `main.ts` starts them |
 
 ## Rules you must not break
 

@@ -19,7 +19,7 @@ export type Meter = { id: string; label: string; percent: number; tone: Tone; re
 export type ModelGroup = { base: string; label: string; versions: Model[] };
 
 /** What Vixen knows of a provider's kind; an unknown kind has no API to run agents with. */
-export type KindInfo = Pick<Kind, 'id' | 'name' | 'auth'> & { api: Kind['api'] | null };
+export type KindInfo = Partial<Omit<Kind, 'api'>> & Pick<Kind, 'id' | 'name' | 'auth'> & { api: Kind['api'] | null };
 
 /** A model an agent can run on, in a choice menu. */
 export type ChoiceOption = { value: string; label: string; model: string };
@@ -52,7 +52,7 @@ const claudeCodeTools = [
 ];
 
 /** The help line under the Claude Code tools choice. */
-function claudeCodeToolsHelp(value: string): string {
+function claudeCodeToolsHelp(value: string | null | undefined): string {
     return claudeCodeTools.find((option) => option.value === value)?.help ?? claudeCodeTools[0].help;
 }
 
@@ -141,7 +141,7 @@ function usageMeters(usage: Usage | null | undefined, nowSeconds: number): Meter
  * What the footer's usage ring shows: how full the session is (or the only window
  * reported), in the most worrying tone of either window. Null without a report.
  */
-function usageRing(meters: Meter[]): { percent: number; tone: Tone } | null {
+function usageRing(meters: Pick<Meter, 'id' | 'percent' | 'tone'>[]): { percent: number; tone: Tone } | null {
     if (!meters.length) return null;
     const rank: Record<Tone, number> = { ok: 0, warning: 1, error: 2 };
     const tone = meters.map((item) => item.tone).reduce<Tone>((worst, tone) => (rank[tone] > rank[worst] ? tone : worst), 'ok');
@@ -288,17 +288,17 @@ function kindOf(provider: Provider, kinds: Kind[]): KindInfo {
 }
 
 /** The provider can't be used without a key. */
-function needsKey(kind: KindInfo): boolean {
+function needsKey(kind: Pick<KindInfo, 'auth'>): boolean {
     return kind.auth !== 'none' && kind.auth !== 'optional_bearer';
 }
 
 /** The provider can be given a key (Ollama's is optional: only its cloud needs one). */
-function takesKey(kind: KindInfo): boolean {
+function takesKey(kind: Pick<KindInfo, 'auth'>): boolean {
     return kind.auth !== 'none';
 }
 
 /** Every known provider runs agents: Claude Code itself, Vixen's engine for the rest. */
-function agentsCanUse(kind: KindInfo): boolean {
+function agentsCanUse(kind: Pick<KindInfo, 'api'>): boolean {
     return Boolean(kind.api);
 }
 

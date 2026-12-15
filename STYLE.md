@@ -153,6 +153,7 @@ This applies to code comments, UI copy, error messages and commit messages alike
   - A fake `gh`.
   - `MockApi` for model providers.
   - A temporary git repo per test (`TestRepo`).
+  - For the UI, the builders in `ui/tests/fixtures.ts`, which make whole objects of the shapes Rust sends.
   - No network, no real Keychain, no shared folders.
 - **Don't wait with fixed sleeps.** Wait for the condition (`wait_until`) with a deadline. A test that can be FLAKY under nextest has to be fixed.
 - Tests that need the real Claude CLI or cost money are `#[ignore = "reason"]` and run with `npm run test:claude`.
@@ -164,9 +165,11 @@ This applies to code comments, UI copy, error messages and commit messages alike
 
 ### Structure [review]
 
-- **No framework and no npm runtime dependencies.** The files are ES modules; `main.js` imports every view and then starts them, so views may import from each other. Vite+ serves them in development (`vp dev`, which `cargo tauri dev` starts) and builds them into `dist/`. Talk to Tauri through `window.__TAURI__`.
+- **No framework and no npm runtime dependencies.** The files are TypeScript ES modules; `main.ts` imports every view and then starts them, so views may import from each other. Vite+ serves them in development (`vp dev`, which `cargo tauri dev` starts) and builds them into `dist/`. Talk to Tauri through `window.__TAURI__`.
 - **Pure logic goes in `*-logic.ts`** (`agents-logic.ts`, `settings-logic.ts`, `env-logic.ts`). These files export typed functions, touch no DOM and no Tauri, and are tested with Vitest in `ui/tests/`. If you can test something without a browser, it belongs there.
-- The view scripts (`app.js`, `agents.js`, `settings.js`) render and handle events. Each begins with a comment saying what it draws and which helpers from `app.js` it uses.
+- The views (`app.ts`, `agents.ts`, `settings.ts`) render and handle events. Each begins with a comment saying what it draws and which helpers from `app.ts` it uses.
+- **The type checker is strict and has the last word** **[tool: `vp check`]**. Type what crosses a boundary (parameters, state, what `call<T>()` and `listen<T>()` return), and let the rest be inferred. Narrow with a check instead of a cast: an `as` needs a reason the checker can't see.
+- Find an element that is always in `index.html` with `need('#id')`, which throws if it's gone, and one that may not be drawn yet with `$<T>('#id')`, which can be null. In event handlers find the element with `closest(event, selector)`. It also works for the mail preview, which is another frame: its elements aren't this window's `HTMLElement`, so an `instanceof` check fails on them.
 - Each view keeps its state in one plain object (`settingsState`, `agentState`). Render from state, and don't read state back out of the DOM.
 
 ### Safety [review]

@@ -1,18 +1,45 @@
 // The Settings page: a sub-navigation on the left, one section at a time on the right.
 // Every change saves right away; only the SMTP port and API keys have a button.
-// Uses the helpers app.js defines ($, call, toast, escapeHtml, envBlock, mailEnvLines, state,
-// showDialog, relativeTime, choiceMenuHtml).
+// Uses the helpers app.ts defines ($, need, closest, call, toast, escapeHtml, state, showDialog,
+// relativeTime, choiceMenuHtml, stackEnvHtml).
 
-import { agentState } from './agents.js';
-import { $, call, choiceMenuHtml, copyText, escapeHtml, invoke, relativeTime, renderSmtp, showDialog, stackEnvHtml, state, toast } from './app.js';
+import { agentState } from './agents.ts';
+import type { Kind } from './rust/Kind.ts';
+import type { MailServerStatus } from './rust/MailServerStatus.ts';
+import type { Model } from './rust/Model.ts';
+import type { Preferences } from './rust/Preferences.ts';
+import type { Provider } from './rust/Provider.ts';
+import type { ProvidersView } from './rust/ProvidersView.ts';
+import type { SearchService } from './rust/SearchService.ts';
+import type { SettingsView } from './rust/SettingsView.ts';
+import type { Template } from './rust/Template.ts';
+import type { KindInfo } from './settings-logic.ts';
+import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, relativeTime, renderSmtp, showDialog, stackEnvHtml, state, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
 
-const settingsState = {
+type SettingsState = {
+    view: SettingsView | null;
+    section: string;
+    openMenu: string | null;
+    instructionsTimer: number | undefined;
+    openProvider: string | null;
+    modelQuery: Record<string, string>;
+    modelFilter: Record<string, string>;
+    expandedGroups: Set<string>;
+    refreshing: string | null;
+    saving: Promise<void>;
+    entering: { section: boolean; provider: string | null };
+};
+
+/** A choice in a dropdown or segmented control. */
+type Option = { value: string; label: string };
+
+const settingsState: SettingsState = {
     view: null,
     section: Settings.sectionOrDefault(localStorage.getItem('vixen.settings.section')),
     openMenu: null,
-    instructionsTimer: null,
+    instructionsTimer: undefined,
     /** The provider card that is open. */
     openProvider: null,
     /** Per provider: the model search text and the All/On filter. */
@@ -29,6 +56,12 @@ const settingsState = {
 };
 
 const MAX_MODEL_GROUPS = 150;
+
+/** The settings, for code that runs once they're loaded: event handlers and saves. */
+function loaded(): SettingsView {
+    if (!settingsState.view) throw new Error('The settings are still loading. Try again in a moment.');
+    return settingsState.view;
+}
 
 const settingsIcons = {
     chevron: '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>',
@@ -53,7 +86,7 @@ const settingsIcons = {
     },
 };
 
-const providerColors = {
+const providerColors: Record<string, string> = {
     claude_code: '#c96442',
     anthropic: '#d97757',
     openai: '#10a37f',
@@ -71,7 +104,7 @@ const providerColors = {
 
 // ---- Controls ---------------------------------------------------------------------
 
-function segmentedHtml(key, value, options) {
+function segmentedHtml(key: string, value: string, options: Option[]): string {
     return `
         <div class="segmented" role="radiogroup">
             ${options
@@ -83,11 +116,11 @@ function segmentedHtml(key, value, options) {
         </div>`;
 }
 
-function toggleHtml(key, checked, extra = '') {
+function toggleHtml(key: string, checked: boolean, extra = ''): string {
     return `<button class="toggle ${checked ? 'on' : ''}" role="switch" aria-checked="${checked}" data-toggle-pref="${key}" ${extra}><span></span></button>`;
 }
 
-function dropdownHtml(key, value, options) {
+function dropdownHtml(key: string, value: string, options: Option[]): string {
     const current = options.find((option) => option.value === value) ?? { label: value };
     const open = settingsState.openMenu === key;
     return `
@@ -112,7 +145,7 @@ function dropdownHtml(key, value, options) {
         </div>`;
 }
 
-function rowHtml(label, help, control, className = '') {
+function rowHtml(label: string, help: string, control: string, className = ''): string {
     return `
         <div class="settings-row ${className}">
             <div class="settings-text">
@@ -123,7 +156,7 @@ function rowHtml(label, help, control, className = '') {
         </div>`;
 }
 
-function sectionHtml(title, rows, id = '', intro = '') {
+function sectionHtml(title: string, rows: string, id = '', intro = ''): string {
     return `
         <section class="settings-section" ${id ? `id="${id}"` : ''}>
             <h2>${title}</h2>
@@ -134,7 +167,7 @@ function sectionHtml(title, rows, id = '', intro = '') {
 
 // ---- Sections ---------------------------------------------------------------------
 
-function generalSectionHtml(view) {
+function generalSectionHtml(view: SettingsView): string {
     return sectionHtml(
         'General',
         rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
@@ -142,7 +175,7 @@ function generalSectionHtml(view) {
     );
 }
 
-function defaultModelHtml(view) {
+function defaultModelHtml(view: SettingsView): string {
     const groups = Settings.modelChoices(view.providers, view.provider_kinds);
     const value = Settings.choiceValue({ provider: view.preferences.provider, model: view.preferences.model });
     return choiceMenuHtml({
@@ -157,7 +190,7 @@ function defaultModelHtml(view) {
 }
 
 /** Saved prompts, to remove ones no longer wanted. They're saved from the composer. */
-function templatesHtml(templates) {
+function templatesHtml(templates: Template[]): string {
     if (!templates.length) return rowHtml('Templates', 'Save a prompt with Templates in the composer to start agents from it.', '');
     return templates
         .map((template, index) =>
@@ -170,9 +203,9 @@ function templatesHtml(templates) {
         .join('');
 }
 
-function agentsSectionHtml(view) {
+function agentsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
-    const options = (values) => values.map((value) => ({ value, label: value }));
+    const options = (values: string[]): Option[] => values.map((value) => ({ value, label: value }));
     const usable = view.providers.some((provider) => provider.id !== Settings.CLAUDE_CODE);
     return sectionHtml(
         'Agents',
@@ -240,8 +273,8 @@ function agentsSectionHtml(view) {
     );
 }
 
-function webSearchRowsHtml(view) {
-    const services = view.search_services ?? [];
+function webSearchRowsHtml(view: SettingsView): string {
+    const services: SearchService[] = view.search_services ?? [];
     const chosen = view.preferences.web_search;
     const service = services.find((candidate) => candidate.id === chosen);
     const row = rowHtml('Web search', escapeHtml(Settings.webSearchHelp(chosen, services)), dropdownHtml('web_search', chosen, Settings.webSearchOptions(services)));
@@ -262,19 +295,19 @@ function webSearchRowsHtml(view) {
     );
 }
 
-async function saveLinearKey(key) {
-    settingsState.view.linear_key_hint = await call('set_linear_key', { key });
+async function saveLinearKey(key: string): Promise<void> {
+    loaded().linear_key_hint = await call<string>('set_linear_key', { key });
     renderSettings();
     if (key) toast('Key saved in the Keychain');
 }
 
-async function saveSearchKey(service, key) {
-    settingsState.view.search_services = await call('set_search_key', { service, key });
+async function saveSearchKey(service: string, key: string): Promise<void> {
+    loaded().search_services = await call<SearchService[]>('set_search_key', { service, key });
     renderSettings();
     if (key) toast('Key saved in the Keychain');
 }
 
-function soundMenuHtml(view) {
+function soundMenuHtml(view: SettingsView): string {
     const groups = ['macOS', 'Fun'].map((group) => ({
         label: group,
         options: view.sounds.filter((sound) => sound.group === group).map((sound) => ({ value: sound.value, label: sound.label })),
@@ -290,7 +323,7 @@ function soundMenuHtml(view) {
     });
 }
 
-function notificationsSectionHtml(view) {
+function notificationsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
     return sectionHtml(
         'Notifications',
@@ -307,7 +340,7 @@ function notificationsSectionHtml(view) {
     );
 }
 
-function mailSectionHtml() {
+function mailSectionHtml(): string {
     const status = Settings.smtpStatus(state.smtp);
     return sectionHtml(
         'Mail',
@@ -332,7 +365,7 @@ function mailSectionHtml() {
     );
 }
 
-function storageSectionHtml(view) {
+function storageSectionHtml(view: SettingsView): string {
     return sectionHtml(
         'Storage',
         rowHtml(
@@ -345,7 +378,7 @@ function storageSectionHtml(view) {
 
 // ---- AI providers -----------------------------------------------------------------
 
-function providerBadgeHtml(kind) {
+function providerBadgeHtml(kind: KindInfo): string {
     const letters = kind.name
         .replace(/[^A-Za-z ]/g, '')
         .split(' ')
@@ -354,10 +387,10 @@ function providerBadgeHtml(kind) {
     return `<span class="provider-badge" style="background:${providerColors[kind.id] ?? 'var(--accent)'}">${escapeHtml(text.slice(0, 2))}</span>`;
 }
 
-function addProviderMenuHtml(kinds) {
+function addProviderMenuHtml(kinds: Kind[]): string {
     const addable = kinds.filter((kind) => !kind.builtin);
-    const own = (kind) => kind.needs_base_url || !Settings.needsKey(kind);
-    const option = (kind) => ({ value: kind.id, label: kind.name });
+    const own = (kind: Kind) => kind.needs_base_url || !Settings.needsKey(kind);
+    const option = (kind: Kind): Option => ({ value: kind.id, label: kind.name });
     const groups = [
         { label: 'Providers', options: addable.filter((kind) => !own(kind)).map(option) },
         { label: 'Local and custom', options: addable.filter(own).map(option) },
@@ -373,7 +406,7 @@ function addProviderMenuHtml(kinds) {
     });
 }
 
-function providersSectionHtml(view) {
+function providersSectionHtml(view: SettingsView): string {
     const kinds = view.provider_kinds;
     const cards = view.providers.map((provider) => providerCardHtml(provider, Settings.kindOf(provider, kinds))).join('');
     return `
@@ -397,7 +430,7 @@ function providersSectionHtml(view) {
         </section>`;
 }
 
-function providerCardHtml(provider, kind) {
+function providerCardHtml(provider: Provider, kind: KindInfo): string {
     const open = settingsState.openProvider === provider.id;
     const status = Settings.providerStatus(provider, kind);
     const agents = Settings.agentsCanUse(kind);
@@ -421,7 +454,7 @@ function providerCardHtml(provider, kind) {
         </div>`;
 }
 
-function providerBodyHtml(provider, kind) {
+function providerBodyHtml(provider: Provider, kind: KindInfo): string {
     const id = escapeHtml(provider.id);
     const optional = !Settings.needsKey(kind);
     const keyRow = Settings.takesKey(kind)
@@ -473,7 +506,7 @@ function providerBodyHtml(provider, kind) {
         </div>`;
 }
 
-function modelsHeaderHtml(provider, kind) {
+function modelsHeaderHtml(provider: Provider, kind: KindInfo): string {
     const id = escapeHtml(provider.id);
     const filter = settingsState.modelFilter[provider.id] ?? 'all';
     const refreshing = settingsState.refreshing === provider.id;
@@ -504,7 +537,7 @@ function modelsHeaderHtml(provider, kind) {
         </div>`;
 }
 
-function modelRowHtml(provider, model, extra = '') {
+function modelRowHtml(provider: Provider, model: Model, extra = ''): string {
     const on = provider.models.includes(model.id);
     const label =
         model.name && model.name !== model.id
@@ -518,7 +551,7 @@ function modelRowHtml(provider, model, extra = '') {
         </label>`;
 }
 
-function modelListHtml(provider) {
+function modelListHtml(provider: Provider): string {
     const filter = settingsState.modelFilter[provider.id] ?? 'all';
     let models = Settings.filterModels(provider.available, settingsState.modelQuery[provider.id]);
     if (filter === 'on') models = models.filter((model) => provider.models.includes(model.id));
@@ -551,11 +584,11 @@ function modelListHtml(provider) {
 }
 
 /** Checkboxes can only show "mixed" from script. */
-function markMixedCheckboxes(root) {
-    root.querySelectorAll('input[data-mixed]').forEach((input) => (input.indeterminate = true));
+function markMixedCheckboxes(root: ParentNode): void {
+    root.querySelectorAll<HTMLInputElement>('input[data-mixed]').forEach((input) => (input.indeterminate = true));
 }
 
-function renderModelList(providerId) {
+function renderModelList(providerId: string): void {
     const provider = findProvider(providerId);
     const list = document.getElementById(`models-${providerId}`);
     if (!provider || !list) return;
@@ -567,14 +600,15 @@ function renderModelList(providerId) {
 
 // ---- Page -------------------------------------------------------------------------
 
-function settingsNavHtml(view) {
+function settingsNavHtml(view: SettingsView): string {
+    const sectionIcons: Record<string, string> = settingsIcons.sections;
     return `
         <nav class="settings-nav" aria-label="Settings sections">
             ${Settings.sections
                 .map(
                     (section) => `
                         <button class="settings-nav-item ${section.id === settingsState.section ? 'active' : ''}" data-section="${section.id}" aria-current="${section.id === settingsState.section ? 'page' : 'false'}">
-                            ${settingsIcons.sections[section.id]}<span>${escapeHtml(section.label)}</span>
+                            ${sectionIcons[section.id] ?? ''}<span>${escapeHtml(section.label)}</span>
                             ${section.id === 'providers' && view.providers.length ? `<span class="settings-nav-count">${view.providers.length}</span>` : ''}
                         </button>`,
                 )
@@ -583,7 +617,7 @@ function settingsNavHtml(view) {
         </nav>`;
 }
 
-function sectionContentHtml(view) {
+function sectionContentHtml(view: SettingsView): string {
     switch (settingsState.section) {
         case 'agents':
             return agentsSectionHtml(view);
@@ -602,18 +636,19 @@ function sectionContentHtml(view) {
 
 function renderSettings() {
     const view = settingsState.view;
-    const root = $('#settings');
+    const root = need('#settings');
     if (!view || !root) return;
     // Keep the caret in a field that survives the redraw (such as the model search).
-    const focused = document.activeElement && root.contains(document.activeElement) ? document.activeElement : null;
-    const focusKey = focused?.dataset?.modelSearch ? `[data-model-search="${CSS.escape(focused.dataset.modelSearch)}"]` : null;
+    const focused = document.activeElement instanceof HTMLElement && root.contains(document.activeElement) ? document.activeElement : null;
+    const search = focused?.dataset.modelSearch;
+    const focusKey = search ? `[data-model-search="${CSS.escape(search)}"]` : null;
 
     root.innerHTML = `${settingsNavHtml(view)}<div class="settings-content ${settingsState.entering.section ? 'entering' : ''}" id="settings-content">${sectionContentHtml(view)}</div>`;
     settingsState.entering = { section: false, provider: null };
     markMixedCheckboxes(root);
 
     if (focusKey) {
-        const field = root.querySelector(focusKey);
+        const field = root.querySelector<HTMLInputElement>(focusKey);
         field?.focus();
         field?.setSelectionRange(field.value.length, field.value.length);
     }
@@ -625,7 +660,7 @@ function renderSettingsMail() {
     if (section) section.outerHTML = mailSectionHtml();
 }
 
-function showSection(id) {
+function showSection(id: string): void {
     settingsState.section = Settings.sectionOrDefault(id);
     settingsState.openMenu = null;
     localStorage.setItem('vixen.settings.section', settingsState.section);
@@ -638,48 +673,49 @@ function showSection(id) {
 function announceProviders() {
     window.dispatchEvent(
         new CustomEvent('vixen:providers-changed', {
-            detail: { providers: settingsState.view.providers, kinds: settingsState.view.provider_kinds, preferences: settingsState.view.preferences },
+            detail: { providers: loaded().providers, kinds: loaded().provider_kinds, preferences: loaded().preferences },
         }),
     );
 }
 
 // ---- Saving -----------------------------------------------------------------------
 
-async function savePreference(key, value) {
-    const previous = settingsState.view.preferences;
-    if (previous[key] === value) return;
+async function savePreference(key: string, value: string | boolean): Promise<void> {
+    const previous = loaded().preferences;
+    const values: Record<string, unknown> = previous;
+    if (values[key] === value) return;
     await savePreferences(Settings.withPreference(previous, key, value));
 }
 
-async function savePreferences(preferences) {
-    const previous = settingsState.view.preferences;
-    settingsState.view.preferences = preferences;
+async function savePreferences(preferences: Preferences): Promise<void> {
+    const previous = loaded().preferences;
+    loaded().preferences = preferences;
     renderSettings();
     try {
         await call('save_preferences', { preferences });
         announceProviders();
     } catch {
-        settingsState.view.preferences = previous;
+        loaded().preferences = previous;
         renderSettings();
     }
 }
 
-async function setOpenAtLogin(enabled) {
-    settingsState.view.open_at_login = enabled;
+async function setOpenAtLogin(enabled: boolean): Promise<void> {
+    loaded().open_at_login = enabled;
     renderSettings();
     try {
         await call('set_open_at_login', { enabled });
     } catch {
-        settingsState.view.open_at_login = !enabled;
+        loaded().open_at_login = !enabled;
         renderSettings();
     }
 }
 
-function saveInstructionsSoon(text) {
+function saveInstructionsSoon(text: string): void {
     clearTimeout(settingsState.instructionsTimer);
-    settingsState.instructionsTimer = setTimeout(async () => {
-        settingsState.view.preferences = Settings.withPreference(settingsState.view.preferences, 'instructions', text);
-        await call('save_preferences', { preferences: settingsState.view.preferences }).catch(() => {});
+    settingsState.instructionsTimer = window.setTimeout(async () => {
+        loaded().preferences = Settings.withPreference(loaded().preferences, 'instructions', text);
+        await call('save_preferences', { preferences: loaded().preferences }).catch(() => {});
         const hint = $('#instructions-saved');
         if (hint) {
             hint.hidden = false;
@@ -688,91 +724,92 @@ function saveInstructionsSoon(text) {
     }, 600);
 }
 
-async function applySmtpPort() {
-    const port = Settings.parsePort($('#smtp-port').value);
+async function applySmtpPort(): Promise<void> {
+    const port = Settings.parsePort($<HTMLInputElement>('#smtp-port')?.value);
     if (port == null) {
         toast('Use a port between 1024 and 65535', 'error');
         return;
     }
-    const status = await call('set_smtp_port', { port });
+    const status = await call<MailServerStatus>('set_smtp_port', { port });
     state.smtp = status;
     renderSmtp();
-    toast(status.running ? `Catching mail on port ${status.port}` : status.error, status.running ? 'success' : 'error');
+    toast(status.running ? `Catching mail on port ${status.port}` : (status.error ?? `Port ${status.port} isn't available.`), status.running ? 'success' : 'error');
 }
 
-function findProvider(id) {
-    return settingsState.view.providers.find((provider) => provider.id === id);
+function findProvider(id: string | undefined): Provider | undefined {
+    return loaded().providers.find((provider) => provider.id === id);
 }
 
 /** Take what a provider command sent back: every provider, and the preferences. */
-function takeProviders(result) {
-    settingsState.view.providers = result.providers;
-    settingsState.view.preferences = result.preferences;
+function takeProviders(result: ProvidersView): void {
+    loaded().providers = result.providers;
+    loaded().preferences = result.preferences;
     announceProviders();
 }
 
-async function addProvider(kind) {
+async function addProvider(kind: string): Promise<void> {
     settingsState.openMenu = null;
-    const result = await call('add_provider', { kind });
+    const result = await call<ProvidersView>('add_provider', { kind });
     takeProviders(result);
     const added = result.providers.at(-1);
     settingsState.openProvider = added?.id ?? null;
     settingsState.entering.provider = settingsState.openProvider;
     renderSettings();
-    const keyField = document.querySelector(`[data-key-form="${CSS.escape(added?.id ?? '')}"] input`);
-    (keyField ?? document.querySelector(`[data-provider-field="name"][data-id="${CSS.escape(added?.id ?? '')}"]`))?.focus();
+    if (!added) return;
+    const keyField = document.querySelector<HTMLInputElement>(`[data-key-form="${CSS.escape(added.id)}"] input`);
+    (keyField ?? document.querySelector<HTMLInputElement>(`[data-provider-field="name"][data-id="${CSS.escape(added.id)}"]`))?.focus();
     // A local server needs no key: list its models straight away.
-    const kindInfo = added && Settings.kindOf(added, settingsState.view.provider_kinds);
-    if (kindInfo && !Settings.needsKey(kindInfo) && !kindInfo.needs_base_url) void refreshModels(added.id, { quiet: true });
+    const kindInfo = Settings.kindOf(added, loaded().provider_kinds);
+    if (!Settings.needsKey(kindInfo) && !kindInfo.needs_base_url) void refreshModels(added.id, { quiet: true });
 }
 
 /**
  * Change a provider here at once, and save it in order behind any earlier change.
  * `redraw` is 'all', 'models' (just the model list) or 'none'.
  */
-function changeProvider(id, change, redraw = 'all') {
+function changeProvider(id: string, change: Partial<Provider>, redraw: 'all' | 'models' | 'none' = 'all'): void {
     const current = findProvider(id);
     if (!current) return;
     const changed = { ...current, ...change };
-    settingsState.view.providers = settingsState.view.providers.map((provider) => (provider.id === id ? changed : provider));
+    loaded().providers = loaded().providers.map((provider) => (provider.id === id ? changed : provider));
     if (redraw === 'all') renderSettings();
     if (redraw === 'models') renderModelList(id);
 
     settingsState.saving = settingsState.saving.then(async () => {
         try {
-            const result = await call('save_provider', { provider: changed });
+            const result = await call<ProvidersView>('save_provider', { provider: changed });
             // Keep what's on screen (later changes may be queued); take only the preferences,
             // whose default model may have fallen back.
-            const defaultChanged = result.preferences.provider !== settingsState.view.preferences.provider || result.preferences.model !== settingsState.view.preferences.model;
-            settingsState.view.preferences = result.preferences;
+            const defaultChanged = result.preferences.provider !== loaded().preferences.provider || result.preferences.model !== loaded().preferences.model;
+            loaded().preferences = result.preferences;
             announceProviders();
             if (defaultChanged) toast('Your default model is no longer available, so agents use Claude Code’s own sign-in again.', 'error');
         } catch {
-            settingsState.view = await invoke('get_settings');
+            settingsState.view = await invoke<SettingsView>('get_settings');
             renderSettings();
         }
     });
 }
 
-async function saveProviderKey(id, key) {
+async function saveProviderKey(id: string, key: string): Promise<void> {
     if (!key.trim()) return;
-    takeProviders(await call('set_provider_key', { id, key }));
+    takeProviders(await call<ProvidersView>('set_provider_key', { id, key }));
     renderSettings();
     toast('Key saved in the Keychain');
     void refreshModels(id, { quiet: true });
 }
 
-async function removeProviderKey(id) {
-    takeProviders(await call('set_provider_key', { id, key: '' }));
+async function removeProviderKey(id: string): Promise<void> {
+    takeProviders(await call<ProvidersView>('set_provider_key', { id, key: '' }));
     renderSettings();
 }
 
-async function refreshModels(id, { quiet = false } = {}) {
+async function refreshModels(id: string, { quiet = false }: { quiet?: boolean } = {}): Promise<void> {
     settingsState.refreshing = id;
     renderSettings();
     try {
         const before = findProvider(id)?.available.length ?? 0;
-        takeProviders(await invoke('refresh_provider_models', { id }));
+        takeProviders(await invoke<ProvidersView>('refresh_provider_models', { id }));
         const after = findProvider(id)?.available.length ?? 0;
         if (!quiet || after !== before) toast(`Found ${after} ${after === 1 ? 'model' : 'models'}`);
     } catch (error) {
@@ -783,7 +820,7 @@ async function refreshModels(id, { quiet = false } = {}) {
     }
 }
 
-function addCustomModel(id, modelId) {
+function addCustomModel(id: string, modelId: string): void {
     const provider = findProvider(id);
     const model = modelId.trim();
     if (!provider || !model) return;
@@ -798,7 +835,7 @@ function addCustomModel(id, modelId) {
     });
 }
 
-async function removeProvider(id) {
+async function removeProvider(id: string): Promise<void> {
     const provider = findProvider(id);
     if (!provider) return;
     const result = await showDialog({
@@ -810,14 +847,14 @@ async function removeProvider(id) {
         ],
     });
     if (!result) return;
-    takeProviders(await call('remove_provider', { id }));
+    takeProviders(await call<ProvidersView>('remove_provider', { id }));
     if (settingsState.openProvider === id) settingsState.openProvider = null;
     renderSettings();
 }
 
 // ---- Events -----------------------------------------------------------------------
 
-function closeMenu() {
+function closeMenu(): boolean {
     if (!settingsState.openMenu) return false;
     settingsState.openMenu = null;
     renderSettings();
@@ -825,17 +862,17 @@ function closeMenu() {
 }
 
 function bindSettingsEvents() {
-    const root = $('#settings');
+    const root = need('#settings');
 
     root.addEventListener('click', (event) => {
-        const button = event.target.closest('button');
+        const button = closest<HTMLButtonElement>(event, 'button');
         if (button?.disabled) return;
 
         if (!button) {
             // A click on a provider card's header, away from its switch, opens or closes it.
-            const head = event.target.closest('[data-provider-open]');
+            const head = closest(event, '[data-provider-open]');
             if (head) {
-                const id = head.dataset.providerOpen;
+                const id = head.dataset.providerOpen ?? null;
                 settingsState.openProvider = settingsState.openProvider === id ? null : id;
                 settingsState.entering.provider = settingsState.openProvider;
                 settingsState.openMenu = null;
@@ -848,7 +885,7 @@ function bindSettingsEvents() {
         if (data.section) return showSection(data.section);
         if (data.sectionLink) return showSection(data.sectionLink);
 
-        const menus = { dropdownModel: 'model', dropdownAddProvider: 'add-provider', dropdownSound: 'sound' };
+        const menus: Record<string, string> = { dropdownModel: 'model', dropdownAddProvider: 'add-provider', dropdownSound: 'sound' };
         const menu = data.dropdown ?? Object.entries(menus).find(([attribute]) => data[attribute])?.[1];
         if (menu) {
             settingsState.openMenu = settingsState.openMenu === menu ? null : menu;
@@ -859,7 +896,7 @@ function bindSettingsEvents() {
         if (data.modelChoice !== undefined) {
             settingsState.openMenu = null;
             const choice = Settings.parseChoice(data.modelChoice);
-            void savePreferences({ ...settingsState.view.preferences, provider: choice.provider, model: choice.model });
+            void savePreferences({ ...loaded().preferences, provider: choice.provider, model: choice.model });
             return;
         }
         if (data.soundChoice !== undefined) {
@@ -872,12 +909,12 @@ function bindSettingsEvents() {
         if (data.addProvider) return addProvider(data.addProvider).catch(() => {});
         if (data.pref) {
             settingsState.openMenu = null;
-            void savePreference(data.pref, data.value);
+            void savePreference(data.pref, data.value ?? '');
             return;
         }
         if (data.deleteTemplate) {
-            void call('delete_template', { name: data.deleteTemplate }).then((templates) => {
-                settingsState.view.templates = templates;
+            void call<Template[]>('delete_template', { name: data.deleteTemplate }).then((templates) => {
+                loaded().templates = templates;
                 agentState.templates = templates;
                 renderSettings();
             });
@@ -885,8 +922,11 @@ function bindSettingsEvents() {
         }
         if (data.togglePref) {
             const key = data.togglePref;
-            if (key === 'open_at_login') void setOpenAtLogin(!settingsState.view.open_at_login);
-            else void savePreference(key, !settingsState.view.preferences[key]);
+            if (key === 'open_at_login') void setOpenAtLogin(!loaded().open_at_login);
+            else {
+                const values: Record<string, unknown> = loaded().preferences;
+                void savePreference(key, !values[key]);
+            }
             return;
         }
         if (data.providerEnabled) {
@@ -901,7 +941,7 @@ function bindSettingsEvents() {
         if (data.removeProvider) return removeProvider(data.removeProvider).catch(() => {});
         if (data.openUrl) return call('open_url', { url: data.openUrl }).catch(() => {});
         if (data.modelFilter) {
-            settingsState.modelFilter[data.modelFilter] = data.value;
+            settingsState.modelFilter[data.modelFilter] = data.value ?? 'all';
             renderSettings();
             return;
         }
@@ -913,21 +953,28 @@ function bindSettingsEvents() {
             return;
         }
         if (data.reveal) void call('reveal_folder', { which: data.reveal });
-        if (data.action === 'preview-sound') void call('play_sound', { name: settingsState.view.preferences.sound });
+        if (data.action === 'preview-sound') void call('play_sound', { name: loaded().preferences.sound });
     });
 
     root.addEventListener('submit', (event) => {
         event.preventDefault();
         const form = event.target;
+        if (!(form instanceof HTMLFormElement)) return;
+        const field = (name: string) => {
+            const input = form.elements.namedItem(name);
+            return input instanceof HTMLInputElement ? input.value : '';
+        };
+        const key = field('key').trim();
         if (form.id === 'smtp-port-form') applySmtpPort().catch(() => {});
-        if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, form.elements.key.value).catch(() => {});
-        if (form.dataset.searchKeyForm && form.elements.key.value.trim()) saveSearchKey(form.dataset.searchKeyForm, form.elements.key.value.trim()).catch(() => {});
-        if (form.dataset.linearKeyForm !== undefined && form.elements.key.value.trim()) saveLinearKey(form.elements.key.value.trim()).catch(() => {});
-        if (form.dataset.modelForm) addCustomModel(form.dataset.modelForm, form.elements.model.value);
+        if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, field('key')).catch(() => {});
+        if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
+        if (form.dataset.linearKeyForm !== undefined && key) saveLinearKey(key).catch(() => {});
+        if (form.dataset.modelForm) addCustomModel(form.dataset.modelForm, field('model'));
     });
 
     root.addEventListener('input', (event) => {
         const target = event.target;
+        if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
         if (target.id === 'settings-instructions') saveInstructionsSoon(target.value);
         if (target.dataset.modelSearch) {
             settingsState.modelQuery[target.dataset.modelSearch] = target.value;
@@ -937,33 +984,36 @@ function bindSettingsEvents() {
 
     root.addEventListener('change', (event) => {
         const target = event.target;
-        if (target.dataset.providerField) {
+        if (!(target instanceof HTMLInputElement)) return;
+        const field = target.dataset.providerField;
+        if (field === 'name' || field === 'base_url') {
             const value = target.value.trim();
             const provider = findProvider(target.dataset.id);
-            if (!provider || provider[target.dataset.providerField] === value) return;
-            if (target.dataset.providerField === 'name' && !value) {
+            if (!provider || provider[field] === value) return;
+            if (field === 'name' && !value) {
                 target.value = provider.name;
                 return;
             }
-            changeProvider(provider.id, { [target.dataset.providerField]: value });
+            changeProvider(provider.id, field === 'name' ? { name: value } : { base_url: value });
             return;
         }
         if (target.dataset.modelId) {
             const provider = findProvider(target.dataset.providerId);
-            if (provider) changeProvider(provider.id, { models: Settings.withModel(provider.models, target.dataset.modelId, target.checked) }, 'models');
+            const modelId = target.dataset.modelId;
+            if (provider) changeProvider(provider.id, { models: Settings.withModel(provider.models, modelId, target.checked) }, 'models');
             return;
         }
         if (target.dataset.modelGroup) {
             const provider = findProvider(target.dataset.providerId);
             const group = provider && Settings.modelGroups(provider.available).find((candidate) => candidate.base === target.dataset.modelGroup);
-            if (group) changeProvider(provider.id, { models: Settings.withGroup(provider.models, group, target.checked) }, 'models');
+            if (provider && group) changeProvider(provider.id, { models: Settings.withGroup(provider.models, group, target.checked) }, 'models');
         }
     });
 
     // Close an open dropdown on a click elsewhere or Escape.
     document.addEventListener('click', (event) => {
         // A click inside a menu redraws it, so its target may already be detached: leave those alone.
-        if (settingsState.openMenu && event.target.isConnected && !event.target.closest('.dropdown')) closeMenu();
+        if (settingsState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.dropdown')) closeMenu();
     });
     document.addEventListener('keydown', (event) => {
         if (event.key === 'Escape') closeMenu();
@@ -972,27 +1022,27 @@ function bindSettingsEvents() {
     // The Claude Code path is found in the background; refresh when the page is opened.
     document.querySelectorAll('.nav-item[data-view="settings"]').forEach((item) =>
         item.addEventListener('click', async () => {
-            if (document.activeElement && $('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea')) return;
-            settingsState.view = await invoke('get_settings');
+            if (document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea')) return;
+            settingsState.view = await invoke<SettingsView>('get_settings');
             renderSettings();
         }),
     );
 }
 
 /** Claude Code is found in the background at launch; fill its path in once it's known. */
-async function waitForClaudePath(attempt = 0) {
-    if (settingsState.view.claude_path || attempt > 20) return;
+async function waitForClaudePath(attempt = 0): Promise<void> {
+    if (loaded().claude_path || attempt > 20) return;
     await new Promise((resolve) => setTimeout(resolve, 1000));
-    const { claude_path } = await invoke('get_settings');
+    const { claude_path } = await invoke<SettingsView>('get_settings');
     if (!claude_path) return waitForClaudePath(attempt + 1);
-    settingsState.view.claude_path = claude_path;
+    loaded().claude_path = claude_path;
     const path = $('#claude-path');
     if (path) path.textContent = claude_path;
 }
 
-async function initSettings() {
+async function initSettings(): Promise<void> {
     bindSettingsEvents();
-    settingsState.view = await invoke('get_settings');
+    settingsState.view = await invoke<SettingsView>('get_settings');
     renderSettings();
     announceProviders();
     void waitForClaudePath();
@@ -1002,8 +1052,8 @@ async function initSettings() {
 
 ContextMenu.register('.provider-card[data-provider]', (card) => {
     const provider = findProvider(card.dataset.provider);
-    if (!provider) return [];
-    const kind = Settings.kindOf(provider, settingsState.view.provider_kinds);
+    if (!provider || !settingsState.view) return [];
+    const kind = Settings.kindOf(provider, loaded().provider_kinds);
     const open = settingsState.openProvider === provider.id;
     const toggleOpen = () => {
         settingsState.openProvider = open ? null : provider.id;
@@ -1013,12 +1063,12 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     return [
         { label: open ? 'Collapse' : 'Show Settings', run: toggleOpen },
         ContextMenu.SEPARATOR,
-        { label: 'Refresh Models', hidden: kind?.builtin, disabled: Settings.needsKey(kind) && !provider.key_hint, run: () => refreshModels(provider.id) },
-        { label: provider.enabled ? 'Switch Off' : 'Switch On', hidden: kind?.builtin, run: () => changeProvider(provider.id, { enabled: !provider.enabled }) },
-        { label: 'Copy Base URL', hidden: kind?.builtin, run: () => copyText(provider.base_url || kind.default_base_url) },
+        { label: 'Refresh Models', hidden: kind.builtin, disabled: Settings.needsKey(kind) && !provider.key_hint, run: () => refreshModels(provider.id) },
+        { label: provider.enabled ? 'Switch Off' : 'Switch On', hidden: kind.builtin, run: () => changeProvider(provider.id, { enabled: !provider.enabled }) },
+        { label: 'Copy Base URL', hidden: kind.builtin, run: () => copyText(provider.base_url || kind.default_base_url || '') },
         ContextMenu.SEPARATOR,
         { label: 'Remove API Key', hidden: !provider.key_hint, danger: true, run: () => removeProviderKey(provider.id) },
-        { label: 'Remove Provider…', hidden: kind?.builtin, danger: true, run: () => removeProvider(provider.id) },
+        { label: 'Remove Provider…', hidden: kind.builtin, danger: true, run: () => removeProvider(provider.id) },
     ];
 });
 

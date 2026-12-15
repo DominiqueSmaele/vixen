@@ -11,10 +11,7 @@
         "strict": true,
         "noImplicitOverride": true,
         "noFallthroughCasesInSwitch": true,
-        "skipLibCheck": true,
-        // While the UI moves to TypeScript, its .js files are allowed but not checked.
-        "allowJs": true,
-        "checkJs": false
+        "skipLibCheck": true
     },
     "include": ["ui", "vite.config.ts"]
 }

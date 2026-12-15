@@ -1,12 +1,81 @@
 // The Agents view: the sidebar's task list, a quiet chat column, the diff, and a worktree panel.
-// Uses the helpers app.js defines ($, call, toast, showDialog, escapeHtml, relativeTime, state).
+// Uses the helpers app.ts defines ($, need, closest, call, toast, showDialog, escapeHtml, relativeTime, state).
 
+import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
-import { $, appendLog, call, choiceMenuHtml, copyText, escapeHtml, invoke, listen, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.js';
+import { $, appendLog, call, choiceMenuHtml, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
+import type { MenuEntry } from './context-menu.ts';
 import { ContextMenu } from './context-menu.ts';
+import type { AgentEntry } from './rust/AgentEntry.ts';
+import type { AgentRemoved } from './rust/AgentRemoved.ts';
+import type { AgentView } from './rust/AgentView.ts';
+import type { Branches } from './rust/Branches.ts';
+import type { DevServerLog } from './rust/DevServerLog.ts';
+import type { DevServerView } from './rust/DevServerView.ts';
+import type { Entry } from './rust/Entry.ts';
+import type { FileDiff } from './rust/FileDiff.ts';
+import type { FileStatus } from './rust/FileStatus.ts';
+import type { Kind } from './rust/Kind.ts';
+import type { Line } from './rust/Line.ts';
+import type { Preferences } from './rust/Preferences.ts';
+import type { Project } from './rust/Project.ts';
+import type { ProjectSettingsView } from './rust/ProjectSettingsView.ts';
+import type { Provider } from './rust/Provider.ts';
+import type { Template } from './rust/Template.ts';
+import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
 
-const agentState = {
+/** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
+type Upload = { media_type: string; data: string; url: string };
+
+/** The diff line a comment is being written on. */
+type CommentDraft = { agentId: string; path: string; line: number; side: 'old' | 'new'; code: string };
+
+/** The composer's menus. */
+type Menu = 'model' | 'effort' | 'permission' | 'base' | 'after';
+
+/** What the Settings page announces when the models agents can use change. */
+type ProvidersChanged = { providers: Provider[]; kinds: Kind[]; preferences: Preferences };
+
+type ToolEntry = Extract<Entry, { kind: 'tool' }>;
+
+type AgentState = {
+    projects: Project[];
+    agents: AgentView[];
+    selectedAgentId: string | null;
+    newTaskProjectId: string | null;
+    transcripts: Record<string, Entry[]>;
+    diffComments: Record<string, DiffComment[]>;
+    commentDraft: CommentDraft | null;
+    attachments: Record<string, Upload[]>;
+    imageUrls: Record<string, string>;
+    view: 'chat' | 'changes';
+    diff: FileDiff[] | null;
+    diffFor: string | null;
+    diffLoading: boolean;
+    expanded: Set<string>;
+    drafts: Record<string, string>;
+    search: string;
+    panelOpen: boolean;
+    groupsOpen: { working: boolean; settled: boolean };
+    modelGroups: ChoiceGroup[];
+    defaultModel: string;
+    modelChoice: string | null;
+    defaultEffort: string;
+    effortChoice: string | null;
+    defaultPermission: string;
+    permissionChoice: string | null;
+    leadChoice: boolean;
+    afterChoice: string | null;
+    openMenu: Menu | null;
+    branches: Record<string, Branches | undefined>;
+    baseChoice: string | null;
+    /** How much more an agent that reached its spending limit may spend, from the Settings page. */
+    budgetStep: number;
+    templates: Template[];
+};
+
+const agentState: AgentState = {
     projects: [],
     agents: [],
     selectedAgentId: null,
@@ -51,7 +120,21 @@ const agentState = {
     /** Branches a new agent can start from, per project, and the one picked (null: the checked-out one). */
     branches: {},
     baseChoice: null,
+    budgetStep: 5,
+    templates: [],
 };
+
+/** Each tool's icon in the conversation, by the tool's name. */
+const toolIcons: Record<string, string> = {
+    Bash: '<svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 16h7"/></svg>',
+    Read: '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>',
+    Edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16Z"/><path d="m13 7 4 4"/></svg>',
+    Write: '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5M12 12v6M9 15h6"/></svg>',
+    Grep: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+    default: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>',
+};
+toolIcons.MultiEdit = toolIcons.Edit;
+toolIcons.Glob = toolIcons.Grep;
 
 const agentIcons = {
     folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
@@ -94,45 +177,35 @@ const agentIcons = {
     corner: '<svg viewBox="0 0 24 24"><path d="M7 4v8a4 4 0 0 0 4 4h7m-3-3 3 3-3 3"/></svg>',
     clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     coin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M14.5 9.5c-.5-1-1.4-1.5-2.5-1.5-1.5 0-2.5.8-2.5 2s1 1.6 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1.1 0-2-.5-2.5-1.5M12 6.5V8M12 16v1.5"/></svg>',
-    tools: {
-        Bash: '<svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 16h7"/></svg>',
-        Read: '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>',
-        Edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16Z"/><path d="m13 7 4 4"/></svg>',
-        Write: '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5M12 12v6M9 15h6"/></svg>',
-        Grep: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
-        default:
-            '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>',
-    },
+    tools: toolIcons,
 };
-agentIcons.tools.MultiEdit = agentIcons.tools.Edit;
-agentIcons.tools.Glob = agentIcons.tools.Grep;
 
 // ---- State helpers ------------------------------------------------------------
 
-function selectedAgent() {
+function selectedAgent(): AgentView | null {
     return agentState.agents.find((agent) => agent.id === agentState.selectedAgentId) ?? null;
 }
 
-function projectOf(agent) {
+function projectOf(agent: AgentView | null): Project | null {
     return agentState.projects.find((project) => project.id === agent?.project_id) ?? null;
 }
 
-function newTaskProject() {
+function newTaskProject(): Project | null {
     return agentState.projects.find((project) => project.id === agentState.newTaskProjectId) ?? agentState.projects[0] ?? null;
 }
 
-function isBusy(agent) {
+function isBusy(agent: AgentView): boolean {
     return ['preparing', 'working', 'needs_you'].includes(agent.status);
 }
 
-function badgeHtml(name) {
+function badgeHtml(name: string): string {
     const badge = Agents.projectBadge(name);
     return `<span class="project-badge" style="background:${badge.color}">${escapeHtml(badge.letters)}</span>`;
 }
 
 // ---- Task list -------------------------------------------------------------------
 
-function cardStatus(agent) {
+function cardStatus(agent: AgentView): string {
     if (agent.status === 'needs_you') return `<span class="card-status attention">${agentIcons.alert} Needs you</span>`;
     if (agent.status === 'failed') return `<span class="card-status error">${agentIcons.alert} Failed</span>`;
     if (agent.status === 'preparing') return '<span class="card-status busy"><span class="spinner"></span> Setting up</span>';
@@ -142,7 +215,7 @@ function cardStatus(agent) {
     return `<span class="card-status">${escapeHtml(relativeTime(agent.updated_at))}</span>`;
 }
 
-function taskCard(agent) {
+function taskCard(agent: AgentView): string {
     const project = projectOf(agent);
     const role = Agents.roleLabel(agent);
     return `
@@ -159,14 +232,14 @@ function taskCard(agent) {
         </button>`;
 }
 
-function overlapHint(agent) {
+function overlapHint(agent: AgentView): string {
     const overlaps = Agents.overlaps(agent, agentState.agents);
     if (!overlaps.length) return '';
     return `<span class="overlap-hint" title="Changes files ${escapeHtml(overlaps.map((overlap) => overlap.agent.title).join(', '))} also changed">${agentIcons.alert}</span>`;
 }
 
 /** A worker or reviewer under the agent that started it: one line. */
-function childCard(agent) {
+function childCard(agent: AgentView): string {
     const role = Agents.roleLabel(agent);
     return `
         <button class="task-card task-child ${agent.id === agentState.selectedAgentId ? 'selected' : ''}" data-agent="${escapeHtml(agent.id)}">
@@ -179,13 +252,13 @@ function childCard(agent) {
         </button>`;
 }
 
-function familyHtml(family) {
+function familyHtml(family: Family): string {
     return taskCard(family.agent) + (family.children.length ? `<div class="task-children">${family.children.map(childCard).join('')}</div>` : '');
 }
 
-function renderTaskList() {
-    const list = $('#task-list');
-    const groups = $('#task-groups');
+function renderTaskList(): void {
+    const list = need('#task-list');
+    const groups = need('#task-groups');
     groups.innerHTML = '';
     if (agentState.projects.length === 0) {
         list.innerHTML = `<div class="task-empty">Add a project to start your first agent.<button class="button" data-action="add-project">${agentIcons.folderPlus} Add project</button></div>`;
@@ -203,7 +276,7 @@ function renderTaskList() {
 
     const layout = Agents.sidebarLayout(Agents.sectionFamilies(visible), !!agentState.search.trim(), agentState.selectedAgentId, agentState.groupsOpen);
     list.innerHTML = layout.top.length ? layout.top.map(familyHtml).join('') : '<div class="task-quiet">Nothing needs you right now.</div>';
-    const group = (key, label, families) => {
+    const group = (key: 'working' | 'settled', label: string, families: Family[]) => {
         if (families.length === 0) return '';
         const open = agentState.groupsOpen[key];
         return `
@@ -220,8 +293,8 @@ function renderTaskList() {
 
 // ---- Main pane -------------------------------------------------------------------
 
-function renderAgentMain() {
-    const main = $('#agent-main');
+function renderAgentMain(): void {
+    const main = need('#agent-main');
     const agent = selectedAgent();
 
     if (agentState.projects.length === 0) {
@@ -266,23 +339,23 @@ function renderAgentMain() {
 
     if (agentState.view === 'chat') {
         renderTranscript(true);
-        autosize($('#agent-input'));
+        autosize($<HTMLTextAreaElement>('#agent-input'));
     } else {
         renderDiff();
     }
 }
 
-function parentOf(agent) {
-    return agent?.parent_id ? agentState.agents.find((candidate) => candidate.id === agent.parent_id) : null;
+function parentOf(agent: AgentView | null): AgentView | null {
+    return agent?.parent_id ? (agentState.agents.find((candidate) => candidate.id === agent.parent_id) ?? null) : null;
 }
 
-function parentCrumbHtml(agent) {
+function parentCrumbHtml(agent: AgentView): string {
     const parent = parentOf(agent);
     if (!parent) return '';
     return `<button class="crumb-link" data-agent="${escapeHtml(parent.id)}" title="Open ${escapeHtml(parent.title)}">${escapeHtml(parent.title)}</button><span class="crumb-separator">/</span>`;
 }
 
-function composerHtml(agent) {
+function composerHtml(agent: AgentView): string {
     const placeholder = isBusy(agent) ? 'Add to this task. The agent reads it as soon as it can…' : 'Ask a follow-up…';
     return `
         <form class="composer" id="agent-composer">
@@ -299,7 +372,7 @@ function composerHtml(agent) {
         </form>`;
 }
 
-function statusLineHtml(agent) {
+function statusLineHtml(agent: AgentView): string {
     const tools = (agentState.transcripts[agent.id] ?? []).filter((entry) => entry.kind === 'tool').length;
     switch (agent.status) {
         case 'preparing':
@@ -321,7 +394,7 @@ function statusLineHtml(agent) {
             return `<div class="status-line error">${agentIcons.alert} The agent stopped with an error.<button class="link-button" data-action="continue">Try again</button></div>`;
         default:
             if (Agents.budgetState(agent)?.reached) {
-                const step = agentState.budgetStep ?? 5;
+                const step = agentState.budgetStep;
                 return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${escapeHtml(Agents.formatCost(step))} more</button></div>`;
             }
             return agent.interrupted
@@ -330,7 +403,7 @@ function statusLineHtml(agent) {
     }
 }
 
-function sidePanelHtml(agent) {
+function sidePanelHtml(agent: AgentView): string {
     const project = projectOf(agent);
     const ready = !!agent.base_commit;
     const totals = agentState.diffFor === agent.id && agentState.diff ? Agents.diffTotals(agentState.diff) : null;
@@ -358,22 +431,22 @@ function sidePanelHtml(agent) {
 }
 
 /** A panel row that opens a menu of what can be done there. */
-function menuRowHtml(menu, icon, label, disabled = false, extra = '') {
+function menuRowHtml(menu: string, icon: string, label: string, disabled = false, extra = ''): string {
     return `<button class="panel-row panel-menu-row" data-panel-menu="${menu}" ${disabled ? 'disabled' : ''} aria-haspopup="menu">${icon}<span>${label}</span>${extra}<span class="panel-chevron">${agentIcons.chevron}</span></button>`;
 }
 
 /** The row that finishes the agent's work: commit and merge, or send a review. */
-function finishRowHtml(agent, finish) {
+function finishRowHtml(agent: AgentView, finish: boolean): string {
     if (agent.role === 'reviewer') return menuRowHtml('finish', agentIcons.send, 'Review', false, finish ? '<span class="panel-value">Ready</span>' : '');
     return menuRowHtml('finish', agentIcons.merge, 'Commit', false, finish ? '' : '<span class="panel-value">After it finishes</span>');
 }
 
 /** What each menu row offers. Items run the same actions the shortcuts and right-click menus do. */
-function panelMenuItems(menu, agent) {
+function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[] {
     const finish = Agents.canFinish(agent);
     const parent = parentOf(agent);
-    const run = (action) => () => handleAction(action, agent);
-    const discard = (label) => ({ label, danger: true, run: run('discard') });
+    const run = (action: string) => () => handleAction(action, agent);
+    const discard = (label: string) => ({ label, danger: true, run: run('discard') });
     switch (menu) {
         case 'open-in':
             return openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit);
@@ -412,8 +485,8 @@ function panelMenuItems(menu, agent) {
 }
 
 /** Show on a menu row that its action is under way; the panel's next render clears it. */
-function showRowBusy(menu, text) {
-    const row = document.querySelector(`[data-panel-menu="${menu}"]`);
+function showRowBusy(menu: string, text: string): void {
+    const row = document.querySelector<HTMLButtonElement>(`[data-panel-menu="${menu}"]`);
     if (!row) return;
     row.disabled = true;
     row.querySelector('.panel-chevron')?.remove();
@@ -422,13 +495,13 @@ function showRowBusy(menu, text) {
 }
 
 /** Open a panel row's menu just under it. */
-function openPanelMenu(row, agent) {
+function openPanelMenu(row: HTMLElement, agent: AgentView): void {
     const box = row.getBoundingClientRect();
     ContextMenu.open(box.left, box.bottom + 4, panelMenuItems(row.dataset.panelMenu, agent));
 }
 
 /** Warnings about conflicts to come: other agents changing the same files, and a base branch that moved on. */
-function standingHtml(agent) {
+function standingHtml(agent: AgentView): string {
     if (agent.role === 'reviewer') return '';
     const overlaps = Agents.overlaps(agent, agentState.agents);
     const clashes = Agents.baseClashes(agent);
@@ -450,16 +523,16 @@ function standingHtml(agent) {
     return `<div class="panel-section">${rows.join('')}</div>`;
 }
 
-async function updateFromBase(agent) {
+async function updateFromBase(agent: AgentView): Promise<void> {
     showRowBusy('update', 'Updating…');
     try {
-        toast(await call('update_agent_from_base', { id: agent.id }));
+        toast(await call<string>('update_agent_from_base', { id: agent.id }));
     } catch {
         renderSidePanel();
     }
 }
 
-function askToUpdate(agent) {
+function askToUpdate(agent: AgentView): void {
     const clashes = Agents.baseClashes(agent);
     const text =
         `${agent.base_branch} has moved on since you started (${agent.behind} new ${agent.behind === 1 ? 'commit' : 'commits'}). ` +
@@ -469,8 +542,8 @@ function askToUpdate(agent) {
 }
 
 /** The agent's app: where it runs, its own database and mail username, and the dev server. */
-function appSectionHtml(agent, ready) {
-    const env = agent.env ?? {};
+function appSectionHtml(agent: AgentView, ready: boolean): string {
+    const env = agent.env;
     if (!env.port && !env.database && !env.mail_user) return '';
     const url = env.port ? `http://127.0.0.1:${env.port}` : null;
     const running = agent.dev_server;
@@ -492,7 +565,7 @@ function appSectionHtml(agent, ready) {
         </div>`;
 }
 
-async function previewAgent(agent) {
+async function previewAgent(agent: AgentView): Promise<void> {
     showRowBusy('app', 'Starting…');
     try {
         await call('preview_agent', { id: agent.id });
@@ -503,8 +576,8 @@ async function previewAgent(agent) {
     }
 }
 
-async function openDevLogs(agent) {
-    const view = await call('agent_dev_server', { id: agent.id });
+async function openDevLogs(agent: AgentView): Promise<void> {
+    const view = await call<DevServerView>('agent_dev_server', { id: agent.id });
     openLogDrawer({
         key: `agent:${agent.id}`,
         title: `${agent.title} · app`,
@@ -515,11 +588,11 @@ async function openDevLogs(agent) {
 }
 
 /** How a project's worktrees are set up and its app is run. */
-async function editProjectSettings(projectId) {
+async function editProjectSettings(projectId: string | undefined): Promise<void> {
     const project = agentState.projects.find((candidate) => candidate.id === projectId);
     if (!project) return;
-    const { settings, repo_script: repoScript } = await call('project_settings', { projectId });
-    const lines = (list) => escapeHtml(list.join('\n'));
+    const { settings, repo_script: repoScript } = await call<ProjectSettingsView>('project_settings', { projectId });
+    const lines = (list: string[]) => escapeHtml(list.join('\n'));
     const result = await showDialog({
         title: `${project.name} settings`,
         body: `
@@ -566,19 +639,19 @@ async function editProjectSettings(projectId) {
         ],
     });
     if (!result) return;
-    const list = (id) =>
-        $(id)
-            .value.split('\n')
+    const list = (id: string) =>
+        ($<HTMLTextAreaElement>(id)?.value ?? '')
+            .split('\n')
             .map((line) => line.trim())
             .filter(Boolean);
-    const saved = await call('save_project_settings', {
+    const saved = await call<Project>('save_project_settings', {
         projectId,
         settings: {
             copy_files: list('#ps-files'),
             copy_folders: list('#ps-folders'),
-            setup_script: $('#ps-script').value,
-            dev_command: $('#ps-dev').value.trim(),
-            own_database: $('#ps-db').checked,
+            setup_script: $<HTMLTextAreaElement>('#ps-script')?.value ?? '',
+            dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
+            own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
             rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
         },
     });
@@ -586,7 +659,7 @@ async function editProjectSettings(projectId) {
     toast('Saved. The rules apply straight away; the other settings to new agents.');
 }
 
-function renderSidePanel() {
+function renderSidePanel(): void {
     const panel = $('#side-panel');
     const agent = selectedAgent();
     if (panel && agent) panel.innerHTML = sidePanelHtml(agent);
@@ -595,14 +668,14 @@ function renderSidePanel() {
 // ---- Model picker ---------------------------------------------------------------------
 
 /** The model an agent runs on, for its side panel. */
-function agentModelLabel(agent) {
+function agentModelLabel(agent: AgentView): string {
     if (!agent.choice) return `${Settings.choiceLabel(agentState.defaultModel, agentState.modelGroups) ?? 'Claude Code default'} (default)`;
     const value = Settings.choiceValue(agent.choice);
     return Settings.choiceLabel(value, agentState.modelGroups) ?? `${agent.choice.model || 'Default'} (provider unavailable)`;
 }
 
 /** The model for the next agent, or for the open agent from its next message. */
-function modelPickerHtml(agent) {
+function modelPickerHtml(agent: AgentView | null): string {
     const value = agent ? (agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
     const label = agent ? agentModelLabel(agent) : (Settings.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default');
     // An agent's conversation can only go on in the runtime it started in.
@@ -619,13 +692,13 @@ function modelPickerHtml(agent) {
     });
 }
 
-async function pickModel(value) {
+async function pickModel(value: string): Promise<void> {
     agentState.openMenu = null;
     const agent = selectedAgent();
     if (!agent) {
         agentState.modelChoice = value === agentState.defaultModel ? null : value;
         renderPickers();
-        $('#new-agent-input')?.focus();
+        $<HTMLTextAreaElement>('#new-agent-input')?.focus();
         return;
     }
     const current = agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel;
@@ -639,7 +712,7 @@ async function pickModel(value) {
     renderSidePanel();
     try {
         await call('set_agent_model', { id: agent.id, choice: agent.choice });
-        $('#agent-input')?.focus();
+        $<HTMLTextAreaElement>('#agent-input')?.focus();
     } catch {
         agent.choice = previous;
         renderPickers();
@@ -647,12 +720,12 @@ async function pickModel(value) {
     }
 }
 
-function permissionLabel(value) {
+function permissionLabel(value: string): string {
     return Settings.permissionModes.find((mode) => mode.value === value)?.label ?? value;
 }
 
 /** What the next agent, or the open agent from its next message, may do without asking. */
-function permissionPickerHtml(agent) {
+function permissionPickerHtml(agent: AgentView | null): string {
     const value = agent ? (agent.permission_mode ?? agentState.defaultPermission) : (agentState.permissionChoice ?? agentState.defaultPermission);
     return choiceMenuHtml({
         toggle: 'agent-permission-menu',
@@ -667,13 +740,13 @@ function permissionPickerHtml(agent) {
     });
 }
 
-async function pickPermission(value) {
+async function pickPermission(value: string): Promise<void> {
     agentState.openMenu = null;
     const agent = selectedAgent();
     if (!agent) {
         agentState.permissionChoice = value === agentState.defaultPermission ? null : value;
         renderPickers();
-        $('#new-agent-input')?.focus();
+        $<HTMLTextAreaElement>('#new-agent-input')?.focus();
         return;
     }
     const previous = agent.permission_mode;
@@ -681,19 +754,19 @@ async function pickPermission(value) {
     renderPickers();
     try {
         await call('set_agent_permission_mode', { id: agent.id, permissionMode: value });
-        $('#agent-input')?.focus();
+        $<HTMLTextAreaElement>('#agent-input')?.focus();
     } catch {
         agent.permission_mode = previous;
         renderPickers();
     }
 }
 
-function effortLabel(value) {
+function effortLabel(value: string): string {
     return Settings.efforts.find((effort) => effort.value === value)?.label ?? 'Default';
 }
 
 /** Effort for the next agent, or for the open agent from its next message. */
-function effortPickerHtml(agent) {
+function effortPickerHtml(agent: AgentView | null): string {
     const value = agent ? (agent.effort ?? agentState.defaultEffort) : (agentState.effortChoice ?? agentState.defaultEffort);
     return choiceMenuHtml({
         toggle: 'agent-effort-menu',
@@ -706,13 +779,13 @@ function effortPickerHtml(agent) {
     });
 }
 
-async function pickEffort(value) {
+async function pickEffort(value: string): Promise<void> {
     agentState.openMenu = null;
     const agent = selectedAgent();
     if (!agent) {
         agentState.effortChoice = value === agentState.defaultEffort ? null : value;
         renderPickers();
-        $('#new-agent-input')?.focus();
+        $<HTMLTextAreaElement>('#new-agent-input')?.focus();
         return;
     }
     const previous = agent.effort;
@@ -720,17 +793,16 @@ async function pickEffort(value) {
     renderPickers();
     try {
         await call('set_agent_effort', { id: agent.id, effort: value });
-        $('#agent-input')?.focus();
+        $<HTMLTextAreaElement>('#agent-input')?.focus();
     } catch {
         agent.effort = previous;
         renderPickers();
     }
 }
 
-/** Redraw the composer's permission, effort and model menus. */
 /** Where the next agent's worktree starts: main unless another of the project's branches is picked. */
-function basePickerHtml(project) {
-    const known = agentState.branches[project?.id];
+function basePickerHtml(project: Project | null): string {
+    const known = project ? agentState.branches[project.id] : undefined;
     const fallback = known?.default ?? project?.base_branch ?? '';
     const current = known?.current;
     const value = agentState.baseChoice ?? fallback;
@@ -748,11 +820,11 @@ function basePickerHtml(project) {
     });
 }
 
-function afterPickerHtml(project) {
-    const open = Agents.followable(agentState.agents, project?.id);
+function afterPickerHtml(project: Project | null): string {
+    const open = Agents.followable(agentState.agents, project?.id ?? '');
     if (!open.length) return '';
-    const value = open.some((agent) => agent.id === agentState.afterChoice) ? agentState.afterChoice : '';
-    const chosen = open.find((agent) => agent.id === value);
+    const chosen = open.find((agent) => agent.id === agentState.afterChoice);
+    const value = chosen?.id ?? '';
     return choiceMenuHtml({
         toggle: 'agent-after-menu',
         option: 'agent-after',
@@ -766,22 +838,24 @@ function afterPickerHtml(project) {
 }
 
 /** Fetch the project's branches; the list changes as you work, so it's fetched each time. */
-async function loadBranches(projectId) {
+async function loadBranches(projectId: string | undefined): Promise<void> {
     if (!projectId) return;
+    let known: Branches;
     try {
-        agentState.branches[projectId] = await call('project_branches', { projectId });
+        known = await call<Branches>('project_branches', { projectId });
     } catch {
         return;
     }
-    const known = agentState.branches[projectId];
+    agentState.branches[projectId] = known;
     if (agentState.baseChoice && !known.branches.includes(agentState.baseChoice)) agentState.baseChoice = null;
     if (agentState.baseChoice === known.default) agentState.baseChoice = null;
     if (!selectedAgent() && newTaskProject()?.id === projectId) renderPickers();
 }
 
-function renderPickers() {
+/** Redraw the composer's menus: base branch, when to start, permissions, effort and model. */
+function renderPickers(): void {
     const agent = selectedAgent();
-    const slots = [
+    const slots: [string, (agent: AgentView | null) => string][] = [
         ['#base-slot', () => basePickerHtml(newTaskProject())],
         ['#after-slot', () => afterPickerHtml(newTaskProject())],
         ['#permission-slot', permissionPickerHtml],
@@ -796,12 +870,12 @@ function renderPickers() {
     }
 }
 
-function toggleMenu(menu) {
+function toggleMenu(menu: Menu): void {
     agentState.openMenu = agentState.openMenu === menu ? null : menu;
     renderPickers();
 }
 
-function takeModelChoices({ providers, kinds, preferences }) {
+function takeModelChoices({ providers, kinds, preferences }: ProvidersChanged): void {
     agentState.defaultEffort = preferences.effort ?? '';
     agentState.budgetStep = Number(preferences.agent_budget) || 5;
     if (agentState.effortChoice === agentState.defaultEffort) agentState.effortChoice = null;
@@ -809,13 +883,13 @@ function takeModelChoices({ providers, kinds, preferences }) {
     if (agentState.permissionChoice === agentState.defaultPermission) agentState.permissionChoice = null;
     agentState.modelGroups = Settings.modelChoices(providers, kinds);
     agentState.defaultModel = Settings.choiceValue({ provider: preferences.provider, model: preferences.model });
-    const offered = (value) => Settings.choiceLabel(value, agentState.modelGroups) !== null;
+    const offered = (value: string) => Settings.choiceLabel(value, agentState.modelGroups) !== null;
     if (agentState.modelChoice && (!offered(agentState.modelChoice) || agentState.modelChoice === agentState.defaultModel)) agentState.modelChoice = null;
     renderPickers();
     renderSidePanel();
 }
 
-function renderNewTask(main) {
+function renderNewTask(main: HTMLElement): void {
     const project = newTaskProject();
     const chips = agentState.projects
         .map((candidate) => {
@@ -858,13 +932,13 @@ function renderNewTask(main) {
             </form>
             <div class="composer-hint">Enter to start · Shift+Enter for a new line · Paste or drop images · ⌘N for another agent</div>
         </div>`;
-    autosize($('#new-agent-input'));
+    autosize($<HTMLTextAreaElement>('#new-agent-input'));
     void loadBranches(project?.id);
 }
 
 // ---- Transcript ---------------------------------------------------------------------
 
-function toolRowHtml(entry, index, agent) {
+function toolRowHtml(entry: ToolEntry, index: number, agent: AgentView): string {
     const key = `${agent.id}:${index}`;
     const open = agentState.expanded.has(key);
     const icon = agentIcons.tools[entry.name] ?? agentIcons.tools.default;
@@ -895,12 +969,16 @@ function toolRowHtml(entry, index, agent) {
         </div>`;
 }
 
-function toolGroupHtml(entries, indices, agent, isLast) {
+function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView, isLast: boolean): string {
     const key = `${agent.id}:g${indices[0]}`;
     const open = agentState.expanded.has(key);
-    const running = isLast && isBusy(agent) && entries[indices[indices.length - 1]].output == null;
-    const errors = indices.filter((index) => entries[index].is_error).length;
-    const count = indices.length;
+    const tools = indices.flatMap((index) => {
+        const entry = entries[index];
+        return entry?.kind === 'tool' ? [{ entry, index }] : [];
+    });
+    const running = isLast && isBusy(agent) && tools.at(-1)?.entry.output == null;
+    const errors = tools.filter(({ entry }) => entry.is_error).length;
+    const count = tools.length;
     const label = running ? `Using ${count === 1 ? 'a tool' : `${count} tools`}` : `Used ${count === 1 ? 'a tool' : `${count} tools`}`;
     return `
         <div class="block tool-group ${open ? 'open' : ''}">
@@ -910,13 +988,14 @@ function toolGroupHtml(entries, indices, agent, isLast) {
                 <span class="tool-group-names">${escapeHtml(Agents.toolNames(entries, indices))}</span>
                 ${errors ? `<span class="tool-group-errors">${errors} failed</span>` : ''}
             </button>
-            ${open ? `<div class="tool-list">${indices.map((index) => toolRowHtml(entries[index], index, agent)).join('')}</div>` : ''}
+            ${open ? `<div class="tool-list">${tools.map(({ entry, index }) => toolRowHtml(entry, index, agent)).join('')}</div>` : ''}
         </div>`;
 }
 
-function entryHtml(entry, index, agent) {
-    switch (entry.kind) {
-        case 'user':
+function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): string {
+    switch (entry?.kind) {
+        case 'user': {
+            const images = entry.images ?? [];
             if (entry.text.startsWith('[GitHub] ')) {
                 // News from the agent's pull request, passed on by Vixen.
                 return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.pullRequest} From GitHub</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(9))}</div></div>`;
@@ -928,11 +1007,12 @@ function entryHtml(entry, index, agent) {
             return `
                 <div class="block message-user" data-entry="${index}">
                     <div class="message-user-body">
-                        ${(entry.images ?? []).length ? `<div class="message-images">${entry.images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>` : ''}
+                        ${images.length ? `<div class="message-images">${images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>` : ''}
                         <div class="bubble">${escapeHtml(entry.text)}</div>
                     </div>
                     ${Agents.canRestore(agent, index) ? `<button class="message-restore" data-restore="${index}" title="Put the files back to how they were before this message">${agentIcons.undo} Restore files</button>` : ''}
                 </div>`;
+        }
         case 'assistant':
             // A reply being written can be empty for a moment (a retried request).
             if (!entry.text.trim()) return '';
@@ -969,7 +1049,7 @@ function entryHtml(entry, index, agent) {
 }
 
 /** Re-render the conversation, staying pinned to the bottom when the reader was there. */
-function renderTranscript(jumpToBottom = false) {
+function renderTranscript(jumpToBottom = false): void {
     const body = $('#agent-body');
     const agent = selectedAgent();
     if (!body || !agent || agentState.view !== 'chat') return;
@@ -988,7 +1068,7 @@ function renderTranscript(jumpToBottom = false) {
     loadImages(body);
 }
 
-function renderStatusLine() {
+function renderStatusLine(): void {
     const line = $('#status-line');
     const agent = selectedAgent();
     if (line && agent) line.innerHTML = statusLineHtml(agent);
@@ -996,13 +1076,13 @@ function renderStatusLine() {
 
 // ---- Diff ------------------------------------------------------------------------------
 
-const fileStatusLetters = { added: 'A', deleted: 'D', modified: 'M', renamed: 'R' };
+const fileStatusLetters: Record<FileStatus, string> = { added: 'A', deleted: 'D', modified: 'M', renamed: 'R' };
 
-function renderDiff() {
+function renderDiff(): void {
     const body = $('#agent-body');
-    if (!body || agentState.view !== 'changes') return;
     const agent = selectedAgent();
-    const files = agentState.diffFor === agent?.id ? agentState.diff : null;
+    if (!body || !agent || agentState.view !== 'changes') return;
+    const files = agentState.diffFor === agent.id ? agentState.diff : null;
 
     if (!files) {
         body.innerHTML = '<div class="task-empty"><span class="spinner"></span> Loading changes…</div>';
@@ -1022,7 +1102,7 @@ function renderDiff() {
     const comments = agentState.diffComments[agent.id] ?? [];
     // Keep the place and the files the user folded across the redraw.
     const scroll = body.scrollTop;
-    const folded = new Set([...body.querySelectorAll('details.diff-file:not([open]) > summary')].map((summary) => summary.dataset.path));
+    const folded = new Set([...body.querySelectorAll<HTMLElement>('details.diff-file:not([open]) > summary')].map((summary) => summary.dataset.path));
     body.innerHTML = `
         <div class="diff">
             <div class="diff-summary">
@@ -1034,15 +1114,15 @@ function renderDiff() {
             </div>
             ${files.map((file) => fileDiffHtml(file, comments)).join('')}
         </div>`;
-    body.querySelectorAll('details.diff-file > summary').forEach((summary) => {
-        if (folded.has(summary.dataset.path)) summary.parentElement.open = false;
+    body.querySelectorAll<HTMLElement>('details.diff-file > summary').forEach((summary) => {
+        if (folded.has(summary.dataset.path) && summary.parentElement instanceof HTMLDetailsElement) summary.parentElement.open = false;
     });
     body.scrollTop = scroll;
-    body.querySelector('#comment-input')?.focus();
+    body.querySelector<HTMLTextAreaElement>('#comment-input')?.focus();
 }
 
 /** The comments on one diff line, and the box to write one if it's open there. */
-function lineCommentsHtml(file, line, comments) {
+function lineCommentsHtml(file: FileDiff, line: Line, comments: DiffComment[]): string {
     const spot = Agents.lineSpot(line);
     const here = comments.map((comment, index) => ({ comment, index })).filter(({ comment }) => Agents.commentOn(comment, file.path, spot));
     const draft = agentState.commentDraft;
@@ -1065,7 +1145,7 @@ function lineCommentsHtml(file, line, comments) {
         </td></tr>`;
 }
 
-function fileDiffHtml(file, comments = []) {
+function fileDiffHtml(file: FileDiff, comments: DiffComment[] = []): string {
     const lineCount = file.hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0);
     const rows = file.binary
         ? '<tr><td colspan="4" class="diff-note">Binary file</td></tr>'
@@ -1099,13 +1179,13 @@ function fileDiffHtml(file, comments = []) {
         </details>`;
 }
 
-async function loadDiff() {
+async function loadDiff(): Promise<void> {
     const agent = selectedAgent();
     if (!agent?.base_commit) return;
     agentState.diffLoading = true;
     renderSidePanel();
     try {
-        const diff = await call('agent_diff', { id: agent.id });
+        const diff = await call<FileDiff[]>('agent_diff', { id: agent.id });
         if (selectedAgent()?.id === agent.id) {
             agentState.diff = diff;
             agentState.diffFor = agent.id;
@@ -1117,21 +1197,22 @@ async function loadDiff() {
     }
 }
 
-function renderAgentsAll() {
+function renderAgentsAll(): void {
     renderTaskList();
     renderAgentMain();
 }
 
 // ---- Actions ----------------------------------------------------------------------------
 
-function autosize(textarea) {
+function autosize(textarea: HTMLTextAreaElement | null): void {
     if (!textarea) return;
     textarea.style.height = 'auto';
     textarea.style.height = `${Math.min(textarea.scrollHeight, 240)}px`;
     textarea.style.overflowY = textarea.scrollHeight > 240 ? 'auto' : 'hidden';
 }
 
-async function selectAgent(id) {
+async function selectAgent(id: string | null | undefined): Promise<void> {
+    if (!id) return;
     setView('agents');
     agentState.selectedAgentId = id;
     agentState.view = 'chat';
@@ -1140,15 +1221,15 @@ async function selectAgent(id) {
         agentState.diffFor = null;
     }
     renderTaskList();
-    agentState.transcripts[id] = await call('agent_transcript', { id });
+    agentState.transcripts[id] = await call<Entry[]>('agent_transcript', { id });
     if (agentState.selectedAgentId !== id) return;
     renderAgentMain();
     markSeenIfLooking();
     void loadDiff();
-    $('#agent-input')?.focus();
+    $<HTMLTextAreaElement>('#agent-input')?.focus();
 }
 
-function showNewTask(projectId) {
+function showNewTask(projectId?: string | null): void {
     setView('agents');
     agentState.selectedAgentId = null;
     if (projectId && projectId !== agentState.newTaskProjectId) {
@@ -1158,10 +1239,10 @@ function showNewTask(projectId) {
     if (projectId) agentState.newTaskProjectId = projectId;
     renderTaskList();
     renderAgentMain();
-    $('#new-agent-input')?.focus();
+    $<HTMLTextAreaElement>('#new-agent-input')?.focus();
 }
 
-function markSeenIfLooking() {
+function markSeenIfLooking(): void {
     const agent = selectedAgent();
     if (agent?.unseen && state.view === 'agents' && document.hasFocus()) {
         agent.unseen = false;
@@ -1170,16 +1251,16 @@ function markSeenIfLooking() {
     }
 }
 
-async function addProject() {
-    const path = await call('choose_project_folder');
+async function addProject(): Promise<void> {
+    const path = await call<string | null>('choose_project_folder');
     if (!path) return;
-    const project = await call('add_project', { path });
+    const project = await call<Project>('add_project', { path });
     agentState.projects = Agents.upsertById(agentState.projects, project);
     showNewTask(project.id);
     toast(`Added ${project.name}`);
 }
 
-async function removeProject(id) {
+async function removeProject(id: string | undefined): Promise<void> {
     const project = agentState.projects.find((candidate) => candidate.id === id);
     if (!project) return;
     const result = await showDialog({
@@ -1197,14 +1278,14 @@ async function removeProject(id) {
     renderAgentsAll();
 }
 
-async function startAgent(projectId, prompt) {
+async function startAgent(projectId: string | undefined, prompt: string): Promise<void> {
     if (!projectId || !prompt.trim()) return;
     const images = uploads(`new:${projectId}`);
     const choice = agentState.modelChoice ? Settings.parseChoice(agentState.modelChoice) : null;
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
     const baseBranch = agentState.baseChoice;
-    const created = await call('create_agent', {
+    const created = await call<AgentView>('create_agent', {
         projectId,
         prompt,
         choice,
@@ -1227,12 +1308,12 @@ async function startAgent(projectId, prompt) {
     await selectAgent(created.id);
 }
 
-async function sendToAgent(text) {
+async function sendToAgent(text: string): Promise<void> {
     const agent = selectedAgent();
     const images = uploads(agent?.id);
     if (!agent || (!text.trim() && !images.length)) return;
     agentState.drafts[agent.id] = '';
-    const input = $('#agent-input');
+    const input = $<HTMLTextAreaElement>('#agent-input');
     if (input) {
         input.value = '';
         autosize(input);
@@ -1246,8 +1327,8 @@ async function sendToAgent(text) {
 // ---- Attached images ----------------------------------------------------------------
 
 /** Images waiting to go with the message typed in the composer `key` (the drafts' keys). */
-function attachmentsHtml(key) {
-    const images = agentState.attachments[key] ?? [];
+function attachmentsHtml(key: string | undefined): string {
+    const images = (key ? agentState.attachments[key] : undefined) ?? [];
     return `<div class="composer-attachments" ${images.length ? '' : 'hidden'}>${images
         .map(
             (image, index) =>
@@ -1256,21 +1337,21 @@ function attachmentsHtml(key) {
         .join('')}</div>`;
 }
 
-function composerKey(form) {
+function composerKey(form: HTMLElement): string | undefined {
     return form.id === 'new-agent-composer' ? `new:${form.dataset.project}` : selectedAgent()?.id;
 }
 
-function refreshAttachments(form) {
+function refreshAttachments(form: HTMLElement): void {
     const strip = form.querySelector('.composer-attachments');
     if (strip) strip.outerHTML = attachmentsHtml(composerKey(form));
 }
 
 /** The images waiting in composer `key`, as Vixen takes them. */
-function uploads(key) {
-    return (agentState.attachments[key] ?? []).map(({ media_type, data }) => ({ media_type, data }));
+function uploads(key: string | undefined): { media_type: string; data: string }[] {
+    return ((key ? agentState.attachments[key] : undefined) ?? []).map(({ media_type, data }) => ({ media_type, data }));
 }
 
-async function attachFiles(form, files) {
+async function attachFiles(form: HTMLElement, files: File[]): Promise<void> {
     const key = composerKey(form);
     if (!key) return;
     const current = agentState.attachments[key] ?? [];
@@ -1281,7 +1362,7 @@ async function attachFiles(form, files) {
     refreshAttachments(form);
 }
 
-function readImage(file) {
+function readImage(file: File): Promise<Upload> {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => {
@@ -1294,10 +1375,10 @@ function readImage(file) {
 }
 
 /** Fill in the conversation's images, which Vixen keeps as files. */
-function loadImages(root) {
-    root.querySelectorAll('img[data-attachment]:not([src])').forEach((image) => {
-        const path = image.dataset.attachment;
-        call('attachment_data', { path })
+function loadImages(root: ParentNode): void {
+    root.querySelectorAll<HTMLImageElement>('img[data-attachment]:not([src])').forEach((image) => {
+        const path = image.dataset.attachment ?? '';
+        call<string>('attachment_data', { path })
             .then((url) => {
                 agentState.imageUrls[path] = url;
                 image.src = url;
@@ -1306,7 +1387,7 @@ function loadImages(root) {
     });
 }
 
-async function mergeAgent() {
+async function mergeAgent(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const worker = agent.role === 'worker';
@@ -1325,16 +1406,16 @@ async function mergeAgent() {
 
     showRowBusy('finish', 'Merging…');
     try {
-        toast(await call('merge_agent', { id: agent.id, message: result.value }));
+        toast(await call<string>('merge_agent', { id: agent.id, message: result.value }));
     } catch {
         renderSidePanel();
     }
 }
 
-/** "#7" from a GitHub pull request address. */
-function addDiffComment(agent) {
+/** Keep the comment written on a diff line, and close its box. */
+function addDiffComment(agent: AgentView): void {
     const draft = agentState.commentDraft;
-    const text = $('#comment-input')?.value.trim();
+    const text = $<HTMLTextAreaElement>('#comment-input')?.value.trim();
     if (!draft || draft.agentId !== agent.id) return;
     if (text) agentState.diffComments[agent.id] = [...(agentState.diffComments[agent.id] ?? []), { path: draft.path, line: draft.line, side: draft.side, code: draft.code, text }];
     agentState.commentDraft = null;
@@ -1342,7 +1423,7 @@ function addDiffComment(agent) {
 }
 
 /** Send the comments on the diff as one follow-up, and go back to the conversation. */
-async function sendDiffComments(agent) {
+async function sendDiffComments(agent: AgentView): Promise<void> {
     const comments = agentState.diffComments[agent.id] ?? [];
     if (!comments.length) return;
     await call('send_to_agent', { id: agent.id, text: Agents.commentsMessage(comments) });
@@ -1352,7 +1433,7 @@ async function sendDiffComments(agent) {
 }
 
 /** Open the new-task composer with an agent's task, to change and start again. */
-function runAgain(agent) {
+function runAgain(agent: AgentView): void {
     const draft = Agents.rerunDraft(agent, agentState.transcripts[agent.id]);
     agentState.newTaskProjectId = draft.projectId;
     agentState.drafts[`new:${draft.projectId}`] = draft.text;
@@ -1366,12 +1447,12 @@ function runAgain(agent) {
 }
 
 /** The composer's templates: put one in, or save what's typed as one. */
-function openTemplates(button) {
-    const input = $('#new-agent-input');
+function openTemplates(button: HTMLElement | null): void {
+    const input = $<HTMLTextAreaElement>('#new-agent-input');
     if (!button || !input) return;
     const box = button.getBoundingClientRect();
     const typed = input.value.trim();
-    const templates = agentState.templates ?? [];
+    const templates = agentState.templates;
     ContextMenu.open(box.left, box.bottom + 4, [
         ...(templates.length
             ? templates.map((template) => ({
@@ -1382,13 +1463,13 @@ function openTemplates(button) {
                       input.focus();
                   },
               }))
-            : [{ label: 'No templates yet', disabled: true }]),
+            : [{ label: 'No templates yet', disabled: true, run: () => {} }]),
         ContextMenu.SEPARATOR,
         { label: 'Save this prompt as a template…', disabled: !typed, run: () => saveTemplate(typed).catch(() => {}) },
     ]);
 }
 
-async function saveTemplate(text) {
+async function saveTemplate(text: string): Promise<void> {
     const result = await showDialog({
         title: 'Save as a template',
         body: '<p class="dialog-text">Start agents from it with Templates in the composer. A template with the same name is replaced; remove them on the Settings page.</p>',
@@ -1399,12 +1480,12 @@ async function saveTemplate(text) {
         ],
     });
     if (!result?.value?.trim()) return;
-    agentState.templates = await call('save_template', { name: result.value, text });
+    agentState.templates = await call<Template[]>('save_template', { name: result.value, text });
     toast('Template saved.');
 }
 
 /** Put the agent's files back to how they were before one of the user's messages. */
-async function restoreFiles(agent, entry) {
+async function restoreFiles(agent: AgentView, entry: number): Promise<void> {
     const result = await showDialog({
         title: 'Restore the files?',
         body: `<p class="dialog-text">The files and the branch go back to how they were before this message. Everything the agent changed since is undone, commits too. Files git ignores, like installed dependencies, stay as they are.</p><p class="dialog-text dialog-note">The conversation stays, and the agent hears about it with your next message.</p>`,
@@ -1418,7 +1499,7 @@ async function restoreFiles(agent, entry) {
     toast('Files restored.');
 }
 
-async function openPullRequest() {
+async function openPullRequest(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const pushing = !!agent.pull_request;
@@ -1437,7 +1518,7 @@ async function openPullRequest() {
 
     showRowBusy('finish', pushing ? 'Pushing…' : 'Opening…');
     try {
-        const url = await call('open_pull_request', { id: agent.id, message: result.value });
+        const url = await call<string>('open_pull_request', { id: agent.id, message: result.value });
         toast(pushing ? 'Pushed to the pull request' : 'Pull request opened');
         if (!pushing) call('open_url', { url }).catch(() => {});
     } catch {
@@ -1445,13 +1526,13 @@ async function openPullRequest() {
     }
 }
 
-function childNote(agent) {
+function childNote(agent: AgentView): string {
     const children = agentState.agents.filter((candidate) => candidate.parent_id === agent.id);
     if (!children.length) return '';
     return `<p class="dialog-text dialog-note">Its ${children.length === 1 ? 'agent goes' : `${children.length} agents go`} with it: ${children.map((child) => escapeHtml(child.title)).join(', ')}.</p>`;
 }
 
-async function discardAgent() {
+async function discardAgent(): Promise<void> {
     const agent = selectedAgent();
     if (!agent) return;
     const result = await showDialog({
@@ -1470,15 +1551,15 @@ async function discardAgent() {
     toast('Agent discarded');
 }
 
-async function reviewAgent(agent) {
-    const created = await call('review_agent', { id: agent.id });
+async function reviewAgent(agent: AgentView): Promise<void> {
+    const created = await call<AgentView>('review_agent', { id: agent.id });
     agentState.agents = Agents.upsertById(agentState.agents, created);
     await selectAgent(created.id);
 }
 
 // ---- Events -------------------------------------------------------------------------------
 
-function handleAction(action, agent) {
+function handleAction(action: string, agent: AgentView | null): void {
     switch (action) {
         case 'add-project':
             addProject().catch(() => {});
@@ -1532,7 +1613,7 @@ function handleAction(action, agent) {
             if (agent) sendDiffComments(agent).catch(() => {});
             break;
         case 'raise-budget':
-            if (agent) call('raise_budget', { id: agent.id, more: agentState.budgetStep ?? 5 }).catch(() => {});
+            if (agent) call('raise_budget', { id: agent.id, more: agentState.budgetStep }).catch(() => {});
             break;
         case 'continue':
             if (agent) call('continue_agent', { id: agent.id }).catch(() => {});
@@ -1568,57 +1649,58 @@ function handleAction(action, agent) {
     }
 }
 
-function bindAgentEvents() {
-    $('#task-pane').addEventListener('click', (event) => {
-        const card = event.target.closest('[data-agent]');
+function bindAgentEvents(): void {
+    need('#task-pane').addEventListener('click', (event) => {
+        const card = closest(event, '[data-agent]');
         if (card) {
             void selectAgent(card.dataset.agent);
             return;
         }
-        const toggle = event.target.closest('[data-toggle-group]');
-        if (toggle) {
-            const key = toggle.dataset.toggleGroup;
+        const toggle = closest(event, '[data-toggle-group]');
+        const key = toggle?.dataset.toggleGroup;
+        if (key === 'working' || key === 'settled') {
             agentState.groupsOpen[key] = !agentState.groupsOpen[key];
             localStorage.setItem(`vixen.${key}`, agentState.groupsOpen[key] ? 'open' : 'closed');
             renderTaskList();
             return;
         }
-        const button = event.target.closest('button');
+        const button = closest(event, 'button');
         if (button?.dataset.action) handleAction(button.dataset.action, selectedAgent());
     });
 
-    $('#task-search').addEventListener('input', (event) => {
-        agentState.search = event.target.value;
+    const search = need<HTMLInputElement>('#task-search');
+    search.addEventListener('input', () => {
+        agentState.search = search.value;
         renderTaskList();
     });
 
-    const main = $('#agent-main');
+    const main = need('#agent-main');
 
     main.addEventListener('click', (event) => {
-        const parent = event.target.closest('.crumb-link[data-agent], [data-open-agent]');
+        const parent = closest(event, '.crumb-link[data-agent], [data-open-agent]');
         if (parent) {
             void selectAgent(parent.dataset.agent ?? parent.dataset.openAgent);
             return;
         }
-        const link = event.target.closest('a[data-href]');
+        const link = closest(event, 'a[data-href]');
         if (link) {
             event.preventDefault();
             void call('open_url', { url: link.dataset.href });
             return;
         }
-        const remove = event.target.closest('[data-remove-project]');
+        const remove = closest(event, '[data-remove-project]');
         if (remove) {
             event.stopPropagation();
             removeProject(remove.dataset.removeProject).catch(() => {});
             return;
         }
-        const chip = event.target.closest('[data-choose-project]');
+        const chip = closest(event, '[data-choose-project]');
         if (chip) {
             showNewTask(chip.dataset.chooseProject);
             return;
         }
 
-        const target = event.target.closest('button');
+        const target = closest<HTMLButtonElement>(event, 'button');
         if (!target || target.disabled) return;
         const agent = selectedAgent();
 
@@ -1628,10 +1710,11 @@ function bindAgentEvents() {
         }
         if (target.dataset.agentBase !== undefined) {
             agentState.openMenu = null;
-            const fallback = agentState.branches[newTaskProject()?.id]?.default;
+            const projectId = newTaskProject()?.id;
+            const fallback = projectId ? agentState.branches[projectId]?.default : undefined;
             agentState.baseChoice = target.dataset.agentBase === fallback ? null : target.dataset.agentBase;
             renderPickers();
-            $('#new-agent-input')?.focus();
+            $<HTMLTextAreaElement>('#new-agent-input')?.focus();
             return;
         }
         if (target.dataset.agentAfterMenu) {
@@ -1642,7 +1725,7 @@ function bindAgentEvents() {
             agentState.openMenu = null;
             agentState.afterChoice = target.dataset.agentAfter || null;
             renderPickers();
-            $('#new-agent-input')?.focus();
+            $<HTMLTextAreaElement>('#new-agent-input')?.focus();
             return;
         }
         if (target.dataset.agentPermissionMenu) {
@@ -1679,14 +1762,14 @@ function bindAgentEvents() {
             void call('answer_permission', { id: agent.id, requestId: target.dataset.permission, allow: target.dataset.allow === 'true' });
         }
         if (target.dataset.agentView && target.dataset.agentView !== agentState.view) {
-            agentState.view = target.dataset.agentView;
+            agentState.view = target.dataset.agentView === 'changes' ? 'changes' : 'chat';
             renderAgentMain();
             if (agentState.view === 'changes') void loadDiff();
         }
         if (target.dataset.panelMenu && agent) openPanelMenu(target, agent);
         if (target.dataset.commentLine && agent) {
-            const { commentPath: path, commentSide: side, commentCode: code } = target.dataset;
-            agentState.commentDraft = { agentId: agent.id, path, line: Number(target.dataset.commentLine), side, code };
+            const { commentPath: path = '', commentSide: side, commentCode: code = '' } = target.dataset;
+            agentState.commentDraft = { agentId: agent.id, path, line: Number(target.dataset.commentLine), side: side === 'old' ? 'old' : 'new', code };
             renderDiff();
             return;
         }
@@ -1697,8 +1780,8 @@ function bindAgentEvents() {
         }
         if (target.dataset.removeAttachment !== undefined) {
             const form = target.closest('form');
-            const key = form && composerKey(form);
-            if (key) {
+            const key = form ? composerKey(form) : undefined;
+            if (form && key) {
                 agentState.attachments[key] = (agentState.attachments[key] ?? []).filter((_, index) => index !== Number(target.dataset.removeAttachment));
                 refreshAttachments(form);
             }
@@ -1711,66 +1794,73 @@ function bindAgentEvents() {
 
     main.addEventListener('submit', (event) => {
         event.preventDefault();
-        if (event.target.id === 'new-agent-composer') {
-            startAgent(event.target.dataset.project, $('#new-agent-input').value).catch(() => {});
+        const form = event.target;
+        if (!(form instanceof HTMLFormElement)) return;
+        if (form.id === 'new-agent-composer') {
+            startAgent(form.dataset.project, $<HTMLTextAreaElement>('#new-agent-input')?.value ?? '').catch(() => {});
         }
-        if (event.target.id === 'agent-composer') {
-            sendToAgent($('#agent-input').value).catch(() => {});
+        if (form.id === 'agent-composer') {
+            sendToAgent($<HTMLTextAreaElement>('#agent-input')?.value ?? '').catch(() => {});
         }
     });
 
     main.addEventListener('keydown', (event) => {
-        if (event.target.id === 'comment-input' && event.key === 'Escape') {
+        const target = event.target;
+        if (!(target instanceof HTMLElement)) return;
+        if (target.id === 'comment-input' && event.key === 'Escape') {
             handleAction('cancel-comment', selectedAgent());
             return;
         }
-        if (event.target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+        if (target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
         event.preventDefault();
-        if (event.target.id === 'comment-input') handleAction('add-comment', selectedAgent());
-        else event.target.closest('form')?.requestSubmit();
+        if (target.id === 'comment-input') handleAction('add-comment', selectedAgent());
+        else closest<HTMLFormElement>(event, 'form')?.requestSubmit();
     });
 
     main.addEventListener('paste', (event) => {
-        const form = event.target.closest?.('form.composer');
+        const form = closest(event, 'form.composer');
         const files = [...(event.clipboardData?.files ?? [])];
         if (!form || !files.length) return;
         event.preventDefault();
         attachFiles(form, files).catch(() => {});
     });
     main.addEventListener('dragover', (event) => {
-        if (event.target.closest?.('form.composer') && event.dataTransfer?.types.includes('Files')) event.preventDefault();
+        if (closest(event, 'form.composer') && event.dataTransfer?.types.includes('Files')) event.preventDefault();
     });
     main.addEventListener('drop', (event) => {
-        const form = event.target.closest?.('form.composer');
+        const form = closest(event, 'form.composer');
         if (!form) return;
         event.preventDefault();
         attachFiles(form, [...(event.dataTransfer?.files ?? [])]).catch(() => {});
     });
 
     main.addEventListener('input', (event) => {
-        if (event.target.tagName !== 'TEXTAREA') return;
-        autosize(event.target);
-        const key = event.target.id === 'new-agent-input' ? `new:${event.target.closest('form').dataset.project}` : selectedAgent()?.id;
-        if (key) agentState.drafts[key] = event.target.value;
+        const target = event.target;
+        if (!(target instanceof HTMLTextAreaElement)) return;
+        autosize(target);
+        const key = target.id === 'new-agent-input' ? `new:${closest(event, 'form')?.dataset.project}` : selectedAgent()?.id;
+        if (key) agentState.drafts[key] = target.value;
     });
 
     document.addEventListener('keydown', (event) => {
         // The sidebar is on every page, so these work from all of them.
-        if (!$('#dialog').hidden) return;
+        if (!need('#dialog').hidden) return;
         if (event.metaKey && event.key === 'n') {
             event.preventDefault();
             showNewTask(selectedAgent()?.project_id);
         }
         if (event.metaKey && event.key === 'k') {
             event.preventDefault();
-            $('#task-search').focus();
+            need('#task-search').focus();
         }
     });
 
     // The Settings page announces which models agents can use.
-    window.addEventListener('vixen:providers-changed', (event) => takeModelChoices(event.detail));
+    window.addEventListener('vixen:providers-changed', (event) => {
+        if (event instanceof CustomEvent) takeModelChoices(event.detail as ProvidersChanged);
+    });
     document.addEventListener('click', (event) => {
-        if (agentState.openMenu && event.target.isConnected && !event.target.closest('.model-picker')) {
+        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker')) {
             agentState.openMenu = null;
             renderPickers();
         }
@@ -1788,8 +1878,8 @@ function bindAgentEvents() {
     setInterval(renderTaskList, 60_000);
 }
 
-async function listenToAgents() {
-    await listen('agent-changed', ({ payload }) => {
+async function listenToAgents(): Promise<void> {
+    await listen<AgentView>('agent-changed', ({ payload }) => {
         const previous = agentState.agents.find((agent) => agent.id === payload.id);
         agentState.agents = Agents.upsertById(agentState.agents, payload);
         renderTaskList();
@@ -1814,14 +1904,14 @@ async function listenToAgents() {
             renderStatusLine();
             renderSidePanel();
             renderTranscript();
-            const input = $('#agent-input');
+            const input = $<HTMLTextAreaElement>('#agent-input');
             if (input) input.placeholder = isBusy(payload) ? 'Add to this task. The agent reads it as soon as it can…' : 'Ask a follow-up…';
         }
         if (finished || (!previous?.base_commit && payload.base_commit)) void loadDiff();
         markSeenIfLooking();
     });
 
-    await listen('agent-entry', ({ payload }) => {
+    await listen<AgentEntry>('agent-entry', ({ payload }) => {
         const entries = agentState.transcripts[payload.agent_id];
         if (!entries) return;
         agentState.transcripts[payload.agent_id] = Agents.applyEntry(entries, payload.index, payload.entry);
@@ -1831,9 +1921,9 @@ async function listenToAgents() {
         }
     });
 
-    await listen('dev-server-log', ({ payload }) => appendLog({ id: `agent:${payload.agent_id}`, line: payload.line }));
+    await listen<DevServerLog>('dev-server-log', ({ payload }) => appendLog({ id: `agent:${payload.agent_id}`, line: payload.line }));
 
-    await listen('agent-removed', ({ payload }) => {
+    await listen<AgentRemoved>('agent-removed', ({ payload }) => {
         const removed = agentState.agents.find((agent) => agent.id === payload.id);
         agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
         delete agentState.transcripts[payload.id];
@@ -1846,10 +1936,10 @@ async function listenToAgents() {
     });
 }
 
-async function initAgents() {
+async function initAgents(): Promise<void> {
     bindAgentEvents();
     await listenToAgents();
-    const [projects, agents, templates] = await Promise.all([invoke('list_projects'), invoke('list_agents'), invoke('list_templates')]);
+    const [projects, agents, templates] = await Promise.all([invoke<Project[]>('list_projects'), invoke<AgentView[]>('list_agents'), invoke<Template[]>('list_templates')]);
     agentState.projects = projects;
     agentState.templates = templates;
     agentState.agents = agents;
@@ -1862,14 +1952,14 @@ async function initAgents() {
 
 // ---- Right-click menus ----------------------------------------------------------------------
 
-const openInItems = (open, disabled = false) => [
+const openInItems = (open: (target: string) => unknown, disabled = false): MenuEntry[] => [
     { label: 'Open in VS Code', disabled, run: () => open('editor') },
     { label: 'Open in Terminal', disabled, run: () => open('terminal') },
     { label: 'Show in Finder', disabled, run: () => open('finder') },
 ];
 
 /** Select the agent first: the merge, pull request and discard dialogs act on the selected one. */
-async function withAgent(id, action) {
+async function withAgent(id: string, action: () => unknown): Promise<unknown> {
     if (agentState.selectedAgentId !== id) await selectAgent(id);
     return action();
 }
@@ -1926,28 +2016,29 @@ ContextMenu.register('.project-chip[data-choose-project]', (chip) => {
 });
 
 /** The transcript entry a chat message shows. */
-function entryOf(block) {
+function entryOf(block: HTMLElement): Entry | null {
     const agent = selectedAgent();
-    return agent ? agentState.transcripts[agent.id]?.[Number(block.dataset.entry)] : null;
+    return (agent ? agentState.transcripts[agent.id]?.[Number(block.dataset.entry)] : null) ?? null;
 }
 
 ContextMenu.register('.message-assistant pre', (pre) => [{ label: 'Copy Code', run: () => copyText(pre.innerText.replace(/\n$/, '')) }]);
 
 ContextMenu.register('.message-assistant[data-entry]', (block) => {
     const entry = entryOf(block);
-    return entry ? [{ label: 'Copy Reply as Markdown', run: () => copyText(entry.text) }] : [];
+    return entry?.kind === 'assistant' ? [{ label: 'Copy Reply as Markdown', run: () => copyText(entry.text) }] : [];
 });
 
 ContextMenu.register('.message-user[data-entry]', (block) => {
     const entry = entryOf(block);
-    if (!entry) return [];
+    if (entry?.kind !== 'user') return [];
     return [
         { label: 'Copy Message', run: () => copyText(entry.text) },
         {
             label: 'Edit as New Message',
-            hidden: !$('#agent-input'),
+            hidden: !$<HTMLTextAreaElement>('#agent-input'),
             run: () => {
-                const input = $('#agent-input');
+                const input = $<HTMLTextAreaElement>('#agent-input');
+                if (!input) return;
                 input.value = entry.text;
                 input.dispatchEvent(new Event('input', { bubbles: true }));
                 input.focus();
@@ -1958,15 +2049,17 @@ ContextMenu.register('.message-user[data-entry]', (block) => {
 
 ContextMenu.register('.diff-file summary[data-path]', (summary) => {
     const agent = selectedAgent();
-    const path = summary.dataset.path;
+    const path = summary.dataset.path ?? '';
+    const file = summary.parentElement;
+    if (!(file instanceof HTMLDetailsElement)) return [];
     return [
         { label: 'Copy Path', run: () => copyText(path) },
-        { label: 'Copy Full Path', hidden: !agent, run: () => copyText(`${agent.worktree}/${path}`) },
+        { label: 'Copy Full Path', hidden: !agent, run: () => copyText(`${agent?.worktree ?? ''}/${path}`) },
         ContextMenu.SEPARATOR,
-        { label: summary.parentElement.open ? 'Collapse' : 'Expand', run: () => (summary.parentElement.open = !summary.parentElement.open) },
+        { label: file.open ? 'Collapse' : 'Expand', run: () => (file.open = !file.open) },
         {
             label: 'Collapse All Files',
-            run: () => document.querySelectorAll('.diff-file').forEach((file) => (file.open = false)),
+            run: () => document.querySelectorAll<HTMLDetailsElement>('.diff-file').forEach((details) => (details.open = false)),
         },
     ];
 });

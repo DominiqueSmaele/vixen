@@ -1,0 +1,381 @@
+import { expect, test } from 'vitest';
+import type { DiffComment, Family, Sections } from '../agents-logic.ts';
+import * as logic from '../agents-logic.ts';
+import type { AgentStatus } from '../rust/AgentStatus.ts';
+import type { Entry } from '../rust/Entry.ts';
+import { agent, fileDiff, permission, project, tool } from './fixtures.ts';
+
+test('markdown escapes html before adding any tags', () => {
+    const html = logic.renderMarkdown('<script>alert(1)</script> and **bold**');
+    expect(!html.includes('<script>')).toBeTruthy();
+    expect(html.includes('&lt;script&gt;')).toBeTruthy();
+    expect(html.includes('<strong>bold</strong>')).toBeTruthy();
+});
+
+test('markdown renders inline code without formatting inside it', () => {
+    const html = logic.renderMarkdown('Run `php artisan test **x**` now');
+    expect(html.includes('<code>php artisan test **x**</code>'), html).toBeTruthy();
+});
+
+test('markdown renders fenced code blocks with their language', () => {
+    const html = logic.renderMarkdown('Before\n```php\n$a = "<b>";\n```\nAfter');
+    expect(html.includes('<pre class="md-code" data-language="php"><code>$a = &quot;&lt;b&gt;&quot;;</code></pre>'), html).toBeTruthy();
+    expect(html.startsWith('<p>Before</p>'), html).toBeTruthy();
+    expect(html.endsWith('<p>After</p>'), html).toBeTruthy();
+});
+
+test('markdown renders headings, bullet and numbered lists', () => {
+    const html = logic.renderMarkdown('## Changes\n- one\n- two\n\n1. first\n2. second');
+    expect(html.includes('<h4>Changes</h4>'), html).toBeTruthy();
+    expect(html.includes('<ul><li>one</li><li>two</li></ul>'), html).toBeTruthy();
+    expect(html.includes('<ol><li>first</li><li>second</li></ol>'), html).toBeTruthy();
+});
+
+test('markdown joins indented continuation lines into the list item', () => {
+    const html = logic.renderMarkdown('- **Cause:** the box\n  selects nothing');
+    expect(html.includes('<li><strong>Cause:</strong> the box selects nothing</li>'), html).toBeTruthy();
+});
+
+test('markdown renders pipe tables', () => {
+    const html = logic.renderMarkdown('| Part | Effort |\n|---|---|\n| Mail | Easy |\n| GUI | Medium |');
+    expect(html.includes('<th>Part</th><th>Effort</th>'), html).toBeTruthy();
+    expect(html.includes('<tr><td>Mail</td><td>Easy</td></tr>'), html).toBeTruthy();
+    expect(html.includes('<tr><td>GUI</td><td>Medium</td></tr>'), html).toBeTruthy();
+});
+
+test('markdown only links http(s) urls', () => {
+    const safe = logic.renderMarkdown('[docs](https://laravel.com/docs)');
+    expect(safe.includes('<a href="#" data-href="https://laravel.com/docs">docs</a>'), safe).toBeTruthy();
+
+    const unsafe = logic.renderMarkdown('[x](javascript:alert(1))');
+    expect(!unsafe.includes('<a'), unsafe).toBeTruthy();
+});
+
+test('markdown keeps line breaks inside a paragraph', () => {
+    expect(logic.renderMarkdown('one\ntwo')).toBe('<p>one<br>two</p>');
+});
+
+test('formats durations', () => {
+    expect(logic.formatDuration(4_400)).toBe('4s');
+    expect(logic.formatDuration(95_000)).toBe('1m 35s');
+    expect(logic.formatDuration(3_900_000)).toBe('1h 05m');
+    expect(logic.formatDuration(undefined)).toBe('0s');
+});
+
+test('formats token counts', () => {
+    expect(logic.formatTokens(950)).toBe('950');
+    expect(logic.formatTokens(12_345)).toBe('12k');
+    expect(logic.formatTokens(1_234_567)).toBe('1.2M');
+    expect(logic.formatTokens(23_456_789)).toBe('23M');
+    const tokens = { input: 800, cache_read: 12_000, cache_write: 0, output: 95 };
+    expect(logic.tokenTotal(tokens)).toBe(12_895);
+    expect(logic.tokenTotal(undefined)).toBe(0);
+    expect(logic.tokenBreakdown(tokens)).toBe('800 new input · 12k cached · 95 output');
+});
+
+test('formats costs', () => {
+    expect(logic.formatCost(0)).toBe('$0');
+    expect(logic.formatCost(0.004)).toBe('<$0.01');
+    expect(logic.formatCost(1.234)).toBe('$1.23');
+});
+
+test('describes every agent status', () => {
+    const label = (status: AgentStatus, unseen = false) => logic.statusInfo(agent({ status, unseen }));
+    expect(label('preparing')).toStrictEqual({ label: 'Setting up', tone: 'busy' });
+    expect(label('working')).toStrictEqual({ label: 'Working', tone: 'busy' });
+    expect(label('needs_you')).toStrictEqual({ label: 'Needs you', tone: 'attention' });
+    expect(label('failed')).toStrictEqual({ label: 'Failed', tone: 'error' });
+    expect(label('idle', true)).toStrictEqual({ label: 'Ready for review', tone: 'ready' });
+    expect(label('idle')).toStrictEqual({ label: 'Idle', tone: 'idle' });
+});
+
+test('knows which agents need attention', () => {
+    expect(logic.needsAttention(agent({ status: 'needs_you', unseen: false }))).toBe(true);
+    expect(logic.needsAttention(agent({ status: 'idle', unseen: true }))).toBe(true);
+    expect(logic.needsAttention(agent({ status: 'failed', unseen: true }))).toBe(true);
+    expect(logic.needsAttention(agent({ status: 'working', unseen: true }))).toBe(false);
+    expect(logic.needsAttention(agent({ status: 'idle', unseen: false }))).toBe(false);
+});
+
+test('opens on an agent asking for permission before one that finished', () => {
+    const agents = [
+        agent({ id: 'done-late', status: 'idle', unseen: true, updated_at: '2026-12-15T12:00:00+01:00' }),
+        agent({ id: 'asking', status: 'needs_you', unseen: true, updated_at: '2026-12-15T09:00:00+01:00' }),
+        agent({ id: 'busy', status: 'working', unseen: false, updated_at: '2026-12-15T13:00:00+01:00' }),
+    ];
+    expect(logic.firstNeedingAttention(agents)?.id).toBe('asking');
+    expect(logic.firstNeedingAttention(agents.filter((candidate) => candidate.id !== 'asking'))?.id).toBe('done-late');
+    expect(logic.firstNeedingAttention(agents.slice(2))).toBe(null);
+});
+
+test('groups agents under their project, oldest first', () => {
+    const projects = [project({ id: 'a' }), project({ id: 'b' })];
+    const agents = [
+        agent({ id: '2', project_id: 'a', created_at: '2026-12-15T10:00:00+01:00' }),
+        agent({ id: '1', project_id: 'a', created_at: '2026-12-15T09:00:00+01:00' }),
+        agent({ id: '3', project_id: 'b', created_at: '2026-12-15T11:00:00+01:00' }),
+    ];
+    const groups = logic.groupAgents(projects, agents);
+    expect(groups.map((group) => group.agents.map((member) => member.id))).toStrictEqual([['1', '2'], ['3']]);
+});
+
+test('totals a diff', () => {
+    const totals = logic.diffTotals([fileDiff({ additions: 3, deletions: 1 }), fileDiff({ additions: 2, deletions: 0 })]);
+    expect(totals).toStrictEqual({ files: 2, additions: 5, deletions: 1 });
+});
+
+test('only lets finished agents with a worktree be merged', () => {
+    expect(logic.canFinish(agent({ status: 'idle', base_commit: 'abc' }))).toBe(true);
+    expect(logic.canFinish(agent({ status: 'failed', base_commit: 'abc' }))).toBe(true);
+    expect(logic.canFinish(agent({ status: 'working', base_commit: 'abc' }))).toBe(false);
+    expect(logic.canFinish(agent({ status: 'needs_you', base_commit: 'abc' }))).toBe(false);
+    expect(logic.canFinish(agent({ status: 'failed', base_commit: '' }))).toBe(false);
+});
+
+test('applies transcript entries by index without mutating', () => {
+    const user: Entry = { kind: 'user', text: 'Fix it' };
+    const reply: Entry = { kind: 'assistant', text: 'On it' };
+    const notice: Entry = { kind: 'notice', text: 'Stopped', is_error: false };
+    const entries = [user];
+    const appended = logic.applyEntry(entries, 1, reply);
+    const replaced = logic.applyEntry(appended, 0, notice);
+    expect(entries).toStrictEqual([user]);
+    expect(replaced).toStrictEqual([notice, reply]);
+});
+
+test('upserts items by id', () => {
+    const list = [{ id: 'a', n: 1 }];
+    expect(logic.upsertById(list, { id: 'a', n: 2 })).toStrictEqual([{ id: 'a', n: 2 }]);
+    expect(logic.upsertById(list, { id: 'b', n: 3 })).toStrictEqual([
+        { id: 'a', n: 1 },
+        { id: 'b', n: 3 },
+    ]);
+});
+
+test('describes tool input: a command as is, anything else as json', () => {
+    expect(logic.describeInput({ command: 'ls -la' })).toBe('ls -la');
+    expect(logic.describeInput({ file_path: '/a' })).toBe('{\n  "file_path": "/a"\n}');
+    expect(logic.describeInput(null)).toBe('');
+});
+
+test('collapses consecutive tool calls into one block', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Look around' },
+        tool('Read'),
+        tool('Edit'),
+        tool('Read'),
+        { kind: 'assistant', text: 'Now the tests' },
+        tool('Bash'),
+        permission(),
+        tool('Bash'),
+    ];
+    expect(logic.groupEntries(entries)).toStrictEqual([
+        { kind: 'entry', index: 0 },
+        { kind: 'tools', indices: [1, 2, 3] },
+        { kind: 'entry', index: 4 },
+        { kind: 'tools', indices: [5] },
+        { kind: 'entry', index: 6 },
+        { kind: 'tools', indices: [7] },
+    ]);
+    expect(logic.toolNames(entries, [1, 2, 3])).toBe('Read, Edit');
+});
+
+test('sorts agents into sidebar sections, newest first', () => {
+    const at = (id: string, status: AgentStatus, unseen: boolean, minute: string) => agent({ id, status, unseen, updated_at: `2026-12-15T10:${minute}:00+01:00` });
+    const sections = logic.sectionAgents([
+        at('asking', 'needs_you', true, '01'),
+        at('crashed', 'failed', true, '02'),
+        at('old-failure', 'failed', false, '03'),
+        at('busy', 'working', false, '04'),
+        at('setting-up', 'preparing', false, '05'),
+        at('done', 'idle', true, '06'),
+        at('seen', 'idle', false, '07'),
+    ]);
+    const ids = (list: { id: string }[]) => list.map((item) => item.id);
+    expect(ids(sections.attention)).toStrictEqual(['crashed', 'asking']);
+    expect(ids(sections.working)).toStrictEqual(['setting-up', 'busy']);
+    expect(ids(sections.ready)).toStrictEqual(['done']);
+    expect(ids(sections.settled)).toStrictEqual(['seen', 'old-failure']);
+});
+
+test('filters agents on title, branch and project with every word', () => {
+    const projects = [project({ id: 'p1', name: 'allinmotion' }), project({ id: 'p2', name: 'vixen' })];
+    const agents = [
+        agent({ id: '1', project_id: 'p1', title: 'Fix mail filter', branch: 'vixen/fix-mail-filter' }),
+        agent({ id: '2', project_id: 'p2', title: 'Dark mode', branch: 'vixen/dark-mode' }),
+    ];
+    const ids = (query: string) => logic.filterAgents(agents, projects, query).map((found) => found.id);
+    expect(ids('')).toStrictEqual(['1', '2']);
+    expect(ids('mail')).toStrictEqual(['1']);
+    expect(ids('ALLINMOTION filter')).toStrictEqual(['1']);
+    expect(ids('dark-mode')).toStrictEqual(['2']);
+    expect(ids('mail dark')).toStrictEqual([]);
+});
+
+test('gives each project a stable two-letter badge', () => {
+    expect(logic.projectBadge('allinmotion').letters).toBe('AL');
+    expect(logic.projectBadge('demo-project').letters).toBe('DP');
+    expect(logic.projectBadge('t3 code').letters).toBe('TC');
+    expect(logic.projectBadge('vixen')).toStrictEqual(logic.projectBadge('vixen'));
+    expect(logic.projectBadge('vixen').color).toMatch(/^#[0-9a-f]{6}$/);
+});
+
+test('agents started by another agent are listed under it, in its most urgent section', () => {
+    const at = (minute: number) => `2026-12-15T10:${String(minute).padStart(2, '0')}:00`;
+    const agents = [
+        agent({ id: 'lead', role: 'lead', status: 'idle', unseen: false, created_at: at(0), updated_at: at(1) }),
+        agent({ id: 'w2', role: 'worker', parent_id: 'lead', status: 'idle', unseen: false, created_at: at(3), updated_at: at(3) }),
+        agent({ id: 'w1', role: 'worker', parent_id: 'lead', status: 'needs_you', unseen: true, created_at: at(2), updated_at: at(2) }),
+        agent({ id: 'solo', role: 'solo', status: 'idle', unseen: false, created_at: at(4), updated_at: at(9) }),
+        agent({ id: 'orphan', role: 'reviewer', parent_id: 'gone', status: 'working', unseen: false, created_at: at(5), updated_at: at(5) }),
+    ];
+    const sections = logic.sectionFamilies(agents);
+    expect(sections.attention.map((family) => family.agent.id)).toStrictEqual(['lead']);
+    expect(
+        sections.attention[0]?.children.map((child) => child.id),
+        'oldest first',
+    ).toStrictEqual(['w1', 'w2']);
+    expect(sections.working.map((family) => family.agent.id)).toStrictEqual(['orphan']);
+    expect(sections.settled.map((family) => family.agent.id)).toStrictEqual(['solo']);
+    expect(logic.roleLabel(agents[0])).toBe('Lead');
+    expect(logic.roleLabel(agents[3])).toBe('');
+});
+
+test('agents changing the same files are warned about, reviewers aside', () => {
+    const mine = agent({ id: 'a', project_id: 'p', worktree: '/w/a', changed_files: ['src/app.js', 'README.md'], base_files: ['README.md', 'other.txt'] });
+    const agents = [
+        mine,
+        agent({ id: 'b', project_id: 'p', worktree: '/w/b', changed_files: ['src/app.js', 'x.js'] }),
+        agent({ id: 'c', project_id: 'p', worktree: '/w/c', changed_files: ['y.js'] }),
+        agent({ id: 'r', project_id: 'p', worktree: '/w/a', role: 'reviewer', changed_files: ['src/app.js'] }),
+        agent({ id: 'd', project_id: 'q', worktree: '/w/d', changed_files: ['src/app.js'] }),
+    ];
+    const found = logic.overlaps(mine, agents);
+    expect(found.map((overlap) => [overlap.agent.id, overlap.files])).toStrictEqual([['b', ['src/app.js']]]);
+    expect(logic.baseClashes(mine)).toStrictEqual(['README.md']);
+    expect(logic.fileList(['a/b/one.rs', 'two.rs', 'three.rs', 'four.rs', 'five.rs'])).toBe('one.rs, two.rs, three.rs and 2 more');
+});
+
+test('queued tasks get a section of their own, oldest first, and only open tasks can be followed', () => {
+    const agents = [
+        agent({ id: 'q2', status: 'queued', created_at: '2026-12-15T10:02', updated_at: '2026-12-15T10:09', project_id: 'p' }),
+        agent({ id: 'q1', status: 'queued', created_at: '2026-12-15T10:01', updated_at: '2026-12-15T10:01', project_id: 'p' }),
+        agent({ id: 'w', status: 'working', created_at: '2026-12-15T10:00', updated_at: '2026-12-15T10:00', project_id: 'p' }),
+        agent({ id: 'child', parent_id: 'w', role: 'worker', status: 'idle', created_at: '2026-12-15T10:03', updated_at: '2026-12-15T10:03', project_id: 'p' }),
+        agent({ id: 'elsewhere', status: 'idle', created_at: '2026-12-15T10:04', updated_at: '2026-12-15T10:04', project_id: 'other' }),
+    ];
+    expect(logic.sectionFamilies(agents).queued.map((family) => family.agent.id)).toStrictEqual(['q1', 'q2']);
+    expect(logic.followable(agents, 'p').map((open) => open.id)).toStrictEqual(['q2', 'q1', 'w']);
+});
+
+test('the sidebar puts tasks to look at on top and working and settled ones in groups below', () => {
+    const family = (id: string): Family => ({ agent: agent({ id }), children: [] });
+    const sections: Sections = { attention: [family('asks')], working: [family('busy')], queued: [family('waits')], ready: [family('done')], settled: [family('old')] };
+    const ids = (list: Family[]) => list.map((item) => item.agent.id);
+
+    const layout = logic.sidebarLayout(sections, false);
+    expect(ids(layout.top)).toStrictEqual(['asks', 'done', 'waits']);
+    expect(ids(layout.working)).toStrictEqual(['busy']);
+    expect(ids(layout.settled)).toStrictEqual(['old']);
+
+    const searched = logic.sidebarLayout(sections, true);
+    expect(ids(searched.top), 'a search shows every match in one list').toStrictEqual(['asks', 'busy', 'waits', 'done', 'old']);
+    expect(searched.working.length + searched.settled.length).toBe(0);
+});
+
+test('the selected task stays in sight instead of hiding in a closed group', () => {
+    const family = (id: string, children: string[] = []): Family => ({ agent: agent({ id }), children: children.map((child) => agent({ id: child })) });
+    const sections: Sections = { attention: [], working: [family('busy')], queued: [], ready: [], settled: [family('lead', ['worker']), family('old')] };
+    const ids = (list: Family[]) => list.map((item) => item.agent.id);
+
+    const closed = logic.sidebarLayout(sections, false, 'worker', { working: true, settled: false });
+    expect(ids(closed.top), "a worker brings its lead's family along").toStrictEqual(['lead']);
+    expect(ids(closed.settled)).toStrictEqual(['old']);
+
+    const opened = logic.sidebarLayout(sections, false, 'lead', { working: true, settled: true });
+    expect(ids(opened.top), 'in an open group it stays where it was clicked').toStrictEqual([]);
+    expect(ids(opened.settled)).toStrictEqual(['lead', 'old']);
+});
+
+test('files can be restored to before a message with a snapshot, between turns', () => {
+    const idle = agent({
+        status: 'idle',
+        checkpoints: [
+            { entry: 0, commit: 'a' },
+            { entry: 4, commit: 'b' },
+        ],
+    });
+    expect(logic.canRestore(idle, 4)).toBe(true);
+    expect(logic.canRestore(idle, 2), 'no snapshot for that message').toBe(false);
+    expect(logic.canRestore({ ...idle, status: 'working' }, 4), 'not while it works').toBe(false);
+    expect(logic.canRestore(agent({ status: 'idle' }), 0), 'an agent saved before checkpoints has none').toBe(false);
+});
+
+test('an agent with a spending limit shows what it spent of it, and stops at it', () => {
+    expect(logic.budgetState({ cost_usd: 3, budget_usd: null })).toBe(null);
+    expect(logic.budgetState({ cost_usd: 1.5, budget_usd: 5 })).toStrictEqual({ spent: 1.5, budget: 5, reached: false, label: '$1.50 of $5.00' });
+    expect(logic.budgetState({ cost_usd: 5.02, budget_usd: 5 })?.reached).toBe(true);
+});
+
+test('running a task again starts from its first message and its picks', () => {
+    const lead = agent({
+        project_id: 'p1',
+        title: 'Fix login',
+        choice: { provider: 'x', model: 'm' },
+        effort: 'high',
+        permission_mode: 'default',
+        base_branch: 'dev',
+        role: 'lead',
+    });
+    const entries: Entry[] = [
+        { kind: 'notice', text: 'n', is_error: false },
+        { kind: 'user', text: 'Fix the login form' },
+        { kind: 'user', text: 'Also the test' },
+    ];
+    expect(logic.rerunDraft(lead, entries)).toStrictEqual({
+        projectId: 'p1',
+        text: 'Fix the login form',
+        choice: { provider: 'x', model: 'm' },
+        effort: 'high',
+        permission: 'default',
+        base: 'dev',
+        lead: true,
+    });
+    expect(logic.rerunDraft({ ...lead, role: 'solo' }, undefined).text, 'without its transcript, the title').toBe('Fix login');
+});
+
+test('a template goes in place of an empty prompt, or after what is typed', () => {
+    expect(logic.insertTemplate('  ', 'Add tests.')).toBe('Add tests.');
+    expect(logic.insertTemplate('Fix it\n', 'Add tests.')).toBe('Fix it\n\nAdd tests.');
+});
+
+test('a message takes a few small images of known types, and says why it left others out', () => {
+    const png = { type: 'image/png', size: 1000 };
+    expect(logic.attachable([png], 0)).toStrictEqual({ take: [png], problem: null });
+    expect(logic.attachable([png, { type: 'application/pdf', size: 10 }], 0).problem).toMatch(/Only PNG, JPEG, GIF and WebP/);
+    expect(logic.attachable([{ type: 'image/png', size: 6 * 1024 * 1024 }], 0).problem).toMatch(/larger than 5 MB/);
+    const crowded = logic.attachable([png, png, png], 5);
+    expect(crowded.take.length).toBe(1);
+    expect(crowded.problem).toMatch(/up to 6 images/);
+});
+
+test('a pull request shows its number, and whether it was merged or closed', () => {
+    const opened = { pull_request: 'https://github.com/acme/app/pull/7' };
+    expect(logic.pullRequestLabel(opened)).toBe('#7');
+    expect(logic.pullRequestLabel({ ...opened, pull_request_watch: { state: 'MERGED', seen: [] } })).toBe('#7 · Merged');
+    expect(logic.pullRequestLabel({ ...opened, pull_request_watch: { state: 'OPEN', seen: [] } })).toBe('#7');
+});
+
+test('comments on the diff go to the agent with their file, line and code', () => {
+    const comments: DiffComment[] = [
+        { path: 'src/app.rs', line: 12, side: 'new', code: '    let x = 1;', text: 'Use a constant here.' },
+        { path: 'old.rs', line: 3, side: 'old', code: '', text: 'Why remove this?' },
+    ];
+    expect(logic.commentsMessage(comments)).toBe(
+        'Comments on your changes:\n\n- `src/app.rs` line 12 (`let x = 1;`): Use a constant here.\n- `old.rs` removed line 3: Why remove this?\n\nWork on each of them, then say what you changed.',
+    );
+    expect(logic.lineSpot({ kind: 'removed', text: 'gone', old_number: 4, new_number: null })).toStrictEqual({ number: 4, side: 'old' });
+    const [first] = comments;
+    expect(first && logic.commentOn(first, 'src/app.rs', { number: 12, side: 'new' })).toBe(true);
+    expect(first && logic.commentOn(first, 'src/app.rs', { number: 12, side: 'old' })).toBe(false);
+});

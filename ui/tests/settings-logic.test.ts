@@ -1,0 +1,281 @@
+import { expect, test } from 'vitest';
+import type { MenuItem } from '../context-menu.ts';
+import { ContextMenu as menu } from '../context-menu.ts';
+import type { Provider } from '../rust/Provider.ts';
+import type { Runtime } from '../rust/Runtime.ts';
+import type { ChoiceGroup, Meter } from '../settings-logic.ts';
+import * as logic from '../settings-logic.ts';
+import { kind, model, provider, searchService } from './fixtures.ts';
+
+test('badges hide at zero and cap at 99+', () => {
+    expect(logic.badgeText(0)).toBe('');
+    expect(logic.badgeText(undefined)).toBe('');
+    expect(logic.badgeText(7)).toBe('7');
+    expect(logic.badgeText(99)).toBe('99');
+    expect(logic.badgeText(120)).toBe('99+');
+});
+
+test('smtp status covers running, failed and starting', () => {
+    expect(logic.smtpStatus({ running: true, port: 2525, error: null })).toStrictEqual({ tone: 'ok', label: 'Catching mail on 127.0.0.1:2525', detail: '' });
+
+    const failed = logic.smtpStatus({ running: false, port: 2525, error: 'Port 2525 is already in use.' });
+    expect(failed.tone).toBe('error');
+    expect(failed.detail).toBe('Port 2525 is already in use.');
+
+    expect(logic.smtpStatus(null).tone).toBe('pending');
+});
+
+test('an empty sound reads as None', () => {
+    expect(logic.soundLabel('')).toBe('None');
+    expect(logic.soundLabel('Glass')).toBe('Glass');
+});
+
+test('every permission mode explains itself', () => {
+    for (const mode of logic.permissionModes) expect(logic.permissionHelp(mode.value).length > 10, mode.value).toBeTruthy();
+    expect(logic.permissionHelp('bypassPermissions')).toBe('');
+});
+
+test('changing a preference returns a copy and refuses unknown keys', () => {
+    const preferences = { model: '', banners: true };
+    const changed = logic.withPreference(preferences, 'model', 'opus');
+    expect(changed).toStrictEqual({ model: 'opus', banners: true });
+    expect(preferences.model, 'original untouched').toBe('');
+    expect(() => logic.withPreference(preferences, 'nope', 1)).toThrow();
+});
+
+test('ports must be whole numbers between 1024 and 65535', () => {
+    expect(logic.parsePort('2525')).toBe(2525);
+    expect(logic.parsePort(' 65535 ')).toBe(65535);
+    for (const bad of ['', '25', '1023', '65536', '25.5', 'abc', null]) expect(logic.parsePort(bad), String(bad)).toBe(null);
+});
+
+test('the option lists match what the backend accepts', () => {
+    expect(logic.appearances.map((o) => o.value)).toStrictEqual(['system', 'light', 'dark']);
+    expect(logic.permissionModes.map((o) => o.value)).toStrictEqual(['auto', 'acceptEdits', 'default']);
+    expect(logic.claudeCodeTools.map((o) => o.value)).toStrictEqual(['own', 'vixen']);
+});
+
+test('each choice of Claude Code tools explains itself, and older settings read as its own', () => {
+    expect(logic.claudeCodeToolsHelp('vixen')).toMatch(/Vixen’s tools/);
+    expect(logic.claudeCodeToolsHelp('own')).toMatch(/own tools/);
+    expect(logic.claudeCodeToolsHelp(undefined)).toBe(logic.claudeCodeToolsHelp('own'));
+});
+
+test('an unknown settings section falls back to the first one', () => {
+    expect(logic.sectionOrDefault('providers')).toBe('providers');
+    expect(logic.sectionOrDefault('nope')).toBe('general');
+    expect(logic.sectionOrDefault(null)).toBe('general');
+});
+
+test('dated snapshots and tags belong to their model', () => {
+    const cases = {
+        'claude-opus-4-5-20251101': 'claude-opus-4-5',
+        'claude-3-5-sonnet-20241022': 'claude-3-5-sonnet',
+        'gpt-4o-2024-08-06': 'gpt-4o',
+        'gpt-4-0613': 'gpt-4',
+        'gpt-4-1106-preview': 'gpt-4',
+        'gemini-2.5-pro-preview-05-06': 'gemini-2.5-pro',
+        'gemini-1.5-pro-002': 'gemini-1.5-pro',
+        'mistral-large-latest': 'mistral-large',
+        'mistral-large-2411': 'mistral-large',
+        'llama3.2:1b': 'llama3.2',
+        'deepseek/deepseek-r1:free': 'deepseek/deepseek-r1',
+        'gpt-5': 'gpt-5',
+        'ft:gpt-4o-mini:acme:custom:abc123': 'ft:gpt-4o-mini:acme:custom:abc123',
+        o3: 'o3',
+        'llama-3.1-8b-instant': 'llama-3.1-8b-instant',
+    };
+    for (const [id, base] of Object.entries(cases)) expect(logic.baseModelId(id), id).toBe(base);
+});
+
+test('models are grouped with the alias first and newer versions next', () => {
+    const groups = logic.modelGroups([model('gpt-4o-2024-05-13'), model('o3'), model('gpt-4o', 'GPT-4o'), model('gpt-4o-2024-08-06')]);
+    expect(groups.map((group) => group.base)).toStrictEqual(['gpt-4o', 'o3']);
+    expect(groups[0]?.label).toBe('GPT-4o');
+    expect(groups[0]?.versions.map((model) => model.id)).toStrictEqual(['gpt-4o', 'gpt-4o-2024-08-06', 'gpt-4o-2024-05-13']);
+});
+
+test('model search matches every word in the id or name', () => {
+    const models = [model('gpt-5', 'GPT-5'), model('gpt-5-mini', 'GPT-5 mini'), model('anthropic/claude-sonnet-4.5', 'Anthropic: Claude Sonnet 4.5')];
+    expect(logic.filterModels(models, '').length).toBe(3);
+    expect(logic.filterModels(models, 'gpt mini').map((m) => m.id)).toStrictEqual(['gpt-5-mini']);
+    expect(logic.filterModels(models, 'SONNET').map((m) => m.id)).toStrictEqual(['anthropic/claude-sonnet-4.5']);
+});
+
+test('a group switches all its versions together and shows when only some are on', () => {
+    const [group] = logic.modelGroups([model('gpt-4o'), model('gpt-4o-2024-08-06')]);
+    if (!group) throw new Error('The two versions should make one group.');
+    expect(logic.groupState(group, [])).toBe('off');
+    expect(logic.groupState(group, ['gpt-4o'])).toBe('mixed');
+    const all = logic.withGroup(['o3'], group, true);
+    expect(all).toStrictEqual(['o3', 'gpt-4o', 'gpt-4o-2024-08-06']);
+    expect(logic.groupState(group, all)).toBe('on');
+    expect(logic.withGroup(all, group, false)).toStrictEqual(['o3']);
+    expect(logic.withModel(['o3'], 'gpt-5', true)).toStrictEqual(['o3', 'gpt-5']);
+    expect(logic.withModel(['o3', 'gpt-5'], 'o3', false)).toStrictEqual(['gpt-5']);
+});
+
+test('the web search row says what agents can do with the chosen service', () => {
+    const services = [searchService('brave', 'Brave Search'), searchService('tavily', 'Tavily', 'abcd')];
+    expect(logic.webSearchOptions(services).map((option) => option.value)).toStrictEqual(['', 'brave', 'tavily']);
+    expect(logic.webSearchHelp('', services)).toMatch(/read web pages/);
+    expect(logic.webSearchHelp('brave', services)).toMatch(/Paste your Brave Search key/);
+    expect(logic.webSearchHelp('tavily', services)).toMatch(/search with Tavily/);
+});
+
+const kinds = [
+    kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true }),
+    kind({ id: 'openrouter', name: 'OpenRouter', auth: 'bearer', api: 'open_ai' }),
+    kind({ id: 'openai', name: 'OpenAI', auth: 'bearer', api: 'open_ai' }),
+    kind({ id: 'ollama', name: 'Ollama', auth: 'none', api: 'open_ai' }),
+];
+
+test('a provider card says whether it is off, missing a key, or how many models are on', () => {
+    const status = (fields: Partial<Provider>) => {
+        const shown = provider(fields);
+        return logic.providerStatus(shown, logic.kindOf(shown, kinds));
+    };
+    expect(status({ enabled: false }).label).toBe('Off');
+    expect(status({ key_hint: '' }).tone).toBe('warning');
+    expect(status({ kind: 'ollama', key_hint: '', models: ['a'] }).label).toBe('1 model on');
+    expect(status({ models: ['a', 'b'] }).label).toBe('2 models on');
+});
+
+test('agents can choose Claude Code first, then every usable provider', () => {
+    const providers = [
+        provider({
+            id: 'claude_code',
+            kind: 'claude_code',
+            name: 'Claude Code',
+            key_hint: '',
+            models: ['opus', 'sonnet', 'haiku'],
+            available: [model('opus', 'Opus'), model('sonnet', 'Sonnet'), model('haiku', 'Haiku')],
+        }),
+        provider({ id: 'or', models: ['openai/gpt-5'], available: [model('openai/gpt-5', 'OpenAI: GPT-5')] }),
+        provider({ id: 'nokey', key_hint: '', models: ['x'], available: [model('x')] }),
+        provider({ id: 'oa', kind: 'openai', name: 'OpenAI', models: ['gpt-5'], available: [model('gpt-5')] }),
+        provider({ id: 'off', enabled: false, models: ['x'], available: [model('x')] }),
+        provider({ id: 'local', kind: 'ollama', name: 'Ollama', key_hint: '', models: ['qwen3:8b'], available: [model('qwen3:8b')] }),
+        provider({ id: 'empty', models: [] }),
+    ];
+    const groups = logic.modelChoices(providers, kinds);
+    expect(groups.map((group) => group.provider)).toStrictEqual(['claude_code', 'or', 'oa', 'local']);
+    expect(groups[0]?.options.map((option) => option.value)).toStrictEqual(['claude_code|', 'claude_code|opus', 'claude_code|sonnet', 'claude_code|haiku']);
+    expect(groups[1]?.options[0]?.value).toBe('or|openai/gpt-5');
+
+    expect(logic.choiceLabel('or|openai/gpt-5', groups)).toBe('OpenAI: GPT-5 · OpenRouter');
+    expect(logic.choiceLabel('local|qwen3:8b', groups)).toBe('qwen3:8b · Ollama');
+    expect(logic.choiceLabel('claude_code|', groups)).toBe('Claude Code default');
+    expect(logic.choiceLabel('claude_code|opus', groups)).toBe('Opus · Claude Code');
+    expect(logic.choiceValue({ provider: '', model: 'opus' }), 'older settings mean Claude Code').toBe('claude_code|opus');
+    expect(logic.choiceLabel('oa|gpt-5', groups)).toBe('gpt-5 · OpenAI');
+    expect(logic.choiceLabel('nokey|x', groups), 'a provider without its key is left out').toBe(null);
+    expect(logic.agentsCanUse(logic.kindOf(provider({ kind: 'gone' }), kinds)), 'an unknown kind can’t run agents').toBe(false);
+});
+
+test('an agent only offers the models that can continue its conversation', () => {
+    const groups: ChoiceGroup[] = [
+        { provider: 'claude_code', label: 'Claude Code', options: [] },
+        { provider: 'or', label: 'OpenRouter', options: [] },
+        { provider: 'local', label: 'Ollama', options: [] },
+    ];
+    const providers = (runtime: Runtime | null) => logic.choicesForRuntime(groups, runtime).map((group) => group.provider);
+    expect(providers('claude_code')).toStrictEqual(['claude_code']);
+    expect(providers('engine')).toStrictEqual(['or', 'local']);
+    expect(providers(null), 'before the first reply, anything goes').toStrictEqual(['claude_code', 'or', 'local']);
+});
+
+test('choices survive a round trip, including model ids with separators of their own', () => {
+    for (const choice of [
+        { provider: 'claude_code', model: '' },
+        { provider: 'or', model: 'openai/gpt-5' },
+        { provider: 'x', model: 'a|b' },
+    ]) {
+        expect(logic.parseChoice(logic.choiceValue(choice))).toStrictEqual(choice);
+    }
+});
+
+test('every effort level explains itself and matches the backend', () => {
+    expect(logic.efforts.map((effort) => effort.value)).toStrictEqual(['', 'low', 'medium', 'high', 'xhigh', 'max']);
+    for (const effort of logic.efforts) expect(logic.effortHelp(effort.value).length > 30, effort.value).toBeTruthy();
+});
+
+test('reset times read naturally', () => {
+    expect(logic.formatResetIn(30)).toBe('1 min');
+    expect(logic.formatResetIn(12 * 60)).toBe('12 min');
+    expect(logic.formatResetIn(2 * 3600)).toBe('2 h');
+    expect(logic.formatResetIn(2 * 3600 + 14 * 60)).toBe('2 h 14 min');
+    expect(logic.formatResetIn(3 * 86400 + 4 * 3600)).toBe('3 d 4 h');
+});
+
+test('usage meters show each window, warn near the limit and restart after a reset', () => {
+    const now = 1_000_000;
+    expect(logic.usageMeters(null, now)).toStrictEqual([]);
+
+    const meters = logic.usageMeters(
+        {
+            session: { utilization: 0.274, resets_at: now + 2 * 3600, status: 'allowed' },
+            weekly: { utilization: 0.8, resets_at: now + 3 * 86400, status: 'allowed' },
+        },
+        now,
+    );
+    expect(meters.map((meter) => [meter.label, meter.percent, meter.tone])).toStrictEqual([
+        ['Session', 27, 'ok'],
+        ['Week', 80, 'warning'],
+    ]);
+    expect(meters[0].resetText).toBe('Resets in 2 h');
+
+    const [limited] = logic.usageMeters({ session: { utilization: 1, resets_at: now + 60, status: 'rejected' }, weekly: null }, now);
+    expect(limited.tone).toBe('error');
+
+    const [reset] = logic.usageMeters({ session: { utilization: 0.9, resets_at: now - 1, status: 'allowed' }, weekly: null }, now);
+    expect([reset.percent, reset.tone]).toStrictEqual([0, 'ok']);
+});
+
+test("Ollama's key is optional: only its cloud needs one", () => {
+    const ollama = { auth: 'optional_bearer' } as const;
+    expect(logic.needsKey(ollama)).toBe(false);
+    expect(logic.takesKey(ollama)).toBe(true);
+    expect(logic.needsKey({ auth: 'bearer' })).toBe(true);
+    expect(logic.takesKey({ auth: 'none' })).toBe(false);
+});
+
+test('right-click menus drop hidden items and stray separators', () => {
+    const item = (label: string, extra: Partial<MenuItem> = {}): MenuItem => ({ label, run() {}, ...extra });
+    const tidied = menu.tidy(['-', item('Open'), '-', '-', item('Hidden', { hidden: true }), '-', item('Copy'), '-']);
+    expect(tidied.map((entry) => (entry === '-' ? '-' : entry.label))).toStrictEqual(['Open', '-', 'Copy']);
+    expect(menu.tidy([item('Gone', { hidden: true }), '-'])).toStrictEqual([]);
+});
+
+test('right-click sections are joined with one separator between them', () => {
+    const item = (label: string): MenuItem => ({ label, run() {} });
+    const joined = menu.join([[item('Copy')], [], [item('Open'), '-'], [item('Delete')]]);
+    expect(joined.map((entry) => (entry === '-' ? '-' : entry.label))).toStrictEqual(['Copy', '-', 'Open', '-', 'Delete']);
+});
+
+test('a right-click menu opens away from the window edges', () => {
+    expect(menu.place(100, 100, 200, 150, 1000, 800)).toStrictEqual({ left: 100, top: 100 });
+    expect(menu.place(900, 100, 200, 150, 1000, 800), 'flips left near the right edge').toStrictEqual({ left: 700, top: 100 });
+    expect(menu.place(100, 750, 200, 150, 1000, 800), 'moves up near the bottom').toStrictEqual({ left: 100, top: 644 });
+});
+
+test('the usage ring shows the session, in the most worrying tone of either window', () => {
+    expect(logic.usageRing([])).toBe(null);
+    const meters: Pick<Meter, 'id' | 'percent' | 'tone'>[] = [
+        { id: 'session', percent: 34, tone: 'ok' },
+        { id: 'weekly', percent: 92, tone: 'error' },
+    ];
+    expect(logic.usageRing(meters)).toStrictEqual({ percent: 34, tone: 'error' });
+    expect(logic.usageRing([{ id: 'weekly', percent: 80, tone: 'warning' }])).toStrictEqual({ percent: 80, tone: 'warning' });
+});
+
+test('the spending limit offers a few amounts and says what each does', () => {
+    expect(logic.agentBudgets.map((option) => option.label)).toStrictEqual(['No limit', '$1', '$5', '$20', '$50']);
+    expect(logic.agentBudgetHelp('5')).toMatch(/spent \$5/);
+    expect(logic.agentBudgetHelp('')).toMatch(/what their work takes/);
+});
+
+test('a template shows as one short line of its prompt', () => {
+    expect(logic.templatePreview('Upgrade the\n  dependencies.')).toBe('Upgrade the dependencies.');
+    expect(logic.templatePreview('x'.repeat(200)).length).toBe(90);
+});
