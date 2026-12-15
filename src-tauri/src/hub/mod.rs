@@ -4,9 +4,10 @@
 pub mod http;
 pub mod team;
 mod tools;
+mod worktree;
 
 use crate::agents::{AgentManager, AgentTools};
-use crate::engine::tools::{BoxFuture, Decision, Extras, Outcome, Spec};
+use crate::engine::tools::{BoxFuture, Decision, Extras, Outcome, Spec, fail};
 use crate::mail::{MailStore, MailSummary};
 use crate::services::ServiceView;
 use http::{Request, Response};
@@ -15,9 +16,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::broadcast;
+use tokio::task::AbortHandle;
 
 /// Where the hub listens unless that port is taken.
 pub const DEFAULT_PORT: u16 = 2580;
+/// The MCP server's name: Claude Code calls its tools `mcp__vixen__…`.
 const SERVER_NAME: &str = "vixen";
 
 /// What the hub needs from Vixen's services; the app gives it the service manager.
@@ -33,16 +36,26 @@ pub struct Hub {
     pub mail: Arc<MailStore>,
     pub services: Arc<dyn Services>,
     agents: OnceLock<Weak<AgentManager>>,
-    /// Each agent's secret for the MCP endpoint, so one agent can't act as another.
-    tokens: Mutex<HashMap<String, String>>,
+    /// Each caller's secret for the MCP endpoint, so one agent can't act as another.
+    tokens: Mutex<HashMap<String, Caller>>,
     port: AtomicU16,
     mail_events: broadcast::Sender<MailSummary>,
+    /// Tool calls still running, by agent and JSON-RPC id, so they can be cancelled.
+    calls: Mutex<HashMap<(String, String), AbortHandle>>,
+}
+
+/// Who is calling the MCP endpoint.
+#[derive(Debug, Clone, PartialEq)]
+struct Caller {
+    agent: String,
+    /// One of the agent's Task research sessions, which may only look.
+    research: bool,
 }
 
 impl Hub {
     pub fn new(mail: Arc<MailStore>, services: Arc<dyn Services>) -> Arc<Self> {
         let (mail_events, _) = broadcast::channel(64);
-        Arc::new(Self { mail, services, agents: OnceLock::new(), tokens: Mutex::new(HashMap::new()), port: AtomicU16::new(0), mail_events })
+        Arc::new(Self { mail, services, agents: OnceLock::new(), tokens: Mutex::new(HashMap::new()), port: AtomicU16::new(0), mail_events, calls: Mutex::new(HashMap::new()) })
     }
 
     pub fn set_agents(&self, agents: &Arc<AgentManager>) {
@@ -106,18 +119,51 @@ impl Hub {
 
     /// The token an agent's MCP client signs in with.
     pub fn token_for(&self, agent_id: &str) -> String {
+        let caller = Caller { agent: agent_id.to_string(), research: false };
         let mut tokens = self.tokens.lock().unwrap();
-        if let Some((token, _)) = tokens.iter().find(|(_, id)| *id == agent_id) {
+        if let Some((token, _)) = tokens.iter().find(|(_, known)| **known == caller) {
             return token.clone();
         }
         let token = random_token();
-        tokens.insert(token.clone(), agent_id.to_string());
+        tokens.insert(token.clone(), caller);
         token
     }
 
-    fn agent_for(&self, request: &Request) -> Option<String> {
+    /// A token for one of an agent's research sessions; revoke it when the session ends.
+    fn research_token(&self, agent_id: &str) -> String {
+        let token = random_token();
+        self.tokens.lock().unwrap().insert(token.clone(), Caller { agent: agent_id.to_string(), research: true });
+        token
+    }
+
+    fn revoke(&self, token: &str) {
+        self.tokens.lock().unwrap().remove(token);
+    }
+
+    fn caller_for(&self, request: &Request) -> Option<Caller> {
         let token = request.header("authorization")?.strip_prefix("Bearer ")?.trim();
         self.tokens.lock().unwrap().get(token).cloned()
+    }
+
+    /// The `--mcp-config` JSON that reaches the hub with `token`.
+    fn mcp_config(&self, token: &str) -> String {
+        json!({ "mcpServers": { SERVER_NAME: {
+            "type": "http",
+            "url": format!("http://127.0.0.1:{}/mcp", self.port()),
+            "headers": { "Authorization": format!("Bearer {token}") }
+        } } })
+        .to_string()
+    }
+
+    /// Cancel the agent's tool calls that are still running, its research sessions' too.
+    pub fn cancel_calls(&self, agent_id: &str) {
+        self.calls.lock().unwrap().retain(|(agent, _), call| {
+            let mine = agent == agent_id;
+            if mine {
+                call.abort();
+            }
+            !mine
+        });
     }
 
     // ---- MCP over streamable HTTP ------------------------------------------------------
@@ -127,7 +173,7 @@ impl Hub {
             // No server-to-client stream: every answer comes with its request.
             return Response::text(405, "Only POST");
         }
-        let Some(agent) = self.agent_for(request) else {
+        let Some(caller) = self.caller_for(request) else {
             return Response::json(401, &json!({ "error": "This MCP server is only for Vixen's agents." }));
         };
         let Ok(message) = serde_json::from_slice::<Value>(&request.body) else {
@@ -137,13 +183,13 @@ impl Hub {
             Value::Array(batch) => {
                 let mut answers = Vec::new();
                 for message in batch {
-                    if let Some(answer) = self.rpc(&agent, &message).await {
+                    if let Some(answer) = self.rpc(&caller, &message).await {
                         answers.push(answer);
                     }
                 }
                 (!answers.is_empty()).then_some(Value::Array(answers))
             }
-            message => self.rpc(&agent, &message).await,
+            message => self.rpc(&caller, &message).await,
         };
         match answers {
             Some(answer) => Response::json(200, &answer),
@@ -152,7 +198,14 @@ impl Hub {
     }
 
     /// Answer one JSON-RPC message; notifications get no answer.
-    async fn rpc(self: &Arc<Self>, agent: &str, message: &Value) -> Option<Value> {
+    async fn rpc(self: &Arc<Self>, caller: &Caller, message: &Value) -> Option<Value> {
+        if message["method"] == "notifications/cancelled" {
+            let key = (caller.agent.clone(), message["params"]["requestId"].to_string());
+            if let Some(call) = self.calls.lock().unwrap().remove(&key) {
+                call.abort();
+            }
+            return None;
+        }
         let id = message.get("id")?.clone();
         let params = &message["params"];
         let result = match message["method"].as_str().unwrap_or_default() {
@@ -164,12 +217,12 @@ impl Hub {
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(
-                json!({ "tools": tools::specs(self, agent).iter().map(|spec| json!({ "name": spec.name, "description": spec.description, "inputSchema": spec.schema })).collect::<Vec<_>>() }),
+                json!({ "tools": self.specs_for(caller).iter().map(|spec| json!({ "name": spec.name, "description": spec.description, "inputSchema": spec.schema })).collect::<Vec<_>>() }),
             ),
             "tools/call" => {
-                let name = params["name"].as_str().unwrap_or_default();
+                let name = params["name"].as_str().unwrap_or_default().to_string();
                 let arguments = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
-                let outcome = tools::call(self, agent, name, &arguments).await;
+                let outcome = self.call_for(caller, &id, name, arguments).await;
                 Ok(json!({ "content": [{ "type": "text", "text": outcome.output }], "isError": outcome.is_error }))
             }
             other => Err(json!({ "code": -32601, "message": format!("Method not found: {other}") })),
@@ -178,6 +231,35 @@ impl Hub {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
         })
+    }
+}
+
+impl Hub {
+    fn specs_for(&self, caller: &Caller) -> Vec<Spec> {
+        if !caller.research {
+            return tools::specs(self, &caller.agent);
+        }
+        self.agents().and_then(|agents| agents.vixen_tools(&caller.agent)).map(|vixen| worktree::research_specs(&vixen)).unwrap_or_default()
+    }
+
+    /// Run a call as its own task, so a cancellation or the agent stopping can end it:
+    /// a command it runs goes with it.
+    async fn call_for(self: &Arc<Self>, caller: &Caller, id: &Value, name: String, arguments: Value) -> Outcome {
+        let key = (caller.agent.clone(), id.to_string());
+        let (hub, caller_now) = (self.clone(), caller.clone());
+        let task = tokio::spawn(async move {
+            if !caller_now.research {
+                return tools::call(&hub, &caller_now.agent, &name, &arguments).await;
+            }
+            match hub.agents().and_then(|agents| agents.vixen_tools(&caller_now.agent)) {
+                Some(vixen) => worktree::call_for_research(&vixen, &name, &arguments).await,
+                None => fail("The agent this subagent works for has stopped."),
+            }
+        });
+        self.calls.lock().unwrap().insert(key.clone(), task.abort_handle());
+        let outcome = task.await.unwrap_or_else(|_| fail("Stopped before it finished."));
+        self.calls.lock().unwrap().remove(&key);
+        outcome
     }
 }
 
@@ -194,21 +276,25 @@ impl AgentTools for HubTools {
         if port == 0 {
             return None;
         }
-        let config = json!({ "mcpServers": { SERVER_NAME: {
-            "type": "http",
-            "url": format!("http://127.0.0.1:{port}/mcp"),
-            "headers": { "Authorization": format!("Bearer {}", self.0.token_for(agent_id)) }
-        } } });
+        let config = self.0.mcp_config(&self.0.token_for(agent_id));
         let allowed = tools::specs(&self.0, agent_id)
             .into_iter()
             .filter(|spec| tools::decide(permission_mode, &spec.name, &json!({})) == Decision::Allow)
             .map(|spec| format!("mcp__{SERVER_NAME}__{}", spec.name))
             .collect();
-        Some((config.to_string(), allowed))
+        Some((config, allowed))
     }
 
     fn instructions(&self, agent_id: &str) -> String {
         tools::instructions(&self.0, agent_id)
+    }
+
+    fn decide(&self, agent_id: &str, permission_mode: &str, name: &str, input: &Value) -> Decision {
+        if tools::is_ours(&self.0, agent_id, name) { tools::decide(permission_mode, name, input) } else { crate::engine::tools::decide(permission_mode, name, input) }
+    }
+
+    fn stopped(&self, agent_id: &str) {
+        self.0.cancel_calls(agent_id);
     }
 }
 
@@ -246,4 +332,4 @@ fn random_token() -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -130,7 +130,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                 Some("text") => block["text"].as_str().filter(|text| !text.trim().is_empty()).map(|text| Event::Text(text.to_string())),
                 Some("tool_use") => Some(Event::ToolUse {
                     id: block["id"].as_str().unwrap_or_default().to_string(),
-                    name: block["name"].as_str().unwrap_or_default().to_string(),
+                    name: tool_name(block["name"].as_str().unwrap_or_default()),
                     input: block["input"].clone(),
                 }),
                 _ => None,
@@ -151,7 +151,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         }
         Some("control_request") if value["request"]["subtype"] == "can_use_tool" => vec![Event::PermissionRequest {
             request_id: value["request_id"].as_str().unwrap_or_default().to_string(),
-            tool_name: value["request"]["tool_name"].as_str().unwrap_or_default().to_string(),
+            tool_name: tool_name(value["request"]["tool_name"].as_str().unwrap_or_default()),
             input: value["request"]["input"].clone(),
         }],
         Some("result") => vec![Event::TurnEnded {
@@ -163,6 +163,12 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         }],
         _ => Vec::new(),
     }
+}
+
+/// Vixen's own tools reach Claude Code as the MCP server `vixen`; they're shown by their own
+/// names, as the engine's are.
+fn tool_name(name: &str) -> String {
+    name.strip_prefix("mcp__vixen__").unwrap_or(name).to_string()
 }
 
 fn content_blocks(value: &Value) -> impl Iterator<Item = &Value> {
@@ -355,7 +361,7 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
     let field = |key: &str| input[key].as_str().unwrap_or_default().to_string();
     let path = |key: &str| relative_path(&field(key), worktree);
 
-    // Vixen's own tools reach Claude Code agents as an MCP server called vixen.
+    // Transcripts saved before tool names were shortened still have the MCP server's prefix.
     let name = name.strip_prefix("mcp__vixen__").unwrap_or(name);
     let summary = match name {
         "Bash" => field("command"),
@@ -410,6 +416,16 @@ mod tests {
         );
         // Older Claude Code versions without the windows give nothing.
         assert!(parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#).is_empty());
+    }
+
+    #[test]
+    fn vixens_tools_are_named_as_the_engine_names_them() {
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__vixen__Edit","input":{"file_path":"a.rs"}}]},"parent_tool_use_id":null}"#;
+        assert!(matches!(&parse_line(call)[0], Event::ToolUse { name, .. } if name == "Edit"));
+        let asked = r#"{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"mcp__vixen__Bash","input":{"command":"ls"}}}"#;
+        assert!(matches!(&parse_line(asked)[0], Event::PermissionRequest { tool_name, .. } if tool_name == "Bash"));
+        let other = r#"{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"mcp__github__merge","input":{}}}"#;
+        assert!(matches!(&parse_line(other)[0], Event::PermissionRequest { tool_name, .. } if tool_name == "mcp__github__merge"), "other servers keep their names");
     }
 
     #[test]

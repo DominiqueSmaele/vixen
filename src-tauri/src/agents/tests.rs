@@ -12,6 +12,14 @@ case "$*" in *"--output-format json"*)
   case "$*" in
     *name-this*) echo '{"type":"result","is_error":false,"result":"\"Mail filter: ignore case.\""}' ;;
     *name-late*) sleep 4; echo '{"type":"result","is_error":false,"result":"Late but fitting name"}' ;;
+    *"research subagent"*)
+      # A Task research session: list the tools its own token reaches on Vixen's hub.
+      echo "$@" >> "$FAKE_CLAUDE_LOG.research"
+      read -r question
+      url=$(echo "$*" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      token=$(echo "$*" | sed -n 's/.*Bearer \([0-9a-f]*\).*/\1/p')
+      tools=$(curl -s -X POST "$url" -H "Authorization: Bearer $token" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -o '"name":"[A-Za-z_]*"' | tr -d '"' | tr '\n' ' ')
+      echo '{"type":"result","is_error":false,"total_cost_usd":0.25,"usage":{"input_tokens":10,"output_tokens":5},"result":"'"$question"' -> '"$tools"'"}' ;;
     *) echo '{"type":"result","is_error":true,"result":""}' ;;
   esac
   exit 0 ;;
@@ -41,6 +49,14 @@ while IFS= read -r line; do
       echo made > made.txt
       echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Wrote made.txt"}]},"parent_tool_use_id":null}'
       echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.02,"result":"done"}'
+      ;;
+    *please-use-vixen*)
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__vixen__Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}'
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"mcp__vixen__Bash","input":{"command":"ls"}}}'
+      ;;
+    *please-risk-vixen*)
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__vixen__Bash","input":{"command":"git push --force"}}]},"parent_tool_use_id":null}'
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"mcp__vixen__Bash","input":{"command":"git push --force"}}}'
       ;;
     *please-crash*)
       echo "something broke" >&2
@@ -1636,4 +1652,131 @@ async fn a_task_can_follow_another_and_starts_once_it_is_merged() {
     fixture.manager.start_now(&held).unwrap();
     fixture.wait_for(&held, AgentStatus::Idle).await;
     assert!(fixture.manager.create_picked(&fixture.project.id, "x", Picks { after: Some("nope".into()), ..Picks::default() }).is_err());
+}
+
+// ---- Claude Code on Vixen's tools ---------------------------------------------------
+
+/// The fixture's manager with Vixen's hub serving its agents' tools.
+async fn with_hub(fixture: &Fixture, vixen_tools: bool) -> (Arc<crate::hub::Hub>, u16) {
+    let mail = Arc::new(crate::mail::MailStore::open(fixture.test.root.join("mail")));
+    let hub = crate::hub::Hub::new(mail, Arc::new(crate::hub::tests::FakeServices));
+    hub.set_agents(&fixture.manager);
+    let port = hub.start(0).await.unwrap();
+    fixture.manager.set_tools(Arc::new(crate::hub::HubTools(hub.clone())));
+    fixture.manager.set_options(AgentOptions { vixen_tools, ..AgentOptions::default() });
+    (hub, port)
+}
+
+/// Call the hub's MCP endpoint as `token`.
+async fn mcp(port: u16, token: &str, method: &str, params: Value) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let response = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/mcp")).bearer_auth(token).json(&body).send().await.unwrap();
+    response.json().await.unwrap()
+}
+
+async fn tool_names(port: u16, token: &str) -> Vec<String> {
+    let listed = mcp(port, token, "tools/list", json!({})).await;
+    listed["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn a_claude_code_agent_on_vixens_tools_starts_without_its_own() {
+    let fixture = Fixture::new("vixen-tools-start");
+    let (hub, port) = with_hub(&fixture, true).await;
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--permission-mode default"), "Vixen decides, so Claude Code asks it about everything: {start}");
+    assert!(start.contains("--tools  --strict-mcp-config --mcp-config"), "{start}");
+    assert!(!start.contains("--allowedTools"), "{start}");
+    assert!(fixture.log().contains("Your tools for files, search, the web and commands are Vixen's"), "the prompt says so");
+
+    let names = tool_names(port, &hub.token_for(&id)).await;
+    for name in ["Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "Bash", "Task", "mail_list", "services"] {
+        assert!(names.iter().any(|known| known == name), "{name} in {names:?}");
+    }
+    let written = mcp(port, &hub.token_for(&id), "tools/call", json!({"name": "Write", "arguments": {"file_path": "notes.md", "content": "hi\n"}})).await;
+    assert_eq!(written["result"]["isError"], false, "{written}");
+    let worktree = fixture.agent(&id).agent.worktree;
+    assert_eq!(std::fs::read_to_string(worktree.join("notes.md")).unwrap(), "hi\n");
+}
+
+#[tokio::test]
+async fn a_claude_code_agent_on_its_own_tools_gets_only_vixens_extras() {
+    let fixture = Fixture::new("own-tools");
+    let (hub, port) = with_hub(&fixture, false).await;
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--permission-mode auto") && !start.contains("--strict-mcp-config"), "{start}");
+    let names = tool_names(port, &hub.token_for(&id)).await;
+    assert!(names.iter().any(|name| name == "mail_list") && !names.iter().any(|name| name == "Read" || name == "Bash"), "{names:?}");
+}
+
+#[tokio::test]
+async fn vixen_answers_what_the_permission_mode_allows_and_asks_the_user_the_rest() {
+    let fixture = Fixture::new("vixen-decides");
+    with_hub(&fixture, true).await;
+    let safe = fixture.manager.create(&fixture.project.id, "please-use-vixen to list").unwrap().agent.id;
+    fixture.wait_for(&safe, AgentStatus::Idle).await;
+    let transcript = fixture.manager.transcript(&safe).unwrap();
+    assert!(!kinds(&transcript).contains(&"permission"), "{transcript:?}");
+    assert!(matches!(&transcript[2], Entry::Tool { name, output: Some(output), .. } if name == "Bash" && output == "allowed"), "{transcript:?}");
+
+    let risky = fixture.manager.create(&fixture.project.id, "please-risk-vixen with a push").unwrap().agent.id;
+    let view = fixture.wait_for(&risky, AgentStatus::NeedsYou).await;
+    assert_eq!(view.pending_permissions, 1);
+    fixture.manager.answer_permission(&risky, "req-1", false).unwrap();
+    fixture.wait_for(&risky, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
+async fn task_runs_a_research_session_that_can_only_look() {
+    let fixture = Fixture::new("vixen-task");
+    let (hub, port) = with_hub(&fixture, true).await;
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let cost_before = fixture.agent(&id).agent.cost_usd;
+
+    let answered = mcp(port, &hub.token_for(&id), "tools/call", json!({"name": "Task", "arguments": {"description": "Find routes", "prompt": "Where are the routes?"}})).await;
+    let text = answered["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert_eq!(answered["result"]["isError"], false, "{answered}");
+    assert!(text.starts_with("Where are the routes? -> "), "{text}");
+    for name in ["name:Read", "name:Glob", "name:Grep", "name:WebFetch"] {
+        assert!(text.contains(name), "{name}: {text}");
+    }
+    for name in ["Write", "Edit", "Bash", "Task", "mail_list"] {
+        assert!(!text.contains(&format!("name:{name} ")), "a research session can't use {name}: {text}");
+    }
+    let research = std::fs::read_to_string(fixture.test.root.join("claude.log.research")).unwrap();
+    assert!(research.contains("--allowedTools=mcp__vixen__Read,mcp__vixen__Glob,mcp__vixen__Grep,mcp__vixen__WebFetch"), "{research}");
+    assert!((fixture.agent(&id).agent.cost_usd - cost_before - 0.25).abs() < 1e-9, "its cost is the agent's");
+
+    let after = mcp(port, &hub.token_for(&id), "tools/list", json!({})).await;
+    assert!(after["result"].is_object(), "the agent's own token still works");
+}
+
+#[tokio::test]
+async fn a_cancelled_call_stops_its_command() {
+    let fixture = Fixture::new("vixen-cancel");
+    let (hub, port) = with_hub(&fixture, true).await;
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let token = hub.token_for(&id);
+
+    let started = std::time::Instant::now();
+    let call = tokio::spawn({
+        let token = token.clone();
+        async move { mcp(port, &token, "tools/call", json!({"name": "Bash", "arguments": {"command": "touch started && sleep 30"}})).await }
+    });
+    let worktree = fixture.agent(&id).agent.worktree;
+    fixture.wait_until(|| worktree.join("started").exists()).await;
+    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}});
+    reqwest::Client::new().post(format!("http://127.0.0.1:{port}/mcp")).bearer_auth(&token).json(&cancel).send().await.unwrap();
+
+    let answer = call.await.unwrap();
+    assert_eq!(answer["result"]["isError"], true, "{answer}");
+    assert!(started.elapsed() < Duration::from_secs(10), "the command was stopped, not waited for");
 }

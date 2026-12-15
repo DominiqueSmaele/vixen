@@ -172,6 +172,11 @@ function agentsSectionHtml(view) {
                 escapeHtml(Settings.permissionHelp(preferences.permission_mode)),
                 segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes),
             ) +
+            rowHtml(
+                'Claude Code’s tools',
+                escapeHtml(Settings.claudeCodeToolsHelp(preferences.claude_code_tools)),
+                segmentedHtml('claude_code_tools', preferences.claude_code_tools ?? 'own', Settings.claudeCodeTools),
+            ) +
             rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents)) +
             webSearchRowsHtml(view) +
             `<div class="settings-row settings-row-stack">

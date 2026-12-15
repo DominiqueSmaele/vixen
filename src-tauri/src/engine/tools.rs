@@ -182,6 +182,22 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
+/// Task, which hands a research question to a subagent that only looks.
+pub fn task_spec() -> Spec {
+    Spec {
+        name: "Task".into(),
+        description: "Hand a research question to a subagent: a fresh conversation on your model that can read, search (Glob, Grep) and look things up on the web, but not change anything. It answers with what it found. Use it to explore a large codebase or several questions at once without filling your own context: several Task calls in one reply run at the same time. Say exactly what to find and what to report back; it can't see this conversation.".into(),
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "description": { "type": "string", "description": "A few words on what it looks into, shown to the user." },
+                "prompt": { "type": "string", "description": "The question, with everything the subagent needs to know." }
+            },
+            "required": ["prompt"]
+        }),
+    }
+}
+
 /// What a tool did: its text for the model, and whether it failed.
 #[derive(Debug, PartialEq)]
 pub struct Outcome {

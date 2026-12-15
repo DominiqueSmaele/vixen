@@ -2,7 +2,7 @@
 //! agent's own app. Engine agents call them directly; Claude Code agents through MCP.
 
 use super::http::{Request, Response};
-use super::{Hub, team};
+use super::{Hub, team, worktree};
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
 use crate::mail::MailSummary;
 use serde_json::{Value, json};
@@ -102,8 +102,10 @@ const DEFS: &[Def] = &[
     },
 ];
 
+/// Vixen's tools for an agent: the worktree's own first, for a Claude Code agent on Vixen's tools.
 pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
-    let mut specs: Vec<Spec> = DEFS.iter().map(|def| Spec { name: def.name.into(), description: def.description.into(), schema: (def.schema)() }).collect();
+    let mut specs: Vec<Spec> = hub.agents().and_then(|agents| agents.vixen_tools(agent)).map(|vixen| worktree::specs(&vixen)).unwrap_or_default();
+    specs.extend(DEFS.iter().map(|def| Spec { name: def.name.into(), description: def.description.into(), schema: (def.schema)() }));
     if team::offered(hub, agent) {
         specs.extend(team::specs());
     }
@@ -136,6 +138,11 @@ pub fn instructions(hub: &Hub, agent: &str) -> String {
 }
 
 pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome {
+    if worktree::is_worktree_tool(name)
+        && let Some(vixen) = hub.agents().and_then(|agents| agents.vixen_tools(agent))
+    {
+        return worktree::call(hub, agent, &vixen, name, input).await;
+    }
     let text = |key: &str| input[key].as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
     let result = match name {
         "environment" => Ok(environment(hub, agent)),

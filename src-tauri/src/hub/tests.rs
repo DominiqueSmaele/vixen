@@ -3,7 +3,8 @@
 use super::*;
 use crate::services::{ServiceView, Status};
 
-struct FakeServices;
+/// Services with one running MySQL; agent tests use it too.
+pub(crate) struct FakeServices;
 
 impl Services for FakeServices {
     fn list(&self) -> Vec<ServiceView> {

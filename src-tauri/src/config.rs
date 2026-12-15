@@ -67,6 +67,8 @@ impl Config {
 
 pub const APPEARANCES: &[&str] = &["system", "light", "dark"];
 pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default"];
+/// Whose tools Claude Code agents use: their own, or Vixen's (served over MCP, as engine agents use them).
+pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 /// How many agents may work at once; empty is no limit.
 pub const MAX_AGENTS: &[&str] = &["", "1", "2", "3", "4", "5", "6", "8", "10"];
 /// Web search services for agents in Vixen's engine; empty is off.
@@ -113,6 +115,8 @@ pub struct Preferences {
     /// Empty is the provider's default: for Claude Code, whatever it is set to.
     pub model: String,
     pub permission_mode: String,
+    /// Whose tools Claude Code agents use: one of `CLAUDE_CODE_TOOLS`.
+    pub claude_code_tools: String,
     /// How hard agents think: one of `EFFORTS`.
     pub effort: String,
     /// The web search service engine agents use: one of `WEB_SEARCH`.
@@ -138,6 +142,7 @@ impl Default for Preferences {
             provider: providers::CLAUDE_CODE.into(),
             model: String::new(),
             permission_mode: "auto".into(),
+            claude_code_tools: "own".into(),
             effort: String::new(),
             web_search: String::new(),
             instructions: String::new(),
@@ -175,6 +180,7 @@ impl Preferences {
             }
         }
         check(&self.permission_mode, PERMISSION_MODES, "permission mode")?;
+        check(&self.claude_code_tools, CLAUDE_CODE_TOOLS, "choice of tools")?;
         check(&self.effort, EFFORTS, "effort")?;
         check(&self.web_search, WEB_SEARCH, "web search")?;
         check(&self.max_agents, MAX_AGENTS, "number of agents")?;
@@ -238,6 +244,7 @@ mod tests {
         let preferences = Config::load(&path).preferences;
         assert_eq!(preferences.model, "opus");
         assert_eq!(preferences.permission_mode, "auto");
+        assert_eq!(preferences.claude_code_tools, "own");
         assert_eq!(preferences.sound, "Glass");
     }
 
@@ -253,6 +260,7 @@ mod tests {
             ("appearance", Box::new(|p| p.appearance = "neon".into())),
             ("model", Box::new(|p| p.model = "--dangerously".into())),
             ("permission mode", Box::new(|p| p.permission_mode = "bypassPermissions".into())),
+            ("choice of tools", Box::new(|p| p.claude_code_tools = "mine".into())),
             ("effort", Box::new(|p| p.effort = "--yolo".into())),
             ("web search", Box::new(|p| p.web_search = "google".into())),
             ("editor", Box::new(|p| p.editor = "/bin/sh".into())),

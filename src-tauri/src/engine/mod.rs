@@ -445,7 +445,7 @@ impl Engine {
                 tools.retain(|tool| !matches!(tool.name.as_str(), "Write" | "Edit"));
             }
             if !text_tools {
-                tools.push(task_spec());
+                tools.push(tools::task_spec());
             }
             let live = self.live_text(text_tools);
             let sent = if text_tools {
@@ -699,22 +699,8 @@ impl Engine {
     }
 }
 
-fn task_spec() -> tools::Spec {
-    tools::Spec {
-        name: "Task".into(),
-        description: "Hand a research question to a subagent: a fresh conversation on your model that can read, search (Glob, Grep) and look things up on the web, but not change anything. It answers with what it found. Use it to explore a large codebase or several questions at once without filling your own context: several Task calls in one reply run at the same time. Say exactly what to find and what to report back; it can't see this conversation.".into(),
-        schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "description": { "type": "string", "description": "A few words on what it looks into, shown to the user." },
-                "prompt": { "type": "string", "description": "The question, with everything the subagent needs to know." }
-            },
-            "required": ["prompt"]
-        }),
-    }
-}
-
-const TASK_SYSTEM: &str = "You are a research subagent for a coding agent. Answer the question you're given by reading and searching the project (and the web, when that tool is offered). You can't change anything. Be thorough but quick: search broadly, then read what matters. Answer with the facts found: file paths with line numbers, names, short code excerpts where they help. No preamble.";
+/// A Task subagent's system prompt, in the engine and in Claude Code agents' research sessions.
+pub const TASK_SYSTEM: &str = "You are a research subagent for a coding agent. Answer the question you're given by reading and searching the project (and the web, when that tool is offered). You can't change anything. Be thorough but quick: search broadly, then read what matters. Answer with the facts found: file paths with line numbers, names, short code excerpts where they help. No preamble.";
 
 const SUMMARY_SYSTEM: &str =
     "You summarize coding sessions so another instance of a coding agent can continue the work without the original conversation. Be precise and complete; never invent anything.";

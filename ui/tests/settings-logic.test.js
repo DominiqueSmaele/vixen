@@ -53,6 +53,16 @@ test('the option lists match what the backend accepts', () => {
         logic.permissionModes.map((o) => o.value),
         ['auto', 'acceptEdits', 'default'],
     );
+    assert.deepEqual(
+        logic.claudeCodeTools.map((o) => o.value),
+        ['own', 'vixen'],
+    );
+});
+
+test('each choice of Claude Code tools explains itself, and older settings read as its own', () => {
+    assert.match(logic.claudeCodeToolsHelp('vixen'), /Vixen’s tools/);
+    assert.match(logic.claudeCodeToolsHelp('own'), /own tools/);
+    assert.equal(logic.claudeCodeToolsHelp(undefined), logic.claudeCodeToolsHelp('own'));
 });
 
 test('an unknown settings section falls back to the first one', () => {

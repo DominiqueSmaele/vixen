@@ -13,7 +13,7 @@ mod sync;
 pub mod team;
 
 use crate::clock::Stamp;
-use crate::engine::tools::{BoxFuture, Extras};
+use crate::engine::tools::{BoxFuture, Decision, Extras, Toolbox};
 use crate::engine::{self, Input};
 use crate::providers::Endpoint;
 use environment::{AgentEnv, Database};
@@ -64,6 +64,23 @@ pub trait AgentTools: Send + Sync + 'static {
     fn claude_code(&self, agent_id: &str, permission_mode: &str) -> Option<(String, Vec<String>)>;
     /// What the agent should know about the tools, for its system prompt.
     fn instructions(&self, agent_id: &str) -> String;
+    /// Whether a call of a tool Vixen serves may run straight away, for a Claude Code agent
+    /// on Vixen's tools: Claude Code asks Vixen about every call.
+    fn decide(&self, agent_id: &str, permission_mode: &str, name: &str, input: &Value) -> Decision;
+    /// The agent stopped: its tool calls still running are cancelled.
+    fn stopped(&self, _agent_id: &str) {}
+}
+
+/// What Vixen's tools need to serve a Claude Code agent that runs on them instead of its own.
+pub struct VixenTools {
+    /// The worktree, the shell's environment and the web search service.
+    pub toolbox: Toolbox,
+    /// The agent's permission mode: Vixen decides what asks first, not Claude Code.
+    pub permission_mode: String,
+    /// A reviewer: it gets no Write or Edit.
+    pub read_only: bool,
+    /// The model Task's research sessions run on; None is Claude Code's default.
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -250,6 +267,8 @@ struct Running {
     /// The model, effort or permission mode changed while it was busy: start it again
     /// before the next message, so that message runs with the new ones.
     stale: bool,
+    /// A Claude Code agent running on Vixen's tools; None for one on its own tools, and for the engine.
+    vixen: Option<Arc<VixenTools>>,
 }
 
 pub struct AgentManager {
@@ -300,11 +319,23 @@ pub struct AgentOptions {
     pub endpoints: HashMap<String, Endpoint>,
     /// The web search service engine agents use, if one is set up with its key.
     pub search: Option<engine::Search>,
+    /// Claude Code agents use Vixen's tools instead of their own.
+    pub vixen_tools: bool,
 }
 
 impl Default for AgentOptions {
     fn default() -> Self {
-        Self { model: None, provider: None, permission_mode: "auto".into(), effort: None, instructions: String::new(), max_agents: None, endpoints: HashMap::new(), search: None }
+        Self {
+            model: None,
+            provider: None,
+            permission_mode: "auto".into(),
+            effort: None,
+            instructions: String::new(),
+            max_agents: None,
+            endpoints: HashMap::new(),
+            search: None,
+            vixen_tools: false,
+        }
     }
 }
 
@@ -1354,6 +1385,18 @@ impl AgentManager {
             instructions.push_str(&tools.instructions(id));
         }
         let launch = self.launch.wait();
+        // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
+        let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
+            Arc::new(VixenTools {
+                toolbox: Toolbox::new(worktree.clone(), launch.env.clone(), options.search.clone()),
+                permission_mode: permission_mode.clone(),
+                read_only: role == Role::Reviewer,
+                model: model.clone(),
+            })
+        });
+        if vixen.is_some() {
+            instructions.push_str(VIXEN_TOOLS_PROMPT);
+        }
 
         if let Some(endpoint) = endpoint {
             let setup = engine::Setup {
@@ -1374,9 +1417,11 @@ impl AgentManager {
         }
 
         let mut command = Command::new(&launch.claude);
+        // On Vixen's tools, Claude Code asks Vixen about every call and Vixen applies the agent's mode.
+        let claude_mode = if vixen.is_some() { "default" } else { permission_mode.as_str() };
         command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]).args([
             "--permission-mode",
-            &permission_mode,
+            claude_mode,
             "--permission-prompt-tool",
             "stdio",
         ]);
@@ -1390,12 +1435,15 @@ impl AgentManager {
             command.args(["--resume", session_id]);
         }
         if let Some((config, allowed)) = tools.as_ref().and_then(|tools| tools.claude_code(id, &permission_mode)) {
-            command.args(["--mcp-config", &config]);
-            if !allowed.is_empty() {
+            if vixen.is_some() {
+                // None of Claude Code's own tools, and no MCP servers but Vixen's.
+                command.args(["--tools", "", "--strict-mcp-config"]);
+            } else if !allowed.is_empty() {
                 command.arg(format!("--allowedTools={}", allowed.join(",")));
             }
+            command.args(["--mcp-config", &config]);
         }
-        if role == Role::Reviewer {
+        if role == Role::Reviewer && vixen.is_none() {
             // It shares the author's worktree: it looks and runs things, but doesn't edit.
             command.arg("--disallowedTools=Edit,Write,NotebookEdit,MultiEdit");
         }
@@ -1446,7 +1494,7 @@ impl AgentManager {
         });
 
         let token = new_token();
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false });
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen });
 
         let manager = self.clone();
         let id = id.to_string();
@@ -1476,7 +1524,7 @@ impl AgentManager {
         let emit: engine::Emit = Arc::new(move |event| manager.handle_event(&agent, event));
         let task = tauri::async_runtime::spawn(engine::run(setup, inbox, emit));
         let abort = Some(task.inner().abort_handle());
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false });
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None });
 
         // Watch the task, so a crash marks the agent failed instead of leaving it "working".
         let manager = self.clone();
@@ -1490,6 +1538,12 @@ impl AgentManager {
     fn handle_event(&self, id: &str, event: Event) {
         if let Event::Usage(usage) = event {
             self.take_usage(usage);
+            return;
+        }
+        if let Event::PermissionRequest { request_id, tool_name, input } = &event
+            && self.decide_for_vixen_tools(id, tool_name, input) == Some(Decision::Allow)
+        {
+            self.write(id, Input::Permission { request_id: request_id.clone(), allow: true, input: input.clone() });
             return;
         }
         {
@@ -1589,6 +1643,69 @@ impl AgentManager {
         }
     }
 
+    /// For a Claude Code agent on Vixen's tools, what Vixen decides about a call Claude Code
+    /// asks about; None for other agents, whose requests always go to the user.
+    fn decide_for_vixen_tools(&self, id: &str, tool_name: &str, input: &Value) -> Option<Decision> {
+        let vixen = self.running.lock().unwrap().get(id).and_then(|process| process.vixen.clone())?;
+        let tools = self.tools.get()?;
+        Some(tools.decide(id, &vixen.permission_mode, tool_name, input))
+    }
+
+    /// What Vixen's tools need for an agent running on them; None if it isn't.
+    pub fn vixen_tools(&self, id: &str) -> Option<Arc<VixenTools>> {
+        self.running.lock().unwrap().get(id).and_then(|process| process.vixen.clone())
+    }
+
+    /// Answer a Task call of a Claude Code agent on Vixen's tools: a one-off Claude Code run
+    /// in its worktree with only the tools `mcp_config` reaches, all of them allowed. What it
+    /// costs is added to the agent's.
+    pub async fn research(&self, id: &str, mcp_config: &str, allowed: &[String], model: Option<&str>, prompt: &str) -> Result<String, String> {
+        let launch = self.launch.get().cloned().ok_or("Claude Code isn't ready yet. Try again in a moment.")?;
+        let worktree = self.worktree_of(id)?;
+        let system = format!("{}\n\nThe project root is {}. Today is {}.", engine::TASK_SYSTEM, worktree.display(), crate::clock::today());
+        let mut command = Command::new(&launch.claude);
+        command.args(["-p", "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--tools", "", "--strict-mcp-config", "--mcp-config", mcp_config]);
+        if !allowed.is_empty() {
+            command.arg(format!("--allowedTools={}", allowed.join(",")));
+        }
+        if let Some(model) = model {
+            command.args(["--model", model]);
+        }
+        let mut child = command
+            .args(["--system-prompt", &system])
+            .current_dir(&worktree)
+            .env_clear()
+            .envs(launch.env.clone())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("Couldn't start Claude Code for the subagent: {e}"))?;
+        // The prompt goes in on stdin, so one that starts with a dash isn't read as an option.
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(prompt.as_bytes()).await.map_err(|e| format!("Couldn't give the subagent its question: {e}"))?;
+        }
+        let output = child.wait_with_output().await.map_err(|e| format!("The subagent stopped: {e}"))?;
+        let answer: Value = serde_json::from_slice(&output.stdout).map_err(|_| "The subagent stopped without answering.".to_string())?;
+        let (cost, tokens) = (answer["total_cost_usd"].as_f64().unwrap_or(0.0), Tokens::from_anthropic(&answer["usage"]));
+        if self
+            .update(id, |saved| {
+                saved.agent.cost_usd += cost;
+                saved.agent.tokens += tokens;
+            })
+            .is_ok()
+        {
+            self.emit_agent(id);
+        }
+        let text = answer["result"].as_str().unwrap_or_default().trim().to_string();
+        if answer["is_error"] == true {
+            return Err(if text.is_empty() { "The subagent stopped with an error.".into() } else { format!("The subagent stopped: {text}") });
+        }
+        Ok(if text.is_empty() { "The subagent found nothing to report.".into() } else { text })
+    }
+
     fn write(&self, id: &str, input: Input) {
         if let Some(process) = self.running.lock().unwrap().get(id) {
             let _ = process.input.send(input);
@@ -1596,11 +1713,15 @@ impl AgentManager {
     }
 
     fn kill(&self, id: &str) {
-        if let Some(process) = self.running.lock().unwrap().remove(id) {
+        let process = self.running.lock().unwrap().remove(id);
+        if let Some(process) = process {
             if let Some(abort) = process.abort {
                 abort.abort();
             }
             crate::process::signal_group(process.pid, libc::SIGTERM);
+            if let Some(tools) = self.tools.get() {
+                tools.stopped(id);
+            }
         }
     }
 
@@ -1684,6 +1805,11 @@ impl AgentManager {
         }
     }
 }
+
+/// Told to Claude Code agents on Vixen's tools, whose tool names differ from Claude Code's own.
+const VIXEN_TOOLS_PROMPT: &str = "\n\nYour tools for files, search, the web and commands are Vixen's, in the `vixen` MCP server: \
+Read, Write, Edit, Glob, Grep, WebFetch, Bash and Task work like Claude Code's tools of the same names. \
+Paths are relative to the worktree, and the file tools can't reach outside it.";
 
 fn check_permission_mode(mode: Option<&str>) -> Result<(), String> {
     match mode {

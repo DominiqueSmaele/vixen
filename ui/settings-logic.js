@@ -22,6 +22,20 @@
         { value: 'default', label: 'Ask first', help: 'Every edit and command waits for your approval.' },
     ];
 
+    const claudeCodeTools = [
+        { value: 'own', label: 'Its own', help: 'Claude Code agents use Claude Code’s own tools and permission rules.' },
+        {
+            value: 'vixen',
+            label: 'Vixen’s',
+            help: 'Claude Code agents use Vixen’s tools, the same ones agents on other providers use, and Vixen decides what asks you first.',
+        },
+    ];
+
+    /** The help line under the Claude Code tools choice. */
+    function claudeCodeToolsHelp(value) {
+        return claudeCodeTools.find((option) => option.value === value)?.help ?? claudeCodeTools[0].help;
+    }
+
     const efforts = [
         { value: '', label: 'Default', help: 'The model decides how much to think.' },
         { value: 'low', label: 'Low', help: 'Quick answers, the least thinking. Fastest and cheapest.' },
@@ -314,6 +328,8 @@
         usageMeters,
         CLAUDE_CODE,
         permissionModes,
+        claudeCodeTools,
+        claudeCodeToolsHelp,
         maxAgents,
         maxAgentsHelp,
         badgeText,
