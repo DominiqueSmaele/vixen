@@ -17,8 +17,7 @@ const state = {
 
 const $ = (selector) => document.querySelector(selector);
 
-const escapeHtml = (value) =>
-    String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 const icons = {
     mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>',
@@ -36,7 +35,8 @@ const icons = {
     code: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4"/></svg>',
     redis: '<svg viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg>',
     mysql: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>',
-    postgres: '<svg viewBox="0 0 24 24"><path d="M12 3c-4.5 0-7 2.6-7 6.3 0 2.6 1 4.5 2 6 .9 1.4 1 3.4 1 4.7 0 .6.6 1 1.2.8 1.4-.5 1.8-2 1.8-3.3"/><path d="M12 3c4.5 0 7 2.6 7 6.3 0 2.6-1 4.5-2 6-.9 1.4-1 3.4-1 4.7 0 .6-.6 1-1.2.8-1.4-.5-1.8-2-1.8-3.3"/><circle cx="9.5" cy="9" r=".8"/><circle cx="14.5" cy="9" r=".8"/><path d="M10 13.5c1.2.8 2.8.8 4 0"/></svg>',
+    postgres:
+        '<svg viewBox="0 0 24 24"><path d="M12 3c-4.5 0-7 2.6-7 6.3 0 2.6 1 4.5 2 6 .9 1.4 1 3.4 1 4.7 0 .6.6 1 1.2.8 1.4-.5 1.8-2 1.8-3.3"/><path d="M12 3c4.5 0 7 2.6 7 6.3 0 2.6-1 4.5-2 6-.9 1.4-1 3.4-1 4.7 0 .6-.6 1-1.2.8-1.4-.5-1.8-2-1.8-3.3"/><circle cx="9.5" cy="9" r=".8"/><circle cx="14.5" cy="9" r=".8"/><path d="M10 13.5c1.2.8 2.8.8 4 0"/></svg>',
     meilisearch: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/><path d="M8.5 11h5"/></svg>',
 };
 
@@ -66,10 +66,13 @@ function toast(message, kind = 'success') {
     element.innerHTML = `<span class="dot"></span><span>${escapeHtml(message)}</span>`;
     $('#toasts').appendChild(element);
 
-    setTimeout(() => {
-        element.classList.add('leaving');
-        setTimeout(() => element.remove(), 220);
-    }, kind === 'error' ? 6000 : 3000);
+    setTimeout(
+        () => {
+            element.classList.add('leaving');
+            setTimeout(() => element.remove(), 220);
+        },
+        kind === 'error' ? 6000 : 3000,
+    );
 }
 
 async function copyText(text) {
@@ -88,9 +91,7 @@ async function copyText(text) {
 
 function envBlock(lines) {
     const text = lines.map(([key, value]) => `${key}=${value}`).join('\n');
-    const rows = lines
-        .map(([key, value]) => `<div><span class="env-key">${escapeHtml(key)}</span>=<span class="env-value">${escapeHtml(value)}</span></div>`)
-        .join('');
+    const rows = lines.map(([key, value]) => `<div><span class="env-key">${escapeHtml(key)}</span>=<span class="env-value">${escapeHtml(value)}</span></div>`).join('');
 
     return `<div class="env-block">${rows}<button class="icon-button env-copy" title="Copy" data-copy="${escapeHtml(text)}">${icons.copy}</button></div>`;
 }
@@ -287,9 +288,7 @@ function filteredMails() {
     const query = state.search.trim().toLowerCase();
     if (!query) return state.mails;
 
-    return state.mails.filter((mail) =>
-        [mail.from, mail.subject, mail.preview, ...mail.to].some((field) => field?.toLowerCase().includes(query)),
-    );
+    return state.mails.filter((mail) => [mail.from, mail.subject, mail.preview, ...mail.to].some((field) => field?.toLowerCase().includes(query)));
 }
 
 function renderMailList() {
@@ -360,8 +359,7 @@ function renderMailDetail() {
         )
         .join('');
 
-    const tab = (id, label, disabled = false) =>
-        `<button data-tab="${id}" class="${state.tab === id ? 'active' : ''}" ${disabled ? 'disabled' : ''}>${label}</button>`;
+    const tab = (id, label, disabled = false) => `<button data-tab="${id}" class="${state.tab === id ? 'active' : ''}" ${disabled ? 'disabled' : ''}>${label}</button>`;
     const device = (id) => `<button data-device="${id}" title="${id}" class="${state.device === id ? 'active' : ''}">${icons[id]}</button>`;
 
     container.innerHTML = `
@@ -428,7 +426,7 @@ function renderMailBody() {
         const rows = detail.headers.map(([name, value]) => `<tr><td>${escapeHtml(name)}</td><td>${escapeHtml(value)}</td></tr>`).join('');
         body.innerHTML = `<table class="headers-table">${rows}</table>`;
     } else {
-        const content = state.tab === 'source' ? detail.source : detail.text ?? '';
+        const content = state.tab === 'source' ? detail.source : (detail.text ?? '');
         body.innerHTML = `<pre class="code-view">${escapeHtml(content)}</pre>`;
     }
 }
@@ -731,7 +729,10 @@ function bindEvents() {
         if (!target) return;
 
         if (target.dataset.toggle) toggleService(target.dataset.toggle);
-        if (target.dataset.install) call('install_service', { id: target.dataset.install }).then(() => toast('Installed')).catch(() => {});
+        if (target.dataset.install)
+            call('install_service', { id: target.dataset.install })
+                .then(() => toast('Installed'))
+                .catch(() => {});
         if (target.dataset.logs) openLogs(target.dataset.logs);
         if (target.dataset.env) showEnv(target.dataset.env);
         if (target.dataset.port) changePort(target.dataset.port);
@@ -745,15 +746,11 @@ function bindEvents() {
     });
 
     $('#start-all').addEventListener('click', () => {
-        state.services
-            .filter((service) => service.installed && ['stopped', 'error'].includes(service.status.state))
-            .forEach((service) => toggleService(service.id));
+        state.services.filter((service) => service.installed && ['stopped', 'error'].includes(service.status.state)).forEach((service) => toggleService(service.id));
     });
 
     $('#stop-all').addEventListener('click', () => {
-        state.services
-            .filter((service) => ['running', 'starting'].includes(service.status.state))
-            .forEach((service) => toggleService(service.id));
+        state.services.filter((service) => ['running', 'starting'].includes(service.status.state)).forEach((service) => toggleService(service.id));
     });
 
     $('#log-close').addEventListener('click', closeLogs);
@@ -907,11 +904,17 @@ ContextMenu.register('.service-card[data-service]', (card) => {
     const running = status === 'running';
     if (!service.installed) {
         return [
-            { label: status === 'installing' ? 'Installing…' : `Install ${service.name}`, disabled: status === 'installing', run: () => call('install_service', { id: service.id }).then(() => toast('Installed')) },
+            {
+                label: status === 'installing' ? 'Installing…' : `Install ${service.name}`,
+                disabled: status === 'installing',
+                run: () => call('install_service', { id: service.id }).then(() => toast('Installed')),
+            },
             { label: 'Show Progress', hidden: status !== 'installing', run: () => openLogs(service.id) },
         ];
     }
-    const env = envLinesFor(service.id).map(([key, value]) => `${key}=${value}`).join('\n');
+    const env = envLinesFor(service.id)
+        .map(([key, value]) => `${key}=${value}`)
+        .join('\n');
     return [
         { label: running || status === 'starting' ? 'Stop' : 'Start', disabled: busy && status !== 'starting', run: () => toggleService(service.id) },
         { label: 'Restart', hidden: !running, run: () => restartService(service.id) },

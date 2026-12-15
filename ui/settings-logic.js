@@ -192,7 +192,10 @@
 
     /** Models whose id or name contains every word of the query. */
     function filterModels(models, query) {
-        const words = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+        const words = String(query ?? '')
+            .toLowerCase()
+            .split(/\s+/)
+            .filter(Boolean);
         if (!words.length) return models;
         return models.filter((model) => {
             const text = `${model.id} ${model.name ?? ''}`.toLowerCase();

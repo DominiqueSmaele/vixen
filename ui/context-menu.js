@@ -46,8 +46,7 @@
     let menu = null;
     let restoreFocus = null;
 
-    const escapeHtml = (value) =>
-        String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+    const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
     /** Offer items for elements matching the selector; build(element, event) returns them. */
     function register(selector, build) {
@@ -156,12 +155,20 @@
             }
         };
         return [
-            { label: 'Cut', shortcut: '⌘X', disabled: !selected || !editable || secret, run: () => {
+            {
+                label: 'Cut',
+                shortcut: '⌘X',
+                disabled: !selected || !editable || secret,
+                run: () => {
                     back();
                     document.execCommand('cut');
                 },
             },
-            { label: 'Copy', shortcut: '⌘C', disabled: !selected || secret, run: () => {
+            {
+                label: 'Copy',
+                shortcut: '⌘C',
+                disabled: !selected || secret,
+                run: () => {
                     back();
                     document.execCommand('copy');
                 },
@@ -177,7 +184,11 @@
                 },
             },
             SEPARATOR,
-            { label: 'Select All', shortcut: '⌘A', disabled: !field.value, run: () => {
+            {
+                label: 'Select All',
+                shortcut: '⌘A',
+                disabled: !field.value,
+                run: () => {
                     field.focus();
                     field.select();
                 },

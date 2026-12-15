@@ -137,10 +137,6 @@ code,
     flex-shrink: 0;
 }
 
-
-
-
-
 .main {
     flex: 1;
     min-width: 0;
@@ -160,8 +156,14 @@ code,
 }
 
 @keyframes fade-in {
-    from { opacity: 0; transform: translateY(4px); }
-    to { opacity: 1; transform: none; }
+    from {
+        opacity: 0;
+        transform: translateY(4px);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
 }
 
 .page-header {
@@ -213,7 +215,10 @@ h1 {
     font-size: 12.5px;
     font-weight: 500;
     white-space: nowrap;
-    transition: background 0.15s var(--ease), border-color 0.15s var(--ease), transform 0.1s;
+    transition:
+        background 0.15s var(--ease),
+        border-color 0.15s var(--ease),
+        transform 0.1s;
 }
 
 .button:hover {
@@ -278,7 +283,9 @@ h1 {
     border-radius: 7px;
     background: transparent;
     color: var(--muted);
-    transition: background 0.15s var(--ease), color 0.15s var(--ease);
+    transition:
+        background 0.15s var(--ease),
+        color 0.15s var(--ease);
 }
 
 .icon-button:hover {
@@ -300,7 +307,9 @@ h1 {
     outline: none;
     -webkit-user-select: text;
     user-select: text;
-    transition: border-color 0.15s, box-shadow 0.15s;
+    transition:
+        border-color 0.15s,
+        box-shadow 0.15s;
 }
 
 .input:focus {
@@ -434,7 +443,10 @@ h1 {
     outline: none;
     -webkit-user-select: text;
     user-select: text;
-    transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+    transition:
+        border-color 0.15s,
+        box-shadow 0.15s,
+        background 0.15s;
 }
 
 .search input:focus {
@@ -482,8 +494,15 @@ h1 {
 }
 
 @keyframes slide-in {
-    from { opacity: 0; transform: translateY(-8px); background: var(--accent-soft); }
-    to { opacity: 1; transform: none; }
+    from {
+        opacity: 0;
+        transform: translateY(-8px);
+        background: var(--accent-soft);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
 }
 
 .mail-item-unread {
@@ -704,7 +723,9 @@ h1 {
     color: var(--muted);
     font-size: 12px;
     font-weight: 500;
-    transition: background 0.15s var(--ease), color 0.15s var(--ease);
+    transition:
+        background 0.15s var(--ease),
+        color 0.15s var(--ease);
 }
 
 .segmented button svg {
@@ -714,7 +735,9 @@ h1 {
 
 .segmented button.active {
     background: var(--surface);
-    box-shadow: var(--shadow-sm), 0 0 0 0.5px var(--border-strong);
+    box-shadow:
+        var(--shadow-sm),
+        0 0 0 0.5px var(--border-strong);
     color: var(--text);
 }
 
@@ -939,7 +962,9 @@ h1 {
     border-radius: 14px;
     background: var(--surface);
     box-shadow: var(--shadow-sm);
-    transition: box-shadow 0.2s var(--ease), border-color 0.2s var(--ease);
+    transition:
+        box-shadow 0.2s var(--ease),
+        border-color 0.2s var(--ease);
 }
 
 .service-card:hover {
@@ -966,7 +991,9 @@ h1 {
     flex-shrink: 0;
     border-radius: 12px;
     color: #fff;
-    box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.12);
+    box-shadow:
+        inset 0 -2px 0 rgba(0, 0, 0, 0.12),
+        0 2px 6px rgba(0, 0, 0, 0.12);
 }
 
 .service-icon svg {
@@ -1048,13 +1075,21 @@ h1 {
 }
 
 @keyframes pulse {
-    0% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 60%, transparent); }
-    70% { box-shadow: 0 0 0 6px transparent; }
-    100% { box-shadow: 0 0 0 0 transparent; }
+    0% {
+        box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 60%, transparent);
+    }
+    70% {
+        box-shadow: 0 0 0 6px transparent;
+    }
+    100% {
+        box-shadow: 0 0 0 0 transparent;
+    }
 }
 
 @keyframes blink {
-    50% { opacity: 0.3; }
+    50% {
+        opacity: 0.3;
+    }
 }
 
 .service-error {
@@ -1146,7 +1181,9 @@ h1 {
     font-size: 13px;
     text-align: left;
     cursor: default;
-    transition: background 0.15s var(--ease), color 0.15s var(--ease);
+    transition:
+        background 0.15s var(--ease),
+        color 0.15s var(--ease);
 }
 
 .settings-nav-item:hover {
@@ -1254,7 +1291,9 @@ h1 {
     border: 1px solid var(--border);
     border-radius: 12px;
     background: var(--surface-2);
-    transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease);
+    transition:
+        border-color 0.15s var(--ease),
+        box-shadow 0.15s var(--ease);
 }
 
 .provider-card.open {
@@ -1915,11 +1954,16 @@ h1 {
 }
 
 @keyframes fade {
-    from { opacity: 0; }
+    from {
+        opacity: 0;
+    }
 }
 
 @keyframes pop {
-    from { opacity: 0; transform: scale(0.96) translateY(6px); }
+    from {
+        opacity: 0;
+        transform: scale(0.96) translateY(6px);
+    }
 }
 
 /* ---- Toasts -------------------------------------------------------------- */
@@ -1952,7 +1996,9 @@ h1 {
 .toast.leaving {
     opacity: 0;
     transform: translateY(6px);
-    transition: opacity 0.2s, transform 0.2s;
+    transition:
+        opacity 0.2s,
+        transform 0.2s;
 }
 
 .toast .dot {
@@ -1968,7 +2014,10 @@ h1 {
 }
 
 @keyframes toast-in {
-    from { opacity: 0; transform: translateY(10px) scale(0.98); }
+    from {
+        opacity: 0;
+        transform: translateY(10px) scale(0.98);
+    }
 }
 
 /* ---- Scrollbars ---------------------------------------------------------- */
@@ -2090,7 +2139,9 @@ h1 {
     width: 44px;
     height: 32px;
     border-radius: 10px;
-    transition: background 0.15s var(--ease), color 0.15s var(--ease);
+    transition:
+        background 0.15s var(--ease),
+        color 0.15s var(--ease);
 }
 
 .nav-item svg {
@@ -2846,7 +2897,9 @@ h1 {
 }
 
 @keyframes spin {
-    to { transform: rotate(360deg); }
+    to {
+        transform: rotate(360deg);
+    }
 }
 
 /* Side panel */
@@ -3005,7 +3058,9 @@ button.panel-row:hover {
     border: 1px solid var(--border-strong);
     border-radius: 14px;
     background: var(--surface-2);
-    transition: border-color 0.15s, box-shadow 0.15s;
+    transition:
+        border-color 0.15s,
+        box-shadow 0.15s;
 }
 
 .composer:focus-within {
@@ -3521,7 +3576,6 @@ a.panel-row {
     margin: 4px 6px;
     background: var(--border);
 }
-
 
 /* ---- Agent app section ------------------------------------------------------ */
 

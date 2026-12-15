@@ -41,10 +41,12 @@ const settingsIcons = {
     sections: {
         general: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>',
         agents: '<svg viewBox="0 0 24 24"><path d="M12 3v3"/><rect x="4" y="7" width="16" height="13" rx="4"/><circle cx="9.5" cy="13.5" r="1.2"/><circle cx="14.5" cy="13.5" r="1.2"/></svg>',
-        providers: '<svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9Z"/><path d="M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8Z"/></svg>',
+        providers:
+            '<svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9Z"/><path d="M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8Z"/></svg>',
         notifications: '<svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15Z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>',
         mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>',
-        storage: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
+        storage:
+            '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
     },
 };
 
@@ -165,7 +167,11 @@ function agentsSectionHtml(view) {
             defaultModelHtml(view),
         ) +
             rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts)) +
-            rowHtml('Permissions', escapeHtml(Settings.permissionHelp(preferences.permission_mode)), segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes)) +
+            rowHtml(
+                'Permissions',
+                escapeHtml(Settings.permissionHelp(preferences.permission_mode)),
+                segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes),
+            ) +
             rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents)) +
             webSearchRowsHtml(view) +
             `<div class="settings-row settings-row-stack">
@@ -274,15 +280,21 @@ function mailSectionHtml() {
 function storageSectionHtml(view) {
     return sectionHtml(
         'Storage',
-        rowHtml('Worktrees', `<span class="mono">${escapeHtml(view.worktree_root)}</span>`, `<button class="button" data-reveal="worktrees">${settingsIcons.folder} Show</button>`) +
-            rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`),
+        rowHtml(
+            'Worktrees',
+            `<span class="mono">${escapeHtml(view.worktree_root)}</span>`,
+            `<button class="button" data-reveal="worktrees">${settingsIcons.folder} Show</button>`,
+        ) + rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`),
     );
 }
 
 // ---- AI providers -----------------------------------------------------------------
 
 function providerBadgeHtml(kind) {
-    const letters = kind.name.replace(/[^A-Za-z ]/g, '').split(' ').filter(Boolean);
+    const letters = kind.name
+        .replace(/[^A-Za-z ]/g, '')
+        .split(' ')
+        .filter(Boolean);
     const text = (letters.length > 1 && kind.id !== 'google' ? letters[0][0] + letters[1][0] : kind.name.slice(0, 2)).toUpperCase();
     return `<span class="provider-badge" style="background:${providerColors[kind.id] ?? 'var(--accent)'}">${escapeHtml(text.slice(0, 2))}</span>`;
 }
@@ -378,11 +390,15 @@ function providerBodyHtml(provider, kind) {
         <div class="provider-body ${settingsState.entering.provider === provider.id ? 'entering' : ''}">
             ${rowHtml('Name', '', `<input type="text" class="input input-wide" data-provider-field="name" data-id="${id}" value="${escapeHtml(provider.name)}" spellcheck="false" maxlength="60">`)}
             ${keyRow}
-            ${kind.builtin ? '' : rowHtml(
-                'Base URL',
-                kind.needs_base_url ? 'Required. Where the provider’s API lives.' : `Leave empty for <span class="mono">${escapeHtml(kind.default_base_url)}</span>.`,
-                `<input type="text" class="input input-wide mono" data-provider-field="base_url" data-id="${id}" value="${escapeHtml(provider.base_url)}" placeholder="${escapeHtml(kind.default_base_url || 'https://')}" spellcheck="false">`,
-            )}
+            ${
+                kind.builtin
+                    ? ''
+                    : rowHtml(
+                          'Base URL',
+                          kind.needs_base_url ? 'Required. Where the provider’s API lives.' : `Leave empty for <span class="mono">${escapeHtml(kind.default_base_url)}</span>.`,
+                          `<input type="text" class="input input-wide mono" data-provider-field="base_url" data-id="${id}" value="${escapeHtml(provider.base_url)}" placeholder="${escapeHtml(kind.default_base_url || 'https://')}" spellcheck="false">`,
+                      )
+            }
             ${rowHtml('Agents', escapeHtml(agentsHelp), Settings.agentsCanUse(kind) ? `<span class="status-text ok"><span class="dot"></span>Supported</span>` : `<span class="status-text off"><span class="dot"></span>Not supported</span>`)}
             <div class="settings-row settings-row-stack">
                 ${modelsHeaderHtml(provider, kind)}
@@ -409,10 +425,10 @@ function modelsHeaderHtml(provider, kind) {
     const source = kind.builtin
         ? 'Claude Code’s model aliases, which always point at the latest models. Add a full model id to pin a version.'
         : provider.refreshed_at
-        ? `Listed by the provider. Last refreshed: ${escapeHtml(relativeTime(provider.refreshed_at))}.`
-        : Settings.needsKey(kind)
-          ? 'Vixen’s built-in list. Refresh to load every model and version your key can use.'
-          : 'Refresh to list the models this server has.';
+          ? `Listed by the provider. Last refreshed: ${escapeHtml(relativeTime(provider.refreshed_at))}.`
+          : Settings.needsKey(kind)
+            ? 'Vixen’s built-in list. Refresh to load every model and version your key can use.'
+            : 'Refresh to list the models this server has.';
     return `
         <div class="models-head">
             <div class="settings-text">
@@ -435,7 +451,10 @@ function modelsHeaderHtml(provider, kind) {
 
 function modelRowHtml(provider, model, extra = '') {
     const on = provider.models.includes(model.id);
-    const label = model.name && model.name !== model.id ? `<span class="model-name">${escapeHtml(model.name)}</span><span class="mono model-id">${escapeHtml(model.id)}</span>` : `<span class="mono model-name">${escapeHtml(model.id)}</span>`;
+    const label =
+        model.name && model.name !== model.id
+            ? `<span class="model-name">${escapeHtml(model.name)}</span><span class="mono model-id">${escapeHtml(model.id)}</span>`
+            : `<span class="mono model-name">${escapeHtml(model.id)}</span>`;
     return `
         <label class="model-row ${extra}">
             <input type="checkbox" data-model-id="${escapeHtml(model.id)}" data-provider-id="${escapeHtml(provider.id)}" ${on ? 'checked' : ''}>
@@ -563,7 +582,11 @@ function showSection(id) {
 
 /** Tell the Agents view that the models it can offer may have changed. */
 function announceProviders() {
-    window.dispatchEvent(new CustomEvent('vixen:providers-changed', { detail: { providers: settingsState.view.providers, kinds: settingsState.view.provider_kinds, preferences: settingsState.view.preferences } }));
+    window.dispatchEvent(
+        new CustomEvent('vixen:providers-changed', {
+            detail: { providers: settingsState.view.providers, kinds: settingsState.view.provider_kinds, preferences: settingsState.view.preferences },
+        }),
+    );
 }
 
 // ---- Saving -----------------------------------------------------------------------

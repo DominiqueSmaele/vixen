@@ -51,7 +51,8 @@ const agentIcons = {
     bot: '<svg viewBox="0 0 24 24"><path d="M12 3v3M8.5 4.5 10 7M15.5 4.5 14 7"/><rect x="4" y="8" width="16" height="12" rx="4"/><circle cx="9.5" cy="14" r="1.2"/><circle cx="14.5" cy="14" r="1.2"/></svg>',
     branch: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-11.5 7.5"/></svg>',
     send: '<svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
-    pullRequest: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17V9a3 3 0 0 0-3-3h-4M13 3l-3 3 3 3"/></svg>',
+    pullRequest:
+        '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17V9a3 3 0 0 0-3-3h-4M13 3l-3 3 3 3"/></svg>',
     merge: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M6 7c0 4 4 5 10 5"/></svg>',
     trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
     editor: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4"/></svg>',
@@ -84,7 +85,8 @@ const agentIcons = {
         Edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16Z"/><path d="m13 7 4 4"/></svg>',
         Write: '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5M12 12v6M9 15h6"/></svg>',
         Grep: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
-        default: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>',
+        default:
+            '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>',
     },
 };
 agentIcons.tools.MultiEdit = agentIcons.tools.Edit;
@@ -464,7 +466,7 @@ async function openDevLogs(agent) {
         title: `${agent.title} · app`,
         subtitle: view.command ? `$ ${view.command}` : 'No dev command: set one in the project settings',
         lines: view.logs,
-        empty: 'The app isn\'t running. Press Preview to start it.',
+        empty: "The app isn't running. Press Preview to start it.",
     });
 }
 
@@ -491,7 +493,7 @@ async function editProjectSettings(projectId) {
                 <label class="field">
                     <span class="field-label">Setup script</span>
                     <textarea class="input mono" id="ps-script" rows="4" spellcheck="false" placeholder="composer install&#10;php artisan migrate --seed">${escapeHtml(settings.setup_script)}</textarea>
-                    <span class="field-help">Runs with bash in each new worktree before the agent starts. <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> are set. ${repoScript ? 'The repository\'s <code>.vixen/setup.sh</code> runs after it.' : 'A <code>.vixen/setup.sh</code> in the repository runs too.'}</span>
+                    <span class="field-help">Runs with bash in each new worktree before the agent starts. <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> are set. ${repoScript ? "The repository's <code>.vixen/setup.sh</code> runs after it." : 'A <code>.vixen/setup.sh</code> in the repository runs too.'}</span>
                 </label>
                 <label class="field">
                     <span class="field-label">Dev command</span>
@@ -510,10 +512,20 @@ async function editProjectSettings(projectId) {
         ],
     });
     if (!result) return;
-    const list = (id) => $(id).value.split('\n').map((line) => line.trim()).filter(Boolean);
+    const list = (id) =>
+        $(id)
+            .value.split('\n')
+            .map((line) => line.trim())
+            .filter(Boolean);
     const saved = await call('save_project_settings', {
         projectId,
-        settings: { copy_files: list('#ps-files'), copy_folders: list('#ps-folders'), setup_script: $('#ps-script').value, dev_command: $('#ps-dev').value.trim(), own_database: $('#ps-db').checked },
+        settings: {
+            copy_files: list('#ps-files'),
+            copy_folders: list('#ps-folders'),
+            setup_script: $('#ps-script').value,
+            dev_command: $('#ps-dev').value.trim(),
+            own_database: $('#ps-db').checked,
+        },
     });
     agentState.projects = Agents.upsertById(agentState.projects, saved);
     toast('Saved. New agents use these settings.');
@@ -536,8 +548,8 @@ function agentModelLabel(agent) {
 
 /** The model for the next agent, or for the open agent from its next message. */
 function modelPickerHtml(agent) {
-    const value = agent ? (agent.choice ? ModelChoices.choiceValue(agent.choice) : agentState.defaultModel) : agentState.modelChoice ?? agentState.defaultModel;
-    const label = agent ? agentModelLabel(agent) : ModelChoices.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default';
+    const value = agent ? (agent.choice ? ModelChoices.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
+    const label = agent ? agentModelLabel(agent) : (ModelChoices.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default');
     // An agent's conversation can only go on in the runtime it started in.
     const groups = agent ? ModelChoices.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
     return choiceMenuHtml({
@@ -586,7 +598,7 @@ function permissionLabel(value) {
 
 /** What the next agent, or the open agent from its next message, may do without asking. */
 function permissionPickerHtml(agent) {
-    const value = agent ? agent.permission_mode ?? agentState.defaultPermission : agentState.permissionChoice ?? agentState.defaultPermission;
+    const value = agent ? (agent.permission_mode ?? agentState.defaultPermission) : (agentState.permissionChoice ?? agentState.defaultPermission);
     return choiceMenuHtml({
         toggle: 'agent-permission-menu',
         option: 'agent-permission',
@@ -627,7 +639,7 @@ function effortLabel(value) {
 
 /** Effort for the next agent, or for the open agent from its next message. */
 function effortPickerHtml(agent) {
-    const value = agent ? agent.effort ?? agentState.defaultEffort : agentState.effortChoice ?? agentState.defaultEffort;
+    const value = agent ? (agent.effort ?? agentState.defaultEffort) : (agentState.effortChoice ?? agentState.defaultEffort);
     return choiceMenuHtml({
         toggle: 'agent-effort-menu',
         option: 'agent-effort',
@@ -1266,7 +1278,10 @@ function handleAction(action, agent) {
             if (agent) reviewAgent(agent).catch(() => {});
             break;
         case 'send-review':
-            if (agent) call('send_review', { id: agent.id }).then(() => selectAgent(agent.parent_id)).catch(() => {});
+            if (agent)
+                call('send_review', { id: agent.id })
+                    .then(() => selectAgent(agent.parent_id))
+                    .catch(() => {});
             break;
         case 'toggle-panel':
             agentState.panelOpen = !agentState.panelOpen;
@@ -1466,7 +1481,13 @@ async function listenToAgents() {
         const finished = previous && isBusy(previous) && !isBusy(payload);
         // The first reply settles which models can continue the conversation.
         if (previous?.runtime !== payload.runtime) renderPickers();
-        if (!previous || previous.status !== payload.status || previous.running !== payload.running || previous.base_commit !== payload.base_commit || previous.dev_server !== payload.dev_server) {
+        if (
+            !previous ||
+            previous.status !== payload.status ||
+            previous.running !== payload.running ||
+            previous.base_commit !== payload.base_commit ||
+            previous.dev_server !== payload.dev_server
+        ) {
             renderStatusLine();
             renderSidePanel();
             renderTranscript();
@@ -1551,8 +1572,18 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
         { label: 'Stop', hidden: !busy, run: () => call('stop_agent', { id: agent.id }) },
         { label: 'Review Changes', hidden: agent.role === 'reviewer', disabled: !finish, run: () => reviewAgent(agent).catch(() => {}) },
         { label: 'Send Review to Agent', hidden: agent.role !== 'reviewer', disabled: !finish, run: () => call('send_review', { id: agent.id }).catch(() => {}) },
-        { label: agent.role === 'worker' ? 'Commit & Merge into Lead…' : 'Commit, Merge & Push…', hidden: agent.role === 'reviewer', disabled: !finish, run: () => withAgent(agent.id, mergeAgent) },
-        { label: agent.pull_request ? 'Commit & Push to Pull Request…' : 'Commit, Push & Open Pull Request…', hidden: agent.role === 'reviewer' || agent.role === 'worker', disabled: !finish, run: () => withAgent(agent.id, openPullRequest) },
+        {
+            label: agent.role === 'worker' ? 'Commit & Merge into Lead…' : 'Commit, Merge & Push…',
+            hidden: agent.role === 'reviewer',
+            disabled: !finish,
+            run: () => withAgent(agent.id, mergeAgent),
+        },
+        {
+            label: agent.pull_request ? 'Commit & Push to Pull Request…' : 'Commit, Push & Open Pull Request…',
+            hidden: agent.role === 'reviewer' || agent.role === 'worker',
+            disabled: !finish,
+            run: () => withAgent(agent.id, openPullRequest),
+        },
         ContextMenu.SEPARATOR,
         { label: 'Discard…', danger: true, run: () => withAgent(agent.id, discardAgent) },
     ];

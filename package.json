@@ -3,8 +3,8 @@
     "scripts": {
         "test": "node --test ui/tests/*.test.js && cd src-tauri && cargo nextest run",
         "test:claude": "cd src-tauri && cargo nextest run --run-ignored only --no-capture real_claude",
-        "fmt": "cd src-tauri && cargo fmt",
-        "lint": "typos && biome lint && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",
+        "fmt": "biome format --write && cd src-tauri && cargo fmt",
+        "lint": "typos && biome check && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",
         "check": "npm run lint && npm test"
     },
     "devDependencies": {

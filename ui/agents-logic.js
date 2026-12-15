@@ -7,8 +7,7 @@
         root.AgentsLogic = api;
     }
 })(typeof self !== 'undefined' ? self : this, () => {
-    const escapeHtml = (value) =>
-        String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+    const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
     // ---- Markdown -------------------------------------------------------------
 
@@ -31,7 +30,12 @@
     }
 
     function tableCells(line) {
-        return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
+        return line
+            .trim()
+            .replace(/^\|/, '')
+            .replace(/\|$/, '')
+            .split('|')
+            .map((cell) => cell.trim());
     }
 
     function renderBlocks(text) {
@@ -187,10 +191,11 @@
     }
 
     function diffTotals(files) {
-        return files.reduce(
-            (totals, file) => ({ files: totals.files + 1, additions: totals.additions + file.additions, deletions: totals.deletions + file.deletions }),
-            { files: 0, additions: 0, deletions: 0 },
-        );
+        return files.reduce((totals, file) => ({ files: totals.files + 1, additions: totals.additions + file.additions, deletions: totals.deletions + file.deletions }), {
+            files: 0,
+            additions: 0,
+            deletions: 0,
+        });
     }
 
     /** Agents can merge once they've stopped working and have a worktree. */
@@ -271,7 +276,11 @@
             else if (members.some((agent) => agent.unseen)) sections.ready.push(family);
             else sections.settled.push(family);
         }
-        const latest = (family) => [family.agent, ...family.children].map((agent) => agent.updated_at).sort().at(-1);
+        const latest = (family) =>
+            [family.agent, ...family.children]
+                .map((agent) => agent.updated_at)
+                .sort()
+                .at(-1);
         Object.values(sections).forEach((list) => list.sort((a, b) => latest(b).localeCompare(latest(a))));
         // Queued tasks start oldest first: list them in that order.
         sections.queued.sort((a, b) => a.agent.created_at.localeCompare(b.agent.created_at));
@@ -317,7 +326,10 @@
 
     /** Agents whose title, branch or project name contains every word of the query. */
     function filterAgents(agents, projects, query) {
-        const words = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+        const words = String(query ?? '')
+            .toLowerCase()
+            .split(/\s+/)
+            .filter(Boolean);
         if (words.length === 0) return agents;
         return agents.filter((agent) => {
             const project = projects.find((candidate) => candidate.id === agent.project_id)?.name ?? '';
@@ -330,7 +342,9 @@
 
     /** A small coloured square with two letters, stable per project name. */
     function projectBadge(name) {
-        const words = String(name ?? '').split(/[\s._-]+/).filter(Boolean);
+        const words = String(name ?? '')
+            .split(/[\s._-]+/)
+            .filter(Boolean);
         const letters = words.length > 1 ? words[0][0] + words[1][0] : (words[0] ?? '?').slice(0, 2);
         let hash = 0;
         for (const char of String(name ?? '')) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;

@@ -113,7 +113,10 @@ test('groups agents under their project, oldest first', () => {
         { id: '3', project_id: 'b', created_at: '2026-12-15T11:00:00+01:00' },
     ];
     const groups = logic.groupAgents(projects, agents);
-    assert.deepEqual(groups.map((group) => group.agents.map((agent) => agent.id)), [['1', '2'], ['3']]);
+    assert.deepEqual(
+        groups.map((group) => group.agents.map((agent) => agent.id)),
+        [['1', '2'], ['3']],
+    );
 });
 
 test('totals a diff', () => {
@@ -143,7 +146,10 @@ test('applies transcript entries by index without mutating', () => {
 test('upserts items by id', () => {
     const list = [{ id: 'a', n: 1 }];
     assert.deepEqual(logic.upsertById(list, { id: 'a', n: 2 }), [{ id: 'a', n: 2 }]);
-    assert.deepEqual(logic.upsertById(list, { id: 'b', n: 3 }), [{ id: 'a', n: 1 }, { id: 'b', n: 3 }]);
+    assert.deepEqual(logic.upsertById(list, { id: 'b', n: 3 }), [
+        { id: 'a', n: 1 },
+        { id: 'b', n: 3 },
+    ]);
 });
 
 test('describes tool input: a command as is, anything else as json', () => {
@@ -193,7 +199,10 @@ test('sorts agents into sidebar sections, newest first', () => {
 });
 
 test('filters agents on title, branch and project with every word', () => {
-    const projects = [{ id: 'p1', name: 'allinmotion' }, { id: 'p2', name: 'vixen' }];
+    const projects = [
+        { id: 'p1', name: 'allinmotion' },
+        { id: 'p2', name: 'vixen' },
+    ];
     const agents = [
         { id: '1', project_id: 'p1', title: 'Fix mail filter', branch: 'vixen/fix-mail-filter' },
         { id: '2', project_id: 'p2', title: 'Dark mode', branch: 'vixen/dark-mode' },
@@ -224,10 +233,23 @@ test('agents started by another agent are listed under it, in its most urgent se
         { id: 'orphan', role: 'reviewer', parent_id: 'gone', status: 'working', unseen: false, created_at: at(5), updated_at: at(5) },
     ];
     const sections = logic.sectionFamilies(agents);
-    assert.deepEqual(sections.attention.map((family) => family.agent.id), ['lead']);
-    assert.deepEqual(sections.attention[0].children.map((agent) => agent.id), ['w1', 'w2'], 'oldest first');
-    assert.deepEqual(sections.working.map((family) => family.agent.id), ['orphan']);
-    assert.deepEqual(sections.settled.map((family) => family.agent.id), ['solo']);
+    assert.deepEqual(
+        sections.attention.map((family) => family.agent.id),
+        ['lead'],
+    );
+    assert.deepEqual(
+        sections.attention[0].children.map((agent) => agent.id),
+        ['w1', 'w2'],
+        'oldest first',
+    );
+    assert.deepEqual(
+        sections.working.map((family) => family.agent.id),
+        ['orphan'],
+    );
+    assert.deepEqual(
+        sections.settled.map((family) => family.agent.id),
+        ['solo'],
+    );
     assert.equal(logic.roleLabel(agents[0]), 'Lead');
     assert.equal(logic.roleLabel(agents[3]), '');
 });
@@ -242,7 +264,10 @@ test('agents changing the same files are warned about, reviewers aside', () => {
         { id: 'd', project_id: 'q', worktree: '/w/d', changed_files: ['src/app.js'] },
     ];
     const found = logic.overlaps(agent, agents);
-    assert.deepEqual(found.map((overlap) => [overlap.agent.id, overlap.files]), [['b', ['src/app.js']]]);
+    assert.deepEqual(
+        found.map((overlap) => [overlap.agent.id, overlap.files]),
+        [['b', ['src/app.js']]],
+    );
     assert.deepEqual(logic.baseClashes(agent), ['README.md']);
     assert.equal(logic.fileList(['a/b/one.rs', 'two.rs', 'three.rs', 'four.rs', 'five.rs']), 'one.rs, two.rs, three.rs and 2 more');
 });
@@ -255,6 +280,12 @@ test('queued tasks get a section of their own, oldest first, and only open tasks
         { id: 'child', parent_id: 'w', role: 'worker', status: 'idle', created_at: '2026-12-15T10:03', updated_at: '2026-12-15T10:03', project_id: 'p' },
         { id: 'elsewhere', status: 'idle', created_at: '2026-12-15T10:04', updated_at: '2026-12-15T10:04', project_id: 'other' },
     ];
-    assert.deepEqual(logic.sectionFamilies(agents).queued.map((family) => family.agent.id), ['q1', 'q2']);
-    assert.deepEqual(logic.followable(agents, 'p').map((agent) => agent.id), ['q2', 'q1', 'w']);
+    assert.deepEqual(
+        logic.sectionFamilies(agents).queued.map((family) => family.agent.id),
+        ['q1', 'q2'],
+    );
+    assert.deepEqual(
+        logic.followable(agents, 'p').map((agent) => agent.id),
+        ['q2', 'q1', 'w'],
+    );
 });

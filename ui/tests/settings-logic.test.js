@@ -45,8 +45,14 @@ test('ports must be whole numbers between 1024 and 65535', () => {
 });
 
 test('the option lists match what the backend accepts', () => {
-    assert.deepEqual(logic.appearances.map((o) => o.value), ['system', 'light', 'dark']);
-    assert.deepEqual(logic.permissionModes.map((o) => o.value), ['auto', 'acceptEdits', 'default']);
+    assert.deepEqual(
+        logic.appearances.map((o) => o.value),
+        ['system', 'light', 'dark'],
+    );
+    assert.deepEqual(
+        logic.permissionModes.map((o) => o.value),
+        ['auto', 'acceptEdits', 'default'],
+    );
 });
 
 test('an unknown settings section falls back to the first one', () => {
@@ -70,7 +76,7 @@ test('dated snapshots and tags belong to their model', () => {
         'deepseek/deepseek-r1:free': 'deepseek/deepseek-r1',
         'gpt-5': 'gpt-5',
         'ft:gpt-4o-mini:acme:custom:abc123': 'ft:gpt-4o-mini:acme:custom:abc123',
-        'o3': 'o3',
+        o3: 'o3',
         'llama-3.1-8b-instant': 'llama-3.1-8b-instant',
     };
     for (const [id, base] of Object.entries(cases)) assert.equal(logic.baseModelId(id), base, id);
@@ -83,9 +89,15 @@ test('models are grouped with the alias first and newer versions next', () => {
         { id: 'gpt-4o', name: 'GPT-4o' },
         { id: 'gpt-4o-2024-08-06', name: '' },
     ]);
-    assert.deepEqual(groups.map((group) => group.base), ['gpt-4o', 'o3']);
+    assert.deepEqual(
+        groups.map((group) => group.base),
+        ['gpt-4o', 'o3'],
+    );
     assert.equal(groups[0].label, 'GPT-4o');
-    assert.deepEqual(groups[0].versions.map((model) => model.id), ['gpt-4o', 'gpt-4o-2024-08-06', 'gpt-4o-2024-05-13']);
+    assert.deepEqual(
+        groups[0].versions.map((model) => model.id),
+        ['gpt-4o', 'gpt-4o-2024-08-06', 'gpt-4o-2024-05-13'],
+    );
 });
 
 test('model search matches every word in the id or name', () => {
@@ -95,8 +107,14 @@ test('model search matches every word in the id or name', () => {
         { id: 'anthropic/claude-sonnet-4.5', name: 'Anthropic: Claude Sonnet 4.5' },
     ];
     assert.equal(logic.filterModels(models, '').length, 3);
-    assert.deepEqual(logic.filterModels(models, 'gpt mini').map((m) => m.id), ['gpt-5-mini']);
-    assert.deepEqual(logic.filterModels(models, 'SONNET').map((m) => m.id), ['anthropic/claude-sonnet-4.5']);
+    assert.deepEqual(
+        logic.filterModels(models, 'gpt mini').map((m) => m.id),
+        ['gpt-5-mini'],
+    );
+    assert.deepEqual(
+        logic.filterModels(models, 'SONNET').map((m) => m.id),
+        ['anthropic/claude-sonnet-4.5'],
+    );
 });
 
 test('a group switches all its versions together and shows when only some are on', () => {
@@ -112,8 +130,14 @@ test('a group switches all its versions together and shows when only some are on
 });
 
 test('the web search row says what agents can do with the chosen service', () => {
-    const services = [{ id: 'brave', name: 'Brave Search', key_hint: '' }, { id: 'tavily', name: 'Tavily', key_hint: 'abcd' }];
-    assert.deepEqual(logic.webSearchOptions(services).map((option) => option.value), ['', 'brave', 'tavily']);
+    const services = [
+        { id: 'brave', name: 'Brave Search', key_hint: '' },
+        { id: 'tavily', name: 'Tavily', key_hint: 'abcd' },
+    ];
+    assert.deepEqual(
+        logic.webSearchOptions(services).map((option) => option.value),
+        ['', 'brave', 'tavily'],
+    );
     assert.match(logic.webSearchHelp('', services), /read web pages/);
     assert.match(logic.webSearchHelp('brave', services), /Paste your Brave Search key/);
     assert.match(logic.webSearchHelp('tavily', services), /search with Tavily/);
@@ -137,7 +161,18 @@ test('a provider card says whether it is off, missing a key, or how many models 
 
 test('agents can choose Claude Code first, then every usable provider', () => {
     const providers = [
-        provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '', models: ['opus', 'sonnet', 'haiku'], available: [{ id: 'opus', name: 'Opus' }, { id: 'sonnet', name: 'Sonnet' }, { id: 'haiku', name: 'Haiku' }] }),
+        provider({
+            id: 'claude_code',
+            kind: 'claude_code',
+            name: 'Claude Code',
+            key_hint: '',
+            models: ['opus', 'sonnet', 'haiku'],
+            available: [
+                { id: 'opus', name: 'Opus' },
+                { id: 'sonnet', name: 'Sonnet' },
+                { id: 'haiku', name: 'Haiku' },
+            ],
+        }),
         provider({ id: 'or', models: ['openai/gpt-5'], available: [{ id: 'openai/gpt-5', name: 'OpenAI: GPT-5' }] }),
         provider({ id: 'nokey', key_hint: '', models: ['x'], available: [{ id: 'x' }] }),
         provider({ id: 'oa', kind: 'openai', name: 'OpenAI', models: ['gpt-5'], available: [{ id: 'gpt-5' }] }),
@@ -146,8 +181,14 @@ test('agents can choose Claude Code first, then every usable provider', () => {
         provider({ id: 'empty', models: [] }),
     ];
     const groups = logic.modelChoices(providers, kinds);
-    assert.deepEqual(groups.map((group) => group.provider), ['claude_code', 'or', 'oa', 'local']);
-    assert.deepEqual(groups[0].options.map((option) => option.value), ['claude_code|', 'claude_code|opus', 'claude_code|sonnet', 'claude_code|haiku']);
+    assert.deepEqual(
+        groups.map((group) => group.provider),
+        ['claude_code', 'or', 'oa', 'local'],
+    );
+    assert.deepEqual(
+        groups[0].options.map((option) => option.value),
+        ['claude_code|', 'claude_code|opus', 'claude_code|sonnet', 'claude_code|haiku'],
+    );
     assert.equal(groups[1].options[0].value, 'or|openai/gpt-5');
 
     assert.equal(logic.choiceLabel('or|openai/gpt-5', groups), 'OpenAI: GPT-5 · OpenRouter');
@@ -161,7 +202,11 @@ test('agents can choose Claude Code first, then every usable provider', () => {
 });
 
 test('an agent only offers the models that can continue its conversation', () => {
-    const groups = [{ provider: 'claude_code', options: [] }, { provider: 'or', options: [] }, { provider: 'local', options: [] }];
+    const groups = [
+        { provider: 'claude_code', options: [] },
+        { provider: 'or', options: [] },
+        { provider: 'local', options: [] },
+    ];
     const providers = (runtime) => logic.choicesForRuntime(groups, runtime).map((group) => group.provider);
     assert.deepEqual(providers('claude_code'), ['claude_code']);
     assert.deepEqual(providers('engine'), ['or', 'local']);
@@ -169,13 +214,20 @@ test('an agent only offers the models that can continue its conversation', () =>
 });
 
 test('choices survive a round trip, including model ids with separators of their own', () => {
-    for (const choice of [{ provider: 'claude_code', model: '' }, { provider: 'or', model: 'openai/gpt-5' }, { provider: 'x', model: 'a|b' }]) {
+    for (const choice of [
+        { provider: 'claude_code', model: '' },
+        { provider: 'or', model: 'openai/gpt-5' },
+        { provider: 'x', model: 'a|b' },
+    ]) {
         assert.deepEqual(logic.parseChoice(logic.choiceValue(choice)), choice);
     }
 });
 
 test('every effort level explains itself and matches the backend', () => {
-    assert.deepEqual(logic.efforts.map((effort) => effort.value), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.deepEqual(
+        logic.efforts.map((effort) => effort.value),
+        ['', 'low', 'medium', 'high', 'xhigh', 'max'],
+    );
     for (const effort of logic.efforts) assert.ok(logic.effortHelp(effort.value).length > 30, effort.value);
 });
 
@@ -198,7 +250,13 @@ test('usage meters show each window, warn near the limit and restart after a res
         },
         now,
     );
-    assert.deepEqual(meters.map((meter) => [meter.label, meter.percent, meter.tone]), [['Session', 27, 'ok'], ['Week', 80, 'warning']]);
+    assert.deepEqual(
+        meters.map((meter) => [meter.label, meter.percent, meter.tone]),
+        [
+            ['Session', 27, 'ok'],
+            ['Week', 80, 'warning'],
+        ],
+    );
     assert.equal(meters[0].resetText, 'Resets in 2 h');
 
     const [limited] = logic.usageMeters({ session: { utilization: 1, resets_at: now + 60, status: 'rejected' } }, now);
@@ -221,14 +279,20 @@ const menu = require('../context-menu.js');
 test('right-click menus drop hidden items and stray separators', () => {
     const item = (label, extra = {}) => ({ label, run() {}, ...extra });
     const tidied = menu.tidy(['-', item('Open'), '-', '-', item('Hidden', { hidden: true }), '-', item('Copy'), '-']);
-    assert.deepEqual(tidied.map((entry) => (entry === '-' ? '-' : entry.label)), ['Open', '-', 'Copy']);
+    assert.deepEqual(
+        tidied.map((entry) => (entry === '-' ? '-' : entry.label)),
+        ['Open', '-', 'Copy'],
+    );
     assert.deepEqual(menu.tidy([item('Gone', { hidden: true }), '-']), []);
 });
 
 test('right-click sections are joined with one separator between them', () => {
     const item = (label) => ({ label, run() {} });
     const joined = menu.join([[item('Copy')], [], [item('Open'), '-'], [item('Delete')]]);
-    assert.deepEqual(joined.map((entry) => (entry === '-' ? '-' : entry.label)), ['Copy', '-', 'Open', '-', 'Delete']);
+    assert.deepEqual(
+        joined.map((entry) => (entry === '-' ? '-' : entry.label)),
+        ['Copy', '-', 'Open', '-', 'Delete'],
+    );
 });
 
 test('a right-click menu opens away from the window edges', () => {

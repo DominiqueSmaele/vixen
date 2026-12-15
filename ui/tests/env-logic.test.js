@@ -14,7 +14,7 @@ test('mail lines point every stack at the catcher', () => {
     assert.deepEqual(env.mailLines('cobol', 2525), env.mailLines('laravel', 2525), 'an unknown stack falls back to the first');
 });
 
-test('database lines use each stack\'s own format', () => {
+test("database lines use each stack's own format", () => {
     assert.equal(value(env.serviceLines('laravel', 'postgres', 5432), 'DB_CONNECTION'), 'pgsql');
     assert.equal(value(env.serviceLines('rails', 'mysql', 3306), 'DATABASE_URL'), 'mysql2://root@127.0.0.1:3306/app_development');
     assert.equal(value(env.serviceLines('django', 'postgres', 5433), 'DB_ENGINE'), 'django.db.backends.postgresql');
