@@ -1,12 +1,14 @@
 //! End-to-end tests for the agent manager against a real git repository and a
-//! fake `claude` that speaks the same stream-json protocol.
+//! fake `claude` that speaks the same stream-json protocol, or a mock provider API for the engine.
 
 use super::git::tests::TestRepo;
 use super::*;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 echo "$@" >> "$FAKE_CLAUDE_LOG"
+echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset}" >> "$FAKE_CLAUDE_LOG"
 echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
 while IFS= read -r line; do
   echo "$line" >> "$FAKE_CLAUDE_LOG.stdin"
@@ -34,6 +36,10 @@ while IFS= read -r line; do
     *please-crash*)
       echo "something broke" >&2
       exit 3
+      ;;
+    *usage-report*)
+      echo '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.4,"resetsAt":1797339600,"status":"allowed"}}},"session_id":"sess-1"}'
+      echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
       ;;
     *)
       echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Got it"}]},"parent_tool_use_id":null}'
@@ -209,6 +215,8 @@ async fn starts_claude_with_the_chosen_model_permission_mode_and_instructions() 
         model: Some("haiku".into()),
         permission_mode: "acceptEdits".into(),
         instructions: "Always run Pint before finishing.".into(),
+        effort: Some("xhigh".into()),
+        ..AgentOptions::default()
     });
     let created = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap();
     fixture.wait_for(&created.agent.id, AgentStatus::Idle).await;
@@ -218,6 +226,392 @@ async fn starts_claude_with_the_chosen_model_permission_mode_and_instructions() 
     assert!(log.contains("--permission-mode acceptEdits"), "{log}");
     assert!(!log.contains("--permission-mode auto"), "{log}");
     assert!(log.contains("Always run Pint before finishing."), "{log}");
+    assert!(log.contains("--effort xhigh"), "{log}");
+}
+
+/// A stand-in for a provider's API: answers each request with the next canned reply and
+/// remembers what it was sent.
+struct MockApi {
+    url: String,
+    requests: Arc<Mutex<Vec<(Vec<(String, String)>, Value)>>>,
+}
+
+impl MockApi {
+    async fn start(replies: Vec<(u16, Value)>) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
+        let log = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (log, replies) = (log.clone(), replies.clone());
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    let mut buffer = [0u8; 16384];
+                    let (head, body) = loop {
+                        let read = socket.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        data.extend_from_slice(&buffer[..read]);
+                        let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") else { continue };
+                        let head = String::from_utf8_lossy(&data[..end]).to_string();
+                        let length = head.lines().find_map(|line| line.to_lowercase().strip_prefix("content-length:").and_then(|value| value.trim().parse::<usize>().ok())).unwrap_or(0);
+                        while data.len() < end + 4 + length {
+                            let read = socket.read(&mut buffer).await.unwrap_or(0);
+                            if read == 0 {
+                                break;
+                            }
+                            data.extend_from_slice(&buffer[..read]);
+                        }
+                        break (head, data[end + 4..].to_vec());
+                    };
+                    let headers = head.lines().skip(1).filter_map(|line| line.split_once(':')).map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_string())).collect();
+                    log.lock().unwrap().push((headers, serde_json::from_slice(&body).unwrap_or(Value::Null)));
+                    let (status, reply) = replies.lock().unwrap().pop_front().unwrap_or((200, text_reply("(no more replies)")));
+                    let reply = reply.to_string();
+                    let response = format!("HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Self { url, requests }
+    }
+
+    fn request(&self, index: usize) -> Value {
+        self.requests.lock().unwrap().get(index).map(|(_, body)| body.clone()).unwrap_or(Value::Null)
+    }
+
+    fn header(&self, index: usize, name: &str) -> Option<String> {
+        self.requests.lock().unwrap().get(index)?.0.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
+    }
+
+    fn count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    /// Agent options with this API as the provider "test".
+    fn options(&self) -> AgentOptions {
+        let endpoint = Endpoint {
+            api: crate::providers::Api::OpenAi,
+            kind: "custom_openai",
+            name: "Test AI".into(),
+            url: format!("{}/v1/chat/completions", self.url),
+            headers: vec![("Authorization".into(), "Bearer sk-test".into())],
+        };
+        AgentOptions { endpoints: HashMap::from([("test".to_string(), endpoint)]), ..AgentOptions::default() }
+    }
+}
+
+fn text_reply(text: &str) -> Value {
+    json!({ "choices": [{ "message": { "role": "assistant", "content": text }, "finish_reason": "stop" }] })
+}
+
+fn tool_reply(text: &str, name: &str, input: Value) -> Value {
+    json!({ "choices": [{ "message": { "role": "assistant", "content": text, "tool_calls": [
+        { "id": "call_1", "type": "function", "function": { "name": name, "arguments": input.to_string() } }
+    ] }, "finish_reason": "tool_calls" }] })
+}
+
+fn on_test(model: &str) -> Option<ModelChoice> {
+    Some(ModelChoice { provider: "test".into(), model: model.into() })
+}
+
+fn entry_texts(entries: &[Entry]) -> String {
+    format!("{entries:?}")
+}
+
+#[tokio::test]
+async fn runs_an_agent_on_a_providers_api_with_vixens_tools() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("Writing the file.", "Write", json!({ "file_path": "made.txt", "content": "hello\n" }))),
+        (200, text_reply("Created made.txt.")),
+        (200, text_reply("It says hello.")),
+    ])
+    .await;
+    let fixture = Fixture::new("engine");
+    fixture.manager.set_options(AgentOptions { effort: Some("high".into()), instructions: "Keep it short.".into(), ..api.options() });
+
+    let created = fixture.manager.create_with(&fixture.project.id, "Make a file", on_test("gpt-test"), None).unwrap();
+    let id = created.agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("made.txt")).unwrap(), "hello\n");
+    assert!(view.agent.session_id.is_none(), "no Claude Code session to resume");
+
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(kinds(&transcript), ["user", "notice", "assistant", "tool", "assistant", "turn_ended"], "{transcript:?}");
+    assert!(entry_texts(&transcript).contains("Created made.txt"));
+
+    let first = api.request(0);
+    assert_eq!(first["model"], "gpt-test");
+    assert_eq!(first["reasoning_effort"], "high");
+    let system = first["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("Keep it short.") && system.contains("vixen/make-a-file"), "{system}");
+    assert_eq!(api.header(0, "authorization").as_deref(), Some("Bearer sk-test"));
+    assert_eq!(api.request(1)["messages"][3]["role"], "tool", "the tool's result goes back to the model");
+    assert!(!fixture.log().contains("-p"), "Claude Code never started: {}", fixture.log());
+
+    // A follow-up carries the whole conversation, also after Vixen restarts.
+    fixture.manager.stop_all();
+    let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
+    reopened.set_options(api.options());
+    reopened.send(&id, "What does it say?").unwrap();
+    for _ in 0..200 {
+        if api.count() >= 3 && reopened.views().iter().any(|view| view.agent.id == id && view.agent.status == AgentStatus::Idle) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let messages = api.request(2)["messages"].as_array().cloned().unwrap_or_default();
+    assert_eq!(messages.len(), 6, "{messages:?}");
+    assert_eq!(messages[5]["content"], "What does it say?");
+    reopened.stop_all();
+}
+
+#[tokio::test]
+async fn counts_the_tokens_and_cost_of_each_turn() {
+    let with_usage = |mut reply: Value, cost: Option<f64>| {
+        reply["usage"] = json!({ "prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": { "cached_tokens": 600 } });
+        if let Some(cost) = cost {
+            reply["usage"]["cost"] = json!(cost);
+        }
+        reply
+    };
+    let api = MockApi::start(vec![
+        (200, with_usage(tool_reply("", "Read", json!({ "file_path": "README.md" })), Some(0.002))),
+        (200, with_usage(text_reply("Read it."), Some(0.001))),
+        (200, with_usage(text_reply("Still here."), None)),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-tokens");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Read the readme", on_test("m"), None).unwrap().agent.id;
+
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let both = Tokens { input: 800, cache_read: 1200, cache_write: 0, output: 100 };
+    assert_eq!(view.agent.tokens, both);
+    assert!((view.agent.cost_usd - 0.003).abs() < 1e-9, "{}", view.agent.cost_usd);
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(matches!(transcript.last(), Some(Entry::TurnEnded { tokens, .. }) if *tokens == both), "{transcript:?}");
+
+    // A provider that names no cost still counts its tokens.
+    fixture.manager.send(&id, "Still there?").unwrap();
+    for _ in 0..200 {
+        if fixture.manager.views().iter().any(|view| view.agent.id == id && view.agent.tokens.output == 150 && view.agent.status == AgentStatus::Idle) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let view = fixture.manager.views().into_iter().find(|view| view.agent.id == id).unwrap();
+    assert_eq!(view.agent.tokens.output, 150);
+    assert!((view.agent.cost_usd - 0.003).abs() < 1e-9);
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn the_engine_asks_before_risky_commands_and_tells_the_model_when_denied() {
+    let api = MockApi::start(vec![(200, tool_reply("", "Bash", json!({ "command": "git push origin main" }))), (200, text_reply("Okay, I won't."))]).await;
+    let fixture = Fixture::new("engine-ask");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Ship it", on_test("m"), None).unwrap().agent.id;
+
+    let view = fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    assert_eq!(view.pending_permissions, 1);
+    let request_id = fixture
+        .manager
+        .transcript(&id)
+        .unwrap()
+        .iter()
+        .find_map(|entry| match entry {
+            Entry::Permission { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    fixture.manager.answer_permission(&id, &request_id, false).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let tool_message = &api.request(1)["messages"][3];
+    assert!(tool_message["content"].as_str().unwrap().contains("denied"), "{tool_message}");
+}
+
+#[tokio::test]
+async fn a_provider_error_ends_the_turn_with_its_reason() {
+    let api = MockApi::start(vec![(401, json!({ "error": { "message": "Invalid API key" } }))]).await;
+    let fixture = Fixture::new("engine-error");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi", on_test("m"), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    let notice = transcript.iter().rev().find_map(|entry| match entry {
+        Entry::Notice { text, is_error: true } => Some(text.clone()),
+        _ => None,
+    });
+    assert!(notice.as_deref().unwrap_or_default().starts_with("Test AI:"), "{transcript:?}");
+    assert!(matches!(transcript.last(), Some(Entry::TurnEnded { is_error: true, .. })));
+}
+
+#[tokio::test]
+async fn a_setting_the_model_refuses_is_dropped_and_the_request_retried() {
+    let api = MockApi::start(vec![(400, json!({ "error": { "message": "reasoning_effort is not supported with this model" } })), (200, text_reply("Hello."))]).await;
+    let fixture = Fixture::new("engine-retry");
+    fixture.manager.set_options(AgentOptions { effort: Some("max".into()), ..api.options() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi", on_test("gpt-4o"), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(api.request(0)["reasoning_effort"], "high");
+    assert!(api.request(1).get("reasoning_effort").is_none());
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Hello."));
+}
+
+#[tokio::test]
+async fn stopping_the_engine_ends_a_slow_command() {
+    let api = MockApi::start(vec![(200, tool_reply("", "Bash", json!({ "command": "sleep 30" }))), (200, text_reply("never asked"))]).await;
+    let fixture = Fixture::new("engine-stop");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Wait", on_test("m"), None).unwrap().agent.id;
+    fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { .. }))).await;
+
+    let started = std::time::Instant::now();
+    fixture.manager.stop(&id).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Stopped."));
+    assert_eq!(api.count(), 1, "the model isn't asked again after a stop");
+}
+
+#[tokio::test]
+async fn a_conversation_too_long_for_the_model_is_summarized_and_continues() {
+    let api = MockApi::start(vec![
+        (400, json!({ "error": { "message": "This model's maximum context length is 8192 tokens." } })),
+        (200, text_reply("SUMMARY: the user said hi.")),
+        (200, text_reply("Hello again.")),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-overflow");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi there", on_test("small"), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let summary_request = api.request(1);
+    assert!(summary_request.get("tools").is_none(), "a summary needs no tools: {summary_request}");
+    let source = summary_request["messages"][1]["content"].as_str().unwrap();
+    assert!(source.contains("<session>") && source.contains("Hi there"), "{source}");
+
+    let after = api.request(2)["messages"].as_array().cloned().unwrap();
+    assert_eq!(after.len(), 2, "only the summary is left: {after:?}");
+    assert!(after[1]["content"].as_str().unwrap().contains("SUMMARY: the user said hi."));
+    let transcript = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(transcript.contains("summarized") && transcript.contains("Hello again."), "{transcript}");
+}
+
+#[tokio::test]
+async fn a_large_conversation_is_summarized_before_the_next_step() {
+    let mut big = tool_reply("Listing files.", "Glob", json!({ "pattern": "*" }));
+    big["usage"] = json!({ "prompt_tokens": 200_000 });
+    let api = MockApi::start(vec![(200, big), (200, text_reply("SUMMARY: listed the files.")), (200, text_reply("Done."))]).await;
+    let fixture = Fixture::new("engine-compact");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "List the files", on_test("m"), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(api.request(1).get("tools").is_none(), "the second request is the summary");
+    assert!(api.request(1)["messages"][1]["content"].as_str().unwrap().contains("TOOL CALL Glob"));
+    let after = api.request(2)["messages"].as_array().cloned().unwrap();
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert!(api.request(2).get("tools").is_some(), "work goes on with the tools");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Done."));
+}
+
+#[tokio::test]
+async fn claude_codes_own_sign_in_keeps_the_shell_environment() {
+    let api = MockApi::start(Vec::new()).await;
+    let fixture = Fixture::new("provider-none");
+    fixture.manager.set_options(api.options());
+    let created = fixture.manager.create_with(&fixture.project.id, "Tidy up", Some(ModelChoice { provider: "claude_code".into(), model: "opus".into() }), None).unwrap();
+    fixture.wait_for(&created.agent.id, AgentStatus::Idle).await;
+
+    let log = fixture.log();
+    assert!(log.contains("--model opus"), "{log}");
+    assert!(log.contains("BASE=unset TOKEN=unset KEY=unset"), "{log}");
+    assert_eq!(api.count(), 0);
+}
+
+#[tokio::test]
+async fn picks_the_composer_couldnt_offer_are_refused() {
+    let options = MockApi::start(Vec::new()).await.options();
+    assert!(options.check(&ModelChoice { provider: String::new(), model: String::new() }).is_ok());
+    assert!(options.check(&ModelChoice { provider: "claude_code".into(), model: "claude-opus-5-5".into() }).is_ok());
+    assert!(options.check(&ModelChoice { provider: "claude_code".into(), model: "--yolo".into() }).is_err());
+    assert!(options.check(&ModelChoice { provider: "gone".into(), model: "gpt-5".into() }).is_err());
+    assert!(options.check(&ModelChoice { provider: "test".into(), model: String::new() }).is_err());
+    assert!(options.check(&ModelChoice { provider: "test".into(), model: "--yolo".into() }).is_err());
+    assert!(options.check(&ModelChoice { provider: "test".into(), model: "x-ai/grok-4".into() }).is_ok());
+}
+
+#[tokio::test]
+async fn an_agent_whose_provider_went_away_falls_back_to_the_default() {
+    let mut options = AgentOptions { model: Some("sonnet".into()), ..AgentOptions::default() };
+    let pick = ModelChoice { provider: "test".into(), model: "gpt-5".into() };
+    let (endpoint, model, fell_back) = options.resolve(Some(&pick));
+    assert!(endpoint.is_none());
+    assert_eq!(model.as_deref(), Some("sonnet"));
+    assert!(fell_back);
+
+    options = MockApi::start(Vec::new()).await.options();
+    let (endpoint, model, fell_back) = options.resolve(Some(&pick));
+    assert!(endpoint.is_some());
+    assert_eq!(model.as_deref(), Some("gpt-5"));
+    assert!(!fell_back);
+}
+
+#[tokio::test]
+async fn an_agent_can_have_its_own_effort_and_change_it_between_messages() {
+    let fixture = Fixture::new("effort");
+    fixture.manager.set_options(AgentOptions { effort: Some("high".into()), ..AgentOptions::default() });
+    assert!(fixture.manager.create_with(&fixture.project.id, "Tidy up", None, Some("--yolo".into())).is_err());
+
+    let id = fixture.manager.create_with(&fixture.project.id, "Tidy up", None, Some("low".into())).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(fixture.log().contains("--effort low"), "{}", fixture.log());
+    assert!(!fixture.log().contains("--effort high"), "its own effort wins: {}", fixture.log());
+
+    fixture.manager.set_effort(&id, Some("max".into())).unwrap();
+    assert_eq!(fixture.agent(&id).agent.effort.as_deref(), Some("max"));
+    fixture.manager.send(&id, "Again").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let restart = fixture.log().lines().filter(|line| line.starts_with("-p")).last().unwrap_or_default().to_string();
+    assert!(restart.contains("--effort max") && restart.contains("--resume sess-1"), "{restart}");
+
+    // Empty is Claude Code's own default, even when Settings picks one.
+    fixture.manager.set_effort(&id, Some(String::new())).unwrap();
+    fixture.manager.send(&id, "Once more").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let restart = fixture.log().lines().filter(|line| line.starts_with("-p")).last().unwrap_or_default().to_string();
+    assert!(!restart.contains("--effort"), "{restart}");
+}
+
+#[tokio::test]
+async fn keeps_the_plan_usage_agents_report_and_remembers_it() {
+    let fixture = Fixture::new("usage");
+    assert!(fixture.manager.usage().is_none());
+    let id = fixture.manager.create(&fixture.project.id, "please usage-report").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let usage = fixture.manager.usage().expect("usage reported");
+    assert_eq!(usage.session.as_ref().map(|window| window.utilization), Some(0.4));
+    assert!(usage.weekly.is_none());
+    assert!(fixture.host.events.lock().unwrap().iter().any(|(event, _)| event == "usage-changed"));
+
+    // A weekly-only report keeps the session window it doesn't mention.
+    fixture.manager.take_usage(Usage { session: None, weekly: Some(stream::Window { utilization: 0.1, resets_at: 1, status: "allowed".into() }) });
+    let usage = fixture.manager.usage().unwrap();
+    assert_eq!((usage.session.unwrap().utilization, usage.weekly.unwrap().utilization), (0.4, 0.1));
+
+    let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
+    assert_eq!(reopened.usage().and_then(|usage| usage.weekly).map(|window| window.utilization), Some(0.1), "kept across restarts");
 }
 
 #[tokio::test]
@@ -453,7 +847,10 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 status,
                 error: None,
                 cost_usd: 0.0,
+                tokens: Tokens::default(),
                 unseen: false,
+                choice: None,
+                effort: None,
                 created_at: now,
                 updated_at: now,
             },

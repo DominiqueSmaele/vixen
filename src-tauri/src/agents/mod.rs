@@ -1,5 +1,6 @@
-//! Claude Code agents: one per task, each in its own git worktree and branch,
-//! driven headless over stream-json so Vixen can draw the conversation itself.
+//! Agents: one per task, each in its own git worktree and branch. They run either in the
+//! Claude Code CLI (driven headless over stream-json) or in Vixen's own engine on any
+//! provider's API; both report the same events, so Vixen draws the conversation itself.
 
 pub mod diff;
 pub mod git;
@@ -15,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use stream::{Entry, Event, Transcript};
+use crate::engine::{self, Input};
+use crate::providers::Endpoint;
+use stream::{Entry, Event, Tokens, Transcript, Usage};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -66,8 +69,17 @@ pub struct Agent {
     pub status: AgentStatus,
     pub error: Option<String>,
     pub cost_usd: f64,
+    /// Every token the agent's turns used.
+    #[serde(default)]
+    pub tokens: Tokens,
     /// Finished or asking for something since the user last looked.
     pub unseen: bool,
+    /// The model picked when the agent was started. None follows the Settings page.
+    #[serde(default)]
+    pub choice: Option<ModelChoice>,
+    /// The effort picked for this agent: None follows the Settings page, empty is Claude Code's default.
+    #[serde(default)]
+    pub effort: Option<String>,
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
 }
@@ -86,9 +98,15 @@ struct Saved {
     transcript: Transcript,
 }
 
+/// A running agent: a Claude Code process or an engine task.
 struct Running {
-    input: mpsc::UnboundedSender<String>,
+    input: mpsc::UnboundedSender<Input>,
+    /// Claude Code's process group; 0 for the engine.
     pid: u32,
+    /// Tells this run from a newer one of the same agent.
+    token: u64,
+    /// Stops the engine task; None for Claude Code, which is stopped by its process group.
+    abort: Option<tokio::task::AbortHandle>,
 }
 
 pub struct AgentManager {
@@ -101,21 +119,80 @@ pub struct AgentManager {
     agents: Mutex<HashMap<String, Saved>>,
     running: Mutex<HashMap<String, Running>>,
     options: Mutex<AgentOptions>,
+    /// The Claude plan's session and weekly usage, as last reported by any agent.
+    usage: Mutex<Option<Usage>>,
 }
 
-/// Settings that apply each time Claude Code starts.
+/// Which model an agent runs on, and through which provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ModelChoice {
+    /// A provider id from the Settings page; `claude_code` (or empty, in older agents) is Claude Code's own sign-in.
+    #[serde(default)]
+    pub provider: String,
+    /// Empty is the provider's default (for Claude Code's sign-in: whatever it is set to).
+    #[serde(default)]
+    pub model: String,
+}
+
+/// Settings that apply each time an agent starts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentOptions {
     /// None runs Claude Code's own default model.
     pub model: Option<String>,
+    /// The default provider; None is Claude Code's own sign-in.
+    pub provider: Option<String>,
     pub permission_mode: String,
+    /// How hard the model thinks (low to max); None leaves it to the model.
+    pub effort: Option<String>,
     /// The user's own instructions, added to the system prompt.
     pub instructions: String,
+    /// How the engine reaches each provider agents can use, by provider id. Claude Code isn't here.
+    pub endpoints: HashMap<String, Endpoint>,
+    /// The web search service engine agents use, if one is set up with its key.
+    pub search: Option<engine::Search>,
 }
 
 impl Default for AgentOptions {
     fn default() -> Self {
-        Self { model: None, permission_mode: "auto".into(), instructions: String::new() }
+        Self { model: None, provider: None, permission_mode: "auto".into(), effort: None, instructions: String::new(), endpoints: HashMap::new(), search: None }
+    }
+}
+
+impl AgentOptions {
+    /// The provider and model an agent starts with: its own pick if it made one and that
+    /// provider is still there, else the Settings default. No endpoint means Claude Code.
+    /// The bool says it fell back.
+    fn resolve(&self, choice: Option<&ModelChoice>) -> (Option<&Endpoint>, Option<String>, bool) {
+        let default = || (self.provider.as_ref().and_then(|id| self.endpoints.get(id)), self.model.clone());
+        match choice {
+            None => {
+                let (route, model) = default();
+                (route, model, false)
+            }
+            Some(choice) if crate::providers::is_claude_code(&choice.provider) => (None, (!choice.model.is_empty()).then(|| choice.model.clone()), false),
+            Some(choice) => match self.endpoints.get(&choice.provider) {
+                Some(endpoint) => (Some(endpoint), (!choice.model.is_empty()).then(|| choice.model.clone()), false),
+                None => {
+                    let (route, model) = default();
+                    (route, model, true)
+                }
+            },
+        }
+    }
+
+    /// Refuse a pick the composer couldn't have offered.
+    pub fn check(&self, choice: &ModelChoice) -> Result<(), String> {
+        if crate::providers::is_claude_code(&choice.provider) {
+            // Empty is Claude Code's own default.
+            return if choice.model.is_empty() { Ok(()) } else { crate::providers::validate_model_id(&choice.model) };
+        }
+        if !self.endpoints.contains_key(&choice.provider) {
+            return Err("That provider isn't available to agents. Check it on the Settings page.".into());
+        }
+        if choice.model.is_empty() {
+            return Err("Pick a model for this provider.".into());
+        }
+        crate::providers::validate_model_id(&choice.model)
     }
 }
 
@@ -158,6 +235,7 @@ impl AgentManager {
             agents.insert(saved.agent.id.clone(), saved);
         }
 
+        let usage = std::fs::read_to_string(data_dir_usage(&data_dir)).ok().and_then(|json| serde_json::from_str(&json).ok());
         let launch_slot = Arc::new(OnceLock::new());
         let slot = launch_slot.clone();
         std::thread::spawn(move || {
@@ -173,12 +251,38 @@ impl AgentManager {
             agents: Mutex::new(agents),
             running: Mutex::new(HashMap::new()),
             options: Mutex::new(AgentOptions::default()),
+            usage: Mutex::new(usage),
         })
     }
 
     /// Used from the next time an agent's process starts; a running process keeps its settings.
     pub fn set_options(&self, options: AgentOptions) {
         *self.options.lock().unwrap() = options;
+    }
+
+    /// The Claude plan's usage, as last reported. None until an agent has run on Claude Code's sign-in.
+    pub fn usage(&self) -> Option<Usage> {
+        self.usage.lock().unwrap().clone()
+    }
+
+    /// Take a usage report: a window it leaves out keeps its last known value.
+    fn take_usage(&self, report: Usage) {
+        let usage = {
+            let mut current = self.usage.lock().unwrap();
+            let merged = Usage {
+                session: report.session.or_else(|| current.as_ref().and_then(|usage| usage.session.clone())),
+                weekly: report.weekly.or_else(|| current.as_ref().and_then(|usage| usage.weekly.clone())),
+            };
+            if current.as_ref() == Some(&merged) {
+                return;
+            }
+            *current = Some(merged.clone());
+            merged
+        };
+        if let Ok(json) = serde_json::to_string(&usage) {
+            let _ = std::fs::write(data_dir_usage(&self.data_dir), json);
+        }
+        self.host.emit("usage-changed", json!(usage));
     }
 
     /// The Claude Code binary, once the login shell has been read.
@@ -264,9 +368,18 @@ impl AgentManager {
     /// Start a new agent on `prompt` in its own worktree. Returns at once; the
     /// worktree is prepared and Claude Code started in the background.
     pub fn create(self: &Arc<Self>, project_id: &str, prompt: &str) -> Result<AgentView, String> {
+        self.create_with(project_id, prompt, None, None)
+    }
+
+    /// Like `create`, on a model and effort picked for this agent. None follows the Settings page.
+    pub fn create_with(self: &Arc<Self>, project_id: &str, prompt: &str, choice: Option<ModelChoice>, effort: Option<String>) -> Result<AgentView, String> {
+        check_effort(effort.as_deref())?;
         let prompt = prompt.trim();
         if prompt.is_empty() {
             return Err("Tell the agent what to do.".into());
+        }
+        if let Some(choice) = &choice {
+            self.options.lock().unwrap().check(choice)?;
         }
         let project = self.project(project_id)?;
         let title = title_from(prompt);
@@ -285,7 +398,10 @@ impl AgentManager {
             status: AgentStatus::Preparing,
             error: None,
             cost_usd: 0.0,
+            tokens: Tokens::default(),
             unseen: false,
+            choice,
+            effort,
             created_at: now,
             updated_at: now,
         };
@@ -305,11 +421,11 @@ impl AgentManager {
                 manager.fail(&id, error);
                 return;
             }
-            if let Err(error) = manager.start_process(&id) {
+            if let Err(error) = manager.start(&id) {
                 manager.fail(&id, error);
                 return;
             }
-            manager.write(&id, stream::user_message(&prompt));
+            manager.write(&id, Input::User(prompt));
         });
 
         Ok(created)
@@ -335,12 +451,12 @@ impl AgentManager {
         self.emit_entry(id, index);
 
         if !self.running.lock().unwrap().contains_key(id) {
-            if let Err(error) = self.start_process(id) {
+            if let Err(error) = self.start(id) {
                 self.fail(id, error.clone());
                 return Err(error);
             }
         }
-        self.write(id, stream::user_message(text));
+        self.write(id, Input::User(text.to_string()));
         Ok(())
     }
 
@@ -355,7 +471,22 @@ impl AgentManager {
         .ok_or("That request was already answered.")?;
 
         self.emit_entry(id, index);
-        self.write(id, stream::permission_response(request_id, allow, &input));
+        self.write(id, Input::Permission { request_id: request_id.to_string(), allow, input });
+        Ok(())
+    }
+
+    /// Change how hard the agent thinks, from its next message. An idle agent is stopped so
+    /// the next message starts it again, with its conversation and the new effort.
+    pub fn set_effort(&self, id: &str, effort: Option<String>) -> Result<(), String> {
+        check_effort(effort.as_deref())?;
+        let status = self.update(id, |saved| {
+            saved.agent.effort = effort;
+            saved.agent.status
+        })?;
+        if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
+            self.kill(id);
+        }
+        self.emit_agent(id);
         Ok(())
     }
 
@@ -364,7 +495,7 @@ impl AgentManager {
         if !self.running.lock().unwrap().contains_key(id) {
             return Err("The agent isn't running.".into());
         }
-        self.write(id, stream::interrupt_request(&new_id()));
+        self.write(id, Input::Interrupt);
         Ok(())
     }
 
@@ -503,20 +634,56 @@ impl AgentManager {
         Ok(())
     }
 
-    fn start_process(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let (worktree, session_id, branch, base) = self.with_agent(id, |saved| {
-            (saved.agent.worktree.clone(), saved.agent.session_id.clone(), saved.agent.branch.clone(), saved.agent.base_branch.clone())
+    /// Start the agent on its model: in Claude Code, or in the engine for any other provider.
+    fn start(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let (worktree, session_id, branch, base, choice, own_effort) = self.with_agent(id, |saved| {
+            let agent = &saved.agent;
+            (agent.worktree.clone(), agent.session_id.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.choice.clone(), agent.effort.clone())
         })?;
 
         let options = self.options.lock().unwrap().clone();
+        let (endpoint, model, fell_back) = options.resolve(choice.as_ref());
+        if fell_back {
+            let index = self.update(id, |saved| {
+                saved.transcript.push(Entry::Notice {
+                    text: "The provider this agent was started on is gone or switched off, so it continues on your default model.".into(),
+                    is_error: false,
+                })
+            })?;
+            self.emit_entry(id, index);
+        }
+        let effort = match own_effort {
+            Some(effort) => (!effort.is_empty()).then_some(effort),
+            None => options.effort.clone(),
+        };
+        let instructions = system_prompt(&worktree, &branch, &base, &options.instructions);
         let launch = self.launch.wait();
+
+        if let Some(endpoint) = endpoint {
+            let setup = engine::Setup {
+                endpoint: endpoint.clone(),
+                model: model.ok_or("Pick a model for this agent on the Settings page.")?,
+                effort,
+                permission_mode: options.permission_mode.clone(),
+                instructions,
+                root: worktree,
+                env: launch.env.clone(),
+                search: options.search.clone(),
+                history_file: self.data_dir.join("agents").join(format!("{id}.engine.json")),
+            };
+            return self.start_engine(id, setup);
+        }
+
         let mut command = Command::new(&launch.claude);
         command
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
             .args(["--permission-mode", &options.permission_mode, "--permission-prompt-tool", "stdio"])
-            .args(["--append-system-prompt", &system_prompt(&worktree, &branch, &base, &options.instructions)]);
-        if let Some(model) = &options.model {
+            .args(["--append-system-prompt", &instructions]);
+        if let Some(model) = &model {
             command.args(["--model", model]);
+        }
+        if let Some(effort) = &effort {
+            command.args(["--effort", effort]);
         }
         if let Some(session_id) = &session_id {
             command.args(["--resume", session_id]);
@@ -524,7 +691,7 @@ impl AgentManager {
         let mut child = command
             .current_dir(&worktree)
             .env_clear()
-            .envs(launch.env.iter().cloned())
+            .envs(launch.env.clone())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -538,9 +705,14 @@ impl AgentManager {
         let stdout = child.stdout.take().ok_or("No stdout")?;
         let stderr = child.stderr.take().ok_or("No stderr")?;
 
-        let (input, mut queue) = mpsc::unbounded_channel::<String>();
+        let (input, mut queue) = mpsc::unbounded_channel::<Input>();
         tauri::async_runtime::spawn(async move {
-            while let Some(line) = queue.recv().await {
+            while let Some(input) = queue.recv().await {
+                let line = match input {
+                    Input::User(text) => stream::user_message(&text),
+                    Input::Permission { request_id, allow, input } => stream::permission_response(&request_id, allow, &input),
+                    Input::Interrupt => stream::interrupt_request(&new_id()),
+                };
                 if stdin.write_all(format!("{line}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
                     break;
                 }
@@ -560,27 +732,55 @@ impl AgentManager {
             }
         });
 
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid });
+        let token = new_token();
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None });
 
         let manager = self.clone();
         let id = id.to_string();
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                manager.handle_line(&id, &line);
+                for event in stream::parse_line(&line) {
+                    manager.handle_event(&id, event);
+                }
             }
             let status = child.wait().await.ok();
             // The stderr reader may still be draining.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let tail: Vec<String> = stderr_tail.lock().unwrap().iter().cloned().collect();
-            manager.on_exit(&id, pid, status.map(|status| status.success()).unwrap_or(false), tail);
+            manager.on_exit(&id, token, status.map(|status| status.success()).unwrap_or(false), tail);
         });
 
         Ok(())
     }
 
-    fn handle_line(&self, id: &str, line: &str) {
-        for event in stream::parse_line(line) {
+    /// Run the agent in Vixen's engine, on a provider's API.
+    fn start_engine(self: &Arc<Self>, id: &str, setup: engine::Setup) -> Result<(), String> {
+        let (input, inbox) = mpsc::unbounded_channel::<Input>();
+        let token = new_token();
+        let manager = self.clone();
+        let agent = id.to_string();
+        let emit: engine::Emit = Arc::new(move |event| manager.handle_event(&agent, event));
+        let task = tauri::async_runtime::spawn(engine::run(setup, inbox, emit));
+        let abort = Some(task.inner().abort_handle());
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort });
+
+        // Watch the task, so a crash marks the agent failed instead of leaving it "working".
+        let manager = self.clone();
+        let id = id.to_string();
+        tauri::async_runtime::spawn(async move {
+            let crashed = task.await.is_err();
+            manager.on_exit(&id, token, !crashed, if crashed { vec!["Vixen's agent engine crashed.".into()] } else { Vec::new() });
+        });
+        Ok(())
+    }
+
+    fn handle_event(&self, id: &str, event: Event) {
+        if let Event::Usage(usage) = event {
+            self.take_usage(usage);
+            return;
+        }
+        {
             let mut notification = None;
             let outcome = self.update(id, |saved| {
                 let before = saved.agent.status;
@@ -593,13 +793,15 @@ impl AgentManager {
                         saved.agent.unseen = true;
                         notification = Some((format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?")));
                     }
-                    Event::TurnEnded { is_error, cost_usd, .. } => {
+                    Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
                         saved.agent.cost_usd += cost_usd;
+                        saved.agent.tokens += *tokens;
                         saved.agent.unseen = true;
                         saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
                         let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
                         notification = Some((saved.agent.title.clone(), body.to_string()));
                     }
+                    Event::Usage(_) | Event::Notice { .. } => {}
                     Event::Text(_) | Event::ToolUse { .. } | Event::ToolResult { .. } => {
                         if saved.agent.status == AgentStatus::Idle {
                             saved.agent.status = AgentStatus::Working;
@@ -623,11 +825,11 @@ impl AgentManager {
         }
     }
 
-    fn on_exit(&self, id: &str, pid: u32, success: bool, stderr: Vec<String>) {
+    fn on_exit(&self, id: &str, token: u64, success: bool, stderr: Vec<String>) {
         {
             let mut running = self.running.lock().unwrap();
-            // A newer process may already have replaced this one.
-            if running.get(id).map(|process| process.pid) == Some(pid) {
+            // A newer run may already have replaced this one.
+            if running.get(id).map(|process| process.token) == Some(token) {
                 running.remove(id);
             }
         }
@@ -640,7 +842,7 @@ impl AgentManager {
 
         if busy {
             let detail = stderr.join("\n");
-            let reason = if success { "Claude Code stopped before finishing.".to_string() } else { "Claude Code exited unexpectedly.".to_string() };
+            let reason = if success { "The agent stopped before finishing.".to_string() } else { "The agent exited unexpectedly.".to_string() };
             self.fail(id, if detail.trim().is_empty() { reason } else { format!("{reason}\n\n{detail}") });
         } else {
             self.emit_agent(id);
@@ -664,14 +866,17 @@ impl AgentManager {
         }
     }
 
-    fn write(&self, id: &str, line: String) {
+    fn write(&self, id: &str, input: Input) {
         if let Some(process) = self.running.lock().unwrap().get(id) {
-            let _ = process.input.send(line);
+            let _ = process.input.send(input);
         }
     }
 
     fn kill(&self, id: &str) {
         if let Some(process) = self.running.lock().unwrap().remove(id) {
+            if let Some(abort) = process.abort {
+                abort.abort();
+            }
             if process.pid > 0 {
                 unsafe {
                     libc::killpg(process.pid as i32, libc::SIGTERM);
@@ -683,6 +888,7 @@ impl AgentManager {
     fn forget(&self, id: &str) {
         self.agents.lock().unwrap().remove(id);
         let _ = std::fs::remove_file(self.agent_file(id));
+        let _ = std::fs::remove_file(self.data_dir.join("agents").join(format!("{id}.engine.json")));
         self.host.emit("agent-removed", json!({ "id": id }));
         self.host.attention_changed();
     }
@@ -703,7 +909,7 @@ impl AgentManager {
 
     fn persist(&self, saved: &Saved) {
         if let Ok(json) = serde_json::to_string(saved) {
-            let _ = std::fs::write(self.agent_file(&saved.agent.id), json);
+            write_atomically(&self.agent_file(&saved.agent.id), &json);
         }
     }
 
@@ -723,6 +929,18 @@ impl AgentManager {
             self.host.emit("agent-changed", json!(view));
         }
     }
+}
+
+/// Only Claude Code's own levels reach its command line; empty means its default.
+fn check_effort(effort: Option<&str>) -> Result<(), String> {
+    match effort {
+        Some(effort) if !crate::config::EFFORTS.contains(&effort) => Err(format!("Unknown effort: {effort}")),
+        _ => Ok(()),
+    }
+}
+
+fn data_dir_usage(data_dir: &Path) -> PathBuf {
+    data_dir.join("usage.json")
 }
 
 fn view(saved: &Saved, running: bool) -> AgentView {
@@ -757,6 +975,19 @@ pub fn title_from(prompt: &str) -> String {
     let cut: String = line.chars().take(MAX).collect();
     let cut = cut.rsplit_once(' ').map(|(head, _)| head).filter(|head| head.len() > MAX / 2).unwrap_or(&cut);
     format!("{}…", cut.trim_end_matches([',', '.', ';', ':', ' ']))
+}
+
+/// Write through a temporary file, so a reader (or a crash) never sees half a file.
+pub(crate) fn write_atomically(path: &Path, contents: &str) {
+    let temporary = path.with_extension(format!("tmp{}", new_token()));
+    if std::fs::write(&temporary, contents).is_ok() && std::fs::rename(&temporary, path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+fn new_token() -> u64 {
+    static TOKENS: AtomicU64 = AtomicU64::new(1);
+    TOKENS.fetch_add(1, Ordering::Relaxed)
 }
 
 fn new_id() -> String {

@@ -107,6 +107,36 @@ function mailEnvLines() {
     ];
 }
 
+/**
+ * A dropdown with grouped options. `toggle` and `option` are the data attributes the caller
+ * listens for: `data-${toggle}` opens it, `data-${option}="value"` picks a value.
+ */
+function choiceMenuHtml({ toggle, option, value, label, groups, open, className = '', align = 'right' }) {
+    const chevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>';
+    const check = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
+    const menu = groups
+        .map(
+            (group) => `
+                ${groups.length > 1 ? `<div class="dropdown-group">${escapeHtml(group.label)}</div>` : ''}
+                ${group.options
+                    .map(
+                        (choice) => `
+                            <button type="button" role="option" aria-selected="${choice.value === value}" class="dropdown-option ${choice.value === value ? 'selected' : ''}" data-${option}="${escapeHtml(choice.value)}" title="${escapeHtml(choice.model ?? choice.label)}">
+                                <span class="dropdown-option-label">${escapeHtml(choice.label)}</span>${choice.value === value ? check : ''}
+                            </button>`,
+                    )
+                    .join('')}`,
+        )
+        .join('');
+    return `
+        <div class="dropdown ${open ? 'open' : ''} ${className}">
+            <button type="button" class="dropdown-button" data-${toggle}="1" aria-haspopup="listbox" aria-expanded="${open}">
+                <span class="dropdown-button-label">${escapeHtml(label)}</span>${chevron}
+            </button>
+            ${open ? `<div class="dropdown-menu dropdown-menu-${align}" role="listbox">${menu}</div>` : ''}
+        </div>`;
+}
+
 function displayName(address) {
     const match = /^(.*?)\s*<(.+)>$/.exec(address ?? '');
     return match ? match[1] || match[2] : address || 'Unknown sender';
@@ -730,17 +760,43 @@ async function listenToBackend() {
     });
 
     await listen('service-log', ({ payload }) => appendLog(payload));
+    await listen('usage-changed', ({ payload }) => {
+        state.usage = payload;
+        renderUsage();
+    });
     await listen('navigate', ({ payload }) => setView(payload));
+}
+
+/** The Claude plan's session and weekly usage, in the rail. */
+function renderUsage() {
+    const meter = $('#usage-meter');
+    if (!meter) return;
+    const meters = window.SettingsLogic.usageMeters(state.usage, Date.now() / 1000);
+    meter.hidden = meters.length === 0;
+    meter.title = meters.map((item) => `${item.label === 'Week' ? 'Weekly' : 'Session'} limit: ${item.percent}% used. ${item.resetText}.`).join('\n') + '\nUpdated whenever an agent runs on Claude Code.';
+    meter.innerHTML = meters
+        .map(
+            (item) => `
+                <div class="usage-row ${item.tone}">
+                    <div class="usage-text"><span>${escapeHtml(item.label)}</span><span>${item.percent}%</span></div>
+                    <div class="usage-bar"><span style="width:${item.percent}%"></span></div>
+                </div>`,
+        )
+        .join('');
 }
 
 async function init() {
     bindEvents();
     await listenToBackend();
 
-    const [mails, services, smtp] = await Promise.all([invoke('list_mails'), invoke('list_services'), invoke('mail_server_status')]);
+    const [mails, services, smtp, usage] = await Promise.all([invoke('list_mails'), invoke('list_services'), invoke('mail_server_status'), invoke('claude_usage')]);
     state.mails = mails;
     state.services = services;
     state.smtp = smtp;
+    state.usage = usage;
+    renderUsage();
+    // Reset times count down, and a window that has reset starts again from zero.
+    setInterval(renderUsage, 30_000);
 
     setView('agents');
     renderMailList();

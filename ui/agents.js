@@ -2,6 +2,7 @@
 // Uses the helpers app.js defines ($, call, toast, showDialog, escapeHtml, relativeTime, state).
 
 const Agents = window.AgentsLogic;
+const ModelChoices = window.SettingsLogic;
 
 const agentState = {
     projects: [],
@@ -18,6 +19,17 @@ const agentState = {
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
     settledOpen: localStorage.getItem('vixen.settled') === 'open',
+    /** What agents can run on, from the Settings page; Claude Code's sign-in until it has loaded. */
+    modelGroups: ModelChoices.modelChoices([], []),
+    /** The Settings default, as a choice value. */
+    defaultModel: ModelChoices.choiceValue({ provider: '', model: '' }),
+    /** The model picked for the next agent; null follows the default. */
+    modelChoice: null,
+    modelMenuOpen: false,
+    /** The Settings default effort, and the one picked for the next agent (null follows it). */
+    defaultEffort: '',
+    effortChoice: null,
+    effortMenuOpen: false,
 };
 
 const agentIcons = {
@@ -42,6 +54,7 @@ const agentIcons = {
     alert: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>',
     shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6Z"/><path d="M12 9v4M12 16h.01"/></svg>',
     chevron: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
+    tokens: '<svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg>',
     coin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M14.5 9.5c-.5-1-1.4-1.5-2.5-1.5-1.5 0-2.5.8-2.5 2s1 1.6 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1.1 0-2-.5-2.5-1.5M12 6.5V8M12 16v1.5"/></svg>',
     tools: {
         Bash: '<svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 16h7"/></svg>',
@@ -158,7 +171,7 @@ function renderAgentMain() {
             <header class="topbar" data-tauri-drag-region></header>
             <div class="empty">
                 <div class="empty-icon">${agentIcons.bot}</div>
-                <div class="empty-title">Run Claude Code agents side by side</div>
+                <div class="empty-title">Run coding agents side by side</div>
                 <div>Add a git project. Every task gets its own agent, worktree and branch.</div>
                 <button class="button button-primary empty-action" data-action="add-project">${agentIcons.folderPlus} Add a project</button>
             </div>`;
@@ -207,7 +220,10 @@ function composerHtml(agent) {
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
             <div class="composer-bar">
                 <span class="composer-meta">${agentIcons.shield} Auto mode</span>
-                <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
+                <div class="composer-actions">
+                    <span id="effort-slot">${effortPickerHtml(agent)}</span>
+                    <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
+                </div>
             </div>
         </form>`;
 }
@@ -244,7 +260,9 @@ function sidePanelHtml(agent) {
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${totals ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
             </button>
-            <div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.formatCost(agent.cost_usd))}</span></div>
+            <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
+            ${agent.cost_usd > 0 ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.formatCost(agent.cost_usd))}</span></div>` : ''}
+            ${Agents.tokenTotal(agent.tokens) > 0 ? `<div class="panel-row static" title="${escapeHtml(Agents.tokenBreakdown(agent.tokens))}">${agentIcons.tokens}<span>Tokens</span><span class="panel-value">${escapeHtml(Agents.formatTokens(Agents.tokenTotal(agent.tokens)))}</span></div>` : ''}
         </div>
         <div class="panel-section panel-actions">
             <button class="button button-primary" data-action="merge" ${finish ? '' : 'disabled'} title="${finish ? `Commit, put on top of ${escapeHtml(agent.base_branch)} and push` : 'Available once the agent has finished'}">${agentIcons.merge} Commit, merge &amp; push</button>
@@ -256,6 +274,92 @@ function renderSidePanel() {
     const panel = $('#side-panel');
     const agent = selectedAgent();
     if (panel && agent) panel.innerHTML = sidePanelHtml(agent);
+}
+
+// ---- Model picker ---------------------------------------------------------------------
+
+/** The model an agent runs on, for its side panel. */
+function agentModelLabel(agent) {
+    if (!agent.choice) return `${ModelChoices.choiceLabel(agentState.defaultModel, agentState.modelGroups) ?? 'Claude Code default'} (default)`;
+    const value = ModelChoices.choiceValue(agent.choice);
+    return ModelChoices.choiceLabel(value, agentState.modelGroups) ?? `${agent.choice.model || 'Default'} (provider unavailable)`;
+}
+
+function modelPickerHtml() {
+    const value = agentState.modelChoice ?? agentState.defaultModel;
+    const label = ModelChoices.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default';
+    return choiceMenuHtml({
+        toggle: 'agent-model-menu',
+        option: 'agent-model',
+        value,
+        label,
+        groups: agentState.modelGroups,
+        open: agentState.modelMenuOpen,
+        className: 'model-picker',
+        align: 'right',
+    });
+}
+
+function effortLabel(value) {
+    return ModelChoices.efforts.find((effort) => effort.value === value)?.label ?? 'Default';
+}
+
+/** Effort for the next agent, or for the open agent from its next message. */
+function effortPickerHtml(agent) {
+    const value = agent ? agent.effort ?? agentState.defaultEffort : agentState.effortChoice ?? agentState.defaultEffort;
+    return choiceMenuHtml({
+        toggle: 'agent-effort-menu',
+        option: 'agent-effort',
+        value,
+        label: `Effort: ${effortLabel(value)}`,
+        groups: [{ label: 'Effort', options: ModelChoices.efforts.map((effort) => ({ value: effort.value, label: effort.label, model: effort.help })) }],
+        open: agentState.effortMenuOpen,
+        className: 'model-picker effort-picker',
+    });
+}
+
+function renderEffortPicker() {
+    const slot = $('#effort-slot');
+    if (slot) slot.innerHTML = effortPickerHtml(selectedAgent());
+}
+
+async function pickEffort(value) {
+    agentState.effortMenuOpen = false;
+    const agent = selectedAgent();
+    if (!agent) {
+        agentState.effortChoice = value === agentState.defaultEffort ? null : value;
+        renderEffortPicker();
+        $('#new-agent-input')?.focus();
+        return;
+    }
+    const previous = agent.effort;
+    agent.effort = value;
+    renderEffortPicker();
+    try {
+        await call('set_agent_effort', { id: agent.id, effort: value });
+        $('#agent-input')?.focus();
+    } catch {
+        agent.effort = previous;
+        renderEffortPicker();
+    }
+}
+
+function renderModelPicker() {
+    const slot = $('#new-agent-model');
+    if (slot) slot.innerHTML = modelPickerHtml();
+    slot?.querySelector('.dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
+}
+
+function takeModelChoices({ providers, kinds, preferences }) {
+    agentState.defaultEffort = preferences.effort ?? '';
+    if (agentState.effortChoice === agentState.defaultEffort) agentState.effortChoice = null;
+    renderEffortPicker();
+    agentState.modelGroups = ModelChoices.modelChoices(providers, kinds);
+    agentState.defaultModel = ModelChoices.choiceValue({ provider: preferences.provider, model: preferences.model });
+    const offered = (value) => ModelChoices.choiceLabel(value, agentState.modelGroups) !== null;
+    if (agentState.modelChoice && (!offered(agentState.modelChoice) || agentState.modelChoice === agentState.defaultModel)) agentState.modelChoice = null;
+    renderModelPicker();
+    renderSidePanel();
 }
 
 function renderNewTask(main) {
@@ -285,7 +389,11 @@ function renderNewTask(main) {
                 <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a Sentry link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
                     <span class="composer-meta">${agentIcons.branch} New worktree off <span class="mono">${escapeHtml(project?.base_branch ?? '')}</span></span>
-                    <button class="send-button" type="submit" title="Start agent (Enter)">${agentIcons.send}</button>
+                    <div class="composer-actions">
+                        <span id="effort-slot">${effortPickerHtml(null)}</span>
+                        <span id="new-agent-model">${modelPickerHtml()}</span>
+                        <button class="send-button" type="submit" title="Start agent (Enter)">${agentIcons.send}</button>
+                    </div>
                 </div>
             </form>
             <div class="composer-hint">Enter to start · Shift+Enter for a new line · ⌘N for another agent</div>
@@ -372,7 +480,8 @@ function entryHtml(entry) {
                 </div>`;
         }
         case 'turn_ended':
-            return `<div class="block turn ${entry.is_error ? 'error' : ''}">${entry.is_error ? 'Stopped' : 'Worked'} for ${escapeHtml(Agents.formatDuration(entry.duration_ms))} · ${escapeHtml(Agents.formatCost(entry.cost_usd))}</div>`;
+            const tokens = Agents.tokenTotal(entry.tokens);
+            return `<div class="block turn ${entry.is_error ? 'error' : ''}"${tokens ? ` title="${escapeHtml(Agents.tokenBreakdown(entry.tokens))}"` : ''}>${entry.is_error ? 'Stopped' : 'Worked'} for ${escapeHtml(Agents.formatDuration(entry.duration_ms))}${entry.cost_usd > 0 ? ` · ${escapeHtml(Agents.formatCost(entry.cost_usd))}` : ''}${tokens ? ` · ${escapeHtml(Agents.formatTokens(tokens))} tokens` : ''}</div>`;
         case 'notice':
             return `<div class="block notice ${entry.is_error ? 'error' : ''}">${escapeHtml(entry.text)}</div>`;
         default:
@@ -572,8 +681,12 @@ async function removeProject(id) {
 
 async function startAgent(projectId, prompt) {
     if (!projectId || !prompt.trim()) return;
-    const created = await call('create_agent', { projectId, prompt });
+    const choice = agentState.modelChoice ? ModelChoices.parseChoice(agentState.modelChoice) : null;
+    const effort = agentState.effortChoice;
+    const created = await call('create_agent', { projectId, prompt, choice, effort });
     agentState.drafts[`new:${projectId}`] = '';
+    agentState.modelChoice = null;
+    agentState.effortChoice = null;
     agentState.agents = Agents.upsertById(agentState.agents, created);
     renderAgentCounts();
     await selectAgent(created.id);
@@ -712,6 +825,32 @@ function bindAgentEvents() {
         if (!target || target.disabled) return;
         const agent = selectedAgent();
 
+        if (target.dataset.agentEffortMenu) {
+            agentState.effortMenuOpen = !agentState.effortMenuOpen;
+            agentState.modelMenuOpen = false;
+            renderEffortPicker();
+            renderModelPicker();
+            return;
+        }
+        if (target.dataset.agentEffort !== undefined) {
+            pickEffort(target.dataset.agentEffort).catch(() => {});
+            return;
+        }
+        if (target.dataset.agentModelMenu) {
+            agentState.effortMenuOpen = false;
+            renderEffortPicker();
+            agentState.modelMenuOpen = !agentState.modelMenuOpen;
+            renderModelPicker();
+            return;
+        }
+        if (target.dataset.agentModel !== undefined) {
+            agentState.modelMenuOpen = false;
+            agentState.modelChoice = target.dataset.agentModel === agentState.defaultModel ? null : target.dataset.agentModel;
+            renderModelPicker();
+            $('#new-agent-input')?.focus();
+            return;
+        }
+
         if (target.dataset.toggle) {
             agentState.expanded.has(target.dataset.toggle) ? agentState.expanded.delete(target.dataset.toggle) : agentState.expanded.add(target.dataset.toggle);
             renderTranscript();
@@ -760,6 +899,25 @@ function bindAgentEvents() {
         if (event.metaKey && event.key === 'k') {
             event.preventDefault();
             $('#task-search').focus();
+        }
+    });
+
+    // The Settings page announces which models agents can use.
+    window.addEventListener('vixen:providers-changed', (event) => takeModelChoices(event.detail));
+    document.addEventListener('click', (event) => {
+        if ((agentState.modelMenuOpen || agentState.effortMenuOpen) && event.target.isConnected && !event.target.closest('.model-picker')) {
+            agentState.modelMenuOpen = false;
+            agentState.effortMenuOpen = false;
+            renderModelPicker();
+            renderEffortPicker();
+        }
+    });
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && (agentState.modelMenuOpen || agentState.effortMenuOpen)) {
+            agentState.modelMenuOpen = false;
+            agentState.effortMenuOpen = false;
+            renderModelPicker();
+            renderEffortPicker();
         }
     });
 

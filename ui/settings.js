@@ -1,20 +1,67 @@
-// The Settings page. Every change saves right away; only the SMTP port has a button,
-// because changing it restarts the mail catcher.
-// Uses the helpers app.js defines ($, call, toast, escapeHtml, envBlock, mailEnvLines, state).
+// The Settings page: a sub-navigation on the left, one section at a time on the right.
+// Every change saves right away; only the SMTP port and API keys have a button.
+// Uses the helpers app.js defines ($, call, toast, escapeHtml, envBlock, mailEnvLines, state,
+// showDialog, relativeTime, choiceMenuHtml).
 
 const Settings = window.SettingsLogic;
 
 const settingsState = {
     view: null,
+    section: Settings.sectionOrDefault(localStorage.getItem('vixen.settings.section')),
     openMenu: null,
     instructionsTimer: null,
+    /** The provider card that is open. */
+    openProvider: null,
+    /** Per provider: the model search text and the All/On filter. */
+    modelQuery: {},
+    modelFilter: {},
+    /** `${providerId}:${base}` of model groups showing their versions. */
+    expandedGroups: new Set(),
+    /** The provider whose models are being listed. */
+    refreshing: null,
+    /** Provider saves go out one at a time, in order. */
+    saving: Promise.resolve(),
+    /** Fade in on the next draw only: a section was switched to, or a provider card opened. */
+    entering: { section: true, provider: null },
 };
+
+const MAX_MODEL_GROUPS = 150;
 
 const settingsIcons = {
     chevron: '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>',
+    chevronRight: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
     check: '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>',
     play: '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7Z"/></svg>',
     folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+    plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></svg>',
+    trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
+    external: '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
+    search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+    sections: {
+        general: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>',
+        agents: '<svg viewBox="0 0 24 24"><path d="M12 3v3"/><rect x="4" y="7" width="16" height="13" rx="4"/><circle cx="9.5" cy="13.5" r="1.2"/><circle cx="14.5" cy="13.5" r="1.2"/></svg>',
+        providers: '<svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9Z"/><path d="M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8Z"/></svg>',
+        notifications: '<svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15Z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>',
+        mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>',
+        storage: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
+    },
+};
+
+const providerColors = {
+    claude_code: '#c96442',
+    anthropic: '#d97757',
+    openai: '#10a37f',
+    google: '#4285f4',
+    mistral: '#fa520f',
+    xai: '#6b6b76',
+    deepseek: '#4d6bfe',
+    moonshot: '#16191e',
+    groq: '#f55036',
+    openrouter: '#6566f1',
+    ollama: '#3b3b44',
+    custom_anthropic: '#9333ea',
+    custom_openai: '#0d9488',
 };
 
 // ---- Controls ---------------------------------------------------------------------
@@ -71,15 +118,132 @@ function rowHtml(label, help, control, className = '') {
         </div>`;
 }
 
-function sectionHtml(title, rows, id = '') {
+function sectionHtml(title, rows, id = '', intro = '') {
     return `
         <section class="settings-section" ${id ? `id="${id}"` : ''}>
             <h2>${title}</h2>
+            ${intro ? `<p class="settings-intro">${intro}</p>` : ''}
             <div class="settings-card">${rows}</div>
         </section>`;
 }
 
-// ---- Page -------------------------------------------------------------------------
+// ---- Sections ---------------------------------------------------------------------
+
+function generalSectionHtml(view) {
+    return sectionHtml(
+        'General',
+        rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
+            rowHtml('Open at login', 'Start Vixen in the menu bar when you log in, so mail and services are always ready.', toggleHtml('open_at_login', view.open_at_login)),
+    );
+}
+
+function defaultModelHtml(view) {
+    const groups = Settings.modelChoices(view.providers, view.provider_kinds);
+    const value = Settings.choiceValue({ provider: view.preferences.provider, model: view.preferences.model });
+    return choiceMenuHtml({
+        toggle: 'dropdown-model',
+        option: 'model-choice',
+        value,
+        label: Settings.choiceLabel(value, groups) ?? 'Claude Code default',
+        groups,
+        open: settingsState.openMenu === 'model',
+        className: 'dropdown-wide',
+    });
+}
+
+function agentsSectionHtml(view) {
+    const preferences = view.preferences;
+    const options = (values) => values.map((value) => ({ value, label: value }));
+    const usable = view.providers.some((provider) => provider.id !== Settings.CLAUDE_CODE);
+    return sectionHtml(
+        'Agents',
+        rowHtml(
+            'Default model',
+            usable
+                ? 'New agents start on this model. You can pick another one for each agent.'
+                : `New agents start on this model. <button class="link-button" data-section-link="providers">Add a provider</button> to run agents on other models too.`,
+            defaultModelHtml(view),
+        ) +
+            rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts)) +
+            rowHtml('Permissions', escapeHtml(Settings.permissionHelp(preferences.permission_mode)), segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes)) +
+            webSearchRowsHtml(view) +
+            `<div class="settings-row settings-row-stack">
+                 <div class="settings-text">
+                     <div class="settings-label">Your instructions <span class="saved-hint" id="instructions-saved" hidden>Saved</span></div>
+                     <div class="settings-help">Added to every agent's instructions, on top of the project's own (such as CLAUDE.md or AGENTS.md).</div>
+                 </div>
+                 <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
+             </div>` +
+            rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', preferences.editor, options(view.editors))) +
+            rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', preferences.terminal, options(view.terminals))) +
+            rowHtml(
+                'Claude Code',
+                'Found through your login shell.',
+                `<span class="mono settings-path" id="claude-path" title="${escapeHtml(view.claude_path ?? '')}">${escapeHtml(view.claude_path ?? 'Looking…')}</span>`,
+            ),
+    );
+}
+
+function webSearchRowsHtml(view) {
+    const services = view.search_services ?? [];
+    const chosen = view.preferences.web_search;
+    const service = services.find((candidate) => candidate.id === chosen);
+    const row = rowHtml('Web search', escapeHtml(Settings.webSearchHelp(chosen, services)), dropdownHtml('web_search', chosen, Settings.webSearchOptions(services)));
+    if (!service) return row;
+    return (
+        row +
+        rowHtml(
+            `${escapeHtml(service.name)} key`,
+            service.key_hint
+                ? `Saved in your Keychain, ending in <span class="mono">${escapeHtml(service.key_hint)}</span>.`
+                : `<button class="link-button" data-open-url="${escapeHtml(service.key_url)}">Get a key</button>; there is a free tier.`,
+            `<form class="inline-form" data-search-key-form="${escapeHtml(service.id)}">
+                 <input type="password" class="input input-key" name="key" placeholder="${service.key_hint ? 'Replace key' : 'Paste key'}" autocomplete="off" spellcheck="false">
+                 <button class="button" type="submit">Save</button>
+                 ${service.key_hint ? `<button class="button button-ghost" type="button" data-remove-search-key="${escapeHtml(service.id)}">Remove</button>` : ''}
+             </form>`,
+        )
+    );
+}
+
+async function saveSearchKey(service, key) {
+    settingsState.view.search_services = await call('set_search_key', { service, key });
+    renderSettings();
+    if (key) toast('Key saved in the Keychain');
+}
+
+function soundMenuHtml(view) {
+    const groups = ['macOS', 'Fun'].map((group) => ({
+        label: group,
+        options: view.sounds.filter((sound) => sound.group === group).map((sound) => ({ value: sound.value, label: sound.label })),
+    }));
+    const current = view.sounds.find((sound) => sound.value === view.preferences.sound);
+    return choiceMenuHtml({
+        toggle: 'dropdown-sound',
+        option: 'sound-choice',
+        value: view.preferences.sound,
+        label: current?.label ?? Settings.soundLabel(view.preferences.sound),
+        groups,
+        open: settingsState.openMenu === 'sound',
+    });
+}
+
+function notificationsSectionHtml(view) {
+    const preferences = view.preferences;
+    return sectionHtml(
+        'Notifications',
+        rowHtml('Banners', 'Show a macOS notification when an agent needs you or finishes while Vixen is in the background.', toggleHtml('banners', preferences.banners)) +
+            rowHtml(
+                'Sound',
+                '',
+                `<div class="control-group">
+                     <button class="icon-button" data-action="preview-sound" title="Play" ${preferences.sound ? '' : 'disabled'}>${settingsIcons.play}</button>
+                     ${soundMenuHtml(view)}
+                 </div>`,
+            ) +
+            rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)),
+    );
+}
 
 function mailSectionHtml() {
     const status = Settings.smtpStatus(state.smtp);
@@ -106,58 +270,277 @@ function mailSectionHtml() {
     );
 }
 
+function storageSectionHtml(view) {
+    return sectionHtml(
+        'Storage',
+        rowHtml('Worktrees', `<span class="mono">${escapeHtml(view.worktree_root)}</span>`, `<button class="button" data-reveal="worktrees">${settingsIcons.folder} Show</button>`) +
+            rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`),
+    );
+}
+
+// ---- AI providers -----------------------------------------------------------------
+
+function providerBadgeHtml(kind) {
+    const letters = kind.name.replace(/[^A-Za-z ]/g, '').split(' ').filter(Boolean);
+    const text = (letters.length > 1 && kind.id !== 'google' ? letters[0][0] + letters[1][0] : kind.name.slice(0, 2)).toUpperCase();
+    return `<span class="provider-badge" style="background:${providerColors[kind.id] ?? 'var(--accent)'}">${escapeHtml(text.slice(0, 2))}</span>`;
+}
+
+function addProviderMenuHtml(kinds) {
+    const addable = kinds.filter((kind) => !kind.builtin);
+    const own = (kind) => kind.needs_base_url || kind.auth === 'none';
+    const option = (kind) => ({ value: kind.id, label: kind.name });
+    const groups = [
+        { label: 'Providers', options: addable.filter((kind) => !own(kind)).map(option) },
+        { label: 'Local and custom', options: addable.filter(own).map(option) },
+    ];
+    return choiceMenuHtml({
+        toggle: 'dropdown-add-provider',
+        option: 'add-provider',
+        value: null,
+        label: 'Add provider',
+        groups,
+        open: settingsState.openMenu === 'add-provider',
+        className: 'dropdown-add',
+    });
+}
+
+function providersSectionHtml(view) {
+    const kinds = view.provider_kinds;
+    const cards = view.providers.map((provider) => providerCardHtml(provider, Settings.kindOf(provider, kinds))).join('');
+    return `
+        <section class="settings-section" id="settings-providers">
+            <div class="settings-section-head">
+                <h2>AI providers</h2>
+                ${addProviderMenuHtml(kinds)}
+            </div>
+            <p class="settings-intro">
+                Add as many providers as you like, more than one of the same kind too. Keys are kept in your macOS Keychain.
+                Agents can run on any of them: Claude Code runs its own, and Vixen's engine runs the rest with the same tools, permissions and effort levels.
+            </p>
+            ${
+                cards
+                    ? `<div class="provider-list">${cards}</div>`
+                    : `<div class="settings-card settings-empty">
+                           <div class="settings-label">No providers yet</div>
+                           <div class="settings-help">Agents use Claude Code's own sign-in until you add one.</div>
+                       </div>`
+            }
+        </section>`;
+}
+
+function providerCardHtml(provider, kind) {
+    const open = settingsState.openProvider === provider.id;
+    const status = Settings.providerStatus(provider, kind);
+    const agents = Settings.agentsCanUse(kind);
+    return `
+        <div class="provider-card ${open ? 'open' : ''} ${provider.enabled ? '' : 'disabled'}" data-provider="${escapeHtml(provider.id)}">
+            <div class="provider-head" data-provider-open="${escapeHtml(provider.id)}">
+                ${providerBadgeHtml(kind)}
+                <div class="provider-title">
+                    <div class="settings-label">${escapeHtml(provider.name)}</div>
+                    <div class="settings-help">${kind.builtin ? 'Built in · Uses Claude Code’s own sign-in' : `${escapeHtml(kind.name)} · ${agents ? 'Runs agents in Vixen' : 'Models only'}`}</div>
+                </div>
+                <span class="status-text ${status.tone}"><span class="dot"></span>${escapeHtml(status.label)}</span>
+                ${
+                    kind.builtin
+                        ? '<span class="provider-tag">Always on</span>'
+                        : `<button class="toggle ${provider.enabled ? 'on' : ''}" role="switch" aria-checked="${provider.enabled}" data-provider-enabled="${escapeHtml(provider.id)}" title="${provider.enabled ? 'Switch off' : 'Switch on'}"><span></span></button>`
+                }
+                <span class="provider-chevron">${settingsIcons.chevronRight}</span>
+            </div>
+            ${open ? providerBodyHtml(provider, kind) : ''}
+        </div>`;
+}
+
+function providerBodyHtml(provider, kind) {
+    const id = escapeHtml(provider.id);
+    const keyRow = Settings.needsKey(kind)
+        ? rowHtml(
+              'API key',
+              `${provider.key_hint ? `Saved in the Keychain, ends in <span class="mono">${escapeHtml(provider.key_hint)}</span>.` : 'Not set.'}${
+                  kind.key_url ? ` <button class="link-button" data-open-url="${escapeHtml(kind.key_url)}">Get a key ${settingsIcons.external}</button>` : ''
+              }`,
+              `<form class="inline-form" data-key-form="${id}">
+                   <input type="password" class="input input-key" name="key" placeholder="${provider.key_hint ? 'Replace key' : 'Paste key'}" autocomplete="off" spellcheck="false">
+                   <button class="button" type="submit">Save</button>
+                   ${provider.key_hint ? `<button class="button button-ghost" type="button" data-remove-key="${id}">Remove</button>` : ''}
+               </form>`,
+          )
+        : '';
+    const agentsHelp = kind.builtin
+        ? 'Agents run in Claude Code, with however it is signed in: your Claude subscription, an API key, or a cloud provider set up in Claude Code.'
+        : 'Agents run on these models in Vixen’s own engine: reading, editing, searching and running commands in their worktree, under your permission setting. Models need to support tool calling.';
+
+    return `
+        <div class="provider-body ${settingsState.entering.provider === provider.id ? 'entering' : ''}">
+            ${rowHtml('Name', '', `<input type="text" class="input input-wide" data-provider-field="name" data-id="${id}" value="${escapeHtml(provider.name)}" spellcheck="false" maxlength="60">`)}
+            ${keyRow}
+            ${kind.builtin ? '' : rowHtml(
+                'Base URL',
+                kind.needs_base_url ? 'Required. Where the provider’s API lives.' : `Leave empty for <span class="mono">${escapeHtml(kind.default_base_url)}</span>.`,
+                `<input type="text" class="input input-wide mono" data-provider-field="base_url" data-id="${id}" value="${escapeHtml(provider.base_url)}" placeholder="${escapeHtml(kind.default_base_url || 'https://')}" spellcheck="false">`,
+            )}
+            ${rowHtml('Agents', escapeHtml(agentsHelp), Settings.agentsCanUse(kind) ? `<span class="status-text ok"><span class="dot"></span>Supported</span>` : `<span class="status-text off"><span class="dot"></span>Not supported</span>`)}
+            <div class="settings-row settings-row-stack">
+                ${modelsHeaderHtml(provider, kind)}
+                <div class="model-list" id="models-${id}">${modelListHtml(provider)}</div>
+                <form class="inline-form model-add" data-model-form="${id}">
+                    <input type="text" class="input input-wide mono" name="model" placeholder="Add a model id the list doesn't have" spellcheck="false" autocomplete="off">
+                    <button class="button" type="submit">${settingsIcons.plus} Add</button>
+                </form>
+            </div>
+            ${
+                kind.builtin
+                    ? ''
+                    : `<div class="provider-footer">
+                           <button class="button button-ghost danger-text" data-remove-provider="${id}">${settingsIcons.trash} Remove provider</button>
+                       </div>`
+            }
+        </div>`;
+}
+
+function modelsHeaderHtml(provider, kind) {
+    const id = escapeHtml(provider.id);
+    const filter = settingsState.modelFilter[provider.id] ?? 'all';
+    const refreshing = settingsState.refreshing === provider.id;
+    const source = kind.builtin
+        ? 'Claude Code’s model aliases, which always point at the latest models. Add a full model id to pin a version.'
+        : provider.refreshed_at
+        ? `Listed by the provider. Last refreshed: ${escapeHtml(relativeTime(provider.refreshed_at))}.`
+        : Settings.needsKey(kind)
+          ? 'Vixen’s built-in list. Refresh to load every model and version your key can use.'
+          : 'Refresh to list the models this server has.';
+    return `
+        <div class="models-head">
+            <div class="settings-text">
+                <div class="settings-label">Models <span class="models-count">${provider.models.length} of ${provider.available.length} on</span></div>
+                <div class="settings-help">${source} Agents can pick the models you switch on.</div>
+            </div>
+            ${kind.builtin ? '' : `<button class="button" data-refresh-models="${id}" ${refreshing ? 'disabled' : ''}>${refreshing ? '<span class="spinner"></span> Refreshing' : `${settingsIcons.refresh} Refresh`}</button>`}
+        </div>
+        <div class="models-tools">
+            <div class="models-search">
+                ${settingsIcons.search}
+                <input type="search" data-model-search="${id}" value="${escapeHtml(settingsState.modelQuery[provider.id] ?? '')}" placeholder="Search ${provider.available.length} models" spellcheck="false" autocomplete="off">
+            </div>
+            <div class="segmented" role="radiogroup">
+                <button role="radio" class="${filter === 'all' ? 'active' : ''}" data-model-filter="${id}" data-value="all">All</button>
+                <button role="radio" class="${filter === 'on' ? 'active' : ''}" data-model-filter="${id}" data-value="on">On</button>
+            </div>
+        </div>`;
+}
+
+function modelRowHtml(provider, model, extra = '') {
+    const on = provider.models.includes(model.id);
+    const label = model.name && model.name !== model.id ? `<span class="model-name">${escapeHtml(model.name)}</span><span class="mono model-id">${escapeHtml(model.id)}</span>` : `<span class="mono model-name">${escapeHtml(model.id)}</span>`;
+    return `
+        <label class="model-row ${extra}">
+            <input type="checkbox" data-model-id="${escapeHtml(model.id)}" data-provider-id="${escapeHtml(provider.id)}" ${on ? 'checked' : ''}>
+            ${label}
+            ${model.custom ? '<span class="model-tag">Added by you</span>' : ''}
+        </label>`;
+}
+
+function modelListHtml(provider) {
+    const filter = settingsState.modelFilter[provider.id] ?? 'all';
+    let models = Settings.filterModels(provider.available, settingsState.modelQuery[provider.id]);
+    if (filter === 'on') models = models.filter((model) => provider.models.includes(model.id));
+    const groups = Settings.modelGroups(models);
+    if (!groups.length) {
+        return `<div class="model-empty">${provider.available.length ? 'No models match.' : 'No models yet. Refresh to list them.'}</div>`;
+    }
+
+    const shown = groups.slice(0, MAX_MODEL_GROUPS);
+    const rows = shown
+        .map((group) => {
+            if (group.versions.length === 1) return modelRowHtml(provider, group.versions[0]);
+            const key = `${provider.id}:${group.base}`;
+            const expanded = settingsState.expandedGroups.has(key);
+            const groupState = Settings.groupState(group, provider.models);
+            return `
+                <div class="model-group ${expanded ? 'expanded' : ''}">
+                    <div class="model-row">
+                        <input type="checkbox" data-model-group="${escapeHtml(group.base)}" data-provider-id="${escapeHtml(provider.id)}" ${groupState === 'on' ? 'checked' : ''} ${groupState === 'mixed' ? 'data-mixed="1"' : ''}>
+                        <span class="model-name">${escapeHtml(group.label)}</span>
+                        ${group.label !== group.base ? `<span class="mono model-id">${escapeHtml(group.base)}</span>` : ''}
+                        <button type="button" class="link-button model-versions" data-expand-group="${escapeHtml(key)}">${group.versions.length} versions ${expanded ? settingsIcons.chevron : settingsIcons.chevronRight}</button>
+                    </div>
+                    ${expanded ? group.versions.map((model) => modelRowHtml(provider, model, 'model-version')).join('') : ''}
+                </div>`;
+        })
+        .join('');
+    const more = groups.length > shown.length ? `<div class="model-empty">Showing ${shown.length} of ${groups.length} models. Search to narrow the list.</div>` : '';
+    return rows + more;
+}
+
+/** Checkboxes can only show "mixed" from script. */
+function markMixedCheckboxes(root) {
+    root.querySelectorAll('input[data-mixed]').forEach((input) => (input.indeterminate = true));
+}
+
+function renderModelList(providerId) {
+    const provider = findProvider(providerId);
+    const list = document.getElementById(`models-${providerId}`);
+    if (!provider || !list) return;
+    list.innerHTML = modelListHtml(provider);
+    markMixedCheckboxes(list);
+    const count = list.closest('.settings-row')?.querySelector('.models-count');
+    if (count) count.textContent = `${provider.models.length} of ${provider.available.length} on`;
+}
+
+// ---- Page -------------------------------------------------------------------------
+
+function settingsNavHtml(view) {
+    return `
+        <nav class="settings-nav" aria-label="Settings sections">
+            ${Settings.sections
+                .map(
+                    (section) => `
+                        <button class="settings-nav-item ${section.id === settingsState.section ? 'active' : ''}" data-section="${section.id}" aria-current="${section.id === settingsState.section ? 'page' : 'false'}">
+                            ${settingsIcons.sections[section.id]}<span>${escapeHtml(section.label)}</span>
+                            ${section.id === 'providers' && view.providers.length ? `<span class="settings-nav-count">${view.providers.length}</span>` : ''}
+                        </button>`,
+                )
+                .join('')}
+            <p class="settings-footnote">Vixen ${escapeHtml(view.version)}</p>
+        </nav>`;
+}
+
+function sectionContentHtml(view) {
+    switch (settingsState.section) {
+        case 'agents':
+            return agentsSectionHtml(view);
+        case 'providers':
+            return providersSectionHtml(view);
+        case 'notifications':
+            return notificationsSectionHtml(view);
+        case 'mail':
+            return mailSectionHtml();
+        case 'storage':
+            return storageSectionHtml(view);
+        default:
+            return generalSectionHtml(view);
+    }
+}
+
 function renderSettings() {
     const view = settingsState.view;
     const root = $('#settings');
     if (!view || !root) return;
-    const preferences = view.preferences;
-    const options = (values) => values.map((value) => ({ value, label: value }));
+    // Keep the caret in a field that survives the redraw (such as the model search).
+    const focused = document.activeElement && root.contains(document.activeElement) ? document.activeElement : null;
+    const focusKey = focused?.dataset?.modelSearch ? `[data-model-search="${CSS.escape(focused.dataset.modelSearch)}"]` : null;
 
-    root.innerHTML =
-        sectionHtml(
-            'General',
-            rowHtml('Appearance', '', segmentedHtml('appearance', preferences.appearance, Settings.appearances)) +
-                rowHtml('Open at login', 'Start Vixen in the menu bar when you log in, so mail and services are always ready.', toggleHtml('open_at_login', view.open_at_login)),
-        ) +
-        sectionHtml(
-            'Agents',
-            rowHtml('Model', 'Default uses whatever Claude Code is set to.', segmentedHtml('model', preferences.model, Settings.models)) +
-                rowHtml('Permissions', escapeHtml(Settings.permissionHelp(preferences.permission_mode)), segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes)) +
-                `<div class="settings-row settings-row-stack">
-                     <div class="settings-text">
-                         <div class="settings-label">Your instructions <span class="saved-hint" id="instructions-saved" hidden>Saved</span></div>
-                         <div class="settings-help">Added to every agent's system prompt, on top of the project's CLAUDE.md.</div>
-                     </div>
-                     <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
-                 </div>` +
-                rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', preferences.editor, options(view.editors))) +
-                rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', preferences.terminal, options(view.terminals))) +
-                rowHtml(
-                    'Claude Code',
-                    'Found through your login shell.',
-                    `<span class="mono settings-path" id="claude-path" title="${escapeHtml(view.claude_path ?? '')}">${escapeHtml(view.claude_path ?? 'Looking…')}</span>`,
-                ),
-        ) +
-        sectionHtml(
-            'Notifications',
-            rowHtml('Banners', 'Show a macOS notification when an agent needs you or finishes while Vixen is in the background.', toggleHtml('banners', preferences.banners)) +
-                rowHtml(
-                    'Sound',
-                    '',
-                    `<div class="control-group">
-                         <button class="icon-button" data-action="preview-sound" title="Play" ${preferences.sound ? '' : 'disabled'}>${settingsIcons.play}</button>
-                         ${dropdownHtml('sound', preferences.sound, view.sounds.map((sound) => ({ value: sound, label: Settings.soundLabel(sound) })))}
-                     </div>`,
-                ) +
-                rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)),
-        ) +
-        mailSectionHtml() +
-        sectionHtml(
-            'Storage',
-            rowHtml('Worktrees', `<span class="mono">${escapeHtml(view.worktree_root)}</span>`, `<button class="button" data-reveal="worktrees">${settingsIcons.folder} Show</button>`) +
-                rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`),
-        ) +
-        `<p class="settings-footnote">Vixen ${escapeHtml(view.version)} · Closing the window keeps Vixen running in the menu bar. Quit it from there to stop every service.</p>`;
+    root.innerHTML = `${settingsNavHtml(view)}<div class="settings-content ${settingsState.entering.section ? 'entering' : ''}" id="settings-content">${sectionContentHtml(view)}</div>`;
+    settingsState.entering = { section: false, provider: null };
+    markMixedCheckboxes(root);
+
+    if (focusKey) {
+        const field = root.querySelector(focusKey);
+        field?.focus();
+        field?.setSelectionRange(field.value.length, field.value.length);
+    }
 }
 
 /** The SMTP status changed: refresh only the mail section, so nothing else loses focus. */
@@ -166,15 +549,35 @@ function renderSettingsMail() {
     if (section) section.outerHTML = mailSectionHtml();
 }
 
+function showSection(id) {
+    settingsState.section = Settings.sectionOrDefault(id);
+    settingsState.openMenu = null;
+    localStorage.setItem('vixen.settings.section', settingsState.section);
+    settingsState.entering.section = true;
+    renderSettings();
+    $('#view-settings .page-body')?.scrollTo({ top: 0 });
+}
+
+/** Tell the Agents view that the models it can offer may have changed. */
+function announceProviders() {
+    window.dispatchEvent(new CustomEvent('vixen:providers-changed', { detail: { providers: settingsState.view.providers, kinds: settingsState.view.provider_kinds, preferences: settingsState.view.preferences } }));
+}
+
 // ---- Saving -----------------------------------------------------------------------
 
 async function savePreference(key, value) {
     const previous = settingsState.view.preferences;
     if (previous[key] === value) return;
-    settingsState.view.preferences = Settings.withPreference(previous, key, value);
+    await savePreferences(Settings.withPreference(previous, key, value));
+}
+
+async function savePreferences(preferences) {
+    const previous = settingsState.view.preferences;
+    settingsState.view.preferences = preferences;
     renderSettings();
     try {
-        await call('save_preferences', { preferences: settingsState.view.preferences });
+        await call('save_preferences', { preferences });
+        announceProviders();
     } catch {
         settingsState.view.preferences = previous;
         renderSettings();
@@ -217,63 +620,269 @@ async function applySmtpPort() {
     toast(status.running ? `Catching mail on port ${status.port}` : status.error, status.running ? 'success' : 'error');
 }
 
+function findProvider(id) {
+    return settingsState.view.providers.find((provider) => provider.id === id);
+}
+
+/** Take what a provider command sent back: every provider, and the preferences. */
+function takeProviders(result) {
+    settingsState.view.providers = result.providers;
+    settingsState.view.preferences = result.preferences;
+    announceProviders();
+}
+
+async function addProvider(kind) {
+    settingsState.openMenu = null;
+    const result = await call('add_provider', { kind });
+    takeProviders(result);
+    const added = result.providers.at(-1);
+    settingsState.openProvider = added?.id ?? null;
+    settingsState.entering.provider = settingsState.openProvider;
+    renderSettings();
+    const keyField = document.querySelector(`[data-key-form="${CSS.escape(added?.id ?? '')}"] input`);
+    (keyField ?? document.querySelector(`[data-provider-field="name"][data-id="${CSS.escape(added?.id ?? '')}"]`))?.focus();
+    // A local server needs no key: list its models straight away.
+    const kindInfo = added && Settings.kindOf(added, settingsState.view.provider_kinds);
+    if (kindInfo && !Settings.needsKey(kindInfo) && !kindInfo.needs_base_url) refreshModels(added.id, { quiet: true });
+}
+
+/**
+ * Change a provider here at once, and save it in order behind any earlier change.
+ * `redraw` is 'all', 'models' (just the model list) or 'none'.
+ */
+function changeProvider(id, change, redraw = 'all') {
+    const current = findProvider(id);
+    if (!current) return;
+    const changed = { ...current, ...change };
+    settingsState.view.providers = settingsState.view.providers.map((provider) => (provider.id === id ? changed : provider));
+    if (redraw === 'all') renderSettings();
+    if (redraw === 'models') renderModelList(id);
+
+    settingsState.saving = settingsState.saving.then(async () => {
+        try {
+            const result = await call('save_provider', { provider: changed });
+            // Keep what's on screen (later changes may be queued); take only the preferences,
+            // whose default model may have fallen back.
+            const defaultChanged = result.preferences.provider !== settingsState.view.preferences.provider || result.preferences.model !== settingsState.view.preferences.model;
+            settingsState.view.preferences = result.preferences;
+            announceProviders();
+            if (defaultChanged) toast('Your default model is no longer available, so agents use Claude Code’s own sign-in again.', 'error');
+        } catch {
+            settingsState.view = await invoke('get_settings');
+            renderSettings();
+        }
+    });
+}
+
+async function saveProviderKey(id, key) {
+    if (!key.trim()) return;
+    takeProviders(await call('set_provider_key', { id, key }));
+    renderSettings();
+    toast('Key saved in the Keychain');
+    refreshModels(id, { quiet: true });
+}
+
+async function removeProviderKey(id) {
+    takeProviders(await call('set_provider_key', { id, key: '' }));
+    renderSettings();
+}
+
+async function refreshModels(id, { quiet = false } = {}) {
+    settingsState.refreshing = id;
+    renderSettings();
+    try {
+        const before = findProvider(id)?.available.length ?? 0;
+        takeProviders(await invoke('refresh_provider_models', { id }));
+        const after = findProvider(id)?.available.length ?? 0;
+        if (!quiet || after !== before) toast(`Found ${after} ${after === 1 ? 'model' : 'models'}`);
+    } catch (error) {
+        toast(String(error), 'error');
+    } finally {
+        settingsState.refreshing = null;
+        renderSettings();
+    }
+}
+
+function addCustomModel(id, modelId) {
+    const provider = findProvider(id);
+    const model = modelId.trim();
+    if (!provider || !model) return;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/.test(model)) {
+        toast('Model ids use letters, digits and . _ : / @ + -', 'error');
+        return;
+    }
+    const exists = provider.available.some((candidate) => candidate.id === model);
+    changeProvider(id, {
+        available: exists ? provider.available : [...provider.available, { id: model, name: '', custom: true }],
+        models: Settings.withModel(provider.models, model, true),
+    });
+}
+
+async function removeProvider(id) {
+    const provider = findProvider(id);
+    if (!provider) return;
+    const result = await showDialog({
+        title: `Remove ${provider.name}?`,
+        body: '<p class="dialog-text">Its key is deleted from the Keychain. Agents already running on it fall back to your default model.</p>',
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Remove', value: 'remove', className: 'button-danger' },
+        ],
+    });
+    if (!result) return;
+    takeProviders(await call('remove_provider', { id }));
+    if (settingsState.openProvider === id) settingsState.openProvider = null;
+    renderSettings();
+}
+
 // ---- Events -----------------------------------------------------------------------
+
+function closeMenu() {
+    if (!settingsState.openMenu) return false;
+    settingsState.openMenu = null;
+    renderSettings();
+    return true;
+}
 
 function bindSettingsEvents() {
     const root = $('#settings');
 
     root.addEventListener('click', (event) => {
         const button = event.target.closest('button');
-        if (!button || button.disabled) return;
+        if (button?.disabled) return;
 
-        if (button.dataset.dropdown) {
-            settingsState.openMenu = settingsState.openMenu === button.dataset.dropdown ? null : button.dataset.dropdown;
+        if (!button) {
+            // A click on a provider card's header, away from its switch, opens or closes it.
+            const head = event.target.closest('[data-provider-open]');
+            if (head) {
+                const id = head.dataset.providerOpen;
+                settingsState.openProvider = settingsState.openProvider === id ? null : id;
+                settingsState.entering.provider = settingsState.openProvider;
+                settingsState.openMenu = null;
+                renderSettings();
+            }
+            return;
+        }
+
+        const data = button.dataset;
+        if (data.section) return showSection(data.section);
+        if (data.sectionLink) return showSection(data.sectionLink);
+
+        const menus = { dropdownModel: 'model', dropdownAddProvider: 'add-provider', dropdownSound: 'sound' };
+        const menu = data.dropdown ?? Object.entries(menus).find(([attribute]) => data[attribute])?.[1];
+        if (menu) {
+            settingsState.openMenu = settingsState.openMenu === menu ? null : menu;
             renderSettings();
             root.querySelector('.dropdown.open .dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
             return;
         }
-        if (button.dataset.pref) {
+        if (data.modelChoice !== undefined) {
             settingsState.openMenu = null;
-            savePreference(button.dataset.pref, button.dataset.value);
+            const choice = Settings.parseChoice(data.modelChoice);
+            savePreferences({ ...settingsState.view.preferences, provider: choice.provider, model: choice.model });
             return;
         }
-        if (button.dataset.togglePref) {
-            const key = button.dataset.togglePref;
+        if (data.soundChoice !== undefined) {
+            settingsState.openMenu = null;
+            savePreference('sound', data.soundChoice);
+            // Hear what you picked.
+            if (data.soundChoice) call('play_sound', { name: data.soundChoice }).catch(() => {});
+            return;
+        }
+        if (data.addProvider) return addProvider(data.addProvider).catch(() => {});
+        if (data.pref) {
+            settingsState.openMenu = null;
+            savePreference(data.pref, data.value);
+            return;
+        }
+        if (data.togglePref) {
+            const key = data.togglePref;
             if (key === 'open_at_login') setOpenAtLogin(!settingsState.view.open_at_login);
             else savePreference(key, !settingsState.view.preferences[key]);
             return;
         }
-        if (button.dataset.reveal) call('reveal_folder', { which: button.dataset.reveal });
-        if (button.dataset.action === 'preview-sound') call('play_sound', { name: settingsState.view.preferences.sound });
+        if (data.providerEnabled) {
+            const provider = findProvider(data.providerEnabled);
+            if (provider) changeProvider(provider.id, { enabled: !provider.enabled });
+            return;
+        }
+        if (data.refreshModels) return refreshModels(data.refreshModels);
+        if (data.removeKey) return removeProviderKey(data.removeKey).catch(() => {});
+        if (data.removeSearchKey) return saveSearchKey(data.removeSearchKey, '').catch(() => {});
+        if (data.removeProvider) return removeProvider(data.removeProvider).catch(() => {});
+        if (data.openUrl) return call('open_url', { url: data.openUrl }).catch(() => {});
+        if (data.modelFilter) {
+            settingsState.modelFilter[data.modelFilter] = data.value;
+            renderSettings();
+            return;
+        }
+        if (data.expandGroup) {
+            const key = data.expandGroup;
+            if (settingsState.expandedGroups.has(key)) settingsState.expandedGroups.delete(key);
+            else settingsState.expandedGroups.add(key);
+            renderModelList(key.slice(0, key.indexOf(':')));
+            return;
+        }
+        if (data.reveal) call('reveal_folder', { which: data.reveal });
+        if (data.action === 'preview-sound') call('play_sound', { name: settingsState.view.preferences.sound });
     });
 
     root.addEventListener('submit', (event) => {
         event.preventDefault();
-        if (event.target.id === 'smtp-port-form') applySmtpPort().catch(() => {});
+        const form = event.target;
+        if (form.id === 'smtp-port-form') applySmtpPort().catch(() => {});
+        if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, form.elements.key.value).catch(() => {});
+        if (form.dataset.searchKeyForm && form.elements.key.value.trim()) saveSearchKey(form.dataset.searchKeyForm, form.elements.key.value.trim()).catch(() => {});
+        if (form.dataset.modelForm) addCustomModel(form.dataset.modelForm, form.elements.model.value);
     });
 
     root.addEventListener('input', (event) => {
-        if (event.target.id === 'settings-instructions') saveInstructionsSoon(event.target.value);
+        const target = event.target;
+        if (target.id === 'settings-instructions') saveInstructionsSoon(target.value);
+        if (target.dataset.modelSearch) {
+            settingsState.modelQuery[target.dataset.modelSearch] = target.value;
+            renderModelList(target.dataset.modelSearch);
+        }
+    });
+
+    root.addEventListener('change', (event) => {
+        const target = event.target;
+        if (target.dataset.providerField) {
+            const value = target.value.trim();
+            const provider = findProvider(target.dataset.id);
+            if (!provider || provider[target.dataset.providerField] === value) return;
+            if (target.dataset.providerField === 'name' && !value) {
+                target.value = provider.name;
+                return;
+            }
+            changeProvider(provider.id, { [target.dataset.providerField]: value });
+            return;
+        }
+        if (target.dataset.modelId) {
+            const provider = findProvider(target.dataset.providerId);
+            if (provider) changeProvider(provider.id, { models: Settings.withModel(provider.models, target.dataset.modelId, target.checked) }, 'models');
+            return;
+        }
+        if (target.dataset.modelGroup) {
+            const provider = findProvider(target.dataset.providerId);
+            const group = provider && Settings.modelGroups(provider.available).find((candidate) => candidate.base === target.dataset.modelGroup);
+            if (group) changeProvider(provider.id, { models: Settings.withGroup(provider.models, group, target.checked) }, 'models');
+        }
     });
 
     // Close an open dropdown on a click elsewhere or Escape.
     document.addEventListener('click', (event) => {
-        if (settingsState.openMenu && !event.target.closest('.dropdown')) {
-            settingsState.openMenu = null;
-            renderSettings();
-        }
+        // A click inside a menu redraws it, so its target may already be detached: leave those alone.
+        if (settingsState.openMenu && event.target.isConnected && !event.target.closest('.dropdown')) closeMenu();
     });
     document.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape' && settingsState.openMenu) {
-            settingsState.openMenu = null;
-            renderSettings();
-        }
+        if (event.key === 'Escape') closeMenu();
     });
 
     // The Claude Code path is found in the background; refresh when the page is opened.
     document.querySelectorAll('.nav-item[data-view="settings"]').forEach((item) =>
         item.addEventListener('click', async () => {
-            if (document.activeElement?.id === 'settings-instructions') return;
+            if (document.activeElement && $('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea')) return;
             settingsState.view = await invoke('get_settings');
             renderSettings();
         }),
@@ -295,6 +904,7 @@ async function initSettings() {
     bindSettingsEvents();
     settingsState.view = await invoke('get_settings');
     renderSettings();
+    announceProviders();
     waitForClaudePath();
 }
 

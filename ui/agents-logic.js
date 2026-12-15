@@ -126,6 +126,30 @@
         return `$${value.toFixed(2)}`;
     }
 
+    /** Every token a turn or agent used, cached input included. */
+    function tokenTotal(tokens) {
+        if (!tokens) return 0;
+        return (tokens.input ?? 0) + (tokens.cache_read ?? 0) + (tokens.cache_write ?? 0) + (tokens.output ?? 0);
+    }
+
+    /** 950, 12k, 1.2M. */
+    function formatTokens(count) {
+        const value = count ?? 0;
+        if (value < 1000) return String(value);
+        if (value < 1_000_000) return `${Math.round(value / 1000)}k`;
+        return `${(value / 1_000_000).toFixed(value < 10_000_000 ? 1 : 0)}M`;
+    }
+
+    /** The breakdown shown when hovering a token count. */
+    function tokenBreakdown(tokens) {
+        if (!tokens) return '';
+        const parts = [`${formatTokens(tokens.input)} new input`];
+        if (tokens.cache_read) parts.push(`${formatTokens(tokens.cache_read)} cached`);
+        if (tokens.cache_write) parts.push(`${formatTokens(tokens.cache_write)} written to cache`);
+        parts.push(`${formatTokens(tokens.output)} output`);
+        return parts.join(' · ');
+    }
+
     /** Label and colour for an agent's status dot and pill. */
     function statusInfo(agent) {
         switch (agent.status) {
@@ -260,6 +284,9 @@
         renderMarkdown,
         formatDuration,
         formatCost,
+        formatTokens,
+        tokenTotal,
+        tokenBreakdown,
         statusInfo,
         needsAttention,
         firstNeedingAttention,

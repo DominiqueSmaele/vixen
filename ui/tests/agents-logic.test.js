@@ -59,6 +59,17 @@ test('formats durations', () => {
     assert.equal(logic.formatDuration(undefined), '0s');
 });
 
+test('formats token counts', () => {
+    assert.equal(logic.formatTokens(950), '950');
+    assert.equal(logic.formatTokens(12_345), '12k');
+    assert.equal(logic.formatTokens(1_234_567), '1.2M');
+    assert.equal(logic.formatTokens(23_456_789), '23M');
+    const tokens = { input: 800, cache_read: 12_000, cache_write: 0, output: 95 };
+    assert.equal(logic.tokenTotal(tokens), 12_895);
+    assert.equal(logic.tokenTotal(undefined), 0);
+    assert.equal(logic.tokenBreakdown(tokens), '800 new input · 12k cached · 95 output');
+});
+
 test('formats costs', () => {
     assert.equal(logic.formatCost(0), '$0');
     assert.equal(logic.formatCost(0.004), '<$0.01');
