@@ -425,6 +425,8 @@ impl AgentManager {
                 manager.fail(&id, error);
                 return;
             }
+            // Set up and running: the screen still shows "Setting up" until it hears so.
+            manager.emit_agent(&id);
             manager.write(&id, Input::User(prompt));
         });
 

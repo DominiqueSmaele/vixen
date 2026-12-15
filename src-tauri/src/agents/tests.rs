@@ -206,6 +206,18 @@ async fn creates_an_agent_in_its_own_prepared_worktree_and_runs_the_prompt() {
 
     let notifications = fixture.host.notifications.lock().unwrap();
     assert_eq!(notifications.last().unwrap(), &("Fix the mail filter".to_string(), "Finished. Ready for review.".to_string()));
+
+    // The screen hears that setup is over as soon as it is, not when the turn ends.
+    let statuses: Vec<String> = fixture
+        .host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, payload)| name == "agent-changed" && payload["id"] == created.agent.id.as_str())
+        .map(|(_, payload)| payload["status"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(statuses.iter().any(|status| status == "working"), "{statuses:?}");
 }
 
 #[tokio::test]
