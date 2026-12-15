@@ -155,11 +155,7 @@ impl Preferences {
     /// Reject anything the Settings page can't offer, so a bad value never reaches a command line.
     pub fn validate(&self, providers: &[Provider]) -> Result<(), String> {
         let check = |value: &str, allowed: &[&str], what: &str| {
-            if allowed.contains(&value) {
-                Ok(())
-            } else {
-                Err(format!("Unknown {what}: {value}"))
-            }
+            if allowed.contains(&value) { Ok(()) } else { Err(format!("Unknown {what}: {value}")) }
         };
         check(&self.appearance, APPEARANCES, "appearance")?;
         if providers::is_claude_code(&self.provider) {

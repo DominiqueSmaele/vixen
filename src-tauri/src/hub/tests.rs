@@ -24,13 +24,7 @@ impl Services for FakeServices {
         }]
     }
     fn start<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            if id == "mysql" {
-                Ok(())
-            } else {
-                Err(format!("Unknown service “{id}”"))
-            }
-        })
+        Box::pin(async move { if id == "mysql" { Ok(()) } else { Err(format!("Unknown service “{id}”")) } })
     }
     fn stop(&self, _id: &str) -> Result<(), String> {
         Ok(())

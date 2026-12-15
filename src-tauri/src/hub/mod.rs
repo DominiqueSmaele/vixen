@@ -10,7 +10,7 @@ use crate::engine::tools::{BoxFuture, Decision, Extras, Outcome, Spec};
 use crate::mail::{MailStore, MailSummary};
 use crate::services::ServiceView;
 use http::{Request, Response};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};

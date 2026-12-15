@@ -1,7 +1,7 @@
 //! The tools Vixen's engine gives a model, run inside the agent's worktree.
 //! Names and inputs match Claude Code's, so the transcript shows both engines the same way.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -154,8 +154,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "WebFetch",
-        description:
-            "Fetch a web page or file over http(s) and return it as plain text: documentation, an issue, an API reference. Only for public pages or the user's local sites.",
+        description: "Fetch a web page or file over http(s) and return it as plain text: documentation, an issue, an API reference. Only for public pages or the user's local sites.",
         schema: || {
             json!({"type": "object", "properties": {
                 "url": {"type": "string", "description": "The full URL, starting with https:// or http://."}
@@ -318,10 +317,10 @@ pub async fn run(name: &str, input: &Value, toolbox: &Toolbox) -> Outcome {
             None => Err("command is required.".to_string()),
         },
         _ => {
-            if let Some(extras) = &toolbox.extras {
-                if let Some(outcome) = extras.call(name, input).await {
-                    return outcome;
-                }
+            if let Some(extras) = &toolbox.extras
+                && let Some(outcome) = extras.call(name, input).await
+            {
+                return outcome;
             }
             Err(format!("There is no tool called {name}."))
         }
@@ -366,11 +365,7 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     for name in rest.into_iter().rev() {
         real.push(name);
     }
-    if real.starts_with(&root) {
-        Ok(real)
-    } else {
-        Err(format!("{path} is outside the project. Tools only work inside the agent's worktree."))
-    }
+    if real.starts_with(&root) { Ok(real) } else { Err(format!("{path} is outside the project. Tools only work inside the agent's worktree.")) }
 }
 
 fn read(root: &Path, path: &str, offset: Option<u64>, limit: Option<u64>) -> Result<String, String> {
@@ -564,11 +559,7 @@ async fn web_fetch(client: &reqwest::Client, url: &str) -> Result<String, String
     let body = String::from_utf8_lossy(&bytes);
     let text = if content_type.contains("html") || (content_type.is_empty() && body.trim_start().starts_with('<')) { html_to_text(&body) } else { body.into_owned() };
     let heading = if status.is_success() { format!("{final_url}\n\n") } else { format!("{final_url} answered {status}.\n\n") };
-    if status.is_success() {
-        Ok(cut(&format!("{heading}{}", text.trim())))
-    } else {
-        Err(cut(&format!("{heading}{}", text.trim())))
-    }
+    if status.is_success() { Ok(cut(&format!("{heading}{}", text.trim()))) } else { Err(cut(&format!("{heading}{}", text.trim()))) }
 }
 
 async fn web_search(client: &reqwest::Client, search: &Search, query: &str) -> Result<String, String> {

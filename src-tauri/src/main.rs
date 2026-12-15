@@ -746,11 +746,7 @@ fn tray_tooltip(unread: usize, attention: usize) -> String {
         1 => parts.push("1 new mail".to_string()),
         n => parts.push(format!("{n} new mails")),
     }
-    if parts.is_empty() {
-        "Vixen".to_string()
-    } else {
-        format!("Vixen · {}", parts.join(" · "))
-    }
+    if parts.is_empty() { "Vixen".to_string() } else { format!("Vixen · {}", parts.join(" · ")) }
 }
 
 /// (Re)start the SMTP listener on `port`, replacing any listener already running.

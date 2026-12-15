@@ -3,7 +3,7 @@
 //! so `wire::parse` reads both the same way, and hands out the text as it arrives.
 
 use crate::providers::Api;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 /// One server-sent event.
 #[derive(Debug, PartialEq)]
@@ -201,10 +201,11 @@ impl Assembler {
             }
             "content_block_stop" => {
                 let piece = self.pieces.get(index).cloned().unwrap_or_default();
-                if let Some(block) = self.body["content"].get_mut(index) {
-                    if block.get("input").is_some() && !piece.trim().is_empty() {
-                        block["input"] = serde_json::from_str(&piece).unwrap_or_else(|_| json!({ "unparsed_arguments": piece }));
-                    }
+                if let Some(block) = self.body["content"].get_mut(index)
+                    && block.get("input").is_some()
+                    && !piece.trim().is_empty()
+                {
+                    block["input"] = serde_json::from_str(&piece).unwrap_or_else(|_| json!({ "unparsed_arguments": piece }));
                 }
             }
             "message_delta" => {
@@ -284,10 +285,10 @@ impl Assembler {
             if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
                 slot["id"] = json!(id);
             }
-            if let Some(name) = call["function"]["name"].as_str().filter(|name| !name.is_empty()) {
-                if slot["function"]["name"] == "" {
-                    slot["function"]["name"] = json!(name);
-                }
+            if let Some(name) = call["function"]["name"].as_str().filter(|name| !name.is_empty())
+                && slot["function"]["name"] == ""
+            {
+                slot["function"]["name"] = json!(name);
             }
             match &call["function"]["arguments"] {
                 Value::String(piece) => self.pieces[index].push_str(piece),
@@ -387,7 +388,7 @@ fn merge_reasoning(message: &mut Value, details: &[Value]) {
 mod tests {
     use super::*;
     use crate::agents::stream::Tokens;
-    use crate::engine::wire::{parse, Stop};
+    use crate::engine::wire::{Stop, parse};
 
     fn assemble(api: Api, stream: &str) -> (Value, String) {
         let mut parser = Parser::default();
@@ -401,10 +402,10 @@ mod tests {
                 }
             }
         }
-        if let Some(event) = parser.finish() {
-            if let Some(text) = assembler.take(&event).unwrap() {
-                shown.push_str(&text);
-            }
+        if let Some(event) = parser.finish()
+            && let Some(text) = assembler.take(&event).unwrap()
+        {
+            shown.push_str(&text);
         }
         (assembler.finish().unwrap(), shown)
     }

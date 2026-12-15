@@ -73,7 +73,7 @@ impl AgentManager {
             Role::Reviewer => return Err("A reviewer works in its author's worktree. Update the author instead.".into()),
             _ if agent.base_commit.is_empty() => return Err("The agent is still being set up.".into()),
             _ if matches!(agent.status, AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Preparing) => {
-                return Err("The agent is working. Update it once it's done, so its files don't change under it.".into())
+                return Err("The agent is working. Update it once it's done, so its files don't change under it.".into());
             }
             _ => {}
         }

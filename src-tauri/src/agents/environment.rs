@@ -311,11 +311,7 @@ pub fn identifier(text: &str) -> String {
         }
     }
     let out = out.trim_matches('_').to_string();
-    if out.is_empty() {
-        "app".into()
-    } else {
-        out
-    }
+    if out.is_empty() { "app".into() } else { out }
 }
 
 /// `<base>_<agent>`, kept within the 63 characters both MySQL and PostgreSQL allow.
@@ -419,7 +415,9 @@ mod tests {
 
     #[test]
     fn handles_node_and_prisma_style_urls() {
-        let plan = changes("NODE_ENV=development\nPORT=3000\nDATABASE_URL=postgresql://dev:pw@localhost:5432/shop?schema=public\nREDIS_URL=redis://127.0.0.1:6379\nSMTP_HOST=127.0.0.1\nSMTP_PORT=2525\nNEXTAUTH_URL=http://localhost:3000\n");
+        let plan = changes(
+            "NODE_ENV=development\nPORT=3000\nDATABASE_URL=postgresql://dev:pw@localhost:5432/shop?schema=public\nREDIS_URL=redis://127.0.0.1:6379\nSMTP_HOST=127.0.0.1\nSMTP_PORT=2525\nNEXTAUTH_URL=http://localhost:3000\n",
+        );
         assert_eq!(value(&plan, "PORT"), Some("8101"));
         assert_eq!(value(&plan, "NEXTAUTH_URL"), Some("http://127.0.0.1:8101"));
         assert_eq!(value(&plan, "DATABASE_URL"), Some("postgresql://dev:pw@localhost:5432/shop_fix_login?schema=public"));

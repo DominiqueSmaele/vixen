@@ -25,11 +25,7 @@ pub fn set(account: &str, secret: &str) -> Result<(), String> {
     child.stdin.take().ok_or("No stdin")?.write_all(format!("add-generic-password -U -a {account} -s {SERVICE} -l Vixen -w {secret}\n").as_bytes()).map_err(|e| e.to_string())?;
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     // `security -i` exits 0 even when a command fails: read the key back to be sure.
-    if get(account).as_deref() == Some(secret) {
-        Ok(())
-    } else {
-        Err(format!("Couldn't save the key in the Keychain. {}", String::from_utf8_lossy(&output.stderr).trim()))
-    }
+    if get(account).as_deref() == Some(secret) { Ok(()) } else { Err(format!("Couldn't save the key in the Keychain. {}", String::from_utf8_lossy(&output.stderr).trim())) }
 }
 
 pub fn get(account: &str) -> Option<String> {

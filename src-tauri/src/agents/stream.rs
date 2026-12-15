@@ -3,7 +3,7 @@
 //! permission requests and the end-of-turn summary.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const MAX_OUTPUT_CHARS: usize = 20_000;
 
@@ -147,11 +147,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         Some("rate_limit_event") => {
             let windows = &value["rate_limit_info"]["unifiedWindows"];
             let usage = Usage { session: window(&windows["five_hour"]), weekly: window(&windows["seven_day"]) };
-            if usage.session.is_some() || usage.weekly.is_some() {
-                vec![Event::Usage(usage)]
-            } else {
-                Vec::new()
-            }
+            if usage.session.is_some() || usage.weekly.is_some() { vec![Event::Usage(usage)] } else { Vec::new() }
         }
         Some("control_request") if value["request"]["subtype"] == "can_use_tool" => vec![Event::PermissionRequest {
             request_id: value["request_id"].as_str().unwrap_or_default().to_string(),
@@ -345,10 +341,10 @@ impl Transcript {
     /// Permission cards can't be answered once the process that asked is gone.
     pub fn expire_permissions(&mut self) {
         for entry in &mut self.entries {
-            if let Entry::Permission { decision, .. } = entry {
-                if decision.is_none() {
-                    *decision = Some(false);
-                }
+            if let Entry::Permission { decision, .. } = entry
+                && decision.is_none()
+            {
+                *decision = Some(false);
             }
         }
     }
@@ -381,11 +377,7 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
     };
 
     let summary = summary.lines().next().unwrap_or_default().trim().to_string();
-    if summary.is_empty() {
-        name.to_string()
-    } else {
-        summary
-    }
+    if summary.is_empty() { name.to_string() } else { summary }
 }
 
 fn relative_path(path: &str, worktree: &str) -> String {

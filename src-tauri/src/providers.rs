@@ -479,22 +479,14 @@ pub fn validate_base_url(url: &str) -> Result<(), String> {
     let ok = host.is_some_and(|host| !host.is_empty() && !host.starts_with('/'))
         && url.len() <= 300
         && !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\');
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("Not a usable base URL: {url}"))
-    }
+    if ok { Ok(()) } else { Err(format!("Not a usable base URL: {url}")) }
 }
 
 /// Model ids end up as a `--model` argument, so keep them to what model ids look like.
 pub fn validate_model_id(id: &str) -> Result<(), String> {
     let ok =
         !id.is_empty() && id.len() <= 200 && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && id.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@+-".contains(c));
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("Not a valid model id: {id}"))
-    }
+    if ok { Ok(()) } else { Err(format!("Not a valid model id: {id}")) }
 }
 
 /// API keys are stored and sent as they are; refuse anything that isn't a plain token.

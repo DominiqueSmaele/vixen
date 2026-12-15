@@ -9,7 +9,7 @@ pub mod tools;
 pub mod wire;
 
 use crate::agents::stream::{Event, Tokens};
-use crate::providers::{error_message, Api, Endpoint};
+use crate::providers::{Api, Endpoint, error_message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -21,7 +21,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tools::Decision;
 use wire::{Ask, Reply, Stop};
 
-pub use tools::{Search, SEARCH_SERVICES};
+pub use tools::{SEARCH_SERVICES, Search};
 
 /// Tool rounds in one turn before the engine stops and asks the user to continue.
 const MAX_STEPS: usize = 150;
@@ -290,12 +290,13 @@ async fn read_stream(mut response: reqwest::Response, api: Api, live: Option<&Li
             Ok(None) => break,
             Err(error) => return Err(sse::Broken { message: format!("The reply broke off: {}", plain_error(&error)), retry: true }),
         }
-        if let Some(live) = live {
-            if !pending.is_empty() && last_sent.elapsed() >= LIVE_EVERY {
-                live(LiveText::More(std::mem::take(&mut pending)));
-                *shown = true;
-                last_sent = Instant::now();
-            }
+        if let Some(live) = live
+            && !pending.is_empty()
+            && last_sent.elapsed() >= LIVE_EVERY
+        {
+            live(LiveText::More(std::mem::take(&mut pending)));
+            *shown = true;
+            last_sent = Instant::now();
         }
     }
     if let Some(event) = parser.finish() {
@@ -430,10 +431,10 @@ impl Engine {
     /// grown large, or when the provider says it no longer fits. Comes with the text to show.
     /// None if the user stopped it.
     async fn ask(&mut self, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> Option<Result<(Reply, String), String>> {
-        if self.last_input > COMPACT_AT {
-            if let Err(error) = until_interrupted(self.compact(), inbox, queued).await? {
-                return Some(Err(error));
-            }
+        if self.last_input > COMPACT_AT
+            && let Err(error) = until_interrupted(self.compact(), inbox, queued).await?
+        {
+            return Some(Err(error));
         }
         let mut compacted = false;
         loop {
@@ -480,7 +481,7 @@ impl Engine {
                 }
                 Err(Failure::NoTools) => return Some(Err("This model can't use tools, which an agent needs. Pick another model.".into())),
                 Err(Failure::Overflow) if compacted => {
-                    return Some(Err("The conversation is too long for this model, even summarized. Start a new agent, or pick a model with a larger context window.".into()))
+                    return Some(Err("The conversation is too long for this model, even summarized. Start a new agent, or pick a model with a larger context window.".into()));
                 }
                 Err(Failure::Overflow) => {
                     compacted = true;
@@ -729,13 +730,7 @@ const SUMMARY_HEADER: &str =
 /// The conversation as plain text for summarizing: long outputs clipped, and the middle
 /// left out when even that is too long (the first request and the latest steps stay).
 fn condense(history: &[Item]) -> String {
-    let clip = |text: &str, max: usize| -> String {
-        if text.chars().count() <= max {
-            text.to_string()
-        } else {
-            format!("{}…", text.chars().take(max).collect::<String>())
-        }
-    };
+    let clip = |text: &str, max: usize| -> String { if text.chars().count() <= max { text.to_string() } else { format!("{}…", text.chars().take(max).collect::<String>()) } };
     let parts: Vec<String> = history
         .iter()
         .map(|item| match item {
@@ -798,11 +793,7 @@ async fn join_all<F: Future + Unpin>(mut futures: Vec<F>) -> Vec<F::Output> {
                 }
             }
         }
-        if pending {
-            std::task::Poll::Pending
-        } else {
-            std::task::Poll::Ready(())
-        }
+        if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
     })
     .await;
     outputs.into_iter().map(|output| output.expect("every future finished")).collect()

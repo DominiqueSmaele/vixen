@@ -6,7 +6,7 @@ use super::tools::Spec;
 use super::{Call, Item, ToolOutput};
 use crate::agents::stream::Tokens;
 use crate::providers::{Api, Endpoint};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// What one request needs besides the conversation.
 pub struct Ask<'a> {
@@ -78,13 +78,12 @@ fn push(messages: &mut Vec<Value>, role: &str, key: &str, parts: Vec<Value>) {
     if parts.is_empty() {
         return;
     }
-    if let Some(last) = messages.last_mut() {
-        if last["role"] == role {
-            if let Some(existing) = last[key].as_array_mut() {
-                existing.extend(parts);
-                return;
-            }
-        }
+    if let Some(last) = messages.last_mut()
+        && last["role"] == role
+        && let Some(existing) = last[key].as_array_mut()
+    {
+        existing.extend(parts);
+        return;
     }
     messages.push(json!({ "role": role, key: parts }));
 }
@@ -146,11 +145,7 @@ fn anthropic_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, Strin
 /// Anthropic's web search: the newer version needs Claude 4.6 or later.
 fn anthropic_search_tool(model: &str) -> &'static str {
     let older = ["claude-3", "-4-0", "-4-1", "-4-5", "-4-2025", "opus-4-2", "sonnet-4-2"];
-    if older.iter().any(|marker| model.contains(marker)) {
-        "web_search_20250305"
-    } else {
-        "web_search_20260318"
-    }
+    if older.iter().any(|marker| model.contains(marker)) { "web_search_20250305" } else { "web_search_20260318" }
 }
 
 fn anthropic_reply(body: &Value) -> Result<Reply, String> {

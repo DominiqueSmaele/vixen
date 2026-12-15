@@ -268,11 +268,7 @@ impl AgentManager {
         } else {
             "Check its changes (agent_read gives its diff summary; its files are in its worktree), then agent_merge it into your branch, send it follow-ups with agent_send, or agent_discard it."
         };
-        if message.is_empty() {
-            format!("[Vixen] {head}\n\n{next}")
-        } else {
-            format!("[Vixen] {head} Its last message:\n\n{message}\n\n{next}")
-        }
+        if message.is_empty() { format!("[Vixen] {head}\n\n{next}") } else { format!("[Vixen] {head} Its last message:\n\n{message}\n\n{next}") }
     }
 
     /// What an agent should know about the team it's part of.
@@ -302,11 +298,7 @@ impl AgentManager {
 }
 
 fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        format!("{}…", text.chars().take(max).collect::<String>())
-    }
+    if text.chars().count() <= max { text.to_string() } else { format!("{}…", text.chars().take(max).collect::<String>()) }
 }
 
 const REVIEW_TASK: &str = "Review the changes on this branch.";

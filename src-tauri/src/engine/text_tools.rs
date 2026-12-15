@@ -5,7 +5,7 @@
 
 use super::tools::Spec;
 use super::{Call, Item};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Call ids made from text blocks, so they're told apart from native calls.
 pub const ID_PREFIX: &str = "vixen_text_";

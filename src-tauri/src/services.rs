@@ -492,11 +492,7 @@ impl ServiceManager {
         self.pipe_logs(def, child.stderr.take());
 
         let status = child.wait().await.map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("Command failed ({status}). Check the log."))
-        }
+        if status.success() { Ok(()) } else { Err(format!("Command failed ({status}). Check the log.")) }
     }
 
     fn pipe_logs<R: AsyncRead + Unpin + Send + 'static>(&self, def: &'static ServiceDef, stream: Option<R>) {

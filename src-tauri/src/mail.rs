@@ -2,8 +2,8 @@ use base64::Engine;
 use mail_parser::{AddressList, Message, MessageParser};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What the inbox list shows. Stored next to the raw `.eml` as `<id>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,11 +249,7 @@ fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect();
     let trimmed = cleaned.trim_start_matches('.').trim();
 
-    if trimmed.is_empty() {
-        "attachment".into()
-    } else {
-        trimmed.to_string()
-    }
+    if trimmed.is_empty() { "attachment".into() } else { trimmed.to_string() }
 }
 
 /// `report.pdf`, then `report (1).pdf`, … so a save never overwrites a file.

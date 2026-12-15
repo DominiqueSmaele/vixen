@@ -2,10 +2,10 @@
 //! agent's own app. Engine agents call them directly; Claude Code agents through MCP.
 
 use super::http::{Request, Response};
-use super::{team, Hub};
-use crate::engine::tools::{fail, html_to_text, ok, Decision, Outcome, Spec};
+use super::{Hub, team};
+use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
 use crate::mail::MailSummary;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 const MAIL_LIST_LIMIT: usize = 20;
@@ -119,21 +119,20 @@ pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
     let read_only = DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || team::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")));
-    if read_only || mode != "default" {
-        Decision::Allow
-    } else {
-        Decision::Ask
-    }
+    if read_only || mode != "default" { Decision::Allow } else { Decision::Ask }
 }
 
 /// For the agent's system prompt.
 pub fn instructions(hub: &Hub, agent: &str) -> String {
     let team = if team::offered(hub, agent) { "\n- agent_spawn, agent_list, agent_wait, agent_read, agent_send, agent_merge and agent_discard run your team." } else { "" };
-    format!("{}{team}", "\n\nVixen's own tools (for Claude Code they are the `vixen` MCP server):\n\
+    format!(
+        "{}{team}",
+        "\n\nVixen's own tools (for Claude Code they are the `vixen` MCP server):\n\
      - Mail the app sends is caught by Vixen, never delivered. Check it with mail_list, mail_read and mail_wait, for example to follow a verification or password reset link while testing.\n\
      - services lists Vixen's local MySQL, PostgreSQL, Redis and so on; service_start starts one if the app needs it.\n\
      - dev_server runs this worktree's app on its own port, so you can check pages with WebFetch or curl.\n\
-     - environment says how this worktree's app is set up.")
+     - environment says how this worktree's app is set up."
+    )
 }
 
 pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome {

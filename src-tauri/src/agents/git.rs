@@ -174,11 +174,7 @@ pub fn slugify(text: &str) -> String {
         let cut = slug[..=MAX].rfind('-').filter(|&at| at > MAX / 2).unwrap_or(MAX);
         slug.truncate(cut);
     }
-    if slug.is_empty() {
-        "task".to_string()
-    } else {
-        slug
-    }
+    if slug.is_empty() { "task".to_string() } else { slug }
 }
 
 #[cfg(test)]

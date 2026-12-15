@@ -18,7 +18,7 @@ use crate::providers::Endpoint;
 use chrono::{DateTime, Local};
 use environment::{AgentEnv, Database};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use setup::ProjectSettings;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -331,11 +331,7 @@ impl AgentOptions {
 
     /// Which runtime a pick runs on.
     fn runtime(&self, choice: Option<&ModelChoice>) -> Runtime {
-        if self.resolve(choice).0.is_some() {
-            Runtime::Engine
-        } else {
-            Runtime::ClaudeCode
-        }
+        if self.resolve(choice).0.is_some() { Runtime::Engine } else { Runtime::ClaudeCode }
     }
 
     /// Refuse a pick the composer couldn't have offered.
@@ -709,11 +705,11 @@ impl AgentManager {
         })?;
         self.emit_entry(id, index);
 
-        if !self.running.lock().unwrap().contains_key(id) {
-            if let Err(error) = self.start(id) {
-                self.fail(id, error.clone());
-                return Err(error);
-            }
+        if !self.running.lock().unwrap().contains_key(id)
+            && let Err(error) = self.start(id)
+        {
+            self.fail(id, error.clone());
+            return Err(error);
         }
         self.write(id, Input::User(text.to_string()));
         Ok(())
@@ -1776,10 +1772,10 @@ fn create_pull_request(launch: &Launch, agent: &Agent, message: &str) -> Result<
         return link(&stdout).ok_or_else(|| "gh opened the pull request but didn't say where.".to_string());
     }
     // One opened outside Vixen for this branch already: use that.
-    if stderr.contains("already exists") {
-        if let Some(url) = link(&stderr) {
-            return Ok(url);
-        }
+    if stderr.contains("already exists")
+        && let Some(url) = link(&stderr)
+    {
+        return Ok(url);
     }
     if stderr.contains("gh auth login") || stderr.contains("not logged") {
         return Err("gh isn't signed in to GitHub. Run `gh auth login` in a terminal, then try again.".into());
