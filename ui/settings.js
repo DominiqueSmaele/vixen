@@ -3,7 +3,10 @@
 // Uses the helpers app.js defines ($, call, toast, escapeHtml, envBlock, mailEnvLines, state,
 // showDialog, relativeTime, choiceMenuHtml).
 
-const Settings = window.SettingsLogic;
+import { agentState } from './agents.js';
+import { $, call, choiceMenuHtml, copyText, escapeHtml, invoke, relativeTime, renderSmtp, showDialog, stackEnvHtml, state, toast } from './app.js';
+import { ContextMenu } from './context-menu.js';
+import * as Settings from './settings-logic.js';
 
 const settingsState = {
     view: null,
@@ -617,7 +620,6 @@ function renderSettings() {
 }
 
 /** The SMTP status changed: refresh only the mail section, so nothing else loses focus. */
-// biome-ignore lint/correctness/noUnusedVariables: app.js calls it when the SMTP status changes
 function renderSettingsMail() {
     const section = $('#settings-mail');
     if (section) section.outerHTML = mailSectionHtml();
@@ -721,7 +723,7 @@ async function addProvider(kind) {
     (keyField ?? document.querySelector(`[data-provider-field="name"][data-id="${CSS.escape(added?.id ?? '')}"]`))?.focus();
     // A local server needs no key: list its models straight away.
     const kindInfo = added && Settings.kindOf(added, settingsState.view.provider_kinds);
-    if (kindInfo && !Settings.needsKey(kindInfo) && !kindInfo.needs_base_url) refreshModels(added.id, { quiet: true });
+    if (kindInfo && !Settings.needsKey(kindInfo) && !kindInfo.needs_base_url) void refreshModels(added.id, { quiet: true });
 }
 
 /**
@@ -757,7 +759,7 @@ async function saveProviderKey(id, key) {
     takeProviders(await call('set_provider_key', { id, key }));
     renderSettings();
     toast('Key saved in the Keychain');
-    refreshModels(id, { quiet: true });
+    void refreshModels(id, { quiet: true });
 }
 
 async function removeProviderKey(id) {
@@ -857,12 +859,12 @@ function bindSettingsEvents() {
         if (data.modelChoice !== undefined) {
             settingsState.openMenu = null;
             const choice = Settings.parseChoice(data.modelChoice);
-            savePreferences({ ...settingsState.view.preferences, provider: choice.provider, model: choice.model });
+            void savePreferences({ ...settingsState.view.preferences, provider: choice.provider, model: choice.model });
             return;
         }
         if (data.soundChoice !== undefined) {
             settingsState.openMenu = null;
-            savePreference('sound', data.soundChoice);
+            void savePreference('sound', data.soundChoice);
             // Hear what you picked.
             if (data.soundChoice) call('play_sound', { name: data.soundChoice }).catch(() => {});
             return;
@@ -870,11 +872,11 @@ function bindSettingsEvents() {
         if (data.addProvider) return addProvider(data.addProvider).catch(() => {});
         if (data.pref) {
             settingsState.openMenu = null;
-            savePreference(data.pref, data.value);
+            void savePreference(data.pref, data.value);
             return;
         }
         if (data.deleteTemplate) {
-            call('delete_template', { name: data.deleteTemplate }).then((templates) => {
+            void call('delete_template', { name: data.deleteTemplate }).then((templates) => {
                 settingsState.view.templates = templates;
                 agentState.templates = templates;
                 renderSettings();
@@ -883,8 +885,8 @@ function bindSettingsEvents() {
         }
         if (data.togglePref) {
             const key = data.togglePref;
-            if (key === 'open_at_login') setOpenAtLogin(!settingsState.view.open_at_login);
-            else savePreference(key, !settingsState.view.preferences[key]);
+            if (key === 'open_at_login') void setOpenAtLogin(!settingsState.view.open_at_login);
+            else void savePreference(key, !settingsState.view.preferences[key]);
             return;
         }
         if (data.providerEnabled) {
@@ -910,8 +912,8 @@ function bindSettingsEvents() {
             renderModelList(key.slice(0, key.indexOf(':')));
             return;
         }
-        if (data.reveal) call('reveal_folder', { which: data.reveal });
-        if (data.action === 'preview-sound') call('play_sound', { name: settingsState.view.preferences.sound });
+        if (data.reveal) void call('reveal_folder', { which: data.reveal });
+        if (data.action === 'preview-sound') void call('play_sound', { name: settingsState.view.preferences.sound });
     });
 
     root.addEventListener('submit', (event) => {
@@ -993,10 +995,8 @@ async function initSettings() {
     settingsState.view = await invoke('get_settings');
     renderSettings();
     announceProviders();
-    waitForClaudePath();
+    void waitForClaudePath();
 }
-
-initSettings();
 
 // ---- Right-click menus ----------------------------------------------------------------------
 
@@ -1021,3 +1021,5 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
         { label: 'Remove Provider…', hidden: kind?.builtin, danger: true, run: () => removeProvider(provider.id) },
     ];
 });
+
+export { initSettings, renderSettingsMail };

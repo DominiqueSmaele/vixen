@@ -1,13 +1,16 @@
 {
     "private": true,
+    "type": "module",
     "scripts": {
-        "test": "node --test ui/tests/*.test.js && cd src-tauri && cargo nextest run",
+        "dev": "vp dev",
+        "build": "vp build",
+        "test": "vp test run && cd src-tauri && cargo nextest run",
         "test:claude": "cd src-tauri && cargo nextest run --run-ignored only --no-capture real_claude",
-        "fmt": "biome format --write && cd src-tauri && cargo fmt",
-        "lint": "typos && biome check && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",
+        "fmt": "vp fmt && cd src-tauri && cargo fmt",
+        "lint": "typos && vp check --deny-warnings && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",
         "check": "npm run lint && npm test"
     },
     "devDependencies": {
-        "@biomejs/biome": "2.6.11"
+        "vite-plus": "1.10.0"
     }
 }

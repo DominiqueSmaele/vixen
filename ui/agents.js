@@ -1,8 +1,10 @@
 // The Agents view: the sidebar's task list, a quiet chat column, the diff, and a worktree panel.
 // Uses the helpers app.js defines ($, call, toast, showDialog, escapeHtml, relativeTime, state).
 
-const Agents = window.AgentsLogic;
-const ModelChoices = window.SettingsLogic;
+import * as Agents from './agents-logic.js';
+import { $, appendLog, call, choiceMenuHtml, copyText, escapeHtml, invoke, listen, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.js';
+import { ContextMenu } from './context-menu.js';
+import * as Settings from './settings-logic.js';
 
 const agentState = {
     projects: [],
@@ -29,9 +31,9 @@ const agentState = {
     /** Which of the sidebar's pinned groups are open: Working is unless closed, Settled isn't unless opened. */
     groupsOpen: { working: localStorage.getItem('vixen.working') !== 'closed', settled: localStorage.getItem('vixen.settled') === 'open' },
     /** What agents can run on, from the Settings page; Claude Code's sign-in until it has loaded. */
-    modelGroups: ModelChoices.modelChoices([], []),
+    modelGroups: Settings.modelChoices([], []),
     /** The Settings default, as a choice value. */
-    defaultModel: ModelChoices.choiceValue({ provider: '', model: '' }),
+    defaultModel: Settings.choiceValue({ provider: '', model: '' }),
     /** The model picked for the next agent; null follows the default. */
     modelChoice: null,
     /** The Settings default effort, and the one picked for the next agent (null follows it). */
@@ -594,17 +596,17 @@ function renderSidePanel() {
 
 /** The model an agent runs on, for its side panel. */
 function agentModelLabel(agent) {
-    if (!agent.choice) return `${ModelChoices.choiceLabel(agentState.defaultModel, agentState.modelGroups) ?? 'Claude Code default'} (default)`;
-    const value = ModelChoices.choiceValue(agent.choice);
-    return ModelChoices.choiceLabel(value, agentState.modelGroups) ?? `${agent.choice.model || 'Default'} (provider unavailable)`;
+    if (!agent.choice) return `${Settings.choiceLabel(agentState.defaultModel, agentState.modelGroups) ?? 'Claude Code default'} (default)`;
+    const value = Settings.choiceValue(agent.choice);
+    return Settings.choiceLabel(value, agentState.modelGroups) ?? `${agent.choice.model || 'Default'} (provider unavailable)`;
 }
 
 /** The model for the next agent, or for the open agent from its next message. */
 function modelPickerHtml(agent) {
-    const value = agent ? (agent.choice ? ModelChoices.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
-    const label = agent ? agentModelLabel(agent) : (ModelChoices.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default');
+    const value = agent ? (agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
+    const label = agent ? agentModelLabel(agent) : (Settings.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default');
     // An agent's conversation can only go on in the runtime it started in.
-    const groups = agent ? ModelChoices.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
+    const groups = agent ? Settings.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
     return choiceMenuHtml({
         toggle: 'agent-model-menu',
         option: 'agent-model',
@@ -626,13 +628,13 @@ async function pickModel(value) {
         $('#new-agent-input')?.focus();
         return;
     }
-    const current = agent.choice ? ModelChoices.choiceValue(agent.choice) : agentState.defaultModel;
+    const current = agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel;
     if (value === current) {
         renderPickers();
         return;
     }
     const previous = agent.choice;
-    agent.choice = ModelChoices.parseChoice(value);
+    agent.choice = Settings.parseChoice(value);
     renderPickers();
     renderSidePanel();
     try {
@@ -646,7 +648,7 @@ async function pickModel(value) {
 }
 
 function permissionLabel(value) {
-    return ModelChoices.permissionModes.find((mode) => mode.value === value)?.label ?? value;
+    return Settings.permissionModes.find((mode) => mode.value === value)?.label ?? value;
 }
 
 /** What the next agent, or the open agent from its next message, may do without asking. */
@@ -658,7 +660,7 @@ function permissionPickerHtml(agent) {
         value,
         // The modes read clearly on their own; a shorter label leaves room in the composer.
         label: value === 'auto' ? 'Auto mode' : permissionLabel(value),
-        groups: [{ label: 'Permissions', options: ModelChoices.permissionModes.map((mode) => ({ value: mode.value, label: mode.label, model: mode.help })) }],
+        groups: [{ label: 'Permissions', options: Settings.permissionModes.map((mode) => ({ value: mode.value, label: mode.label, model: mode.help })) }],
         open: agentState.openMenu === 'permission',
         className: 'model-picker permission-picker',
         align: agent ? 'left' : 'right',
@@ -687,7 +689,7 @@ async function pickPermission(value) {
 }
 
 function effortLabel(value) {
-    return ModelChoices.efforts.find((effort) => effort.value === value)?.label ?? 'Default';
+    return Settings.efforts.find((effort) => effort.value === value)?.label ?? 'Default';
 }
 
 /** Effort for the next agent, or for the open agent from its next message. */
@@ -698,7 +700,7 @@ function effortPickerHtml(agent) {
         option: 'agent-effort',
         value,
         label: `Effort: ${effortLabel(value)}`,
-        groups: [{ label: 'Effort', options: ModelChoices.efforts.map((effort) => ({ value: effort.value, label: effort.label, model: effort.help })) }],
+        groups: [{ label: 'Effort', options: Settings.efforts.map((effort) => ({ value: effort.value, label: effort.label, model: effort.help })) }],
         open: agentState.openMenu === 'effort',
         className: 'model-picker effort-picker',
     });
@@ -805,9 +807,9 @@ function takeModelChoices({ providers, kinds, preferences }) {
     if (agentState.effortChoice === agentState.defaultEffort) agentState.effortChoice = null;
     agentState.defaultPermission = preferences.permission_mode ?? 'auto';
     if (agentState.permissionChoice === agentState.defaultPermission) agentState.permissionChoice = null;
-    agentState.modelGroups = ModelChoices.modelChoices(providers, kinds);
-    agentState.defaultModel = ModelChoices.choiceValue({ provider: preferences.provider, model: preferences.model });
-    const offered = (value) => ModelChoices.choiceLabel(value, agentState.modelGroups) !== null;
+    agentState.modelGroups = Settings.modelChoices(providers, kinds);
+    agentState.defaultModel = Settings.choiceValue({ provider: preferences.provider, model: preferences.model });
+    const offered = (value) => Settings.choiceLabel(value, agentState.modelGroups) !== null;
     if (agentState.modelChoice && (!offered(agentState.modelChoice) || agentState.modelChoice === agentState.defaultModel)) agentState.modelChoice = null;
     renderPickers();
     renderSidePanel();
@@ -857,7 +859,7 @@ function renderNewTask(main) {
             <div class="composer-hint">Enter to start · Shift+Enter for a new line · Paste or drop images · ⌘N for another agent</div>
         </div>`;
     autosize($('#new-agent-input'));
-    loadBranches(project?.id);
+    void loadBranches(project?.id);
 }
 
 // ---- Transcript ---------------------------------------------------------------------
@@ -1142,7 +1144,7 @@ async function selectAgent(id) {
     if (agentState.selectedAgentId !== id) return;
     renderAgentMain();
     markSeenIfLooking();
-    loadDiff();
+    void loadDiff();
     $('#agent-input')?.focus();
 }
 
@@ -1198,7 +1200,7 @@ async function removeProject(id) {
 async function startAgent(projectId, prompt) {
     if (!projectId || !prompt.trim()) return;
     const images = uploads(`new:${projectId}`);
-    const choice = agentState.modelChoice ? ModelChoices.parseChoice(agentState.modelChoice) : null;
+    const choice = agentState.modelChoice ? Settings.parseChoice(agentState.modelChoice) : null;
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
     const baseBranch = agentState.baseChoice;
@@ -1283,7 +1285,7 @@ function readImage(file) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => {
-            const url = String(reader.result);
+            const url = typeof reader.result === 'string' ? reader.result : '';
             resolve({ media_type: file.type, data: url.slice(url.indexOf(',') + 1), url });
         };
         reader.onerror = () => reject(reader.error);
@@ -1354,7 +1356,7 @@ function runAgain(agent) {
     const draft = Agents.rerunDraft(agent, agentState.transcripts[agent.id]);
     agentState.newTaskProjectId = draft.projectId;
     agentState.drafts[`new:${draft.projectId}`] = draft.text;
-    agentState.modelChoice = draft.choice ? ModelChoices.choiceValue(draft.choice) : null;
+    agentState.modelChoice = draft.choice ? Settings.choiceValue(draft.choice) : null;
     agentState.effortChoice = draft.effort;
     agentState.permissionChoice = draft.permission;
     agentState.baseChoice = draft.base;
@@ -1485,13 +1487,13 @@ function handleAction(action, agent) {
             showNewTask();
             break;
         case 'stop':
-            if (agent) call('stop_agent', { id: agent.id });
+            if (agent) void call('stop_agent', { id: agent.id });
             break;
         case 'merge':
-            mergeAgent();
+            void mergeAgent();
             break;
         case 'pull-request':
-            openPullRequest();
+            void openPullRequest();
             break;
         case 'discard':
             discardAgent().catch(() => {});
@@ -1499,16 +1501,16 @@ function handleAction(action, agent) {
         case 'refresh-diff':
             agentState.diff = null;
             renderDiff();
-            loadDiff();
+            void loadDiff();
             break;
         case 'preview':
-            if (agent) previewAgent(agent);
+            if (agent) void previewAgent(agent);
             break;
         case 'dev-logs':
             if (agent) openDevLogs(agent).catch(() => {});
             break;
         case 'dev-stop':
-            if (agent) call('stop_agent_dev_server', { id: agent.id });
+            if (agent) void call('stop_agent_dev_server', { id: agent.id });
             break;
         case 'project-settings':
             editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
@@ -1539,7 +1541,7 @@ function handleAction(action, agent) {
             if (agent) call('start_agent_now', { id: agent.id }).catch(() => {});
             break;
         case 'update-from-base':
-            if (agent) updateFromBase(agent);
+            if (agent) void updateFromBase(agent);
             break;
         case 'ask-update':
             if (agent) askToUpdate(agent);
@@ -1570,7 +1572,7 @@ function bindAgentEvents() {
     $('#task-pane').addEventListener('click', (event) => {
         const card = event.target.closest('[data-agent]');
         if (card) {
-            selectAgent(card.dataset.agent);
+            void selectAgent(card.dataset.agent);
             return;
         }
         const toggle = event.target.closest('[data-toggle-group]');
@@ -1595,13 +1597,13 @@ function bindAgentEvents() {
     main.addEventListener('click', (event) => {
         const parent = event.target.closest('.crumb-link[data-agent], [data-open-agent]');
         if (parent) {
-            selectAgent(parent.dataset.agent ?? parent.dataset.openAgent);
+            void selectAgent(parent.dataset.agent ?? parent.dataset.openAgent);
             return;
         }
         const link = event.target.closest('a[data-href]');
         if (link) {
             event.preventDefault();
-            call('open_url', { url: link.dataset.href });
+            void call('open_url', { url: link.dataset.href });
             return;
         }
         const remove = event.target.closest('[data-remove-project]');
@@ -1669,16 +1671,17 @@ function bindAgentEvents() {
         }
 
         if (target.dataset.toggle) {
-            agentState.expanded.has(target.dataset.toggle) ? agentState.expanded.delete(target.dataset.toggle) : agentState.expanded.add(target.dataset.toggle);
+            if (agentState.expanded.has(target.dataset.toggle)) agentState.expanded.delete(target.dataset.toggle);
+            else agentState.expanded.add(target.dataset.toggle);
             renderTranscript();
         }
         if (target.dataset.permission && agent) {
-            call('answer_permission', { id: agent.id, requestId: target.dataset.permission, allow: target.dataset.allow === 'true' });
+            void call('answer_permission', { id: agent.id, requestId: target.dataset.permission, allow: target.dataset.allow === 'true' });
         }
         if (target.dataset.agentView && target.dataset.agentView !== agentState.view) {
             agentState.view = target.dataset.agentView;
             renderAgentMain();
-            if (agentState.view === 'changes') loadDiff();
+            if (agentState.view === 'changes') void loadDiff();
         }
         if (target.dataset.panelMenu && agent) openPanelMenu(target, agent);
         if (target.dataset.commentLine && agent) {
@@ -1702,7 +1705,7 @@ function bindAgentEvents() {
             return;
         }
         if (target.dataset.restore && agent) restoreFiles(agent, Number(target.dataset.restore)).catch(() => {});
-        if (target.dataset.openIn && agent) call('open_agent_in', { id: agent.id, target: target.dataset.openIn });
+        if (target.dataset.openIn && agent) void call('open_agent_in', { id: agent.id, target: target.dataset.openIn });
         if (target.dataset.action) handleAction(target.dataset.action, agent);
     });
 
@@ -1814,7 +1817,7 @@ async function listenToAgents() {
             const input = $('#agent-input');
             if (input) input.placeholder = isBusy(payload) ? 'Add to this task. The agent reads it as soon as it can…' : 'Ask a follow-up…';
         }
-        if (finished || (!previous?.base_commit && payload.base_commit)) loadDiff();
+        if (finished || (!previous?.base_commit && payload.base_commit)) void loadDiff();
         markSeenIfLooking();
     });
 
@@ -1856,8 +1859,6 @@ async function initAgents() {
     const waiting = Agents.firstNeedingAttention(agents);
     if (waiting) await selectAgent(waiting.id);
 }
-
-initAgents();
 
 // ---- Right-click menus ----------------------------------------------------------------------
 
@@ -1979,3 +1980,5 @@ ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
           ]
         : [];
 });
+
+export { agentState, initAgents };

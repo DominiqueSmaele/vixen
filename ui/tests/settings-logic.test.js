@@ -1,6 +1,7 @@
-const { test } = require('node:test');
-const assert = require('node:assert/strict');
-const logic = require('../settings-logic.js');
+import { test } from 'vitest';
+import assert from 'node:assert/strict';
+import { ContextMenu as menu } from '../context-menu.js';
+import * as logic from '../settings-logic.js';
 
 test('badges hide at zero and cap at 99+', () => {
     assert.equal(logic.badgeText(0), '');
@@ -283,8 +284,6 @@ test("Ollama's key is optional: only its cloud needs one", () => {
     assert.equal(logic.needsKey({ auth: 'bearer' }), true);
     assert.equal(logic.takesKey({ auth: 'none' }), false);
 });
-
-const menu = require('../context-menu.js');
 
 test('right-click menus drop hidden items and stray separators', () => {
     const item = (label, extra = {}) => ({ label, run() {}, ...extra });

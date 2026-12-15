@@ -1,6 +1,6 @@
-const { test } = require('node:test');
-const assert = require('node:assert/strict');
-const logic = require('../agents-logic.js');
+import { test } from 'vitest';
+import assert from 'node:assert/strict';
+import * as logic from '../agents-logic.js';
 
 test('markdown escapes html before adding any tags', () => {
     const html = logic.renderMarkdown('<script>alert(1)</script> and **bold**');

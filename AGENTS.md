@@ -3,18 +3,18 @@
 Vixen is a macOS developer toolkit built with Tauri 2. It runs coding agents in git worktrees, catches mail over SMTP, and runs local services (MySQL, Postgres, Redis and more) through Homebrew.
 
 - **Backend:** Rust in `src-tauri/src`.
-- **UI:** plain JavaScript in `ui/`, with no bundler and no framework.
+- **UI:** JavaScript modules in `ui/`, with no framework, built by Vite+ (`vp`).
 
 **Read [STYLE.md](STYLE.md) before changing code.** It holds the project's coding rules. Below are the ones broken most often.
 
 ## Commands
 
 ```sh
-npm run fmt          # format everything (Biome for ui/, rustfmt for Rust)
+npm run fmt          # format everything (Oxfmt for ui/, rustfmt for Rust)
 npm run check        # lint + all tests: must pass before every commit
-npm test             # UI tests (node --test) and Rust tests (cargo nextest)
+npm test             # UI tests (Vitest) and Rust tests (cargo nextest)
 npm run test:claude  # tests against the real Claude CLI; costs money, ask first
-cargo tauri dev      # run the app
+cargo tauri dev      # run the app (starts the Vite dev server too)
 ```
 
 Run commands from the repo root. Cargo commands run in `src-tauri/`.
@@ -34,7 +34,7 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
 
 ## Rules you must not break
 
-- **`npm run check` passes before every commit.** Don't silence a lint to get there. If a finding is deliberate, use `#[expect(clippy::…, reason = "…")]` or a `biome-ignore` comment with its reason.
+- **`npm run check` passes before every commit.** Don't silence a lint to get there. If a finding is deliberate, use `#[expect(clippy::…, reason = "…")]` or an `oxlint-disable-next-line rule -- reason` comment.
 - **Every change comes with tests.** Name tests as behaviour sentences. Use the existing fakes (fake `claude`, fake `gh`, `MockApi`, `TestRepo`) and no network. Wait for a condition rather than sleeping.
 - **Rust:**
   - No `unwrap()` outside tests, except `Mutex::lock()`.

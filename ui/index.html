@@ -1,154 +1,175 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Vixen</title>
-    <link rel="stylesheet" href="styles.css">
-</head>
-<body>
-    <div class="app">
-        <aside class="sidebar" id="task-pane">
-            <div class="sidebar-top" data-tauri-drag-region>
-                <span class="app-name" data-tauri-drag-region>Vixen</span>
-            </div>
-            <div class="task-search-row">
-                <div class="task-search">
-                    <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                    <input type="search" id="task-search" placeholder="Search  ⌘K" autocomplete="off" spellcheck="false">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Vixen</title>
+        <link rel="stylesheet" href="styles.css" />
+    </head>
+    <body>
+        <div class="app">
+            <aside class="sidebar" id="task-pane">
+                <div class="sidebar-top" data-tauri-drag-region>
+                    <span class="app-name" data-tauri-drag-region>Vixen</span>
                 </div>
-                <button type="button" class="icon-button" data-action="add-project" title="Add a project">
-                    <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 10v6M9 13h6"/></svg>
-                </button>
-                <button type="button" class="icon-button" data-action="new-task" title="New agent (⌘N)">
-                    <svg viewBox="0 0 24 24"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg>
-                </button>
-            </div>
-            <div class="task-list" id="task-list"></div>
-            <div class="task-groups" id="task-groups"></div>
+                <div class="task-search-row">
+                    <div class="task-search">
+                        <svg viewBox="0 0 24 24">
+                            <circle cx="11" cy="11" r="7" />
+                            <path d="m20 20-3.5-3.5" />
+                        </svg>
+                        <input type="search" id="task-search" placeholder="Search  ⌘K" autocomplete="off" spellcheck="false" />
+                    </div>
+                    <button type="button" class="icon-button" data-action="add-project" title="Add a project">
+                        <svg viewBox="0 0 24 24">
+                            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+                            <path d="M12 10v6M9 13h6" />
+                        </svg>
+                    </button>
+                    <button type="button" class="icon-button" data-action="new-task" title="New agent (⌘N)">
+                        <svg viewBox="0 0 24 24">
+                            <path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6" />
+                            <path d="M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z" />
+                        </svg>
+                    </button>
+                </div>
+                <div class="task-list" id="task-list"></div>
+                <div class="task-groups" id="task-groups"></div>
 
-            <div class="sidebar-footer">
-                <button type="button" class="nav-item" data-view="settings" title="Settings">
-                    <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
-                </button>
-                <button type="button" class="nav-item" data-view="mail" title="Mail">
-                    <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>
-                    <span class="nav-count" id="nav-mail-count" hidden></span>
-                    <span class="nav-alert" id="nav-mail-alert" hidden></span>
-                </button>
-                <button type="button" class="nav-item" data-view="services" title="Services">
-                    <svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
-                    <span class="nav-count nav-count-green" id="nav-services-count" hidden></span>
-                </button>
-                <div class="usage" id="usage" hidden>
-                    <button type="button" class="nav-item usage-ring" id="usage-ring" aria-haspopup="dialog" aria-expanded="false"></button>
-                    <div class="usage-card" id="usage-card" role="dialog" aria-label="Claude plan usage" hidden></div>
+                <div class="sidebar-footer">
+                    <button type="button" class="nav-item" data-view="settings" title="Settings">
+                        <svg viewBox="0 0 24 24">
+                            <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" />
+                            <path
+                                d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"
+                            />
+                        </svg>
+                    </button>
+                    <button type="button" class="nav-item" data-view="mail" title="Mail">
+                        <svg viewBox="0 0 24 24">
+                            <rect x="3" y="5" width="18" height="14" rx="3" />
+                            <path d="m4 7 8 6 8-6" />
+                        </svg>
+                        <span class="nav-count" id="nav-mail-count" hidden></span>
+                        <span class="nav-alert" id="nav-mail-alert" hidden></span>
+                    </button>
+                    <button type="button" class="nav-item" data-view="services" title="Services">
+                        <svg viewBox="0 0 24 24">
+                            <ellipse cx="12" cy="6" rx="8" ry="3" />
+                            <path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6" />
+                            <path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" />
+                        </svg>
+                        <span class="nav-count nav-count-green" id="nav-services-count" hidden></span>
+                    </button>
+                    <div class="usage" id="usage" hidden>
+                        <button type="button" class="nav-item usage-ring" id="usage-ring" aria-haspopup="dialog" aria-expanded="false"></button>
+                        <div class="usage-card" id="usage-card" role="dialog" aria-label="Claude plan usage" hidden></div>
+                    </div>
                 </div>
-            </div>
+            </aside>
+
+            <main class="main">
+                <!-- Agents -->
+                <section class="view" id="view-agents">
+                    <div class="agents-layout">
+                        <div class="agent-main" id="agent-main"></div>
+                    </div>
+                </section>
+
+                <!-- Mail -->
+                <section class="view" id="view-mail">
+                    <div class="mail-layout">
+                        <div class="mail-list-pane">
+                            <header class="pane-header" data-tauri-drag-region>
+                                <div class="pane-title" data-tauri-drag-region>
+                                    <h1>Inbox</h1>
+                                    <span class="pane-subtitle" id="mail-subtitle"></span>
+                                </div>
+                                <div class="toolbar">
+                                    <button type="button" class="icon-button" id="mark-all-read" title="Mark all as read">
+                                        <svg viewBox="0 0 24 24">
+                                            <path d="m3 12 5 5L18 7" />
+                                            <path d="m12 16 1 1 9-10" />
+                                        </svg>
+                                    </button>
+                                    <button type="button" class="icon-button" id="clear-mails" title="Delete all mails">
+                                        <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" /></svg>
+                                    </button>
+                                </div>
+                            </header>
+                            <div class="search">
+                                <svg viewBox="0 0 24 24">
+                                    <circle cx="11" cy="11" r="7" />
+                                    <path d="m20 20-3.5-3.5" />
+                                </svg>
+                                <input type="search" id="mail-search" placeholder="Search mail" autocomplete="off" spellcheck="false" />
+                            </div>
+                            <div class="mail-list" id="mail-list"></div>
+                        </div>
+                        <div class="mail-detail" id="mail-detail"></div>
+                    </div>
+                </section>
+
+                <!-- Services -->
+                <section class="view" id="view-services">
+                    <header class="page-header" data-tauri-drag-region>
+                        <div data-tauri-drag-region>
+                            <h1>Services</h1>
+                            <p class="page-subtitle" id="services-subtitle"></p>
+                        </div>
+                        <div class="toolbar">
+                            <button type="button" class="button" id="start-all">Start all</button>
+                            <button type="button" class="button" id="stop-all">Stop all</button>
+                        </div>
+                    </header>
+                    <div class="page-body">
+                        <div class="service-grid" id="service-grid"></div>
+                    </div>
+                </section>
+
+                <!-- Settings -->
+                <section class="view" id="view-settings">
+                    <header class="page-header" data-tauri-drag-region>
+                        <div data-tauri-drag-region>
+                            <h1>Settings</h1>
+                        </div>
+                    </header>
+                    <div class="page-body">
+                        <div class="settings" id="settings"></div>
+                    </div>
+                </section>
+            </main>
+        </div>
+
+        <!-- Log drawer -->
+        <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+        <aside class="drawer" id="log-drawer" aria-hidden="true">
+            <header class="drawer-header">
+                <div>
+                    <div class="drawer-title" id="log-title">Log</div>
+                    <div class="drawer-subtitle" id="log-subtitle"></div>
+                </div>
+                <div class="toolbar">
+                    <button type="button" class="button" id="log-clear">Clear</button>
+                    <button type="button" class="icon-button" id="log-close" title="Close">
+                        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></svg>
+                    </button>
+                </div>
+            </header>
+            <pre class="log" id="log-output"></pre>
         </aside>
 
-        <main class="main">
-            <!-- Agents -->
-            <section class="view" id="view-agents">
-                <div class="agents-layout">
-                    <div class="agent-main" id="agent-main"></div>
-                </div>
-            </section>
-
-            <!-- Mail -->
-            <section class="view" id="view-mail">
-                <div class="mail-layout">
-                    <div class="mail-list-pane">
-                        <header class="pane-header" data-tauri-drag-region>
-                            <div class="pane-title" data-tauri-drag-region>
-                                <h1>Inbox</h1>
-                                <span class="pane-subtitle" id="mail-subtitle"></span>
-                            </div>
-                            <div class="toolbar">
-                                <button type="button" class="icon-button" id="mark-all-read" title="Mark all as read">
-                                    <svg viewBox="0 0 24 24"><path d="m3 12 5 5L18 7"/><path d="m12 16 1 1 9-10"/></svg>
-                                </button>
-                                <button type="button" class="icon-button" id="clear-mails" title="Delete all mails">
-                                    <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>
-                                </button>
-                            </div>
-                        </header>
-                        <div class="search">
-                            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                            <input type="search" id="mail-search" placeholder="Search mail" autocomplete="off" spellcheck="false">
-                        </div>
-                        <div class="mail-list" id="mail-list"></div>
-                    </div>
-                    <div class="mail-detail" id="mail-detail"></div>
-                </div>
-            </section>
-
-            <!-- Services -->
-            <section class="view" id="view-services">
-                <header class="page-header" data-tauri-drag-region>
-                    <div data-tauri-drag-region>
-                        <h1>Services</h1>
-                        <p class="page-subtitle" id="services-subtitle"></p>
-                    </div>
-                    <div class="toolbar">
-                        <button type="button" class="button" id="start-all">Start all</button>
-                        <button type="button" class="button" id="stop-all">Stop all</button>
-                    </div>
-                </header>
-                <div class="page-body">
-                    <div class="service-grid" id="service-grid"></div>
-                </div>
-            </section>
-
-            <!-- Settings -->
-            <section class="view" id="view-settings">
-                <header class="page-header" data-tauri-drag-region>
-                    <div data-tauri-drag-region>
-                        <h1>Settings</h1>
-                    </div>
-                </header>
-                <div class="page-body">
-                    <div class="settings" id="settings"></div>
-                </div>
-            </section>
-        </main>
-    </div>
-
-    <!-- Log drawer -->
-    <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
-    <aside class="drawer" id="log-drawer" aria-hidden="true">
-        <header class="drawer-header">
-            <div>
-                <div class="drawer-title" id="log-title">Log</div>
-                <div class="drawer-subtitle" id="log-subtitle"></div>
+        <!-- Dialog -->
+        <div class="dialog-backdrop" id="dialog" hidden>
+            <div class="dialog" role="dialog" aria-modal="true">
+                <div class="dialog-title" id="dialog-title"></div>
+                <div class="dialog-body" id="dialog-body"></div>
+                <div class="dialog-actions" id="dialog-actions"></div>
             </div>
-            <div class="toolbar">
-                <button type="button" class="button" id="log-clear">Clear</button>
-                <button type="button" class="icon-button" id="log-close" title="Close">
-                    <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
-                </button>
-            </div>
-        </header>
-        <pre class="log" id="log-output"></pre>
-    </aside>
-
-    <!-- Dialog -->
-    <div class="dialog-backdrop" id="dialog" hidden>
-        <div class="dialog" role="dialog" aria-modal="true">
-            <div class="dialog-title" id="dialog-title"></div>
-            <div class="dialog-body" id="dialog-body"></div>
-            <div class="dialog-actions" id="dialog-actions"></div>
         </div>
-    </div>
 
-    <div class="toasts" id="toasts"></div>
+        <div class="toasts" id="toasts"></div>
 
-    <script src="env-logic.js"></script>
-    <script src="agents-logic.js"></script>
-    <script src="settings-logic.js"></script>
-    <script src="context-menu.js"></script>
-    <script src="app.js"></script>
-    <script src="agents.js"></script>
-    <script src="settings.js"></script>
-</body>
+        <script type="module" src="./main.js"></script>
+    </body>
 </html>

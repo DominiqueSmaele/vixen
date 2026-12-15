@@ -1,6 +1,6 @@
-const { test } = require('node:test');
-const assert = require('node:assert/strict');
-const env = require('../env-logic.js');
+import { test } from 'vitest';
+import assert from 'node:assert/strict';
+import * as env from '../env-logic.js';
 
 const value = (lines, key) => lines.find(([k]) => k === key)?.[1];
 

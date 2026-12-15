@@ -24,7 +24,7 @@ Each rule says how it's checked:
 ## 2. Before you commit
 
 ```sh
-npm run fmt     # Biome (UI) and rustfmt (Rust) format everything
+npm run fmt     # Oxfmt (UI) and rustfmt (Rust) format everything
 npm run check   # lint, then every test
 ```
 
@@ -33,11 +33,11 @@ npm run check   # lint, then every test
 | Step | Tool | Checks |
 |---|---|---|
 | Spelling | `typos` | Spelling mistakes in code, comments and file names. Real words it gets wrong go in `_typos.toml`. |
-| UI | `biome check` | Lint and formatting of `ui/` JS, CSS and JSON (`biome.json`) |
+| UI | `vp check --deny-warnings` | Oxfmt formatting of `ui/` (JS, CSS, HTML) and JSON, Oxlint with type-aware rules, and type checks (`vite.config.ts`) |
 | Rust format | `cargo fmt --check` | `src-tauri/rustfmt.toml`: 180 columns |
 | Rust lint | `cargo clippy --all-targets -D warnings` | Clippy's default and **pedantic** groups (`[lints.clippy]` in `Cargo.toml`) |
 | Dependencies | `cargo deny check` | Advisories, licences and sources (`src-tauri/deny.toml`) |
-| Tests | `node --test`, `cargo nextest run` | UI logic and Rust. A FLAKY result is a bug to fix, not a pass. |
+| Tests | `vp test` (Vitest), `cargo nextest run` | UI logic and Rust. A FLAKY result is a bug to fix, not a pass. |
 
 The Rust version is pinned in `rust-toolchain.toml`. Upgrade it in its own commit, and fix whatever the new rustfmt and Clippy report in that same commit.
 
@@ -164,8 +164,8 @@ This applies to code comments, UI copy, error messages and commit messages alike
 
 ### Structure [review]
 
-- **No bundler, no framework, no npm runtime dependencies.** These are plain scripts loaded in order by `index.html`.
-- **Pure logic goes in `*-logic.js`** (`agents-logic.js`, `settings-logic.js`, `env-logic.js`). These files use the UMD wrapper, touch no DOM and no Tauri, and are tested with `node --test` in `ui/tests/`. If you can test something without a browser, it belongs there.
+- **No framework and no npm runtime dependencies.** The files are ES modules; `main.js` imports every view and then starts them, so views may import from each other. Vite+ serves them in development (`vp dev`, which `cargo tauri dev` starts) and builds them into `dist/`. Talk to Tauri through `window.__TAURI__`.
+- **Pure logic goes in `*-logic.js`** (`agents-logic.js`, `settings-logic.js`, `env-logic.js`). These files export their functions, touch no DOM and no Tauri, and are tested with Vitest in `ui/tests/`. If you can test something without a browser, it belongs there.
 - The view scripts (`app.js`, `agents.js`, `settings.js`) render and handle events. Each begins with a comment saying what it draws and which helpers from `app.js` it uses.
 - Each view keeps its state in one plain object (`settingsState`, `agentState`). Render from state, and don't read state back out of the DOM.
 
@@ -181,12 +181,13 @@ This applies to code comments, UI copy, error messages and commit messages alike
 
 ### Style [tool + review]
 
-- Biome formats the code: 4 spaces, single quotes, 180 columns **[tool]**.
+- Oxfmt formats the code: 4 spaces, single quotes, 180 columns **[tool]**.
+- Mark a promise you don't wait for with `void`, as in `void call('open_url', …)`: `call()` already shows its error **[tool]**.
 - Use `const`, and `let` only when the value is reassigned. Prefer arrow functions, template strings, `?.` and `??`.
-- Give buttons `type="button"`, unless they really submit a form **[tool]**.
+- Give buttons `type="button"`, unless they really submit a form.
 - Take colours, fonts and radii from the CSS variables in `:root`. Don't hard-code a colour a theme might change.
 - Every action you can click has a keyboard path and a context-menu entry where that would feel natural on macOS.
-- A `biome-ignore` comment always states its reason.
+- An `oxlint-disable-next-line` comment always states its reason after `--`.
 
 ---
 
@@ -196,4 +197,4 @@ This applies to code comments, UI copy, error messages and commit messages alike
 - Pin the major version (`"1.1"`, not `"*"`) **[tool: cargo-deny bans wildcards]**.
 - Licences must be on the allowlist in `deny.toml` **[tool]**.
 - An advisory against a dependency is fixed by upgrading or replacing it, as was done with chrono → jiff. Ignore it in `deny.toml` only with a reason and a date.
-- UI tooling (Biome) is an exact-pinned `devDependency`. The UI itself ships no npm packages.
+- UI tooling (`vite-plus`, which brings Vite, Vitest, Oxlint and Oxfmt) is an exact-pinned `devDependency`. The UI itself ships no npm packages.

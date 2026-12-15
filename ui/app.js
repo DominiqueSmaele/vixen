@@ -1,3 +1,8 @@
+import { ContextMenu } from './context-menu.js';
+import * as EnvLogic from './env-logic.js';
+import * as SettingsLogic from './settings-logic.js';
+import { renderSettingsMail } from './settings.js';
+
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
@@ -98,24 +103,24 @@ function envBlock(lines) {
 
 /** The stack the user last picked for .env lines: Laravel, Rails, Django, … */
 function currentStack() {
-    return window.EnvLogic.stackOf(localStorage.getItem('vixen.stack')).id;
+    return EnvLogic.stackOf(localStorage.getItem('vixen.stack')).id;
 }
 
 function mailEnvLines() {
-    return window.EnvLogic.mailLines(currentStack(), state.smtp?.port ?? 2525);
+    return EnvLogic.mailLines(currentStack(), state.smtp?.port ?? 2525);
 }
 
 /** `.env` lines for 'mail' or a service id, in the stack picked. */
 function envLinesFor(source) {
     if (source === 'mail') return mailEnvLines();
     const service = serviceById(source);
-    return service ? window.EnvLogic.serviceLines(currentStack(), service.id, service.port) : [];
+    return service ? EnvLogic.serviceLines(currentStack(), service.id, service.port) : [];
 }
 
 /** A stack picker over the `.env` lines for 'mail' or a service; every one on screen follows the pick. */
 function stackEnvHtml(source) {
     const stack = currentStack();
-    const chips = window.EnvLogic.STACKS.map(
+    const chips = EnvLogic.STACKS.map(
         (choice) => `<button type="button" class="stack-chip ${choice.id === stack ? 'selected' : ''}" data-stack="${choice.id}">${escapeHtml(choice.label)}</button>`,
     ).join('');
     return `<div class="stack-env" data-stack-env="${escapeHtml(source)}"><div class="stack-picker">${chips}</div>${envBlock(envLinesFor(source))}</div>`;
@@ -130,7 +135,6 @@ function pickStack(stack) {
  * A dropdown with grouped options. `toggle` and `option` are the data attributes the caller
  * listens for: `data-${toggle}` opens it, `data-${option}="value"` picks a value.
  */
-// biome-ignore lint/correctness/noUnusedVariables: agents.js and settings.js use it
 function choiceMenuHtml({ toggle, option, value, label, groups, open, className = '', align = 'right' }) {
     const chevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>';
     const check = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
@@ -271,12 +275,12 @@ function renderCounts() {
     const unread = state.mails.filter((mail) => !mail.read).length;
     const mailCount = $('#nav-mail-count');
     mailCount.hidden = unread === 0;
-    mailCount.textContent = window.SettingsLogic.badgeText(unread);
+    mailCount.textContent = SettingsLogic.badgeText(unread);
 
     const running = state.services.filter((service) => service.status.state === 'running').length;
     const servicesCount = $('#nav-services-count');
     servicesCount.hidden = running === 0;
-    servicesCount.textContent = window.SettingsLogic.badgeText(running);
+    servicesCount.textContent = SettingsLogic.badgeText(running);
 
     const total = state.mails.length;
     $('#mail-subtitle').textContent = total === 0 ? '' : unread > 0 ? `${unread} unread` : `${total} ${total === 1 ? 'mail' : 'mails'}`;
@@ -472,7 +476,7 @@ async function deleteMail(id) {
     state.detail = null;
 
     if (next) {
-        selectMail(next.id);
+        void selectMail(next.id);
     } else {
         renderMailList();
         renderMailDetail();
@@ -486,17 +490,17 @@ function moveSelection(step) {
     const index = visible.findIndex((mail) => mail.id === state.selectedId);
     const next = visible[Math.min(Math.max(index + step, 0), visible.length - 1)];
     if (next && next.id !== state.selectedId) {
-        selectMail(next.id);
+        void selectMail(next.id);
         requestAnimationFrame(() => document.querySelector(`.mail-item[data-id="${CSS.escape(next.id)}"]`)?.scrollIntoView({ block: 'nearest' }));
     }
 }
 
 function renderSmtp() {
-    const status = window.SettingsLogic.smtpStatus(state.smtp);
+    const status = SettingsLogic.smtpStatus(state.smtp);
     const alert = $('#nav-mail-alert');
     alert.hidden = status.tone !== 'error';
     alert.title = status.detail;
-    if (typeof renderSettingsMail === 'function') renderSettingsMail();
+    renderSettingsMail();
     if (!state.detail) renderMailDetail();
 }
 
@@ -611,7 +615,7 @@ async function createDatabase(id) {
 
 function showEnv(id) {
     const service = serviceById(id);
-    showDialog({
+    void showDialog({
         title: `${service.name} in your app`,
         body: `<p>Add these lines to your project's <code>.env</code>:</p>${stackEnvHtml(service.id)}`,
         actions: [{ label: 'Done', value: 'done', className: 'button-primary' }],
@@ -680,7 +684,7 @@ function bindEvents() {
 
     $('#mail-list').addEventListener('click', (event) => {
         const item = event.target.closest('.mail-item');
-        if (item) selectMail(item.dataset.id);
+        if (item) void selectMail(item.dataset.id);
     });
 
     $('#mark-all-read').addEventListener('click', async () => {
@@ -713,7 +717,7 @@ function bindEvents() {
         const target = event.target.closest('button');
         if (!target) return;
 
-        if (target.id === 'delete-mail') deleteSelectedMail();
+        if (target.id === 'delete-mail') void deleteSelectedMail();
         if (target.dataset.tab) {
             state.tab = target.dataset.tab;
             renderMailDetail();
@@ -724,10 +728,10 @@ function bindEvents() {
             document.querySelectorAll('[data-device]').forEach((button) => button.classList.toggle('active', button === target));
         }
         if (target.dataset.openAttachment) {
-            call('open_attachment', { id: state.selectedId, index: Number(target.dataset.openAttachment) });
+            void call('open_attachment', { id: state.selectedId, index: Number(target.dataset.openAttachment) });
         }
         if (target.dataset.saveAttachment) {
-            call('save_attachment', { id: state.selectedId, index: Number(target.dataset.saveAttachment) }).then(() => toast('Saved to Downloads'));
+            void call('save_attachment', { id: state.selectedId, index: Number(target.dataset.saveAttachment) }).then(() => toast('Saved to Downloads'));
         }
     });
 
@@ -735,21 +739,21 @@ function bindEvents() {
         const target = event.target.closest('button');
         if (!target) return;
 
-        if (target.dataset.toggle) toggleService(target.dataset.toggle);
+        if (target.dataset.toggle) void toggleService(target.dataset.toggle);
         if (target.dataset.install)
             call('install_service', { id: target.dataset.install })
                 .then(() => toast('Installed'))
                 .catch(() => {});
-        if (target.dataset.logs) openLogs(target.dataset.logs);
+        if (target.dataset.logs) void openLogs(target.dataset.logs);
         if (target.dataset.env) showEnv(target.dataset.env);
-        if (target.dataset.port) changePort(target.dataset.port);
-        if (target.dataset.createDb) createDatabase(target.dataset.createDb);
-        if (target.dataset.folder) call('open_data_folder', { id: target.dataset.folder });
+        if (target.dataset.port) void changePort(target.dataset.port);
+        if (target.dataset.createDb) void createDatabase(target.dataset.createDb);
+        if (target.dataset.folder) void call('open_data_folder', { id: target.dataset.folder });
     });
 
     $('#service-grid').addEventListener('change', (event) => {
         const id = event.target.dataset.autostart;
-        if (id) call('set_service_autostart', { id, autostart: event.target.checked });
+        if (id) void call('set_service_autostart', { id, autostart: event.target.checked });
     });
 
     $('#start-all').addEventListener('click', () => {
@@ -770,7 +774,7 @@ function bindEvents() {
 
     document.addEventListener('click', (event) => {
         const copy = event.target.closest('[data-copy]');
-        if (copy) copyText(copy.dataset.copy);
+        if (copy) void copyText(copy.dataset.copy);
         const stack = event.target.closest('[data-stack]');
         if (stack) pickStack(stack.dataset.stack);
     });
@@ -788,7 +792,7 @@ function bindEvents() {
             event.preventDefault();
             moveSelection(-1);
         }
-        if (event.key === 'Backspace' || event.key === 'Delete') deleteSelectedMail();
+        if (event.key === 'Backspace' || event.key === 'Delete') void deleteSelectedMail();
         if (event.key === '/' || (event.metaKey && event.key === 'f')) {
             event.preventDefault();
             $('#mail-search').focus();
@@ -831,8 +835,8 @@ async function listenToBackend() {
 function renderUsage() {
     const usage = $('#usage');
     if (!usage) return;
-    const meters = window.SettingsLogic.usageMeters(state.usage, Date.now() / 1000);
-    const ring = window.SettingsLogic.usageRing(meters);
+    const meters = SettingsLogic.usageMeters(state.usage, Date.now() / 1000);
+    const ring = SettingsLogic.usageRing(meters);
     usage.hidden = !ring;
     if (!ring) return;
     // A circle of radius 7 is about 44 long; the filled part is the session's share.
@@ -880,8 +884,6 @@ async function init() {
     renderServices();
     renderSmtp();
 }
-
-init();
 
 // ---- Right-click menus ----------------------------------------------------------------------
 
@@ -971,3 +973,5 @@ ContextMenu.register('.headers-table tr', (row) => {
 });
 
 ContextMenu.register('.code-view', (view) => [{ label: 'Copy All', run: () => copyText(view.innerText) }]);
+
+export { $, appendLog, call, choiceMenuHtml, copyText, escapeHtml, init, invoke, listen, openLogDrawer, relativeTime, renderSmtp, setView, showDialog, stackEnvHtml, state, toast };
