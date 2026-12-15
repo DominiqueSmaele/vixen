@@ -148,7 +148,7 @@ impl Assembler {
 
     fn anthropic(&mut self, name: &str, data: &Value) -> Result<Option<String>, Broken> {
         let kind = if name.is_empty() { data["type"].as_str().unwrap_or_default() } else { name };
-        let index = data["index"].as_u64().unwrap_or(0) as usize;
+        let index = data["index"].as_u64().and_then(|index| usize::try_from(index).ok()).unwrap_or(0);
         match kind {
             "message_start" => {
                 self.body = data["message"].clone();
@@ -269,7 +269,7 @@ impl Assembler {
             let calls = message["tool_calls"].as_array().map_or(0, Vec::len);
             // Most providers number the calls; some send each one whole without a number.
             let index = match call["index"].as_u64() {
-                Some(index) => index as usize,
+                Some(index) => usize::try_from(index).unwrap_or(usize::MAX),
                 None if call["id"].is_string() => calls,
                 None => calls.saturating_sub(1),
             };

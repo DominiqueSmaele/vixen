@@ -27,7 +27,7 @@ pub use tools::{SEARCH_SERVICES, Search};
 const MAX_STEPS: usize = 150;
 const MAX_TOKENS: u32 = 16_000;
 /// A whole streamed reply may take long; a stream that goes quiet this long has stalled.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(1800);
+const REQUEST_TIMEOUT: Duration = Duration::from_mins(30);
 const QUIET_TIMEOUT: Duration = Duration::from_secs(180);
 /// Streamed text goes to the screen at most this often.
 const LIVE_EVERY: Duration = Duration::from_millis(80);
@@ -424,7 +424,7 @@ impl Engine {
             }
         }
         (self.emit)(Event::Notice { text: format!("Stopped after {MAX_STEPS} steps. Send a message to let it continue."), is_error: false });
-        self.end(started, false)
+        self.end(started, false);
     }
 
     /// Ask the model for its next step. The conversation is summarized first when it has
@@ -501,7 +501,7 @@ impl Engine {
                 emit(match text {
                     LiveText::More(text) => Event::TextDelta(text),
                     LiveText::Restart => Event::TextRestart,
-                })
+                });
             });
         }
         let written = std::sync::Mutex::new((String::new(), 0usize));
@@ -557,14 +557,11 @@ impl Engine {
             (self.emit)(Event::ToolUse { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() });
             let outcome = if stopped {
                 tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true }
+            } else if let Some(outcome) = self.run_call(call, inbox, queued).await {
+                outcome
             } else {
-                match self.run_call(call, inbox, queued).await {
-                    Some(outcome) => outcome,
-                    None => {
-                        stopped = true;
-                        tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true }
-                    }
-                }
+                stopped = true;
+                tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true }
             };
             (self.emit)(Event::ToolResult { tool_use_id: call.id.clone(), output: outcome.output.clone(), is_error: outcome.is_error });
             outputs.push(ToolOutput { id: call.id.clone(), name: call.name.clone(), output: outcome.output, is_error: outcome.is_error });
@@ -679,7 +676,13 @@ impl Engine {
     }
 
     fn end(&self, started: Instant, is_error: bool) {
-        (self.emit)(Event::TurnEnded { is_error, cost_usd: self.cost_usd, tokens: self.spent, duration_ms: started.elapsed().as_millis() as u64, summary: String::new() });
+        (self.emit)(Event::TurnEnded {
+            is_error,
+            cost_usd: self.cost_usd,
+            tokens: self.spent,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            summary: String::new(),
+        });
     }
 
     /// Add a request's tokens and cost to the turn's.

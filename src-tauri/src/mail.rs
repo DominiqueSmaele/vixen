@@ -82,8 +82,8 @@ impl MailStore {
         let parsed = MessageParser::new().parse(&raw);
         let summary = MailSummary {
             id: id.clone(),
-            from: parsed.as_ref().and_then(|message| message.from()).map(|list| first_address(&list)).unwrap_or_default(),
-            to: parsed.as_ref().and_then(|message| message.to()).map(|list| addresses(&list)).filter(|list| !list.is_empty()).unwrap_or_else(|| envelope_to.clone()),
+            from: parsed.as_ref().and_then(mail_parser::Message::from).map(|list| first_address(&list)).unwrap_or_default(),
+            to: parsed.as_ref().and_then(mail_parser::Message::to).map(|list| addresses(&list)).filter(|list| !list.is_empty()).unwrap_or_else(|| envelope_to.clone()),
             envelope_to,
             subject: parsed.as_ref().and_then(|message| message.subject()).unwrap_or("(no subject)").to_string(),
             preview: parsed.as_ref().and_then(|message| message.body_preview(160)).map(|preview| collapse_whitespace(&preview)).unwrap_or_default(),
@@ -120,7 +120,7 @@ impl MailStore {
         Ok(MailDetail {
             cc: message.cc().map(|list| addresses(&list)).unwrap_or_default(),
             html: message.body_html(0).map(|html| inline_cid_images(&message, &html)),
-            text: message.body_text(0).map(|text| text.into_owned()),
+            text: message.body_text(0).map(std::borrow::Cow::into_owned),
             headers: message.headers().iter().map(|header| (header.raw_name().to_string(), collapse_whitespace(&String::from_utf8_lossy(header.raw_value())))).collect(),
             attachments: message
                 .attachments()
@@ -263,7 +263,7 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let extension = path.extension().and_then(|s| s.to_str());
 
-    (1..)
+    (1..=u32::MAX)
         .map(|n| match extension {
             Some(ext) => dir.join(format!("{stem} ({n}).{ext}")),
             None => dir.join(format!("{stem} ({n})")),

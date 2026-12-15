@@ -67,7 +67,7 @@ pub fn request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>, V
 pub fn parse(api: Api, body: &Value) -> Result<Reply, String> {
     match api {
         Api::Anthropic => anthropic_reply(body),
-        Api::Google => google_reply(body),
+        Api::Google => Ok(google_reply(body)),
         Api::OpenAi | Api::ClaudeCode => openai_reply(body),
     }
 }
@@ -345,10 +345,10 @@ fn google_result(out: &ToolOutput) -> Value {
     json!({ "functionResponse": response })
 }
 
-fn google_reply(body: &Value) -> Result<Reply, String> {
+fn google_reply(body: &Value) -> Reply {
     let Some(candidate) = body["candidates"].get(0) else {
         let reason = body["promptFeedback"]["blockReason"].as_str().unwrap_or("no reply");
-        return Ok(Reply {
+        return Reply {
             raw: json!({ "role": "model", "parts": [] }),
             text: String::new(),
             calls: Vec::new(),
@@ -356,7 +356,7 @@ fn google_reply(body: &Value) -> Result<Reply, String> {
             usage: Tokens::default(),
             cost: None,
             model: None,
-        });
+        };
     };
     let content = &candidate["content"];
     let mut texts = Vec::new();
@@ -384,7 +384,7 @@ fn google_reply(body: &Value) -> Result<Reply, String> {
     let count = |key: &str| usage[key].as_u64().unwrap_or(0);
     let cached = count("cachedContentTokenCount").min(count("promptTokenCount"));
     let tokens = Tokens { input: count("promptTokenCount") - cached, cache_read: cached, cache_write: 0, output: count("candidatesTokenCount") + count("thoughtsTokenCount") };
-    Ok(Reply { raw, text: join(texts), calls, stop, usage: tokens, cost: None, model: body["modelVersion"].as_str().map(str::to_string) })
+    Reply { raw, text: join(texts), calls, stop, usage: tokens, cost: None, model: body["modelVersion"].as_str().map(str::to_string) }
 }
 
 fn join(texts: Vec<String>) -> String {

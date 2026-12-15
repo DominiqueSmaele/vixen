@@ -211,10 +211,7 @@ pub enum Decision {
 pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
     match name {
         "Read" | "Glob" | "Grep" | "Task" => Decision::Allow,
-        "WebFetch" | "WebSearch" if mode == "default" => Decision::Ask,
-        "WebFetch" | "WebSearch" => Decision::Allow,
-        "Write" | "Edit" if mode == "default" => Decision::Ask,
-        "Write" | "Edit" => Decision::Allow,
+        "WebFetch" | "WebSearch" | "Write" | "Edit" if mode != "default" => Decision::Allow,
         "Bash" if mode == "auto" && !is_risky(input["command"].as_str().unwrap_or_default()) => Decision::Allow,
         _ => Decision::Ask,
     }
@@ -222,7 +219,6 @@ pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
 
 /// Commands that delete, rewrite history, reach out or escalate: auto mode asks first.
 pub fn is_risky(command: &str) -> bool {
-    let text = format!(" {} ", command.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
     const PATTERNS: &[&str] = &[
         " rm -r",
         " rm -f",
@@ -273,6 +269,7 @@ pub fn is_risky(command: &str) -> bool {
         " security ",
         " osascript",
     ];
+    let text = format!(" {} ", command.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
     PATTERNS.iter().any(|pattern| text.contains(&pattern.to_lowercase())) || text.contains(" ~/") || text.contains(" /etc/")
 }
 
@@ -353,7 +350,7 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     let mut existing = clean.clone();
     let mut rest = Vec::new();
     while !existing.exists() {
-        match (existing.file_name().map(|name| name.to_os_string()), existing.parent()) {
+        match (existing.file_name().map(std::ffi::OsStr::to_os_string), existing.parent()) {
             (Some(name), Some(parent)) => {
                 rest.push(name);
                 existing = parent.to_path_buf();
@@ -382,8 +379,8 @@ fn read(root: &Path, path: &str, offset: Option<u64>, limit: Option<u64>) -> Res
     if lines.is_empty() {
         return Ok(format!("{path} is empty."));
     }
-    let start = offset.unwrap_or(1).max(1) as usize - 1;
-    let count = limit.map(|limit| limit as usize).unwrap_or(MAX_READ_LINES).min(MAX_READ_LINES);
+    let start = usize::try_from(offset.unwrap_or(1).max(1)).unwrap_or(usize::MAX) - 1;
+    let count = limit.and_then(|limit| usize::try_from(limit).ok()).unwrap_or(MAX_READ_LINES).min(MAX_READ_LINES);
     let end = (start + count).min(lines.len());
     if start >= lines.len() {
         return Err(format!("{path} has {} lines.", lines.len()));
@@ -528,9 +525,7 @@ struct Group(Option<u32>);
 impl Drop for Group {
     fn drop(&mut self) {
         if let Some(pid) = self.0 {
-            unsafe {
-                libc::killpg(pid as i32, libc::SIGKILL);
-            }
+            crate::process::signal_group(pid, libc::SIGKILL);
         }
     }
 }
@@ -625,7 +620,7 @@ pub fn html_to_text(html: &str) -> String {
         if bytes[i] == b'<' {
             let Some(end) = lower[i..].find('>').map(|offset| i + offset) else { break };
             let tag = &lower[i + 1..end];
-            let name: String = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+            let name: String = tag.trim_start_matches('/').chars().take_while(char::is_ascii_alphanumeric).collect();
             let closing = tag.starts_with('/');
             if tag.starts_with("!--") {
                 i = lower[i..].find("-->").map(|offset| i + offset + 3).unwrap_or(html.len());
@@ -723,15 +718,12 @@ fn decode_entities(text: &str) -> String {
             _ if entity.starts_with('#') => entity[1..].parse().ok().and_then(char::from_u32),
             _ => None,
         };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
+        if let Some(c) = decoded {
+            out.push(c);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
         }
     }
     out.push_str(rest);

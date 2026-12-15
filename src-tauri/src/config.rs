@@ -167,7 +167,7 @@ impl Preferences {
             }
         } else {
             let provider = providers.iter().find(|provider| provider.id == self.provider).ok_or("That provider no longer exists.")?;
-            if !provider.enabled || !provider.kind().agents() {
+            if !provider.enabled {
                 return Err(format!("{} can't run agents.", provider.name));
             }
             if !provider.models.contains(&self.model) {

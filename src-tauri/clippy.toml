@@ -1,0 +1,2 @@
+# Names that are fine in doc comments without backticks.
+doc-valid-idents = ["OpenRouter", "OpenAI", "GitHub", "MySQL", "PostgreSQL", "MariaDB", "MongoDB", "TablePlus", "macOS", "JavaScript", "TypeScript", "Laravel", "WebFetch", "WebSearch", "..", "SQLite", "DeepSeek", "OAuth"]

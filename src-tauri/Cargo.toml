@@ -21,3 +21,19 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 [profile.release]
 strip = true
 lto = true
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Tauri commands take their arguments by value: nearly every hit is one.
+needless_pass_by_value = "allow"
+# `.map(f).unwrap_or(x)` reads in the order it happens; `map_or(x, f)` doesn't.
+map_unwrap_or = "allow"
+# `write!` into a String returns a Result that has to be thrown away; format! reads better.
+format_push_string = "allow"
+format_collect = "allow"
+# A function's length alone isn't a reason to split it.
+too_many_lines = "allow"
+# Its fix is `assert_eq!(x, [] as [T; 0])`: harder to read than the assert it replaces.
+assert_is_empty = "allow"
+# Pairs like `left`/`lines` or `agent`/`agents` are clear in context.
+similar_names = "allow"

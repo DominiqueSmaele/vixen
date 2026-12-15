@@ -1,7 +1,7 @@
 //! The queue: tasks that wait to start, for the task they follow to be merged, or for room
 //! when the user limits how many agents work at once.
 
-use super::*;
+use super::{AgentManager, AgentStatus, Arc, Entry};
 
 impl AgentManager {
     /// Whether another agent may start working now.

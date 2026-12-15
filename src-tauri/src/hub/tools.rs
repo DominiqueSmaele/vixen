@@ -231,7 +231,7 @@ fn line(mail: &MailSummary) -> String {
 
 fn mail_list(hub: &Hub, agent: &str, input: &Value) -> String {
     let user = if input["all"].as_bool().unwrap_or(false) { None } else { mail_user(hub, agent) };
-    let limit = input["limit"].as_u64().map(|limit| limit as usize).unwrap_or(MAIL_LIST_LIMIT).clamp(1, 200);
+    let limit = input["limit"].as_u64().and_then(|limit| usize::try_from(limit).ok()).unwrap_or(MAIL_LIST_LIMIT).clamp(1, 200);
     let found: Vec<MailSummary> = hub.mail.list().into_iter().filter(|mail| matches(mail, input["to"].as_str(), input["subject"].as_str(), user.as_deref())).take(limit).collect();
     if found.is_empty() {
         return if user.is_some() { "No caught mail from this worktree's app. Set all to see other apps' mail.".into() } else { "No caught mail.".into() };
@@ -301,7 +301,7 @@ async fn mail_wait(hub: &Hub, agent: &str, input: &Value) -> Result<String, Stri
         loop {
             match events.recv().await {
                 Ok(mail) if matches(&mail, to.as_deref(), subject.as_deref(), user.as_deref()) => return Some(mail),
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => return None,
             }
         }
@@ -361,6 +361,7 @@ async fn dev_server(hub: &Hub, agent: &str, action: &str) -> Result<String, Stri
 }
 
 /// The HTTP API beside the MCP endpoint. None for paths it doesn't know.
+#[allow(clippy::unused_async, reason = "the mail API it will serve reads from async stores")]
 pub async fn api(_hub: &Hub, _request: &Request) -> Option<Response> {
     None
 }

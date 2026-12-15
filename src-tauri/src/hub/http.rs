@@ -204,16 +204,15 @@ fn percent_decode(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'%' if i + 2 < bytes.len() => match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-                Some(byte) => {
+            b'%' if i + 2 < bytes.len() => {
+                if let Some(byte) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                     out.push(byte);
                     i += 3;
-                }
-                None => {
+                } else {
                     out.push(b'%');
                     i += 1;
                 }
-            },
+            }
             b'+' => {
                 out.push(b' ');
                 i += 1;

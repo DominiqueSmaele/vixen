@@ -3,6 +3,7 @@ mod config;
 mod engine;
 mod hub;
 mod mail;
+mod process;
 mod providers;
 mod secrets;
 mod services;
@@ -343,9 +344,8 @@ async fn preview_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Res
 }
 
 #[tauri::command]
-fn stop_agent_dev_server(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+fn stop_agent_dev_server(manager: State<Arc<AgentManager>>, id: String) {
     manager.stop_dev_server(&id);
-    Ok(())
 }
 
 #[tauri::command]
@@ -581,7 +581,7 @@ fn change_providers<T>(app: &AppHandle, change: impl FnOnce(&mut Vec<Provider>) 
         let mut providers = config.providers.clone();
         change(&mut providers)?;
         config.preferences.repair(&providers);
-        config.providers = providers.clone();
+        config.providers.clone_from(&providers);
         config.save();
         (providers, config.preferences.clone())
     };
@@ -726,7 +726,7 @@ fn update_badge(app: &AppHandle) {
     let total = unread + attention;
 
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_badge_count((total > 0).then_some(total as i64));
+        let _ = window.set_badge_count(i64::try_from(total).ok().filter(|total| *total > 0));
     }
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_title((attention > 0).then(|| attention.to_string()));

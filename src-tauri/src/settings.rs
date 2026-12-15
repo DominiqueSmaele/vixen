@@ -108,7 +108,7 @@ pub fn open_arguments(target: &str, folder: &Path, preferences: &Preferences) ->
 
 /// The candidates that are installed in one of `roots`, keeping their order.
 pub fn installed_apps(candidates: &[&str], roots: &[PathBuf]) -> Vec<String> {
-    candidates.iter().filter(|app| roots.iter().any(|root| root.join(format!("{app}.app")).exists())).map(|app| app.to_string()).collect()
+    candidates.iter().filter(|app| roots.iter().any(|root| root.join(format!("{app}.app")).exists())).map(std::string::ToString::to_string).collect()
 }
 
 pub fn application_roots(home: &Path) -> Vec<PathBuf> {

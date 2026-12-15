@@ -83,7 +83,7 @@ fn attribute_name(head: &str) -> String {
     value.split(|c: char| c == '"' || c == '\'' || c.is_whitespace() || c == '/').next().unwrap_or_default().to_string()
 }
 
-/// Small models often wrap the JSON in a ```json fence.
+/// Small models often wrap the JSON in a Markdown code fence.
 fn strip_fence(body: &str) -> &str {
     let Some(inner) = body.strip_prefix("```") else { return body };
     let inner = inner.trim_start_matches(|c: char| c.is_ascii_alphabetic());

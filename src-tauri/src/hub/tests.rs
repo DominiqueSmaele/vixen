@@ -140,7 +140,7 @@ use std::time::Duration;
 
 /// The real Claude Code CLI reaching the hub as an MCP server. Costs a cent; run with `npm run test:claude`.
 #[tokio::test]
-#[ignore]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
 async fn real_claude_calls_vixens_tools() {
     let (hub, port, _client) = started("real").await;
     let token = hub.token_for("agent-real");

@@ -18,7 +18,7 @@ pub struct AgentEnv {
     pub port: Option<u16>,
     /// The database Vixen made for it, dropped again when the agent is merged or discarded.
     pub database: Option<Database>,
-    /// The Redis database number its REDIS_URL points at, when the app uses one.
+    /// The Redis database number its `REDIS_URL` points at, when the app uses one.
     pub redis_db: Option<u8>,
     /// The SMTP username its app signs in with, so its mail can be told apart.
     pub mail_user: Option<String>,
@@ -60,7 +60,7 @@ pub struct Inputs<'a> {
     /// Vixen's mail catcher.
     pub smtp_port: Option<u16>,
     pub own_database: bool,
-    /// A Redis database number no other agent uses, for apps configured with REDIS_URL.
+    /// A Redis database number no other agent uses, for apps configured with `REDIS_URL`.
     pub redis_db: Option<u8>,
 }
 
@@ -89,13 +89,15 @@ const MAIL_KEYS: &[MailKeys] = &[
     MailKeys { port: "SMTP_PORT", hosts: &["SMTP_HOST", "SMTP_SERVER", "SMTP_ADDRESS"], users: &["SMTP_USERNAME", "SMTP_USER"], passwords: &["SMTP_PASSWORD", "SMTP_PASS"] },
     MailKeys { port: "SPRING_MAIL_PORT", hosts: &["SPRING_MAIL_HOST"], users: &["SPRING_MAIL_USERNAME"], passwords: &["SPRING_MAIL_PASSWORD"] },
 ];
-/// Mail settings given as one URL: Symfony's MAILER_DSN, Laravel's MAIL_URL, and the generic ones.
+/// Mail settings given as one URL: Symfony's `MAILER_DSN`, Laravel's `MAIL_URL`, and the generic ones.
 const MAIL_URL_KEYS: &[&str] = &["MAILER_DSN", "MAIL_URL", "MAIL_DSN", "SMTP_URL", "EMAIL_URL"];
 const MAIL_PASSWORD: &str = "vixen";
 
+#[expect(clippy::case_sensitive_file_extension_comparisons, reason = "a host name, lowercased first")]
 fn is_local(host: &str) -> bool {
-    let host = host.trim_matches(|c| c == '[' || c == ']');
-    host.is_empty() || matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") || host.ends_with(".test") || host.ends_with(".localhost")
+    // Host names are case-insensitive: `.env` files may write them either way.
+    let host = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    host.is_empty() || matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") || host.ends_with(".test") || host.ends_with(".localhost")
 }
 
 /// `mysql`/`pgsql` from a URL scheme or a framework's driver name.
@@ -125,15 +127,17 @@ fn unparse_url(jdbc: bool, url: &reqwest::Url) -> String {
     format!("{}{url}", if jdbc { "jdbc:" } else { "" })
 }
 
+/// The first of `keys` the `.env` sets, with its value.
+fn first<'v>(vars: &'v [(String, String)], keys: &[&'static str]) -> Option<(&'static str, &'v str)> {
+    keys.iter().find_map(|key| vars.iter().find(|(k, _)| k == key).map(|(_, value)| (*key, value.as_str())))
+}
+
 /// Work out what to change. Only keys the app already uses are changed, plus a few that
 /// Laravel reads to keep agents apart (its session cookie, `artisan serve`'s port).
 pub fn plan(inputs: &Inputs) -> Plan {
     let vars = parse(inputs.env);
     let get = |key: &str| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
     let has = |key: &str| get(key).is_some();
-    fn first<'v>(vars: &'v [(String, String)], keys: &[&'static str]) -> Option<(&'static str, &'v str)> {
-        keys.iter().find_map(|key| vars.iter().find(|(k, _)| k == key).map(|(_, value)| (*key, value.as_str())))
-    }
     let first = |keys: &[&'static str]| first(&vars, keys);
     let laravel = has("APP_KEY") || (has("APP_ENV") && !has("NODE_ENV"));
     let token = identifier(inputs.slug);

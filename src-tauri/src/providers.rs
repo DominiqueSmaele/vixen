@@ -17,7 +17,7 @@ pub enum Auth {
     /// Google's `x-goog-api-key`.
     Google,
     /// A Bearer key only when one is saved: Ollama runs locally without one, and its cloud
-    /// (https://ollama.com) with one.
+    /// (<https://ollama.com>) with one.
     OptionalBearer,
     /// Local servers.
     None,
@@ -88,11 +88,6 @@ impl Kind {
     /// The provider can be given a key.
     pub fn takes_key(&self) -> bool {
         self.auth != Auth::None
-    }
-
-    /// Every provider can run agents: Claude Code itself, and Vixen's engine for the rest.
-    pub fn agents(&self) -> bool {
-        true
     }
 
     /// Whether the provider can be asked for its models.
@@ -571,7 +566,9 @@ pub fn parse_models(listing: Listing, body: &str) -> Result<Vec<Model>, String> 
     };
     models.retain(|model| validate_model_id(&model.id).is_ok());
     if models.iter().all(|model| model.name == model.id) {
-        models.iter_mut().for_each(|model| model.name.clear());
+        for model in &mut models {
+            model.name.clear();
+        }
     }
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
@@ -681,7 +678,7 @@ mod tests {
     #[test]
     fn every_kind_is_consistent() {
         let mut ids: Vec<&str> = KINDS.iter().map(|kind| kind.id).collect();
-        ids.sort();
+        ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), KINDS.len(), "kind ids are unique");
         assert_eq!(KINDS.iter().filter(|kind| kind.builtin).map(|kind| kind.id).collect::<Vec<_>>(), [CLAUDE_CODE]);
@@ -896,6 +893,5 @@ mod tests {
         assert_eq!(endpoint(&provider("openrouter"), Some("k")).unwrap().url, "https://openrouter.ai/api/v1/chat/completions");
         let ollama = endpoint(&provider("ollama"), None).unwrap();
         assert_eq!((ollama.url.as_str(), ollama.headers.len()), ("http://localhost:11434/v1/chat/completions", 0));
-        assert!(KINDS.iter().all(Kind::agents));
     }
 }

@@ -62,7 +62,7 @@ done
 struct RecordingHost {
     events: Mutex<Vec<(String, Value)>>,
     notifications: Mutex<Vec<(String, String)>>,
-    /// "create shop_x" and "drop shop_x", in order.
+    /// "create `shop_x`" and "drop `shop_x`", in order.
     databases: Arc<Mutex<Vec<String>>>,
 }
 
@@ -96,6 +96,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
         let test = TestRepo::new(&format!("agents-{name}"));
         std::fs::write(test.repo.join(".env"), "APP_ENV=local\n").unwrap();
         std::fs::write(test.repo.join(".gitignore"), ".env\n").unwrap();
@@ -104,7 +105,6 @@ impl Fixture {
 
         let claude = test.root.join("fake-claude");
         std::fs::write(&claude, FAKE_CLAUDE).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let host = Arc::new(RecordingHost::default());
@@ -312,7 +312,7 @@ async fn an_engine_agent_is_named_by_its_own_model() {
     let api = MockApi::start_naming(vec![(200, text_reply("Done."))], "Title: Cache the model list.").await;
     let fixture = Fixture::new("naming-engine");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "The model list loads slowly every time", on_test("m"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "The model list loads slowly every time", Some(on_test("m")), None).unwrap().agent.id;
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     assert_eq!((view.agent.title.as_str(), view.agent.branch.as_str()), ("Cache the model list", "vixen/cache-the-model-list"));
     fixture.manager.stop_all();
@@ -452,8 +452,8 @@ fn tool_reply(text: &str, name: &str, input: Value) -> Value {
     ] }, "finish_reason": "tool_calls" }] })
 }
 
-fn on_test(model: &str) -> Option<ModelChoice> {
-    Some(ModelChoice { provider: "test".into(), model: model.into() })
+fn on_test(model: &str) -> ModelChoice {
+    ModelChoice { provider: "test".into(), model: model.into() }
 }
 
 fn entry_texts(entries: &[Entry]) -> String {
@@ -471,7 +471,7 @@ async fn runs_an_agent_on_a_providers_api_with_vixens_tools() {
     let fixture = Fixture::new("engine");
     fixture.manager.set_options(AgentOptions { effort: Some("high".into()), instructions: "Keep it short.".into(), ..api.options() });
 
-    let created = fixture.manager.create_with(&fixture.project.id, "Make a file", on_test("gpt-test"), None).unwrap();
+    let created = fixture.manager.create_with(&fixture.project.id, "Make a file", Some(on_test("gpt-test")), None).unwrap();
     let id = created.agent.id;
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     assert_eq!(std::fs::read_to_string(view.agent.worktree.join("made.txt")).unwrap(), "hello\n");
@@ -520,7 +520,7 @@ async fn streamed_text_shows_while_it_is_written_and_is_saved_once_done() {
     let api = MockApi::start(vec![(200, streamed_reply(&["Looking ", "at the ", "code now."]))]).await;
     let fixture = Fixture::new("engine-stream");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "Look around", on_test("m"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(on_test("m")), None).unwrap().agent.id;
 
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     assert_eq!(api.request(0)["stream"], true);
@@ -555,7 +555,7 @@ async fn a_stream_that_breaks_off_is_asked_again_without_doubling_the_text() {
     let api = MockApi::start(vec![(200, broken), (200, streamed_reply(&["A whole ", "thought."]))]).await;
     let fixture = Fixture::new("engine-broken-stream");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "Think", on_test("m"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Think", Some(on_test("m")), None).unwrap().agent.id;
 
     fixture.wait_for(&id, AgentStatus::Idle).await;
     assert_eq!(api.count(), 2);
@@ -576,7 +576,7 @@ async fn a_model_without_tool_calling_gets_its_tools_described_in_text() {
     .await;
     let fixture = Fixture::new("engine-text-tools");
     fixture.manager.set_options(AgentOptions { effort: Some("high".into()), ..api.options() });
-    let id = fixture.manager.create_with(&fixture.project.id, "Write a note", on_test("tiny"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Write a note", Some(on_test("tiny")), None).unwrap().agent.id;
 
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     assert_eq!(std::fs::read_to_string(view.agent.worktree.join("note.txt")).unwrap(), "hi\n");
@@ -618,7 +618,7 @@ async fn counts_the_tokens_and_cost_of_each_turn() {
     .await;
     let fixture = Fixture::new("engine-tokens");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "Read the readme", on_test("m"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Read the readme", Some(on_test("m")), None).unwrap().agent.id;
 
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     let both = Tokens { input: 800, cache_read: 1200, cache_write: 0, output: 100 };
@@ -646,7 +646,7 @@ async fn the_engine_asks_before_risky_commands_and_tells_the_model_when_denied()
     let api = MockApi::start(vec![(200, tool_reply("", "Bash", json!({ "command": "git push origin main" }))), (200, text_reply("Okay, I won't."))]).await;
     let fixture = Fixture::new("engine-ask");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "Ship it", on_test("m"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Ship it", Some(on_test("m")), None).unwrap().agent.id;
 
     let view = fixture.wait_for(&id, AgentStatus::NeedsYou).await;
     assert_eq!(view.pending_permissions, 1);
@@ -672,7 +672,7 @@ async fn a_provider_error_ends_the_turn_with_its_reason() {
     let api = MockApi::start(vec![(401, json!({ "error": { "message": "Invalid API key" } }))]).await;
     let fixture = Fixture::new("engine-error");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "Hi", on_test("m"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi", Some(on_test("m")), None).unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
     let transcript = fixture.manager.transcript(&id).unwrap();
@@ -689,7 +689,7 @@ async fn a_setting_the_model_refuses_is_dropped_and_the_request_retried() {
     let api = MockApi::start(vec![(400, json!({ "error": { "message": "reasoning_effort is not supported with this model" } })), (200, text_reply("Hello."))]).await;
     let fixture = Fixture::new("engine-retry");
     fixture.manager.set_options(AgentOptions { effort: Some("max".into()), ..api.options() });
-    let id = fixture.manager.create_with(&fixture.project.id, "Hi", on_test("gpt-4o"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi", Some(on_test("gpt-4o")), None).unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
     assert_eq!(api.request(0)["reasoning_effort"], "high");
@@ -702,7 +702,7 @@ async fn stopping_the_engine_ends_a_slow_command() {
     let api = MockApi::start(vec![(200, tool_reply("", "Bash", json!({ "command": "sleep 30" }))), (200, text_reply("never asked"))]).await;
     let fixture = Fixture::new("engine-stop");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "Wait", on_test("m"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Wait", Some(on_test("m")), None).unwrap().agent.id;
     fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { .. }))).await;
 
     let started = std::time::Instant::now();
@@ -723,7 +723,7 @@ async fn a_conversation_too_long_for_the_model_is_summarized_and_continues() {
     .await;
     let fixture = Fixture::new("engine-overflow");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "Hi there", on_test("small"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi there", Some(on_test("small")), None).unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
     let summary_request = api.request(1);
@@ -745,7 +745,7 @@ async fn a_large_conversation_is_summarized_before_the_next_step() {
     let api = MockApi::start(vec![(200, big), (200, text_reply("SUMMARY: listed the files.")), (200, text_reply("Done."))]).await;
     let fixture = Fixture::new("engine-compact");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "List the files", on_test("m"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "List the files", Some(on_test("m")), None).unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
     assert!(api.request(1).get("tools").is_none(), "the second request is the summary");
@@ -824,8 +824,8 @@ async fn an_agent_can_have_its_own_effort_and_change_it_between_messages() {
     assert!(!restart.contains("--effort"), "{restart}");
 }
 
-fn claude_code(model: &str) -> Option<ModelChoice> {
-    Some(ModelChoice { provider: "claude_code".into(), model: model.into() })
+fn claude_code(model: &str) -> ModelChoice {
+    ModelChoice { provider: "claude_code".into(), model: model.into() }
 }
 
 fn last_start(log: &str) -> String {
@@ -835,7 +835,7 @@ fn last_start(log: &str) -> String {
 #[tokio::test]
 async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
     let fixture = Fixture::new("switch");
-    let picks = Picks { choice: claude_code("sonnet"), effort: None, permission_mode: Some("default".into()), base_branch: None, lead: false, after: None };
+    let picks = Picks { choice: Some(claude_code("sonnet")), effort: None, permission_mode: Some("default".into()), base_branch: None, lead: false, after: None };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
 
     let id = fixture.manager.create_picked(&fixture.project.id, "Tidy up", picks).unwrap().agent.id;
@@ -844,7 +844,7 @@ async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
     let first = last_start(&fixture.log());
     assert!(first.contains("--model sonnet") && first.contains("--permission-mode default"), "{first}");
 
-    fixture.manager.set_model(&id, claude_code("claude-opus-5-5")).unwrap();
+    fixture.manager.set_model(&id, Some(claude_code("claude-opus-5-5"))).unwrap();
     fixture.manager.set_permission_mode(&id, Some("acceptEdits".into())).unwrap();
     assert!(fixture.manager.set_permission_mode(&id, Some("yolo".into())).is_err());
     fixture.manager.send(&id, "Again").unwrap();
@@ -867,7 +867,7 @@ async fn a_change_while_busy_applies_from_the_next_message() {
     let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::NeedsYou).await;
 
-    fixture.manager.set_model(&id, claude_code("haiku")).unwrap();
+    fixture.manager.set_model(&id, Some(claude_code("haiku"))).unwrap();
     assert!(fixture.agent(&id).running, "a waiting agent isn't stopped");
     let request_id = fixture
         .manager
@@ -898,17 +898,17 @@ async fn a_conversation_stays_in_the_runtime_it_started_in() {
     // Before its first reply, an agent can still go anywhere.
     let fresh = fixture.manager.create_picked(&fixture.project.id, "please-ask first", Picks::default()).unwrap().agent.id;
     fixture.wait_for(&fresh, AgentStatus::NeedsYou).await;
-    assert!(fixture.manager.set_model(&fresh, on_test("gpt-test")).is_err(), "Claude Code's session can't move into the engine");
-    assert!(fixture.manager.set_model(&fresh, claude_code("opus")).is_ok());
+    assert!(fixture.manager.set_model(&fresh, Some(on_test("gpt-test"))).is_err(), "Claude Code's session can't move into the engine");
+    assert!(fixture.manager.set_model(&fresh, Some(claude_code("opus"))).is_ok());
 
-    let id = fixture.manager.create_with(&fixture.project.id, "Say hello", on_test("gpt-test"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Say hello", Some(on_test("gpt-test")), None).unwrap().agent.id;
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     assert_eq!(view.runtime, Some(Runtime::Engine));
-    assert!(fixture.manager.set_model(&id, claude_code("opus")).is_err());
+    assert!(fixture.manager.set_model(&id, Some(claude_code("opus"))).is_err());
     assert!(fixture.manager.set_model(&id, None).is_err(), "the Settings default is Claude Code");
     assert!(fixture.manager.set_model(&id, Some(ModelChoice { provider: "gone".into(), model: "m".into() })).is_err());
 
-    fixture.manager.set_model(&id, on_test("gpt-other")).unwrap();
+    fixture.manager.set_model(&id, Some(on_test("gpt-other"))).unwrap();
     fixture.manager.send(&id, "And again").unwrap();
     fixture.wait_for(&id, AgentStatus::Idle).await;
     assert_eq!(api.request(1)["model"], "gpt-other");
@@ -1066,13 +1066,13 @@ async fn merging_pushes_when_there_is_a_remote() {
 
 /// A `gh` that logs what it was asked and opens pull request #7.
 fn fake_gh(fixture: &Fixture) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
     let bin = fixture.test.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let log = fixture.test.root.join("gh.log");
     let script =
         format!("#!/bin/sh\nprintf '%s|' \"$@\" >> '{}'\necho >> '{}'\necho 'Creating pull request...'\necho 'https://github.com/acme/app/pull/7'\n", log.display(), log.display());
     std::fs::write(bin.join("gh"), script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
     log
 }
@@ -1303,7 +1303,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
 /// With `VIXEN_E2E_DATA` (a Vixen data folder) and `VIXEN_E2E_PROJECT` (a git repo
 /// with `greet.py`) set, the agent is left in place so the app can show it.
 #[tokio::test]
-#[ignore]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
 async fn real_claude_round_trip() {
     let mut env = shell_env::login_environment();
     env.push(("ANTHROPIC_MODEL".into(), "haiku".into()));
@@ -1312,14 +1312,13 @@ async fn real_claude_round_trip() {
 
     let test = TestRepo::new("real-claude");
     let keep = std::env::var("VIXEN_E2E_DATA").ok().map(PathBuf::from);
-    let repo = match std::env::var("VIXEN_E2E_PROJECT") {
-        Ok(path) => PathBuf::from(path),
-        Err(_) => {
-            std::fs::write(test.repo.join("greet.py"), "def greet(name):\n    return \"Hello \" + name\n").unwrap();
-            git::run(&test.repo, &["add", "."]).unwrap();
-            git::run(&test.repo, &["commit", "--quiet", "-m", "Add greet"]).unwrap();
-            test.repo.clone()
-        }
+    let repo = if let Ok(path) = std::env::var("VIXEN_E2E_PROJECT") {
+        PathBuf::from(path)
+    } else {
+        std::fs::write(test.repo.join("greet.py"), "def greet(name):\n    return \"Hello \" + name\n").unwrap();
+        git::run(&test.repo, &["add", "."]).unwrap();
+        git::run(&test.repo, &["commit", "--quiet", "-m", "Add greet"]).unwrap();
+        test.repo.clone()
     };
     let data = keep.clone().unwrap_or_else(|| test.root.join("data"));
     let worktrees = if keep.is_some() { home.join(".vixen/worktrees") } else { test.root.join("worktrees") };
@@ -1399,7 +1398,7 @@ async fn the_engine_hands_research_to_task_subagents_that_only_look() {
     .await;
     let fixture = Fixture::new("engine-task");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "Look into the readme", on_test("m"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Look into the readme", Some(on_test("m")), None).unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
     let offered = |request: &Value| {
@@ -1434,14 +1433,14 @@ async fn several_task_calls_run_side_by_side() {
     let api = MockApi::start(vec![(200, two), (200, slow("one")), (200, slow("two")), (200, text_reply("Both answered."))]).await;
     let fixture = Fixture::new("engine-tasks");
     fixture.manager.set_options(api.options());
-    let id = fixture.manager.create_with(&fixture.project.id, "Ask two things", on_test("m"), None).unwrap().agent.id;
+    let id = fixture.manager.create_with(&fixture.project.id, "Ask two things", Some(on_test("m")), None).unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
     let back = api.request(3);
     let results: Vec<&str> = back["messages"].as_array().unwrap().iter().filter(|message| message["role"] == "tool").map(|message| message["content"].as_str().unwrap()).collect();
     assert_eq!(results.len(), 2, "{back}");
     let mut sorted = results.clone();
-    sorted.sort();
+    sorted.sort_unstable();
     assert_eq!(sorted, ["one", "two"]);
     // Both subagents asked before either finished.
     let firsts: Vec<String> = (1..=2).map(|n| api.request(n)["messages"][1]["content"].as_str().unwrap().to_string()).collect();

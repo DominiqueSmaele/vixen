@@ -91,7 +91,7 @@ pub struct Window {
     pub utilization: f64,
     /// Unix seconds.
     pub resets_at: i64,
-    /// "allowed", "allowed_warning" or "rejected".
+    /// "allowed", "`allowed_warning`" or "rejected".
     pub status: String,
 }
 
@@ -404,8 +404,8 @@ mod tests {
         assert_eq!(
             parse_line(line),
             vec![Event::Usage(Usage {
-                session: Some(Window { utilization: 0.27, resets_at: 1797339600, status: "allowed".into() }),
-                weekly: Some(Window { utilization: 0.15, resets_at: 1797814800, status: "allowed_warning".into() }),
+                session: Some(Window { utilization: 0.27, resets_at: 1_797_339_600, status: "allowed".into() }),
+                weekly: Some(Window { utilization: 0.15, resets_at: 1_797_814_800, status: "allowed_warning".into() }),
             })]
         );
         // Older Claude Code versions without the windows give nothing.

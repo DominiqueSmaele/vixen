@@ -46,6 +46,7 @@ pub fn cost(kind: &str, model: &str, tokens: &Tokens) -> Option<f64> {
     if model.contains("haiku-5-5") && tokens.prompt() > HAIKU_LONG_PROMPT {
         price = HAIKU_LONG;
     }
+    #[expect(clippy::cast_precision_loss, reason = "token counts stay far below 2^52")]
     let millions = |count: u64| count as f64 / 1_000_000.0;
     Some(
         millions(tokens.input) * price.input

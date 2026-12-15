@@ -3,7 +3,9 @@
 //! another agent's changes in that agent's worktree. Finished workers are reported to their
 //! lead as a message, so a lead that ended its turn wakes up to hear of them.
 
-use super::*;
+use super::{
+    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, Local, ModelChoice, Picks, Project, Role, Saved, Serialize, Tokens, Transcript, git, json, new_id,
+};
 
 /// How much of a worker's final message a report quotes.
 const REPORT_CHARS: usize = 4_000;

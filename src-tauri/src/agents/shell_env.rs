@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn parses_nul_separated_variables() {
         let env = parse(b"PATH=/usr/bin:/bin\0HOME=/Users/me\0EMPTY=\0");
-        assert_eq!(env, vec![("PATH".into(), "/usr/bin:/bin".into()), ("HOME".into(), "/Users/me".into()), ("EMPTY".into(), "".into()),]);
+        assert_eq!(env, vec![("PATH".into(), "/usr/bin:/bin".into()), ("HOME".into(), "/Users/me".into()), ("EMPTY".into(), String::new()),]);
     }
 
     #[test]
@@ -91,11 +91,11 @@ mod tests {
 
     #[test]
     fn finds_executables_on_the_path_before_fallbacks() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("vixen-env-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tool = dir.join("mytool");
         std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let env = vec![("PATH".to_string(), format!("/nonexistent:{}", dir.display()))];

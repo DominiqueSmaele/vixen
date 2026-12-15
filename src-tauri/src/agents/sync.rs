@@ -2,7 +2,7 @@
 //! the screen can warn when two touch the same ones, and how far the base branch moved on,
 //! with a way to bring an agent's work up to date with it.
 
-use super::*;
+use super::{AgentManager, AgentStatus, Entry, Role, git};
 
 impl AgentManager {
     /// Look again at what the agent changed and how far its base branch moved, in the background.
@@ -49,7 +49,7 @@ impl AgentManager {
             let agent = &mut saved.agent;
             let before = (agent.base_commit.clone(), agent.changed_files.clone(), agent.behind, agent.base_files.clone());
             // It took in its base branch itself (a rebase or merge): its changes count from there.
-            agent.base_commit = standing.merge_base.clone();
+            agent.base_commit.clone_from(&standing.merge_base);
             agent.changed_files = files;
             agent.behind = standing.behind;
             agent.base_files = standing.base_files;

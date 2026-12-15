@@ -17,7 +17,7 @@ const FOLDERS: &[&str] = &["vendor", "node_modules", "public/build"];
 
 /// A setup script in the repository itself, run in every new worktree.
 pub const REPO_SCRIPT: &str = ".vixen/setup.sh";
-const SCRIPT_TIMEOUT: Duration = Duration::from_secs(900);
+const SCRIPT_TIMEOUT: Duration = Duration::from_mins(15);
 const MAX_SCRIPT_OUTPUT: usize = 20_000;
 
 /// How a project's worktrees are set up and its app run. Kept per project in Vixen.
@@ -39,8 +39,8 @@ pub struct ProjectSettings {
 impl Default for ProjectSettings {
     fn default() -> Self {
         Self {
-            copy_files: FILES.iter().map(|file| file.to_string()).collect(),
-            copy_folders: FOLDERS.iter().map(|folder| folder.to_string()).collect(),
+            copy_files: FILES.iter().map(std::string::ToString::to_string).collect(),
+            copy_folders: FOLDERS.iter().map(std::string::ToString::to_string).collect(),
             setup_script: String::new(),
             own_database: true,
             dev_command: String::new(),
@@ -133,9 +133,7 @@ pub async fn run_script(script: &str, worktree: &Path, env: &[(String, String)])
         Ok(Err(error)) => ScriptRun { ok: false, output: error.to_string() },
         Err(_) => {
             if let Some(pid) = pid {
-                unsafe {
-                    libc::killpg(pid as i32, libc::SIGKILL);
-                }
+                crate::process::signal_group(pid, libc::SIGKILL);
             }
             ScriptRun { ok: false, output: format!("The setup script was stopped after {} minutes.", SCRIPT_TIMEOUT.as_secs() / 60) }
         }

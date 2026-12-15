@@ -211,6 +211,7 @@ pub struct Branches {
     /// The branch the project's checkout is on.
     pub current: Option<String>,
     /// Local branches, most recent first; agents' own branches are left out.
+    #[expect(clippy::struct_field_names, reason = "the screen reads it by this name")]
     pub branches: Vec<String>,
 }
 
@@ -319,13 +320,14 @@ impl AgentOptions {
                 (route, model, false)
             }
             Some(choice) if crate::providers::is_claude_code(&choice.provider) => (None, (!choice.model.is_empty()).then(|| choice.model.clone()), false),
-            Some(choice) => match self.endpoints.get(&choice.provider) {
-                Some(endpoint) => (Some(endpoint), (!choice.model.is_empty()).then(|| choice.model.clone()), false),
-                None => {
+            Some(choice) => {
+                if let Some(endpoint) = self.endpoints.get(&choice.provider) {
+                    (Some(endpoint), (!choice.model.is_empty()).then(|| choice.model.clone()), false)
+                } else {
                     let (route, model) = default();
                     (route, model, true)
                 }
-            },
+            }
         }
     }
 
@@ -1053,11 +1055,7 @@ impl AgentManager {
     pub fn stop_dev_server(&self, id: &str) {
         let removed = self.dev.lock().unwrap().remove(id);
         if let Some(server) = removed {
-            if server.pid > 0 {
-                unsafe {
-                    libc::killpg(server.pid as i32, libc::SIGTERM);
-                }
-            }
+            crate::process::signal_group(server.pid, libc::SIGTERM);
             self.emit_agent(id);
         }
     }
@@ -1145,13 +1143,12 @@ impl AgentManager {
             let (endpoint, model, _) = options.resolve(choice.as_ref());
             endpoint.cloned().zip(model)
         };
-        let answer = match picked {
-            Some((endpoint, model)) => engine::ask_once(endpoint, model, NAMING_SYSTEM, &question).await.ok()?,
-            None => {
-                let launch = self.launch.clone();
-                let launch = tokio::task::spawn_blocking(move || launch.wait().clone()).await.ok()?;
-                ask_claude_once(&launch, &self.data_dir, NAMING_SYSTEM, &question).await?
-            }
+        let answer = if let Some((endpoint, model)) = picked {
+            engine::ask_once(endpoint, model, NAMING_SYSTEM, &question).await.ok()?
+        } else {
+            let launch = self.launch.clone();
+            let launch = tokio::task::spawn_blocking(move || launch.wait().clone()).await.ok()?;
+            ask_claude_once(&launch, &self.data_dir, NAMING_SYSTEM, &question).await?
         };
         clean_title(&answer)
     }
@@ -1189,7 +1186,7 @@ impl AgentManager {
     fn free_branch(&self, project: &Project, slug: &str) -> (String, PathBuf) {
         let taken: Vec<String> = self.agents.lock().unwrap().values().map(|saved| saved.agent.branch.clone()).collect();
         let folder = self.worktree_root.join(git::slugify(&project.name));
-        (1..)
+        (1..=u32::MAX)
             .map(|n| if n == 1 { slug.to_string() } else { format!("{slug}-{n}") })
             .map(|name| (format!("{BRANCH_PREFIX}{name}"), folder.join(&name)))
             .find(|(branch, worktree)| !taken.contains(branch) && !worktree.exists() && git::run(&project.path, &["rev-parse", "--verify", "--quiet", branch]).is_err())
@@ -1372,7 +1369,8 @@ impl AgentManager {
                 extras: tools.as_ref().and_then(|tools| tools.extras(id)),
                 read_only: role == Role::Reviewer,
             };
-            return self.start_engine(id, setup);
+            self.start_engine(id, setup);
+            return Ok(());
         }
 
         let mut command = Command::new(&launch.claude);
@@ -1470,7 +1468,7 @@ impl AgentManager {
     }
 
     /// Run the agent in Vixen's engine, on a provider's API.
-    fn start_engine(self: &Arc<Self>, id: &str, setup: engine::Setup) -> Result<(), String> {
+    fn start_engine(self: &Arc<Self>, id: &str, setup: engine::Setup) {
         let (input, inbox) = mpsc::unbounded_channel::<Input>();
         let token = new_token();
         let manager = self.clone();
@@ -1487,7 +1485,6 @@ impl AgentManager {
             let crashed = task.await.is_err();
             manager.on_exit(&id, token, !crashed, if crashed { vec!["Vixen's agent engine crashed.".into()] } else { Vec::new() });
         });
-        Ok(())
     }
 
     fn handle_event(&self, id: &str, event: Event) {
@@ -1603,11 +1600,7 @@ impl AgentManager {
             if let Some(abort) = process.abort {
                 abort.abort();
             }
-            if process.pid > 0 {
-                unsafe {
-                    libc::killpg(process.pid as i32, libc::SIGTERM);
-                }
-            }
+            crate::process::signal_group(process.pid, libc::SIGTERM);
         }
     }
 

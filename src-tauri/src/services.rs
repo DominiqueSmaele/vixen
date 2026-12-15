@@ -166,7 +166,7 @@ impl ServiceManager {
         }
 
         let mut child = Command::new(self.binary_path(def, def.binary))
-            .args(self.start_args(def, &data_dir, port))
+            .args(Self::start_args(def, &data_dir, port))
             .current_dir(&data_dir)
             .env("PATH", self.path_env())
             .stdin(Stdio::null())
@@ -455,7 +455,7 @@ impl ServiceManager {
         self.run_logged(def, &mut command).await
     }
 
-    fn start_args(&self, def: &ServiceDef, data_dir: &Path, port: u16) -> Vec<String> {
+    fn start_args(def: &ServiceDef, data_dir: &Path, port: u16) -> Vec<String> {
         let data = data_dir.display().to_string();
         let port = port.to_string();
 
@@ -584,7 +584,7 @@ impl ServiceManager {
         if runs_program(pid, def.binary) {
             signal(pid, libc::SIGTERM);
             let deadline = Instant::now() + STOP_TIMEOUT;
-            while Instant::now() < deadline && unsafe { libc::kill(pid as i32, 0) } == 0 {
+            while Instant::now() < deadline && crate::process::alive(pid) {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
@@ -624,19 +624,11 @@ fn find(id: &str) -> Result<&'static ServiceDef, String> {
 /// Whether the process runs the program called `binary`. This reads the program's file, not
 /// the name `ps` shows: Redis renames itself to "redis-server 127.0.0.1:6379", for one.
 fn runs_program(pid: u32, binary: &str) -> bool {
-    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let length = unsafe { libc::proc_pidpath(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if length <= 0 {
-        return false;
-    }
-    let path = String::from_utf8_lossy(&buffer[..length as usize]).to_string();
-    Path::new(&path).file_name().is_some_and(|name| name == binary)
+    crate::process::program(pid).is_some_and(|path| path.file_name().is_some_and(|name| name == binary))
 }
 
 fn signal(pid: u32, signal: i32) {
-    unsafe {
-        libc::kill(pid as i32, signal);
-    }
+    crate::process::signal(pid, signal);
 }
 
 fn is_port_open(port: u16) -> bool {
