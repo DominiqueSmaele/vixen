@@ -1,0 +1,628 @@
+mod agents;
+mod config;
+mod mail;
+mod services;
+mod settings;
+mod smtp;
+
+use agents::{AgentManager, AgentView, Launch, Project};
+use config::{Config, Preferences};
+use mail::{MailDetail, MailStore, MailSummary};
+use serde::Serialize;
+use serde_json::Value;
+use services::{ServiceManager, ServiceView};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tauri::async_runtime::JoinHandle;
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+
+#[derive(Debug, Clone, Serialize)]
+struct MailServerStatus {
+    port: u16,
+    running: bool,
+    error: Option<String>,
+}
+
+struct MailServer {
+    status: Mutex<MailServerStatus>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct AppState {
+    config: Arc<Mutex<Config>>,
+    data_dir: PathBuf,
+}
+
+fn preferences(app: &AppHandle) -> Preferences {
+    app.state::<AppState>().config.lock().unwrap().preferences.clone()
+}
+
+fn window_is_in_front(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .map(|window| window.is_focused().unwrap_or(false) && window.is_visible().unwrap_or(false))
+        .unwrap_or(false)
+}
+
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    if let Some((program, args)) = settings::notification_command(window_is_in_front(app), &preferences(app), title, body) {
+        let _ = std::process::Command::new(program).args(args).spawn();
+    }
+}
+
+// ---- Mail -------------------------------------------------------------------
+
+#[tauri::command]
+fn list_mails(store: State<Arc<MailStore>>) -> Vec<MailSummary> {
+    store.list()
+}
+
+#[tauri::command]
+fn get_mail(app: AppHandle, store: State<Arc<MailStore>>, id: String) -> Result<MailDetail, String> {
+    let detail = store.detail(&id);
+    update_badge(&app);
+    detail
+}
+
+#[tauri::command]
+fn delete_mail(app: AppHandle, store: State<Arc<MailStore>>, id: String) {
+    store.delete(&id);
+    update_badge(&app);
+}
+
+#[tauri::command]
+fn clear_mails(app: AppHandle, store: State<Arc<MailStore>>) {
+    store.clear();
+    update_badge(&app);
+}
+
+#[tauri::command]
+fn mark_all_read(app: AppHandle, store: State<Arc<MailStore>>) {
+    store.mark_all_read();
+    update_badge(&app);
+}
+
+#[tauri::command]
+fn open_attachment(app: AppHandle, store: State<Arc<MailStore>>, id: String, index: usize) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("attachments")
+        .join(&id);
+    let path = store.export_attachment(&id, index, &dir)?;
+    open_with_system(&[path.display().to_string()])
+}
+
+#[tauri::command]
+fn save_attachment(app: AppHandle, store: State<Arc<MailStore>>, id: String, index: usize) -> Result<String, String> {
+    let downloads = app.path().download_dir().map_err(|e| e.to_string())?;
+    let path = store.export_attachment(&id, index, &downloads)?;
+    open_with_system(&["-R".into(), path.display().to_string()])?;
+    Ok(path.display().to_string())
+}
+
+#[tauri::command]
+fn mail_server_status(server: State<MailServer>) -> MailServerStatus {
+    server.status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+async fn set_smtp_port(app: AppHandle, state: State<'_, AppState>, port: u16) -> Result<MailServerStatus, String> {
+    if port < 1024 {
+        return Err("Choose a port of 1024 or higher.".into());
+    }
+    {
+        let mut config = state.config.lock().unwrap();
+        config.smtp_port = port;
+        config.save();
+    }
+    start_mail_server(&app, port).await;
+    Ok(app.state::<MailServer>().status.lock().unwrap().clone())
+}
+
+// ---- Services ---------------------------------------------------------------
+
+#[tauri::command]
+fn list_services(manager: State<Arc<ServiceManager>>) -> Vec<ServiceView> {
+    manager.views()
+}
+
+#[tauri::command]
+async fn start_service(manager: State<'_, Arc<ServiceManager>>, id: String) -> Result<(), String> {
+    manager.start(&id).await
+}
+
+#[tauri::command]
+fn stop_service(manager: State<Arc<ServiceManager>>, id: String) -> Result<(), String> {
+    manager.stop(&id)
+}
+
+#[tauri::command]
+async fn install_service(manager: State<'_, Arc<ServiceManager>>, id: String) -> Result<(), String> {
+    manager.install(&id).await
+}
+
+#[tauri::command]
+fn service_logs(manager: State<Arc<ServiceManager>>, id: String) -> Result<Vec<String>, String> {
+    manager.logs(&id)
+}
+
+#[tauri::command]
+fn clear_service_logs(manager: State<Arc<ServiceManager>>, id: String) -> Result<(), String> {
+    manager.clear_logs(&id)
+}
+
+#[tauri::command]
+fn set_service_port(manager: State<Arc<ServiceManager>>, id: String, port: u16) -> Result<(), String> {
+    manager.set_port(&id, port)
+}
+
+#[tauri::command]
+fn set_service_autostart(manager: State<Arc<ServiceManager>>, id: String, autostart: bool) -> Result<(), String> {
+    manager.set_autostart(&id, autostart)
+}
+
+#[tauri::command]
+async fn create_database(manager: State<'_, Arc<ServiceManager>>, id: String, name: String) -> Result<String, String> {
+    manager.create_database(&id, &name).await
+}
+
+#[tauri::command]
+fn open_data_folder(manager: State<Arc<ServiceManager>>, id: String) -> Result<(), String> {
+    let dir = manager.data_dir_of(&id)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    open_with_system(&[dir.display().to_string()])
+}
+
+// ---- Agents -----------------------------------------------------------------
+
+/// Bridges the agent manager to the window, the menu bar and macOS notifications.
+struct TauriHost {
+    app: AppHandle,
+}
+
+impl agents::Host for TauriHost {
+    fn emit(&self, event: &str, payload: Value) {
+        let _ = self.app.emit(event, payload);
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        notify(&self.app, title, body);
+    }
+
+    fn attention_changed(&self) {
+        update_badge(&self.app);
+    }
+}
+
+#[tauri::command]
+fn list_projects(manager: State<Arc<AgentManager>>) -> Vec<Project> {
+    manager.projects()
+}
+
+/// macOS folder picker; `None` when the user cancels.
+#[tauri::command]
+async fn choose_project_folder() -> Result<Option<String>, String> {
+    let output = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("osascript")
+            .args(["-e", "POSIX path of (choose folder with prompt \"Choose a project (a git repository)\")"])
+            .output()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let path = String::from_utf8_lossy(&output.stdout).trim().trim_end_matches('/').to_string();
+    Ok((output.status.success() && !path.is_empty()).then_some(path))
+}
+
+#[tauri::command]
+fn add_project(manager: State<Arc<AgentManager>>, path: String) -> Result<Project, String> {
+    manager.add_project(std::path::Path::new(&path))
+}
+
+#[tauri::command]
+fn remove_project(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.remove_project(&id)
+}
+
+#[tauri::command]
+fn list_agents(manager: State<Arc<AgentManager>>) -> Vec<AgentView> {
+    manager.views()
+}
+
+#[tauri::command]
+fn agent_transcript(manager: State<Arc<AgentManager>>, id: String) -> Result<Vec<agents::stream::Entry>, String> {
+    manager.transcript(&id)
+}
+
+#[tauri::command]
+fn create_agent(manager: State<Arc<AgentManager>>, project_id: String, prompt: String) -> Result<AgentView, String> {
+    manager.create(&project_id, &prompt)
+}
+
+#[tauri::command]
+fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String) -> Result<(), String> {
+    manager.send(&id, &text)
+}
+
+#[tauri::command]
+fn answer_permission(manager: State<Arc<AgentManager>>, id: String, request_id: String, allow: bool) -> Result<(), String> {
+    manager.answer_permission(&id, &request_id, allow)
+}
+
+#[tauri::command]
+fn stop_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.stop(&id)
+}
+
+#[tauri::command]
+fn mark_agent_seen(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.mark_seen(&id)
+}
+
+#[tauri::command]
+async fn agent_diff(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Vec<agents::diff::FileDiff>, String> {
+    manager.diff(&id).await
+}
+
+#[tauri::command]
+async fn merge_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
+    manager.merge(&id, &message).await
+}
+
+#[tauri::command]
+async fn discard_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.discard(&id).await
+}
+
+/// Open the agent's worktree in the chosen editor, terminal or Finder.
+#[tauri::command]
+fn open_agent_in(app: AppHandle, manager: State<Arc<AgentManager>>, id: String, target: String) -> Result<(), String> {
+    let worktree = manager.worktree_of(&id)?;
+    open_with_system(&settings::open_arguments(&target, &worktree, &preferences(&app)))
+}
+
+// ---- Settings ---------------------------------------------------------------
+
+#[derive(Serialize)]
+struct SettingsView {
+    preferences: Preferences,
+    open_at_login: bool,
+    editors: Vec<String>,
+    terminals: Vec<String>,
+    sounds: &'static [&'static str],
+    claude_path: Option<String>,
+    worktree_root: String,
+    data_dir: String,
+    version: String,
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>) -> Result<SettingsView, String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    let roots = settings::application_roots(&home);
+    let preferences = state.config.lock().unwrap().preferences.clone();
+    // Keep the chosen app in the list even if it was uninstalled since.
+    let with_chosen = |mut apps: Vec<String>, chosen: &str| {
+        if !apps.iter().any(|app| app == chosen) {
+            apps.push(chosen.to_string());
+        }
+        apps
+    };
+    Ok(SettingsView {
+        open_at_login: settings::login_item_path(&home).exists(),
+        editors: with_chosen(settings::installed_apps(config::EDITORS, &roots), &preferences.editor),
+        terminals: with_chosen(settings::installed_apps(config::TERMINALS, &roots), &preferences.terminal),
+        sounds: config::SOUNDS,
+        claude_path: manager.claude_path().map(|path| path.display().to_string()),
+        worktree_root: manager.worktree_root().display().to_string(),
+        data_dir: state.data_dir.display().to_string(),
+        version: app.package_info().version.to_string(),
+        preferences,
+    })
+}
+
+#[tauri::command]
+fn save_preferences(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>, preferences: Preferences) -> Result<(), String> {
+    preferences.validate()?;
+    {
+        let mut config = state.config.lock().unwrap();
+        config.preferences = preferences.clone();
+        config.save();
+    }
+    apply_preferences(&app, &manager, &preferences);
+    Ok(())
+}
+
+fn apply_preferences(app: &AppHandle, manager: &AgentManager, preferences: &Preferences) {
+    manager.set_options(settings::agent_options(preferences));
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_theme(match preferences.appearance.as_str() {
+            "light" => Some(tauri::Theme::Light),
+            "dark" => Some(tauri::Theme::Dark),
+            _ => None,
+        });
+    }
+}
+
+#[tauri::command]
+fn set_open_at_login(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    settings::set_login_item(&home, &executable, enabled)
+}
+
+#[tauri::command]
+fn play_sound(name: String) -> Result<(), String> {
+    if name.is_empty() || !config::SOUNDS.contains(&name.as_str()) {
+        return Err(format!("Unknown sound: {name}"));
+    }
+    std::process::Command::new("afplay").arg(settings::sound_file(&name)).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Show Vixen's worktrees or data folder in Finder.
+#[tauri::command]
+fn reveal_folder(state: State<AppState>, manager: State<Arc<AgentManager>>, which: String) -> Result<(), String> {
+    let folder = match which.as_str() {
+        "worktrees" => manager.worktree_root().to_path_buf(),
+        "data" => state.data_dir.clone(),
+        _ => return Err(format!("Unknown folder: {which}")),
+    };
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    open_with_system(&[folder.display().to_string()])
+}
+
+// ---- Shared -----------------------------------------------------------------
+
+/// Links in a mail preview open in the default browser, never inside the app.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let allowed = ["http://", "https://", "mailto:"].iter().any(|scheme| url.starts_with(scheme));
+    if !allowed {
+        return Err("Only web and mail links can be opened.".into());
+    }
+    open_with_system(&[url])
+}
+
+fn open_with_system(args: &[String]) -> Result<(), String> {
+    std::process::Command::new("open")
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Dock badge: unread mail plus agents that need you. Menu bar: the agent count next to the icon.
+fn update_badge(app: &AppHandle) {
+    let unread = app.state::<Arc<MailStore>>().unread_count();
+    let attention = app.try_state::<Arc<AgentManager>>().map(|manager| manager.attention_count()).unwrap_or(0);
+    let total = unread + attention;
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_badge_count((total > 0).then_some(total as i64));
+    }
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_title((attention > 0).then(|| attention.to_string()));
+        let _ = tray.set_tooltip(Some(tray_tooltip(unread, attention)));
+    }
+}
+
+fn tray_tooltip(unread: usize, attention: usize) -> String {
+    let mut parts = Vec::new();
+    match attention {
+        0 => {}
+        1 => parts.push("1 agent needs you".to_string()),
+        n => parts.push(format!("{n} agents need you")),
+    }
+    match unread {
+        0 => {}
+        1 => parts.push("1 new mail".to_string()),
+        n => parts.push(format!("{n} new mails")),
+    }
+    if parts.is_empty() {
+        "Vixen".to_string()
+    } else {
+        format!("Vixen · {}", parts.join(" · "))
+    }
+}
+
+/// (Re)start the SMTP listener on `port`, replacing any listener already running.
+async fn start_mail_server(app: &AppHandle, port: u16) {
+    let server = app.state::<MailServer>();
+    if let Some(task) = server.task.lock().unwrap().take() {
+        task.abort();
+    }
+    // Give the aborted listener a moment to release its port.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let status = match smtp::bind(port).await {
+        Ok(listener) => {
+            let store = app.state::<Arc<MailStore>>().inner().clone();
+            let handle = app.clone();
+            let task = tauri::async_runtime::spawn(smtp::serve(listener, store, move |summary| {
+                if preferences(&handle).mail_notifications && !window_is_in_front(&handle) {
+                    let from = if summary.from.is_empty() { "Unknown sender".to_string() } else { format!("From {}", summary.from) };
+                    let subject = if summary.subject.is_empty() { "(no subject)" } else { summary.subject.as_str() };
+                    notify(&handle, subject, &from);
+                }
+                let _ = handle.emit("mail-received", summary);
+                update_badge(&handle);
+            }));
+            *server.task.lock().unwrap() = Some(task);
+
+            MailServerStatus { port, running: true, error: None }
+        }
+        Err(error) => MailServerStatus {
+            port,
+            running: false,
+            error: Some(if error.kind() == std::io::ErrorKind::AddrInUse {
+                format!("Port {port} is already in use. Another mail catcher (like Herd Pro) may still be running.")
+            } else {
+                error.to_string()
+            }),
+        },
+    };
+
+    *server.status.lock().unwrap() = status.clone();
+    let _ = app.emit("mail-server-changed", status);
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open Vixen", true, None::<&str>)?;
+    let agents = MenuItem::with_id(app, "agents", "Agents", true, None::<&str>)?;
+    let mail = MenuItem::with_id(app, "mail", "Mail", true, None::<&str>)?;
+    let services = MenuItem::with_id(app, "services", "Services", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Vixen", true, Some("CmdOrCtrl+Q"))?;
+    let menu = Menu::with_items(
+        app,
+        &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &services, &PredefinedMenuItem::separator(app)?, &quit],
+    )?;
+
+    TrayIconBuilder::with_id("main")
+        .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+        .tooltip("Vixen")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "quit" => app.exit(0),
+            "agents" | "mail" | "services" => {
+                show_main_window(app);
+                let _ = app.emit("navigate", event.id.as_ref());
+            }
+            _ => show_main_window(app),
+        })
+        .build(app)?;
+
+    Ok(())
+}
+
+fn main() {
+    let app = tauri::Builder::default()
+        .setup(|app| {
+            let data_dir: PathBuf = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data_dir)?;
+
+            let config = Arc::new(Mutex::new(Config::load(&data_dir.join("config.json"))));
+            let smtp_port = config.lock().unwrap().smtp_port;
+
+            app.manage(Arc::new(MailStore::open(data_dir.join("mails"))));
+            app.manage(MailServer {
+                status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }),
+                task: Mutex::new(None),
+            });
+            let manager = ServiceManager::new(app.handle().clone(), data_dir.join("services"), config.clone());
+            app.manage(manager.clone());
+            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone() });
+
+            let home = app.path().home_dir()?;
+            let agents = AgentManager::new(
+                Arc::new(TauriHost { app: app.handle().clone() }),
+                data_dir.clone(),
+                home.join(".vixen").join("worktrees"),
+                move || {
+                    let env = agents::shell_env::login_environment();
+                    let fallback = home.join(".local").join("bin").join("claude");
+                    let claude = agents::shell_env::find_executable("claude", &env, &[fallback.clone()]).unwrap_or(fallback);
+                    Launch { claude, env }
+                },
+            );
+            apply_preferences(app.handle(), &agents, &config.lock().unwrap().preferences);
+            app.manage(agents);
+
+            build_tray(app.handle())?;
+            update_badge(app.handle());
+
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                start_mail_server(&handle, smtp_port).await;
+            });
+            manager.autostart_all();
+
+            Ok(())
+        })
+        // Closing the window keeps the app (and its servers) running in the menu bar.
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_mails,
+            get_mail,
+            delete_mail,
+            clear_mails,
+            mark_all_read,
+            open_attachment,
+            save_attachment,
+            mail_server_status,
+            set_smtp_port,
+            list_services,
+            start_service,
+            stop_service,
+            install_service,
+            service_logs,
+            clear_service_logs,
+            set_service_port,
+            set_service_autostart,
+            create_database,
+            open_data_folder,
+            open_url,
+            list_projects,
+            choose_project_folder,
+            add_project,
+            remove_project,
+            list_agents,
+            agent_transcript,
+            create_agent,
+            send_to_agent,
+            answer_permission,
+            stop_agent,
+            mark_agent_seen,
+            agent_diff,
+            merge_agent,
+            discard_agent,
+            open_agent_in,
+            get_settings,
+            save_preferences,
+            set_open_at_login,
+            play_sound,
+            reveal_folder,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Vixen");
+
+    app.run(|app, event| match event {
+        RunEvent::Reopen { .. } => show_main_window(app),
+        RunEvent::Exit => {
+            app.state::<Arc<AgentManager>>().stop_all();
+            app.state::<Arc<ServiceManager>>().stop_all_blocking();
+        }
+        _ => {}
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tray_tooltip;
+
+    #[test]
+    fn tray_tooltip_mentions_agents_first_then_mail() {
+        assert_eq!(tray_tooltip(0, 0), "Vixen");
+        assert_eq!(tray_tooltip(1, 0), "Vixen · 1 new mail");
+        assert_eq!(tray_tooltip(3, 1), "Vixen · 1 agent needs you · 3 new mails");
+        assert_eq!(tray_tooltip(0, 2), "Vixen · 2 agents need you");
+    }
+}

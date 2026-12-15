@@ -1,0 +1,7 @@
+{
+    "private": true,
+    "scripts": {
+        "test": "node --test ui/tests/*.test.js && cd src-tauri && cargo test",
+        "test:claude": "cd src-tauri && cargo test real_claude -- --ignored --nocapture"
+    }
+}

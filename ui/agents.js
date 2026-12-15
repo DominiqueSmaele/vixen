@@ -1,0 +1,830 @@
+// The Agents view: a task list, a quiet chat column, the diff, and a worktree panel.
+// Uses the helpers app.js defines ($, call, toast, showDialog, escapeHtml, relativeTime, state).
+
+const Agents = window.AgentsLogic;
+
+const agentState = {
+    projects: [],
+    agents: [],
+    selectedAgentId: null,
+    newTaskProjectId: null,
+    transcripts: {},
+    view: 'chat',
+    diff: null,
+    diffFor: null,
+    diffLoading: false,
+    expanded: new Set(),
+    drafts: {},
+    search: '',
+    panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
+    settledOpen: localStorage.getItem('vixen.settled') === 'open',
+};
+
+const agentIcons = {
+    folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+    folderPlus: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 10v6M9 13h6"/></svg>',
+    plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    compose: '<svg viewBox="0 0 24 24"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg>',
+    search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+    bot: '<svg viewBox="0 0 24 24"><path d="M12 3v3M8.5 4.5 10 7M15.5 4.5 14 7"/><rect x="4" y="8" width="16" height="12" rx="4"/><circle cx="9.5" cy="14" r="1.2"/><circle cx="14.5" cy="14" r="1.2"/></svg>',
+    branch: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-11.5 7.5"/></svg>',
+    send: '<svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
+    merge: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M6 7c0 4 4 5 10 5"/></svg>',
+    trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
+    editor: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4"/></svg>',
+    terminal: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>',
+    chat: '<svg viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/></svg>',
+    diff: '<svg viewBox="0 0 24 24"><path d="M12 4v6M9 7h6M9 17h6"/><rect x="4" y="2" width="16" height="20" rx="3"/></svg>',
+    panel: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>',
+    check: '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>',
+    checkCircle: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>',
+    cross: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+    alert: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>',
+    shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6Z"/><path d="M12 9v4M12 16h.01"/></svg>',
+    chevron: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
+    coin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M14.5 9.5c-.5-1-1.4-1.5-2.5-1.5-1.5 0-2.5.8-2.5 2s1 1.6 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1.1 0-2-.5-2.5-1.5M12 6.5V8M12 16v1.5"/></svg>',
+    tools: {
+        Bash: '<svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 16h7"/></svg>',
+        Read: '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>',
+        Edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16Z"/><path d="m13 7 4 4"/></svg>',
+        Write: '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5M12 12v6M9 15h6"/></svg>',
+        Grep: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+        default: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>',
+    },
+};
+agentIcons.tools.MultiEdit = agentIcons.tools.Edit;
+agentIcons.tools.Glob = agentIcons.tools.Grep;
+
+// ---- State helpers ------------------------------------------------------------
+
+function selectedAgent() {
+    return agentState.agents.find((agent) => agent.id === agentState.selectedAgentId) ?? null;
+}
+
+function projectOf(agent) {
+    return agentState.projects.find((project) => project.id === agent?.project_id) ?? null;
+}
+
+function newTaskProject() {
+    return agentState.projects.find((project) => project.id === agentState.newTaskProjectId) ?? agentState.projects[0] ?? null;
+}
+
+function isBusy(agent) {
+    return ['preparing', 'working', 'needs_you'].includes(agent.status);
+}
+
+function badgeHtml(name) {
+    const badge = Agents.projectBadge(name);
+    return `<span class="project-badge" style="background:${badge.color}">${escapeHtml(badge.letters)}</span>`;
+}
+
+// ---- Task list -------------------------------------------------------------------
+
+function renderAgentCounts() {
+    const attention = agentState.agents.filter(Agents.needsAttention).length;
+    const count = $('#nav-agents-count');
+    count.hidden = attention === 0;
+    count.textContent = window.SettingsLogic.badgeText(attention);
+}
+
+function cardStatus(agent) {
+    if (agent.status === 'needs_you') return `<span class="card-status attention">${agentIcons.alert} Needs you</span>`;
+    if (agent.status === 'failed') return `<span class="card-status error">${agentIcons.alert} Failed</span>`;
+    if (agent.status === 'preparing') return '<span class="card-status busy"><span class="spinner"></span> Setting up</span>';
+    if (agent.status === 'working') return '<span class="card-status busy"><span class="spinner"></span> Working</span>';
+    if (agent.unseen) return `<span class="card-status ready">${agentIcons.checkCircle} Done</span>`;
+    return `<span class="card-status">${escapeHtml(relativeTime(agent.updated_at))}</span>`;
+}
+
+function taskCard(agent) {
+    const project = projectOf(agent);
+    return `
+        <button class="task-card ${agent.id === agentState.selectedAgentId ? 'selected' : ''}" data-agent="${escapeHtml(agent.id)}">
+            <span class="task-line">
+                ${badgeHtml(project?.name ?? '?')}
+                <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
+                ${cardStatus(agent)}
+            </span>
+            <span class="task-title">${escapeHtml(agent.title)}</span>
+            <span class="task-line task-branch">${agentIcons.branch}<span>${escapeHtml(agent.branch)}</span></span>
+        </button>`;
+}
+
+function renderTaskList() {
+    const list = $('#task-list');
+    if (agentState.projects.length === 0) {
+        list.innerHTML = `<div class="task-empty">Add a project to start your first agent.<button class="button" data-action="add-project">${agentIcons.folderPlus} Add project</button></div>`;
+        return;
+    }
+    const visible = Agents.filterAgents(agentState.agents, agentState.projects, agentState.search);
+    if (agentState.agents.length === 0) {
+        list.innerHTML = '<div class="task-empty">No agents yet. Describe a task to start one.</div>';
+        return;
+    }
+    if (visible.length === 0) {
+        list.innerHTML = '<div class="task-empty">No agents match your search.</div>';
+        return;
+    }
+
+    const sections = Agents.sectionAgents(visible);
+    const section = (key, label, agents, collapsible = false) => {
+        if (agents.length === 0) return '';
+        const open = !collapsible || agentState.settledOpen || agentState.search;
+        return `
+            <div class="task-section">
+                <button class="task-section-head" ${collapsible ? 'data-toggle-settled' : 'disabled'}>
+                    <span>${label}</span><span class="task-section-count">${agents.length}</span>
+                    ${collapsible ? `<span class="task-section-chevron ${open ? 'open' : ''}">${agentIcons.chevron}</span>` : ''}
+                </button>
+                ${open ? agents.map(taskCard).join('') : ''}
+            </div>`;
+    };
+
+    list.innerHTML =
+        section('attention', 'Needs you', sections.attention) +
+        section('working', 'Working', sections.working) +
+        section('ready', 'Ready for review', sections.ready) +
+        section('settled', 'Settled', sections.settled, true);
+}
+
+// ---- Main pane -------------------------------------------------------------------
+
+function renderAgentMain() {
+    const main = $('#agent-main');
+    const agent = selectedAgent();
+
+    if (agentState.projects.length === 0) {
+        main.innerHTML = `
+            <header class="topbar" data-tauri-drag-region></header>
+            <div class="empty">
+                <div class="empty-icon">${agentIcons.bot}</div>
+                <div class="empty-title">Run Claude Code agents side by side</div>
+                <div>Add a git project. Every task gets its own agent, worktree and branch.</div>
+                <button class="button button-primary empty-action" data-action="add-project">${agentIcons.folderPlus} Add a project</button>
+            </div>`;
+        return;
+    }
+    if (!agent) {
+        renderNewTask(main);
+        return;
+    }
+
+    const project = projectOf(agent);
+    main.innerHTML = `
+        <header class="topbar" data-tauri-drag-region>
+            <div class="crumbs" data-tauri-drag-region>
+                ${badgeHtml(project?.name ?? '?')}
+                <span class="crumb-muted">${escapeHtml(project?.name ?? '')}</span>
+                <span class="crumb-separator">/</span>
+                <span class="crumb-title" title="${escapeHtml(agent.title)}">${escapeHtml(agent.title)}</span>
+            </div>
+            <div class="toolbar">
+                <div class="segmented segmented-icons">
+                    <button data-agent-view="chat" class="${agentState.view === 'chat' ? 'active' : ''}" title="Conversation">${agentIcons.chat}</button>
+                    <button data-agent-view="changes" class="${agentState.view === 'changes' ? 'active' : ''}" title="Changes">${agentIcons.diff}</button>
+                </div>
+                <button class="icon-button ${agentState.panelOpen ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
+            </div>
+        </header>
+        <div class="agent-stage ${agentState.panelOpen ? 'with-panel' : ''}">
+            <div class="agent-body" id="agent-body"></div>
+            ${agentState.panelOpen ? `<aside class="side-panel" id="side-panel">${sidePanelHtml(agent)}</aside>` : ''}
+        </div>
+        ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line">${statusLineHtml(agent)}</div>${composerHtml(agent)}</div>` : ''}`;
+
+    if (agentState.view === 'chat') {
+        renderTranscript(true);
+        autosize($('#agent-input'));
+    } else {
+        renderDiff();
+    }
+}
+
+function composerHtml(agent) {
+    const placeholder = isBusy(agent) ? 'Add to this task. The agent reads it as soon as it can…' : 'Ask a follow-up…';
+    return `
+        <form class="composer" id="agent-composer">
+            <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
+            <div class="composer-bar">
+                <span class="composer-meta">${agentIcons.shield} Auto mode</span>
+                <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
+            </div>
+        </form>`;
+}
+
+function statusLineHtml(agent) {
+    const tools = (agentState.transcripts[agent.id] ?? []).filter((entry) => entry.kind === 'tool').length;
+    switch (agent.status) {
+        case 'preparing':
+            return '<div class="status-line"><span class="spinner"></span> Creating the worktree and copying dependencies…</div>';
+        case 'working':
+            return `<div class="status-line"><span class="spinner"></span> Working${tools ? ` · ${tools} tool ${tools === 1 ? 'call' : 'calls'}` : ''}<button class="link-button" data-action="stop">Stop</button></div>`;
+        case 'needs_you':
+            return `<div class="status-line attention">${agentIcons.shield} Waiting for your approval above<button class="link-button" data-action="stop">Stop</button></div>`;
+        case 'failed':
+            return `<div class="status-line error">${agentIcons.alert} The agent stopped. Send a message to try again.</div>`;
+        default:
+            return '';
+    }
+}
+
+function sidePanelHtml(agent) {
+    const project = projectOf(agent);
+    const ready = !!agent.base_commit;
+    const totals = agentState.diffFor === agent.id && agentState.diff ? Agents.diffTotals(agentState.diff) : null;
+    const finish = Agents.canFinish(agent);
+    return `
+        <div class="panel-section">
+            <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="${escapeHtml(agent.worktree)}">${agentIcons.folder}<span>${escapeHtml(project?.name ?? '')}</span></button>
+            <button class="panel-row" data-open-in="editor" ${ready ? '' : 'disabled'}>${agentIcons.editor}<span>Open in VS Code</span></button>
+            <button class="panel-row" data-open-in="terminal" ${ready ? '' : 'disabled'}>${agentIcons.terminal}<span>Open in Terminal</span></button>
+        </div>
+        <div class="panel-section">
+            <div class="panel-row static" title="Branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
+            <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
+                <span class="panel-value">${totals ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
+            </button>
+            <div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.formatCost(agent.cost_usd))}</span></div>
+        </div>
+        <div class="panel-section panel-actions">
+            <button class="button button-primary" data-action="merge" ${finish ? '' : 'disabled'} title="${finish ? `Commit, put on top of ${escapeHtml(agent.base_branch)} and push` : 'Available once the agent has finished'}">${agentIcons.merge} Commit, merge &amp; push</button>
+            <button class="button button-ghost danger-text" data-action="discard">${agentIcons.trash} Discard</button>
+        </div>`;
+}
+
+function renderSidePanel() {
+    const panel = $('#side-panel');
+    const agent = selectedAgent();
+    if (panel && agent) panel.innerHTML = sidePanelHtml(agent);
+}
+
+function renderNewTask(main) {
+    const project = newTaskProject();
+    const chips = agentState.projects
+        .map((candidate) => {
+            const hasAgents = agentState.agents.some((agent) => agent.project_id === candidate.id);
+            return `
+                <span class="project-chip ${candidate.id === project?.id ? 'selected' : ''}" data-choose-project="${escapeHtml(candidate.id)}">
+                    ${badgeHtml(candidate.name)}${escapeHtml(candidate.name)}
+                    ${hasAgents ? '' : `<button class="chip-remove" data-remove-project="${escapeHtml(candidate.id)}" title="Remove ${escapeHtml(candidate.name)} from Vixen">${agentIcons.cross}</button>`}
+                </span>`;
+        })
+        .join('');
+
+    main.innerHTML = `
+        <header class="topbar" data-tauri-drag-region>
+            <div class="crumbs" data-tauri-drag-region><span class="crumb-title">New agent</span></div>
+        </header>
+        <div class="new-task">
+            <h2>What should we work on?</h2>
+            <div class="project-chips">
+                ${chips}
+                <button class="project-chip add" data-action="add-project">${agentIcons.plus} Add project</button>
+            </div>
+            <form class="composer composer-large" id="new-agent-composer" data-project="${escapeHtml(project?.id ?? '')}">
+                <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a Sentry link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
+                <div class="composer-bar">
+                    <span class="composer-meta">${agentIcons.branch} New worktree off <span class="mono">${escapeHtml(project?.base_branch ?? '')}</span></span>
+                    <button class="send-button" type="submit" title="Start agent (Enter)">${agentIcons.send}</button>
+                </div>
+            </form>
+            <div class="composer-hint">Enter to start · Shift+Enter for a new line · ⌘N for another agent</div>
+        </div>`;
+    autosize($('#new-agent-input'));
+}
+
+// ---- Transcript ---------------------------------------------------------------------
+
+function toolRowHtml(entry, index, agent) {
+    const key = `${agent.id}:${index}`;
+    const open = agentState.expanded.has(key);
+    const icon = agentIcons.tools[entry.name] ?? agentIcons.tools.default;
+    const state =
+        entry.output == null
+            ? isBusy(agent)
+                ? '<span class="spinner"></span>'
+                : ''
+            : entry.is_error
+              ? `<span class="tool-state error">${agentIcons.cross}</span>`
+              : `<span class="tool-state ok">${agentIcons.check}</span>`;
+    return `
+        <div class="tool ${open ? 'open' : ''} ${entry.is_error ? 'error' : ''}">
+            <button class="tool-row" data-toggle="${key}">
+                <span class="tool-icon">${icon}</span>
+                <span class="tool-name">${escapeHtml(entry.name)}</span>
+                <span class="tool-summary mono">${escapeHtml(entry.summary === entry.name ? '' : entry.summary)}</span>
+                ${state}
+            </button>
+            ${
+                open
+                    ? `<div class="tool-detail">
+                           <pre class="tool-input">${escapeHtml(Agents.describeInput(entry.input))}</pre>
+                           ${entry.output != null ? `<pre class="tool-output ${entry.is_error ? 'error' : ''}">${escapeHtml(entry.output || '(no output)')}</pre>` : ''}
+                       </div>`
+                    : ''
+            }
+        </div>`;
+}
+
+function toolGroupHtml(entries, indices, agent, isLast) {
+    const key = `${agent.id}:g${indices[0]}`;
+    const open = agentState.expanded.has(key);
+    const running = isLast && isBusy(agent) && entries[indices[indices.length - 1]].output == null;
+    const errors = indices.filter((index) => entries[index].is_error).length;
+    const count = indices.length;
+    const label = running ? `Using ${count === 1 ? 'a tool' : `${count} tools`}` : `Used ${count === 1 ? 'a tool' : `${count} tools`}`;
+    return `
+        <div class="block tool-group ${open ? 'open' : ''}">
+            <button class="tool-group-row" data-toggle="${key}">
+                ${running ? '<span class="spinner"></span>' : `<span class="tool-group-chevron">${agentIcons.chevron}</span>`}
+                <span>${label}</span>
+                <span class="tool-group-names">${escapeHtml(Agents.toolNames(entries, indices))}</span>
+                ${errors ? `<span class="tool-group-errors">${errors} failed</span>` : ''}
+            </button>
+            ${open ? `<div class="tool-list">${indices.map((index) => toolRowHtml(entries[index], index, agent)).join('')}</div>` : ''}
+        </div>`;
+}
+
+function entryHtml(entry) {
+    switch (entry.kind) {
+        case 'user':
+            return `<div class="block message-user"><div class="bubble">${escapeHtml(entry.text)}</div></div>`;
+        case 'assistant':
+            return `<div class="block message-assistant markdown">${Agents.renderMarkdown(entry.text)}</div>`;
+        case 'permission': {
+            const decided = entry.decision != null;
+            return `
+                <div class="block permission ${decided ? 'decided' : ''}">
+                    <div class="permission-head">
+                        <span class="permission-icon">${agentIcons.shield}</span>
+                        <span>Allow <strong>${escapeHtml(entry.tool_name)}</strong>?</span>
+                        ${decided ? `<span class="permission-decision ${entry.decision ? 'allowed' : 'denied'}">${entry.decision ? 'Allowed' : 'Denied'}</span>` : ''}
+                    </div>
+                    <pre class="tool-input">${escapeHtml(Agents.describeInput(entry.input))}</pre>
+                    ${
+                        decided
+                            ? ''
+                            : `<div class="permission-actions">
+                                   <button class="button" data-permission="${escapeHtml(entry.request_id)}" data-allow="false">Deny</button>
+                                   <button class="button button-primary" data-permission="${escapeHtml(entry.request_id)}" data-allow="true">Allow</button>
+                               </div>`
+                    }
+                </div>`;
+        }
+        case 'turn_ended':
+            return `<div class="block turn ${entry.is_error ? 'error' : ''}">${entry.is_error ? 'Stopped' : 'Worked'} for ${escapeHtml(Agents.formatDuration(entry.duration_ms))} · ${escapeHtml(Agents.formatCost(entry.cost_usd))}</div>`;
+        case 'notice':
+            return `<div class="block notice ${entry.is_error ? 'error' : ''}">${escapeHtml(entry.text)}</div>`;
+        default:
+            return '';
+    }
+}
+
+/** Re-render the conversation, staying pinned to the bottom when the reader was there. */
+function renderTranscript(jumpToBottom = false) {
+    const body = $('#agent-body');
+    const agent = selectedAgent();
+    if (!body || !agent || agentState.view !== 'chat') return;
+
+    const entries = agentState.transcripts[agent.id] ?? [];
+    const stick = jumpToBottom || body.scrollHeight - body.scrollTop - body.clientHeight < 120;
+    const previousScroll = body.scrollTop;
+    const blocks = Agents.groupEntries(entries);
+
+    body.innerHTML = `<div class="transcript">${blocks
+        .map((block, position) =>
+            block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent, position === blocks.length - 1) : entryHtml(entries[block.index]),
+        )
+        .join('')}</div>`;
+    body.scrollTop = stick ? body.scrollHeight : previousScroll;
+}
+
+function renderStatusLine() {
+    const line = $('#status-line');
+    const agent = selectedAgent();
+    if (line && agent) line.innerHTML = statusLineHtml(agent);
+}
+
+// ---- Diff ------------------------------------------------------------------------------
+
+const fileStatusLetters = { added: 'A', deleted: 'D', modified: 'M', renamed: 'R' };
+
+function renderDiff() {
+    const body = $('#agent-body');
+    if (!body || agentState.view !== 'changes') return;
+    const agent = selectedAgent();
+    const files = agentState.diffFor === agent?.id ? agentState.diff : null;
+
+    if (!files) {
+        body.innerHTML = '<div class="task-empty"><span class="spinner"></span> Loading changes…</div>';
+        return;
+    }
+    if (files.length === 0) {
+        body.innerHTML = `
+            <div class="empty">
+                <div class="empty-icon">${agentIcons.diff}</div>
+                <div class="empty-title">No changes yet</div>
+                <div>Changes the agent makes in its worktree show up here.</div>
+            </div>`;
+        return;
+    }
+
+    const totals = Agents.diffTotals(files);
+    body.innerHTML = `
+        <div class="diff">
+            <div class="diff-summary">
+                ${totals.files} ${totals.files === 1 ? 'file' : 'files'} changed
+                <span class="additions">+${totals.additions}</span>
+                <span class="deletions">−${totals.deletions}</span>
+                <button class="button button-ghost" data-action="refresh-diff">Refresh</button>
+            </div>
+            ${files.map(fileDiffHtml).join('')}
+        </div>`;
+}
+
+function fileDiffHtml(file) {
+    const lineCount = file.hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0);
+    const rows = file.binary
+        ? '<tr><td colspan="4" class="diff-note">Binary file</td></tr>'
+        : file.hunks
+              .map(
+                  (hunk) =>
+                      `<tr class="diff-hunk"><td colspan="4">${escapeHtml(hunk.header)}</td></tr>` +
+                      hunk.lines
+                          .map(
+                              (line) => `
+                                <tr class="diff-line ${line.kind}">
+                                    <td class="diff-number">${line.old_number ?? ''}</td>
+                                    <td class="diff-number">${line.new_number ?? ''}</td>
+                                    <td class="diff-sign">${line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ''}</td>
+                                    <td class="diff-text">${escapeHtml(line.text)}</td>
+                                </tr>`,
+                          )
+                          .join(''),
+              )
+              .join('');
+
+    return `
+        <details class="diff-file" ${lineCount <= 400 ? 'open' : ''}>
+            <summary>
+                <span class="diff-status ${file.status}">${fileStatusLetters[file.status]}</span>
+                <span class="diff-path mono">${file.old_path ? `${escapeHtml(file.old_path)} → ` : ''}${escapeHtml(file.path)}</span>
+                <span class="additions">+${file.additions}</span>
+                <span class="deletions">−${file.deletions}</span>
+            </summary>
+            <table class="diff-table">${rows}</table>
+        </details>`;
+}
+
+async function loadDiff() {
+    const agent = selectedAgent();
+    if (!agent?.base_commit) return;
+    agentState.diffLoading = true;
+    renderSidePanel();
+    try {
+        const diff = await call('agent_diff', { id: agent.id });
+        if (selectedAgent()?.id === agent.id) {
+            agentState.diff = diff;
+            agentState.diffFor = agent.id;
+        }
+    } finally {
+        agentState.diffLoading = false;
+        renderSidePanel();
+        renderDiff();
+    }
+}
+
+function renderAgentsAll() {
+    renderTaskList();
+    renderAgentMain();
+    renderAgentCounts();
+}
+
+// ---- Actions ----------------------------------------------------------------------------
+
+function autosize(textarea) {
+    if (!textarea) return;
+    textarea.style.height = 'auto';
+    textarea.style.height = `${Math.min(textarea.scrollHeight, 240)}px`;
+    textarea.style.overflowY = textarea.scrollHeight > 240 ? 'auto' : 'hidden';
+}
+
+async function selectAgent(id) {
+    agentState.selectedAgentId = id;
+    agentState.view = 'chat';
+    if (agentState.diffFor !== id) {
+        agentState.diff = null;
+        agentState.diffFor = null;
+    }
+    renderTaskList();
+    agentState.transcripts[id] = await call('agent_transcript', { id });
+    if (agentState.selectedAgentId !== id) return;
+    renderAgentMain();
+    markSeenIfLooking();
+    loadDiff();
+    $('#agent-input')?.focus();
+}
+
+function showNewTask(projectId) {
+    agentState.selectedAgentId = null;
+    if (projectId) agentState.newTaskProjectId = projectId;
+    renderTaskList();
+    renderAgentMain();
+    $('#new-agent-input')?.focus();
+}
+
+function markSeenIfLooking() {
+    const agent = selectedAgent();
+    if (agent?.unseen && state.view === 'agents' && document.hasFocus()) {
+        agent.unseen = false;
+        renderTaskList();
+        renderAgentCounts();
+        call('mark_agent_seen', { id: agent.id }).catch(() => {});
+    }
+}
+
+async function addProject() {
+    const path = await call('choose_project_folder');
+    if (!path) return;
+    const project = await call('add_project', { path });
+    agentState.projects = Agents.upsertById(agentState.projects, project);
+    showNewTask(project.id);
+    toast(`Added ${project.name}`);
+}
+
+async function removeProject(id) {
+    const project = agentState.projects.find((candidate) => candidate.id === id);
+    if (!project) return;
+    const result = await showDialog({
+        title: `Remove ${project.name}?`,
+        body: 'Vixen forgets the project. Nothing in the folder is changed.',
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Remove', value: 'remove', className: 'button-danger' },
+        ],
+    });
+    if (!result) return;
+    await call('remove_project', { id });
+    agentState.projects = agentState.projects.filter((candidate) => candidate.id !== id);
+    if (agentState.newTaskProjectId === id) agentState.newTaskProjectId = null;
+    renderAgentsAll();
+}
+
+async function startAgent(projectId, prompt) {
+    if (!projectId || !prompt.trim()) return;
+    const created = await call('create_agent', { projectId, prompt });
+    agentState.drafts[`new:${projectId}`] = '';
+    agentState.agents = Agents.upsertById(agentState.agents, created);
+    renderAgentCounts();
+    await selectAgent(created.id);
+}
+
+async function sendToAgent(text) {
+    const agent = selectedAgent();
+    if (!agent || !text.trim()) return;
+    agentState.drafts[agent.id] = '';
+    const input = $('#agent-input');
+    if (input) {
+        input.value = '';
+        autosize(input);
+    }
+    await call('send_to_agent', { id: agent.id, text });
+}
+
+async function mergeAgent() {
+    const agent = selectedAgent();
+    if (!agent || !Agents.canFinish(agent)) return;
+    const result = await showDialog({
+        title: 'Commit, merge & push',
+        body: `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, puts it on top of <code>${escapeHtml(agent.base_branch)}</code>, pushes, and removes the worktree.</p>`,
+        input: { value: agent.title, placeholder: 'Commit message' },
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Commit, merge & push', value: 'merge', className: 'button-primary' },
+        ],
+    });
+    if (!result?.value?.trim()) return;
+
+    const button = document.querySelector('[data-action="merge"]');
+    if (button) {
+        button.disabled = true;
+        button.innerHTML = '<span class="spinner"></span> Merging…';
+    }
+    try {
+        toast(await call('merge_agent', { id: agent.id, message: result.value }));
+    } catch {
+        renderSidePanel();
+    }
+}
+
+async function discardAgent() {
+    const agent = selectedAgent();
+    if (!agent) return;
+    const result = await showDialog({
+        title: 'Discard this agent?',
+        body: `<p class="dialog-text">Its worktree, the branch <code>${escapeHtml(agent.branch)}</code> and every change on it are deleted. This can't be undone.</p>`,
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Discard', value: 'discard', className: 'button-danger' },
+        ],
+    });
+    if (!result) return;
+    await call('discard_agent', { id: agent.id });
+    toast('Agent discarded');
+}
+
+// ---- Events -------------------------------------------------------------------------------
+
+function handleAction(action, agent) {
+    switch (action) {
+        case 'add-project':
+            addProject().catch(() => {});
+            break;
+        case 'new-task':
+            showNewTask();
+            break;
+        case 'stop':
+            if (agent) call('stop_agent', { id: agent.id });
+            break;
+        case 'merge':
+            mergeAgent();
+            break;
+        case 'discard':
+            discardAgent().catch(() => {});
+            break;
+        case 'refresh-diff':
+            agentState.diff = null;
+            renderDiff();
+            loadDiff();
+            break;
+        case 'toggle-panel':
+            agentState.panelOpen = !agentState.panelOpen;
+            localStorage.setItem('vixen.panel', agentState.panelOpen ? 'open' : 'closed');
+            renderAgentMain();
+            break;
+    }
+}
+
+function bindAgentEvents() {
+    $('#task-pane').addEventListener('click', (event) => {
+        const card = event.target.closest('[data-agent]');
+        if (card) {
+            selectAgent(card.dataset.agent);
+            return;
+        }
+        if (event.target.closest('[data-toggle-settled]')) {
+            agentState.settledOpen = !agentState.settledOpen;
+            localStorage.setItem('vixen.settled', agentState.settledOpen ? 'open' : 'closed');
+            renderTaskList();
+            return;
+        }
+        const button = event.target.closest('button');
+        if (button?.dataset.action) handleAction(button.dataset.action, selectedAgent());
+    });
+
+    $('#task-search').addEventListener('input', (event) => {
+        agentState.search = event.target.value;
+        renderTaskList();
+    });
+
+    const main = $('#agent-main');
+
+    main.addEventListener('click', (event) => {
+        const link = event.target.closest('a[data-href]');
+        if (link) {
+            event.preventDefault();
+            call('open_url', { url: link.dataset.href });
+            return;
+        }
+        const remove = event.target.closest('[data-remove-project]');
+        if (remove) {
+            event.stopPropagation();
+            removeProject(remove.dataset.removeProject).catch(() => {});
+            return;
+        }
+        const chip = event.target.closest('[data-choose-project]');
+        if (chip) {
+            showNewTask(chip.dataset.chooseProject);
+            return;
+        }
+
+        const target = event.target.closest('button');
+        if (!target || target.disabled) return;
+        const agent = selectedAgent();
+
+        if (target.dataset.toggle) {
+            agentState.expanded.has(target.dataset.toggle) ? agentState.expanded.delete(target.dataset.toggle) : agentState.expanded.add(target.dataset.toggle);
+            renderTranscript();
+        }
+        if (target.dataset.permission && agent) {
+            call('answer_permission', { id: agent.id, requestId: target.dataset.permission, allow: target.dataset.allow === 'true' });
+        }
+        if (target.dataset.agentView && target.dataset.agentView !== agentState.view) {
+            agentState.view = target.dataset.agentView;
+            renderAgentMain();
+            if (agentState.view === 'changes') loadDiff();
+        }
+        if (target.dataset.openIn && agent) call('open_agent_in', { id: agent.id, target: target.dataset.openIn });
+        if (target.dataset.action) handleAction(target.dataset.action, agent);
+    });
+
+    main.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (event.target.id === 'new-agent-composer') {
+            startAgent(event.target.dataset.project, $('#new-agent-input').value).catch(() => {});
+        }
+        if (event.target.id === 'agent-composer') {
+            sendToAgent($('#agent-input').value).catch(() => {});
+        }
+    });
+
+    main.addEventListener('keydown', (event) => {
+        if (event.target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+        event.preventDefault();
+        event.target.closest('form')?.requestSubmit();
+    });
+
+    main.addEventListener('input', (event) => {
+        if (event.target.tagName !== 'TEXTAREA') return;
+        autosize(event.target);
+        const key = event.target.id === 'new-agent-input' ? `new:${event.target.closest('form').dataset.project}` : selectedAgent()?.id;
+        if (key) agentState.drafts[key] = event.target.value;
+    });
+
+    document.addEventListener('keydown', (event) => {
+        if (state.view !== 'agents' || !$('#dialog').hidden) return;
+        if (event.metaKey && event.key === 'n') {
+            event.preventDefault();
+            showNewTask(selectedAgent()?.project_id);
+        }
+        if (event.metaKey && event.key === 'k') {
+            event.preventDefault();
+            $('#task-search').focus();
+        }
+    });
+
+    window.addEventListener('focus', markSeenIfLooking);
+    document.querySelectorAll('.nav-item[data-view="agents"]').forEach((item) => item.addEventListener('click', () => setTimeout(markSeenIfLooking)));
+
+    // Keep the relative times in the task list fresh.
+    setInterval(renderTaskList, 60_000);
+}
+
+async function listenToAgents() {
+    await listen('agent-changed', ({ payload }) => {
+        const previous = agentState.agents.find((agent) => agent.id === payload.id);
+        agentState.agents = Agents.upsertById(agentState.agents, payload);
+        renderTaskList();
+        renderAgentCounts();
+
+        if (payload.id !== agentState.selectedAgentId) return;
+        const finished = previous && isBusy(previous) && !isBusy(payload);
+        if (!previous || previous.status !== payload.status || previous.running !== payload.running || previous.base_commit !== payload.base_commit) {
+            renderStatusLine();
+            renderSidePanel();
+            renderTranscript();
+            const input = $('#agent-input');
+            if (input) input.placeholder = isBusy(payload) ? 'Add to this task. The agent reads it as soon as it can…' : 'Ask a follow-up…';
+        }
+        if (finished || (!previous?.base_commit && payload.base_commit)) loadDiff();
+        markSeenIfLooking();
+    });
+
+    await listen('agent-entry', ({ payload }) => {
+        const entries = agentState.transcripts[payload.agent_id];
+        if (!entries) return;
+        agentState.transcripts[payload.agent_id] = Agents.applyEntry(entries, payload.index, payload.entry);
+        if (payload.agent_id === agentState.selectedAgentId) {
+            renderTranscript();
+            renderStatusLine();
+        }
+    });
+
+    await listen('agent-removed', ({ payload }) => {
+        const removed = agentState.agents.find((agent) => agent.id === payload.id);
+        agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
+        delete agentState.transcripts[payload.id];
+        if (agentState.selectedAgentId === payload.id) {
+            agentState.selectedAgentId = null;
+            agentState.newTaskProjectId = removed?.project_id ?? agentState.newTaskProjectId;
+            renderAgentMain();
+        }
+        renderTaskList();
+        renderAgentCounts();
+    });
+}
+
+async function initAgents() {
+    bindAgentEvents();
+    await listenToAgents();
+    const [projects, agents] = await Promise.all([invoke('list_projects'), invoke('list_agents')]);
+    agentState.projects = projects;
+    agentState.agents = agents;
+    renderAgentsAll();
+
+    // Open straight on whatever is waiting for you.
+    const waiting = Agents.firstNeedingAttention(agents);
+    if (waiting) await selectAgent(waiting.id);
+}
+
+initAgents();

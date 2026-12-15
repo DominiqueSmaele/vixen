@@ -1,0 +1,390 @@
+//! Turns Claude Code's `--output-format stream-json` lines into a readable
+//! transcript: user messages, assistant text, tool calls with their results,
+//! permission requests and the end-of-turn summary.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+const MAX_OUTPUT_CHARS: usize = 20_000;
+
+/// One thing Claude Code reported, reduced to what Vixen shows or acts on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Init { session_id: String },
+    Text(String),
+    ToolUse { id: String, name: String, input: Value },
+    ToolResult { tool_use_id: String, output: String, is_error: bool },
+    PermissionRequest { request_id: String, tool_name: String, input: Value },
+    TurnEnded { is_error: bool, cost_usd: f64, duration_ms: u64, summary: String },
+}
+
+/// Parse one stdout line. Lines Vixen doesn't show (thinking, rate limits,
+/// sub-agent chatter, partial chunks) give no events.
+pub fn parse_line(line: &str) -> Vec<Event> {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return Vec::new();
+    };
+    // Sub-agents report through their parent's tool call; keep the chat to the main agent.
+    if !value["parent_tool_use_id"].is_null() {
+        return Vec::new();
+    }
+
+    match value["type"].as_str() {
+        Some("system") if value["subtype"] == "init" => value["session_id"]
+            .as_str()
+            .map(|id| vec![Event::Init { session_id: id.to_string() }])
+            .unwrap_or_default(),
+        Some("assistant") => content_blocks(&value)
+            .filter_map(|block| match block["type"].as_str() {
+                Some("text") => block["text"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| Event::Text(text.to_string())),
+                Some("tool_use") => Some(Event::ToolUse {
+                    id: block["id"].as_str().unwrap_or_default().to_string(),
+                    name: block["name"].as_str().unwrap_or_default().to_string(),
+                    input: block["input"].clone(),
+                }),
+                _ => None,
+            })
+            .collect(),
+        Some("user") => content_blocks(&value)
+            .filter(|block| block["type"] == "tool_result")
+            .map(|block| Event::ToolResult {
+                tool_use_id: block["tool_use_id"].as_str().unwrap_or_default().to_string(),
+                output: truncate(&tool_result_text(&block["content"])),
+                is_error: block["is_error"].as_bool().unwrap_or(false),
+            })
+            .collect(),
+        Some("control_request") if value["request"]["subtype"] == "can_use_tool" => vec![Event::PermissionRequest {
+            request_id: value["request_id"].as_str().unwrap_or_default().to_string(),
+            tool_name: value["request"]["tool_name"].as_str().unwrap_or_default().to_string(),
+            input: value["request"]["input"].clone(),
+        }],
+        Some("result") => vec![Event::TurnEnded {
+            is_error: value["is_error"].as_bool().unwrap_or(false),
+            cost_usd: value["total_cost_usd"].as_f64().unwrap_or(0.0),
+            duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
+            summary: value["result"].as_str().unwrap_or_default().to_string(),
+        }],
+        _ => Vec::new(),
+    }
+}
+
+fn content_blocks(value: &Value) -> impl Iterator<Item = &Value> {
+    value["message"]["content"].as_array().into_iter().flatten()
+}
+
+fn tool_result_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn truncate(text: &str) -> String {
+    if text.chars().count() <= MAX_OUTPUT_CHARS {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(MAX_OUTPUT_CHARS).collect();
+    format!("{kept}\n… (output cut off)")
+}
+
+// ---- Messages Vixen writes to Claude Code's stdin ----------------------------
+
+pub fn user_message(text: &str) -> String {
+    json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string()
+}
+
+pub fn permission_response(request_id: &str, allow: bool, input: &Value) -> String {
+    let decision = if allow {
+        json!({ "behavior": "allow", "updatedInput": input })
+    } else {
+        json!({ "behavior": "deny", "message": "The user denied this in Vixen." })
+    };
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": decision }
+    })
+    .to_string()
+}
+
+pub fn interrupt_request(request_id: &str) -> String {
+    json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "interrupt" } }).to_string()
+}
+
+// ---- Transcript ---------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Entry {
+    User { text: String },
+    Assistant { text: String },
+    Tool {
+        id: String,
+        name: String,
+        summary: String,
+        input: Value,
+        output: Option<String>,
+        is_error: bool,
+    },
+    Permission {
+        request_id: String,
+        tool_name: String,
+        summary: String,
+        input: Value,
+        decision: Option<bool>,
+    },
+    TurnEnded { is_error: bool, cost_usd: f64, duration_ms: u64 },
+    Notice { text: String, is_error: bool },
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Transcript {
+    pub entries: Vec<Entry>,
+}
+
+impl Transcript {
+    pub fn push(&mut self, entry: Entry) -> usize {
+        self.entries.push(entry);
+        self.entries.len() - 1
+    }
+
+    /// Fold an event into the transcript, returning the index of the entry it
+    /// added or changed. Tool results land on the tool call they belong to.
+    pub fn apply(&mut self, event: &Event, worktree: &str) -> Option<usize> {
+        match event {
+            Event::Init { .. } => None,
+            Event::Text(text) => Some(self.push(Entry::Assistant { text: text.clone() })),
+            Event::ToolUse { id, name, input } => Some(self.push(Entry::Tool {
+                id: id.clone(),
+                name: name.clone(),
+                summary: tool_summary(name, input, worktree),
+                input: input.clone(),
+                output: None,
+                is_error: false,
+            })),
+            Event::ToolResult { tool_use_id, output, is_error } => {
+                let index = self
+                    .entries
+                    .iter()
+                    .rposition(|entry| matches!(entry, Entry::Tool { id, .. } if id == tool_use_id))?;
+                if let Entry::Tool { output: slot, is_error: error_slot, .. } = &mut self.entries[index] {
+                    *slot = Some(output.clone());
+                    *error_slot = *is_error;
+                }
+                Some(index)
+            }
+            Event::PermissionRequest { request_id, tool_name, input } => Some(self.push(Entry::Permission {
+                request_id: request_id.clone(),
+                tool_name: tool_name.clone(),
+                summary: tool_summary(tool_name, input, worktree),
+                input: input.clone(),
+                decision: None,
+            })),
+            Event::TurnEnded { is_error, cost_usd, duration_ms, .. } => Some(self.push(Entry::TurnEnded {
+                is_error: *is_error,
+                cost_usd: *cost_usd,
+                duration_ms: *duration_ms,
+            })),
+        }
+    }
+
+    /// Record the user's answer on a permission card; returns its index and the tool input.
+    pub fn decide(&mut self, request_id: &str, allow: bool) -> Option<(usize, Value)> {
+        self.entries.iter_mut().enumerate().find_map(|(index, entry)| match entry {
+            Entry::Permission { request_id: id, decision, input, .. } if id == request_id && decision.is_none() => {
+                *decision = Some(allow);
+                Some((index, input.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    pub fn pending_permissions(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Permission { decision: None, .. }))
+            .count()
+    }
+
+    /// Permission cards can't be answered once the process that asked is gone.
+    pub fn expire_permissions(&mut self) {
+        for entry in &mut self.entries {
+            if let Entry::Permission { decision, .. } = entry {
+                if decision.is_none() {
+                    *decision = Some(false);
+                }
+            }
+        }
+    }
+}
+
+/// A one-line description of a tool call: the command, the file, the pattern.
+pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
+    let field = |key: &str| input[key].as_str().unwrap_or_default().to_string();
+    let path = |key: &str| relative_path(&field(key), worktree);
+
+    let summary = match name {
+        "Bash" => field("command"),
+        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => path("file_path"),
+        "Grep" => {
+            let pattern = field("pattern");
+            match input["path"].as_str() {
+                Some(dir) => format!("{pattern} in {}", relative_path(dir, worktree)),
+                None => pattern,
+            }
+        }
+        "Glob" => field("pattern"),
+        "WebFetch" => field("url"),
+        "WebSearch" => field("query"),
+        "Task" | "Agent" => field("description"),
+        "TodoWrite" => "Updated the task list".to_string(),
+        _ => String::new(),
+    };
+
+    let summary = summary.lines().next().unwrap_or_default().trim().to_string();
+    if summary.is_empty() {
+        name.to_string()
+    } else {
+        summary
+    }
+}
+
+fn relative_path(path: &str, worktree: &str) -> String {
+    let prefix = format!("{}/", worktree.trim_end_matches('/'));
+    path.strip_prefix(&prefix).unwrap_or(path).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/w","session_id":"f04eb1eb-fbf2","tools":["Bash"],"model":"claude-haiku-5-5"}"#;
+    const TOOL_USE: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"git status --short","description":"Show status"}}]},"parent_tool_use_id":null}"#;
+    const PERMISSION: &str = r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"printf 'hello\\n' > b.txt"},"tool_use_id":"toolu_1"}}"#;
+    const TOOL_RESULT: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"?? b.txt","is_error":false}]},"parent_tool_use_id":null}"#;
+    const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":2529,"total_cost_usd":0.0053,"result":"Created b.txt","session_id":"f04eb1eb-fbf2"}"#;
+
+    #[test]
+    fn parses_the_session_id_from_init() {
+        assert_eq!(parse_line(INIT), vec![Event::Init { session_id: "f04eb1eb-fbf2".into() }]);
+    }
+
+    #[test]
+    fn parses_assistant_text_and_tool_calls_but_skips_thinking() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"On it."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/w/a.php"}}]},"parent_tool_use_id":null}"#;
+        let events = parse_line(line);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], Event::Text("On it.".into()));
+        assert!(matches!(&events[1], Event::ToolUse { name, .. } if name == "Read"));
+    }
+
+    #[test]
+    fn parses_permission_requests() {
+        let events = parse_line(PERMISSION);
+        assert!(matches!(&events[0], Event::PermissionRequest { request_id, tool_name, .. } if request_id == "req-1" && tool_name == "Bash"));
+    }
+
+    #[test]
+    fn parses_tool_results_given_as_text_blocks() {
+        let line = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"line one"},{"type":"text","text":"line two"}],"is_error":true}]},"parent_tool_use_id":null}"#;
+        assert_eq!(
+            parse_line(line),
+            vec![Event::ToolResult { tool_use_id: "t1".into(), output: "line one\nline two".into(), is_error: true }]
+        );
+    }
+
+    #[test]
+    fn parses_the_end_of_a_turn() {
+        assert_eq!(
+            parse_line(RESULT),
+            vec![Event::TurnEnded { is_error: false, cost_usd: 0.0053, duration_ms: 2529, summary: "Created b.txt".into() }]
+        );
+    }
+
+    #[test]
+    fn ignores_sub_agent_messages_noise_and_garbage() {
+        let sub_agent = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"inside"}]},"parent_tool_use_id":"toolu_9"}"#;
+        assert!(parse_line(sub_agent).is_empty());
+        assert!(parse_line(r#"{"type":"rate_limit_event"}"#).is_empty());
+        assert!(parse_line(r#"{"type":"system","subtype":"thinking_tokens"}"#).is_empty());
+        assert!(parse_line("not json").is_empty());
+    }
+
+    #[test]
+    fn cuts_off_huge_tool_output() {
+        let long = "x".repeat(MAX_OUTPUT_CHARS + 10);
+        let line = json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":long}]},"parent_tool_use_id":null}).to_string();
+        let Event::ToolResult { output, .. } = &parse_line(&line)[0] else { panic!() };
+        assert!(output.ends_with("(output cut off)"));
+    }
+
+    #[test]
+    fn builds_a_transcript_with_results_attached_to_their_tool_call() {
+        let mut transcript = Transcript::default();
+        for line in [INIT, TOOL_USE, PERMISSION, TOOL_RESULT, RESULT] {
+            for event in parse_line(line) {
+                transcript.apply(&event, "/w");
+            }
+        }
+
+        assert_eq!(transcript.entries.len(), 3);
+        let Entry::Tool { summary, output, .. } = &transcript.entries[0] else { panic!() };
+        assert_eq!(summary, "git status --short");
+        assert_eq!(output.as_deref(), Some("?? b.txt"));
+        assert!(matches!(transcript.entries[1], Entry::Permission { decision: None, .. }));
+        assert!(matches!(transcript.entries[2], Entry::TurnEnded { is_error: false, .. }));
+    }
+
+    #[test]
+    fn records_and_expires_permission_decisions() {
+        let mut transcript = Transcript::default();
+        for event in parse_line(PERMISSION) {
+            transcript.apply(&event, "/w");
+        }
+        assert_eq!(transcript.pending_permissions(), 1);
+
+        let (index, input) = transcript.decide("req-1", true).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(input["command"], "printf 'hello\\n' > b.txt");
+        assert_eq!(transcript.pending_permissions(), 0);
+        assert!(transcript.decide("req-1", false).is_none(), "a decision is final");
+
+        transcript.apply(&parse_line(PERMISSION)[0], "/w");
+        transcript.expire_permissions();
+        assert_eq!(transcript.pending_permissions(), 0);
+    }
+
+    #[test]
+    fn summarises_tool_calls() {
+        assert_eq!(tool_summary("Bash", &json!({"command": "php artisan test\n--compact"}), "/w"), "php artisan test");
+        assert_eq!(tool_summary("Edit", &json!({"file_path": "/w/app/Mail.php"}), "/w"), "app/Mail.php");
+        assert_eq!(tool_summary("Read", &json!({"file_path": "/elsewhere/x.php"}), "/w"), "/elsewhere/x.php");
+        assert_eq!(tool_summary("Grep", &json!({"pattern": "Outbox", "path": "/w/app"}), "/w"), "Outbox in app");
+        assert_eq!(tool_summary("SomethingNew", &json!({}), "/w"), "SomethingNew");
+    }
+
+    #[test]
+    fn writes_stdin_messages_in_the_stream_json_format() {
+        let message: Value = serde_json::from_str(&user_message("Fix the mail filter")).unwrap();
+        assert_eq!(message["type"], "user");
+        assert_eq!(message["message"]["content"], "Fix the mail filter");
+
+        let allow: Value = serde_json::from_str(&permission_response("req-1", true, &json!({"command": "ls"}))).unwrap();
+        assert_eq!(allow["response"]["request_id"], "req-1");
+        assert_eq!(allow["response"]["response"]["behavior"], "allow");
+        assert_eq!(allow["response"]["response"]["updatedInput"]["command"], "ls");
+
+        let deny: Value = serde_json::from_str(&permission_response("req-2", false, &json!({}))).unwrap();
+        assert_eq!(deny["response"]["response"]["behavior"], "deny");
+
+        let interrupt: Value = serde_json::from_str(&interrupt_request("int-1")).unwrap();
+        assert_eq!(interrupt["request"]["subtype"], "interrupt");
+    }
+}

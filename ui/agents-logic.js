@@ -1,0 +1,278 @@
+// Pure helpers for the Agents view: no DOM, no Tauri, so Node can test them.
+(function (root, factory) {
+    const api = factory();
+    if (typeof module === 'object' && module.exports) {
+        module.exports = api;
+    } else {
+        root.AgentsLogic = api;
+    }
+})(typeof self !== 'undefined' ? self : this, function () {
+    const escapeHtml = (value) =>
+        String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+    // ---- Markdown -------------------------------------------------------------
+
+    /** Inline markdown on already-escaped text: code, bold, links. */
+    function inline(escaped) {
+        const codes = [];
+        let text = escaped.replace(/`([^`]+)`/g, (_, code) => {
+            codes.push(code);
+            return `\u0000${codes.length - 1}\u0000`;
+        });
+        text = text
+            .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+            .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => `<a href="#" data-href="${url}">${label}</a>`);
+        return text.replace(/\u0000(\d+)\u0000/g, (_, index) => `<code>${codes[Number(index)]}</code>`);
+    }
+
+    function isTableDivider(line) {
+        return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line);
+    }
+
+    function tableCells(line) {
+        return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
+    }
+
+    function renderBlocks(text) {
+        const lines = text.split('\n');
+        const html = [];
+        let paragraph = [];
+        let list = null;
+
+        const flushParagraph = () => {
+            if (paragraph.length) html.push(`<p>${paragraph.map((line) => inline(escapeHtml(line))).join('<br>')}</p>`);
+            paragraph = [];
+        };
+        const flushList = () => {
+            if (list) html.push(`<${list.tag}>${list.items.map((item) => `<li>${inline(escapeHtml(item))}</li>`).join('')}</${list.tag}>`);
+            list = null;
+        };
+
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+            const bullet = /^\s*[-*]\s+(.*)$/.exec(line);
+            const numbered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+
+            if (line.includes('|') && i + 1 < lines.length && isTableDivider(lines[i + 1])) {
+                flushParagraph();
+                flushList();
+                const header = tableCells(line);
+                const rows = [];
+                i += 2;
+                while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+                    rows.push(tableCells(lines[i]));
+                    i++;
+                }
+                i--;
+                html.push(
+                    `<table><thead><tr>${header.map((cell) => `<th>${inline(escapeHtml(cell))}</th>`).join('')}</tr></thead>` +
+                        `<tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${inline(escapeHtml(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table>`,
+                );
+            } else if (heading) {
+                flushParagraph();
+                flushList();
+                const level = Math.min(heading[1].length + 2, 6);
+                html.push(`<h${level}>${inline(escapeHtml(heading[2]))}</h${level}>`);
+            } else if (bullet || numbered) {
+                flushParagraph();
+                const tag = bullet ? 'ul' : 'ol';
+                if (list && list.tag !== tag) flushList();
+                list ??= { tag, items: [] };
+                list.items.push((bullet ?? numbered)[1]);
+            } else if (!line.trim()) {
+                flushParagraph();
+                flushList();
+            } else if (list && /^\s{2,}\S/.test(line)) {
+                list.items[list.items.length - 1] += ` ${line.trim()}`;
+            } else {
+                flushList();
+                paragraph.push(line);
+            }
+        }
+        flushParagraph();
+        flushList();
+        return html.join('');
+    }
+
+    /** A safe subset of markdown: everything is escaped before any tag is added. */
+    function renderMarkdown(text) {
+        const parts = String(text ?? '').split(/^```([^\n]*)\n([\s\S]*?)^```[ \t]*$/m);
+        let html = '';
+        for (let i = 0; i < parts.length; i += 3) {
+            html += renderBlocks(parts[i]);
+            if (i + 2 < parts.length) {
+                const language = parts[i + 1].trim();
+                html += `<pre class="md-code"${language ? ` data-language="${escapeHtml(language)}"` : ''}><code>${escapeHtml(parts[i + 2].replace(/\n$/, ''))}</code></pre>`;
+            }
+        }
+        return html;
+    }
+
+    // ---- Formatting -----------------------------------------------------------
+
+    function formatDuration(ms) {
+        const seconds = Math.round((ms ?? 0) / 1000);
+        if (seconds < 60) return `${seconds}s`;
+        const minutes = Math.floor(seconds / 60);
+        if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, '0')}s`;
+        return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, '0')}m`;
+    }
+
+    function formatCost(usd) {
+        const value = usd ?? 0;
+        if (value === 0) return '$0';
+        if (value < 0.01) return '<$0.01';
+        return `$${value.toFixed(2)}`;
+    }
+
+    /** Label and colour for an agent's status dot and pill. */
+    function statusInfo(agent) {
+        switch (agent.status) {
+            case 'preparing':
+                return { label: 'Setting up', tone: 'busy' };
+            case 'working':
+                return { label: 'Working', tone: 'busy' };
+            case 'needs_you':
+                return { label: 'Needs you', tone: 'attention' };
+            case 'failed':
+                return { label: 'Failed', tone: 'error' };
+            default:
+                return agent.unseen ? { label: 'Ready for review', tone: 'ready' } : { label: 'Idle', tone: 'idle' };
+        }
+    }
+
+    function needsAttention(agent) {
+        return agent.status === 'needs_you' || (agent.unseen && agent.status !== 'working' && agent.status !== 'preparing');
+    }
+
+    /** The agent to open on launch: one asking for permission first, then the most recently finished. */
+    function firstNeedingAttention(agents) {
+        const waiting = agents.filter(needsAttention);
+        const byRecent = (a, b) => b.updated_at.localeCompare(a.updated_at);
+        return waiting.filter((agent) => agent.status === 'needs_you').sort(byRecent)[0] ?? waiting.sort(byRecent)[0] ?? null;
+    }
+
+    /** Projects in the order they were added, each with its agents oldest first. */
+    function groupAgents(projects, agents) {
+        return projects.map((project) => ({
+            project,
+            agents: agents.filter((agent) => agent.project_id === project.id).sort((a, b) => a.created_at.localeCompare(b.created_at)),
+        }));
+    }
+
+    function diffTotals(files) {
+        return files.reduce(
+            (totals, file) => ({ files: totals.files + 1, additions: totals.additions + file.additions, deletions: totals.deletions + file.deletions }),
+            { files: 0, additions: 0, deletions: 0 },
+        );
+    }
+
+    /** Agents can merge once they've stopped working and have a worktree. */
+    function canFinish(agent) {
+        return ['idle', 'failed'].includes(agent.status) && !!agent.base_commit;
+    }
+
+    /** Insert or replace an entry at its transcript index, as the backend reports it. */
+    function applyEntry(entries, index, entry) {
+        const next = entries.slice();
+        next[index] = entry;
+        return next;
+    }
+
+    function upsertById(list, item) {
+        const index = list.findIndex((existing) => existing.id === item.id);
+        if (index === -1) return [...list, item];
+        const next = list.slice();
+        next[index] = item;
+        return next;
+    }
+
+    /**
+     * Collapse runs of consecutive tool calls into one block, so the chat reads as
+     * messages with "used 4 tools" in between rather than a wall of commands.
+     */
+    function groupEntries(entries) {
+        const blocks = [];
+        entries.forEach((entry, index) => {
+            const last = blocks[blocks.length - 1];
+            if (entry.kind === 'tool' && last?.kind === 'tools') {
+                last.indices.push(index);
+            } else if (entry.kind === 'tool') {
+                blocks.push({ kind: 'tools', indices: [index] });
+            } else {
+                blocks.push({ kind: 'entry', index });
+            }
+        });
+        return blocks;
+    }
+
+    /** "Read, Edit, Bash": each tool once, in the order first used. */
+    function toolNames(entries, indices) {
+        return [...new Set(indices.map((index) => entries[index].name))].join(', ');
+    }
+
+    /** Sidebar sections, each newest first. */
+    function sectionAgents(agents) {
+        const sections = { attention: [], working: [], ready: [], settled: [] };
+        for (const agent of agents) {
+            if (agent.status === 'needs_you' || (agent.status === 'failed' && agent.unseen)) sections.attention.push(agent);
+            else if (agent.status === 'working' || agent.status === 'preparing') sections.working.push(agent);
+            else if (agent.unseen) sections.ready.push(agent);
+            else sections.settled.push(agent);
+        }
+        const byRecent = (a, b) => b.updated_at.localeCompare(a.updated_at);
+        Object.values(sections).forEach((list) => list.sort(byRecent));
+        return sections;
+    }
+
+    /** Agents whose title, branch or project name contains every word of the query. */
+    function filterAgents(agents, projects, query) {
+        const words = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+        if (words.length === 0) return agents;
+        return agents.filter((agent) => {
+            const project = projects.find((candidate) => candidate.id === agent.project_id)?.name ?? '';
+            const haystack = `${agent.title} ${agent.branch} ${project}`.toLowerCase();
+            return words.every((word) => haystack.includes(word));
+        });
+    }
+
+    const badgeColors = ['#e2387f', '#7c6cff', '#0ea5e9', '#16a34a', '#d97706', '#9333ea', '#0d9488', '#dc2626'];
+
+    /** A small coloured square with two letters, stable per project name. */
+    function projectBadge(name) {
+        const words = String(name ?? '').split(/[\s._-]+/).filter(Boolean);
+        const letters = words.length > 1 ? words[0][0] + words[1][0] : (words[0] ?? '?').slice(0, 2);
+        let hash = 0;
+        for (const char of String(name ?? '')) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+        return { letters: letters.toUpperCase(), color: badgeColors[hash % badgeColors.length] };
+    }
+
+    /** Tool input shown on a permission card or an expanded tool call. */
+    function describeInput(input) {
+        if (input == null) return '';
+        if (typeof input.command === 'string') return input.command;
+        return JSON.stringify(input, null, 2);
+    }
+
+    return {
+        escapeHtml,
+        renderMarkdown,
+        formatDuration,
+        formatCost,
+        statusInfo,
+        needsAttention,
+        firstNeedingAttention,
+        groupAgents,
+        diffTotals,
+        canFinish,
+        applyEntry,
+        upsertById,
+        describeInput,
+        groupEntries,
+        toolNames,
+        sectionAgents,
+        filterAgents,
+        projectBadge,
+    };
+});
