@@ -100,7 +100,7 @@ mod tests {
 
         let env = vec![("PATH".to_string(), format!("/nonexistent:{}", dir.display()))];
         assert_eq!(find_executable("mytool", &env, &[]), Some(tool.clone()));
-        assert_eq!(find_executable("missing", &env, &[tool.clone()]), Some(tool));
+        assert_eq!(find_executable("missing", &env, std::slice::from_ref(&tool)), Some(tool));
         assert_eq!(find_executable("missing", &env, &[]), None);
 
         let _ = std::fs::remove_dir_all(dir);

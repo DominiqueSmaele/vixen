@@ -274,6 +274,8 @@ fn agent_transcript(manager: State<Arc<AgentManager>>, id: String) -> Result<Vec
 }
 
 #[tauri::command]
+// Tauri takes each argument from a field of the call's object: a struct would change every caller.
+#[allow(clippy::too_many_arguments)]
 fn create_agent(
     manager: State<Arc<AgentManager>>,
     project_id: String,
@@ -336,7 +338,7 @@ fn agent_dev_server(manager: State<Arc<AgentManager>>, id: String) -> Result<age
 #[tauri::command]
 async fn preview_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<String, String> {
     let url = manager.inner().clone().preview(&id).await?;
-    open_with_system(&[url.clone()])?;
+    open_with_system(std::slice::from_ref(&url))?;
     Ok(url)
 }
 
@@ -848,7 +850,7 @@ fn main() {
             let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), home.join(".vixen").join("worktrees"), move || {
                 let env = agents::shell_env::login_environment();
                 let fallback = home.join(".local").join("bin").join("claude");
-                let claude = agents::shell_env::find_executable("claude", &env, &[fallback.clone()]).unwrap_or(fallback);
+                let claude = agents::shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback);
                 Launch { claude, env }
             });
             // Copy first: apply_preferences locks the config itself.

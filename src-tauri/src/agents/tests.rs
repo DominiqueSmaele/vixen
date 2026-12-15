@@ -341,9 +341,12 @@ async fn starts_claude_with_the_chosen_model_permission_mode_and_instructions() 
 
 /// A stand-in for a provider's API: answers each request with the next canned reply and
 /// remembers what it was sent.
+/// Each request's headers and body, in order.
+type Requests = Arc<Mutex<Vec<(Vec<(String, String)>, Value)>>>;
+
 struct MockApi {
     url: String,
-    requests: Arc<Mutex<Vec<(Vec<(String, String)>, Value)>>>,
+    requests: Requests,
 }
 
 impl MockApi {
@@ -810,14 +813,14 @@ async fn an_agent_can_have_its_own_effort_and_change_it_between_messages() {
     assert_eq!(fixture.agent(&id).agent.effort.as_deref(), Some("max"));
     fixture.manager.send(&id, "Again").unwrap();
     fixture.wait_for(&id, AgentStatus::Idle).await;
-    let restart = fixture.log().lines().filter(|line| line.starts_with("-p")).last().unwrap_or_default().to_string();
+    let restart = fixture.log().lines().rfind(|line| line.starts_with("-p")).unwrap_or_default().to_string();
     assert!(restart.contains("--effort max") && restart.contains("--resume sess-1"), "{restart}");
 
     // Empty is Claude Code's own default, even when Settings picks one.
     fixture.manager.set_effort(&id, Some(String::new())).unwrap();
     fixture.manager.send(&id, "Once more").unwrap();
     fixture.wait_for(&id, AgentStatus::Idle).await;
-    let restart = fixture.log().lines().filter(|line| line.starts_with("-p")).last().unwrap_or_default().to_string();
+    let restart = fixture.log().lines().rfind(|line| line.starts_with("-p")).unwrap_or_default().to_string();
     assert!(!restart.contains("--effort"), "{restart}");
 }
 
@@ -826,7 +829,7 @@ fn claude_code(model: &str) -> Option<ModelChoice> {
 }
 
 fn last_start(log: &str) -> String {
-    log.lines().filter(|line| line.starts_with("-p")).last().unwrap_or_default().to_string()
+    log.lines().rfind(|line| line.starts_with("-p")).unwrap_or_default().to_string()
 }
 
 #[tokio::test]

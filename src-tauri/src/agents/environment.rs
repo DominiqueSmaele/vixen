@@ -75,11 +75,19 @@ const DB_HOST_KEYS: &[&str] = &["DB_HOST", "DATABASE_HOST", "POSTGRES_HOST", "MY
 const DB_PORT_KEYS: &[&str] = &["DB_PORT", "DATABASE_PORT", "POSTGRES_PORT", "MYSQL_PORT", "PGPORT"];
 const DB_KIND_KEYS: &[&str] = &["DB_CONNECTION", "DB_ENGINE", "DATABASE_ENGINE", "DB_DRIVER", "DB_TYPE", "DATABASE_TYPE", "DB_DIALECT"];
 /// Mail settings given as host, port, username and password: Laravel, Django, Node and Rails, Spring.
-const MAIL_KEYS: &[(&str, &[&str], &[&str], &[&str])] = &[
-    ("MAIL_PORT", &["MAIL_HOST"], &["MAIL_USERNAME"], &["MAIL_PASSWORD"]),
-    ("EMAIL_PORT", &["EMAIL_HOST"], &["EMAIL_HOST_USER", "EMAIL_USER", "EMAIL_USERNAME"], &["EMAIL_HOST_PASSWORD", "EMAIL_PASSWORD"]),
-    ("SMTP_PORT", &["SMTP_HOST", "SMTP_SERVER", "SMTP_ADDRESS"], &["SMTP_USERNAME", "SMTP_USER"], &["SMTP_PASSWORD", "SMTP_PASS"]),
-    ("SPRING_MAIL_PORT", &["SPRING_MAIL_HOST"], &["SPRING_MAIL_USERNAME"], &["SPRING_MAIL_PASSWORD"]),
+/// The keys one framework names its mail settings by.
+struct MailKeys {
+    port: &'static str,
+    hosts: &'static [&'static str],
+    users: &'static [&'static str],
+    passwords: &'static [&'static str],
+}
+
+const MAIL_KEYS: &[MailKeys] = &[
+    MailKeys { port: "MAIL_PORT", hosts: &["MAIL_HOST"], users: &["MAIL_USERNAME"], passwords: &["MAIL_PASSWORD"] },
+    MailKeys { port: "EMAIL_PORT", hosts: &["EMAIL_HOST"], users: &["EMAIL_HOST_USER", "EMAIL_USER", "EMAIL_USERNAME"], passwords: &["EMAIL_HOST_PASSWORD", "EMAIL_PASSWORD"] },
+    MailKeys { port: "SMTP_PORT", hosts: &["SMTP_HOST", "SMTP_SERVER", "SMTP_ADDRESS"], users: &["SMTP_USERNAME", "SMTP_USER"], passwords: &["SMTP_PASSWORD", "SMTP_PASS"] },
+    MailKeys { port: "SPRING_MAIL_PORT", hosts: &["SPRING_MAIL_HOST"], users: &["SPRING_MAIL_USERNAME"], passwords: &["SPRING_MAIL_PASSWORD"] },
 ];
 /// Mail settings given as one URL: Symfony's MAILER_DSN, Laravel's MAIL_URL, and the generic ones.
 const MAIL_URL_KEYS: &[&str] = &["MAILER_DSN", "MAIL_URL", "MAIL_DSN", "SMTP_URL", "EMAIL_URL"];
@@ -192,11 +200,9 @@ pub fn plan(inputs: &Inputs) -> Plan {
     }
 
     // Its own corner of Redis: key prefixes where the framework has them, else a database number.
-    if has("REDIS_HOST") || get("CACHE_STORE") == Some("redis") || get("CACHE_DRIVER") == Some("redis") {
-        if laravel {
-            set(&mut plan, "REDIS_PREFIX", format!("vixen_{token}_"));
-            set(&mut plan, "CACHE_PREFIX", format!("vixen_{token}_"));
-        }
+    if (has("REDIS_HOST") || get("CACHE_STORE") == Some("redis") || get("CACHE_DRIVER") == Some("redis")) && laravel {
+        set(&mut plan, "REDIS_PREFIX", format!("vixen_{token}_"));
+        set(&mut plan, "CACHE_PREFIX", format!("vixen_{token}_"));
     }
     if let Some(number) = inputs.redis_db {
         for (key, value) in &vars {
@@ -212,7 +218,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
     // An SMTP username for mail sent to Vixen's catcher, so it can be traced to this agent.
     let user = format!("agent-{}", inputs.slug);
     if let Some(smtp) = inputs.smtp_port {
-        for (port_key, host_keys, user_keys, password_keys) in MAIL_KEYS {
+        for MailKeys { port: port_key, hosts: host_keys, users: user_keys, passwords: password_keys } in MAIL_KEYS {
             let to_catcher = get(port_key).and_then(|port| port.parse::<u16>().ok()) == Some(smtp);
             let local = host_keys.iter().find_map(|key| get(key)).is_none_or(is_local);
             if !(to_catcher && local) {

@@ -252,7 +252,8 @@ mod tests {
 
     #[test]
     fn values_the_settings_page_doesnt_offer_are_rejected() {
-        let cases: Vec<(&str, Box<dyn Fn(&mut Preferences)>)> = vec![
+        type Case = (&'static str, Box<dyn Fn(&mut Preferences)>);
+        let cases: Vec<Case> = vec![
             ("appearance", Box::new(|p| p.appearance = "neon".into())),
             ("model", Box::new(|p| p.model = "--dangerously".into())),
             ("permission mode", Box::new(|p| p.permission_mode = "bypassPermissions".into())),

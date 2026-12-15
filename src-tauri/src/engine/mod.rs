@@ -855,7 +855,7 @@ pub fn system_prompt(root: &Path, instructions: &str) -> String {
          - When you finish, say briefly what you changed and anything the user should check. Don't paste whole files.\n",
     );
     prompt.push_str(&format!("\nToday is {}. The OS is macOS.\n", chrono::Local::now().format("%Y-%m-%d")));
-    prompt.push_str("\n");
+    prompt.push('\n');
     prompt.push_str(instructions.trim());
 
     let mut budget = MAX_PROJECT_INSTRUCTIONS;

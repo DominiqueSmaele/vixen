@@ -535,7 +535,7 @@ impl AgentManager {
         let agents = self.agents.lock().unwrap();
         let running = self.running.lock().unwrap();
         let mut views: Vec<AgentView> = agents.values().map(|saved| self.view(saved, running.contains_key(&saved.agent.id))).collect();
-        views.sort_by(|a, b| a.agent.created_at.cmp(&b.agent.created_at));
+        views.sort_by_key(|a| a.agent.created_at);
         views
     }
 

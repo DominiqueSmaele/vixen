@@ -565,7 +565,7 @@ pub fn parse_models(listing: Listing, body: &str) -> Result<Vec<Model>, String> 
             .iter()
             .filter(|item| {
                 // Embedding and other models that can't chat are left out.
-                item.get("supportedGenerationMethods").and_then(Value::as_array).map_or(true, |methods| methods.iter().any(|method| method == "generateContent"))
+                item.get("supportedGenerationMethods").and_then(Value::as_array).is_none_or(|methods| methods.iter().any(|method| method == "generateContent"))
             })
             .map(|item| Model { id: text(item, "name").trim_start_matches("models/").to_string(), name: text(item, "displayName"), custom: false })
             .collect(),
@@ -613,7 +613,7 @@ pub async fn fetch_models(provider: &Provider, key: Option<&str>) -> Result<Vec<
     if !kind.refreshable() {
         return Err(format!("{} has no model list to fetch. Add model ids yourself.", provider.name));
     }
-    if kind.needs_key() && key.map_or(true, str::is_empty) {
+    if kind.needs_key() && key.is_none_or(str::is_empty) {
         return Err("Save an API key first.".into());
     }
     let (url, headers) = models_request(provider, key);
