@@ -665,6 +665,13 @@ function appendLog({ id, line }) {
 
 function bindEvents() {
     document.querySelectorAll('.nav-item').forEach((item) => item.addEventListener('click', () => setView(item.dataset.view)));
+    $('#usage-ring').addEventListener('click', () => toggleUsageCard());
+    document.addEventListener('mousedown', (event) => {
+        if (!$('#usage-card').hidden && !event.target.closest('#usage')) toggleUsageCard(false);
+    });
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && !$('#usage-card').hidden) toggleUsageCard(false);
+    });
 
     $('#mail-search').addEventListener('input', (event) => {
         state.search = event.target.value;
@@ -820,22 +827,38 @@ async function listenToBackend() {
     await listen('navigate', ({ payload }) => setView(payload));
 }
 
-/** The Claude plan's session and weekly usage, in the sidebar's footer. */
+/** The Claude plan's session and weekly usage: a ring in the sidebar's footer, with a card for the details. */
 function renderUsage() {
-    const meter = $('#usage-meter');
-    if (!meter) return;
+    const usage = $('#usage');
+    if (!usage) return;
     const meters = window.SettingsLogic.usageMeters(state.usage, Date.now() / 1000);
-    meter.hidden = meters.length === 0;
-    meter.title = `${meters.map((item) => `${item.label === 'Week' ? 'Weekly' : 'Session'} limit: ${item.percent}% used. ${item.resetText}.`).join('\n')}\nUpdated whenever an agent runs on Claude Code.`;
-    meter.innerHTML = meters
-        .map(
-            (item) => `
+    const ring = window.SettingsLogic.usageRing(meters);
+    usage.hidden = !ring;
+    if (!ring) return;
+    // A circle of radius 7 is about 44 long; the filled part is the session's share.
+    const filled = (ring.percent / 100) * 44;
+    const button = $('#usage-ring');
+    button.className = `nav-item usage-ring ${ring.tone}`;
+    button.title = meters.map((item) => `${item.label === 'Week' ? 'This week' : 'This session'}: ${item.percent}% used`).join('\n');
+    button.innerHTML = `<svg viewBox="0 0 18 18"><circle class="usage-track" cx="9" cy="9" r="7"/><circle class="usage-fill" cx="9" cy="9" r="7" stroke-dasharray="${filled.toFixed(1)} 44"/></svg>`;
+    $('#usage-card').innerHTML =
+        `<div class="usage-card-title">Claude plan</div>` +
+        meters
+            .map(
+                (item) => `
                 <div class="usage-row ${item.tone}">
-                    <div class="usage-text"><span>${escapeHtml(item.label)}</span><span>${item.percent}%</span></div>
+                    <div class="usage-text"><span>${item.label === 'Week' ? 'This week' : 'This session'}</span><span>${item.percent}%</span></div>
                     <div class="usage-bar"><span style="width:${item.percent}%"></span></div>
+                    <div class="usage-reset">${escapeHtml(item.resetText)}</div>
                 </div>`,
-        )
-        .join('');
+            )
+            .join('') +
+        '<div class="usage-note">Updated whenever an agent runs on Claude Code.</div>';
+}
+
+function toggleUsageCard(open = $('#usage-card').hidden) {
+    $('#usage-card').hidden = !open;
+    $('#usage-ring').setAttribute('aria-expanded', String(open));
 }
 
 async function init() {

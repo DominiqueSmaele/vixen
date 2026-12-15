@@ -104,6 +104,18 @@
             });
     }
 
+    /**
+     * What the footer's usage ring shows: how full the session is (or the only window
+     * reported), in the most worrying tone of either window. Null without a report.
+     */
+    function usageRing(meters) {
+        if (!meters.length) return null;
+        const rank = { ok: 0, warning: 1, error: 2 };
+        const tone = meters.map((item) => item.tone).reduce((worst, tone) => (rank[tone] > rank[worst] ? tone : worst), 'ok');
+        const shown = meters.find((item) => item.id === 'session') ?? meters[0];
+        return { percent: shown.percent, tone };
+    }
+
     /** The text for a count badge: nothing for zero, and 99+ when it gets silly. */
     function badgeText(count) {
         if (!count || count < 0) return '';
@@ -326,6 +338,7 @@
         effortHelp,
         formatResetIn,
         usageMeters,
+        usageRing,
         CLAUDE_CODE,
         permissionModes,
         claudeCodeTools,

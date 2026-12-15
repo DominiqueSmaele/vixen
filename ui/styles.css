@@ -2055,32 +2055,82 @@ h1 {
     padding: 0 10px;
 }
 
-/* Claude plan usage, at the end of the footer */
+/* Claude plan usage: a ring at the end of the footer, and a card above it */
 
-.usage-meter {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    width: 92px;
+.usage {
+    position: relative;
     margin-left: auto;
 }
 
-.usage-meter[hidden] {
+.usage[hidden] {
     display: none;
+}
+
+.usage-ring svg {
+    width: 16px;
+    height: 16px;
+    transform: rotate(-90deg);
+}
+
+.usage-ring circle {
+    fill: none;
+    stroke-width: 2.4;
+}
+
+.usage-track {
+    stroke: var(--surface-3);
+}
+
+.usage-fill {
+    stroke: var(--accent);
+    stroke-linecap: round;
+    transition: stroke-dasharray 0.4s var(--ease);
+}
+
+.usage-ring.warning .usage-fill {
+    stroke: var(--amber);
+}
+
+.usage-ring.error .usage-fill {
+    stroke: var(--red);
+}
+
+.usage-card {
+    position: absolute;
+    right: -4px;
+    bottom: calc(100% + 8px);
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 220px;
+    padding: 12px 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: var(--surface-2);
+    box-shadow: var(--shadow-md);
+}
+
+.usage-card[hidden] {
+    display: none;
+}
+
+.usage-card-title {
+    font-size: 12px;
+    font-weight: 650;
 }
 
 .usage-text {
     display: flex;
     justify-content: space-between;
-    margin-bottom: 2px;
-    color: var(--muted);
-    font-size: 9.5px;
-    font-weight: 600;
+    margin-bottom: 5px;
+    color: var(--text);
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
 }
 
 .usage-bar {
-    height: 3px;
+    height: 4px;
     overflow: hidden;
     border-radius: 2px;
     background: var(--surface-3);
@@ -2092,6 +2142,18 @@ h1 {
     border-radius: 2px;
     background: var(--accent);
     transition: width 0.4s var(--ease);
+}
+
+.usage-reset,
+.usage-note {
+    margin-top: 5px;
+    color: var(--muted);
+    font-size: 11px;
+}
+
+.usage-note {
+    margin-top: 0;
+    color: var(--faint);
 }
 
 .usage-row.warning .usage-bar span {

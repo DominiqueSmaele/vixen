@@ -310,3 +310,13 @@ test('a right-click menu opens away from the window edges', () => {
     assert.deepEqual(menu.place(900, 100, 200, 150, 1000, 800), { left: 700, top: 100 }, 'flips left near the right edge');
     assert.deepEqual(menu.place(100, 750, 200, 150, 1000, 800), { left: 100, top: 644 }, 'moves up near the bottom');
 });
+
+test('the usage ring shows the session, in the most worrying tone of either window', () => {
+    assert.equal(logic.usageRing([]), null);
+    const meters = [
+        { id: 'session', percent: 34, tone: 'ok' },
+        { id: 'weekly', percent: 92, tone: 'error' },
+    ];
+    assert.deepEqual(logic.usageRing(meters), { percent: 34, tone: 'error' });
+    assert.deepEqual(logic.usageRing([{ id: 'weekly', percent: 80, tone: 'warning' }]), { percent: 80, tone: 'warning' });
+});

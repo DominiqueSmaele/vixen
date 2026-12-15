@@ -40,7 +40,10 @@
                     <svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
                     <span class="nav-count nav-count-green" id="nav-services-count" hidden></span>
                 </button>
-                <div class="usage-meter" id="usage-meter" hidden></div>
+                <div class="usage" id="usage" hidden>
+                    <button type="button" class="nav-item usage-ring" id="usage-ring" aria-haspopup="dialog" aria-expanded="false"></button>
+                    <div class="usage-card" id="usage-card" role="dialog" aria-label="Claude plan usage" hidden></div>
+                </div>
             </div>
         </aside>
 
