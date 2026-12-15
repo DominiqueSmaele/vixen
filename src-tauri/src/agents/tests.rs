@@ -237,13 +237,13 @@ async fn an_agent_can_start_from_another_branch() {
     std::fs::write(repo.join("feature.txt"), "on feature\n").unwrap();
     git::run(&repo, &["add", "feature.txt"]).unwrap();
     git::run(&repo, &["commit", "-q", "-m", "Feature"]).unwrap();
-    git::run(&repo, &["checkout", "-q", "-"]).unwrap();
-    let current = git::current_branch(&repo).unwrap();
 
-    let first = fixture.manager.create(&fixture.project.id, "Stay on the current branch").unwrap();
-    assert_eq!(first.agent.base_branch, current, "the branch the project is on, by default");
+    // The project stays on 'feature': agents still start from main unless told otherwise.
+    let first = fixture.manager.create(&fixture.project.id, "Start from main").unwrap();
+    assert_eq!(first.agent.base_branch, "main", "main by default, whatever is checked out");
     let branches = fixture.manager.branches(&fixture.project.id).unwrap();
-    assert_eq!(branches.current.as_deref(), Some(current.as_str()));
+    assert_eq!(branches.default.as_deref(), Some("main"));
+    assert_eq!(branches.current.as_deref(), Some("feature"));
     assert_eq!(branches.branches[0], "feature", "most recent first");
     assert!(branches.branches.iter().all(|branch| !branch.starts_with("vixen/")), "{branches:?}");
 
@@ -255,7 +255,9 @@ async fn an_agent_can_start_from_another_branch() {
 
     let missing = Picks { base_branch: Some("nope".into()), ..Picks::default() };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Anything", missing).unwrap_err().contains("no branch 'nope'"));
-    fixture.wait_for(&first.agent.id, AgentStatus::Idle).await;
+    let first = fixture.wait_for(&first.agent.id, AgentStatus::Idle).await;
+    assert!(!first.agent.worktree.join("feature.txt").exists(), "main doesn't have feature's work");
+    assert_eq!(git::current_branch(&repo).unwrap(), "feature", "the project's checkout is never switched");
 }
 
 #[tokio::test]

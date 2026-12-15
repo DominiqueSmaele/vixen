@@ -422,12 +422,14 @@ async function pickEffort(value) {
 }
 
 /** Redraw the composer's permission, effort and model menus. */
-/** Where the next agent's worktree starts: the project's branches, the checked-out one first by default. */
+/** Where the next agent's worktree starts: main unless another of the project's branches is picked. */
 function basePickerHtml(project) {
     const known = agentState.branches[project?.id];
-    const current = known?.current ?? project?.base_branch ?? '';
-    const value = agentState.baseChoice ?? current;
-    const branches = known?.branches?.length ? known.branches : [current].filter(Boolean);
+    const fallback = known?.default ?? project?.base_branch ?? '';
+    const current = known?.current;
+    const value = agentState.baseChoice ?? fallback;
+    // main first, then the rest, most recent first.
+    const branches = known?.branches?.length ? [fallback, ...known.branches.filter((branch) => branch !== fallback)].filter(Boolean) : [fallback].filter(Boolean);
     return choiceMenuHtml({
         toggle: 'agent-base-menu',
         option: 'agent-base',
@@ -450,7 +452,7 @@ async function loadBranches(projectId) {
     }
     const known = agentState.branches[projectId];
     if (agentState.baseChoice && !known.branches.includes(agentState.baseChoice)) agentState.baseChoice = null;
-    if (agentState.baseChoice === known.current) agentState.baseChoice = null;
+    if (agentState.baseChoice === known.default) agentState.baseChoice = null;
     if (!selectedAgent() && newTaskProject()?.id === projectId) renderPickers();
 }
 
@@ -1008,8 +1010,8 @@ function bindAgentEvents() {
         }
         if (target.dataset.agentBase !== undefined) {
             agentState.openMenu = null;
-            const current = agentState.branches[newTaskProject()?.id]?.current;
-            agentState.baseChoice = target.dataset.agentBase === current ? null : target.dataset.agentBase;
+            const fallback = agentState.branches[newTaskProject()?.id]?.default;
+            agentState.baseChoice = target.dataset.agentBase === fallback ? null : target.dataset.agentBase;
             renderPickers();
             $('#new-agent-input')?.focus();
             return;

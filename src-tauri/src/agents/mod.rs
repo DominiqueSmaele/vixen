@@ -122,7 +122,9 @@ pub struct Picks {
 /// The branches a new agent can start from.
 #[derive(Debug, Clone, Serialize)]
 pub struct Branches {
-    /// The branch the project's checkout is on: the default.
+    /// Where new agents start unless another branch is picked: main.
+    pub default: Option<String>,
+    /// The branch the project's checkout is on.
     pub current: Option<String>,
     /// Local branches, most recent first; agents' own branches are left out.
     pub branches: Vec<String>,
@@ -383,8 +385,9 @@ impl AgentManager {
     /// The branches a new agent in this project can start from.
     pub fn branches(&self, project_id: &str) -> Result<Branches, String> {
         let project = self.project(project_id)?;
-        let branches = git::local_branches(&project.path)?.into_iter().filter(|branch| !branch.starts_with(BRANCH_PREFIX)).collect();
-        Ok(Branches { current: git::current_branch(&project.path).ok(), branches })
+        let branches: Vec<String> = git::local_branches(&project.path)?.into_iter().filter(|branch| !branch.starts_with(BRANCH_PREFIX)).collect();
+        let current = git::current_branch(&project.path).ok();
+        Ok(Branches { default: Some(default_base(&branches, current.as_deref(), &project)), current, branches })
     }
 
     fn project(&self, id: &str) -> Result<Project, String> {
@@ -450,7 +453,7 @@ impl AgentManager {
         let base_branch = match base_branch.filter(|branch| !branch.is_empty()) {
             Some(branch) if git::local_branches(&project.path)?.contains(&branch) => branch,
             Some(branch) => return Err(format!("There's no branch '{branch}' in {}.", project.name)),
-            None => git::current_branch(&project.path).unwrap_or_else(|_| project.base_branch.clone()),
+            None => default_base(&git::local_branches(&project.path)?, git::current_branch(&project.path).ok().as_deref(), &project),
         };
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title));
@@ -1265,6 +1268,17 @@ fn create_pull_request(launch: &Launch, agent: &Agent, message: &str) -> Result<
         return Err("gh isn't signed in to GitHub. Run `gh auth login` in a terminal, then try again.".into());
     }
     Err(stderr.trim().lines().last().unwrap_or("gh failed.").to_string())
+}
+
+/// Where new agents start unless another branch is picked: main, or master in older
+/// repositories, else the branch that's checked out.
+fn default_base(branches: &[String], current: Option<&str>, project: &Project) -> String {
+    ["main", "master"]
+        .into_iter()
+        .find(|name| branches.iter().any(|branch| branch == name))
+        .map(str::to_string)
+        .or_else(|| current.map(str::to_string))
+        .unwrap_or_else(|| project.base_branch.clone())
 }
 
 /// How long setup waits for a model to name the task, and how long the model may take at all.
