@@ -13,6 +13,7 @@ mod sync;
 pub mod team;
 
 use crate::clock::Stamp;
+use crate::engine::rules::{Rules, Ruling};
 use crate::engine::tools::{BoxFuture, Decision, Extras, Toolbox};
 use crate::engine::{self, Input};
 use crate::providers::Endpoint;
@@ -1416,6 +1417,7 @@ impl AgentManager {
                 extras: tools.as_ref().and_then(|tools| tools.extras(id)),
                 read_only: role == Role::Reviewer,
                 sandbox: options.sandbox,
+                rules: self.rules_source(id),
             };
             self.start_engine(id, setup);
             return Ok(());
@@ -1439,18 +1441,29 @@ impl AgentManager {
         if let Some(session_id) = &session_id {
             command.args(["--resume", session_id]);
         }
+        // On its own tools, Claude Code applies the project's rules itself, as well as Vixen
+        // applying them to what it asks about.
+        let rules = if vixen.is_none() { self.rules_for(id).map(|(rules, _)| rules).unwrap_or_default() } else { Rules::default() };
+        let mut allowed_tools = Rules::for_claude_code(&rules.allow);
+        let mut denied_tools = Rules::for_claude_code(&rules.deny);
         if let Some((config, allowed)) = tools.as_ref().and_then(|tools| tools.claude_code(id, &permission_mode)) {
             if vixen.is_some() {
                 // None of Claude Code's own tools, and no MCP servers but Vixen's.
                 command.args(["--tools", "", "--strict-mcp-config"]);
-            } else if !allowed.is_empty() {
-                command.arg(format!("--allowedTools={}", allowed.join(",")));
+            } else {
+                allowed_tools.extend(allowed);
             }
             command.args(["--mcp-config", &config]);
         }
         if role == Role::Reviewer && vixen.is_none() {
             // It shares the author's worktree: it looks and runs things, but doesn't edit.
-            command.arg("--disallowedTools=Edit,Write,NotebookEdit,MultiEdit");
+            denied_tools.extend(["Edit", "Write", "NotebookEdit", "MultiEdit"].map(String::from));
+        }
+        if !allowed_tools.is_empty() {
+            command.arg(format!("--allowedTools={}", allowed_tools.join(",")));
+        }
+        if !denied_tools.is_empty() {
+            command.arg(format!("--disallowedTools={}", denied_tools.join(",")));
         }
         // Last: it runs over several lines.
         command.args(["--append-system-prompt", &instructions]);
@@ -1477,6 +1490,7 @@ impl AgentManager {
                 let line = match input {
                     Input::User(text) => stream::user_message(&text),
                     Input::Permission { request_id, allow, input } => stream::permission_response(&request_id, allow, &input),
+                    Input::Refuse { request_id, message } => stream::refusal_response(&request_id, &message),
                     Input::Interrupt => stream::interrupt_request(&new_id()),
                 };
                 if stdin.write_all(format!("{line}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
@@ -1545,11 +1559,16 @@ impl AgentManager {
             self.take_usage(usage);
             return;
         }
-        if let Event::PermissionRequest { request_id, tool_name, input } = &event
-            && self.decide_for_vixen_tools(id, tool_name, input) == Some(Decision::Allow)
-        {
-            self.write(id, Input::Permission { request_id: request_id.clone(), allow: true, input: input.clone() });
-            return;
+        if let Event::PermissionRequest { request_id, tool_name, input } = &event {
+            let ruling = self.rules_for(id).and_then(|(rules, worktree)| rules.decide(tool_name, input, &worktree));
+            if let Some(Ruling::Deny(rule)) = ruling {
+                self.write(id, Input::Refuse { request_id: request_id.clone(), message: Rules::refusal(&rule) });
+                return;
+            }
+            if ruling == Some(Ruling::Allow) || self.decide_for_vixen_tools(id, tool_name, input) == Some(Decision::Allow) {
+                self.write(id, Input::Permission { request_id: request_id.clone(), allow: true, input: input.clone() });
+                return;
+            }
         }
         {
             let mut notification = None;
@@ -1654,6 +1673,25 @@ impl AgentManager {
         let vixen = self.running.lock().unwrap().get(id).and_then(|process| process.vixen.clone())?;
         let tools = self.tools.get()?;
         Some(tools.decide(id, &vixen.permission_mode, tool_name, input))
+    }
+
+    /// The rules of an agent's project, as they are now, and its worktree.
+    pub fn rules_for(&self, id: &str) -> Option<(Rules, PathBuf)> {
+        let (project_id, worktree) = self.agents.lock().unwrap().get(id).map(|saved| (saved.agent.project_id.clone(), saved.agent.worktree.clone()))?;
+        Some((self.project(&project_id).ok()?.settings.rules, worktree))
+    }
+
+    /// Why the project's rules refuse this call by the agent; None if they don't.
+    pub fn refusal(&self, id: &str, name: &str, input: &Value) -> Option<String> {
+        match self.rules_for(id).and_then(|(rules, worktree)| rules.decide(name, input, &worktree)) {
+            Some(Ruling::Deny(rule)) => Some(Rules::refusal(&rule)),
+            _ => None,
+        }
+    }
+
+    fn rules_source(&self, id: &str) -> engine::rules::Source {
+        let (manager, id) = (self.this.clone(), id.to_string());
+        Arc::new(move || manager.upgrade().and_then(|manager| manager.rules_for(&id)).map(|(rules, _)| rules).unwrap_or_default())
     }
 
     /// What Vixen's tools need for an agent running on them; None if it isn't.

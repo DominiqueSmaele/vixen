@@ -523,6 +523,16 @@ async function editProjectSettings(projectId) {
                     <input class="input mono" id="ps-dev" spellcheck="false" value="${escapeHtml(settings.dev_command)}" placeholder="Guessed: artisan serve, npm run dev, rails server, manage.py runserver…">
                     <span class="field-help">How Preview runs the app on the agent's own <code>$PORT</code>.</span>
                 </label>
+                <label class="field">
+                    <span class="field-label">Always allow</span>
+                    <textarea class="input mono" id="ps-allow" rows="2" spellcheck="false" placeholder="Bash(npm test:*)&#10;WebFetch(domain:docs.rs)">${lines(settings.rules?.allow ?? [])}</textarea>
+                    <span class="field-help">Calls that run without asking, whatever the agent's mode. One rule per line, written like Claude Code's: <code>Bash(npm test:*)</code>, <code>Edit(src/**)</code>, <code>WebFetch(domain:github.com)</code>, or a tool's name alone.</span>
+                </label>
+                <label class="field">
+                    <span class="field-label">Never allow</span>
+                    <textarea class="input mono" id="ps-deny" rows="2" spellcheck="false" placeholder="Bash(git push:*)&#10;Read(.env)">${lines(settings.rules?.deny ?? [])}</textarea>
+                    <span class="field-help">Calls that never run, even if allowed above; the agent is told why. They apply straight away, also to agents that are running.</span>
+                </label>
                 <label class="field-check">
                     <input type="checkbox" id="ps-db" ${settings.own_database ? 'checked' : ''}>
                     <span><span class="field-label">Own database for each agent</span>
@@ -548,10 +558,11 @@ async function editProjectSettings(projectId) {
             setup_script: $('#ps-script').value,
             dev_command: $('#ps-dev').value.trim(),
             own_database: $('#ps-db').checked,
+            rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
         },
     });
     agentState.projects = Agents.upsertById(agentState.projects, saved);
-    toast('Saved. New agents use these settings.');
+    toast('Saved. The rules apply straight away; the other settings to new agents.');
 }
 
 function renderSidePanel() {

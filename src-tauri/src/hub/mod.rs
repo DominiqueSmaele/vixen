@@ -21,7 +21,7 @@ use tokio::task::AbortHandle;
 /// Where the hub listens unless that port is taken.
 pub const DEFAULT_PORT: u16 = 2580;
 /// The MCP server's name: Claude Code calls its tools `mcp__vixen__…`.
-const SERVER_NAME: &str = "vixen";
+pub const SERVER_NAME: &str = "vixen";
 
 /// What the hub needs from Vixen's services; the app gives it the service manager.
 pub trait Services: Send + Sync {
@@ -248,6 +248,9 @@ impl Hub {
         let key = (caller.agent.clone(), id.to_string());
         let (hub, caller_now) = (self.clone(), caller.clone());
         let task = tokio::spawn(async move {
+            if let Some(refusal) = hub.agents().and_then(|agents| agents.refusal(&caller_now.agent, &name, &arguments)) {
+                return fail(refusal);
+            }
             if !caller_now.research {
                 return tools::call(&hub, &caller_now.agent, &name, &arguments).await;
             }

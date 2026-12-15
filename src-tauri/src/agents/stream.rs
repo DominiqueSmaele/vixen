@@ -198,7 +198,18 @@ pub fn user_message(text: &str) -> String {
 }
 
 pub fn permission_response(request_id: &str, allow: bool, input: &Value) -> String {
-    let decision = if allow { json!({ "behavior": "allow", "updatedInput": input }) } else { json!({ "behavior": "deny", "message": "The user denied this in Vixen." }) };
+    if !allow {
+        return refusal_response(request_id, "The user denied this in Vixen.");
+    }
+    control_response(request_id, &json!({ "behavior": "allow", "updatedInput": input }))
+}
+
+/// Deny a permission request, telling Claude why.
+pub fn refusal_response(request_id: &str, message: &str) -> String {
+    control_response(request_id, &json!({ "behavior": "deny", "message": message }))
+}
+
+fn control_response(request_id: &str, decision: &Value) -> String {
     json!({
         "type": "control_response",
         "response": { "subtype": "success", "request_id": request_id, "response": decision }

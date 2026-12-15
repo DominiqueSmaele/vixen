@@ -3,6 +3,7 @@
 //! events Claude Code's stream gives, so the rest of Vixen treats both alike.
 
 mod prices;
+pub mod rules;
 pub mod sandbox;
 mod sse;
 mod text_tools;
@@ -83,7 +84,16 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
     User(String),
-    Permission { request_id: String, allow: bool, input: Value },
+    Permission {
+        request_id: String,
+        allow: bool,
+        input: Value,
+    },
+    /// Refuse a permission request, telling the agent why.
+    Refuse {
+        request_id: String,
+        message: String,
+    },
     Interrupt,
 }
 
@@ -108,6 +118,8 @@ pub struct Setup {
     pub read_only: bool,
     /// Bash runs its commands in a sandbox that keeps their writes inside the worktree.
     pub sandbox: bool,
+    /// The project's rules for what runs without asking and what never runs.
+    pub rules: rules::Source,
 }
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
@@ -633,7 +645,10 @@ impl Engine {
             }
             let mut outputs = Vec::new();
             for inner in &reply.calls {
-                let outcome = if TASK_TOOLS.contains(&inner.name.as_str()) && specs.iter().any(|spec| spec.name == inner.name) {
+                let ruling = (self.setup.rules)().decide(&inner.name, &inner.input, &self.setup.root);
+                let outcome = if let Some(rules::Ruling::Deny(rule)) = ruling {
+                    tools::fail(rules::Rules::refusal(&rule))
+                } else if TASK_TOOLS.contains(&inner.name.as_str()) && specs.iter().any(|spec| spec.name == inner.name) {
                     tools::run(&inner.name, &inner.input, &self.toolbox).await
                 } else {
                     tools::fail(format!("{} isn't available to a subagent: it can only read, search and look things up.", inner.name))
@@ -658,7 +673,12 @@ impl Engine {
             self.cost_usd += cost;
             return Some(outcome);
         }
+        let ruling = (self.setup.rules)().decide(&call.name, &call.input, &self.setup.root);
+        if let Some(rules::Ruling::Deny(rule)) = &ruling {
+            return Some(tools::fail(rules::Rules::refusal(rule)));
+        }
         let decision = match &self.toolbox.extras {
+            _ if ruling == Some(rules::Ruling::Allow) => Some(Decision::Allow),
             Some(extras) => extras.decide(&self.setup.permission_mode, &call.name, &call.input),
             None => None,
         };
@@ -799,7 +819,7 @@ async fn until_interrupted<T>(work: impl Future<Output = T>, inbox: &mut Unbound
             out = &mut work => return Some(out),
             input = inbox.recv() => match input {
                 Some(Input::User(text)) => queued.push_back(text),
-                Some(Input::Permission { .. }) => {}
+                Some(Input::Permission { .. } | Input::Refuse { .. }) => {}
                 Some(Input::Interrupt) | None => return None,
             },
         }
@@ -811,7 +831,8 @@ async fn permission(request_id: &str, inbox: &mut UnboundedReceiver<Input>, queu
     loop {
         match inbox.recv().await? {
             Input::Permission { request_id: id, allow, .. } if id == request_id => return Some(allow),
-            Input::Permission { .. } => {}
+            Input::Refuse { request_id: id, .. } if id == request_id => return Some(false),
+            Input::Permission { .. } | Input::Refuse { .. } => {}
             Input::User(text) => queued.push_back(text),
             Input::Interrupt => return None,
         }

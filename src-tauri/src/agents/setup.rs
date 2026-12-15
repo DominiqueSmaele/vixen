@@ -2,6 +2,7 @@
 //! dependencies of the main checkout are copied in, so the agent can run tests, and the
 //! project's own setup steps run.
 
+use crate::engine::rules::Rules;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
@@ -34,6 +35,8 @@ pub struct ProjectSettings {
     pub own_database: bool,
     /// How to run the app for a preview; empty guesses from the project's files.
     pub dev_command: String,
+    /// What its agents may do without asking, and what they may never do.
+    pub rules: Rules,
 }
 
 impl Default for ProjectSettings {
@@ -44,6 +47,7 @@ impl Default for ProjectSettings {
             setup_script: String::new(),
             own_database: true,
             dev_command: String::new(),
+            rules: Rules::default(),
         }
     }
 }
@@ -59,7 +63,7 @@ impl ProjectSettings {
         if self.setup_script.len() > 20_000 || self.dev_command.len() > 5_000 {
             return Err("That script is too long.".into());
         }
-        Ok(())
+        self.rules.validate()
     }
 }
 
@@ -161,6 +165,20 @@ fn clone_folder(source: &Path, target: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_saved_before_rules_load_without_any() {
+        let saved = r#"{"copy_files":[".env"],"copy_folders":[],"setup_script":"","own_database":false,"dev_command":""}"#;
+        let settings: ProjectSettings = serde_json::from_str(saved).unwrap();
+        assert_eq!(settings.rules, Rules::default());
+        assert!(!settings.own_database);
+    }
+
+    #[test]
+    fn a_rule_that_cant_be_read_is_refused_with_how_to_write_it() {
+        let settings = ProjectSettings { rules: Rules { allow: vec![], deny: vec!["rm -rf".into()] }, ..ProjectSettings::default() };
+        assert!(settings.validate().unwrap_err().contains("start it with a tool's name"));
+    }
 
     #[test]
     fn copies_env_files_and_dependency_folders() {

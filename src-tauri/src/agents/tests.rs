@@ -1797,3 +1797,73 @@ async fn a_cancelled_call_stops_its_command() {
     assert_eq!(answer["result"]["isError"], true, "{answer}");
     assert!(started.elapsed() < Duration::from_secs(10), "the command was stopped, not waited for");
 }
+
+fn set_rules(fixture: &Fixture, allow: &[&str], deny: &[&str]) {
+    let mut settings = fixture.project.settings.clone();
+    settings.rules = Rules { allow: allow.iter().map(|rule| (*rule).to_string()).collect(), deny: deny.iter().map(|rule| (*rule).to_string()).collect() };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+}
+
+#[tokio::test]
+async fn a_projects_rules_answer_claude_codes_requests_and_reach_its_own_tools() {
+    let fixture = Fixture::new("rules-claude");
+    set_rules(&fixture, &["Bash(npm test:*)", "mail_read"], &["Bash(touch:*)"]);
+    let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(view.pending_permissions, 0, "the rule answered, not the user");
+    let replies = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert!(replies.contains("never allow this (Bash(touch:*))"), "{replies}");
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--allowedTools=Bash(npm test:*),mcp__vixen__mail_read"), "{start}");
+    assert!(start.contains("--disallowedTools=Bash(touch:*)"), "{start}");
+}
+
+#[tokio::test]
+async fn an_allow_rule_lets_a_call_run_without_asking() {
+    let fixture = Fixture::new("rules-allow");
+    set_rules(&fixture, &["Bash(touch x)"], &[]);
+    let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let replies = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert!(replies.contains(r#""behavior":"allow""#), "{replies}");
+}
+
+#[tokio::test]
+async fn the_engine_follows_the_projects_rules_before_its_mode() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "Bash", json!({ "command": "ls" }))),
+        (200, tool_reply("", "Bash", json!({ "command": "git push origin main" }))),
+        (200, text_reply("Done.")),
+    ])
+    .await;
+    let fixture = Fixture::new("rules-engine");
+    set_rules(&fixture, &["Bash(ls)"], &["Bash(git push:*)"]);
+    fixture.manager.set_options(AgentOptions { permission_mode: "default".into(), ..api.options() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(on_test("m")), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(view.pending_permissions, 0, "ask first mode didn't ask: the rules answered");
+    let listed = api.request(1)["messages"][3]["content"].as_str().unwrap().to_string();
+    assert!(!listed.contains("denied") && !listed.contains("rules"), "ls ran: {listed}");
+    let pushed = api.request(2)["messages"][5]["content"].as_str().unwrap().to_string();
+    assert!(pushed.contains("never allow this (Bash(git push:*))"), "{pushed}");
+}
+
+#[tokio::test]
+async fn the_hub_refuses_what_the_projects_rules_never_allow() {
+    let fixture = Fixture::new("rules-hub");
+    let (hub, port) = with_hub(&fixture, true).await;
+    set_rules(&fixture, &[], &["Read(.env)", "mail_list"]);
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let token = hub.token_for(&id);
+    std::fs::write(fixture.agent(&id).agent.worktree.join(".env"), "SECRET=1").unwrap();
+
+    for (name, arguments) in [("Read", json!({"file_path": ".env"})), ("mail_list", json!({}))] {
+        let answer = mcp(port, &token, "tools/call", json!({"name": name, "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("never allow this") && !text.contains("SECRET"), "{text}");
+    }
+}
