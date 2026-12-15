@@ -44,12 +44,20 @@ pub struct Toolbox {
     pub web: reqwest::Client,
     /// Vixen's own tools (mail, services, other agents), when the agent runs inside Vixen.
     pub extras: Option<Arc<dyn Extras>>,
+    /// Where Bash runs its commands; None runs them as they are.
+    pub sandbox: Option<super::sandbox::Sandbox>,
 }
 
 impl Toolbox {
     pub fn new(root: PathBuf, env: Vec<(String, String)>, search: Option<Search>) -> Self {
         let web = reqwest::Client::builder().timeout(WEB_TIMEOUT).user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"), " (coding agent)")).build().unwrap_or_default();
-        Self { root, env, search, web, extras: None }
+        Self { root, env, search, web, extras: None, sandbox: None }
+    }
+
+    /// Run Bash's commands in a sandbox that keeps their writes inside the worktree.
+    pub fn sandboxed(mut self, on: bool) -> Self {
+        self.sandbox = on.then(|| super::sandbox::Sandbox::for_worktree(&self.root, &self.env));
+        self
     }
 
     pub fn with_extras(mut self, extras: Option<Arc<dyn Extras>>) -> Self {
@@ -326,7 +334,7 @@ pub async fn run(name: &str, input: &Value, toolbox: &Toolbox) -> Outcome {
             (_, None) => Err("Web search isn't set up. Ask the user to pick a search service in Vixen's settings.".to_string()),
         },
         "Bash" => match text("command") {
-            Some(command) => return bash(root, env, &command, input["timeout_seconds"].as_u64().unwrap_or(DEFAULT_TIMEOUT)).await,
+            Some(command) => return bash(root, env, toolbox.sandbox.as_ref(), &command, input["timeout_seconds"].as_u64().unwrap_or(DEFAULT_TIMEOUT)).await,
             None => Err("command is required.".to_string()),
         },
         _ => {
@@ -486,19 +494,22 @@ async fn grep(root: &Path, pattern: &str, path: Option<&str>) -> Result<String, 
     }
 }
 
-async fn bash(root: &Path, env: &[(String, String)], command: &str, timeout: u64) -> Outcome {
+async fn bash(root: &Path, env: &[(String, String)], sandbox: Option<&super::sandbox::Sandbox>, command: &str, timeout: u64) -> Outcome {
     let timeout = timeout.clamp(1, MAX_TIMEOUT);
-    let child = tokio::process::Command::new("/bin/bash")
-        .args(["-c", command])
-        .current_dir(root)
-        .env_clear()
-        .envs(env.iter().cloned())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn();
+    let bash = sandbox.map_or_else(
+        || {
+            let mut bash = tokio::process::Command::new("/bin/bash");
+            bash.args(["-c", command]);
+            Ok(bash)
+        },
+        |sandbox| sandbox.bash(command),
+    );
+    let mut bash = match bash {
+        Ok(bash) => bash,
+        Err(error) => return fail(error),
+    };
+    let child =
+        bash.current_dir(root).env_clear().envs(env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true).spawn();
     let child = match child {
         Ok(child) => child,
         Err(error) => return fail(format!("Couldn't start bash: {error}")),
@@ -523,7 +534,10 @@ async fn bash(root: &Path, env: &[(String, String)], command: &str, timeout: u64
             if text.trim().is_empty() {
                 text = "(no output)".into();
             }
-            let text = cut(&text);
+            let mut text = cut(&text);
+            if sandbox.is_some() && text.contains("Operation not permitted") {
+                text.push_str(&format!("\n\n{}", super::sandbox::BLOCKED_HINT));
+            }
             match code {
                 Some(0) => ok(text),
                 Some(code) => fail(format!("{text}\nExit code {code}.")),
@@ -852,6 +866,23 @@ mod tests {
 
         let slow = run("Bash", &json!({"command": "sleep 5", "timeout_seconds": 1}), &tools(&root)).await;
         assert!(slow.is_error && slow.output.contains("stopped after 1 seconds"), "{}", slow.output);
+    }
+
+    #[tokio::test]
+    async fn a_sandboxed_command_that_writes_outside_is_told_why_it_failed() {
+        let root = project("sandboxed");
+        let outside = root.parent().unwrap().join(format!("vixen-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let toolbox = Toolbox::new(root.clone(), vec![("PATH".into(), "/usr/bin:/bin".into())], None).sandboxed(true);
+
+        let inside = run("Bash", &json!({"command": "echo ok > inside.txt && cat inside.txt"}), &toolbox).await;
+        assert_eq!(inside, ok("ok\n"));
+        let blocked = run("Bash", &json!({"command": format!("touch '{}/x'", outside.display())}), &toolbox).await;
+        assert!(blocked.is_error && blocked.output.contains(super::super::sandbox::BLOCKED_HINT), "{}", blocked.output);
+        assert!(!outside.join("x").exists());
+
+        let free = run("Bash", &json!({"command": format!("touch '{}/x'", outside.display())}), &tools(&root)).await;
+        assert!(!free.is_error, "without the sandbox it runs as before: {}", free.output);
     }
 
     #[test]

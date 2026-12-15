@@ -3,6 +3,7 @@
 //! events Claude Code's stream gives, so the rest of Vixen treats both alike.
 
 mod prices;
+pub mod sandbox;
 mod sse;
 mod text_tools;
 pub mod tools;
@@ -105,6 +106,8 @@ pub struct Setup {
     pub extras: Option<Arc<dyn tools::Extras>>,
     /// A reviewer: it looks and runs things, but doesn't edit files.
     pub read_only: bool,
+    /// Bash runs its commands in a sandbox that keeps their writes inside the worktree.
+    pub sandbox: bool,
 }
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
@@ -374,7 +377,7 @@ impl Engine {
             extras: true,
             max_tokens: MAX_TOKENS,
         };
-        let toolbox = tools::Toolbox::new(setup.root.clone(), setup.env.clone(), setup.search.clone()).with_extras(setup.extras.clone());
+        let toolbox = tools::Toolbox::new(setup.root.clone(), setup.env.clone(), setup.search.clone()).with_extras(setup.extras.clone()).sandboxed(setup.sandbox);
         Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0, text_tools: false }
     }
 

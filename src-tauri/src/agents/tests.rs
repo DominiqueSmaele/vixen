@@ -684,6 +684,23 @@ async fn the_engine_asks_before_risky_commands_and_tells_the_model_when_denied()
 }
 
 #[tokio::test]
+async fn an_agents_commands_stay_inside_its_worktree_when_the_sandbox_is_on() {
+    let fixture = Fixture::new("engine-sandbox");
+    let outside = fixture.test.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let command = format!("touch inside.txt && touch '{}/x'", outside.display());
+    let api = MockApi::start(vec![(200, tool_reply("", "Bash", json!({ "command": command }))), (200, text_reply("Blocked."))]).await;
+    fixture.manager.set_options(AgentOptions { sandbox: true, ..api.options() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Write things", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(fixture.agent(&id).agent.worktree.join("inside.txt").exists());
+    assert!(!outside.join("x").exists());
+    let tool_message = api.request(1)["messages"][3]["content"].as_str().unwrap().to_string();
+    assert!(tool_message.contains("Commands run in a sandbox"), "{tool_message}");
+}
+
+#[tokio::test]
 async fn a_provider_error_ends_the_turn_with_its_reason() {
     let api = MockApi::start(vec![(401, json!({ "error": { "message": "Invalid API key" } }))]).await;
     let fixture = Fixture::new("engine-error");

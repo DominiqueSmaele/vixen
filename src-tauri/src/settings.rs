@@ -29,6 +29,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         provider: (!providers::is_claude_code(&preferences.provider)).then(|| preferences.provider.clone()),
         permission_mode: preferences.permission_mode.clone(),
         vixen_tools: preferences.claude_code_tools == "vixen",
+        sandbox: preferences.sandbox,
         effort: (!preferences.effort.is_empty()).then(|| preferences.effort.clone()),
         instructions: preferences.instructions.clone(),
         max_agents: preferences.max_agents.parse().ok().filter(|limit| *limit > 0),

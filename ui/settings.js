@@ -177,6 +177,11 @@ function agentsSectionHtml(view) {
                 escapeHtml(Settings.claudeCodeToolsHelp(preferences.claude_code_tools)),
                 segmentedHtml('claude_code_tools', preferences.claude_code_tools ?? 'own', Settings.claudeCodeTools),
             ) +
+            rowHtml(
+                'Sandbox commands',
+                'Agents’ commands can only write inside their worktree, its git data, temporary folders and package caches, and can’t read your SSH, GPG or cloud keys. Applies to Vixen’s own tools; Claude Code’s own tools follow its rules.',
+                toggleHtml('sandbox', preferences.sandbox ?? true),
+            ) +
             rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents)) +
             webSearchRowsHtml(view) +
             `<div class="settings-row settings-row-stack">

@@ -117,6 +117,8 @@ pub struct Preferences {
     pub permission_mode: String,
     /// Whose tools Claude Code agents use: one of `CLAUDE_CODE_TOOLS`.
     pub claude_code_tools: String,
+    /// Agents' commands run in a sandbox that keeps their writes inside the worktree.
+    pub sandbox: bool,
     /// How hard agents think: one of `EFFORTS`.
     pub effort: String,
     /// The web search service engine agents use: one of `WEB_SEARCH`.
@@ -143,6 +145,7 @@ impl Default for Preferences {
             model: String::new(),
             permission_mode: "auto".into(),
             claude_code_tools: "own".into(),
+            sandbox: true,
             effort: String::new(),
             web_search: String::new(),
             instructions: String::new(),
@@ -245,6 +248,7 @@ mod tests {
         assert_eq!(preferences.model, "opus");
         assert_eq!(preferences.permission_mode, "auto");
         assert_eq!(preferences.claude_code_tools, "own");
+        assert!(preferences.sandbox, "older settings get the sandbox");
         assert_eq!(preferences.sound, "Glass");
     }
 

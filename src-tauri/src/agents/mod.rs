@@ -321,6 +321,9 @@ pub struct AgentOptions {
     pub search: Option<engine::Search>,
     /// Claude Code agents use Vixen's tools instead of their own.
     pub vixen_tools: bool,
+    /// Agents' commands run in a sandbox that keeps their writes inside the worktree. Only
+    /// for Vixen's own Bash: Claude Code's own tools have their own rules.
+    pub sandbox: bool,
 }
 
 impl Default for AgentOptions {
@@ -335,6 +338,7 @@ impl Default for AgentOptions {
             endpoints: HashMap::new(),
             search: None,
             vixen_tools: false,
+            sandbox: false,
         }
     }
 }
@@ -1388,7 +1392,7 @@ impl AgentManager {
         // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
         let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
             Arc::new(VixenTools {
-                toolbox: Toolbox::new(worktree.clone(), launch.env.clone(), options.search.clone()),
+                toolbox: Toolbox::new(worktree.clone(), launch.env.clone(), options.search.clone()).sandboxed(options.sandbox),
                 permission_mode: permission_mode.clone(),
                 read_only: role == Role::Reviewer,
                 model: model.clone(),
@@ -1411,6 +1415,7 @@ impl AgentManager {
                 history_file: self.history_file(id),
                 extras: tools.as_ref().and_then(|tools| tools.extras(id)),
                 read_only: role == Role::Reviewer,
+                sandbox: options.sandbox,
             };
             self.start_engine(id, setup);
             return Ok(());
