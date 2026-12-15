@@ -83,7 +83,8 @@ body {
 }
 
 button,
-input {
+input,
+textarea {
     font: inherit;
     color: inherit;
 }
@@ -304,12 +305,17 @@ h1 {
     border: 1px solid var(--border-strong);
     border-radius: 7px;
     background: var(--surface);
+    color: var(--text);
     outline: none;
     -webkit-user-select: text;
     user-select: text;
     transition:
         border-color 0.15s,
         box-shadow 0.15s;
+}
+
+.input::placeholder {
+    color: var(--faint);
 }
 
 .input:focus {
