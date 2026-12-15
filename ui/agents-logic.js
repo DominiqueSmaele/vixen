@@ -288,6 +288,24 @@
     }
 
     /**
+     * Where the sidebar puts each family: the ones to look at on top (needing you, done
+     * and not yet seen, waiting to start), and the working and settled ones in groups
+     * pinned below. A search lists every match on top. The selected agent's family stays
+     * in sight: in a closed group it shows on top instead, so a task doesn't vanish into
+     * Settled the moment it's looked at.
+     */
+    function sidebarLayout(sections, searching, selectedId = null, open = { working: true, settled: false }) {
+        if (searching) return { top: [...sections.attention, ...sections.working, ...sections.queued, ...sections.ready, ...sections.settled], working: [], settled: [] };
+        const isSelected = (family) => family.agent.id === selectedId || family.children.some((child) => child.id === selectedId);
+        const hidden = [...(open.working ? [] : sections.working), ...(open.settled ? [] : sections.settled)].filter(isSelected);
+        return {
+            top: [...sections.attention, ...sections.ready, ...sections.queued, ...hidden],
+            working: sections.working.filter((family) => !hidden.includes(family)),
+            settled: sections.settled.filter((family) => !hidden.includes(family)),
+        };
+    }
+
+    /**
      * Other agents of the project that changed some of the same files as this one, as of
      * their last turns: merging both may conflict. A reviewer shares its author's worktree,
      * so it never counts.
@@ -379,6 +397,7 @@
         toolNames,
         sectionAgents,
         sectionFamilies,
+        sidebarLayout,
         roleLabel,
         followable,
         overlaps,

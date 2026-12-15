@@ -8,42 +8,39 @@
 </head>
 <body>
     <div class="app">
-        <aside class="sidebar" data-tauri-drag-region>
-            <div class="sidebar-top" data-tauri-drag-region></div>
+        <aside class="sidebar" id="task-pane">
+            <div class="sidebar-top" data-tauri-drag-region>
+                <span class="app-name" data-tauri-drag-region>Vixen</span>
+            </div>
+            <div class="task-search-row">
+                <div class="task-search">
+                    <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                    <input type="search" id="task-search" placeholder="Search  ⌘K" autocomplete="off" spellcheck="false">
+                </div>
+                <button type="button" class="icon-button" data-action="add-project" title="Add a project">
+                    <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 10v6M9 13h6"/></svg>
+                </button>
+                <button type="button" class="icon-button" data-action="new-task" title="New agent (⌘N)">
+                    <svg viewBox="0 0 24 24"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg>
+                </button>
+            </div>
+            <div class="task-list" id="task-list"></div>
+            <div class="task-groups" id="task-groups"></div>
 
-            <nav class="nav" data-tauri-drag-region>
-                <button type="button" class="nav-item" data-view="agents" title="Agents">
-                    <span class="nav-tile">
-                        <svg viewBox="0 0 24 24"><path d="M12 3v3M8.5 4.5 10 7M15.5 4.5 14 7"/><rect x="4" y="8" width="16" height="12" rx="4"/><circle cx="9.5" cy="14" r="1.2"/><circle cx="14.5" cy="14" r="1.2"/></svg>
-                        <span class="nav-count nav-count-amber" id="nav-agents-count" hidden></span>
-                    </span>
-                    <span class="nav-label">Agents</span>
+            <div class="sidebar-footer">
+                <button type="button" class="nav-item" data-view="settings" title="Settings">
+                    <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
                 </button>
                 <button type="button" class="nav-item" data-view="mail" title="Mail">
-                    <span class="nav-tile">
-                        <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>
-                        <span class="nav-count" id="nav-mail-count" hidden></span>
-                        <span class="nav-alert" id="nav-mail-alert" hidden></span>
-                    </span>
-                    <span class="nav-label">Mail</span>
+                    <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>
+                    <span class="nav-count" id="nav-mail-count" hidden></span>
+                    <span class="nav-alert" id="nav-mail-alert" hidden></span>
                 </button>
                 <button type="button" class="nav-item" data-view="services" title="Services">
-                    <span class="nav-tile">
-                        <svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
-                        <span class="nav-count nav-count-green" id="nav-services-count" hidden></span>
-                    </span>
-                    <span class="nav-label">Services</span>
+                    <svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
+                    <span class="nav-count nav-count-green" id="nav-services-count" hidden></span>
                 </button>
-            </nav>
-
-            <div class="sidebar-footer" data-tauri-drag-region>
                 <div class="usage-meter" id="usage-meter" hidden></div>
-                <button type="button" class="nav-item" data-view="settings" title="Settings">
-                    <span class="nav-tile">
-                        <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
-                    </span>
-                    <span class="nav-label">Settings</span>
-                </button>
             </div>
         </aside>
 
@@ -51,24 +48,6 @@
             <!-- Agents -->
             <section class="view" id="view-agents">
                 <div class="agents-layout">
-                    <aside class="task-pane" id="task-pane">
-                        <div class="task-pane-top" data-tauri-drag-region>
-                            <span class="task-pane-title" data-tauri-drag-region>Agents</span>
-                            <div class="toolbar">
-                                <button type="button" class="icon-button" data-action="add-project" title="Add a project">
-                                    <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 10v6M9 13h6"/></svg>
-                                </button>
-                                <button type="button" class="icon-button" data-action="new-task" title="New agent (⌘N)">
-                                    <svg viewBox="0 0 24 24"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg>
-                                </button>
-                            </div>
-                        </div>
-                        <div class="task-search">
-                            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                            <input type="search" id="task-search" placeholder="Search agents  ⌘K" autocomplete="off" spellcheck="false">
-                        </div>
-                        <div class="task-list" id="task-list"></div>
-                    </aside>
                     <div class="agent-main" id="agent-main"></div>
                 </div>
             </section>

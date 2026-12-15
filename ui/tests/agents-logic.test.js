@@ -289,3 +289,32 @@ test('queued tasks get a section of their own, oldest first, and only open tasks
         ['q2', 'q1', 'w'],
     );
 });
+
+test('the sidebar puts tasks to look at on top and working and settled ones in groups below', () => {
+    const family = (id) => ({ agent: { id }, children: [] });
+    const sections = { attention: [family('asks')], working: [family('busy')], queued: [family('waits')], ready: [family('done')], settled: [family('old')] };
+    const ids = (list) => list.map((item) => item.agent.id);
+
+    const layout = logic.sidebarLayout(sections, false);
+    assert.deepEqual(ids(layout.top), ['asks', 'done', 'waits']);
+    assert.deepEqual(ids(layout.working), ['busy']);
+    assert.deepEqual(ids(layout.settled), ['old']);
+
+    const searched = logic.sidebarLayout(sections, true);
+    assert.deepEqual(ids(searched.top), ['asks', 'busy', 'waits', 'done', 'old'], 'a search shows every match in one list');
+    assert.equal(searched.working.length + searched.settled.length, 0);
+});
+
+test('the selected task stays in sight instead of hiding in a closed group', () => {
+    const family = (id, children = []) => ({ agent: { id }, children: children.map((child) => ({ id: child })) });
+    const sections = { attention: [], working: [family('busy')], queued: [], ready: [], settled: [family('lead', ['worker']), family('old')] };
+    const ids = (list) => list.map((item) => item.agent.id);
+
+    const closed = logic.sidebarLayout(sections, false, 'worker', { working: true, settled: false });
+    assert.deepEqual(ids(closed.top), ['lead'], "a worker brings its lead's family along");
+    assert.deepEqual(ids(closed.settled), ['old']);
+
+    const opened = logic.sidebarLayout(sections, false, 'lead', { working: true, settled: true });
+    assert.deepEqual(ids(opened.top), [], 'in an open group it stays where it was clicked');
+    assert.deepEqual(ids(opened.settled), ['lead', 'old']);
+});

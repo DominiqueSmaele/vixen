@@ -1,4 +1,4 @@
-// The Agents view: a task list, a quiet chat column, the diff, and a worktree panel.
+// The Agents view: the sidebar's task list, a quiet chat column, the diff, and a worktree panel.
 // Uses the helpers app.js defines ($, call, toast, showDialog, escapeHtml, relativeTime, state).
 
 const Agents = window.AgentsLogic;
@@ -18,7 +18,8 @@ const agentState = {
     drafts: {},
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
-    settledOpen: localStorage.getItem('vixen.settled') === 'open',
+    /** Which of the sidebar's pinned groups are open: Working is unless closed, Settled isn't unless opened. */
+    groupsOpen: { working: localStorage.getItem('vixen.working') !== 'closed', settled: localStorage.getItem('vixen.settled') === 'open' },
     /** What agents can run on, from the Settings page; Claude Code's sign-in until it has loaded. */
     modelGroups: ModelChoices.modelChoices([], []),
     /** The Settings default, as a choice value. */
@@ -66,6 +67,7 @@ const agentIcons = {
     alert: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>',
     shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6Z"/><path d="M12 9v4M12 16h.01"/></svg>',
     chevron: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.6"/><path d="M20 4v4.6h-4.6"/></svg>',
     tokens: '<svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg>',
     globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3Z"/></svg>',
     database: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></svg>',
@@ -116,13 +118,6 @@ function badgeHtml(name) {
 }
 
 // ---- Task list -------------------------------------------------------------------
-
-function renderAgentCounts() {
-    const attention = agentState.agents.filter(Agents.needsAttention).length;
-    const count = $('#nav-agents-count');
-    count.hidden = attention === 0;
-    count.textContent = window.SettingsLogic.badgeText(attention);
-}
 
 function cardStatus(agent) {
     if (agent.status === 'needs_you') return `<span class="card-status attention">${agentIcons.alert} Needs you</span>`;
@@ -177,6 +172,8 @@ function familyHtml(family) {
 
 function renderTaskList() {
     const list = $('#task-list');
+    const groups = $('#task-groups');
+    groups.innerHTML = '';
     if (agentState.projects.length === 0) {
         list.innerHTML = `<div class="task-empty">Add a project to start your first agent.<button class="button" data-action="add-project">${agentIcons.folderPlus} Add project</button></div>`;
         return;
@@ -191,26 +188,21 @@ function renderTaskList() {
         return;
     }
 
-    const sections = Agents.sectionFamilies(visible);
-    const section = (_key, label, agents, collapsible = false) => {
-        if (agents.length === 0) return '';
-        const open = !collapsible || agentState.settledOpen || agentState.search;
+    const layout = Agents.sidebarLayout(Agents.sectionFamilies(visible), !!agentState.search.trim(), agentState.selectedAgentId, agentState.groupsOpen);
+    list.innerHTML = layout.top.length ? layout.top.map(familyHtml).join('') : '<div class="task-quiet">Nothing needs you right now.</div>';
+    const group = (key, label, families) => {
+        if (families.length === 0) return '';
+        const open = agentState.groupsOpen[key];
         return `
-            <div class="task-section">
-                <button class="task-section-head" ${collapsible ? 'data-toggle-settled' : 'disabled'}>
-                    <span>${label}</span><span class="task-section-count">${agents.length}</span>
-                    ${collapsible ? `<span class="task-section-chevron ${open ? 'open' : ''}">${agentIcons.chevron}</span>` : ''}
+            <div class="task-group ${open ? 'open' : ''}">
+                <button class="task-group-head" data-toggle-group="${key}" aria-expanded="${open}">
+                    <span>${label}</span><span class="task-group-count">${families.length}</span>
+                    <span class="task-group-chevron">${agentIcons.chevron}</span>
                 </button>
-                ${open ? agents.map(familyHtml).join('') : ''}
+                ${open ? `<div class="task-group-list">${families.map(familyHtml).join('')}</div>` : ''}
             </div>`;
     };
-
-    list.innerHTML =
-        section('attention', 'Needs you', sections.attention) +
-        section('working', 'Working', sections.working) +
-        section('queued', 'Queued', sections.queued) +
-        section('ready', 'Ready for review', sections.ready) +
-        section('settled', 'Settled', sections.settled, true);
+    groups.innerHTML = group('working', 'Working', layout.working) + group('settled', 'Settled', layout.settled);
 }
 
 // ---- Main pane -------------------------------------------------------------------
@@ -325,15 +317,15 @@ function sidePanelHtml(agent) {
     const finish = Agents.canFinish(agent);
     return `
         <div class="panel-section">
-            <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="${escapeHtml(agent.worktree)}">${agentIcons.folder}<span>${escapeHtml(project?.name ?? '')}</span></button>
-            <button class="panel-row" data-open-in="editor" ${ready ? '' : 'disabled'}>${agentIcons.editor}<span>Open in VS Code</span></button>
-            <button class="panel-row" data-open-in="terminal" ${ready ? '' : 'disabled'}>${agentIcons.terminal}<span>Open in Terminal</span></button>
+            <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="Show ${escapeHtml(agent.worktree)} in Finder">${agentIcons.folder}<span>${escapeHtml(project?.name ?? '')}</span></button>
+            ${menuRowHtml('open-in', agentIcons.editor, 'Open in…', !ready)}
             <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
         </div>
         ${appSectionHtml(agent, ready)}
         ${standingHtml(agent)}
         <div class="panel-section">
             <div class="panel-row static" title="Branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
+            ${finishRowHtml(agent, finish)}
             ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(pullRequestNumber(agent.pull_request))}</span></a>` : ''}
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${totals ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
@@ -341,36 +333,77 @@ function sidePanelHtml(agent) {
             <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
             ${agent.cost_usd > 0 ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.formatCost(agent.cost_usd))}</span></div>` : ''}
             ${Agents.tokenTotal(agent.tokens) > 0 ? `<div class="panel-row static" title="${escapeHtml(Agents.tokenBreakdown(agent.tokens))}">${agentIcons.tokens}<span>Tokens</span><span class="panel-value">${escapeHtml(Agents.formatTokens(Agents.tokenTotal(agent.tokens)))}</span></div>` : ''}
-        </div>
-        ${panelActionsHtml(agent, finish)}`;
+        </div>`;
 }
 
-function panelActionsHtml(agent, finish) {
+/** A panel row that opens a menu of what can be done there. */
+function menuRowHtml(menu, icon, label, disabled = false, extra = '') {
+    return `<button class="panel-row panel-menu-row" data-panel-menu="${menu}" ${disabled ? 'disabled' : ''} aria-haspopup="menu">${icon}<span>${label}</span>${extra}<span class="panel-chevron">${agentIcons.chevron}</span></button>`;
+}
+
+/** The row that finishes the agent's work: commit and merge, or send a review. */
+function finishRowHtml(agent, finish) {
+    if (agent.role === 'reviewer') return menuRowHtml('finish', agentIcons.send, 'Review', false, finish ? '<span class="panel-value">Ready</span>' : '');
+    return menuRowHtml('finish', agentIcons.merge, 'Commit', false, finish ? '' : '<span class="panel-value">After it finishes</span>');
+}
+
+/** What each menu row offers. Items run the same actions the shortcuts and right-click menus do. */
+function panelMenuItems(menu, agent) {
+    const finish = Agents.canFinish(agent);
     const parent = parentOf(agent);
-    if (agent.role === 'reviewer') {
-        const author = parent ? escapeHtml(parent.title) : 'the author';
-        return `
-        <div class="panel-section panel-actions">
-            <button class="button button-primary" data-action="send-review" ${finish && parent ? '' : 'disabled'} title="Send the review to ${author} to act on">${agentIcons.send} Send review to agent</button>
-            <button class="button button-ghost danger-text" data-action="discard">${agentIcons.trash} Discard review</button>
-        </div>`;
+    const run = (action) => () => handleAction(action, agent);
+    const discard = (label) => ({ label, danger: true, run: run('discard') });
+    switch (menu) {
+        case 'open-in':
+            return openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit);
+        case 'app':
+            return [
+                { label: 'Preview', disabled: !agent.base_commit, run: run('preview') },
+                { label: 'Show Logs', disabled: !agent.base_commit, run: run('dev-logs') },
+                { label: 'Stop App', hidden: !agent.dev_server, run: run('dev-stop') },
+            ];
+        case 'update':
+            return [
+                { label: `Update from ${agent.base_branch}`, disabled: !finish, run: run('update-from-base') },
+                { label: 'Ask Agent to Update', disabled: !agent.base_commit, run: run('ask-update') },
+            ];
+        case 'finish':
+            if (agent.role === 'reviewer')
+                return [{ label: 'Send Review to Agent', disabled: !(finish && parent), run: run('send-review') }, ContextMenu.SEPARATOR, discard('Discard Review')];
+            if (agent.role === 'worker') {
+                return [
+                    { label: 'Commit and Merge into Lead', disabled: !(finish && parent), run: run('merge') },
+                    { label: 'Review Changes', disabled: !finish, run: run('review') },
+                    ContextMenu.SEPARATOR,
+                    discard('Discard'),
+                ];
+            }
+            return [
+                { label: 'Commit, Merge and Push', disabled: !finish, run: run('merge') },
+                { label: agent.pull_request ? 'Commit and Push to Pull Request' : 'Commit, Push and Open Pull Request', disabled: !finish, run: run('pull-request') },
+                { label: 'Review Changes', disabled: !finish, run: run('review') },
+                ContextMenu.SEPARATOR,
+                discard('Discard'),
+            ];
+        default:
+            return [];
     }
-    const review = `<button class="button" data-action="review" ${finish ? '' : 'disabled'} title="Another agent reviews these changes, without editing them">${agentIcons.review} Review changes</button>`;
-    if (agent.role === 'worker') {
-        return `
-        <div class="panel-section panel-actions">
-            <button class="button button-primary" data-action="merge" ${finish && parent ? '' : 'disabled'} title="Commit and merge into ${escapeHtml(agent.base_branch)}, its lead's branch">${agentIcons.merge} Commit &amp; merge into lead</button>
-            ${review}
-            <button class="button button-ghost danger-text" data-action="discard">${agentIcons.trash} Discard</button>
-        </div>`;
-    }
-    return `
-        <div class="panel-section panel-actions">
-            <button class="button ${agent.pull_request ? '' : 'button-primary'}" data-action="merge" ${finish ? '' : 'disabled'} title="${finish ? `Commit, put on top of ${escapeHtml(agent.base_branch)} and push` : 'Available once the agent has finished'}">${agentIcons.merge} Commit, merge &amp; push</button>
-            <button class="button ${agent.pull_request ? 'button-primary' : ''}" data-action="pull-request" ${finish ? '' : 'disabled'} title="${finish ? (agent.pull_request ? 'Commit and push to the open pull request' : `Commit, push the branch and open a pull request into ${escapeHtml(agent.base_branch)}`) : 'Available once the agent has finished'}">${agentIcons.pullRequest} ${agent.pull_request ? 'Commit &amp; push to PR' : 'Commit, push &amp; open PR'}</button>
-            ${review}
-            <button class="button button-ghost danger-text" data-action="discard">${agentIcons.trash} Discard</button>
-        </div>`;
+}
+
+/** Show on a menu row that its action is under way; the panel's next render clears it. */
+function showRowBusy(menu, text) {
+    const row = document.querySelector(`[data-panel-menu="${menu}"]`);
+    if (!row) return;
+    row.disabled = true;
+    row.querySelector('.panel-chevron')?.remove();
+    row.querySelector('.panel-value')?.remove();
+    row.insertAdjacentHTML('beforeend', `<span class="panel-value"><span class="spinner"></span> ${escapeHtml(text)}</span>`);
+}
+
+/** Open a panel row's menu just under it. */
+function openPanelMenu(row, agent) {
+    const box = row.getBoundingClientRect();
+    ContextMenu.open(box.left, box.bottom + 4, panelMenuItems(row.dataset.panelMenu, agent));
 }
 
 /** Warnings about conflicts to come: other agents changing the same files, and a base branch that moved on. */
@@ -391,20 +424,13 @@ function standingHtml(agent) {
             <div class="panel-row static ${clashes.length ? 'warning-row' : ''}" title="${escapeHtml(clashes.length ? `Both changed ${clashes.join(', ')}` : `Changed since: ${(agent.base_files ?? []).join(', ')}`)}">
                 ${agentIcons.branch}<span>${escapeHtml(agent.base_branch)} has ${commits}</span>${clashes.length ? `<span class="panel-value mono">${escapeHtml(Agents.fileList(clashes, 2))}</span>` : ''}
             </div>
-            <div class="panel-buttons">
-                <button class="button button-small" data-action="update-from-base" ${Agents.canFinish(agent) ? '' : 'disabled'} title="Put this work on top of ${escapeHtml(agent.base_branch)}'s latest commit">Update</button>
-                <button class="button button-small button-ghost" data-action="ask-update" ${agent.base_commit ? '' : 'disabled'} title="Ask the agent to update and resolve conflicts itself">Ask agent</button>
-            </div>`);
+            ${menuRowHtml('update', agentIcons.refresh, 'Update')}`);
     }
     return `<div class="panel-section">${rows.join('')}</div>`;
 }
 
 async function updateFromBase(agent) {
-    const button = document.querySelector('[data-action="update-from-base"]');
-    if (button) {
-        button.disabled = true;
-        button.innerHTML = '<span class="spinner"></span>';
-    }
+    showRowBusy('update', 'Updating…');
     try {
         toast(await call('update_agent_from_base', { id: agent.id }));
     } catch {
@@ -431,12 +457,13 @@ function appSectionHtml(agent, ready) {
         <div class="panel-section">
             ${
                 url
-                    ? `<div class="panel-row static" title="${escapeHtml(url)}">${agentIcons.globe}<span>App</span><span class="panel-value mono">${running ? '<span class="live-dot"></span>' : ''}:${env.port}</span></div>
-                       <div class="panel-buttons">
-                           <button class="button button-small" data-action="preview" ${ready ? '' : 'disabled'} title="Run the app and open ${escapeHtml(url)}">${agentIcons.play} Preview</button>
-                           <button class="button button-small button-ghost" data-action="dev-logs" ${ready ? '' : 'disabled'} title="The app's output">${agentIcons.logs} Logs</button>
-                           ${running ? `<button class="button button-small button-ghost" data-action="dev-stop" title="Stop the app">${agentIcons.stopSquare} Stop</button>` : ''}
-                       </div>`
+                    ? menuRowHtml(
+                          'app',
+                          agentIcons.globe,
+                          'App',
+                          !ready,
+                          `<span class="panel-value mono" title="${escapeHtml(url)}">${running ? '<span class="live-dot"></span>' : ''}:${env.port}</span>`,
+                      )
                     : ''
             }
             ${env.database ? `<div class="panel-row static" title="Its own ${env.database.connection === 'pgsql' ? 'PostgreSQL' : 'MySQL'} database, dropped when the agent is merged or discarded">${agentIcons.database}<span>Database</span><span class="panel-value mono">${escapeHtml(env.database.name)}</span></div>` : ''}
@@ -445,11 +472,7 @@ function appSectionHtml(agent, ready) {
 }
 
 async function previewAgent(agent) {
-    const button = document.querySelector('[data-action="preview"]');
-    if (button) {
-        button.disabled = true;
-        button.innerHTML = '<span class="spinner"></span> Starting…';
-    }
+    showRowBusy('app', 'Starting…');
     try {
         await call('preview_agent', { id: agent.id });
     } catch {
@@ -1016,7 +1039,6 @@ async function loadDiff() {
 function renderAgentsAll() {
     renderTaskList();
     renderAgentMain();
-    renderAgentCounts();
 }
 
 // ---- Actions ----------------------------------------------------------------------------
@@ -1029,6 +1051,7 @@ function autosize(textarea) {
 }
 
 async function selectAgent(id) {
+    setView('agents');
     agentState.selectedAgentId = id;
     agentState.view = 'chat';
     if (agentState.diffFor !== id) {
@@ -1045,6 +1068,7 @@ async function selectAgent(id) {
 }
 
 function showNewTask(projectId) {
+    setView('agents');
     agentState.selectedAgentId = null;
     if (projectId && projectId !== agentState.newTaskProjectId) {
         agentState.baseChoice = null;
@@ -1061,7 +1085,6 @@ function markSeenIfLooking() {
     if (agent?.unseen && state.view === 'agents' && document.hasFocus()) {
         agent.unseen = false;
         renderTaskList();
-        renderAgentCounts();
         call('mark_agent_seen', { id: agent.id }).catch(() => {});
     }
 }
@@ -1108,7 +1131,6 @@ async function startAgent(projectId, prompt) {
     agentState.effortChoice = null;
     agentState.permissionChoice = null;
     agentState.agents = Agents.upsertById(agentState.agents, created);
-    renderAgentCounts();
     await selectAgent(created.id);
 }
 
@@ -1141,11 +1163,7 @@ async function mergeAgent() {
     });
     if (!result?.value?.trim()) return;
 
-    const button = document.querySelector('[data-action="merge"]');
-    if (button) {
-        button.disabled = true;
-        button.innerHTML = '<span class="spinner"></span> Merging…';
-    }
+    showRowBusy('finish', 'Merging…');
     try {
         toast(await call('merge_agent', { id: agent.id, message: result.value }));
     } catch {
@@ -1176,11 +1194,7 @@ async function openPullRequest() {
     });
     if (!result?.value?.trim()) return;
 
-    const button = document.querySelector('[data-action="pull-request"]');
-    if (button) {
-        button.disabled = true;
-        button.innerHTML = `<span class="spinner"></span> ${pushing ? 'Pushing…' : 'Opening…'}`;
-    }
+    showRowBusy('finish', pushing ? 'Pushing…' : 'Opening…');
     try {
         const url = await call('open_pull_request', { id: agent.id, message: result.value });
         toast(pushing ? 'Pushed to the pull request' : 'Pull request opened');
@@ -1298,9 +1312,11 @@ function bindAgentEvents() {
             selectAgent(card.dataset.agent);
             return;
         }
-        if (event.target.closest('[data-toggle-settled]')) {
-            agentState.settledOpen = !agentState.settledOpen;
-            localStorage.setItem('vixen.settled', agentState.settledOpen ? 'open' : 'closed');
+        const toggle = event.target.closest('[data-toggle-group]');
+        if (toggle) {
+            const key = toggle.dataset.toggleGroup;
+            agentState.groupsOpen[key] = !agentState.groupsOpen[key];
+            localStorage.setItem(`vixen.${key}`, agentState.groupsOpen[key] ? 'open' : 'closed');
             renderTaskList();
             return;
         }
@@ -1403,6 +1419,7 @@ function bindAgentEvents() {
             renderAgentMain();
             if (agentState.view === 'changes') loadDiff();
         }
+        if (target.dataset.panelMenu && agent) openPanelMenu(target, agent);
         if (target.dataset.openIn && agent) call('open_agent_in', { id: agent.id, target: target.dataset.openIn });
         if (target.dataset.action) handleAction(target.dataset.action, agent);
     });
@@ -1431,7 +1448,8 @@ function bindAgentEvents() {
     });
 
     document.addEventListener('keydown', (event) => {
-        if (state.view !== 'agents' || !$('#dialog').hidden) return;
+        // The sidebar is on every page, so these work from all of them.
+        if (!$('#dialog').hidden) return;
         if (event.metaKey && event.key === 'n') {
             event.preventDefault();
             showNewTask(selectedAgent()?.project_id);
@@ -1458,7 +1476,6 @@ function bindAgentEvents() {
     });
 
     window.addEventListener('focus', markSeenIfLooking);
-    document.querySelectorAll('.nav-item[data-view="agents"]').forEach((item) => item.addEventListener('click', () => setTimeout(markSeenIfLooking)));
 
     // Keep the relative times in the task list fresh.
     setInterval(renderTaskList, 60_000);
@@ -1469,7 +1486,6 @@ async function listenToAgents() {
         const previous = agentState.agents.find((agent) => agent.id === payload.id);
         agentState.agents = Agents.upsertById(agentState.agents, payload);
         renderTaskList();
-        renderAgentCounts();
 
         // What any agent changed can make or end an overlap with the one shown.
         const standingMoved = String(previous?.changed_files) !== String(payload.changed_files) || previous?.behind !== payload.behind;
@@ -1520,7 +1536,6 @@ async function listenToAgents() {
             renderAgentMain();
         }
         renderTaskList();
-        renderAgentCounts();
     });
 }
 

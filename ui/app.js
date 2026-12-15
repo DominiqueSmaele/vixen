@@ -820,7 +820,7 @@ async function listenToBackend() {
     await listen('navigate', ({ payload }) => setView(payload));
 }
 
-/** The Claude plan's session and weekly usage, in the rail. */
+/** The Claude plan's session and weekly usage, in the sidebar's footer. */
 function renderUsage() {
     const meter = $('#usage-meter');
     if (!meter) return;

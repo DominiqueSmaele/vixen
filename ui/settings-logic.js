@@ -1,4 +1,4 @@
-// Pure helpers for the navigation rail and the Settings page: no DOM, no Tauri, so Node can test them.
+// Pure helpers for the sidebar's footer and the Settings page: no DOM, no Tauri, so Node can test them.
 ((root, factory) => {
     const api = factory();
     if (typeof module === 'object' && module.exports) {
@@ -85,7 +85,7 @@
     }
 
     /**
-     * The session and weekly meters for the rail. A window whose reset time has passed
+     * The session and weekly meters for the sidebar's footer. A window whose reset time has passed
      * starts again from zero. Returns [] until Claude Code has reported usage.
      */
     function usageMeters(usage, nowSeconds) {
@@ -110,7 +110,7 @@
         return count > 99 ? '99+' : String(count);
     }
 
-    /** How the mail catcher is doing, for the rail and the Settings page. */
+    /** How the mail catcher is doing, for the sidebar and the Settings page. */
     function smtpStatus(smtp) {
         if (smtp?.running) return { tone: 'ok', label: `Catching mail on 127.0.0.1:${smtp.port}`, detail: '' };
         if (smtp?.error) return { tone: 'error', label: `Port ${smtp.port} isn't available`, detail: smtp.error };
