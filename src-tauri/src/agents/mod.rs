@@ -231,6 +231,7 @@ impl AgentOptions {
 }
 
 /// How to start Claude Code: the binary and the environment it runs in.
+#[derive(Clone)]
 pub struct Launch {
     pub claude: PathBuf,
     pub env: Vec<(String, String)>,
@@ -461,6 +462,21 @@ impl AgentManager {
         let manager = self.clone();
         let prompt = prompt.to_string();
         tauri::async_runtime::spawn(async move {
+            // A model names the task while setup waits a moment for it. A name that comes in
+            // time names the branch too; a later one only renames the task.
+            let (named, name) = tokio::sync::oneshot::channel();
+            let namer = manager.clone();
+            let (agent, request) = (id.clone(), prompt.clone());
+            tauri::async_runtime::spawn(async move {
+                let title = tokio::time::timeout(NAMING_LIMIT, namer.name_task(&agent, &request)).await.ok().flatten();
+                if let Err(Some(title)) = named.send(title) {
+                    namer.retitle(&agent, title);
+                }
+            });
+            if let Ok(Ok(Some(title))) = tokio::time::timeout(NAMING_WAIT, name).await {
+                manager.rename_before_setup(&id, &project, &title);
+            }
+
             if let Err(error) = manager.prepare(&id, &project).await {
                 manager.fail(&id, error);
                 return;
@@ -676,6 +692,56 @@ impl AgentManager {
             AgentStatus::Working | AgentStatus::NeedsYou => Err("The agent is still working. Wait for it to finish, or stop it first.".into()),
             _ if agent.base_commit.is_empty() => Err("This agent has no worktree to merge.".into()),
             _ => Ok((agent.clone(), self.project(&agent.project_id)?)),
+        }
+    }
+
+    /// Ask a small, fast model for a short title: Claude Code's Haiku for Claude Code agents,
+    /// the agent's own model for the others. None if it couldn't.
+    async fn name_task(&self, id: &str, prompt: &str) -> Option<String> {
+        let choice = self.with_agent(id, |saved| saved.agent.choice.clone()).ok()?;
+        let question = naming_question(prompt);
+        let picked = {
+            let options = self.options.lock().unwrap();
+            let (endpoint, model, _) = options.resolve(choice.as_ref());
+            endpoint.cloned().zip(model)
+        };
+        let answer = match picked {
+            Some((endpoint, model)) => engine::ask_once(endpoint, model, NAMING_SYSTEM, &question).await.ok()?,
+            None => {
+                let launch = self.launch.clone();
+                let launch = tokio::task::spawn_blocking(move || launch.wait().clone()).await.ok()?;
+                ask_claude_once(&launch, &self.data_dir, NAMING_SYSTEM, &question).await?
+            }
+        };
+        clean_title(&answer)
+    }
+
+    /// Before the worktree exists: take the model's title, and a branch and folder named after it.
+    fn rename_before_setup(&self, id: &str, project: &Project, title: &str) {
+        let slug = git::slugify(title);
+        if slug.is_empty() {
+            return self.retitle(id, title.to_string());
+        }
+        let (branch, worktree) = self.free_branch(project, &slug);
+        let renamed = self.update(id, |saved| {
+            let agent = &mut saved.agent;
+            if agent.status != AgentStatus::Preparing || !agent.base_commit.is_empty() {
+                return false;
+            }
+            agent.title = title.to_string();
+            agent.branch = branch;
+            agent.worktree = worktree;
+            true
+        });
+        if renamed.is_ok() {
+            self.emit_agent(id);
+        }
+    }
+
+    /// Change only what the task is called; its branch stays.
+    fn retitle(&self, id: &str, title: String) {
+        if self.update(id, |saved| saved.agent.title = title).is_ok() {
+            self.emit_agent(id);
         }
     }
 
@@ -1095,6 +1161,58 @@ fn system_prompt(worktree: &Path, branch: &str, base: &str, instructions: &str) 
     prompt
 }
 
+/// How long setup waits for a model to name the task, and how long the model may take at all.
+const NAMING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const NAMING_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(crate) const NAMING_SYSTEM: &str = "You name coding tasks for a task list. Reply with the title only.";
+
+fn naming_question(prompt: &str) -> String {
+    let task: String = prompt.chars().take(4000).collect();
+    format!(
+        "Write a title for the coding task below: at most six words, sentence case, in the language the task is written in, \
+         without quotes or a full stop. Name what will be done, like \"Model picker in the chat composer\" or \"Fix the login redirect loop\".\n\n\
+         <task>\n{task}\n</task>"
+    )
+}
+
+/// Ask Claude Code's Haiku one question. Its own system prompt, tools, settings and MCP
+/// servers are left out: they'd make a one-line answer slow and cost a hundred times more.
+async fn ask_claude_once(launch: &Launch, cwd: &Path, system: &str, question: &str) -> Option<String> {
+    use tokio::io::AsyncBufReadExt;
+    let mut child = tokio::process::Command::new(&launch.claude)
+        .args(["-p", "--model", "haiku", "--output-format", "json", "--no-session-persistence"])
+        .args(["--tools", "", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#])
+        .args(["--system-prompt", system, question])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(launch.env.clone())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    // The answer is printed a second before Claude Code gets round to exiting; don't wait for that.
+    let mut line = String::new();
+    tokio::io::BufReader::new(child.stdout.take()?).read_line(&mut line).await.ok()?;
+    let value: Value = serde_json::from_str(&line).ok()?;
+    if value["is_error"] == true {
+        return None;
+    }
+    value["result"].as_str().map(str::to_string)
+}
+
+/// The title from a model's answer: its first line, without quotes, labels or a full stop.
+fn clean_title(answer: &str) -> Option<String> {
+    let line = answer.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = line.strip_prefix("Title:").or_else(|| line.strip_prefix("title:")).unwrap_or(line);
+    let line = line.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '#' | '“' | '”' | '‘' | '’') || c.is_whitespace());
+    let line = line.trim_end_matches('.').trim();
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then(|| title_from(&line))
+}
+
 /// The first line of a prompt, cut at a word boundary: what the sidebar shows.
 pub fn title_from(prompt: &str) -> String {
     const MAX: usize = 60;
@@ -1105,6 +1223,15 @@ pub fn title_from(prompt: &str) -> String {
     let cut: String = line.chars().take(MAX).collect();
     let cut = cut.rsplit_once(' ').map(|(head, _)| head).filter(|head| head.len() > MAX / 2).unwrap_or(&cut);
     format!("{}…", cut.trim_end_matches([',', '.', ';', ':', ' ']))
+}
+
+#[cfg(test)]
+#[test]
+fn cleans_the_titles_models_write() {
+    assert_eq!(clean_title("\"Fix the login loop.\""), Some("Fix the login loop".into()));
+    assert_eq!(clean_title("Title: **Model picker**\n\nBecause…"), Some("Model picker".into()));
+    assert_eq!(clean_title("  \n "), None);
+    assert!(clean_title(&"word ".repeat(40)).unwrap().ends_with('…'));
 }
 
 /// Write through a temporary file, so a reader (or a crash) never sees half a file.

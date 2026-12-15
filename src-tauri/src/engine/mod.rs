@@ -109,6 +109,25 @@ pub async fn run(setup: Setup, mut inbox: UnboundedReceiver<Input>, emit: Emit) 
     }
 }
 
+/// One question without tools or history, for small jobs such as naming a task. Asked at
+/// low effort; the answer's text comes back.
+pub async fn ask_once(endpoint: Endpoint, model: String, system: &str, question: &str) -> Result<String, String> {
+    let mut client = Client {
+        http: reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap_or_default(),
+        endpoint,
+        model,
+        effort: Some("low".into()),
+        extras: true,
+        max_tokens: 1024,
+    };
+    let history = [Item::User { text: question.to_string() }];
+    match client.send(system, &history, &[], false, None).await {
+        Ok(reply) => Ok(reply.text),
+        Err(Failure::Other(error)) => Err(error),
+        Err(_) => Err("The model couldn't answer.".into()),
+    }
+}
+
 /// Why a request failed.
 #[derive(Debug, PartialEq)]
 enum Failure {

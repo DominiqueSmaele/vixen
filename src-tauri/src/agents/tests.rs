@@ -7,6 +7,15 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
+# Naming a task: a one-off question, answered only for prompts that ask for it.
+case "$*" in *"--output-format json"*)
+  case "$*" in
+    *name-this*) echo '{"type":"result","is_error":false,"result":"\"Mail filter: ignore case.\""}' ;;
+    *name-late*) sleep 4; echo '{"type":"result","is_error":false,"result":"Late but fitting name"}' ;;
+    *) echo '{"type":"result","is_error":true,"result":""}' ;;
+  esac
+  exit 0 ;;
+esac
 echo "$@" >> "$FAKE_CLAUDE_LOG"
 echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset}" >> "$FAKE_CLAUDE_LOG"
 echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
@@ -221,6 +230,48 @@ async fn creates_an_agent_in_its_own_prepared_worktree_and_runs_the_prompt() {
 }
 
 #[tokio::test]
+async fn a_model_names_the_task_and_its_branch() {
+    let fixture = Fixture::new("naming");
+    let created = fixture.manager.create(&fixture.project.id, "Please name-this: the mail filter treats Foo@x.com and foo@x.com as different people").unwrap();
+    assert!(created.agent.title.starts_with("Please name-this"), "the prompt names it until the model has");
+
+    let view = fixture.wait_for(&created.agent.id, AgentStatus::Idle).await;
+    assert_eq!(view.agent.title, "Mail filter: ignore case");
+    assert_eq!(view.agent.branch, "vixen/mail-filter-ignore-case");
+    assert_eq!(git::current_branch(&view.agent.worktree).unwrap(), "vixen/mail-filter-ignore-case");
+    assert!(view.agent.worktree.ends_with("mail-filter-ignore-case"));
+    assert!(entry_texts(&fixture.manager.transcript(&created.agent.id).unwrap()).contains("vixen/mail-filter-ignore-case"));
+}
+
+#[tokio::test]
+async fn a_late_name_renames_the_task_but_not_its_branch() {
+    let fixture = Fixture::new("naming-late");
+    let created = fixture.manager.create(&fixture.project.id, "name-late: tidy the settings page").unwrap();
+    let id = created.agent.id.clone();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    for _ in 0..200 {
+        if fixture.manager.views().iter().any(|view| view.agent.id == id && view.agent.title == "Late but fitting name") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let view = fixture.manager.views().into_iter().find(|view| view.agent.id == id).unwrap();
+    assert_eq!(view.agent.title, "Late but fitting name");
+    assert_eq!(view.agent.branch, "vixen/name-late-tidy-the-settings-page", "the worktree was already made");
+}
+
+#[tokio::test]
+async fn an_engine_agent_is_named_by_its_own_model() {
+    let api = MockApi::start_naming(vec![(200, text_reply("Done."))], "Title: Cache the model list.").await;
+    let fixture = Fixture::new("naming-engine");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "The model list loads slowly every time", on_test("m"), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!((view.agent.title.as_str(), view.agent.branch.as_str()), ("Cache the model list", "vixen/cache-the-model-list"));
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
 async fn starts_claude_with_the_chosen_model_permission_mode_and_instructions() {
     let fixture = Fixture::new("options");
     fixture.manager.set_options(AgentOptions {
@@ -250,7 +301,14 @@ struct MockApi {
 
 impl MockApi {
     async fn start(replies: Vec<(u16, Value)>) -> Self {
+        Self::start_naming(replies, "").await
+    }
+
+    /// Like `start`, answering requests to name a task with `title` (an empty answer by
+    /// default, which keeps the name from the prompt). They aren't counted as requests.
+    async fn start_naming(replies: Vec<(u16, Value)>, title: &str) -> Self {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let title = title.to_string();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -258,7 +316,7 @@ impl MockApi {
         let log = requests.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let (log, replies) = (log.clone(), replies.clone());
+                let (log, replies, title) = (log.clone(), replies.clone(), title.clone());
                 tokio::spawn(async move {
                     let mut data = Vec::new();
                     let mut buffer = [0u8; 16384];
@@ -281,8 +339,13 @@ impl MockApi {
                         break (head, data[end + 4..].to_vec());
                     };
                     let headers = head.lines().skip(1).filter_map(|line| line.split_once(':')).map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_string())).collect();
-                    log.lock().unwrap().push((headers, serde_json::from_slice(&body).unwrap_or(Value::Null)));
-                    let (status, reply) = replies.lock().unwrap().pop_front().unwrap_or((200, text_reply("(no more replies)")));
+                    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let (status, reply) = if body.to_string().contains(super::NAMING_SYSTEM) {
+                        (200, text_reply(&title))
+                    } else {
+                        log.lock().unwrap().push((headers, body));
+                        replies.lock().unwrap().pop_front().unwrap_or((200, text_reply("(no more replies)")))
+                    };
                     // A string is a stream of events, sent one at a time with a pause between.
                     if let Value::String(stream) = reply {
                         let head = format!("HTTP/1.1 {status} Mock\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
