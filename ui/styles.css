@@ -3388,6 +3388,7 @@ button.panel-row:hover {
 .composer-note {
     display: flex;
     gap: 8px;
+    width: min(760px, 100%);
     margin-top: 10px;
     padding: 9px 12px;
     border-radius: 9px;
@@ -3898,7 +3899,7 @@ a.panel-row {
     color: var(--accent-text);
 }
 
-.lead-toggle {
+.pill-toggle {
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -3913,17 +3914,17 @@ a.panel-row {
     cursor: default;
 }
 
-.lead-toggle svg {
+.pill-toggle svg {
     width: 14px;
     height: 14px;
 }
 
-.lead-toggle:hover {
+.pill-toggle:hover {
     background: var(--surface-3);
     color: var(--text);
 }
 
-.lead-toggle.on {
+.pill-toggle.on {
     border-color: transparent;
     background: var(--accent-soft);
     color: var(--accent-text);

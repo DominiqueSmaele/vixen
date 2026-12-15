@@ -920,8 +920,8 @@ function renderNewTask(main: HTMLElement): void {
                         <span id="base-slot">${basePickerHtml(project)}</span>
                         <span id="permission-slot">${permissionPickerHtml(null)}</span>
                         <span id="after-slot">${afterPickerHtml(project)}</span>
-                        <button type="button" class="picker-button lead-toggle" data-action="templates" aria-haspopup="menu" title="Start from a saved prompt, or save this one">${agentIcons.template}<span>Templates</span></button>
-                        <button type="button" class="picker-button lead-toggle ${agentState.leadChoice ? 'on' : ''}" data-action="toggle-lead" aria-pressed="${agentState.leadChoice}" title="Lead a team: the agent splits the task among worker agents, each in its own worktree, and merges their work">${agentIcons.team}<span>Lead</span></button>
+                        <button type="button" class="picker-button pill-toggle" data-action="templates" aria-haspopup="menu" title="Start from a saved prompt, or save this one">${agentIcons.template}<span>Templates</span></button>
+                        <button type="button" class="picker-button pill-toggle ${agentState.leadChoice ? 'on' : ''}" data-action="toggle-lead" aria-pressed="${agentState.leadChoice}" title="Lead a team: the agent splits the task among worker agents, each in its own worktree, and merges their work">${agentIcons.team}<span>Lead</span></button>
                     </div>
                     <div class="composer-actions">
                         <span id="effort-slot">${effortPickerHtml(null)}</span>
@@ -1625,8 +1625,12 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'toggle-lead':
             agentState.leadChoice = !agentState.leadChoice;
-            document.querySelector('.lead-toggle')?.classList.toggle('on', agentState.leadChoice);
-            document.querySelector('.lead-toggle')?.setAttribute('aria-pressed', String(agentState.leadChoice));
+            {
+                // Templates looks the same, so find Lead by what it does.
+                const lead = document.querySelector('[data-action="toggle-lead"]');
+                lead?.classList.toggle('on', agentState.leadChoice);
+                lead?.setAttribute('aria-pressed', String(agentState.leadChoice));
+            }
             $('#lead-note')?.toggleAttribute('hidden', !agentState.leadChoice);
             break;
         case 'review':
