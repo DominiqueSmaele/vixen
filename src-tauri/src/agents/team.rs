@@ -161,6 +161,7 @@ impl AgentManager {
             checkpoints: Vec::new(),
             note: None,
             interrupted: false,
+            looking: false,
             budget_usd: None,
             pull_request_watch: super::pull_request::Watch::default(),
             closes: None,

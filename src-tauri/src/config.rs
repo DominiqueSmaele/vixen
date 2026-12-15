@@ -166,6 +166,10 @@ pub struct Preferences {
     pub claude_code_tools: String,
     /// Agents' commands run in a sandbox that keeps their writes inside the worktree.
     pub sandbox: bool,
+    /// A new agent reads the project in place, and gets its worktree the first time it
+    /// changes something, so a question costs no setup.
+    #[serde(default = "yes")]
+    pub worktree_when_needed: bool,
     /// How hard agents think: one of `EFFORTS`.
     pub effort: String,
     /// The web search service engine agents use: one of `WEB_SEARCH`.
@@ -199,6 +203,7 @@ impl Default for Preferences {
             permission_mode: "auto".into(),
             claude_code_tools: "own".into(),
             sandbox: true,
+            worktree_when_needed: true,
             effort: String::new(),
             web_search: String::new(),
             instructions: String::new(),
@@ -321,6 +326,7 @@ mod tests {
         assert_eq!(preferences.permission_mode, "auto");
         assert_eq!(preferences.claude_code_tools, "own");
         assert!(preferences.sandbox, "older settings get the sandbox");
+        assert!(preferences.worktree_when_needed, "and worktrees only when needed");
         assert_eq!(preferences.agent_budget, "", "and no spending limit");
         assert!(preferences.watch_pull_requests, "and pull requests watched");
         assert_eq!(preferences.sound, "Glass");

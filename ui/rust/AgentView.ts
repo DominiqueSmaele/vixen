@@ -88,6 +88,11 @@ note: string | null,
  */
 interrupted: boolean, 
 /**
+ * Only looking so far: it reads the project in place, from the empty folder its
+ * worktree will be in, and Vixen sets the worktree up the first time it changes something.
+ */
+looking: boolean, 
+/**
  * What it may spend in all, in US dollars; None is no limit.
  */
 budget_usd: number | null, 

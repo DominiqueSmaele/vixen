@@ -232,6 +232,11 @@ function agentsSectionHtml(view: SettingsView): string {
                 'Agents’ commands can only write inside their worktree, its git data, temporary folders and package caches, and can’t read your SSH, GPG or cloud keys. Applies to Vixen’s own tools; Claude Code’s own tools follow its rules.',
                 toggleHtml('sandbox', preferences.sandbox ?? true),
             ) +
+            rowHtml(
+                'Worktrees when needed',
+                'A new task reads your project as it is, and gets its own worktree, branch and setup the first time it changes a file or runs a command. Questions then cost no setup. Leads and their workers always start in a worktree.',
+                toggleHtml('worktree_when_needed', preferences.worktree_when_needed ?? true),
+            ) +
             rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents)) +
             rowHtml(
                 'Watch pull requests',

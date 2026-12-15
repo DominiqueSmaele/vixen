@@ -22,6 +22,11 @@ claude_code_tools: string,
  */
 sandbox: boolean, 
 /**
+ * A new agent reads the project in place, and gets its worktree the first time it
+ * changes something, so a question costs no setup.
+ */
+worktree_when_needed: boolean, 
+/**
  * How hard agents think: one of `EFFORTS`.
  */
 effort: string, 

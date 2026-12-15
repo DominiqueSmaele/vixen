@@ -361,6 +361,7 @@ function renderTerminalPanel(agent: AgentView, { focus = false }: { focus?: bool
     const panel = $('#terminal-panel');
     if (!panel) return;
     const folder = agent.worktree.split('/').pop() ?? agent.worktree;
+    const state = Agents.worktreeState(agent);
     panel.innerHTML = `
         <header class="terminal-head">
             ${agentIcons.terminal}<span class="terminal-title">Terminal</span>
@@ -368,9 +369,11 @@ function renderTerminalPanel(agent: AgentView, { focus = false }: { focus?: bool
             <button class="icon-button" data-action="toggle-terminal" title="Hide the terminal (⌘J). Its shell keeps running.">${agentIcons.cross}</button>
         </header>
         ${
-            agent.base_commit
+            state === 'ready'
                 ? '<div class="terminal-slot" id="terminal-slot"></div>'
-                : '<div class="terminal-waiting"><span class="spinner"></span> The terminal opens in the agent’s worktree once it’s ready.</div>'
+                : state === 'looking'
+                  ? '<div class="terminal-waiting">The agent only reads your project so far. The terminal opens in its own worktree once it changes something.</div>'
+                  : '<div class="terminal-waiting"><span class="spinner"></span> The terminal opens in the agent’s worktree once it’s ready.</div>'
         }`;
     const slot = $('#terminal-slot');
     if (slot) mountTerminal(agent.id, slot, { focus });
@@ -445,6 +448,11 @@ function sidePanelHtml(agent: AgentView): string {
             ${menuRowHtml('open-in', agentIcons.editor, 'Open in…', !ready)}
             <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
             <button class="panel-row" data-action="run-again" title="Start a new agent with this task's first message and choices, to change before it starts">${agentIcons.repeat}<span>Run again</span></button>
+            ${
+                Agents.worktreeState(agent) === 'looking'
+                    ? `<div class="panel-row static" title="The agent reads your project as it is. It gets its own worktree and branch the first time it changes something.">${agentIcons.branch}<span>No worktree yet</span></div>`
+                    : ''
+            }
         </div>
         ${appSectionHtml(agent, ready)}
         ${standingHtml(agent)}

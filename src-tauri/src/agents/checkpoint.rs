@@ -18,7 +18,8 @@ impl AgentManager {
     /// A snapshot of the agent's files as they are now; None when git can't take one, as
     /// a turn shouldn't wait on it.
     pub(super) fn snapshot(&self, id: &str) -> Option<String> {
-        let worktree = self.with_agent(id, |saved| saved.agent.worktree.clone()).ok()?;
+        // An agent that is only looking has no files of its own yet.
+        let worktree = self.with_agent(id, |saved| (!saved.agent.looking).then(|| saved.agent.worktree.clone())).ok()??;
         git::checkpoint(&worktree, id).ok()
     }
 

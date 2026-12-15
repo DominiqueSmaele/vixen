@@ -30,6 +30,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         permission_mode: preferences.permission_mode.clone(),
         vixen_tools: preferences.claude_code_tools == "vixen",
         sandbox: preferences.sandbox,
+        worktree_when_needed: preferences.worktree_when_needed,
         effort: (!preferences.effort.is_empty()).then(|| preferences.effort.clone()),
         instructions: preferences.instructions.clone(),
         max_agents: preferences.max_agents.parse().ok().filter(|limit| *limit > 0),

@@ -132,6 +132,12 @@ test('only lets finished agents with a worktree be merged', () => {
     expect(logic.canFinish(agent({ status: 'failed', base_commit: '' }))).toBe(false);
 });
 
+test('tells a worktree being set up from one an agent that only reads does not have yet', () => {
+    expect(logic.worktreeState(agent({ base_commit: 'abc' }))).toBe('ready');
+    expect(logic.worktreeState(agent({ base_commit: '' }))).toBe('preparing');
+    expect(logic.worktreeState(agent({ base_commit: '', looking: true }))).toBe('looking');
+});
+
 test('applies transcript entries by index without mutating', () => {
     const user: Entry = { kind: 'user', text: 'Fix it' };
     const reply: Entry = { kind: 'assistant', text: 'On it' };

@@ -89,6 +89,16 @@ pub struct VixenTools {
     pub read_only: bool,
     /// The model Task's research sessions run on; None is Claude Code's default.
     pub model: Option<String>,
+    /// The agent is only looking: the tools work in the project's own folder, and Vixen sets
+    /// up its worktree before the first call that changes something.
+    pub looking: bool,
+}
+
+impl VixenTools {
+    /// The same tools, in the agent's new worktree.
+    fn moved_to(&self, worktree: PathBuf) -> Self {
+        Self { toolbox: self.toolbox.moved_to(worktree), permission_mode: self.permission_mode.clone(), read_only: self.read_only, model: self.model.clone(), looking: false }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
@@ -200,6 +210,10 @@ pub struct Agent {
     /// Vixen closed during its last turn, which stopped part-way.
     #[serde(default)]
     pub interrupted: bool,
+    /// Only looking so far: it reads the project in place, from the empty folder its
+    /// worktree will be in, and Vixen sets the worktree up the first time it changes something.
+    #[serde(default)]
+    pub looking: bool,
     /// What it may spend in all, in US dollars; None is no limit.
     #[serde(default)]
     pub budget_usd: Option<f64>,
@@ -326,6 +340,9 @@ struct Running {
     stale: bool,
     /// A Claude Code agent running on Vixen's tools; None for one on its own tools, and for the engine.
     vixen: Option<Arc<VixenTools>>,
+    /// A Claude Code agent on its own tools that started while only looking: Claude Code asks
+    /// about everything, and Vixen answers by the agent's own permission mode, this one.
+    mode_by_vixen: Option<String>,
 }
 
 pub struct AgentManager {
@@ -344,6 +361,8 @@ pub struct AgentManager {
     dev: Mutex<HashMap<String, DevServer>>,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
+    /// One setup at a time per agent that is only looking, while its first changes come in.
+    setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Itself, for work it starts from places that only borrow it.
     this: Weak<AgentManager>,
@@ -362,6 +381,7 @@ pub struct ModelChoice {
 
 /// Settings that apply each time an agent starts.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(clippy::struct_excessive_bools, reason = "each is its own switch on the Settings page")]
 pub struct AgentOptions {
     /// None runs Claude Code's own default model.
     pub model: Option<String>,
@@ -383,6 +403,9 @@ pub struct AgentOptions {
     /// Agents' commands run in a sandbox that keeps their writes inside the worktree. Only
     /// for Vixen's own Bash: Claude Code's own tools have their own rules.
     pub sandbox: bool,
+    /// A new task on its own starts by only looking: it reads the project in place, and
+    /// Vixen sets up its worktree the first time it changes something.
+    pub worktree_when_needed: bool,
     /// What a new agent may spend, in US dollars; None is no limit.
     pub budget_usd: Option<f64>,
     /// Tell agents about failed checks and comments on their pull requests.
@@ -404,6 +427,7 @@ impl Default for AgentOptions {
             search: None,
             vixen_tools: false,
             sandbox: false,
+            worktree_when_needed: false,
             budget_usd: None,
             watch_pull_requests: false,
             linear: None,
@@ -510,6 +534,7 @@ impl AgentManager {
             usage: Mutex::new(usage),
             dev: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
+            setup_gates: Mutex::new(HashMap::new()),
             tools: OnceLock::new(),
         })
     }
@@ -737,6 +762,7 @@ impl AgentManager {
             checkpoints: Vec::new(),
             note: None,
             interrupted: false,
+            looking: false,
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: pull_request::Watch::default(),
             closes: None,
@@ -765,6 +791,18 @@ impl AgentManager {
         tauri::async_runtime::spawn(async move {
             // A task from an issue gets the issue, and its name.
             let (prompt, ticket) = manager.read_ticket(&id, prompt).await;
+            if manager.can_wait_for_worktree(&id) {
+                match ticket {
+                    Some(title) => manager.retitle(&id, title),
+                    None => manager.name_later(&id, &prompt),
+                }
+                if let Err(error) = manager.start_looking(&id, &project) {
+                    manager.fail(&id, error);
+                    return;
+                }
+                manager.start_launched(&id, prompt);
+                return;
+            }
             if let Some(title) = ticket {
                 manager.rename_before_setup(&id, &project, &title);
             } else {
@@ -794,6 +832,40 @@ impl AgentManager {
         if let Ok(Ok(Some(title))) = tokio::time::timeout(NAMING_WAIT, name).await {
             self.rename_before_setup(id, project, &title);
         }
+    }
+
+    /// Whether a new agent starts by only looking: a task on its own, when the user wants
+    /// worktrees only when needed. A lead's work, and its workers', start in worktrees.
+    fn can_wait_for_worktree(&self, id: &str) -> bool {
+        self.options.lock().unwrap().worktree_when_needed && self.with_agent(id, |saved| saved.agent.role == Role::Solo).unwrap_or(false)
+    }
+
+    /// Name the task when the naming model answers. Its branch takes the name when its
+    /// worktree is set up.
+    fn name_later(self: &Arc<Self>, id: &str, prompt: &str) {
+        let (manager, id, prompt) = (self.clone(), id.to_string(), prompt.to_string());
+        tauri::async_runtime::spawn(async move {
+            if let Ok(Some(title)) = tokio::time::timeout(NAMING_LIMIT, manager.name_task(&id, &prompt)).await {
+                manager.retitle(&id, title);
+            }
+        });
+    }
+
+    /// Start an agent by only looking: in the empty folder its worktree will be in, which
+    /// Claude Code keeps its conversation by, reading the project in place.
+    fn start_looking(&self, id: &str, project: &Project) -> Result<(), String> {
+        let worktree = self.worktree_of(id)?;
+        std::fs::create_dir_all(&worktree).map_err(|e| format!("Couldn't make the folder for the agent's worktree, {}: {e}", worktree.display()))?;
+        let index = self.update(id, |saved| {
+            saved.agent.looking = true;
+            saved.agent.status = AgentStatus::Working;
+            saved.transcript.push(Entry::Notice {
+                text: format!("Reading {} as it is for now. The agent gets its own worktree and branch the first time it changes something.", project.name),
+                is_error: false,
+            })
+        })?;
+        self.emit_entry(id, index);
+        Ok(())
     }
 
     /// For a task that links to an issue: the first message with the issue added, and the
@@ -1332,6 +1404,7 @@ impl AgentManager {
             AgentStatus::Queued => Err("This task hasn't started yet.".into()),
             AgentStatus::Preparing => Err("The agent is still being set up.".into()),
             AgentStatus::Working | AgentStatus::NeedsYou => Err("The agent is still working. Wait for it to finish, or stop it first.".into()),
+            _ if agent.looking => Err("This task hasn't changed anything, so there's nothing to merge.".into()),
             _ if agent.base_commit.is_empty() => Err("This agent has no worktree to merge.".into()),
             _ => Ok((agent.clone(), self.project(&agent.project_id)?)),
         }
@@ -1436,7 +1509,12 @@ impl AgentManager {
         }
 
         self.run_setup_scripts(id, &worktree, &project.settings).await?;
-        self.update(id, |saved| saved.agent.status = AgentStatus::Working)?;
+        // An agent that was only looking is set up in the middle of its turn, and keeps its status.
+        self.update(id, |saved| {
+            if saved.agent.status == AgentStatus::Preparing {
+                saved.agent.status = AgentStatus::Working;
+            }
+        })?;
         Ok(())
     }
 
@@ -1551,7 +1629,16 @@ impl AgentManager {
         };
         let permission_mode = own_mode.unwrap_or_else(|| options.permission_mode.clone());
         let tools = self.tools.get().cloned();
-        let mut instructions = system_prompt(&worktree, &branch, &base, &options.instructions);
+        // An agent that is only looking reads the project in place, from the empty folder its
+        // worktree will be in; Claude Code keeps its conversation by that folder.
+        let looking = agent_now.looking;
+        let project = self.project(&agent_now.project_id)?;
+        let root = if looking { project.path.clone() } else { worktree.clone() };
+        if looking {
+            std::fs::create_dir_all(&worktree).map_err(|e| format!("Couldn't make the folder for the agent's worktree, {}: {e}", worktree.display()))?;
+        }
+        let mut instructions =
+            if looking { looking_prompt(&project.path, &worktree, &base, &options.instructions) } else { system_prompt(&worktree, &branch, &base, &options.instructions) };
         instructions.push_str(&environment_prompt(&env));
         instructions.push_str(&self.team_prompt(&agent_now));
         if let Some(tools) = &tools {
@@ -1561,10 +1648,11 @@ impl AgentManager {
         // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
         let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
             Arc::new(VixenTools {
-                toolbox: Toolbox::new(worktree.clone(), launch.env.clone(), options.search.clone()).sandboxed(options.sandbox),
+                toolbox: Toolbox::new(root.clone(), launch.env.clone(), options.search.clone()).sandboxed(options.sandbox),
                 permission_mode: permission_mode.clone(),
                 read_only: role == Role::Reviewer,
                 model: model.clone(),
+                looking,
             })
         });
         if vixen.is_some() {
@@ -1578,7 +1666,7 @@ impl AgentManager {
                 effort,
                 permission_mode: permission_mode.clone(),
                 instructions,
-                root: worktree,
+                root,
                 env: launch.env.clone(),
                 search: options.search.clone(),
                 history_file: self.history_file(id),
@@ -1587,14 +1675,18 @@ impl AgentManager {
                 sandbox: options.sandbox,
                 rules: self.rules_source(id),
                 budget_left: self.budget_source(id),
+                set_up: looking.then(|| self.set_up_source(id)),
             };
             self.start_engine(id, setup);
             return Ok(());
         }
 
         let mut command = Command::new(&launch.claude);
-        // On Vixen's tools, Claude Code asks Vixen about every call and Vixen applies the agent's mode.
-        let claude_mode = if vixen.is_some() { "default" } else { permission_mode.as_str() };
+        // On Vixen's tools, Claude Code asks Vixen about every call and Vixen applies the agent's
+        // mode. So it does on Claude Code's own tools while the agent is only looking, so that
+        // Vixen hears of its first change.
+        let mode_by_vixen = (looking && vixen.is_none()).then(|| permission_mode.clone());
+        let claude_mode = if vixen.is_some() || mode_by_vixen.is_some() { "default" } else { permission_mode.as_str() };
         command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]).args([
             "--permission-mode",
             claude_mode,
@@ -1614,9 +1706,9 @@ impl AgentManager {
             command.args(["--max-budget-usd", &format!("{:.2}", left.max(0.01))]);
         }
         // On its own tools, Claude Code applies the project's rules itself, as well as Vixen
-        // applying them to what it asks about.
+        // applying them to what it asks about. While the agent is only looking, it asks first.
         let rules = if vixen.is_none() { self.rules_for(id).map(|(rules, _)| rules).unwrap_or_default() } else { Rules::default() };
-        let mut allowed_tools = Rules::for_claude_code(&rules.allow);
+        let mut allowed_tools = if mode_by_vixen.is_some() { Vec::new() } else { Rules::for_claude_code(&rules.allow) };
         let mut denied_tools = Rules::for_claude_code(&rules.deny);
         if let Some((config, allowed)) = tools.as_ref().and_then(|tools| tools.claude_code(id, &permission_mode)) {
             if vixen.is_some() {
@@ -1685,7 +1777,7 @@ impl AgentManager {
         });
 
         let token = new_token();
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen });
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen, mode_by_vixen });
 
         let manager = self.clone();
         let id = id.to_string();
@@ -1715,7 +1807,7 @@ impl AgentManager {
         let emit: engine::Emit = Arc::new(move |event| manager.handle_event(&agent, event));
         let task = tauri::async_runtime::spawn(engine::run(setup, inbox, emit));
         let abort = Some(task.inner().abort_handle());
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None });
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None, mode_by_vixen: None });
 
         // Watch the task, so a crash marks the agent failed instead of leaving it "working".
         let manager = self.clone();
@@ -1735,6 +1827,9 @@ impl AgentManager {
             let ruling = self.rules_for(id).and_then(|(rules, worktree)| rules.decide(tool_name, input, &worktree));
             if let Some(Ruling::Deny(rule)) = ruling {
                 self.write(id, Input::Refuse { request_id: request_id.clone(), message: Rules::refusal(&rule) });
+                return;
+            }
+            if self.answer_while_looking(id, request_id, tool_name, input) {
                 return;
             }
             if ruling == Some(Ruling::Allow) || self.decide_for_vixen_tools(id, tool_name, input) == Some(Decision::Allow) {
@@ -1847,10 +1942,134 @@ impl AgentManager {
         Some(tools.decide(id, &vixen.permission_mode, tool_name, input))
     }
 
-    /// The rules of an agent's project, as they are now, and its worktree.
+    /// The rules of an agent's project, as they are now, and the folder it works in.
     pub fn rules_for(&self, id: &str) -> Option<(Rules, PathBuf)> {
-        let (project_id, worktree) = self.agents.lock().unwrap().get(id).map(|saved| (saved.agent.project_id.clone(), saved.agent.worktree.clone()))?;
-        Some((self.project(&project_id).ok()?.settings.rules, worktree))
+        let (project_id, worktree, looking) =
+            self.agents.lock().unwrap().get(id).map(|saved| (saved.agent.project_id.clone(), saved.agent.worktree.clone(), saved.agent.looking))?;
+        let project = self.project(&project_id).ok()?;
+        Some((project.settings.rules, if looking { project.path } else { worktree }))
+    }
+
+    /// The folder an agent works in: the project's own while it is only looking, then its worktree.
+    fn workplace(&self, id: &str) -> Result<PathBuf, String> {
+        self.rules_for(id).map(|(_, folder)| folder).ok_or_else(|| "That agent no longer exists.".to_string())
+    }
+
+    /// Answer what Claude Code asks about an agent that is only looking, or that started so
+    /// on Claude Code's own tools. True if answered; false leaves it to the usual answers.
+    fn answer_while_looking(&self, id: &str, request_id: &str, tool_name: &str, input: &Value) -> bool {
+        let Ok((looking, worktree, project_id)) = self.with_agent(id, |saved| (saved.agent.looking, saved.agent.worktree.clone(), saved.agent.project_id.clone())) else {
+            return false;
+        };
+        if looking && engine::tools::needs_worktree(tool_name, input) {
+            // Nothing runs yet: Vixen sets up the worktree, and the agent does it again there.
+            if let Some(manager) = self.this.upgrade() {
+                let (id, request_id) = (id.to_string(), request_id.to_string());
+                tauri::async_runtime::spawn(async move {
+                    let message = manager.set_up_now(&id).await.unwrap_or_else(|error| format!("Vixen couldn't set up this task's worktree, so nothing ran. {error}"));
+                    manager.write(&id, Input::Refuse { request_id, message });
+                });
+            }
+            return true;
+        }
+        if looking && engine::tools::changes_things(tool_name) {
+            // A command that only reads: it may look around the project.
+            self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
+            return true;
+        }
+        let Some(mode) = self.running.lock().unwrap().get(id).and_then(|process| process.mode_by_vixen.clone()) else {
+            return false;
+        };
+        let Ok(project) = self.project(&project_id) else { return false };
+        let paths = paths_in(input);
+        if engine::tools::changes_things(tool_name) && tool_name != "Bash" && !paths.iter().all(|path| inside(path, &[&worktree])) {
+            let message = format!("That's outside this task's worktree. Change files only inside {}; {} is the user's own checkout.", worktree.display(), project.path.display());
+            self.write(id, Input::Refuse { request_id: request_id.to_string(), message });
+            return true;
+        }
+        // Outside the project and the worktree, the user decides.
+        if paths.iter().all(|path| inside(path, &[&worktree, &project.path])) && engine::tools::decide(&mode, tool_name, input) == Decision::Allow {
+            self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
+            return true;
+        }
+        false
+    }
+
+    /// Set up the worktree of an agent that was only looking, and say so for the agent. It
+    /// carries on to the end even if the caller stops waiting.
+    pub async fn set_up_now(self: &Arc<Self>, id: &str) -> Result<String, String> {
+        let (manager, id) = (self.clone(), id.to_string());
+        tauri::async_runtime::spawn(async move { manager.set_up_looking(&id).await }).await.map_err(|e| e.to_string())?
+    }
+
+    fn set_up_source(&self, id: &str) -> engine::SetUp {
+        let (manager, id) = (self.this.clone(), id.to_string());
+        Arc::new(move || {
+            let (manager, id) = (manager.clone(), id.clone());
+            Box::pin(async move {
+                let manager = manager.upgrade().ok_or("Vixen is closing.")?;
+                let note = manager.set_up_now(&id).await?;
+                Ok((manager.worktree_of(&id)?, note))
+            })
+        })
+    }
+
+    async fn set_up_looking(self: &Arc<Self>, id: &str) -> Result<String, String> {
+        // Calls that change things can come at once; the first sets up, the others wait for it.
+        let gate = self.setup_gates.lock().unwrap().entry(id.to_string()).or_default().clone();
+        let _turn = gate.lock().await;
+        let (looking, project_id, title, branch, worktree) = self
+            .with_agent(id, |saved| (saved.agent.looking, saved.agent.project_id.clone(), saved.agent.title.clone(), saved.agent.branch.clone(), saved.agent.worktree.clone()))?;
+        let project = self.project(&project_id)?;
+        if looking {
+            // A try that Vixen closed during left a worktree half made: it goes.
+            if worktree.join(".git").exists() {
+                git::remove_worktree(&project.path, &worktree, &branch)?;
+                std::fs::create_dir_all(&worktree).map_err(|e| e.to_string())?;
+            }
+            // The branch takes the name the task has now.
+            let slug = git::slugify(&title);
+            if !slug.is_empty() {
+                let branch = self.free_branch_name(&project, &slug, id);
+                self.update(id, |saved| saved.agent.branch = branch)?;
+            }
+            let aside = setup::clear_folder(&worktree)?;
+            let prepared = self.prepare(id, &project).await;
+            if let Some(aside) = aside {
+                setup::put_back(&aside, &worktree);
+            }
+            prepared?;
+            let entry = self.update(id, |saved| {
+                saved.agent.looking = false;
+                saved.transcript.entries.iter().rposition(|entry| matches!(entry, Entry::User { .. }))
+            })?;
+            if let Some(entry) = entry {
+                self.keep_checkpoint(id, entry, self.snapshot(id));
+            }
+            let worktree = self.worktree_of(id)?;
+            if let Some(process) = self.running.lock().unwrap().get_mut(id) {
+                if let Some(vixen) = &process.vixen {
+                    process.vixen = Some(Arc::new(vixen.moved_to(worktree)));
+                }
+                // Its next message starts it again, told about its worktree and app.
+                process.stale = true;
+            }
+            self.emit_agent(id);
+        }
+        self.with_agent(id, |saved| set_up_note(&saved.agent.worktree, &saved.agent.branch, &saved.agent.base_branch, &project.path))
+    }
+
+    /// An unused branch name for the agent `id`, which may keep its own.
+    fn free_branch_name(&self, project: &Project, slug: &str, id: &str) -> String {
+        let (own, taken): (String, Vec<String>) = {
+            let agents = self.agents.lock().unwrap();
+            let own = agents.get(id).map(|saved| saved.agent.branch.clone()).unwrap_or_default();
+            (own, agents.values().filter(|saved| saved.agent.id != id).map(|saved| saved.agent.branch.clone()).collect())
+        };
+        (1..=u32::MAX)
+            .map(|n| if n == 1 { format!("{BRANCH_PREFIX}{slug}") } else { format!("{BRANCH_PREFIX}{slug}-{n}") })
+            .find(|branch| *branch == own || (!taken.contains(branch) && git::run(&project.path, &["rev-parse", "--verify", "--quiet", branch]).is_err()))
+            .expect("an unused branch name")
     }
 
     /// Why the project's rules refuse this call by the agent; None if they don't.
@@ -1894,7 +2113,7 @@ impl AgentManager {
     /// costs is added to the agent's.
     pub async fn research(&self, id: &str, mcp_config: &str, allowed: &[String], model: Option<&str>, prompt: &str) -> Result<String, String> {
         let launch = self.launch.get().cloned().ok_or("Claude Code isn't ready yet. Try again in a moment.")?;
-        let worktree = self.worktree_of(id)?;
+        let worktree = self.workplace(id)?;
         let system = format!("{}\n\nThe project root is {}. Today is {}.", engine::TASK_SYSTEM, worktree.display(), crate::clock::today());
         let mut command = Command::new(&launch.claude);
         command.args(["-p", "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--tools", "", "--strict-mcp-config", "--mcp-config", mcp_config]);
@@ -2044,7 +2263,7 @@ impl AgentManager {
 /// Told to Claude Code agents on Vixen's tools, whose tool names differ from Claude Code's own.
 const VIXEN_TOOLS_PROMPT: &str = "\n\nYour tools for files, search, the web and commands are Vixen's, in the `vixen` MCP server: \
 Read, Write, Edit, Glob, Grep, WebFetch, Bash and Task work like Claude Code's tools of the same names. \
-Paths are relative to the worktree, and the file tools can't reach outside it.";
+Paths are relative to the folder you work in, and the file tools can't reach outside it.";
 
 fn check_permission_mode(mode: Option<&str>) -> Result<(), String> {
     match mode {
@@ -2077,6 +2296,51 @@ fn system_prompt(worktree: &Path, branch: &str, base: &str, instructions: &str) 
         prompt.push_str(instructions.trim());
     }
     prompt
+}
+
+/// For an agent that is only looking, in place of `system_prompt`.
+fn looking_prompt(project: &Path, folder: &Path, base: &str, instructions: &str) -> String {
+    let mut prompt = format!(
+        "You are running inside Vixen. For now you only look. Your working directory, {folder}, is empty: \
+         the project is the user's own checkout at {project}. Read it there, with absolute paths, and answer from it. \
+         When the task needs changes, make them: the first time you write or edit a file, or run a command that does more \
+         than read, Vixen turns {folder} into your own git worktree, on a new branch from `{base}`, and asks you to do it \
+         again there. From then on, change files and run commands only in your worktree. \
+         The user reviews your diff in Vixen, which then commits, merges into `{base}` and pushes. \
+         Don't switch branches, merge into `{base}` or push yourself unless the user explicitly asks.",
+        project = project.display(),
+        folder = folder.display()
+    );
+    if !instructions.trim().is_empty() {
+        prompt.push_str("\n\nThe user's own instructions for every task:\n");
+        prompt.push_str(instructions.trim());
+    }
+    prompt
+}
+
+/// What an agent that was only looking hears when its worktree is set up.
+fn set_up_note(worktree: &Path, branch: &str, base: &str, project: &Path) -> String {
+    format!(
+        "Vixen has now set up this task's own git worktree at {}, on branch `{branch}` from `{base}`. Nothing ran yet: do it again there. \
+         From now on, change files and run commands only inside {}; {} is the user's own checkout and stays as it is.",
+        worktree.display(),
+        worktree.display(),
+        project.display()
+    )
+}
+
+/// The paths a tool call names: Claude Code's and Vixen's file tools use these keys.
+fn paths_in(input: &Value) -> Vec<&str> {
+    ["file_path", "notebook_path", "path"].iter().filter_map(|key| input[*key].as_str()).collect()
+}
+
+/// Whether `path` is inside one of `folders`. A relative path is, unless it climbs out.
+fn inside(path: &str, folders: &[&Path]) -> bool {
+    let path = Path::new(path);
+    if path.components().any(|part| part == std::path::Component::ParentDir) {
+        return false;
+    }
+    path.is_relative() || folders.iter().any(|folder| path.starts_with(folder) || std::fs::canonicalize(folder).is_ok_and(|real| path.starts_with(real)))
 }
 
 /// What the agent should know about its app's corner: where it runs, its database, its mail.

@@ -165,7 +165,14 @@ pub struct Setup {
     pub rules: rules::Source,
     /// What the agent may still spend before this turn; None is no limit.
     pub budget_left: Budget,
+    /// For an agent that is only looking, in the project's own folder: sets up its worktree
+    /// before the first call that changes something. Answers with the worktree, and what to
+    /// tell the agent.
+    pub set_up: Option<SetUp>,
 }
+
+/// Sets up an agent's worktree: where it is and what to tell the agent, or why it failed.
+pub type SetUp = Arc<dyn Fn() -> tools::BoxFuture<'static, Result<(PathBuf, String), String>> + Send + Sync>;
 
 /// What an agent may still spend, in US dollars, read each time; None is no limit.
 pub type Budget = Arc<dyn Fn() -> Option<f64> + Send + Sync>;
@@ -722,6 +729,20 @@ impl Engine {
         if self.setup.read_only && matches!(call.name.as_str(), "Write" | "Edit") {
             return Some(tools::fail("This agent reviews only: it can't change files. Describe the change in your review instead."));
         }
+        if let Some(set_up) = self.setup.set_up.clone()
+            && tools::needs_worktree(&call.name, &call.input)
+        {
+            // Nothing runs yet: the agent does it again, in its new worktree.
+            return Some(match until_interrupted(set_up(), inbox, queued).await? {
+                Ok((root, note)) => {
+                    self.toolbox = self.toolbox.moved_to(root.clone());
+                    self.setup.root = root;
+                    self.setup.set_up = None;
+                    tools::fail(note)
+                }
+                Err(error) => tools::fail(error),
+            });
+        }
         if call.name == "Task" {
             let (outcome, tokens, cost) = until_interrupted(self.subtask(call), inbox, queued).await?;
             self.spent += tokens;
@@ -732,8 +753,10 @@ impl Engine {
         if let Some(rules::Ruling::Deny(rule)) = &ruling {
             return Some(tools::fail(rules::Rules::refusal(rule)));
         }
+        // While it only looks, a command that only reads looks around the project.
+        let only_reads = self.setup.set_up.is_some() && tools::changes_things(&call.name);
         let decision = match &self.toolbox.extras {
-            _ if ruling == Some(rules::Ruling::Allow) => Some(Decision::Allow),
+            _ if ruling == Some(rules::Ruling::Allow) || only_reads => Some(Decision::Allow),
             Some(extras) => extras.decide(&self.setup.permission_mode, &call.name, &call.input),
             None => None,
         };

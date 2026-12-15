@@ -60,6 +60,13 @@ impl Toolbox {
         self
     }
 
+    /// The same tools, working in `root` instead: for an agent that was only looking at the
+    /// project and now has its own worktree.
+    pub fn moved_to(&self, root: PathBuf) -> Self {
+        let sandbox = self.sandbox.as_ref().map(|_| super::sandbox::Sandbox::for_worktree(&root, &self.env));
+        Self { root, env: self.env.clone(), search: self.search.clone(), web: self.web.clone(), extras: self.extras.clone(), sandbox }
+    }
+
     pub fn with_extras(mut self, extras: Option<Arc<dyn Extras>>) -> Self {
         self.extras = extras;
         self
@@ -235,10 +242,64 @@ pub enum Decision {
 pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
     match name {
         "Read" | "Glob" | "Grep" | "Task" => Decision::Allow,
-        "WebFetch" | "WebSearch" | "Write" | "Edit" if mode != "default" => Decision::Allow,
+        "WebFetch" | "WebSearch" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if mode != "default" => Decision::Allow,
         "Bash" if mode == "auto" && !is_risky(input["command"].as_str().unwrap_or_default()) => Decision::Allow,
         _ => Decision::Ask,
     }
+}
+
+/// Whether a call changes files or runs something: Vixen's tools or Claude Code's own, by name.
+pub fn changes_things(name: &str) -> bool {
+    matches!(name.strip_prefix("mcp__vixen__").unwrap_or(name), "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash")
+}
+
+/// Whether an agent that is only looking needs its worktree for this call: a change, or a
+/// command that doesn't plainly only read.
+pub fn needs_worktree(name: &str, input: &Value) -> bool {
+    let bash = name.strip_prefix("mcp__vixen__").unwrap_or(name) == "Bash";
+    changes_things(name) && !(bash && only_looks(input["command"].as_str().unwrap_or_default()))
+}
+
+/// Whether a command plainly only reads: each part a program that only shows things, with
+/// nothing written to a file, run inside it, or swapped in. Anything else counts as a change.
+pub fn only_looks(command: &str) -> bool {
+    const PROGRAMS: &[&str] =
+        &["ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "stat", "pwd", "echo", "which", "du", "cut", "diff", "basename", "dirname", "realpath", "find"];
+    const GIT: &[&str] = &["log", "show", "status", "diff", "ls-files", "rev-parse", "blame", "grep", "shortlog", "describe"];
+    // Writing to files, substituting commands, running others, or setting variables.
+    const NEVER: &[&str] = &[">", "$(", "`", "<(", "-ok", "-delete", "-fprint", "-fls", "--output", "--pre", "=", "\n", "\r"];
+    // Throwing output away is fine, and so is the end of find's -exec.
+    let command =
+        ["2>/dev/null", "2> /dev/null", "&>/dev/null", ">/dev/null", "> /dev/null", "2>&1", "\\;"].iter().fold(command.to_string(), |command, quiet| command.replace(quiet, " "));
+    if command.trim().is_empty() || NEVER.iter().any(|sign| command.contains(sign)) || is_risky(&command) {
+        return false;
+    }
+    command.split(['|', ';', '&']).map(str::trim).filter(|part| !part.is_empty()).all(|part| {
+        let mut words = part.split_whitespace();
+        match words.next() {
+            Some("git") => {
+                // The first word that isn't an option, or the folder -C names, is the subcommand.
+                let mut sub = None;
+                while let Some(word) = words.next() {
+                    if word == "-C" {
+                        words.next();
+                    } else if !word.starts_with('-') {
+                        sub = Some(word);
+                        break;
+                    }
+                }
+                sub.is_some_and(|sub| GIT.contains(&sub))
+            }
+            // find may run another program on what it finds, if that one only reads too.
+            Some("find") => {
+                let words: Vec<&str> = words.collect();
+                let runs_readers = words.windows(2).all(|pair| !matches!(pair[0], "-exec" | "-execdir") || (pair[1] != "find" && PROGRAMS.contains(&pair[1])));
+                runs_readers && !matches!(words.last(), Some(&("-exec" | "-execdir")))
+            }
+            Some(program) => PROGRAMS.contains(&program),
+            None => false,
+        }
+    })
 }
 
 /// Commands that delete, rewrite history, reach out or escalate: auto mode asks first.
@@ -963,6 +1024,49 @@ mod tests {
         assert!(file.is_error);
         let search = run("WebSearch", &json!({"query": "x"}), &tools(&root)).await;
         assert!(search.is_error && search.output.contains("isn't set up"));
+    }
+
+    #[test]
+    fn only_commands_that_plainly_read_count_as_looking() {
+        for looking in [
+            "ls -la /work/shop",
+            "cat greet.py 2>/dev/null || find . -name greet.py | head",
+            "git log --oneline -5",
+            "git -C /work/shop status",
+            "rg -n shout src | wc -l",
+            r"find /work/shop -name greet.py -not -path '*/.git/*' -exec cat {} \;",
+            "find . -name '*.py' -exec grep -n def {} +",
+        ] {
+            assert!(only_looks(looking), "{looking}");
+        }
+        for changing in [
+            "",
+            "npm install",
+            "echo hi > notes.txt",
+            "cat a >> b",
+            "find . -name '*.tmp' -delete",
+            "find . -exec rm {} ;",
+            r"find . -exec rm {} \;",
+            "find . -execdir sh -c 'rm x' {} +",
+            "find . -exec find . -delete",
+            "find . -exec",
+            "ls $(touch x)",
+            "ls `touch x`",
+            "git checkout main",
+            "git branch -D old",
+            "git -c core.editor=vim commit",
+            "FOO=1 ls",
+            "ls && make",
+            "cat ~/.ssh/id_rsa",
+            "ls\nrm -rf src",
+            "sort -o out.txt in.txt",
+            "rg --pre ./run.sh x",
+        ] {
+            assert!(!only_looks(changing), "{changing}");
+        }
+        assert!(!needs_worktree("Bash", &json!({ "command": "ls" })));
+        assert!(needs_worktree("mcp__vixen__Bash", &json!({ "command": "make" })));
+        assert!(needs_worktree("Write", &json!({})) && !needs_worktree("Read", &json!({})));
     }
 
     #[test]

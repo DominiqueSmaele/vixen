@@ -219,6 +219,15 @@ function diffTotals(files: FileDiff[]): { files: number; additions: number; dele
     });
 }
 
+/**
+ * Where an agent's worktree stands: set up, still being set up, or not there yet because
+ * the agent only reads the project until it changes something.
+ */
+function worktreeState(agent: Pick<AgentView, 'base_commit' | 'looking'>): 'ready' | 'preparing' | 'looking' {
+    if (agent.base_commit) return 'ready';
+    return agent.looking ? 'looking' : 'preparing';
+}
+
 /** Agents can merge once they've stopped working and have a worktree. */
 function canFinish(agent: AgentView): boolean {
     return ['idle', 'failed'].includes(agent.status) && !!agent.base_commit;
@@ -533,6 +542,7 @@ export {
     groupAgents,
     diffTotals,
     canFinish,
+    worktreeState,
     applyEntry,
     upsertById,
     describeInput,

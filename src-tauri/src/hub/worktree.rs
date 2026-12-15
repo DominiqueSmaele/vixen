@@ -41,6 +41,14 @@ pub async fn call(hub: &Hub, agent: &str, vixen: &VixenTools, name: &str, input:
     if name == "Task" {
         return research(hub, agent, vixen, input).await;
     }
+    // Vixen sets the worktree up when it's asked about the first change; this covers a change
+    // that wasn't asked about.
+    if vixen.looking && engine_tools::needs_worktree(name, input) {
+        let Some(agents) = hub.agents() else {
+            return fail("Vixen's agents aren't available.");
+        };
+        return fail(agents.set_up_now(agent).await.unwrap_or_else(|error| format!("Vixen couldn't set up this task's worktree, so nothing ran. {error}")));
+    }
     engine_tools::run(name, input, &vixen.toolbox).await
 }
 

@@ -35,6 +35,15 @@ while IFS= read -r line; do
         *'"allow"'*) answer=allowed ;;
         *) answer=denied ;;
       esac
+      # Refused the first time, a change is tried again, the way Claude does when told to.
+      if [ "$changing" = 1 ] && [ "$answer" = denied ]; then
+        changing=2
+        echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"denied","is_error":true}]},"parent_tool_use_id":null}'
+        echo '{"type":"control_request","request_id":"req-2","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"'"$PWD"'/made.txt","content":"made"}}}'
+        continue
+      fi
+      if [ -n "$changing" ] && [ "$answer" = allowed ]; then echo made > made.txt; fi
+      changing=
       echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"'$answer'"}]},"parent_tool_use_id":null}'
       echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
       ;;
@@ -44,6 +53,19 @@ while IFS= read -r line; do
     *please-ask*)
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"touch x"}}]},"parent_tool_use_id":null}'
       echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch x"}}}'
+      ;;
+    *please-change*)
+      changing=1
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"'"$PWD"'/made.txt","content":"made"}}}'
+      ;;
+    *please-look*)
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"README.md"}}}'
+      ;;
+    *please-list*)
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls -la /tmp 2>/dev/null | head"}}}'
+      ;;
+    *please-peek*)
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"/etc/hosts"}}}'
       ;;
     *please-write*)
       echo made > made.txt
@@ -1030,6 +1052,115 @@ async fn waits_for_permission_and_continues_after_allowing() {
     assert!(fixture.manager.answer_permission(&id, "req-1", true).is_err(), "can't answer twice");
 }
 
+#[test]
+fn only_paths_within_the_folders_count_as_inside() {
+    let project = Path::new("/work/shop");
+    assert!(inside("/work/shop/src/main.rs", &[project]));
+    assert!(inside("src/main.rs", &[project]), "relative to where it works");
+    assert!(!inside("/work/shopping/list.txt", &[project]));
+    assert!(!inside("/work/shop/../secrets.txt", &[project]));
+    assert!(!inside("../secrets.txt", &[project]));
+    assert!(!inside("/etc/hosts", &[project]));
+}
+
+/// A fixture whose new agents wait for their worktree until they change something.
+fn looking_fixture(name: &str, permission_mode: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    fixture.manager.set_options(AgentOptions { worktree_when_needed: true, permission_mode: permission_mode.into(), ..AgentOptions::default() });
+    fixture
+}
+
+fn branches(fixture: &Fixture) -> String {
+    git::run(&fixture.test.repo, &["branch", "--list", "vixen/*"]).unwrap()
+}
+
+#[tokio::test]
+async fn an_agent_that_only_answers_gets_no_worktree_or_branch() {
+    let fixture = looking_fixture("looking", "auto");
+    let id = fixture.manager.create(&fixture.project.id, "Hello there").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(view.agent.looking && view.agent.base_commit.is_empty(), "{:?}", view.agent);
+    assert_eq!(std::fs::read_dir(&view.agent.worktree).unwrap().count(), 0, "Claude Code runs in the empty folder its worktree will be in");
+    assert_eq!(branches(&fixture), "", "no branch yet");
+    assert!(fixture.log().contains("--permission-mode default"), "so Vixen hears of its first change: {}", fixture.log());
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("gets its own worktree and branch the first time it changes something"));
+    assert!(fixture.manager.merge(&id, "Nothing").await.unwrap_err().contains("hasn't changed anything"));
+
+    fixture.manager.discard(&id).await.unwrap();
+    assert!(!view.agent.worktree.exists(), "discarding takes the empty folder away");
+}
+
+#[tokio::test]
+async fn the_first_change_sets_up_the_worktree_and_the_agent_makes_it_there() {
+    let fixture = looking_fixture("first-change", "acceptEdits");
+    let id = fixture.manager.create(&fixture.project.id, "please-change a file").unwrap().agent.id;
+    fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().any(|entry| matches!(entry, Entry::TurnEnded { .. }))).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(!view.agent.looking && !view.agent.base_commit.is_empty(), "{:?}", view.agent);
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("made.txt")).unwrap().trim(), "made");
+    assert!(!fixture.test.repo.join("made.txt").exists(), "the user's checkout stays as it was");
+    assert_eq!(git::current_branch(&view.agent.worktree).unwrap(), view.agent.branch);
+    assert!(branches(&fixture).contains(&view.agent.branch));
+
+    // Told where its worktree is, it asked again; the agent's own mode then let it write.
+    let answers = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    let answers: Vec<&str> = answers.lines().filter(|line| line.contains("control_response")).collect();
+    assert!(answers[0].contains("deny") && answers[0].contains("own git worktree") && answers[0].contains(&view.agent.branch), "{answers:?}");
+    assert!(answers[1].contains("allow"), "{answers:?}");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Working on branch"));
+    let files = fixture.manager.diff(&id).await.unwrap();
+    assert!(files.iter().any(|file| file.path == "made.txt"), "{files:?}");
+
+    // Its next message starts Claude Code again in the same folder, on its own mode.
+    fixture.manager.send(&id, "Thanks").unwrap();
+    fixture.wait_until(|| fixture.log().contains("--permission-mode acceptEdits")).await;
+    assert!(fixture.log().contains("--resume sess-1"), "{}", fixture.log());
+}
+
+#[tokio::test]
+async fn while_only_looking_it_reads_the_project_but_the_user_decides_about_other_files() {
+    let fixture = looking_fixture("peek", "auto");
+    let id = fixture.manager.create(&fixture.project.id, "please-look at the readme").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let answers = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert!(answers.lines().any(|line| line.contains("control_response") && line.contains("allow")), "{answers}");
+
+    // A command that only reads runs where it is, without a worktree.
+    fixture.manager.send(&id, "please-list the files").unwrap();
+    fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count() == 2).await;
+    let answers = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert_eq!(answers.lines().filter(|line| line.contains("control_response") && line.contains("allow")).count(), 2, "{answers}");
+
+    fixture.manager.send(&id, "please-peek at the hosts file").unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    assert!(view.agent.looking, "reading sets nothing up");
+    assert_eq!(branches(&fixture), "");
+}
+
+#[tokio::test]
+async fn an_engine_agent_reads_the_project_and_writes_in_its_own_worktree() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "Read", json!({ "file_path": ".gitignore" }))),
+        (200, tool_reply("", "Write", json!({ "file_path": "made.txt", "content": "hello\n" }))),
+        (200, tool_reply("", "Write", json!({ "file_path": "made.txt", "content": "hello\n" }))),
+        (200, text_reply("Created made.txt.")),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-looking");
+    fixture.manager.set_options(AgentOptions { worktree_when_needed: true, ..api.options() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Make a file", Some(on_test("gpt-test")), None).unwrap().agent.id;
+    fixture.wait_until(|| api.count() >= 4).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(api.request(1).to_string().contains(".env"), "it read the project's own files");
+    assert!(api.request(2).to_string().contains("Vixen has now set up"), "the first write set up the worktree instead");
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("made.txt")).unwrap(), "hello\n");
+    assert!(!fixture.test.repo.join("made.txt").exists(), "the user's checkout stays as it was");
+    assert!(!view.agent.looking);
+}
+
 #[tokio::test]
 async fn denying_a_permission_tells_the_agent() {
     let fixture = Fixture::new("deny");
@@ -1374,6 +1505,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 checkpoints: Vec::new(),
                 note: None,
                 interrupted: false,
+                looking: false,
                 budget_usd: None,
                 pull_request_watch: pull_request::Watch::default(),
                 closes: None,
@@ -1507,6 +1639,72 @@ async fn real_claude_round_trip() {
     manager.merge(&id, "Add shout()").await.unwrap();
     assert!(std::fs::read_to_string(repo.join("greet.py")).unwrap().contains("def shout"));
     assert!(manager.views().is_empty());
+}
+
+/// The real Claude Code CLI, on its own tools, answering a question about a project without
+/// a worktree, then getting one when it first changes something. Costs a cent or two; run
+/// with `npm run test:claude`.
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_sets_up_its_worktree_only_once_it_changes_something() {
+    let mut env = shell_env::login_environment();
+    env.push(("ANTHROPIC_MODEL".into(), "haiku".into()));
+    let home = PathBuf::from(env.iter().find(|(key, _)| key == "HOME").expect("HOME").1.clone());
+    let claude = shell_env::find_executable("claude", &env, &[home.join(".local/bin/claude")]).expect("claude is installed");
+    let test = TestRepo::new("real-claude-looking");
+    std::fs::write(test.repo.join("greet.py"), "def greet(name):\n    return \"Hello \" + name\n").unwrap();
+    git::run(&test.repo, &["add", "."]).unwrap();
+    git::run(&test.repo, &["commit", "--quiet", "-m", "Add greet"]).unwrap();
+
+    let host = Arc::new(RecordingHost::default());
+    let manager = AgentManager::new(host, test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env });
+    manager.set_options(AgentOptions { worktree_when_needed: true, permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
+    let project = manager.add_project(&test.repo).unwrap();
+    let id = manager.create(&project.id, "What does greet() in greet.py return? Answer in one sentence, and don't change anything.").unwrap().agent.id;
+
+    // Anything Claude Code asks the user about is allowed, and remembered.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let wait_for_turns = |turns: usize| {
+        let (manager, id, asked) = (manager.clone(), id.clone(), asked.clone());
+        async move {
+            for _ in 0..1200 {
+                let entries = manager.transcript(&id).unwrap();
+                for entry in &entries {
+                    if let Entry::Permission { request_id, tool_name, decision: None, .. } = entry {
+                        asked.lock().unwrap().push(tool_name.clone());
+                        manager.answer_permission(&id, request_id, true).unwrap();
+                    }
+                }
+                let ended = entries.iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count();
+                let agent = manager.views().into_iter().find(|view| view.agent.id == id).unwrap().agent;
+                if ended >= turns && agent.status == AgentStatus::Idle {
+                    return (entries, agent);
+                }
+                assert_ne!(agent.status, AgentStatus::Failed, "{entries:#?}");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            panic!("the agent didn't finish in time: {:#?}", manager.transcript(&id));
+        }
+    };
+
+    let (entries, agent) = wait_for_turns(1).await;
+    for entry in &entries {
+        println!("{entry:?}");
+    }
+    assert!(agent.looking && agent.base_commit.is_empty(), "a question sets nothing up: {agent:?}");
+    assert!(entry_texts(&entries).to_lowercase().contains("hello"), "it read greet.py in the project");
+    assert!(asked.lock().unwrap().is_empty(), "reading the project needs no one's say-so: {:?}", asked.lock().unwrap());
+
+    manager.send(&id, "Now add a function shout(name) to greet.py that returns greet(name) in upper case. Reply in one short sentence.").unwrap();
+    let (entries, agent) = wait_for_turns(2).await;
+    for entry in &entries {
+        println!("{entry:?}");
+    }
+    assert!(!agent.looking && !agent.base_commit.is_empty(), "{agent:?}");
+    assert!(std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap().contains("def shout"), "it made the change in its worktree");
+    assert!(!std::fs::read_to_string(test.repo.join("greet.py")).unwrap().contains("shout"), "the user's checkout stays as it was");
+    println!("asked the user about: {:?}", asked.lock().unwrap());
+    manager.stop_all();
 }
 
 #[tokio::test]

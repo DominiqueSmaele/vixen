@@ -4,7 +4,7 @@
 
 use crate::engine::rules::Rules;
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -102,6 +102,39 @@ pub struct ScriptRun {
     pub output: String,
 }
 
+/// Empty `folder` so git can make a worktree there: what's in it moves to a folder beside
+/// it, which `put_back` puts back afterwards. None if it was empty already.
+pub fn clear_folder(folder: &Path) -> Result<Option<PathBuf>, String> {
+    let entries: Vec<_> = std::fs::read_dir(folder).map_err(|e| format!("Couldn't read {}: {e}", folder.display()))?.flatten().collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut aside = folder.as_os_str().to_owned();
+    aside.push(".before-setup");
+    let aside = PathBuf::from(aside);
+    std::fs::create_dir_all(&aside).map_err(|e| e.to_string())?;
+    for entry in entries {
+        std::fs::rename(entry.path(), aside.join(entry.file_name())).map_err(|e| format!("Couldn't move {} aside: {e}", entry.path().display()))?;
+    }
+    Ok(Some(aside))
+}
+
+/// Move what `clear_folder` set aside back into `folder`, over what's there now.
+pub fn put_back(aside: &Path, folder: &Path) {
+    for entry in std::fs::read_dir(aside).into_iter().flatten().flatten() {
+        let target = folder.join(entry.file_name());
+        if entry.path().is_dir() && target.is_dir() {
+            put_back(&entry.path(), &target);
+        } else {
+            if target.is_dir() {
+                let _ = std::fs::remove_dir_all(&target);
+            }
+            let _ = std::fs::rename(entry.path(), &target);
+        }
+    }
+    let _ = std::fs::remove_dir_all(aside);
+}
+
 /// Run one setup script with bash in the worktree, with the agent's environment variables.
 pub async fn run_script(script: &str, worktree: &Path, env: &[(String, String)]) -> ScriptRun {
     let child = tokio::process::Command::new("/bin/bash")
@@ -165,6 +198,31 @@ fn clone_folder(source: &Path, target: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_in_the_way_of_a_worktree_are_moved_aside_and_put_back_on_top() {
+        let folder = std::env::temp_dir().join(format!("vixen-setup-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(clear_folder(&folder).unwrap(), None, "an empty folder stays as it is");
+
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        std::fs::write(folder.join("src/new.rs"), "made before").unwrap();
+        std::fs::write(folder.join("notes.txt"), "mine").unwrap();
+        let aside = clear_folder(&folder).unwrap().expect("set aside");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+        // What git checks out meanwhile stays, and what was set aside goes on top.
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        std::fs::write(folder.join("src/main.rs"), "checked out").unwrap();
+        std::fs::write(folder.join("notes.txt"), "checked out").unwrap();
+        put_back(&aside, &folder);
+        assert_eq!(std::fs::read_to_string(folder.join("src/main.rs")).unwrap(), "checked out");
+        assert_eq!(std::fs::read_to_string(folder.join("src/new.rs")).unwrap(), "made before");
+        assert_eq!(std::fs::read_to_string(folder.join("notes.txt")).unwrap(), "mine");
+        assert!(!aside.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn settings_saved_before_rules_load_without_any() {
