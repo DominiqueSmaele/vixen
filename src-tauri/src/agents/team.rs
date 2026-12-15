@@ -160,6 +160,7 @@ impl AgentManager {
             checkpoints: Vec::new(),
             note: None,
             interrupted: false,
+            budget_usd: None,
             created_at: now,
             updated_at: now,
         };

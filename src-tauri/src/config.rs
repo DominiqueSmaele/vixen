@@ -71,6 +71,8 @@ pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default"];
 pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 /// How many agents may work at once; empty is no limit.
 pub const MAX_AGENTS: &[&str] = &["", "1", "2", "3", "4", "5", "6", "8", "10"];
+/// What one agent may spend, in US dollars, before it stops and asks. Empty is no limit.
+pub const BUDGETS: &[&str] = &["", "1", "5", "20", "50"];
 /// Web search services for agents in Vixen's engine; empty is off.
 pub const WEB_SEARCH: &[&str] = &["", "brave", "tavily"];
 
@@ -128,6 +130,9 @@ pub struct Preferences {
     /// How many agents may work at once; more wait in the queue. Empty is no limit. One of `MAX_AGENTS`.
     #[serde(default)]
     pub max_agents: String,
+    /// What one agent may spend before it stops: one of `BUDGETS`.
+    #[serde(default)]
+    pub agent_budget: String,
     pub editor: String,
     pub terminal: String,
     pub sound: String,
@@ -150,6 +155,7 @@ impl Default for Preferences {
             web_search: String::new(),
             instructions: String::new(),
             max_agents: String::new(),
+            agent_budget: String::new(),
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             sound: "Glass".into(),
@@ -187,6 +193,7 @@ impl Preferences {
         check(&self.effort, EFFORTS, "effort")?;
         check(&self.web_search, WEB_SEARCH, "web search")?;
         check(&self.max_agents, MAX_AGENTS, "number of agents")?;
+        check(&self.agent_budget, BUDGETS, "spending limit")?;
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
         if !is_fun_sound(&self.sound) {
@@ -249,6 +256,7 @@ mod tests {
         assert_eq!(preferences.permission_mode, "auto");
         assert_eq!(preferences.claude_code_tools, "own");
         assert!(preferences.sandbox, "older settings get the sandbox");
+        assert_eq!(preferences.agent_budget, "", "and no spending limit");
         assert_eq!(preferences.sound, "Glass");
     }
 

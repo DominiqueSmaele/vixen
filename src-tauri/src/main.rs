@@ -370,6 +370,11 @@ fn continue_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), S
 }
 
 #[tauri::command]
+fn raise_budget(manager: State<Arc<AgentManager>>, id: String, more: f64) -> Result<(), String> {
+    manager.raise_budget(&id, more)
+}
+
+#[tauri::command]
 fn restore_checkpoint(manager: State<Arc<AgentManager>>, id: String, entry: usize) -> Result<(), String> {
     manager.restore_checkpoint(&id, entry)
 }
@@ -927,6 +932,7 @@ fn main() {
             answer_permission,
             restore_checkpoint,
             continue_agent,
+            raise_budget,
             stop_agent,
             mark_agent_seen,
             claude_usage,

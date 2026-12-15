@@ -194,6 +194,9 @@ pub struct Agent {
     /// Vixen closed during its last turn, which stopped part-way.
     #[serde(default)]
     pub interrupted: bool,
+    /// What it may spend in all, in US dollars; None is no limit.
+    #[serde(default)]
+    pub budget_usd: Option<f64>,
     pub created_at: Stamp,
     pub updated_at: Stamp,
 }
@@ -337,6 +340,8 @@ pub struct AgentOptions {
     /// Agents' commands run in a sandbox that keeps their writes inside the worktree. Only
     /// for Vixen's own Bash: Claude Code's own tools have their own rules.
     pub sandbox: bool,
+    /// What a new agent may spend, in US dollars; None is no limit.
+    pub budget_usd: Option<f64>,
 }
 
 impl Default for AgentOptions {
@@ -352,6 +357,7 @@ impl Default for AgentOptions {
             search: None,
             vixen_tools: false,
             sandbox: false,
+            budget_usd: None,
         }
     }
 }
@@ -681,6 +687,7 @@ impl AgentManager {
             checkpoints: Vec::new(),
             note: None,
             interrupted: false,
+            budget_usd: self.options.lock().unwrap().budget_usd,
             created_at: now,
             updated_at: now,
         };
@@ -749,6 +756,9 @@ impl AgentManager {
         }
         if status == AgentStatus::Queued {
             return Err("This task hasn't started yet. Start it now, or wait for its turn.".into());
+        }
+        if let Some(budget) = self.with_agent(id, |saved| saved.agent.budget_usd.filter(|budget| saved.agent.cost_usd >= *budget))? {
+            return Err(format!("This agent has spent its ${budget:.2} limit. Allow it more to keep going."));
         }
         // Between turns, a run started before a change to its model, effort or permission mode makes way for one with it.
         let stale = self.running.lock().unwrap().get(id).is_some_and(|process| process.stale);
@@ -1463,6 +1473,7 @@ impl AgentManager {
                 read_only: role == Role::Reviewer,
                 sandbox: options.sandbox,
                 rules: self.rules_source(id),
+                budget_left: self.budget_source(id),
             };
             self.start_engine(id, setup);
             return Ok(());
@@ -1485,6 +1496,9 @@ impl AgentManager {
         }
         if let Some(session_id) = &session_id {
             command.args(["--resume", session_id]);
+        }
+        if let Some(left) = (self.budget_source(id))() {
+            command.args(["--max-budget-usd", &format!("{:.2}", left.max(0.01))]);
         }
         // On its own tools, Claude Code applies the project's rules itself, as well as Vixen
         // applying them to what it asks about.
@@ -1732,6 +1746,24 @@ impl AgentManager {
             Some(Ruling::Deny(rule)) => Some(Rules::refusal(&rule)),
             _ => None,
         }
+    }
+
+    /// Let the agent spend `more` dollars on top of its limit.
+    pub fn raise_budget(&self, id: &str, more: f64) -> Result<(), String> {
+        if !(more > 0.0 && more <= 1000.0) {
+            return Err("Allow between $0.01 and $1,000 more.".into());
+        }
+        // A running Claude Code was told what was left when it started: it starts again.
+        self.reconfigure(id, |agent| agent.budget_usd = Some(agent.budget_usd.unwrap_or(agent.cost_usd).max(agent.cost_usd) + more))
+    }
+
+    /// What the agent may still spend, read when asked; None for no limit.
+    fn budget_source(&self, id: &str) -> engine::Budget {
+        let (manager, id) = (self.this.clone(), id.to_string());
+        Arc::new(move || {
+            let manager = manager.upgrade()?;
+            manager.with_agent(&id, |saved| saved.agent.budget_usd.map(|budget| budget - saved.agent.cost_usd)).ok().flatten()
+        })
     }
 
     fn rules_source(&self, id: &str) -> engine::rules::Source {

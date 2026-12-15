@@ -332,3 +332,9 @@ test('files can be restored to before a message with a snapshot, between turns',
     assert.equal(logic.canRestore({ ...agent, status: 'working' }, 4), false, 'not while it works');
     assert.equal(logic.canRestore({ status: 'idle' }, 0), false, 'an agent saved before checkpoints has none');
 });
+
+test('an agent with a spending limit shows what it spent of it, and stops at it', () => {
+    assert.equal(logic.budgetState({ cost_usd: 3 }), null);
+    assert.deepEqual(logic.budgetState({ cost_usd: 1.5, budget_usd: 5 }), { spent: 1.5, budget: 5, reached: false, label: '$1.50 of $5.00' });
+    assert.equal(logic.budgetState({ cost_usd: 5.02, budget_usd: 5 }).reached, true);
+});

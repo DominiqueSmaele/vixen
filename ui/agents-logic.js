@@ -238,6 +238,13 @@
     }
 
     /** "Read, Edit, Bash": each tool once, in the order first used. */
+    /** An agent's spending against its limit: null without one. `reached` stops it until it's allowed more. */
+    function budgetState(agent) {
+        if (!(agent?.budget_usd > 0)) return null;
+        const spent = agent.cost_usd ?? 0;
+        return { spent, budget: agent.budget_usd, reached: spent >= agent.budget_usd, label: `${formatCost(spent)} of ${formatCost(agent.budget_usd)}` };
+    }
+
     /** Whether the files can go back to before the user message at `index`: Vixen took a snapshot then, and the agent is between turns. */
     function canRestore(agent, index) {
         return !!agent && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
@@ -382,6 +389,7 @@
     }
 
     return {
+        budgetState,
         canRestore,
         escapeHtml,
         renderMarkdown,

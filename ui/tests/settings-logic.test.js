@@ -320,3 +320,12 @@ test('the usage ring shows the session, in the most worrying tone of either wind
     assert.deepEqual(logic.usageRing(meters), { percent: 34, tone: 'error' });
     assert.deepEqual(logic.usageRing([{ id: 'weekly', percent: 80, tone: 'warning' }]), { percent: 80, tone: 'warning' });
 });
+
+test('the spending limit offers a few amounts and says what each does', () => {
+    assert.deepEqual(
+        logic.agentBudgets.map((option) => option.label),
+        ['No limit', '$1', '$5', '$20', '$50'],
+    );
+    assert.match(logic.agentBudgetHelp('5'), /spent \$5/);
+    assert.match(logic.agentBudgetHelp(''), /what their work takes/);
+});

@@ -183,6 +183,11 @@ function agentsSectionHtml(view) {
                 toggleHtml('sandbox', preferences.sandbox ?? true),
             ) +
             rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents)) +
+            rowHtml(
+                'Spending limit',
+                escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
+                dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
+            ) +
             webSearchRowsHtml(view) +
             `<div class="settings-row settings-row-stack">
                  <div class="settings-text">

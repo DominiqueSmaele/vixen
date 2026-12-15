@@ -120,7 +120,12 @@ pub struct Setup {
     pub sandbox: bool,
     /// The project's rules for what runs without asking and what never runs.
     pub rules: rules::Source,
+    /// What the agent may still spend before this turn; None is no limit.
+    pub budget_left: Budget,
 }
+
+/// What an agent may still spend, in US dollars, read each time; None is no limit.
+pub type Budget = Arc<dyn Fn() -> Option<f64> + Send + Sync>;
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 
@@ -400,6 +405,13 @@ impl Engine {
         self.record(Item::User { text });
 
         for _ in 0..MAX_STEPS {
+            // Checked between steps, when every tool call has its result.
+            if let Some(left) = (self.setup.budget_left)()
+                && self.cost_usd >= left
+            {
+                (self.emit)(Event::Notice { text: "Stopped: this agent reached its spending limit. Allow it more to let it go on.".into(), is_error: false });
+                return self.end(started, false);
+            }
             let (reply, shown) = match self.ask(inbox, queued).await {
                 Some(Ok(answer)) => answer,
                 Some(Err(error)) => {

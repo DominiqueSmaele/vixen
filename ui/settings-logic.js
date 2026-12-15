@@ -47,6 +47,14 @@
 
     const maxAgents = [{ value: '', label: 'No limit' }, ...['1', '2', '3', '4', '5', '6', '8', '10'].map((value) => ({ value, label: value }))];
 
+    const agentBudgets = [{ value: '', label: 'No limit' }, ...['1', '5', '20', '50'].map((value) => ({ value, label: `$${value}` }))];
+
+    function agentBudgetHelp(value) {
+        return value
+            ? `An agent stops once it has spent $${value} in all, and asks before it goes on. Raise it for one agent from its status line.`
+            : 'Agents spend what their work takes.';
+    }
+
     function maxAgentsHelp(value) {
         return value
             ? `At most ${value} ${value === '1' ? 'agent works' : 'agents work'} at a time. New tasks wait in the queue and start, oldest first, when one finishes.`
@@ -345,6 +353,8 @@
         claudeCodeToolsHelp,
         maxAgents,
         maxAgentsHelp,
+        agentBudgets,
+        agentBudgetHelp,
         badgeText,
         smtpStatus,
         soundLabel,

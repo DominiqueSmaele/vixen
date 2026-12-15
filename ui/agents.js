@@ -307,6 +307,10 @@ function statusLineHtml(agent) {
         case 'failed':
             return `<div class="status-line error">${agentIcons.alert} The agent stopped with an error.<button class="link-button" data-action="continue">Try again</button></div>`;
         default:
+            if (Agents.budgetState(agent)?.reached) {
+                const step = agentState.budgetStep ?? 5;
+                return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${escapeHtml(Agents.formatCost(step))} more</button></div>`;
+            }
             return agent.interrupted
                 ? `<div class="status-line">${agentIcons.clock} Vixen closed while this agent was working.<button class="link-button" data-action="continue">Continue</button></div>`
                 : '';
@@ -334,7 +338,7 @@ function sidePanelHtml(agent) {
                 <span class="panel-value">${totals ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
             </button>
             <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
-            ${agent.cost_usd > 0 ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.formatCost(agent.cost_usd))}</span></div>` : ''}
+            ${agent.cost_usd > 0 || agent.budget_usd ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.budgetState(agent)?.label ?? Agents.formatCost(agent.cost_usd))}</span></div>` : ''}
             ${Agents.tokenTotal(agent.tokens) > 0 ? `<div class="panel-row static" title="${escapeHtml(Agents.tokenBreakdown(agent.tokens))}">${agentIcons.tokens}<span>Tokens</span><span class="panel-value">${escapeHtml(Agents.formatTokens(Agents.tokenTotal(agent.tokens)))}</span></div>` : ''}
         </div>`;
 }
@@ -785,6 +789,7 @@ function toggleMenu(menu) {
 
 function takeModelChoices({ providers, kinds, preferences }) {
     agentState.defaultEffort = preferences.effort ?? '';
+    agentState.budgetStep = Number(preferences.agent_budget) || 5;
     if (agentState.effortChoice === agentState.defaultEffort) agentState.effortChoice = null;
     agentState.defaultPermission = preferences.permission_mode ?? 'auto';
     if (agentState.permissionChoice === agentState.defaultPermission) agentState.permissionChoice = null;
@@ -1306,6 +1311,9 @@ function handleAction(action, agent) {
             break;
         case 'project-settings':
             editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
+            break;
+        case 'raise-budget':
+            if (agent) call('raise_budget', { id: agent.id, more: agentState.budgetStep ?? 5 }).catch(() => {});
             break;
         case 'continue':
             if (agent) call('continue_agent', { id: agent.id }).catch(() => {});

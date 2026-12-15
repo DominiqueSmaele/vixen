@@ -1319,6 +1319,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 checkpoints: Vec::new(),
                 note: None,
                 interrupted: false,
+                budget_usd: None,
                 parent_id: None,
                 role: Role::Solo,
                 reports: false,
@@ -1941,6 +1942,8 @@ fn an_agent_saved_before_checkpoints_loads_without_any() {
     let saved: Saved = serde_json::from_str(saved).unwrap();
     assert!(saved.agent.checkpoints.is_empty());
     assert_eq!(saved.agent.note, None);
+    assert_eq!(saved.agent.budget_usd, None, "and no spending limit");
+    assert!(!saved.agent.interrupted);
 }
 
 #[tokio::test]
@@ -1952,4 +1955,46 @@ async fn a_failed_agent_tries_again_with_one_click() {
     fixture.wait_for(&id, AgentStatus::Idle).await;
     let transcript = fixture.manager.transcript(&id).unwrap();
     assert!(transcript.iter().any(|entry| matches!(entry, Entry::User { text } if text.contains("Try again"))), "{transcript:?}");
+}
+
+fn costly(mut reply: Value, cost: f64) -> Value {
+    reply["usage"] = json!({ "prompt_tokens": 10, "completion_tokens": 5, "cost": cost });
+    reply
+}
+
+#[tokio::test]
+async fn an_engine_agent_stops_at_its_spending_limit_until_allowed_more() {
+    let api = MockApi::start(vec![
+        (200, costly(tool_reply("", "Bash", json!({ "command": "ls" })), 0.6)),
+        (200, costly(tool_reply("", "Bash", json!({ "command": "ls" })), 0.6)),
+        (200, text_reply("Done.")),
+    ])
+    .await;
+    let fixture = Fixture::new("budget-engine");
+    fixture.manager.set_options(AgentOptions { budget_usd: Some(1.0), ..api.options() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(on_test("m")), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!((view.agent.cost_usd - 1.2).abs() < 1e-9, "{}", view.agent.cost_usd);
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(entry_texts(&transcript).contains("reached its spending limit"), "{transcript:?}");
+    assert_eq!(api.count(), 2, "it stopped before asking the model again");
+    let error = fixture.manager.send(&id, "Go on").unwrap_err();
+    assert!(error.contains("spent its $1.00 limit"), "{error}");
+
+    fixture.manager.raise_budget(&id, 5.0).unwrap();
+    assert!((fixture.agent(&id).agent.budget_usd.unwrap() - 6.2).abs() < 1e-9, "more on top of what it spent");
+    fixture.manager.send(&id, "Go on").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(api.count(), 3, "and goes on once allowed more");
+}
+
+#[tokio::test]
+async fn claude_code_is_told_what_an_agent_may_still_spend() {
+    let fixture = Fixture::new("budget-claude");
+    fixture.manager.set_options(AgentOptions { budget_usd: Some(5.0), ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(last_start(&fixture.log()).contains("--max-budget-usd 5.00"), "{}", fixture.log());
+    assert!(fixture.manager.raise_budget(&id, -1.0).is_err());
 }
