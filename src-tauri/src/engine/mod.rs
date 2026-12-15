@@ -4,6 +4,7 @@
 
 mod prices;
 mod sse;
+mod text_tools;
 pub mod tools;
 pub mod wire;
 
@@ -113,6 +114,8 @@ pub async fn run(setup: Setup, mut inbox: UnboundedReceiver<Input>, emit: Emit) 
 enum Failure {
     /// The conversation no longer fits the model's context window.
     Overflow,
+    /// The model can't take tools.
+    NoTools,
     Other(String),
 }
 
@@ -190,6 +193,7 @@ impl Client {
                 match status {
                     200..=299 => serde_json::from_str(&text).map_err(|_| Failure::Other(format!("{} sent an answer Vixen couldn't read.", endpoint.name)))?,
                     _ if is_overflow(status, &text) => return Err(Failure::Overflow),
+                    _ if !tools.is_empty() && cannot_use_tools(status, &text) => return Err(Failure::NoTools),
                     // Optional settings (effort, caching, usage in streams): drop them once and ask again.
                     400 | 422 if self.extras => {
                         self.extras = false;
@@ -284,6 +288,25 @@ fn is_overflow(status: u16, body: &str) -> bool {
     matches!(status, 400 | 413 | 422) && SIGNS.iter().any(|sign| body.contains(sign))
 }
 
+/// Whether an error answer says the model can't take tools.
+fn cannot_use_tools(status: u16, body: &str) -> bool {
+    const SIGNS: &[&str] = &[
+        "does not support tools",
+        "doesn't support tools",
+        "does not support tool",
+        "support tool use",
+        "tool use is not supported",
+        "tools are not supported",
+        "tools is not supported",
+        "tool calling is not supported",
+        "does not support function calling",
+        "function calling is not supported",
+        "function calling is not enabled",
+    ];
+    let body = body.to_lowercase();
+    matches!(status, 400 | 404 | 422 | 500) && SIGNS.iter().any(|sign| body.contains(sign))
+}
+
 struct Engine {
     setup: Setup,
     system: String,
@@ -297,6 +320,8 @@ struct Engine {
     /// What the current turn has used so far, summaries included.
     spent: Tokens,
     cost_usd: f64,
+    /// The model can't take tools, so they're described in text instead (see `text_tools`).
+    text_tools: bool,
 }
 
 impl Engine {
@@ -312,7 +337,7 @@ impl Engine {
             max_tokens: MAX_TOKENS,
         };
         let toolbox = tools::Toolbox::new(setup.root.clone(), setup.env.clone(), setup.search.clone());
-        Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0 }
+        Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0, text_tools: false }
     }
 
     async fn turn(&mut self, text: String, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) {
@@ -322,8 +347,8 @@ impl Engine {
         self.record(Item::User { text });
 
         for _ in 0..MAX_STEPS {
-            let reply = match self.ask(inbox, queued).await {
-                Some(Ok(reply)) => reply,
+            let (reply, shown) = match self.ask(inbox, queued).await {
+                Some(Ok(answer)) => answer,
                 Some(Err(error)) => {
                     (self.emit)(Event::Notice { text: error, is_error: true });
                     return self.end(started, true);
@@ -331,8 +356,11 @@ impl Engine {
                 None => return self.stopped(started),
             };
             self.record(Item::Assistant { api: self.setup.endpoint.api, raw: reply.raw.clone(), text: reply.text.clone(), calls: reply.calls.clone() });
-            if !reply.text.is_empty() {
-                (self.emit)(Event::Text(reply.text.clone()));
+            if !shown.is_empty() {
+                (self.emit)(Event::Text(shown));
+            } else if self.text_tools {
+                // Only tool blocks: clear what streamed before the first one.
+                (self.emit)(Event::TextRestart);
             }
             match &reply.stop {
                 Stop::Refused(reason) => {
@@ -362,8 +390,9 @@ impl Engine {
     }
 
     /// Ask the model for its next step. The conversation is summarized first when it has
-    /// grown large, or when the provider says it no longer fits. None if the user stopped it.
-    async fn ask(&mut self, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> Option<Result<Reply, String>> {
+    /// grown large, or when the provider says it no longer fits. Comes with the text to show.
+    /// None if the user stopped it.
+    async fn ask(&mut self, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> Option<Result<(Reply, String), String>> {
         if self.last_input > COMPACT_AT {
             if let Err(error) = until_interrupted(self.compact(), inbox, queued).await? {
                 return Some(Err(error));
@@ -371,22 +400,42 @@ impl Engine {
         }
         let mut compacted = false;
         loop {
-            let native = self.client.searches();
+            let text_tools = self.text_tools;
+            let native = !text_tools && self.client.searches();
             let tools = self.toolbox.tools(native);
-            let emit = self.emit.clone();
-            let live = move |text: LiveText| {
-                emit(match text {
-                    LiveText::More(text) => Event::TextDelta(text),
-                    LiveText::Restart => Event::TextRestart,
-                })
+            let live = self.live_text(text_tools);
+            let sent = if text_tools {
+                let system = format!("{}\n\n{}", self.system, text_tools::instructions(&tools));
+                let history = text_tools::as_text(&self.history);
+                until_interrupted(self.client.send(&system, &history, &[], false, Some(&*live)), inbox, queued).await?
+            } else {
+                until_interrupted(self.client.send(&self.system, &self.history, &tools, native, Some(&*live)), inbox, queued).await?
             };
-            match until_interrupted(self.client.send(&self.system, &self.history, &tools, native, Some(&live)), inbox, queued).await? {
-                Ok(reply) => {
+            match sent {
+                Ok(mut reply) => {
                     self.last_input = reply.usage.prompt();
                     self.charge(&reply);
-                    return Some(Ok(reply));
+                    let mut shown = reply.text.clone();
+                    if text_tools {
+                        let extracted = text_tools::extract(&reply.text);
+                        if !extracted.calls.is_empty() {
+                            reply.stop = Stop::Tools;
+                        }
+                        reply.text = extracted.text;
+                        reply.calls = extracted.calls;
+                        shown = extracted.shown;
+                    }
+                    return Some(Ok((reply, shown)));
                 }
                 Err(Failure::Other(error)) => return Some(Err(error)),
+                Err(Failure::NoTools) if !text_tools => {
+                    self.text_tools = true;
+                    (self.emit)(Event::Notice {
+                        text: "This model can't call tools directly, so Vixen describes them in plain text instead. It may follow them less reliably.".into(),
+                        is_error: false,
+                    });
+                }
+                Err(Failure::NoTools) => return Some(Err("This model can't use tools, which an agent needs. Pick another model.".into())),
                 Err(Failure::Overflow) if compacted => {
                     return Some(Err("The conversation is too long for this model, even summarized. Start a new agent, or pick a model with a larger context window.".into()))
                 }
@@ -400,11 +449,44 @@ impl Engine {
         }
     }
 
+    /// Where streamed text goes. In text-tool mode, tool blocks are held back from the screen.
+    fn live_text(&self, text_tools: bool) -> Box<Live> {
+        let emit = self.emit.clone();
+        if !text_tools {
+            return Box::new(move |text: LiveText| {
+                emit(match text {
+                    LiveText::More(text) => Event::TextDelta(text),
+                    LiveText::Restart => Event::TextRestart,
+                })
+            });
+        }
+        let written = std::sync::Mutex::new((String::new(), 0usize));
+        Box::new(move |text: LiveText| {
+            let mut written = written.lock().unwrap();
+            match text {
+                LiveText::Restart => {
+                    *written = (String::new(), 0);
+                    emit(Event::TextRestart);
+                }
+                LiveText::More(text) => {
+                    written.0.push_str(&text);
+                    let showable = text_tools::showable(&written.0);
+                    if showable > written.1 {
+                        let piece = written.0[written.1..showable].to_string();
+                        written.1 = showable;
+                        emit(Event::TextDelta(piece));
+                    }
+                }
+            }
+        })
+    }
+
     /// Replace the conversation with a summary the model writes of it, so it fits again.
     async fn compact(&mut self) -> Result<(), String> {
         let request = vec![Item::User { text: format!("{SUMMARY_REQUEST}\n\n<session>\n{}\n</session>", condense(&self.history)) }];
         let reply = self.client.send(SUMMARY_SYSTEM, &request, &[], false, None).await.map_err(|failure| match failure {
             Failure::Overflow => "The conversation is too long for this model to summarize. Start a new agent, or pick a model with a larger context window.".to_string(),
+            Failure::NoTools => "The model couldn't summarize the conversation.".to_string(),
             Failure::Other(error) => error,
         })?;
         self.charge(&reply);
@@ -447,6 +529,9 @@ impl Engine {
     }
 
     async fn run_call(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> Option<tools::Outcome> {
+        if call.input.get("unparsed_arguments").is_some() {
+            return Some(tools::Outcome { output: "Vixen couldn't read this tool input as JSON, so nothing ran. Send the input again as one JSON object.".into(), is_error: true });
+        }
         if tools::decide(&self.setup.permission_mode, &call.name, &call.input) == Decision::Ask {
             self.next_request += 1;
             let request_id = format!("vixen-{}-{}", std::process::id(), self.next_request);
@@ -656,6 +741,15 @@ mod tests {
         assert!(is_overflow(413, "Request too large"));
         assert!(!is_overflow(400, r#"{"error":{"message":"Unknown parameter: reasoning_effort"}}"#));
         assert!(!is_overflow(500, "context length"));
+    }
+
+    #[test]
+    fn recognizes_models_that_cannot_use_tools() {
+        assert!(cannot_use_tools(404, r#"{"error":{"message":"No endpoints found that support tool use. Try disabling \"tools\"."}}"#));
+        assert!(cannot_use_tools(400, r#"{"error":{"message":"registry.ollama.ai/library/gemma:2b does not support tools"}}"#));
+        assert!(cannot_use_tools(400, "Function calling is not enabled for models/gemma-3"));
+        assert!(!cannot_use_tools(400, r#"{"error":{"message":"Unknown parameter: tools[0].strict"}}"#));
+        assert!(!cannot_use_tools(429, "does not support tools"));
     }
 
     #[test]

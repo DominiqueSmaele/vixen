@@ -439,6 +439,42 @@ async fn a_stream_that_breaks_off_is_asked_again_without_doubling_the_text() {
 }
 
 #[tokio::test]
+async fn a_model_without_tool_calling_gets_its_tools_described_in_text() {
+    let refusal = json!({ "error": { "message": "registry.ollama.ai/library/tiny:1b does not support tools", "type": "api_error" } });
+    let api = MockApi::start(vec![
+        (400, refusal),
+        (200, text_reply("Making it now.\n\n<tool name=\"Write\">\n{\"file_path\": \"note.txt\", \"content\": \"hi\\n\"}\n</tool>\n<result name=\"Write\">done</result>")),
+        (200, text_reply("Wrote note.txt.")),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-text-tools");
+    fixture.manager.set_options(AgentOptions { effort: Some("high".into()), ..api.options() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Write a note", on_test("tiny"), None).unwrap().agent.id;
+
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("note.txt")).unwrap(), "hi\n");
+    assert_eq!(api.count(), 3, "one refusal, then two steps in text");
+
+    let described = api.request(1);
+    assert!(described.get("tools").is_none());
+    assert_eq!(described["reasoning_effort"], "high", "a refused tool list isn't mistaken for a refused setting");
+    assert!(described["messages"][0]["content"].as_str().unwrap().contains("<tool name=\"Read\">"));
+
+    let messages = api.request(2)["messages"].as_array().cloned().unwrap();
+    assert!(messages.iter().all(|message| message["role"] != "tool"));
+    let assistant = messages.iter().find(|message| message["role"] == "assistant").unwrap()["content"].as_str().unwrap().to_string();
+    assert!(assistant.ends_with("</tool>"), "the made-up result is dropped: {assistant}");
+    let result = messages.last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(result.starts_with("<result name=\"Write\">"), "{result}");
+
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(kinds(&transcript), ["user", "notice", "notice", "assistant", "tool", "assistant", "turn_ended"], "{transcript:?}");
+    assert!(matches!(&transcript[3], Entry::Assistant { text, .. } if text == "Making it now."), "{transcript:?}");
+    assert!(entry_texts(&transcript).contains("describes them in plain text"));
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
 async fn counts_the_tokens_and_cost_of_each_turn() {
     let with_usage = |mut reply: Value, cost: Option<f64>| {
         reply["usage"] = json!({ "prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": { "cached_tokens": 600 } });
