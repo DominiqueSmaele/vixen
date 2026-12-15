@@ -83,6 +83,9 @@ pub struct Agent {
     /// The permission mode picked for this agent. None follows the Settings page.
     #[serde(default)]
     pub permission_mode: Option<String>,
+    /// The pull request opened for its branch, once there is one.
+    #[serde(default)]
+    pub pull_request: Option<String>,
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
 }
@@ -470,6 +473,7 @@ impl AgentManager {
             choice,
             effort,
             permission_mode,
+            pull_request: None,
             created_at: now,
             updated_at: now,
         };
@@ -563,6 +567,53 @@ impl AgentManager {
         self.emit_entry(id, index);
         self.write(id, Input::Permission { request_id: request_id.to_string(), allow, input });
         Ok(())
+    }
+
+    /// Commit everything, push the agent's branch and open a pull request into its base
+    /// branch on GitHub, or push to the one it already has. The worktree stays, so the agent
+    /// can keep working on review comments. Returns the pull request's address.
+    pub async fn open_pull_request(&self, id: &str, message: &str) -> Result<String, String> {
+        let message = message.trim().to_string();
+        if message.is_empty() {
+            return Err("Write a commit message.".into());
+        }
+        let (agent, project) = self.finishable(id)?;
+        if !git::has_remote(&project.path) {
+            return Err("This project has no remote called origin to push to.".into());
+        }
+        let launch = self.launch.clone();
+        let existing = agent.pull_request.clone();
+        let had_one = existing.is_some();
+        let outcome = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let launch = launch.wait();
+            git::commit_all(&agent.worktree, &message)?;
+            if git::commits_ahead(&agent.worktree, &agent.base_branch, &agent.branch)? == 0 {
+                return Err(format!("There's nothing on this branch that {} doesn't have yet.", agent.base_branch));
+            }
+            git::push_branch(&agent.worktree, &agent.branch)?;
+            if let Some(url) = existing {
+                return Ok(url);
+            }
+            create_pull_request(launch, &agent, &message)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let (text, is_error) = match &outcome {
+            Ok(url) if had_one => (format!("Pushed to the pull request: {url}"), false),
+            Ok(url) => (format!("Opened a pull request: {url}"), false),
+            Err(error) => (format!("Couldn't open a pull request: {error}"), true),
+        };
+        let url = outcome.as_ref().ok().cloned();
+        let index = self.update(id, |saved| {
+            if url.is_some() {
+                saved.agent.pull_request = url;
+            }
+            saved.transcript.push(Entry::Notice { text, is_error })
+        })?;
+        self.emit_entry(id, index);
+        self.emit_agent(id);
+        outcome
     }
 
     /// Change how hard the agent thinks, from its next message.
@@ -1182,6 +1233,38 @@ fn system_prompt(worktree: &Path, branch: &str, base: &str, instructions: &str) 
         prompt.push_str(instructions.trim());
     }
     prompt
+}
+
+/// Open a pull request with GitHub's `gh` tool: the commit message's first line is its title,
+/// the rest its description.
+fn create_pull_request(launch: &Launch, agent: &Agent, message: &str) -> Result<String, String> {
+    let fallbacks = [PathBuf::from("/opt/homebrew/bin/gh"), PathBuf::from("/usr/local/bin/gh")];
+    let gh = shell_env::find_executable("gh", &launch.env, &fallbacks)
+        .ok_or("Opening pull requests needs GitHub's gh tool. Install it with `brew install gh`, then sign in with `gh auth login`.")?;
+    let (title, body) = message.split_once('\n').map(|(title, body)| (title.trim(), body.trim())).unwrap_or((message, ""));
+    let output = std::process::Command::new(gh)
+        .args(["pr", "create", "--base", &agent.base_branch, "--head", &agent.branch, "--title", title, "--body", body])
+        .current_dir(&agent.worktree)
+        .env_clear()
+        .envs(launch.env.clone())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Couldn't run gh: {e}"))?;
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let link = |text: &str| text.split_whitespace().rev().find(|word| word.starts_with("https://")).map(str::to_string);
+    if output.status.success() {
+        return link(&stdout).ok_or_else(|| "gh opened the pull request but didn't say where.".to_string());
+    }
+    // One opened outside Vixen for this branch already: use that.
+    if stderr.contains("already exists") {
+        if let Some(url) = link(&stderr) {
+            return Ok(url);
+        }
+    }
+    if stderr.contains("gh auth login") || stderr.contains("not logged") {
+        return Err("gh isn't signed in to GitHub. Run `gh auth login` in a terminal, then try again.".into());
+    }
+    Err(stderr.trim().lines().last().unwrap_or("gh failed.").to_string())
 }
 
 /// How long setup waits for a model to name the task, and how long the model may take at all.

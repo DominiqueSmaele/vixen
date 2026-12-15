@@ -3378,3 +3378,21 @@ button.panel-row:hover {
 .permission-picker .dropdown-menu {
     min-width: 180px;
 }
+
+.dialog-textarea {
+    height: auto;
+    min-height: 84px;
+    padding: 8px 10px;
+    line-height: 1.45;
+    resize: vertical;
+}
+
+.dialog-note {
+    color: var(--faint);
+    font-size: 12px;
+}
+
+a.panel-row {
+    color: inherit;
+    text-decoration: none;
+}

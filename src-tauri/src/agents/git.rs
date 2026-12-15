@@ -86,6 +86,16 @@ pub fn has_remote(repo: &Path) -> bool {
     run(repo, &["remote"]).map(|remotes| remotes.lines().any(|line| line.trim() == "origin")).unwrap_or(false)
 }
 
+/// How many commits `branch` has that `base` doesn't.
+pub fn commits_ahead(repo: &Path, base: &str, branch: &str) -> Result<u32, String> {
+    run(repo, &["rev-list", "--count", &format!("{base}..{branch}")])?.trim().parse().map_err(|_| "Couldn't count the branch's commits.".to_string())
+}
+
+/// Push a branch to origin and track it there.
+pub fn push_branch(repo: &Path, branch: &str) -> Result<(), String> {
+    run(repo, &["push", "--set-upstream", "origin", branch]).map(|_| ())
+}
+
 pub fn push(repo: &Path, branch: &str) -> Result<(), String> {
     run(repo, &["push", "origin", branch]).map(|_| ())
 }

@@ -324,6 +324,11 @@ async fn merge_agent(manager: State<'_, Arc<AgentManager>>, id: String, message:
 }
 
 #[tauri::command]
+async fn open_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
+    manager.open_pull_request(&id, &message).await
+}
+
+#[tauri::command]
 async fn discard_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.discard(&id).await
 }
@@ -820,6 +825,7 @@ fn main() {
             set_agent_effort,
             set_agent_model,
             project_branches,
+            open_pull_request,
             set_agent_permission_mode,
             set_search_key,
             agent_diff,

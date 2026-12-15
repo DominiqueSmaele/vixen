@@ -47,6 +47,7 @@ const agentIcons = {
     bot: '<svg viewBox="0 0 24 24"><path d="M12 3v3M8.5 4.5 10 7M15.5 4.5 14 7"/><rect x="4" y="8" width="16" height="12" rx="4"/><circle cx="9.5" cy="14" r="1.2"/><circle cx="14.5" cy="14" r="1.2"/></svg>',
     branch: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-11.5 7.5"/></svg>',
     send: '<svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
+    pullRequest: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17V9a3 3 0 0 0-3-3h-4M13 3l-3 3 3 3"/></svg>',
     merge: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M6 7c0 4 4 5 10 5"/></svg>',
     trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
     editor: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4"/></svg>',
@@ -264,6 +265,7 @@ function sidePanelHtml(agent) {
         </div>
         <div class="panel-section">
             <div class="panel-row static" title="Branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
+            ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(pullRequestNumber(agent.pull_request))}</span></a>` : ''}
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${totals ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
             </button>
@@ -272,7 +274,8 @@ function sidePanelHtml(agent) {
             ${Agents.tokenTotal(agent.tokens) > 0 ? `<div class="panel-row static" title="${escapeHtml(Agents.tokenBreakdown(agent.tokens))}">${agentIcons.tokens}<span>Tokens</span><span class="panel-value">${escapeHtml(Agents.formatTokens(Agents.tokenTotal(agent.tokens)))}</span></div>` : ''}
         </div>
         <div class="panel-section panel-actions">
-            <button class="button button-primary" data-action="merge" ${finish ? '' : 'disabled'} title="${finish ? `Commit, put on top of ${escapeHtml(agent.base_branch)} and push` : 'Available once the agent has finished'}">${agentIcons.merge} Commit, merge &amp; push</button>
+            <button class="button ${agent.pull_request ? '' : 'button-primary'}" data-action="merge" ${finish ? '' : 'disabled'} title="${finish ? `Commit, put on top of ${escapeHtml(agent.base_branch)} and push` : 'Available once the agent has finished'}">${agentIcons.merge} Commit, merge &amp; push</button>
+            <button class="button ${agent.pull_request ? 'button-primary' : ''}" data-action="pull-request" ${finish ? '' : 'disabled'} title="${finish ? (agent.pull_request ? 'Commit and push to the open pull request' : `Commit, push the branch and open a pull request into ${escapeHtml(agent.base_branch)}`) : 'Available once the agent has finished'}">${agentIcons.pullRequest} ${agent.pull_request ? 'Commit &amp; push to PR' : 'Commit, push &amp; open PR'}</button>
             <button class="button button-ghost danger-text" data-action="discard">${agentIcons.trash} Discard</button>
         </div>`;
 }
@@ -864,6 +867,43 @@ async function mergeAgent() {
     }
 }
 
+/** "#7" from a GitHub pull request address. */
+function pullRequestNumber(url) {
+    const number = url.match(/\/pull\/(\d+)/)?.[1];
+    return number ? `#${number}` : '';
+}
+
+async function openPullRequest() {
+    const agent = selectedAgent();
+    if (!agent || !Agents.canFinish(agent)) return;
+    const pushing = !!agent.pull_request;
+    const result = await showDialog({
+        title: pushing ? 'Commit & push to the pull request' : 'Open a pull request',
+        body: pushing
+            ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code> and pushes it to the open pull request. The worktree stays.</p>`
+            : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, pushes the branch and opens a pull request into <code>${escapeHtml(agent.base_branch)}</code> with GitHub's <code>gh</code> tool. The worktree stays, so the agent can work on review comments.</p><p class="dialog-text dialog-note">The first line becomes the pull request's title, the rest its description.</p>`,
+        input: { value: pushing ? '' : agent.title, placeholder: 'Commit message', multiline: !pushing },
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: pushing ? 'Commit & push' : 'Open pull request', value: 'pull-request', className: 'button-primary' },
+        ],
+    });
+    if (!result?.value?.trim()) return;
+
+    const button = document.querySelector('[data-action="pull-request"]');
+    if (button) {
+        button.disabled = true;
+        button.innerHTML = `<span class="spinner"></span> ${pushing ? 'Pushing…' : 'Opening…'}`;
+    }
+    try {
+        const url = await call('open_pull_request', { id: agent.id, message: result.value });
+        toast(pushing ? 'Pushed to the pull request' : 'Pull request opened');
+        if (!pushing) call('open_url', { url }).catch(() => {});
+    } catch {
+        renderSidePanel();
+    }
+}
+
 async function discardAgent() {
     const agent = selectedAgent();
     if (!agent) return;
@@ -895,6 +935,9 @@ function handleAction(action, agent) {
             break;
         case 'merge':
             mergeAgent();
+            break;
+        case 'pull-request':
+            openPullRequest();
             break;
         case 'discard':
             discardAgent().catch(() => {});

@@ -194,9 +194,12 @@ function showDialog({ title, body, input, actions }) {
 
         let field = null;
         if (input) {
-            field = document.createElement('input');
-            field.className = 'input';
-            Object.assign(field, input);
+            // multiline: a few rows; Enter still confirms, Shift+Enter adds a line.
+            const { multiline, ...props } = input;
+            field = document.createElement(multiline ? 'textarea' : 'input');
+            field.className = multiline ? 'input dialog-textarea' : 'input';
+            if (multiline) field.rows = 4;
+            Object.assign(field, props);
             $('#dialog-body').appendChild(field);
         }
 
@@ -207,7 +210,7 @@ function showDialog({ title, body, input, actions }) {
         };
         const onKey = (event) => {
             if (event.key === 'Escape') close(null);
-            if (event.key === 'Enter') {
+            if (event.key === 'Enter' && !(event.shiftKey && field?.tagName === 'TEXTAREA')) {
                 event.preventDefault();
                 close({ action: actions.at(-1).value, value: field?.value });
             }

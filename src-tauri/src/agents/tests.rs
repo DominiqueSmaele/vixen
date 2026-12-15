@@ -102,7 +102,7 @@ impl Fixture {
 
     fn manager(test: &TestRepo, host: Arc<RecordingHost>) -> Arc<AgentManager> {
         let env = vec![
-            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("PATH".to_string(), format!("{}:/usr/bin:/bin", test.root.join("bin").display())),
             ("FAKE_CLAUDE_LOG".to_string(), test.root.join("claude.log").display().to_string()),
         ];
         let claude = test.root.join("fake-claude");
@@ -1040,6 +1040,66 @@ async fn merging_pushes_when_there_is_a_remote() {
     assert_eq!(git::run(&remote, &["log", "-1", "--format=%s", "main"]).unwrap().trim(), "Pushed change");
 }
 
+/// A `gh` that logs what it was asked and opens pull request #7.
+fn fake_gh(fixture: &Fixture) -> PathBuf {
+    let bin = fixture.test.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = fixture.test.root.join("gh.log");
+    let script = format!("#!/bin/sh\nprintf '%s|' \"$@\" >> '{}'\necho >> '{}'\necho 'Creating pull request...'\necho 'https://github.com/acme/app/pull/7'\n", log.display(), log.display());
+    std::fs::write(bin.join("gh"), script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    log
+}
+
+#[tokio::test]
+async fn opens_a_pull_request_and_keeps_the_worktree_for_more_work() {
+    let fixture = Fixture::new("pull-request");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let gh_log = fake_gh(&fixture);
+
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let branch = view.agent.branch.clone();
+
+    let url = fixture.manager.open_pull_request(&id, "Write made.txt\n\nThe tests need it.").await.unwrap();
+    assert_eq!(url, "https://github.com/acme/app/pull/7");
+    assert_eq!(git::run(&remote, &["log", "-1", "--format=%s", &branch]).unwrap().trim(), "Write made.txt", "the branch is pushed");
+    let asked = std::fs::read_to_string(&gh_log).unwrap();
+    assert_eq!(asked.trim(), format!("pr|create|--base|main|--head|{branch}|--title|Write made.txt|--body|The tests need it.|"));
+
+    let view = fixture.manager.views().into_iter().find(|view| view.agent.id == id).expect("the agent stays");
+    assert_eq!(view.agent.pull_request.as_deref(), Some(url.as_str()));
+    assert!(view.agent.worktree.is_dir(), "the worktree stays for review fixes");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Opened a pull request"));
+
+    // Later work goes to the same pull request.
+    std::fs::write(view.agent.worktree.join("more.txt"), "more\n").unwrap();
+    assert_eq!(fixture.manager.open_pull_request(&id, "Address review").await.unwrap(), url);
+    assert_eq!(git::run(&remote, &["log", "-1", "--format=%s", &branch]).unwrap().trim(), "Address review");
+    assert_eq!(std::fs::read_to_string(&gh_log).unwrap().lines().count(), 1, "no second pull request");
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_pull_request_needs_a_remote_and_something_to_review() {
+    let fixture = Fixture::new("pull-request-refused");
+    fake_gh(&fixture);
+    let id = fixture.manager.create(&fixture.project.id, "Just say hello").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(fixture.manager.open_pull_request(&id, "Hello").await.unwrap_err().contains("no remote"));
+
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let error = fixture.manager.open_pull_request(&id, "Hello").await.unwrap_err();
+    assert!(error.contains("nothing on this branch"), "{error}");
+    assert!(fixture.manager.views().iter().find(|view| view.agent.id == id).unwrap().agent.pull_request.is_none());
+    fixture.manager.stop_all();
+}
+
 #[tokio::test]
 async fn a_failed_merge_keeps_the_agent_and_explains_why() {
     let fixture = Fixture::new("merge-fail");
@@ -1151,6 +1211,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 choice: None,
                 effort: None,
                 permission_mode: None,
+                pull_request: None,
                 created_at: now,
                 updated_at: now,
             },
