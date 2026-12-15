@@ -1,0 +1,4 @@
+# Everyone builds, formats and lints with the same Rust: rustfmt and clippy change between releases.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
