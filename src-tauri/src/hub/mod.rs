@@ -2,7 +2,8 @@
 //! Code reaches them as an MCP server; agents in Vixen's engine call the same tools directly.
 
 pub mod http;
-pub mod tools;
+pub mod team;
+mod tools;
 
 use crate::agents::{AgentManager, AgentTools};
 use crate::engine::tools::{BoxFuture, Decision, Extras, Outcome, Spec};

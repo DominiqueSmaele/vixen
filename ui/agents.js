@@ -31,6 +31,8 @@ const agentState = {
     /** The Settings permission mode, and the one picked for the next agent (null follows it). */
     defaultPermission: 'auto',
     permissionChoice: null,
+    /** The next new agent leads a team. */
+    leadChoice: false,
     /** The composer menu that is open: 'model', 'effort', 'permission' or null. */
     openMenu: null,
     /** Branches a new agent can start from, per project, and the one picked (null: the checked-out one). */
@@ -69,6 +71,9 @@ const agentIcons = {
     play: '<svg viewBox="0 0 24 24"><path d="M7 5v14l11-7Z"/></svg>',
     stopSquare: '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
     logs: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13"/></svg>',
+    team: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.4"/><path d="M3.5 19c.6-3 2.8-5 5.5-5s4.9 2 5.5 5M15 14.2c2.6-.4 4.8 1.3 5.5 4.3"/></svg>',
+    review: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5M8.5 11l1.8 1.8 3.4-3.6"/></svg>',
+    corner: '<svg viewBox="0 0 24 24"><path d="M7 4v8a4 4 0 0 0 4 4h7m-3-3 3 3-3 3"/></svg>',
     coin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M14.5 9.5c-.5-1-1.4-1.5-2.5-1.5-1.5 0-2.5.8-2.5 2s1 1.6 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1.1 0-2-.5-2.5-1.5M12 6.5V8M12 16v1.5"/></svg>',
     tools: {
         Bash: '<svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 16h7"/></svg>',
@@ -125,16 +130,36 @@ function cardStatus(agent) {
 
 function taskCard(agent) {
     const project = projectOf(agent);
+    const role = Agents.roleLabel(agent);
     return `
         <button class="task-card ${agent.id === agentState.selectedAgentId ? 'selected' : ''}" data-agent="${escapeHtml(agent.id)}">
             <span class="task-line">
                 ${badgeHtml(project?.name ?? '?')}
                 <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
+                ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
                 ${cardStatus(agent)}
             </span>
             <span class="task-title">${escapeHtml(agent.title)}</span>
             <span class="task-line task-branch">${agentIcons.branch}<span>${escapeHtml(agent.branch)}</span></span>
         </button>`;
+}
+
+/** A worker or reviewer under the agent that started it: one line. */
+function childCard(agent) {
+    const role = Agents.roleLabel(agent);
+    return `
+        <button class="task-card task-child ${agent.id === agentState.selectedAgentId ? 'selected' : ''}" data-agent="${escapeHtml(agent.id)}">
+            <span class="task-line">
+                <span class="child-corner">${agentIcons.corner}</span>
+                <span class="task-title">${escapeHtml(agent.title)}</span>
+                ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
+                ${cardStatus(agent)}
+            </span>
+        </button>`;
+}
+
+function familyHtml(family) {
+    return taskCard(family.agent) + (family.children.length ? `<div class="task-children">${family.children.map(childCard).join('')}</div>` : '');
 }
 
 function renderTaskList() {
@@ -153,7 +178,7 @@ function renderTaskList() {
         return;
     }
 
-    const sections = Agents.sectionAgents(visible);
+    const sections = Agents.sectionFamilies(visible);
     const section = (key, label, agents, collapsible = false) => {
         if (agents.length === 0) return '';
         const open = !collapsible || agentState.settledOpen || agentState.search;
@@ -163,7 +188,7 @@ function renderTaskList() {
                     <span>${label}</span><span class="task-section-count">${agents.length}</span>
                     ${collapsible ? `<span class="task-section-chevron ${open ? 'open' : ''}">${agentIcons.chevron}</span>` : ''}
                 </button>
-                ${open ? agents.map(taskCard).join('') : ''}
+                ${open ? agents.map(familyHtml).join('') : ''}
             </div>`;
     };
 
@@ -203,6 +228,7 @@ function renderAgentMain() {
                 ${badgeHtml(project?.name ?? '?')}
                 <span class="crumb-muted">${escapeHtml(project?.name ?? '')}</span>
                 <span class="crumb-separator">/</span>
+                ${parentCrumbHtml(agent)}
                 <span class="crumb-title" title="${escapeHtml(agent.title)}">${escapeHtml(agent.title)}</span>
             </div>
             <div class="toolbar">
@@ -225,6 +251,16 @@ function renderAgentMain() {
     } else {
         renderDiff();
     }
+}
+
+function parentOf(agent) {
+    return agent?.parent_id ? agentState.agents.find((candidate) => candidate.id === agent.parent_id) : null;
+}
+
+function parentCrumbHtml(agent) {
+    const parent = parentOf(agent);
+    if (!parent) return '';
+    return `<button class="crumb-link" data-agent="${escapeHtml(parent.id)}" title="Open ${escapeHtml(parent.title)}">${escapeHtml(parent.title)}</button><span class="crumb-separator">/</span>`;
 }
 
 function composerHtml(agent) {
@@ -282,9 +318,33 @@ function sidePanelHtml(agent) {
             ${agent.cost_usd > 0 ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.formatCost(agent.cost_usd))}</span></div>` : ''}
             ${Agents.tokenTotal(agent.tokens) > 0 ? `<div class="panel-row static" title="${escapeHtml(Agents.tokenBreakdown(agent.tokens))}">${agentIcons.tokens}<span>Tokens</span><span class="panel-value">${escapeHtml(Agents.formatTokens(Agents.tokenTotal(agent.tokens)))}</span></div>` : ''}
         </div>
+        ${panelActionsHtml(agent, finish)}`;
+}
+
+function panelActionsHtml(agent, finish) {
+    const parent = parentOf(agent);
+    if (agent.role === 'reviewer') {
+        const author = parent ? escapeHtml(parent.title) : 'the author';
+        return `
+        <div class="panel-section panel-actions">
+            <button class="button button-primary" data-action="send-review" ${finish && parent ? '' : 'disabled'} title="Send the review to ${author} to act on">${agentIcons.send} Send review to agent</button>
+            <button class="button button-ghost danger-text" data-action="discard">${agentIcons.trash} Discard review</button>
+        </div>`;
+    }
+    const review = `<button class="button" data-action="review" ${finish ? '' : 'disabled'} title="Another agent reviews these changes, without editing them">${agentIcons.review} Review changes</button>`;
+    if (agent.role === 'worker') {
+        return `
+        <div class="panel-section panel-actions">
+            <button class="button button-primary" data-action="merge" ${finish && parent ? '' : 'disabled'} title="Commit and merge into ${escapeHtml(agent.base_branch)}, its lead's branch">${agentIcons.merge} Commit &amp; merge into lead</button>
+            ${review}
+            <button class="button button-ghost danger-text" data-action="discard">${agentIcons.trash} Discard</button>
+        </div>`;
+    }
+    return `
         <div class="panel-section panel-actions">
             <button class="button ${agent.pull_request ? '' : 'button-primary'}" data-action="merge" ${finish ? '' : 'disabled'} title="${finish ? `Commit, put on top of ${escapeHtml(agent.base_branch)} and push` : 'Available once the agent has finished'}">${agentIcons.merge} Commit, merge &amp; push</button>
             <button class="button ${agent.pull_request ? 'button-primary' : ''}" data-action="pull-request" ${finish ? '' : 'disabled'} title="${finish ? (agent.pull_request ? 'Commit and push to the open pull request' : `Commit, push the branch and open a pull request into ${escapeHtml(agent.base_branch)}`) : 'Available once the agent has finished'}">${agentIcons.pullRequest} ${agent.pull_request ? 'Commit &amp; push to PR' : 'Commit, push &amp; open PR'}</button>
+            ${review}
             <button class="button button-ghost danger-text" data-action="discard">${agentIcons.trash} Discard</button>
         </div>`;
 }
@@ -628,6 +688,7 @@ function renderNewTask(main) {
                     <div class="composer-options">
                         <span id="base-slot">${basePickerHtml(project)}</span>
                         <span id="permission-slot">${permissionPickerHtml(null)}</span>
+                        <button type="button" class="picker-button lead-toggle ${agentState.leadChoice ? 'on' : ''}" data-action="toggle-lead" aria-pressed="${agentState.leadChoice}" title="Lead a team: the agent splits the task among worker agents, each in its own worktree, and merges their work">${agentIcons.team}<span>Lead</span></button>
                     </div>
                     <div class="composer-actions">
                         <span id="effort-slot">${effortPickerHtml(null)}</span>
@@ -697,6 +758,10 @@ function toolGroupHtml(entries, indices, agent, isLast) {
 function entryHtml(entry, index) {
     switch (entry.kind) {
         case 'user':
+            if (entry.text.startsWith('[Vixen] ')) {
+                // A report from one of its agents, sent by Vixen.
+                return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.team} From your team</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(8))}</div></div>`;
+            }
             return `<div class="block message-user" data-entry="${index}"><div class="bubble">${escapeHtml(entry.text)}</div></div>`;
         case 'assistant':
             // A reply being written can be empty for a moment (a retried request).
@@ -929,8 +994,9 @@ async function startAgent(projectId, prompt) {
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
     const baseBranch = agentState.baseChoice;
-    const created = await call('create_agent', { projectId, prompt, choice, effort, permissionMode, baseBranch });
+    const created = await call('create_agent', { projectId, prompt, choice, effort, permissionMode, baseBranch, lead: agentState.leadChoice });
     agentState.baseChoice = null;
+    agentState.leadChoice = false;
     agentState.drafts[`new:${projectId}`] = '';
     agentState.modelChoice = null;
     agentState.effortChoice = null;
@@ -955,13 +1021,16 @@ async function sendToAgent(text) {
 async function mergeAgent() {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
+    const worker = agent.role === 'worker';
     const result = await showDialog({
-        title: 'Commit, merge & push',
-        body: `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, puts it on top of <code>${escapeHtml(agent.base_branch)}</code>, pushes, and removes the worktree.</p>`,
+        title: worker ? 'Commit & merge into lead' : 'Commit, merge & push',
+        body: worker
+            ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into its lead's branch <code>${escapeHtml(agent.base_branch)}</code>, and removes the worktree.</p>`
+            : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, puts it on top of <code>${escapeHtml(agent.base_branch)}</code>, pushes, and removes the worktree.</p>`,
         input: { value: agent.title, placeholder: 'Commit message' },
         actions: [
             { label: 'Cancel', value: null },
-            { label: 'Commit, merge & push', value: 'merge', className: 'button-primary' },
+            { label: worker ? 'Commit & merge' : 'Commit, merge & push', value: 'merge', className: 'button-primary' },
         ],
     });
     if (!result?.value?.trim()) return;
@@ -1015,12 +1084,21 @@ async function openPullRequest() {
     }
 }
 
+function childNote(agent) {
+    const children = agentState.agents.filter((candidate) => candidate.parent_id === agent.id);
+    if (!children.length) return '';
+    return `<p class="dialog-text dialog-note">Its ${children.length === 1 ? 'agent goes' : `${children.length} agents go`} with it: ${children.map((child) => escapeHtml(child.title)).join(', ')}.</p>`;
+}
+
 async function discardAgent() {
     const agent = selectedAgent();
     if (!agent) return;
     const result = await showDialog({
-        title: 'Discard this agent?',
-        body: `<p class="dialog-text">Its worktree, the branch <code>${escapeHtml(agent.branch)}</code> and every change on it are deleted. This can't be undone.</p>`,
+        title: agent.role === 'reviewer' ? 'Discard this review?' : 'Discard this agent?',
+        body:
+            agent.role === 'reviewer'
+                ? '<p class="dialog-text">The reviewer stops and its review is deleted. The changes it reviewed stay.</p>'
+                : `<p class="dialog-text">Its worktree, the branch <code>${escapeHtml(agent.branch)}</code> and every change on it are deleted. This can't be undone.</p>${childNote(agent)}`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Discard', value: 'discard', className: 'button-danger' },
@@ -1029,6 +1107,12 @@ async function discardAgent() {
     if (!result) return;
     await call('discard_agent', { id: agent.id });
     toast('Agent discarded');
+}
+
+async function reviewAgent(agent) {
+    const created = await call('review_agent', { id: agent.id });
+    agentState.agents = Agents.upsertById(agentState.agents, created);
+    await selectAgent(created.id);
 }
 
 // ---- Events -------------------------------------------------------------------------------
@@ -1070,6 +1154,17 @@ function handleAction(action, agent) {
         case 'project-settings':
             editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
             break;
+        case 'toggle-lead':
+            agentState.leadChoice = !agentState.leadChoice;
+            document.querySelector('.lead-toggle')?.classList.toggle('on', agentState.leadChoice);
+            document.querySelector('.lead-toggle')?.setAttribute('aria-pressed', String(agentState.leadChoice));
+            break;
+        case 'review':
+            if (agent) reviewAgent(agent).catch(() => {});
+            break;
+        case 'send-review':
+            if (agent) call('send_review', { id: agent.id }).then(() => selectAgent(agent.parent_id)).catch(() => {});
+            break;
         case 'toggle-panel':
             agentState.panelOpen = !agentState.panelOpen;
             localStorage.setItem('vixen.panel', agentState.panelOpen ? 'open' : 'closed');
@@ -1103,6 +1198,11 @@ function bindAgentEvents() {
     const main = $('#agent-main');
 
     main.addEventListener('click', (event) => {
+        const parent = event.target.closest('.crumb-link[data-agent]');
+        if (parent) {
+            selectAgent(parent.dataset.agent);
+            return;
+        }
         const link = event.target.closest('a[data-href]');
         if (link) {
             event.preventDefault();
@@ -1329,8 +1429,10 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
         { label: 'Copy Worktree Path', disabled: !agent.base_commit, run: () => copyText(agent.worktree) },
         ContextMenu.SEPARATOR,
         { label: 'Stop', hidden: !busy, run: () => call('stop_agent', { id: agent.id }) },
-        { label: 'Commit, Merge & Push…', disabled: !finish, run: () => withAgent(agent.id, mergeAgent) },
-        { label: agent.pull_request ? 'Commit & Push to Pull Request…' : 'Commit, Push & Open Pull Request…', disabled: !finish, run: () => withAgent(agent.id, openPullRequest) },
+        { label: 'Review Changes', hidden: agent.role === 'reviewer', disabled: !finish, run: () => reviewAgent(agent).catch(() => {}) },
+        { label: 'Send Review to Agent', hidden: agent.role !== 'reviewer', disabled: !finish, run: () => call('send_review', { id: agent.id }).catch(() => {}) },
+        { label: agent.role === 'worker' ? 'Commit & Merge into Lead…' : 'Commit, Merge & Push…', hidden: agent.role === 'reviewer', disabled: !finish, run: () => withAgent(agent.id, mergeAgent) },
+        { label: agent.pull_request ? 'Commit & Push to Pull Request…' : 'Commit, Push & Open Pull Request…', hidden: agent.role === 'reviewer' || agent.role === 'worker', disabled: !finish, run: () => withAgent(agent.id, openPullRequest) },
         ContextMenu.SEPARATOR,
         { label: 'Discard…', danger: true, run: () => withAgent(agent.id, discardAgent) },
     ];

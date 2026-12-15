@@ -8,6 +8,7 @@ pub mod git;
 pub mod setup;
 pub mod shell_env;
 pub mod stream;
+pub mod team;
 
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use crate::engine::tools::{BoxFuture, Extras};
 use crate::engine::{self, Input};
 use crate::providers::Endpoint;
@@ -88,9 +89,35 @@ pub enum AgentStatus {
     Failed,
 }
 
+/// What an agent is for.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// A task on its own.
+    #[default]
+    Solo,
+    /// Splits its task among worker agents it starts, and merges their work into its branch.
+    Lead,
+    /// Started by another agent for part of its task, in a worktree branched from that agent's branch.
+    Worker,
+    /// Reviews another agent's changes in that agent's worktree, without changing anything.
+    Reviewer,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub id: String,
+    /// The agent that started this one: a worker's lead, a reviewer's author.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub role: Role,
+    /// Its finished turns are reported to its parent, which hears of them as a message.
+    #[serde(default)]
+    pub reports: bool,
+    /// Finished a turn its parent hasn't heard about yet.
+    #[serde(default)]
+    pub unreported: bool,
     pub project_id: String,
     pub title: String,
     pub branch: String,
@@ -155,6 +182,8 @@ pub struct Picks {
     pub permission_mode: Option<String>,
     /// The branch to start from. None is the branch the project is on.
     pub base_branch: Option<String>,
+    /// Lead a team: split the task among worker agents.
+    pub lead: bool,
 }
 
 /// The branches a new agent can start from.
@@ -220,6 +249,8 @@ pub struct AgentManager {
     /// Agents' apps running for a preview. Never locked while `agents` is wanted.
     dev: Mutex<HashMap<String, DevServer>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
+    /// Itself, for work it starts from places that only borrow it.
+    this: Weak<AgentManager>,
 }
 
 /// Which model an agent runs on, and through which provider.
@@ -351,7 +382,8 @@ impl AgentManager {
             let _ = slot.set(launch());
         });
 
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             host,
             data_dir,
             worktree_root,
@@ -521,7 +553,13 @@ impl AgentManager {
     /// Start a new agent on `prompt` in its own worktree, with what the composer picked for it.
     /// Returns at once; the worktree is prepared and the agent started in the background.
     pub fn create_picked(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch } = picks;
+        let role = if picks.lead { Role::Lead } else { Role::Solo };
+        self.create_agent(project_id, prompt, picks, None, role, false)
+    }
+
+    /// Start an agent. Workers and reviewers come with the agent that started them.
+    fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
+        let Picks { choice, effort, permission_mode, base_branch, lead: _ } = picks;
         check_effort(effort.as_deref())?;
         check_permission_mode(permission_mode.as_deref())?;
         let prompt = prompt.trim();
@@ -532,6 +570,9 @@ impl AgentManager {
             self.options.lock().unwrap().check(choice)?;
         }
         let project = self.project(project_id)?;
+        if role == Role::Reviewer {
+            return self.create_reviewer(&project, prompt, parent.ok_or("A reviewer needs an agent to review.")?, choice, effort, reports);
+        }
         let base_branch = match base_branch.filter(|branch| !branch.is_empty()) {
             Some(branch) if git::local_branches(&project.path)?.contains(&branch) => branch,
             Some(branch) => return Err(format!("There's no branch '{branch}' in {}.", project.name)),
@@ -543,6 +584,10 @@ impl AgentManager {
 
         let agent = Agent {
             id: new_id(),
+            parent_id: parent.map(|parent| parent.id.clone()),
+            role,
+            reports,
+            unreported: false,
             project_id: project.id.clone(),
             title,
             branch,
@@ -664,6 +709,11 @@ impl AgentManager {
             return Err("Write a commit message.".into());
         }
         let (agent, project) = self.finishable(id)?;
+        match agent.role {
+            Role::Reviewer => return Err("A reviewer changes nothing, so there's nothing to open a pull request for.".into()),
+            Role::Worker => return Err("A worker's branch goes into its lead's branch. Merge it instead.".into()),
+            _ => {}
+        }
         if !git::has_remote(&project.path) {
             return Err("This project has no remote called origin to push to.".into());
         }
@@ -785,6 +835,12 @@ impl AgentManager {
             return Err("Write a commit message.".into());
         }
         let (agent, project) = self.finishable(id)?;
+        match agent.role {
+            Role::Reviewer => return Err("A reviewer changes nothing, so there's nothing to merge.".into()),
+            Role::Worker => return self.merge_into_parent(id, message).await,
+            _ => {}
+        }
+        self.clear_children_for_merge(id).await?;
         self.kill(id);
         self.stop_dev_server(id);
 
@@ -824,6 +880,16 @@ impl AgentManager {
     /// Throw the agent's work away: process, worktree and branch.
     pub async fn discard(&self, id: &str) -> Result<(), String> {
         let agent = self.with_agent(id, |saved| saved.agent.clone())?;
+        // Its workers and reviewers go with it.
+        for child in self.children(id) {
+            Box::pin(self.discard(&child.id)).await?;
+        }
+        if agent.role == Role::Reviewer {
+            // The worktree is its author's.
+            self.kill(id);
+            self.forget(id);
+            return Ok(());
+        }
         let repo = self.project(&agent.project_id).map(|project| project.path).ok();
         self.kill(id);
         self.stop_dev_server(id);
@@ -1209,6 +1275,8 @@ impl AgentManager {
 
     /// Start the agent on its model: in Claude Code, or in the engine for any other provider.
     fn start(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let agent_now = self.agent(id)?;
+        let role = agent_now.role;
         let (worktree, session_id, branch, base, choice, own_effort, own_mode, env) = self.with_agent(id, |saved| {
             let agent = &saved.agent;
             (
@@ -1242,6 +1310,7 @@ impl AgentManager {
         let tools = self.tools.get().cloned();
         let mut instructions = system_prompt(&worktree, &branch, &base, &options.instructions);
         instructions.push_str(&environment_prompt(&env));
+        instructions.push_str(&self.team_prompt(&agent_now));
         if let Some(tools) = &tools {
             instructions.push_str(&tools.instructions(id));
         }
@@ -1259,6 +1328,7 @@ impl AgentManager {
                 search: options.search.clone(),
                 history_file: self.history_file(id),
                 extras: tools.as_ref().and_then(|tools| tools.extras(id)),
+                read_only: role == Role::Reviewer,
             };
             return self.start_engine(id, setup);
         }
@@ -1281,6 +1351,10 @@ impl AgentManager {
             if !allowed.is_empty() {
                 command.arg(format!("--allowedTools={}", allowed.join(",")));
             }
+        }
+        if role == Role::Reviewer {
+            // It shares the author's worktree: it looks and runs things, but doesn't edit.
+            command.arg("--disallowedTools=Edit,Write,NotebookEdit,MultiEdit");
         }
         // Last: it runs over several lines.
         command.args(["--append-system-prompt", &instructions]);
@@ -1392,6 +1466,7 @@ impl AgentManager {
                         notification = Some((format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?")));
                     }
                     Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
+                        saved.agent.unreported = saved.agent.reports;
                         saved.agent.cost_usd += cost_usd;
                         saved.agent.tokens += *tokens;
                         saved.agent.unseen = true;
@@ -1419,6 +1494,9 @@ impl AgentManager {
             }
             if let Some((title, body)) = notification {
                 self.host.notify(&title, &body);
+            }
+            if matches!(event, Event::TurnEnded { .. }) {
+                self.report_after_turn(id);
             }
         }
     }
@@ -1452,6 +1530,7 @@ impl AgentManager {
             saved.agent.status = AgentStatus::Failed;
             saved.agent.error = Some(error.clone());
             saved.agent.unseen = true;
+            saved.agent.unreported = saved.agent.reports;
             saved.transcript.push(Entry::Notice { text: error.clone(), is_error: true })
         });
         if let Ok(index) = index {
@@ -1461,6 +1540,7 @@ impl AgentManager {
             if let Ok(title) = self.with_agent(id, |saved| saved.agent.title.clone()) {
                 self.host.notify(&title, "The agent failed.");
             }
+            self.report_after_turn(id);
         }
     }
 

@@ -2,7 +2,7 @@
 //! agent's own app. Engine agents call them directly; Claude Code agents through MCP.
 
 use super::http::{Request, Response};
-use super::Hub;
+use super::{team, Hub};
 use crate::engine::tools::{fail, html_to_text, ok, Decision, Outcome, Spec};
 use crate::mail::MailSummary;
 use serde_json::{json, Value};
@@ -102,17 +102,22 @@ const DEFS: &[Def] = &[
     },
 ];
 
-pub fn specs(_hub: &Hub, _agent: &str) -> Vec<Spec> {
-    DEFS.iter().map(|def| Spec { name: def.name.into(), description: def.description.into(), schema: (def.schema)() }).collect()
+pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
+    let mut specs: Vec<Spec> = DEFS.iter().map(|def| Spec { name: def.name.into(), description: def.description.into(), schema: (def.schema)() }).collect();
+    if team::offered(hub, agent) {
+        specs.extend(team::specs());
+    }
+    specs
 }
 
-pub fn is_ours(_hub: &Hub, _agent: &str, name: &str) -> bool {
-    DEFS.iter().any(|def| def.name == name)
+pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
+    DEFS.iter().any(|def| def.name == name) || (team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent))
 }
 
 /// Looking runs straight away; changing things asks first in the ask-first mode.
 pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
     let read_only = DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
+        || team::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")));
     if read_only || mode != "default" {
         Decision::Allow
@@ -122,13 +127,13 @@ pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
 }
 
 /// For the agent's system prompt.
-pub fn instructions(_hub: &Hub, _agent: &str) -> String {
-    "\n\nVixen's own tools (for Claude Code they are the `vixen` MCP server):\n\
+pub fn instructions(hub: &Hub, agent: &str) -> String {
+    let team = if team::offered(hub, agent) { "\n- agent_spawn, agent_list, agent_wait, agent_read, agent_send, agent_merge and agent_discard run your team." } else { "" };
+    format!("{}{team}", "\n\nVixen's own tools (for Claude Code they are the `vixen` MCP server):\n\
      - Mail the app sends is caught by Vixen, never delivered. Check it with mail_list, mail_read and mail_wait, for example to follow a verification or password reset link while testing.\n\
      - services lists Vixen's local MySQL, PostgreSQL, Redis and so on; service_start starts one if the app needs it.\n\
      - dev_server runs this worktree's app on its own port, so you can check pages with WebFetch or curl.\n\
-     - environment says how this worktree's app is set up."
-        .to_string()
+     - environment says how this worktree's app is set up.")
 }
 
 pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome {
@@ -159,6 +164,10 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
             _ => Err("service and name are required.".to_string()),
         },
         "dev_server" => dev_server(hub, agent, text("action").as_deref().unwrap_or("status")).await,
+        _ if team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent) => match hub.agents() {
+            Some(agents) => team::call(&agents, agent, name, input).await,
+            None => Err("Vixen's agents aren't available.".to_string()),
+        },
         _ => Err(format!("There is no Vixen tool called {name}.")),
     };
     match result {

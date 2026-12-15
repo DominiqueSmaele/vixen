@@ -250,6 +250,35 @@
         return sections;
     }
 
+    /**
+     * Agents with the agents they started (a lead's workers, an author's reviewers) under
+     * them, in the list's sections. A family goes where its most urgent member belongs.
+     * An agent whose parent isn't shown stands on its own.
+     */
+    function sectionFamilies(agents) {
+        const shown = new Set(agents.map((agent) => agent.id));
+        const byCreated = (a, b) => a.created_at.localeCompare(b.created_at);
+        const families = agents
+            .filter((agent) => !agent.parent_id || !shown.has(agent.parent_id))
+            .map((agent) => ({ agent, children: agents.filter((child) => child.parent_id === agent.id).sort(byCreated) }));
+        const sections = { attention: [], working: [], ready: [], settled: [] };
+        for (const family of families) {
+            const members = [family.agent, ...family.children];
+            if (members.some((agent) => agent.status === 'needs_you' || (agent.status === 'failed' && agent.unseen))) sections.attention.push(family);
+            else if (members.some((agent) => agent.status === 'working' || agent.status === 'preparing')) sections.working.push(family);
+            else if (members.some((agent) => agent.unseen)) sections.ready.push(family);
+            else sections.settled.push(family);
+        }
+        const latest = (family) => [family.agent, ...family.children].map((agent) => agent.updated_at).sort().at(-1);
+        Object.values(sections).forEach((list) => list.sort((a, b) => latest(b).localeCompare(latest(a))));
+        return sections;
+    }
+
+    /** The short label a card shows for what an agent is, if anything. */
+    function roleLabel(agent) {
+        return { lead: 'Lead', worker: 'Worker', reviewer: 'Review' }[agent?.role] ?? '';
+    }
+
     /** Agents whose title, branch or project name contains every word of the query. */
     function filterAgents(agents, projects, query) {
         const words = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
@@ -299,6 +328,8 @@
         groupEntries,
         toolNames,
         sectionAgents,
+        sectionFamilies,
+        roleLabel,
         filterAgents,
         projectBadge,
     };

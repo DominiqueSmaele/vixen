@@ -1,0 +1,313 @@
+//! Agents that work together. A lead splits its task among workers, each in a worktree
+//! branched from the lead's branch, and merges their work into its own. A reviewer reads
+//! another agent's changes in that agent's worktree. Finished workers are reported to their
+//! lead as a message, so a lead that ended its turn wakes up to hear of them.
+
+use super::*;
+
+/// How much of a worker's final message a report quotes.
+const REPORT_CHARS: usize = 4_000;
+
+/// What a lead hears about one of its agents.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChildView {
+    pub id: String,
+    pub title: String,
+    pub role: Role,
+    pub branch: String,
+    pub status: AgentStatus,
+    pub error: Option<String>,
+    /// Its last message: for a finished turn, its report.
+    pub last_message: Option<String>,
+}
+
+impl AgentManager {
+    /// The agents this one started, oldest first.
+    pub fn children(&self, id: &str) -> Vec<Agent> {
+        let mut children: Vec<Agent> = self.agents.lock().unwrap().values().filter(|saved| saved.agent.parent_id.as_deref() == Some(id)).map(|saved| saved.agent.clone()).collect();
+        children.sort_by_key(|agent| agent.created_at);
+        children
+    }
+
+    /// One of `parent`'s agents, as a lead sees it. Errors for an agent that isn't its own.
+    pub fn child(&self, parent: &str, id: &str) -> Result<ChildView, String> {
+        let agent = self.agent(id).map_err(|_| format!("There's no agent {id}."))?;
+        if agent.parent_id.as_deref() != Some(parent) {
+            return Err(format!("Agent {id} isn't one you started."));
+        }
+        Ok(ChildView {
+            last_message: self.last_message(id),
+            id: agent.id,
+            title: agent.title,
+            role: agent.role,
+            branch: agent.branch,
+            status: agent.status,
+            error: agent.error,
+        })
+    }
+
+    /// The agent's last message, which after a finished turn is its report.
+    pub fn last_message(&self, id: &str) -> Option<String> {
+        self.with_agent(id, |saved| {
+            saved.transcript.entries.iter().rev().find_map(|entry| match entry {
+                Entry::Assistant { text, .. } if !text.trim().is_empty() => Some(text.trim().to_string()),
+                _ => None,
+            })
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// The files an agent changed and by how much, as `git diff --stat` puts it.
+    pub async fn diff_stat(&self, id: &str) -> Result<String, String> {
+        let (worktree, base) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone()))?;
+        if base.is_empty() {
+            return Ok("Not set up yet.".into());
+        }
+        tokio::task::spawn_blocking(move || {
+            git::run(&worktree, &["add", "--all", "--intent-to-add"])?;
+            let stat = git::run(&worktree, &["diff", "--stat", &base])?;
+            Ok(if stat.trim().is_empty() { "No changes.".to_string() } else { stat.trim_end().to_string() })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// The lead has heard about these agents' latest turns.
+    pub fn mark_reported(&self, ids: &[String]) {
+        for id in ids {
+            let _ = self.change(id, true, |saved| saved.agent.unreported = false);
+        }
+    }
+
+    /// Start a worker, or a reviewer of `parent`'s changes, on `task`. For leads, through their tools.
+    pub fn spawn(self: &Arc<Self>, parent: &str, task: &str, reviewer: bool) -> Result<AgentView, String> {
+        let lead = self.agent(parent)?;
+        if matches!(lead.role, Role::Worker | Role::Reviewer) {
+            return Err("Only an agent the user started can start agents of its own.".into());
+        }
+        if lead.base_commit.is_empty() {
+            return Err("Your worktree isn't set up yet.".into());
+        }
+        let picks = Picks { choice: lead.choice.clone(), effort: lead.effort.clone(), permission_mode: lead.permission_mode.clone(), base_branch: Some(lead.branch.clone()), lead: false };
+        let role = if reviewer { Role::Reviewer } else { Role::Worker };
+        self.create_agent(&lead.project_id, task, picks, Some(&lead), role, true)
+    }
+
+    /// Have another agent review this one's changes. Its review is for the user, who can pass it on.
+    pub fn review(self: &Arc<Self>, id: &str) -> Result<AgentView, String> {
+        let author = self.agent(id)?;
+        if author.role == Role::Reviewer {
+            return Err("That's a reviewer already.".into());
+        }
+        if author.base_commit.is_empty() {
+            return Err("The agent is still being set up.".into());
+        }
+        if matches!(author.status, AgentStatus::Working | AgentStatus::NeedsYou) {
+            return Err("The agent is still working. Review it once it's done.".into());
+        }
+        let picks = Picks { choice: author.choice.clone(), effort: author.effort.clone(), ..Picks::default() };
+        self.create_agent(&author.project_id, REVIEW_TASK, picks, Some(&author), Role::Reviewer, false)
+    }
+
+    /// Hand a reviewer's review to the agent it reviewed, to act on.
+    pub fn send_review(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let reviewer = self.agent(id)?;
+        let author = reviewer.parent_id.filter(|_| reviewer.role == Role::Reviewer).ok_or("That agent isn't a reviewer.")?;
+        let review = self.last_message(id).ok_or("The reviewer hasn't written a review yet.")?;
+        self.send(&author, &format!("A reviewer looked at your changes. Address what's worth fixing, and say what you chose not to change and why.\n\n{review}"))
+    }
+
+    /// A reviewer works in its author's worktree, on its branch, from the same base.
+    pub(super) fn create_reviewer(
+        self: &Arc<Self>,
+        project: &Project,
+        prompt: &str,
+        author: &Agent,
+        choice: Option<ModelChoice>,
+        effort: Option<String>,
+        reports: bool,
+    ) -> Result<AgentView, String> {
+        let now = Local::now();
+        let agent = Agent {
+            id: new_id(),
+            parent_id: Some(author.id.clone()),
+            role: Role::Reviewer,
+            reports,
+            unreported: false,
+            project_id: project.id.clone(),
+            title: format!("Review: {}", author.title),
+            branch: author.branch.clone(),
+            worktree: author.worktree.clone(),
+            base_branch: author.base_branch.clone(),
+            base_commit: author.base_commit.clone(),
+            session_id: None,
+            status: AgentStatus::Working,
+            error: None,
+            cost_usd: 0.0,
+            tokens: Tokens::default(),
+            unseen: false,
+            choice,
+            effort,
+            permission_mode: author.permission_mode.clone(),
+            pull_request: None,
+            env: AgentEnv::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let id = agent.id.clone();
+        let mut transcript = Transcript::default();
+        transcript.push(Entry::User { text: prompt.to_string() });
+        let saved = Saved { agent, transcript };
+        self.persist(&saved);
+        let created = self.view(&saved, false);
+        self.agents.lock().unwrap().insert(id.clone(), saved);
+        self.host.emit("agent-changed", json!(created));
+        if let Err(error) = self.start(&id) {
+            self.fail(&id, error);
+        } else {
+            self.emit_agent(&id);
+            self.write(&id, Input::User(prompt.to_string()));
+        }
+        self.agent(&id).map(|agent| AgentView { agent, ..created })
+    }
+
+    /// A lead can't be merged while its workers still have work it hasn't taken.
+    pub(super) async fn clear_children_for_merge(&self, id: &str) -> Result<(), String> {
+        let children = self.children(id);
+        if let Some(worker) = children.iter().find(|child| child.role == Role::Worker) {
+            return Err(format!("“{}” is still open. Merge or discard its workers first.", worker.title));
+        }
+        for reviewer in children {
+            self.discard(&reviewer.id).await?;
+        }
+        Ok(())
+    }
+
+    /// Commit a worker's work and merge its branch into its lead's, in the lead's worktree.
+    pub(super) async fn merge_into_parent(&self, id: &str, message: &str) -> Result<String, String> {
+        let worker = self.agent(id)?;
+        let lead = self.agent(worker.parent_id.as_deref().ok_or("This worker has no lead.")?).map_err(|_| "Its lead is gone.".to_string())?;
+        let project = self.project(&worker.project_id)?;
+        self.clear_children_for_merge(id).await?;
+        self.kill(id);
+        self.stop_dev_server(id);
+        let message = message.to_string();
+        let (repo, from, into, branch) = (project.path.clone(), worker.worktree.clone(), lead.worktree.clone(), worker.branch.clone());
+        let outcome = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            git::commit_all(&from, &message)?;
+            if let Err(error) = git::run(&into, &["merge", "--no-edit", &branch]) {
+                let _ = git::run(&into, &["merge", "--abort"]);
+                return Err(format!("Its branch conflicts with yours, so nothing was merged. Ask it to merge your branch into its own and resolve the conflicts, then try again.\n\n{error}"));
+            }
+            git::remove_worktree(&repo, &from, &branch)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        match outcome {
+            Ok(()) => {
+                let summary = format!("Merged “{}” into {}.", worker.title, lead.branch);
+                let index = self.update(&lead.id, |saved| saved.transcript.push(Entry::Notice { text: summary.clone(), is_error: false }))?;
+                self.emit_entry(&lead.id, index);
+                self.release(id).await;
+                self.forget(id);
+                Ok(summary)
+            }
+            Err(error) => {
+                let index = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: format!("Merge failed: {error}"), is_error: true }))?;
+                self.emit_entry(id, index);
+                Err(error)
+            }
+        }
+    }
+
+    /// After an agent's turn: tell its lead if the lead is free to hear it, and tell the agent
+    /// itself what its own agents finished while it was busy.
+    pub(super) fn report_after_turn(&self, id: &str) {
+        let Ok(agent) = self.agent(id) else { return };
+        if let Some(parent) = agent.parent_id.as_deref().filter(|_| agent.unreported) {
+            self.report_to(parent);
+        }
+        self.report_to(id);
+    }
+
+    fn report_to(&self, parent: &str) {
+        let Ok(lead) = self.agent(parent) else { return };
+        if lead.status != AgentStatus::Idle {
+            // Busy: it hears of them when its turn ends, unless it looks itself first.
+            return;
+        }
+        let finished: Vec<Agent> = self.children(parent).into_iter().filter(|child| child.unreported).collect();
+        if finished.is_empty() {
+            return;
+        }
+        let reports: Vec<String> = finished.iter().map(|child| self.report(child)).collect();
+        self.mark_reported(&finished.iter().map(|child| child.id.clone()).collect::<Vec<_>>());
+        let Some(this) = self.this.upgrade() else { return };
+        let _ = this.send(parent, &reports.join("\n\n---\n\n"));
+    }
+
+    fn report(&self, child: &Agent) -> String {
+        let kind = if child.role == Role::Reviewer { "Your reviewer" } else { "Your worker" };
+        let head = match child.status {
+            AgentStatus::Failed => format!("{kind} “{}” (id {}) failed: {}", child.title, child.id, child.error.as_deref().unwrap_or("no reason given")),
+            AgentStatus::NeedsYou => format!("{kind} “{}” (id {}) is waiting for the user to allow something.", child.title, child.id),
+            _ => format!("{kind} “{}” (id {}) finished its turn.", child.title, child.id),
+        };
+        let message = self.last_message(&child.id).map(|text| clip(&text, REPORT_CHARS)).unwrap_or_default();
+        let next = if child.role == Role::Reviewer {
+            "Fix what's worth fixing, or hand fixes to workers."
+        } else {
+            "Check its changes (agent_read gives its diff summary; its files are in its worktree), then agent_merge it into your branch, send it follow-ups with agent_send, or agent_discard it."
+        };
+        if message.is_empty() {
+            format!("[Vixen] {head}\n\n{next}")
+        } else {
+            format!("[Vixen] {head} Its last message:\n\n{message}\n\n{next}")
+        }
+    }
+
+    /// What an agent should know about the team it's part of.
+    pub(super) fn team_prompt(&self, agent: &Agent) -> String {
+        let parent = agent.parent_id.as_deref().and_then(|id| self.agent(id).ok());
+        match agent.role {
+            Role::Solo => String::new(),
+            Role::Lead => format!("\n\n{LEAD_PROMPT}"),
+            Role::Worker => format!(
+                "\n\nYou are a worker agent. Your lead, the agent “{}” on branch `{}`, gave you this task and merges your branch into its own when you're done. \
+                 Do the whole task in this worktree. When you finish, end with a short report for the lead: what you changed (files), how you checked it, and anything left open or worth knowing. \
+                 Don't merge, rebase onto other branches or push unless your lead asks you to.",
+                parent.as_ref().map(|lead| lead.title.as_str()).unwrap_or("?"),
+                parent.as_ref().map(|lead| lead.branch.as_str()).unwrap_or(&agent.base_branch),
+            ),
+            Role::Reviewer => format!(
+                "\n\nYou are a code reviewer, working in the worktree of the agent “{}”. Review its changes: everything that differs from commit {} (see `git diff {}` and `git status` for new files). \
+                 You can't edit files, and must not change anything another way either (no git commits, no formatting runs): the author works here too. You may run tests and read code. \
+                 Report problems ranked by how much they matter, each with file and line, why it's a problem and a concrete fix. Look for bugs, missed cases, security holes, missing tests and code that doesn't fit the project's style. \
+                 Skip nitpicks unless asked. End by saying plainly whether it's ready to merge.",
+                parent.as_ref().map(|author| author.title.as_str()).unwrap_or("?"),
+                agent.base_commit,
+                agent.base_commit,
+            ),
+        }
+    }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+
+const REVIEW_TASK: &str = "Review the changes on this branch.";
+
+const LEAD_PROMPT: &str = "You lead a team of agents. Split your task into pieces other agents can do side by side, and start a worker for each with agent_spawn: \
+each gets its own worktree, branched from your branch's last commit (commit first if they need your uncommitted changes), its own app port and database. \
+Give each worker a complete, self-contained task: what to change, where, how to check it, and what to leave alone. Pieces that touch different files merge without conflicts. \
+Small or tightly coupled work is quicker done yourself. \
+You're told when a worker finishes, as a message starting with [Vixen]; you can also check with agent_list and agent_wait. Read its report and check its changes, then merge it into your branch with agent_merge, \
+send it follow-ups with agent_send, or throw its work away with agent_discard. When the work is merged, run the tests, and consider a reviewer (agent_spawn with reviewer set) for a second look. \
+Then report to the user what was done. The user reviews and merges your branch.";

@@ -94,6 +94,8 @@ pub struct Setup {
     pub history_file: PathBuf,
     /// Vixen's own tools for this agent.
     pub extras: Option<Arc<dyn tools::Extras>>,
+    /// A reviewer: it looks and runs things, but doesn't edit files.
+    pub read_only: bool,
 }
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
@@ -429,6 +431,9 @@ impl Engine {
             let text_tools = self.text_tools;
             let native = !text_tools && self.client.searches();
             let mut tools = self.toolbox.tools(native);
+            if self.setup.read_only {
+                tools.retain(|tool| !matches!(tool.name.as_str(), "Write" | "Edit"));
+            }
             if !text_tools {
                 tools.push(task_spec());
             }
@@ -635,6 +640,9 @@ impl Engine {
     async fn run_call(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> Option<tools::Outcome> {
         if call.input.get("unparsed_arguments").is_some() {
             return Some(tools::Outcome { output: "Vixen couldn't read this tool input as JSON, so nothing ran. Send the input again as one JSON object.".into(), is_error: true });
+        }
+        if self.setup.read_only && matches!(call.name.as_str(), "Write" | "Edit") {
+            return Some(tools::fail("This agent reviews only: it can't change files. Describe the change in your review instead."));
         }
         if call.name == "Task" {
             let (outcome, tokens, cost) = until_interrupted(self.subtask(call), inbox, queued).await?;

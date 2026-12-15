@@ -213,3 +213,21 @@ test('gives each project a stable two-letter badge', () => {
     assert.deepEqual(logic.projectBadge('vixen'), logic.projectBadge('vixen'));
     assert.match(logic.projectBadge('vixen').color, /^#[0-9a-f]{6}$/);
 });
+
+test('agents started by another agent are listed under it, in its most urgent section', () => {
+    const at = (minute) => `2026-12-15T10:${String(minute).padStart(2, '0')}:00`;
+    const agents = [
+        { id: 'lead', role: 'lead', status: 'idle', unseen: false, created_at: at(0), updated_at: at(1) },
+        { id: 'w2', role: 'worker', parent_id: 'lead', status: 'idle', unseen: false, created_at: at(3), updated_at: at(3) },
+        { id: 'w1', role: 'worker', parent_id: 'lead', status: 'needs_you', unseen: true, created_at: at(2), updated_at: at(2) },
+        { id: 'solo', role: 'solo', status: 'idle', unseen: false, created_at: at(4), updated_at: at(9) },
+        { id: 'orphan', role: 'reviewer', parent_id: 'gone', status: 'working', unseen: false, created_at: at(5), updated_at: at(5) },
+    ];
+    const sections = logic.sectionFamilies(agents);
+    assert.deepEqual(sections.attention.map((family) => family.agent.id), ['lead']);
+    assert.deepEqual(sections.attention[0].children.map((agent) => agent.id), ['w1', 'w2'], 'oldest first');
+    assert.deepEqual(sections.working.map((family) => family.agent.id), ['orphan']);
+    assert.deepEqual(sections.settled.map((family) => family.agent.id), ['solo']);
+    assert.equal(logic.roleLabel(agents[0]), 'Lead');
+    assert.equal(logic.roleLabel(agents[3]), '');
+});

@@ -3605,3 +3605,119 @@ a.panel-row {
 .field-check input {
     margin-top: 2px;
 }
+
+/* ---- Teams: leads, workers, reviewers ------------------------------------------- */
+
+.task-children {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin: -2px 0 4px 14px;
+    padding-left: 6px;
+    border-left: 1px solid var(--border);
+}
+
+.task-child {
+    padding: 6px 8px;
+}
+
+.task-child .task-title {
+    flex: 1;
+    min-width: 0;
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 500;
+}
+
+.child-corner svg {
+    width: 12px;
+    height: 12px;
+    color: var(--faint);
+}
+
+.role-tag {
+    flex-shrink: 0;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--surface-3);
+    color: var(--muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 17px;
+}
+
+.role-tag.role-lead {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+}
+
+.lead-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    background: var(--surface-2);
+    color: var(--muted);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: default;
+}
+
+.lead-toggle svg {
+    width: 14px;
+    height: 14px;
+}
+
+.lead-toggle:hover {
+    border-color: color-mix(in srgb, var(--accent) 50%, var(--border-strong));
+}
+
+.lead-toggle.on {
+    border-color: transparent;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: 600;
+}
+
+.crumb-link {
+    max-width: 180px;
+    overflow: hidden;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.crumb-link:hover {
+    color: var(--text);
+    text-decoration: underline;
+}
+
+.message-report {
+    margin-top: 6px;
+    padding: 10px 14px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 10px;
+    background: var(--surface-2);
+}
+
+.report-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 4px;
+    color: var(--accent-text);
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+.report-head svg {
+    width: 14px;
+    height: 14px;
+}

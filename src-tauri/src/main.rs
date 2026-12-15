@@ -291,8 +291,19 @@ fn create_agent(
     effort: Option<String>,
     permission_mode: Option<String>,
     base_branch: Option<String>,
+    lead: Option<bool>,
 ) -> Result<AgentView, String> {
-    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch })
+    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false) })
+}
+
+#[tauri::command]
+fn review_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<AgentView, String> {
+    manager.review(&id)
+}
+
+#[tauri::command]
+fn send_review(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.send_review(&id)
 }
 
 #[derive(Serialize)]
@@ -920,6 +931,8 @@ fn main() {
             project_settings,
             save_project_settings,
             agent_dev_server,
+            review_agent,
+            send_review,
             preview_agent,
             stop_agent_dev_server,
             open_pull_request,
