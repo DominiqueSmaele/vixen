@@ -1494,7 +1494,7 @@ impl AgentManager {
             let copied = if copied.is_empty() { String::new() } else { format!(" Copied {} from the project.", copied.join(", ")) };
             let mut given = Vec::new();
             if let Some(url) = env.url() {
-                given.push(format!("its app runs at {url}"));
+                given.push(format!("the address {url} for its app"));
             }
             if let Some(database) = &env.database {
                 given.push(format!("its own database {}", database.name));
