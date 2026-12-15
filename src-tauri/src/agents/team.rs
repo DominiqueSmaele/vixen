@@ -90,6 +90,7 @@ impl AgentManager {
             base_branch: Some(lead.branch.clone()),
             lead: false,
             after: None,
+            images: Vec::new(),
         };
         let role = if reviewer { Role::Reviewer } else { Role::Worker };
         self.create_agent(&lead.project_id, task, picks, Some(&lead), role, true)
@@ -166,7 +167,7 @@ impl AgentManager {
         };
         let id = agent.id.clone();
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: prompt.to_string() });
+        transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new() });
         let saved = Saved { agent, transcript };
         self.persist(&saved);
         let created = self.view(&saved, false);
@@ -176,7 +177,7 @@ impl AgentManager {
             self.fail(&id, error);
         } else {
             self.emit_agent(&id);
-            self.write(&id, Input::User(prompt.to_string()));
+            self.write(&id, Input::User(prompt.to_string().into()));
         }
         self.agent(&id).map(|agent| AgentView { agent, ..created })
     }

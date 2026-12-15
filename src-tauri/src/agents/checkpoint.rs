@@ -35,7 +35,7 @@ impl AgentManager {
         let (status, worktree, commit, message) = self.with_agent(id, |saved| {
             let commit = saved.agent.checkpoints.iter().find(|checkpoint| checkpoint.entry == entry).map(|checkpoint| checkpoint.commit.clone());
             let message = match saved.transcript.entries.get(entry) {
-                Some(Entry::User { text }) => excerpt(text),
+                Some(Entry::User { text, .. }) => excerpt(text),
                 _ => String::new(),
             };
             (saved.agent.status, saved.agent.worktree.clone(), commit, message)

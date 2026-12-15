@@ -362,3 +362,13 @@ test('a template goes in place of an empty prompt, or after what is typed', () =
     assert.equal(logic.insertTemplate('  ', 'Add tests.'), 'Add tests.');
     assert.equal(logic.insertTemplate('Fix it\n', 'Add tests.'), 'Fix it\n\nAdd tests.');
 });
+
+test('a message takes a few small images of known types, and says why it left others out', () => {
+    const png = { type: 'image/png', size: 1000 };
+    assert.deepEqual(logic.attachable([png], 0), { take: [png], problem: null });
+    assert.match(logic.attachable([png, { type: 'application/pdf', size: 10 }], 0).problem, /Only PNG, JPEG, GIF and WebP/);
+    assert.match(logic.attachable([{ type: 'image/png', size: 6 * 1024 * 1024 }], 0).problem, /larger than 5 MB/);
+    const crowded = logic.attachable([png, png, png], 5);
+    assert.equal(crowded.take.length, 1);
+    assert.match(crowded.problem, /up to 6 images/);
+});

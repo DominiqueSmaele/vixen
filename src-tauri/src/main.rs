@@ -288,9 +288,11 @@ fn create_agent(
     base_branch: Option<String>,
     lead: Option<bool>,
     after: Option<String>,
+    images: Option<Vec<agents::Upload>>,
 ) -> Result<AgentView, String> {
     let after = after.filter(|id| !id.is_empty());
-    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after })
+    let images = images.unwrap_or_default();
+    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, images })
 }
 
 #[tauri::command]
@@ -355,8 +357,13 @@ fn project_branches(manager: State<Arc<AgentManager>>, project_id: String) -> Re
 }
 
 #[tauri::command]
-fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String) -> Result<(), String> {
-    manager.send(&id, &text)
+fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String, images: Option<Vec<agents::Upload>>) -> Result<(), String> {
+    manager.send_with(&id, &text, &images.unwrap_or_default())
+}
+
+#[tauri::command]
+fn attachment_data(manager: State<Arc<AgentManager>>, path: String) -> Result<String, String> {
+    manager.attachment_data(&path)
 }
 
 #[tauri::command]
@@ -956,6 +963,7 @@ fn main() {
             restore_checkpoint,
             continue_agent,
             raise_budget,
+            attachment_data,
             list_templates,
             save_template,
             delete_template,

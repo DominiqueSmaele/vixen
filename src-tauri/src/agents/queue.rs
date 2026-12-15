@@ -43,7 +43,7 @@ impl AgentManager {
             saved.agent.status = AgentStatus::Preparing;
             saved.agent.after = None;
             let prompt = saved.transcript.entries.iter().find_map(|entry| match entry {
-                Entry::User { text } => Some(text.clone()),
+                Entry::User { text, .. } => Some(text.clone()),
                 _ => None,
             });
             (saved.agent.project_id.clone(), prompt.unwrap_or_default())

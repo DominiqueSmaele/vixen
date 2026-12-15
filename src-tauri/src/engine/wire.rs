@@ -95,6 +95,10 @@ fn anthropic_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, Strin
     for item in history {
         match item {
             Item::User { text } => push(&mut messages, "user", "content", vec![json!({ "type": "text", "text": text })]),
+            Item::Image { attachment } => {
+                let blocks = attachment.base64().map(|data| json!({ "type": "image", "source": { "type": "base64", "media_type": attachment.media_type, "data": data } }));
+                push(&mut messages, "user", "content", blocks.into_iter().collect());
+            }
             Item::Assistant { api: Api::Anthropic, raw, .. } if raw.is_array() => push(&mut messages, "assistant", "content", raw.as_array().cloned().unwrap_or_default()),
             Item::Assistant { text, calls, .. } => {
                 let mut blocks = Vec::new();
@@ -188,6 +192,12 @@ fn openai_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
     for item in history {
         match item {
             Item::User { text } => messages.push(json!({ "role": "user", "content": text })),
+            Item::Image { attachment } => {
+                if let Some(data) = attachment.base64() {
+                    let url = format!("data:{};base64,{data}", attachment.media_type);
+                    messages.push(json!({ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": url } }] }));
+                }
+            }
             Item::Assistant { api: Api::OpenAi, raw, .. } if raw.is_object() => messages.push(raw.clone()),
             Item::Assistant { text, calls, .. } => messages.push(openai_message(text, calls)),
             Item::Results { outputs } => {
@@ -298,6 +308,10 @@ fn google_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
     for item in history {
         match item {
             Item::User { text } => push(&mut contents, "user", "parts", vec![json!({ "text": text })]),
+            Item::Image { attachment } => {
+                let parts = attachment.base64().map(|data| json!({ "inline_data": { "mime_type": attachment.media_type, "data": data } }));
+                push(&mut contents, "user", "parts", parts.into_iter().collect());
+            }
             Item::Assistant { api: Api::Google, raw, .. } if raw["parts"].is_array() => push(&mut contents, "model", "parts", raw["parts"].as_array().cloned().unwrap_or_default()),
             Item::Assistant { text, calls, .. } => {
                 let mut parts = Vec::new();
@@ -418,6 +432,34 @@ mod tests {
             Item::Results { outputs: vec![ToolOutput { id: "c1".into(), name: "Read".into(), output: "fn a() {}".into(), is_error: false }] },
             Item::User { text: "Also b".into() },
         ]
+    }
+
+    #[test]
+    fn an_attached_image_goes_to_each_provider_in_its_own_format_with_the_text() {
+        let path = std::env::temp_dir().join(format!("vixen-wire-{}.png", std::process::id()));
+        std::fs::write(&path, b"png!").unwrap();
+        let attachment = crate::engine::Attachment::from_path(&path).unwrap();
+        let history = vec![Item::Image { attachment: attachment.clone() }, Item::User { text: "What's wrong here?".into() }];
+
+        let anthropic = endpoint(Api::Anthropic, "anthropic", "https://api.anthropic.com/v1/messages");
+        let (_, _, body) = request(&ask(&anthropic, None), &history);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1, "image and text are one message");
+        assert_eq!(body["messages"][0]["content"][0], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "cG5nIQ=="}}));
+        assert_eq!(body["messages"][0]["content"][1]["text"], "What's wrong here?");
+
+        let openai = endpoint(Api::OpenAi, "openai", "https://api.openai.com/v1/chat/completions");
+        let (_, _, body) = request(&ask(&openai, None), &history);
+        assert_eq!(body["messages"][1]["content"][0]["image_url"]["url"], "data:image/png;base64,cG5nIQ==");
+
+        let google = endpoint(Api::Google, "google", "https://generativelanguage.googleapis.com/v1beta/models");
+        let (_, _, body) = request(&ask(&google, None), &history);
+        assert_eq!(body["contents"][0]["parts"][0]["inline_data"]["data"], "cG5nIQ==");
+        assert_eq!(body["contents"][0]["parts"][1]["text"], "What's wrong here?");
+
+        std::fs::remove_file(&path).unwrap();
+        let (_, _, body) = request(&ask(&anthropic, None), &history);
+        assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 1, "a deleted image is left out");
+        assert_eq!(attachment.media_type, "image/png");
     }
 
     #[test]

@@ -115,6 +115,7 @@ pub fn as_text(history: &[Item]) -> Vec<Item> {
         .iter()
         .map(|item| match item {
             Item::User { text } => Item::User { text: text.clone() },
+            Item::Image { .. } => item.clone(),
             Item::Assistant { api, text, calls, .. } => {
                 let mut text = text.clone();
                 // Calls written as blocks are in the text already; native ones (from before

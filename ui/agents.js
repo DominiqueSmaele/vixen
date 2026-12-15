@@ -10,6 +10,10 @@ const agentState = {
     selectedAgentId: null,
     newTaskProjectId: null,
     transcripts: {},
+    /** Images pasted or dropped into a composer, by the drafts' keys, until sent. */
+    attachments: {},
+    /** Attached images in the conversation, as data URLs, by their paths. */
+    imageUrls: {},
     view: 'chat',
     diff: null,
     diffFor: null,
@@ -276,6 +280,7 @@ function composerHtml(agent) {
     const placeholder = isBusy(agent) ? 'Add to this task. The agent reads it as soon as it can…' : 'Ask a follow-up…';
     return `
         <form class="composer" id="agent-composer">
+            ${attachmentsHtml(agent.id)}
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
             <div class="composer-bar">
                 <span id="permission-slot">${permissionPickerHtml(agent)}</span>
@@ -828,6 +833,7 @@ function renderNewTask(main) {
                 <button class="project-chip add" data-action="add-project">${agentIcons.plus} Add project</button>
             </div>
             <form class="composer composer-large" id="new-agent-composer" data-project="${escapeHtml(project?.id ?? '')}">
+                ${attachmentsHtml(`new:${project?.id}`)}
                 <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a Sentry link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
                     <div class="composer-options">
@@ -844,7 +850,7 @@ function renderNewTask(main) {
                     </div>
                 </div>
             </form>
-            <div class="composer-hint">Enter to start · Shift+Enter for a new line · ⌘N for another agent</div>
+            <div class="composer-hint">Enter to start · Shift+Enter for a new line · Paste or drop images · ⌘N for another agent</div>
         </div>`;
     autosize($('#new-agent-input'));
     loadBranches(project?.id);
@@ -911,7 +917,10 @@ function entryHtml(entry, index, agent) {
             }
             return `
                 <div class="block message-user" data-entry="${index}">
-                    <div class="bubble">${escapeHtml(entry.text)}</div>
+                    <div class="message-user-body">
+                        ${(entry.images ?? []).length ? `<div class="message-images">${entry.images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>` : ''}
+                        <div class="bubble">${escapeHtml(entry.text)}</div>
+                    </div>
                     ${Agents.canRestore(agent, index) ? `<button class="message-restore" data-restore="${index}" title="Put the files back to how they were before this message">${agentIcons.undo} Restore files</button>` : ''}
                 </div>`;
         case 'assistant':
@@ -966,6 +975,7 @@ function renderTranscript(jumpToBottom = false) {
         )
         .join('')}</div>`;
     body.scrollTop = stick ? body.scrollHeight : previousScroll;
+    loadImages(body);
 }
 
 function renderStatusLine() {
@@ -1145,11 +1155,23 @@ async function removeProject(id) {
 
 async function startAgent(projectId, prompt) {
     if (!projectId || !prompt.trim()) return;
+    const images = uploads(`new:${projectId}`);
     const choice = agentState.modelChoice ? ModelChoices.parseChoice(agentState.modelChoice) : null;
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
     const baseBranch = agentState.baseChoice;
-    const created = await call('create_agent', { projectId, prompt, choice, effort, permissionMode, baseBranch, lead: agentState.leadChoice, after: agentState.afterChoice });
+    const created = await call('create_agent', {
+        projectId,
+        prompt,
+        choice,
+        effort,
+        permissionMode,
+        baseBranch,
+        lead: agentState.leadChoice,
+        after: agentState.afterChoice,
+        images,
+    });
+    agentState.attachments[`new:${projectId}`] = [];
     agentState.baseChoice = null;
     agentState.afterChoice = null;
     agentState.leadChoice = false;
@@ -1163,14 +1185,81 @@ async function startAgent(projectId, prompt) {
 
 async function sendToAgent(text) {
     const agent = selectedAgent();
-    if (!agent || !text.trim()) return;
+    const images = uploads(agent?.id);
+    if (!agent || (!text.trim() && !images.length)) return;
     agentState.drafts[agent.id] = '';
     const input = $('#agent-input');
     if (input) {
         input.value = '';
         autosize(input);
     }
-    await call('send_to_agent', { id: agent.id, text });
+    await call('send_to_agent', { id: agent.id, text, images });
+    agentState.attachments[agent.id] = [];
+    const form = $('#agent-composer');
+    if (form) refreshAttachments(form);
+}
+
+// ---- Attached images ----------------------------------------------------------------
+
+/** Images waiting to go with the message typed in the composer `key` (the drafts' keys). */
+function attachmentsHtml(key) {
+    const images = agentState.attachments[key] ?? [];
+    return `<div class="composer-attachments" ${images.length ? '' : 'hidden'}>${images
+        .map(
+            (image, index) =>
+                `<span class="attachment"><img src="${escapeHtml(image.url)}" alt="Attached image"><button type="button" class="attachment-remove" data-remove-attachment="${index}" title="Remove this image">${agentIcons.cross}</button></span>`,
+        )
+        .join('')}</div>`;
+}
+
+function composerKey(form) {
+    return form.id === 'new-agent-composer' ? `new:${form.dataset.project}` : selectedAgent()?.id;
+}
+
+function refreshAttachments(form) {
+    const strip = form.querySelector('.composer-attachments');
+    if (strip) strip.outerHTML = attachmentsHtml(composerKey(form));
+}
+
+/** The images waiting in composer `key`, as Vixen takes them. */
+function uploads(key) {
+    return (agentState.attachments[key] ?? []).map(({ media_type, data }) => ({ media_type, data }));
+}
+
+async function attachFiles(form, files) {
+    const key = composerKey(form);
+    if (!key) return;
+    const current = agentState.attachments[key] ?? [];
+    const { take, problem } = Agents.attachable(files, current.length);
+    if (problem) toast(problem, 'error');
+    const read = await Promise.all(take.map(readImage));
+    agentState.attachments[key] = [...(agentState.attachments[key] ?? []), ...read];
+    refreshAttachments(form);
+}
+
+function readImage(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            const url = String(reader.result);
+            resolve({ media_type: file.type, data: url.slice(url.indexOf(',') + 1), url });
+        };
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+    });
+}
+
+/** Fill in the conversation's images, which Vixen keeps as files. */
+function loadImages(root) {
+    root.querySelectorAll('img[data-attachment]:not([src])').forEach((image) => {
+        const path = image.dataset.attachment;
+        call('attachment_data', { path })
+            .then((url) => {
+                agentState.imageUrls[path] = url;
+                image.src = url;
+            })
+            .catch(() => image.remove());
+    });
 }
 
 async function mergeAgent() {
@@ -1526,6 +1615,15 @@ function bindAgentEvents() {
             if (agentState.view === 'changes') loadDiff();
         }
         if (target.dataset.panelMenu && agent) openPanelMenu(target, agent);
+        if (target.dataset.removeAttachment !== undefined) {
+            const form = target.closest('form');
+            const key = form && composerKey(form);
+            if (key) {
+                agentState.attachments[key] = (agentState.attachments[key] ?? []).filter((_, index) => index !== Number(target.dataset.removeAttachment));
+                refreshAttachments(form);
+            }
+            return;
+        }
         if (target.dataset.restore && agent) restoreFiles(agent, Number(target.dataset.restore)).catch(() => {});
         if (target.dataset.openIn && agent) call('open_agent_in', { id: agent.id, target: target.dataset.openIn });
         if (target.dataset.action) handleAction(target.dataset.action, agent);
@@ -1545,6 +1643,23 @@ function bindAgentEvents() {
         if (event.target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
         event.preventDefault();
         event.target.closest('form')?.requestSubmit();
+    });
+
+    main.addEventListener('paste', (event) => {
+        const form = event.target.closest?.('form.composer');
+        const files = [...(event.clipboardData?.files ?? [])];
+        if (!form || !files.length) return;
+        event.preventDefault();
+        attachFiles(form, files).catch(() => {});
+    });
+    main.addEventListener('dragover', (event) => {
+        if (event.target.closest?.('form.composer') && event.dataTransfer?.types.includes('Files')) event.preventDefault();
+    });
+    main.addEventListener('drop', (event) => {
+        const form = event.target.closest?.('form.composer');
+        if (!form) return;
+        event.preventDefault();
+        attachFiles(form, [...(event.dataTransfer?.files ?? [])]).catch(() => {});
     });
 
     main.addEventListener('input', (event) => {

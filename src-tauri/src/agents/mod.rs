@@ -2,6 +2,7 @@
 //! Claude Code CLI (driven headless over stream-json) or in Vixen's own engine on any
 //! provider's API; both report the same events, so Vixen draws the conversation itself.
 
+mod attachments;
 mod checkpoint;
 pub mod diff;
 pub mod environment;
@@ -18,6 +19,7 @@ use crate::engine::rules::{Rules, Ruling};
 use crate::engine::tools::{BoxFuture, Decision, Extras, Toolbox};
 use crate::engine::{self, Input};
 use crate::providers::Endpoint;
+pub use attachments::Upload;
 pub use checkpoint::Checkpoint;
 use environment::{AgentEnv, Database};
 use serde::{Deserialize, Serialize};
@@ -234,6 +236,8 @@ pub struct Picks {
     pub lead: bool,
     /// Start only once this agent is merged.
     pub after: Option<String>,
+    /// Images attached to the task.
+    pub images: Vec<Upload>,
 }
 
 /// The branches a new agent can start from.
@@ -627,7 +631,7 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, images } = picks;
         if let Some(after) = &after {
             let first = self.agent(after).map_err(|_| "The task it should follow no longer exists.".to_string())?;
             if first.project_id != project_id || first.role == Role::Reviewer {
@@ -692,8 +696,9 @@ impl AgentManager {
             updated_at: now,
         };
         let id = agent.id.clone();
+        let images = self.store_images(&id, &images)?;
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: prompt.to_string() });
+        transcript.push(Entry::User { text: prompt.to_string(), images });
         let saved = Saved { agent, transcript };
         self.persist(&saved);
         let created = self.view(&saved, false);
@@ -740,16 +745,32 @@ impl AgentManager {
             }
             // Set up and running: the screen still shows "Setting up" until it hears so.
             manager.emit_agent(&id);
-            manager.write(&id, Input::User(prompt));
+            let images = manager
+                .with_agent(&id, |saved| {
+                    saved.transcript.entries.iter().find_map(|entry| match entry {
+                        Entry::User { images, .. } => Some(images.clone()),
+                        _ => None,
+                    })
+                })
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            manager.write(&id, Input::User(attachments::message(prompt, &images)));
         });
     }
 
     /// Send a follow-up. A stopped agent (after a restart, or a crash) is resumed first.
     pub fn send(self: &Arc<Self>, id: &str, text: &str) -> Result<(), String> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(());
-        }
+        self.send_with(id, text, &[])
+    }
+
+    /// Send a follow-up with images.
+    pub fn send_with(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload]) -> Result<(), String> {
+        let text = match text.trim() {
+            "" if uploads.is_empty() => return Ok(()),
+            "" => "Look at the attached image.",
+            text => text,
+        };
         let status = self.with_agent(id, |saved| saved.agent.status)?;
         if status == AgentStatus::Preparing {
             return Err("The agent is still being set up. Try again in a moment.".into());
@@ -769,12 +790,13 @@ impl AgentManager {
         // A message that starts a turn gets a snapshot of the files from before it; one sent
         // while the agent works joins that turn.
         let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
+        let images = self.store_images(id, uploads)?;
         let index = self.update(id, |saved| {
             saved.agent.status = AgentStatus::Working;
             saved.agent.error = None;
             saved.agent.unseen = false;
             saved.agent.interrupted = false;
-            saved.transcript.push(Entry::User { text: text.to_string() })
+            saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() })
         })?;
         self.keep_checkpoint(id, index, snapshot);
         self.emit_entry(id, index);
@@ -785,7 +807,7 @@ impl AgentManager {
             self.fail(id, error.clone());
             return Err(error);
         }
-        self.write(id, Input::User(self.with_note(id, text.to_string())));
+        self.write(id, Input::User(attachments::message(self.with_note(id, text.to_string()), &images)));
         Ok(())
     }
 
@@ -1547,7 +1569,7 @@ impl AgentManager {
         tauri::async_runtime::spawn(async move {
             while let Some(input) = queue.recv().await {
                 let line = match input {
-                    Input::User(text) => stream::user_message(&text),
+                    Input::User(message) => stream::user_message(&message),
                     Input::Permission { request_id, allow, input } => stream::permission_response(&request_id, allow, &input),
                     Input::Refuse { request_id, message } => stream::refusal_response(&request_id, &message),
                     Input::Interrupt => stream::interrupt_request(&new_id()),
@@ -1878,6 +1900,7 @@ impl AgentManager {
         self.start_queued();
         let _ = std::fs::remove_file(self.agent_file(id));
         let _ = std::fs::remove_file(self.history_file(id));
+        self.forget_images(id);
         self.host.emit("agent-removed", json!({ "id": id }));
         self.host.attention_changed();
     }

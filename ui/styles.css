@@ -2597,6 +2597,89 @@ h1 {
     margin-top: 6px;
 }
 
+.message-user-body {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    max-width: 85%;
+}
+
+.message-user-body .bubble {
+    max-width: 100%;
+}
+
+.message-images {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+}
+
+.message-image {
+    max-width: 240px;
+    max-height: 180px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    object-fit: cover;
+}
+
+/* Images waiting to go with the message: small thumbnails above the text. */
+.composer-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.composer-attachments[hidden] {
+    display: none;
+}
+
+.attachment {
+    position: relative;
+    width: 56px;
+    height: 56px;
+}
+
+.attachment img {
+    width: 100%;
+    height: 100%;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    object-fit: cover;
+}
+
+.attachment-remove {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 1px solid var(--border-strong);
+    border-radius: 50%;
+    background: var(--surface-3);
+    color: var(--muted);
+    opacity: 0;
+    cursor: default;
+}
+
+.attachment-remove svg {
+    width: 10px;
+    height: 10px;
+}
+
+.attachment:hover .attachment-remove,
+.attachment-remove:focus-visible {
+    opacity: 1;
+}
+
+.attachment-remove:hover {
+    color: var(--text);
+}
+
 /* Restoring the files is there when you look for it: beside the message, on hover. */
 .message-restore {
     display: inline-flex;

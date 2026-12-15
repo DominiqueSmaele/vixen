@@ -868,7 +868,8 @@ fn last_start(log: &str) -> String {
 #[tokio::test]
 async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
     let fixture = Fixture::new("switch");
-    let picks = Picks { choice: Some(claude_code("sonnet")), effort: None, permission_mode: Some("default".into()), base_branch: None, lead: false, after: None };
+    let picks =
+        Picks { choice: Some(claude_code("sonnet")), effort: None, permission_mode: Some("default".into()), base_branch: None, lead: false, after: None, images: Vec::new() };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
 
     let id = fixture.manager.create_picked(&fixture.project.id, "Tidy up", picks).unwrap().agent.id;
@@ -1516,7 +1517,7 @@ fn user_texts(transcript: &[Entry]) -> Vec<String> {
     transcript
         .iter()
         .filter_map(|entry| match entry {
-            Entry::User { text } => Some(text.clone()),
+            Entry::User { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -1954,7 +1955,7 @@ async fn a_failed_agent_tries_again_with_one_click() {
     fixture.manager.continue_agent(&id).unwrap();
     fixture.wait_for(&id, AgentStatus::Idle).await;
     let transcript = fixture.manager.transcript(&id).unwrap();
-    assert!(transcript.iter().any(|entry| matches!(entry, Entry::User { text } if text.contains("Try again"))), "{transcript:?}");
+    assert!(transcript.iter().any(|entry| matches!(entry, Entry::User { text, .. } if text.contains("Try again"))), "{transcript:?}");
 }
 
 fn costly(mut reply: Value, cost: f64) -> Value {
@@ -1997,4 +1998,59 @@ async fn claude_code_is_told_what_an_agent_may_still_spend() {
     fixture.wait_for(&id, AgentStatus::Idle).await;
     assert!(last_start(&fixture.log()).contains("--max-budget-usd 5.00"), "{}", fixture.log());
     assert!(fixture.manager.raise_budget(&id, -1.0).is_err());
+}
+
+fn png() -> Upload {
+    Upload { media_type: "image/png".into(), data: "cG5nIQ==".into() }
+}
+
+#[tokio::test]
+async fn an_image_goes_to_claude_code_with_the_message_and_stays_in_the_conversation() {
+    let fixture = Fixture::new("images-claude");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send_with(&id, "What's wrong here?", &[png()]).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert!(sent.contains(r#"{"source":{"data":"cG5nIQ==","media_type":"image/png","type":"base64"},"type":"image"}"#), "{sent}");
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    let image = transcript
+        .iter()
+        .find_map(|entry| match entry {
+            Entry::User { text, images } if text == "What's wrong here?" => images.first().cloned(),
+            _ => None,
+        })
+        .expect("the message keeps its image");
+    assert_eq!(fixture.manager.attachment_data(&image.display().to_string()).unwrap(), "data:image/png;base64,cG5nIQ==");
+    assert!(fixture.manager.attachment_data(&fixture.test.repo.join("README.md").display().to_string()).is_err(), "only Vixen's own attachments");
+
+    fixture.manager.discard(&id).await.unwrap();
+    assert!(!image.exists(), "its images go with it");
+}
+
+#[tokio::test]
+async fn an_engine_agent_sends_the_image_to_its_model() {
+    let api = MockApi::start(vec![(200, text_reply("A typo on line 3."))]).await;
+    let fixture = Fixture::new("images-engine");
+    fixture.manager.set_options(api.options());
+    let picks = Picks { choice: Some(on_test("m")), images: vec![png()], ..Picks::default() };
+    let id = fixture.manager.create_picked(&fixture.project.id, "What's wrong here?", picks).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let messages = api.request(0)["messages"].clone();
+    assert_eq!(messages[1]["content"][0]["image_url"]["url"], "data:image/png;base64,cG5nIQ==", "{messages}");
+    assert_eq!(messages[2]["content"], "What's wrong here?");
+}
+
+#[tokio::test]
+async fn only_a_few_small_images_of_known_types_can_be_attached() {
+    let fixture = Fixture::new("images-limits");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let tiff = Upload { media_type: "image/tiff".into(), data: "AAAA".into() };
+    assert!(fixture.manager.send_with(&id, "Look", &[tiff]).unwrap_err().contains("PNG, JPEG, GIF and WebP"));
+    assert!(fixture.manager.send_with(&id, "Look", &vec![png(); 7]).unwrap_err().contains("up to 6 images"));
+    let broken = Upload { media_type: "image/png".into(), data: "not base64!".into() };
+    assert!(fixture.manager.send_with(&id, "Look", &[broken]).unwrap_err().contains("couldn't read"));
 }

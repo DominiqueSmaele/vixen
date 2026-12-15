@@ -193,8 +193,17 @@ fn truncate(text: &str) -> String {
 
 // ---- Messages Vixen writes to Claude Code's stdin ----------------------------
 
-pub fn user_message(text: &str) -> String {
-    json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string()
+pub fn user_message(message: &crate::engine::Message) -> String {
+    if message.images.is_empty() {
+        return json!({ "type": "user", "message": { "role": "user", "content": message.text } }).to_string();
+    }
+    let mut content: Vec<Value> = message
+        .images
+        .iter()
+        .filter_map(|image| image.base64().map(|data| json!({ "type": "image", "source": { "type": "base64", "media_type": image.media_type, "data": data } })))
+        .collect();
+    content.push(json!({ "type": "text", "text": message.text }));
+    json!({ "type": "user", "message": { "role": "user", "content": content } }).to_string()
 }
 
 pub fn permission_response(request_id: &str, allow: bool, input: &Value) -> String {
@@ -228,6 +237,9 @@ pub fn interrupt_request(request_id: &str) -> String {
 pub enum Entry {
     User {
         text: String,
+        /// Images attached to it, saved in Vixen's data folder.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<std::path::PathBuf>,
     },
     Assistant {
         text: String,
@@ -543,7 +555,7 @@ mod tests {
 
     #[test]
     fn writes_stdin_messages_in_the_stream_json_format() {
-        let message: Value = serde_json::from_str(&user_message("Fix the mail filter")).unwrap();
+        let message: Value = serde_json::from_str(&user_message(&"Fix the mail filter".to_string().into())).unwrap();
         assert_eq!(message["type"], "user");
         assert_eq!(message["message"]["content"], "Fix the mail filter");
 

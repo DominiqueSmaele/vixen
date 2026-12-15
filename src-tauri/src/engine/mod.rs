@@ -78,12 +78,55 @@ pub enum Item {
     Results {
         outputs: Vec<ToolOutput>,
     },
+    /// An image the user attached to the message after it.
+    Image {
+        attachment: Attachment,
+    },
+}
+
+/// An image attached to a message, kept as a file in Vixen's data folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub media_type: String,
+    pub path: PathBuf,
+}
+
+impl Attachment {
+    /// The image types models read.
+    pub const TYPES: &[(&str, &str)] = &[("image/png", "png"), ("image/jpeg", "jpg"), ("image/gif", "gif"), ("image/webp", "webp")];
+
+    /// The attachment saved at `path`, its type told by its extension.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        let extension = if extension == "jpeg" { "jpg".to_string() } else { extension };
+        let (media_type, _) = Self::TYPES.iter().find(|(_, known)| *known == extension)?;
+        Some(Self { media_type: (*media_type).to_string(), path: path.to_path_buf() })
+    }
+
+    /// The image as base64; None once the file is gone.
+    pub fn base64(&self) -> Option<String> {
+        use base64::Engine as _;
+        std::fs::read(&self.path).ok().map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+}
+
+/// What the user sends an agent: text, and images.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Message {
+    pub text: String,
+    pub images: Vec<Attachment>,
+}
+
+impl From<String> for Message {
+    fn from(text: String) -> Self {
+        Self { text, images: Vec::new() }
+    }
 }
 
 /// What the agent manager sends a running agent.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
-    User(String),
+    User(Message),
     Permission {
         request_id: String,
         allow: bool,
@@ -134,15 +177,15 @@ pub async fn run(setup: Setup, mut inbox: UnboundedReceiver<Input>, emit: Emit) 
     let mut engine = Engine::new(setup, emit);
     let mut queued = VecDeque::new();
     loop {
-        let text = match queued.pop_front() {
-            Some(text) => text,
+        let message = match queued.pop_front() {
+            Some(message) => message,
             None => match inbox.recv().await {
-                Some(Input::User(text)) => text,
+                Some(Input::User(message)) => message,
                 Some(_) => continue,
                 None => return,
             },
         };
-        engine.turn(text, &mut inbox, &mut queued).await;
+        engine.turn(message, &mut inbox, &mut queued).await;
     }
 }
 
@@ -398,11 +441,11 @@ impl Engine {
         Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0, text_tools: false }
     }
 
-    async fn turn(&mut self, text: String, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) {
+    async fn turn(&mut self, message: Message, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) {
         let started = Instant::now();
         self.spent = Tokens::default();
         self.cost_usd = 0.0;
-        self.record(Item::User { text });
+        self.record_message(message);
 
         for _ in 0..MAX_STEPS {
             // Checked between steps, when every tool call has its result.
@@ -446,8 +489,8 @@ impl Engine {
                 return self.stopped(started);
             }
             // Messages sent while it worked go in now, so the model sees them at once.
-            while let Some(text) = queued.pop_front() {
-                self.record(Item::User { text });
+            while let Some(message) = queued.pop_front() {
+                self.record_message(message);
             }
         }
         (self.emit)(Event::Notice { text: format!("Stopped after {MAX_STEPS} steps. Send a message to let it continue."), is_error: false });
@@ -457,7 +500,7 @@ impl Engine {
     /// Ask the model for its next step. The conversation is summarized first when it has
     /// grown large, or when the provider says it no longer fits. Comes with the text to show.
     /// None if the user stopped it.
-    async fn ask(&mut self, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> Option<Result<(Reply, String), String>> {
+    async fn ask(&mut self, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<Result<(Reply, String), String>> {
         if self.last_input > COMPACT_AT
             && let Err(error) = until_interrupted(self.compact(), inbox, queued).await?
         {
@@ -573,7 +616,7 @@ impl Engine {
 
     /// Run a reply's tool calls in order, asking the user where the permission mode says to.
     /// False if the user stopped the agent; the calls that didn't run are answered for the model.
-    async fn run_calls(&mut self, reply: &Reply, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> bool {
+    async fn run_calls(&mut self, reply: &Reply, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> bool {
         // Several Task calls in one reply run side by side.
         if reply.calls.len() > 1 && reply.calls.iter().all(|call| call.name == "Task") {
             return self.run_tasks(&reply.calls, inbox, queued).await;
@@ -597,7 +640,7 @@ impl Engine {
         !stopped
     }
 
-    async fn run_tasks(&mut self, calls: &[Call], inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> bool {
+    async fn run_tasks(&mut self, calls: &[Call], inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> bool {
         for call in calls {
             (self.emit)(Event::ToolUse { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() });
         }
@@ -672,7 +715,7 @@ impl Engine {
         (tools::fail("The subagent didn't finish."), spent, cost)
     }
 
-    async fn run_call(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> Option<tools::Outcome> {
+    async fn run_call(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<tools::Outcome> {
         if call.input.get("unparsed_arguments").is_some() {
             return Some(tools::Outcome { output: "Vixen couldn't read this tool input as JSON, so nothing ran. Send the input again as one JSON object.".into(), is_error: true });
         }
@@ -726,6 +769,14 @@ impl Engine {
         self.cost_usd += reply.cost.unwrap_or(0.0);
     }
 
+    /// A user's message: its images first, then its text.
+    fn record_message(&mut self, message: Message) {
+        for attachment in message.images {
+            self.record(Item::Image { attachment });
+        }
+        self.record(Item::User { text: message.text });
+    }
+
     fn record(&mut self, item: Item) {
         self.history.push(item);
         if let Ok(json) = serde_json::to_string(&self.history) {
@@ -759,6 +810,7 @@ fn condense(history: &[Item]) -> String {
         .iter()
         .map(|item| match item {
             Item::User { text } => format!("USER:\n{}\n", clip(text, 8_000)),
+            Item::Image { .. } => "USER: (attached an image)\n".to_string(),
             Item::Assistant { text, calls, .. } => {
                 let mut part = String::new();
                 if !text.is_empty() {
@@ -824,7 +876,7 @@ async fn join_all<F: Future + Unpin>(mut futures: Vec<F>) -> Vec<F::Output> {
 }
 
 /// Run `work`, unless the user stops the agent first. Messages that arrive meanwhile are kept.
-async fn until_interrupted<T>(work: impl Future<Output = T>, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> Option<T> {
+async fn until_interrupted<T>(work: impl Future<Output = T>, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<T> {
     tokio::pin!(work);
     loop {
         tokio::select! {
@@ -839,7 +891,7 @@ async fn until_interrupted<T>(work: impl Future<Output = T>, inbox: &mut Unbound
 }
 
 /// Wait for the user's answer to one permission request. None if they stop the agent instead.
-async fn permission(request_id: &str, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> Option<bool> {
+async fn permission(request_id: &str, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<bool> {
     loop {
         match inbox.recv().await? {
             Input::Permission { request_id: id, allow, .. } if id == request_id => return Some(allow),

@@ -238,6 +238,22 @@
     }
 
     /** "Read, Edit, Bash": each tool once, in the order first used. */
+    const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+    const MAX_IMAGES = 6;
+    const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+    /** Which pasted or dropped files a message can take, with `already` attached, and why any were left out. */
+    function attachable(files, already) {
+        const images = files.filter((file) => IMAGE_TYPES.includes(file.type));
+        const small = images.filter((file) => file.size <= MAX_IMAGE_BYTES);
+        const take = small.slice(0, Math.max(0, MAX_IMAGES - already));
+        let problem = null;
+        if (images.length < files.length) problem = 'Only PNG, JPEG, GIF and WebP images can be attached.';
+        else if (small.length < images.length) problem = 'Images larger than 5 MB were left out. Crop them, or attach smaller ones.';
+        else if (take.length < small.length) problem = `A message can carry up to ${MAX_IMAGES} images. Send the rest with the next one.`;
+        return { take, problem };
+    }
+
     /** What the new-task composer starts with to run an agent's task again: its project, first message and picks. */
     function rerunDraft(agent, entries) {
         const first = (entries ?? []).find((entry) => entry.kind === 'user');
@@ -408,6 +424,7 @@
     }
 
     return {
+        attachable,
         budgetState,
         insertTemplate,
         rerunDraft,
