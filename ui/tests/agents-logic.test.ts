@@ -344,6 +344,21 @@ test('running a task again starts from its first message and its picks', () => {
     expect(logic.rerunDraft({ ...lead, role: 'solo' }, undefined).text, 'without its transcript, the title').toBe('Fix login');
 });
 
+test('the templates menu says what templates are while there are none, and saves only what is typed', () => {
+    const none = () => {};
+    const empty = logic.templateMenu([], '', none, none);
+    expect(empty[0]).toMatchObject({ note: true, label: expect.stringMatching(/^Templates are prompts you reuse/) });
+    expect(empty.at(-1)).toMatchObject({ label: 'Save this prompt as a template…', disabled: true });
+    expect(logic.templateMenu([], 'Fix it', none, none).at(-1)).toMatchObject({ disabled: false });
+
+    const used: string[] = [];
+    const menu = logic.templateMenu([{ name: 'Upgrade', text: 'Upgrade the dependencies.' }], '', (template) => used.push(template.name), none);
+    expect(menu.map((entry) => (entry === '-' ? '-' : entry.label))).toStrictEqual(['Upgrade', '-', 'Save this prompt as a template…']);
+    const [first] = menu;
+    if (first && first !== '-' && 'run' in first) void first.run();
+    expect(used).toStrictEqual(['Upgrade']);
+});
+
 test('a template goes in place of an empty prompt, or after what is typed', () => {
     expect(logic.insertTemplate('  ', 'Add tests.')).toBe('Add tests.');
     expect(logic.insertTemplate('Fix it\n', 'Add tests.')).toBe('Fix it\n\nAdd tests.');

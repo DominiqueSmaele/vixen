@@ -3385,6 +3385,29 @@ button.panel-row:hover {
     min-height: 66px;
 }
 
+.composer-note {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+.composer-note[hidden] {
+    display: none;
+}
+
+.composer-note svg {
+    flex-shrink: 0;
+    width: 15px;
+    height: 15px;
+    margin-top: 1px;
+}
+
 .composer-hint {
     margin-top: 10px;
     color: var(--faint);
@@ -3746,6 +3769,15 @@ a.panel-row {
 
 .context-item:not(:disabled):hover .context-shortcut {
     color: rgba(255, 255, 255, 0.75);
+}
+
+.context-note {
+    max-width: 280px;
+    margin: 0;
+    padding: 5px 9px 6px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.45;
 }
 
 .context-separator {

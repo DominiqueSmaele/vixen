@@ -247,6 +247,12 @@ test('right-click menus drop hidden items and stray separators', () => {
     expect(menu.tidy([item('Gone', { hidden: true }), '-'])).toStrictEqual([]);
 });
 
+test('a note in a menu stays, and is dropped like an item when hidden', () => {
+    const note = { label: 'Templates are prompts you reuse.', note: true } as const;
+    expect(menu.tidy([note, '-', { label: 'Save', run() {} }]).length).toBe(3);
+    expect(menu.tidy([{ ...note, hidden: true }, '-', { label: 'Save', run() {} }]).map((entry) => (entry === '-' ? '-' : entry.label))).toStrictEqual(['Save']);
+});
+
 test('right-click sections are joined with one separator between them', () => {
     const item = (label: string): MenuItem => ({ label, run() {} });
     const joined = menu.join([[item('Copy')], [], [item('Open'), '-'], [item('Delete')]]);

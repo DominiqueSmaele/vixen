@@ -1,9 +1,11 @@
 // Pure helpers for the Agents view: no DOM, no Tauri, so they can be tested without a browser.
+import type { MenuEntry } from './context-menu.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { Entry } from './rust/Entry.ts';
 import type { FileDiff } from './rust/FileDiff.ts';
 import type { Line } from './rust/Line.ts';
 import type { Project } from './rust/Project.ts';
+import type { Template } from './rust/Template.ts';
 import type { Tokens } from './rust/Tokens.ts';
 import type { JsonValue } from './rust/serde_json/JsonValue.ts';
 
@@ -315,6 +317,31 @@ function rerunDraft(agent: AgentView, entries: Entry[] | null | undefined) {
     };
 }
 
+/** What the Lead button does, said under the new-task composer while it's on. */
+const LEAD_NOTE =
+    "This agent leads a team. It splits the task into parts and starts a worker agent for each, in its own worktree, then merges their work into its branch. You review and merge the lead's branch. Best for big tasks whose parts can be done side by side.";
+
+/**
+ * The composer's Templates menu: the saved prompts to start from, and saving what's typed.
+ * Without templates it says what they are, since the menu is the only place they show.
+ */
+function templateMenu(templates: Template[], typed: string, use: (template: Template) => void, save: () => void): MenuEntry[] {
+    const saveItem: MenuEntry = { label: 'Save this prompt as a template…', disabled: !typed.trim(), run: save };
+    if (!templates.length) {
+        return [
+            {
+                label: typed.trim()
+                    ? 'Templates are prompts you reuse. Save what you typed as one, and start later agents from it here.'
+                    : 'Templates are prompts you reuse. Type one in the box, save it here, and start later agents from it.',
+                note: true,
+            },
+            '-',
+            saveItem,
+        ];
+    }
+    return [...templates.map((template) => ({ label: template.name, run: () => use(template) })), '-', saveItem];
+}
+
 /** Put a template's prompt in the composer: in place of nothing, or after what's there. */
 function insertTemplate(current: string, text: string): string {
     return current.trim() ? `${current.trimEnd()}\n\n${text}` : text;
@@ -489,6 +516,8 @@ export {
     pullRequestLabel,
     budgetState,
     insertTemplate,
+    LEAD_NOTE,
+    templateMenu,
     rerunDraft,
     canRestore,
     escapeHtml,

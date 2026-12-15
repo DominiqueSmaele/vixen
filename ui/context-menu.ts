@@ -6,14 +6,17 @@ const SEPARATOR = '-' as const;
 /** Something a menu offers. */
 export type MenuItem = { label: string; run: () => unknown; shortcut?: string; danger?: boolean; disabled?: boolean; hidden?: boolean };
 
-/** An item, or a line between groups of them. */
-export type MenuEntry = MenuItem | typeof SEPARATOR;
+/** A few words of explanation, wrapped over as many lines as they need. */
+export type MenuNote = { label: string; note: true; hidden?: boolean };
+
+/** An item, a note, or a line between groups of them. */
+export type MenuEntry = MenuItem | MenuNote | typeof SEPARATOR;
 
 type Provider = { selector: string; build: (element: HTMLElement, event: MouseEvent) => MenuEntry[] | null | undefined };
 
 /**
  * The items worth showing: hidden ones dropped, and no separator at either end or next
- * to another. Items: { label, run, shortcut?, danger?, disabled?, hidden? } or '-'.
+ * to another. Items: { label, run, shortcut?, danger?, disabled?, hidden? }, { label, note: true } or '-'.
  */
 function tidy(items: (MenuEntry | null | undefined | false)[]): MenuEntry[] {
     const shown = items.filter((item): item is MenuEntry => !!item && (item === SEPARATOR || !item.hidden));
@@ -99,7 +102,9 @@ function open(x: number, y: number, items: MenuEntry[]): void {
         .map((item, index) =>
             item === SEPARATOR
                 ? '<div class="context-separator" role="separator"></div>'
-                : `<button class="context-item ${item.danger ? 'danger' : ''}" role="menuitem" data-index="${index}" ${item.disabled ? 'disabled' : ''}>
+                : 'note' in item
+                  ? `<p class="context-note">${escapeHtml(item.label)}</p>`
+                  : `<button class="context-item ${item.danger ? 'danger' : ''}" role="menuitem" data-index="${index}" ${item.disabled ? 'disabled' : ''}>
                        <span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="context-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}
                    </button>`,
         )
@@ -109,7 +114,7 @@ function open(x: number, y: number, items: MenuEntry[]): void {
         const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('.context-item') : null;
         if (!button || button.disabled) return;
         const item = list[Number(button.dataset.index)];
-        if (!item || item === SEPARATOR) return;
+        if (!item || item === SEPARATOR || 'note' in item) return;
         close();
         Promise.resolve()
             .then(() => item.run())

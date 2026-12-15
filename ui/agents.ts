@@ -930,6 +930,7 @@ function renderNewTask(main: HTMLElement): void {
                     </div>
                 </div>
             </form>
+            <div class="composer-note" id="lead-note" ${agentState.leadChoice ? '' : 'hidden'}>${agentIcons.team}<span>${escapeHtml(Agents.LEAD_NOTE)}</span></div>
             <div class="composer-hint">Enter to start · Shift+Enter for a new line · Paste or drop images · ⌘N for another agent</div>
         </div>`;
     autosize($<HTMLTextAreaElement>('#new-agent-input'));
@@ -1452,21 +1453,16 @@ function openTemplates(button: HTMLElement | null): void {
     if (!button || !input) return;
     const box = button.getBoundingClientRect();
     const typed = input.value.trim();
-    const templates = agentState.templates;
-    ContextMenu.open(box.left, box.bottom + 4, [
-        ...(templates.length
-            ? templates.map((template) => ({
-                  label: template.name,
-                  run: () => {
-                      input.value = Agents.insertTemplate(input.value, template.text);
-                      input.dispatchEvent(new Event('input', { bubbles: true }));
-                      input.focus();
-                  },
-              }))
-            : [{ label: 'No templates yet', disabled: true, run: () => {} }]),
-        ContextMenu.SEPARATOR,
-        { label: 'Save this prompt as a template…', disabled: !typed, run: () => saveTemplate(typed).catch(() => {}) },
-    ]);
+    const use = (template: Template) => {
+        input.value = Agents.insertTemplate(input.value, template.text);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.focus();
+    };
+    ContextMenu.open(
+        box.left,
+        box.bottom + 4,
+        Agents.templateMenu(agentState.templates, typed, use, () => void saveTemplate(typed).catch(() => {})),
+    );
 }
 
 async function saveTemplate(text: string): Promise<void> {
@@ -1631,6 +1627,7 @@ function handleAction(action: string, agent: AgentView | null): void {
             agentState.leadChoice = !agentState.leadChoice;
             document.querySelector('.lead-toggle')?.classList.toggle('on', agentState.leadChoice);
             document.querySelector('.lead-toggle')?.setAttribute('aria-pressed', String(agentState.leadChoice));
+            $('#lead-note')?.toggleAttribute('hidden', !agentState.leadChoice);
             break;
         case 'review':
             if (agent) reviewAgent(agent).catch(() => {});
