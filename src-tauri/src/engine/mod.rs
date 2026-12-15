@@ -853,8 +853,12 @@ pub fn system_prompt(root: &Path, instructions: &str) -> String {
     prompt.push_str(instructions.trim());
 
     let mut budget = MAX_PROJECT_INSTRUCTIONS;
+    let mut included = Vec::new();
     for name in PROJECT_FILES {
-        let Ok(text) = std::fs::read_to_string(root.join(name)) else { continue };
+        let path = root.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        included.extend(path.canonicalize());
+        let text = expand_imports(root, &text, &mut included);
         if text.trim().is_empty() || budget == 0 {
             continue;
         }
@@ -863,6 +867,31 @@ pub fn system_prompt(root: &Path, instructions: &str) -> String {
         prompt.push_str(&format!("\n\nThe project's instructions, from {name}:\n{}", text.trim()));
     }
     prompt
+}
+
+/// Claude Code's imports: a line that is only `@path` stands for that file's text. A file
+/// already in the prompt is left out, imports aren't followed further, and only files inside
+/// the project are read; any other line, including an `@` line naming no file, stays as written.
+fn expand_imports(root: &Path, text: &str, included: &mut Vec<PathBuf>) -> String {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut out = String::new();
+    for line in text.lines() {
+        let target = line.trim().strip_prefix('@').filter(|path| !path.is_empty() && !path.contains(char::is_whitespace));
+        let file = target.and_then(|path| root.join(path).canonicalize().ok()).filter(|file| file.starts_with(&root) && file.is_file());
+        match file {
+            Some(file) if included.contains(&file) => {}
+            Some(file) => {
+                out.push_str(&std::fs::read_to_string(&file).unwrap_or_default());
+                out.push('\n');
+                included.push(file);
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -880,6 +909,22 @@ mod tests {
         assert!(prompt.contains("branch `vixen/x`"));
         assert!(prompt.contains("from AGENTS.md:\nUse tabs."));
         assert!(prompt.contains("from CLAUDE.md:\nRun pest."));
+    }
+
+    #[test]
+    fn follows_claude_code_imports_without_repeating_a_file() {
+        let dir = std::env::temp_dir().join(format!("vixen-engine-imports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "Use tabs.").unwrap();
+        std::fs::write(dir.join("docs/testing.md"), "Run pest.").unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n@docs/testing.md\n@../outside.md\nMail @someone about it.\n").unwrap();
+        let prompt = system_prompt(&dir, "");
+        assert_eq!(prompt.matches("Use tabs.").count(), 1, "{prompt}");
+        assert!(prompt.contains("from CLAUDE.md:\nRun pest.\n@../outside.md\nMail @someone about it."), "{prompt}");
+
+        std::fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+        assert!(!system_prompt(&dir, "").contains("from CLAUDE.md"));
     }
 
     #[test]
