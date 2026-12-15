@@ -14,6 +14,7 @@ pub mod shell_env;
 pub mod stream;
 mod sync;
 pub mod team;
+pub mod tickets;
 
 use crate::clock::Stamp;
 use crate::engine::rules::{Rules, Ruling};
@@ -203,6 +204,9 @@ pub struct Agent {
     /// What Vixen saw on its pull request.
     #[serde(default)]
     pub pull_request_watch: pull_request::Watch,
+    /// The line that closes the issue it started from, for its pull request's description.
+    #[serde(default)]
+    pub closes: Option<String>,
     pub created_at: Stamp,
     pub updated_at: Stamp,
 }
@@ -352,6 +356,8 @@ pub struct AgentOptions {
     pub budget_usd: Option<f64>,
     /// Tell agents about failed checks and comments on their pull requests.
     pub watch_pull_requests: bool,
+    /// Linear, to read issues a task links to.
+    pub linear: Option<tickets::Linear>,
 }
 
 impl Default for AgentOptions {
@@ -369,6 +375,7 @@ impl Default for AgentOptions {
             sandbox: false,
             budget_usd: None,
             watch_pull_requests: false,
+            linear: None,
         }
     }
 }
@@ -700,6 +707,7 @@ impl AgentManager {
             interrupted: false,
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: pull_request::Watch::default(),
+            closes: None,
             created_at: now,
             updated_at: now,
         };
@@ -723,48 +731,85 @@ impl AgentManager {
         let id = id.to_string();
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
-            // A model names the task while setup waits a moment for it. A name that comes in
-            // time names the branch too; a later one only renames the task.
-            let (named, name) = tokio::sync::oneshot::channel();
-            let namer = manager.clone();
-            let (agent, request) = (id.clone(), prompt.clone());
-            tauri::async_runtime::spawn(async move {
-                let title = tokio::time::timeout(NAMING_LIMIT, namer.name_task(&agent, &request)).await.ok().flatten();
-                if let Err(Some(title)) = named.send(title) {
-                    namer.retitle(&agent, title);
-                }
-            });
-            if let Ok(Ok(Some(title))) = tokio::time::timeout(NAMING_WAIT, name).await {
+            // A task from an issue gets the issue, and its name.
+            let (prompt, ticket) = manager.read_ticket(&id, prompt).await;
+            if let Some(title) = ticket {
                 manager.rename_before_setup(&id, &project, &title);
+            } else {
+                manager.name_in_time(&id, &project, &prompt).await;
             }
 
             if let Err(error) = manager.prepare(&id, &project).await {
                 manager.fail(&id, error);
                 return;
             }
-            if let Err(error) = manager.start(&id) {
-                manager.fail(&id, error);
-                return;
-            }
-            // The files as they were before the first turn, to go back to.
-            let first = manager.with_agent(&id, |saved| saved.transcript.entries.iter().position(|entry| matches!(entry, Entry::User { .. }))).ok().flatten();
-            if let Some(first) = first {
-                manager.keep_checkpoint(&id, first, manager.snapshot(&id));
-            }
-            // Set up and running: the screen still shows "Setting up" until it hears so.
-            manager.emit_agent(&id);
-            let images = manager
-                .with_agent(&id, |saved| {
-                    saved.transcript.entries.iter().find_map(|entry| match entry {
-                        Entry::User { images, .. } => Some(images.clone()),
-                        _ => None,
-                    })
-                })
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            manager.write(&id, Input::User(attachments::message(prompt, &images)));
+            manager.start_launched(&id, prompt);
         });
+    }
+
+    /// A model names the task while setup waits a moment for it. A name that comes in time
+    /// names the branch too; a later one only renames the task.
+    async fn name_in_time(self: &Arc<Self>, id: &str, project: &Project, prompt: &str) {
+        let (named, name) = tokio::sync::oneshot::channel();
+        let namer = self.clone();
+        let (agent, request) = (id.to_string(), prompt.to_string());
+        tauri::async_runtime::spawn(async move {
+            let title = tokio::time::timeout(NAMING_LIMIT, namer.name_task(&agent, &request)).await.ok().flatten();
+            if let Err(Some(title)) = named.send(title) {
+                namer.retitle(&agent, title);
+            }
+        });
+        if let Ok(Ok(Some(title))) = tokio::time::timeout(NAMING_WAIT, name).await {
+            self.rename_before_setup(id, project, &title);
+        }
+    }
+
+    /// For a task that links to an issue: the first message with the issue added, and the
+    /// issue's title to name the task by. As it was, without a title, when there's no issue
+    /// or it can't be read; the conversation says which.
+    async fn read_ticket(self: &Arc<Self>, id: &str, prompt: String) -> (String, Option<String>) {
+        let Some(link) = tickets::find(&prompt) else { return (prompt, None) };
+        let slot = self.launch.clone();
+        let Ok(launch) = tokio::task::spawn_blocking(move || slot.wait().clone()).await else { return (prompt, None) };
+        let linear = self.options.lock().unwrap().linear.clone();
+        let (prompt, title, notice) = match tickets::read(&link, &launch, linear.as_ref()).await {
+            Ok(ticket) => {
+                let _ = self.update(id, |saved| saved.agent.closes = Some(ticket.closes.clone()));
+                let notice = Entry::Notice { text: format!("Read the issue “{}” for the agent.", ticket.title), is_error: false };
+                (format!("{prompt}\n\n{}", ticket.text), Some(ticket.title).filter(|title| !title.is_empty()), notice)
+            }
+            Err(error) => (prompt, None, Entry::Notice { text: format!("Vixen couldn't read the issue, so the agent starts with your message only. {error}"), is_error: true }),
+        };
+        if let Ok(index) = self.update(id, |saved| saved.transcript.push(notice)) {
+            self.emit_entry(id, index);
+        }
+        (prompt, title)
+    }
+
+    /// Start a prepared agent on its first message.
+    fn start_launched(self: &Arc<Self>, id: &str, prompt: String) {
+        if let Err(error) = self.start(id) {
+            self.fail(id, error);
+            return;
+        }
+        // The files as they were before the first turn, to go back to.
+        let first = self.with_agent(id, |saved| saved.transcript.entries.iter().position(|entry| matches!(entry, Entry::User { .. }))).ok().flatten();
+        if let Some(first) = first {
+            self.keep_checkpoint(id, first, self.snapshot(id));
+        }
+        // Set up and running: the screen still shows "Setting up" until it hears so.
+        self.emit_agent(id);
+        let images = self
+            .with_agent(id, |saved| {
+                saved.transcript.entries.iter().find_map(|entry| match entry {
+                    Entry::User { images, .. } => Some(images.clone()),
+                    _ => None,
+                })
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        self.write(id, Input::User(attachments::message(prompt, &images)));
     }
 
     /// Send a follow-up. A stopped agent (after a restart, or a crash) is resumed first.
@@ -2026,8 +2071,14 @@ fn environment_prompt(env: &AgentEnv) -> String {
 fn create_pull_request(launch: &Launch, agent: &Agent, message: &str) -> Result<String, String> {
     let gh = pull_request::gh(launch)?;
     let (title, body) = message.split_once('\n').map(|(title, body)| (title.trim(), body.trim())).unwrap_or((message, ""));
+    // A task from an issue closes it.
+    let body = match &agent.closes {
+        Some(closes) if body.is_empty() => closes.clone(),
+        Some(closes) => format!("{body}\n\n{closes}"),
+        None => body.to_string(),
+    };
     let output = std::process::Command::new(gh)
-        .args(["pr", "create", "--base", &agent.base_branch, "--head", &agent.branch, "--title", title, "--body", body])
+        .args(["pr", "create", "--base", &agent.base_branch, "--head", &agent.branch, "--title", title, "--body", &body])
         .current_dir(&agent.worktree)
         .env_clear()
         .envs(launch.env.clone())

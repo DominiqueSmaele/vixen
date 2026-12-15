@@ -115,6 +115,9 @@ pub const BUDGETS: &[&str] = &["", "1", "5", "20", "50"];
 /// Web search services for agents in Vixen's engine; empty is off.
 pub const WEB_SEARCH: &[&str] = &["", "brave", "tavily"];
 
+/// The Keychain account of the Linear API key, for tasks started from Linear issues.
+pub const LINEAR_ACCOUNT: &str = "linear";
+
 /// The Keychain account of a web search service's key.
 pub fn search_account(service: &str) -> String {
     format!("search_{service}")

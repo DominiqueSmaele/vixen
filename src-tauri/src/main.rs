@@ -510,6 +510,8 @@ struct SettingsView {
     data_dir: String,
     version: String,
     templates: Vec<config::Template>,
+    /// The end of the saved Linear API key; empty when there's none.
+    linear_key_hint: String,
 }
 
 #[tauri::command]
@@ -541,6 +543,7 @@ fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<Agent
         version: app.package_info().version.to_string(),
         preferences,
         templates,
+        linear_key_hint: state.key_of(config::LINEAR_ACCOUNT).map(|key| providers::key_hint(&key)).unwrap_or_default(),
     })
 }
 
@@ -594,6 +597,22 @@ fn set_search_key(app: AppHandle, service: String, key: String) -> Result<Vec<Se
     state.keys.lock().unwrap().insert(account, (!key.is_empty()).then_some(key));
     apply_preferences(&app, &app.state::<Arc<AgentManager>>(), &preferences(&app));
     Ok(search_services(&state))
+}
+
+/// Save the Linear API key in the Keychain; an empty key removes it. Returns the end of the saved key.
+#[tauri::command]
+fn set_linear_key(app: AppHandle, key: String) -> Result<String, String> {
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        secrets::delete(config::LINEAR_ACCOUNT);
+    } else {
+        providers::validate_key(&key)?;
+        secrets::set(config::LINEAR_ACCOUNT, &key)?;
+    }
+    let state = app.state::<AppState>();
+    state.keys.lock().unwrap().insert(config::LINEAR_ACCOUNT.to_string(), (!key.is_empty()).then(|| key.clone()));
+    apply_preferences(&app, &app.state::<Arc<AgentManager>>(), &preferences(&app));
+    Ok(if key.is_empty() { String::new() } else { providers::key_hint(&key) })
 }
 
 fn apply_preferences(app: &AppHandle, manager: &AgentManager, preferences: &Preferences) {
@@ -965,6 +984,7 @@ fn main() {
             continue_agent,
             raise_budget,
             attachment_data,
+            set_linear_key,
             list_templates,
             save_template,
             delete_template,

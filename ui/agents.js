@@ -838,7 +838,7 @@ function renderNewTask(main) {
             </div>
             <form class="composer composer-large" id="new-agent-composer" data-project="${escapeHtml(project?.id ?? '')}">
                 ${attachmentsHtml(`new:${project?.id}`)}
-                <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a Sentry link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
+                <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a GitHub or Linear issue link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
                     <div class="composer-options">
                         <span id="base-slot">${basePickerHtml(project)}</span>

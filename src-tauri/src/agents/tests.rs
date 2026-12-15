@@ -1322,6 +1322,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 interrupted: false,
                 budget_usd: None,
                 pull_request_watch: pull_request::Watch::default(),
+                closes: None,
                 parent_id: None,
                 role: Role::Solo,
                 reports: false,
@@ -2098,4 +2099,71 @@ async fn an_agent_hears_once_about_failed_checks_and_comments_on_its_pull_reques
     let calls = std::fs::read_to_string(root.join("gh.log")).unwrap().lines().count();
     fixture.manager.check_pull_requests().await;
     assert_eq!(std::fs::read_to_string(root.join("gh.log")).unwrap().lines().count(), calls, "a merged pull request isn't watched");
+}
+
+/// A `gh` that shows issue #12 and opens pull request #7, logging what it was asked.
+fn issue_gh(fixture: &Fixture) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let (bin, root) = (fixture.test.root.join("bin"), fixture.test.root.clone());
+    std::fs::create_dir_all(&bin).unwrap();
+    let issue = json!({"title": "Login fails on Safari", "body": "Steps: log in with Safari.", "comments": [{"author": {"login": "ann"}, "body": "Since 2.3."}]});
+    std::fs::write(root.join("issue.json"), issue.to_string()).unwrap();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s|' \"$@\" >> '{root}/gh.log'\necho >> '{root}/gh.log'\ncase \"$1\" in\n  issue) cat '{root}/issue.json' ;;\n  pr) echo 'https://github.com/acme/app/pull/7' ;;\nesac\n",
+        root = root.display()
+    );
+    std::fs::write(bin.join("gh"), script).unwrap();
+    std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    root
+}
+
+#[tokio::test]
+async fn a_task_from_a_github_issue_reads_it_is_named_after_it_and_closes_it() {
+    let fixture = Fixture::new("issue-github");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let root = issue_gh(&fixture);
+    let id = fixture.manager.create(&fixture.project.id, "please-write a fix for https://github.com/acme/app/issues/12").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(view.agent.title, "Login fails on Safari");
+    let sent = std::fs::read_to_string(root.join("claude.log.stdin")).unwrap();
+    assert!(sent.contains("The task comes from GitHub issue #12, “Login fails on Safari”") && sent.contains("- ann: Since 2.3."), "{sent}");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Read the issue “Login fails on Safari”"));
+
+    fixture.manager.open_pull_request(&id, "Fix Safari login\n\nIt sent the wrong cookie.").await.unwrap();
+    let asked = std::fs::read_to_string(root.join("gh.log")).unwrap();
+    assert!(asked.contains("issue|view|https://github.com/acme/app/issues/12|"), "{asked}");
+    assert!(asked.contains("--body|It sent the wrong cookie.\n\nCloses https://github.com/acme/app/issues/12|"), "{asked}");
+}
+
+#[tokio::test]
+async fn a_task_from_a_linear_issue_reads_it_with_the_saved_key() {
+    let api = MockApi::start(vec![(
+        200,
+        json!({"data": {"issue": {"identifier": "ENG-42", "title": "Export to CSV", "description": "Add an export button.", "url": "https://linear.app/acme/issue/ENG-42", "comments": {"nodes": []}}}}),
+    )])
+    .await;
+    let fixture = Fixture::new("issue-linear");
+    let linear = tickets::Linear { key: "lin_api_test".into(), url: format!("{}/graphql", api.url) };
+    fixture.manager.set_options(AgentOptions { linear: Some(linear), ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Do https://linear.app/acme/issue/ENG-42/export-to-csv").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(view.agent.title, "Export to CSV");
+    assert_eq!(view.agent.closes.as_deref(), Some("Fixes ENG-42"));
+    assert_eq!(api.header(0, "authorization").as_deref(), Some("lin_api_test"));
+    assert_eq!(api.request(0)["variables"]["id"], "ENG-42");
+    let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert!(sent.contains("Linear issue ENG-42, “Export to CSV”") && sent.contains("Add an export button."), "{sent}");
+}
+
+#[tokio::test]
+async fn a_linear_issue_without_a_key_starts_the_agent_with_the_message_and_says_why() {
+    let fixture = Fixture::new("issue-no-key");
+    let id = fixture.manager.create(&fixture.project.id, "Do https://linear.app/acme/issue/ENG-42").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let texts = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(texts.contains("add a Linear API key on the Settings page"), "{texts}");
 }

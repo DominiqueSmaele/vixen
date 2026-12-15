@@ -219,6 +219,17 @@ function agentsSectionHtml(view) {
             rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', preferences.terminal, options(view.terminals))) +
             templatesHtml(view.templates ?? []) +
             rowHtml(
+                'Linear',
+                view.linear_key_hint
+                    ? `Tasks that link to a Linear issue start with it. Key saved in your Keychain, ending in <span class="mono">${escapeHtml(view.linear_key_hint)}</span>.`
+                    : 'Add a personal API key (Linear → Settings → Security & access) to start tasks from a Linear issue’s link. GitHub issues need nothing: Vixen reads them with gh.',
+                `<form class="inline-form" data-linear-key-form>
+                     <input type="password" class="input input-key" name="key" placeholder="${view.linear_key_hint ? 'Replace key' : 'Paste key'}" autocomplete="off" spellcheck="false">
+                     <button class="button" type="submit">Save</button>
+                     ${view.linear_key_hint ? '<button class="button button-ghost" type="button" data-remove-linear-key>Remove</button>' : ''}
+                 </form>`,
+            ) +
+            rowHtml(
                 'Claude Code',
                 'Found through your login shell.',
                 `<span class="mono settings-path" id="claude-path" title="${escapeHtml(view.claude_path ?? '')}">${escapeHtml(view.claude_path ?? 'Looking…')}</span>`,
@@ -246,6 +257,12 @@ function webSearchRowsHtml(view) {
              </form>`,
         )
     );
+}
+
+async function saveLinearKey(key) {
+    settingsState.view.linear_key_hint = await call('set_linear_key', { key });
+    renderSettings();
+    if (key) toast('Key saved in the Keychain');
 }
 
 async function saveSearchKey(service, key) {
@@ -878,6 +895,7 @@ function bindSettingsEvents() {
         if (data.refreshModels) return refreshModels(data.refreshModels);
         if (data.removeKey) return removeProviderKey(data.removeKey).catch(() => {});
         if (data.removeSearchKey) return saveSearchKey(data.removeSearchKey, '').catch(() => {});
+        if (data.removeLinearKey !== undefined) return saveLinearKey('').catch(() => {});
         if (data.removeProvider) return removeProvider(data.removeProvider).catch(() => {});
         if (data.openUrl) return call('open_url', { url: data.openUrl }).catch(() => {});
         if (data.modelFilter) {
@@ -902,6 +920,7 @@ function bindSettingsEvents() {
         if (form.id === 'smtp-port-form') applySmtpPort().catch(() => {});
         if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, form.elements.key.value).catch(() => {});
         if (form.dataset.searchKeyForm && form.elements.key.value.trim()) saveSearchKey(form.dataset.searchKeyForm, form.elements.key.value.trim()).catch(() => {});
+        if (form.dataset.linearKeyForm !== undefined && form.elements.key.value.trim()) saveLinearKey(form.elements.key.value.trim()).catch(() => {});
         if (form.dataset.modelForm) addCustomModel(form.dataset.modelForm, form.elements.model.value);
     });
 
