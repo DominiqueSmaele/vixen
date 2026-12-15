@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// How a provider wants its key sent.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Auth {
     Bearer,
@@ -24,7 +24,7 @@ pub enum Auth {
 }
 
 /// The shape of a provider's list-models answer.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Listing {
     /// `{"data": [{"id": …}]}`: OpenAI, Anthropic and everyone copying them.
@@ -36,7 +36,7 @@ pub enum Listing {
 }
 
 /// The API a provider's chat endpoint speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Api {
     /// Not an API: agents run in the Claude Code CLI with its own sign-in.
@@ -50,14 +50,14 @@ pub enum Api {
 }
 
 /// A model Vixen ships with, so a provider is usable before its list is refreshed.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct Seed {
     pub id: &'static str,
     pub name: &'static str,
 }
 
 /// A kind of provider the user can add.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct Kind {
     pub id: &'static str,
     pub name: &'static str,
@@ -332,7 +332,7 @@ pub fn kind(id: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|kind| kind.id == id)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct Model {
     pub id: String,
     #[serde(default)]
@@ -343,7 +343,7 @@ pub struct Model {
 }
 
 /// One provider the user added. Several of the same kind are fine (a work and a personal key).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct Provider {
     pub id: String,
     pub kind: String,

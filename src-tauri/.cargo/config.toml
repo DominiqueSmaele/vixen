@@ -1,0 +1,4 @@
+[env]
+# How ts-rs writes the UI's types; scripts/rust-types.sh says where.
+TS_RS_IMPORT_EXTENSION = "ts"
+TS_RS_LARGE_INT = "number"

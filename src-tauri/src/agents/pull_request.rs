@@ -17,7 +17,7 @@ const MAX_ITEMS: usize = 20;
 const MAX_TEXT: usize = 1_500;
 
 /// What Vixen knows of an agent's pull request.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct Watch {
     /// OPEN, MERGED or CLOSED, as GitHub said last; empty before Vixen looked.

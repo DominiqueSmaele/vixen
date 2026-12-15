@@ -11,7 +11,7 @@ pub const FIRST_PORT: u16 = 8100;
 const LAST_PORT: u16 = 8999;
 
 /// What Vixen set up for one agent's app.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct AgentEnv {
     /// The port its dev server listens on; the app's URL points there.
@@ -32,7 +32,7 @@ impl AgentEnv {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct Database {
     /// `mysql` or `pgsql`.
     pub connection: String,

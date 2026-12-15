@@ -22,7 +22,7 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_mins(15);
 const MAX_SCRIPT_OUTPUT: usize = 20_000;
 
 /// How a project's worktrees are set up and its app run. Kept per project in Vixen.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct ProjectSettings {
     /// Untracked files to copy from the main checkout.

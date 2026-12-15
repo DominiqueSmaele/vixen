@@ -23,7 +23,7 @@ const CLAUDE_CODE_TOOLS: &[&str] = &["Bash", "Read", "Write", "Edit", "MultiEdit
 /// The tools a rule can give a pattern to.
 const PATTERNED: &[&str] = &["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch"];
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(default)]
 pub struct Rules {
     /// Calls that run without asking, whatever the permission mode.

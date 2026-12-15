@@ -22,13 +22,13 @@ export default defineConfig({
         include: ['ui/tests/**/*.test.{js,ts}'],
     },
     fmt: {
-        ignorePatterns: ['dist/**', 'src-tauri/**', 'package-lock.json', '**/*.md'],
+        ignorePatterns: ['dist/**', 'src-tauri/**', 'package-lock.json', '**/*.md', 'ui/rust/**'],
         tabWidth: 4,
         printWidth: 180,
         singleQuote: true,
     },
     lint: {
-        ignorePatterns: ['dist/**', 'src-tauri/**'],
+        ignorePatterns: ['dist/**', 'src-tauri/**', 'ui/rust/**'],
         env: { browser: true },
         rules: {
             // Modules share nothing by accident: a name has to be imported.

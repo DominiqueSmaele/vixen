@@ -40,7 +40,7 @@ pub const SERVICES: &[ServiceDef] = &[
     ServiceDef { id: "meilisearch", name: "Meilisearch", description: "Search engine for Laravel Scout", formula: "meilisearch", binary: "meilisearch", default_port: 7700 },
 ];
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
 #[serde(tag = "state", content = "message", rename_all = "snake_case")]
 pub enum Status {
     NotInstalled,
@@ -52,7 +52,8 @@ pub enum Status {
     Error(String),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct ServiceView {
     pub id: &'static str,
     pub name: &'static str,
@@ -70,7 +71,8 @@ pub struct ServiceView {
     pub can_create_database: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
 struct LogLine {
     id: &'static str,
     line: String,

@@ -4,10 +4,11 @@
     "scripts": {
         "dev": "vp dev",
         "build": "vp build",
+        "types": "sh scripts/rust-types.sh",
         "test": "vp test run && cd src-tauri && cargo nextest run",
         "test:claude": "cd src-tauri && cargo nextest run --run-ignored only --no-capture real_claude",
         "fmt": "vp fmt && cd src-tauri && cargo fmt",
-        "lint": "typos && vp check --deny-warnings && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",
+        "lint": "typos && sh scripts/rust-types.sh check && vp check --deny-warnings && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",
         "check": "npm run lint && npm test"
     },
     "devDependencies": {

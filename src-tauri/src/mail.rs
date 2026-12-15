@@ -6,7 +6,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What the inbox list shows. Stored next to the raw `.eml` as `<id>.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct MailSummary {
     pub id: String,
     pub from: String,
@@ -23,7 +24,7 @@ pub struct MailSummary {
     pub smtp_user: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ts_rs::TS)]
 pub struct Attachment {
     pub index: usize,
     pub name: String,
@@ -31,7 +32,8 @@ pub struct Attachment {
     pub size: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct MailDetail {
     pub summary: MailSummary,
     pub cc: Vec<String>,

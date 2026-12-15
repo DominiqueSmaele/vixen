@@ -50,7 +50,7 @@ pub enum Event {
 }
 
 /// The tokens a turn used, as the provider counted them.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct Tokens {
     /// Input read fresh.
@@ -85,7 +85,7 @@ impl std::ops::AddAssign for Tokens {
 }
 
 /// One limit window of the Claude plan.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct Window {
     /// 0.0 to 1.0.
     pub utilization: f64,
@@ -96,7 +96,8 @@ pub struct Window {
 }
 
 /// The plan usage Claude Code reports with every turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct Usage {
     /// The five-hour session window.
     pub session: Option<Window>,
@@ -232,7 +233,8 @@ pub fn interrupt_request(request_id: &str) -> String {
 
 // ---- Transcript ---------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Entry {
     User {

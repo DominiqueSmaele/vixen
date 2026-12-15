@@ -9,7 +9,9 @@ use jiff::tz::TimeZone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A moment in time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, ts_rs::TS)]
+/// The UI gets it as RFC 3339 text, as `Serialize` below writes it.
+#[ts(type = "string")]
 pub struct Stamp(Timestamp);
 
 impl Stamp {

@@ -90,7 +90,8 @@ pub struct VixenTools {
     pub model: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
+#[ts(export)]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -101,7 +102,7 @@ pub struct Project {
     pub settings: ProjectSettings,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
     /// Waiting to start: for the task it follows to be merged, or for room to work.
@@ -118,7 +119,7 @@ pub enum AgentStatus {
 }
 
 /// What an agent is for.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     /// A task on its own.
@@ -132,7 +133,7 @@ pub enum Role {
     Reviewer,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[expect(clippy::struct_excessive_bools, reason = "independent saved flags (reports, unreported, unseen, interrupted), not states of one thing")]
 pub struct Agent {
     pub id: String,
@@ -211,7 +212,8 @@ pub struct Agent {
     pub updated_at: Stamp,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct AgentView {
     #[serde(flatten)]
     pub agent: Agent,
@@ -225,7 +227,7 @@ pub struct AgentView {
 }
 
 /// What runs an agent: Claude Code itself, or Vixen's engine on a provider's API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Runtime {
     ClaudeCode,
@@ -249,7 +251,8 @@ pub struct Picks {
 }
 
 /// The branches a new agent can start from.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct Branches {
     /// Where new agents start unless another branch is picked: main.
     pub default: Option<String>,
@@ -274,13 +277,38 @@ struct DevServer {
 }
 
 /// What the screen shows about an agent's app.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct DevServerView {
     pub running: bool,
     pub url: Option<String>,
     /// What runs it; None when Vixen can't tell how to run this project.
     pub command: Option<String>,
     pub logs: Vec<String>,
+}
+
+/// The "dev-server-log" event: a line an agent's dev server printed.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct DevServerLog<'a> {
+    pub agent_id: &'a str,
+    pub line: &'a str,
+}
+
+/// The "agent-removed" event.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct AgentRemoved<'a> {
+    pub id: &'a str,
+}
+
+/// The "agent-entry" event: a new or changed entry in an agent's conversation.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct AgentEntry<'a> {
+    pub agent_id: &'a str,
+    pub index: usize,
+    pub entry: &'a Entry,
 }
 
 /// A running agent: a Claude Code process or an engine task.
@@ -319,7 +347,7 @@ pub struct AgentManager {
 }
 
 /// Which model an agent runs on, and through which provider.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, ts_rs::TS)]
 pub struct ModelChoice {
     /// A provider id from the Settings page; `claude_code` (or empty, in older agents) is Claude Code's own sign-in.
     #[serde(default)]
@@ -1235,7 +1263,7 @@ impl AgentManager {
                 server.logs.pop_front();
             }
         }
-        self.host.emit("dev-server-log", json!({ "agent_id": id, "line": line }));
+        self.host.emit("dev-server-log", json!(DevServerLog { agent_id: id, line: &line }));
     }
 
     /// The environment setup scripts and the dev server run with: the login shell's, plus
@@ -1954,7 +1982,7 @@ impl AgentManager {
         let _ = std::fs::remove_file(self.agent_file(id));
         let _ = std::fs::remove_file(self.history_file(id));
         self.forget_images(id);
-        self.host.emit("agent-removed", json!({ "id": id }));
+        self.host.emit("agent-removed", json!(AgentRemoved { id }));
         self.host.attention_changed();
     }
 
@@ -1990,7 +2018,7 @@ impl AgentManager {
 
     fn emit_entry(&self, id: &str, index: usize) {
         if let Ok(Some(entry)) = self.with_agent(id, |saved| saved.transcript.entries.get(index).cloned()) {
-            self.host.emit("agent-entry", json!({ "agent_id": id, "index": index, "entry": entry }));
+            self.host.emit("agent-entry", json!(AgentEntry { agent_id: id, index, entry: &entry }));
         }
     }
 

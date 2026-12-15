@@ -27,7 +27,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
 struct MailServerStatus {
     port: u16,
     running: bool,
@@ -315,7 +316,8 @@ fn send_review(manager: State<Arc<AgentManager>>, id: String) -> Result<(), Stri
     manager.send_review(&id)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
 struct ProjectSettingsView {
     settings: agents::setup::ProjectSettings,
     /// The repository has its own `.vixen/setup.sh`, which runs after the project's script.
@@ -480,7 +482,8 @@ fn read_clipboard() -> Result<String, String> {
 
 // ---- Settings ---------------------------------------------------------------
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
 struct SoundOption {
     value: &'static str,
     label: &'static str,
@@ -494,7 +497,8 @@ fn sound_options() -> Vec<SoundOption> {
     system.chain(fun).collect()
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
 struct SettingsView {
     preferences: Preferences,
     open_at_login: bool,
@@ -559,7 +563,8 @@ fn save_preferences(app: AppHandle, state: State<AppState>, manager: State<Arc<A
     Ok(())
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
 struct SearchService {
     id: &'static str,
     name: &'static str,
@@ -632,7 +637,8 @@ fn apply_preferences(app: &AppHandle, manager: &AgentManager, preferences: &Pref
 
 /// What a provider change sends back: every provider, and the preferences, whose default
 /// model may have fallen back to Claude Code's sign-in.
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
 struct ProvidersView {
     providers: Vec<Provider>,
     preferences: Preferences,

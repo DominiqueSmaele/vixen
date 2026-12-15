@@ -18,6 +18,8 @@ base64 = "0.22"
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json"] }
 jiff = "1.1.1"
+# Types for the UI, written to ui/rust/ by the tests.
+ts-rs = { version = "12", features = ["serde-json-impl"] }
 
 [profile.release]
 strip = true

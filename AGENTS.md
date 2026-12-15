@@ -13,6 +13,7 @@ Vixen is a macOS developer toolkit built with Tauri 2. It runs coding agents in 
 npm run fmt          # format everything (Oxfmt for ui/, rustfmt for Rust)
 npm run check        # lint + all tests: must pass before every commit
 npm test             # UI tests (Vitest) and Rust tests (cargo nextest)
+npm run types        # regenerate ui/rust/, the UI's types for what Rust sends it
 npm run test:claude  # tests against the real Claude CLI; costs money, ask first
 cargo tauri dev      # run the app (starts the Vite dev server too)
 ```

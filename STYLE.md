@@ -176,6 +176,7 @@ This applies to code comments, UI copy, error messages and commit messages alike
 
 ### Talking to Rust [review]
 
+- **What Rust sends the UI has a generated type in `ui/rust/`.** A struct the UI receives, as a command's result or an event's payload, derives `ts_rs::TS`, and the ones commands and events return directly also get `#[ts(export)]`. After changing one, run `npm run types` and commit `ui/rust/`; `npm run check` fails while it's out of date **[tool]**. Never edit those files by hand.
 - Call Rust through `call(command, args)`. It shows an error toast, so don't show one again yourself.
 - Updates the backend pushes arrive as Tauri events. Re-render the affected part only, so typing and focus aren't lost.
 

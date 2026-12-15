@@ -31,7 +31,8 @@ pub struct Config {
 }
 
 /// A prompt saved to start agents with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct Template {
     pub name: String,
     pub text: String,
@@ -149,7 +150,8 @@ pub fn is_fun_sound(name: &str) -> bool {
 pub const SOUNDS: &[&str] = &["", "Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink"];
 
 /// The choices on the Settings page.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(default)]
 #[expect(clippy::struct_excessive_bools, reason = "each is its own switch on the Settings page")]
 pub struct Preferences {

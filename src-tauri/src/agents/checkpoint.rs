@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{AgentManager, AgentStatus, Entry, git};
 
 /// A snapshot of an agent's files, taken just before the turn its user message started.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct Checkpoint {
     /// The transcript entry of that user message.
     pub entry: usize,
