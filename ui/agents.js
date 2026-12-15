@@ -305,9 +305,11 @@ function statusLineHtml(agent) {
         case 'needs_you':
             return `<div class="status-line attention">${agentIcons.shield} Waiting for your approval above<button class="link-button" data-action="stop">Stop</button></div>`;
         case 'failed':
-            return `<div class="status-line error">${agentIcons.alert} The agent stopped. Send a message to try again.</div>`;
+            return `<div class="status-line error">${agentIcons.alert} The agent stopped with an error.<button class="link-button" data-action="continue">Try again</button></div>`;
         default:
-            return '';
+            return agent.interrupted
+                ? `<div class="status-line">${agentIcons.clock} Vixen closed while this agent was working.<button class="link-button" data-action="continue">Continue</button></div>`
+                : '';
     }
 }
 
@@ -1304,6 +1306,9 @@ function handleAction(action, agent) {
             break;
         case 'project-settings':
             editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
+            break;
+        case 'continue':
+            if (agent) call('continue_agent', { id: agent.id }).catch(() => {});
             break;
         case 'start-now':
             if (agent) call('start_agent_now', { id: agent.id }).catch(() => {});

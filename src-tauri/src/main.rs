@@ -365,6 +365,11 @@ fn answer_permission(manager: State<Arc<AgentManager>>, id: String, request_id: 
 }
 
 #[tauri::command]
+fn continue_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.continue_agent(&id)
+}
+
+#[tauri::command]
 fn restore_checkpoint(manager: State<Arc<AgentManager>>, id: String, entry: usize) -> Result<(), String> {
     manager.restore_checkpoint(&id, entry)
 }
@@ -921,6 +926,7 @@ fn main() {
             send_to_agent,
             answer_permission,
             restore_checkpoint,
+            continue_agent,
             stop_agent,
             mark_agent_seen,
             claude_usage,

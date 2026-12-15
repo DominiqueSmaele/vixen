@@ -159,6 +159,7 @@ impl AgentManager {
             base_files: Vec::new(),
             checkpoints: Vec::new(),
             note: None,
+            interrupted: false,
             created_at: now,
             updated_at: now,
         };

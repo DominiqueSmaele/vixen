@@ -1273,6 +1273,34 @@ async fn resumes_the_conversation_after_vixen_restarts() {
     restarted.stop_all();
 }
 
+#[tokio::test]
+async fn an_agent_vixen_closed_on_continues_with_one_click() {
+    let fixture = Fixture::new("continue");
+    let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    let error = fixture.manager.continue_agent(&id).unwrap_err();
+    assert!(error.contains("nothing to continue"), "{error}");
+
+    // Vixen quits mid-turn: the saved agent still says it was waiting.
+    let restarted = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    fixture.manager.stop_all();
+    assert!(restarted.views()[0].agent.interrupted);
+    restarted.continue_agent(&id).unwrap();
+    for _ in 0..200 {
+        if restarted.views()[0].agent.status == AgentStatus::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let view = restarted.views().remove(0);
+    assert_eq!(view.agent.status, AgentStatus::Idle);
+    assert!(!view.agent.interrupted);
+    assert!(fixture.log().contains("--resume sess-1"), "{}", fixture.log());
+    let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert!(sent.contains("Carry on where you left off"), "{sent}");
+    restarted.stop_all();
+}
+
 #[test]
 fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
     let test = TestRepo::new("agents-reload");
@@ -1290,6 +1318,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 base_files: Vec::new(),
                 checkpoints: Vec::new(),
                 note: None,
+                interrupted: false,
                 parent_id: None,
                 role: Role::Solo,
                 reports: false,
@@ -1912,4 +1941,15 @@ fn an_agent_saved_before_checkpoints_loads_without_any() {
     let saved: Saved = serde_json::from_str(saved).unwrap();
     assert!(saved.agent.checkpoints.is_empty());
     assert_eq!(saved.agent.note, None);
+}
+
+#[tokio::test]
+async fn a_failed_agent_tries_again_with_one_click() {
+    let fixture = Fixture::new("try-again");
+    let id = fixture.manager.create(&fixture.project.id, "please-crash now").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Failed).await;
+    fixture.manager.continue_agent(&id).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(transcript.iter().any(|entry| matches!(entry, Entry::User { text } if text.contains("Try again"))), "{transcript:?}");
 }

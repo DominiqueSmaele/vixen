@@ -129,6 +129,7 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "independent saved flags (reports, unreported, unseen, interrupted), not states of one thing")]
 pub struct Agent {
     pub id: String,
     /// The agent that started this one: a worker's lead, a reviewer's author.
@@ -190,6 +191,9 @@ pub struct Agent {
     /// What Vixen tells the agent with the user's next message.
     #[serde(default)]
     pub note: Option<String>,
+    /// Vixen closed during its last turn, which stopped part-way.
+    #[serde(default)]
+    pub interrupted: bool,
     pub created_at: Stamp,
     pub updated_at: Stamp,
 }
@@ -423,7 +427,8 @@ impl AgentManager {
                 }
                 AgentStatus::Working | AgentStatus::NeedsYou => {
                     saved.agent.status = AgentStatus::Idle;
-                    saved.transcript.push(Entry::Notice { text: "Vixen was closed while this agent was working. Send a message to continue.".into(), is_error: false });
+                    saved.agent.interrupted = true;
+                    saved.transcript.push(Entry::Notice { text: "Vixen was closed while this agent was working.".into(), is_error: false });
                 }
                 AgentStatus::Idle | AgentStatus::Failed | AgentStatus::Queued => {}
             }
@@ -675,6 +680,7 @@ impl AgentManager {
             base_files: Vec::new(),
             checkpoints: Vec::new(),
             note: None,
+            interrupted: false,
             created_at: now,
             updated_at: now,
         };
@@ -757,6 +763,7 @@ impl AgentManager {
             saved.agent.status = AgentStatus::Working;
             saved.agent.error = None;
             saved.agent.unseen = false;
+            saved.agent.interrupted = false;
             saved.transcript.push(Entry::User { text: text.to_string() })
         })?;
         self.keep_checkpoint(id, index, snapshot);
@@ -770,6 +777,17 @@ impl AgentManager {
         }
         self.write(id, Input::User(self.with_note(id, text.to_string())));
         Ok(())
+    }
+
+    /// Pick up a turn that stopped part-way, because Vixen closed or the agent failed.
+    pub fn continue_agent(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let (status, interrupted) = self.with_agent(id, |saved| (saved.agent.status, saved.agent.interrupted))?;
+        let text = match (status, interrupted) {
+            (AgentStatus::Idle, true) => "Vixen was closed while you were working, so your last turn stopped part-way. Carry on where you left off.",
+            (AgentStatus::Failed, _) => "Your last turn stopped with an error. Try again.",
+            _ => return Err("This agent has nothing to continue.".into()),
+        };
+        self.send(id, text)
     }
 
     pub fn answer_permission(&self, id: &str, request_id: &str, allow: bool) -> Result<(), String> {
