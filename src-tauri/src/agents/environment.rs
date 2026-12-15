@@ -1,0 +1,479 @@
+//! Gives each agent's app its own corner: a port for its dev server, its own database,
+//! cache and session names, and an SMTP username so caught mail can be traced back to it.
+//! Everything goes into the worktree's own `.env`; the main checkout's is never touched.
+
+use serde::{Deserialize, Serialize};
+use std::net::TcpListener;
+use std::path::Path;
+
+/// Where agents' dev servers listen: one port each, from here up.
+pub const FIRST_PORT: u16 = 8100;
+const LAST_PORT: u16 = 8999;
+
+/// What Vixen set up for one agent's app.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentEnv {
+    /// The port its dev server listens on; the app's URL points there.
+    pub port: Option<u16>,
+    /// The database Vixen made for it, dropped again when the agent is merged or discarded.
+    pub database: Option<Database>,
+    /// The Redis database number its REDIS_URL points at, when the app uses one.
+    pub redis_db: Option<u8>,
+    /// The SMTP username its app signs in with, so its mail can be told apart.
+    pub mail_user: Option<String>,
+    /// The keys Vixen changed in the worktree's `.env`, as they are now.
+    pub changed: Vec<(String, String)>,
+}
+
+impl AgentEnv {
+    pub fn url(&self) -> Option<String> {
+        self.port.map(|port| format!("http://127.0.0.1:{port}"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Database {
+    /// `mysql` or `pgsql`.
+    pub connection: String,
+    pub port: u16,
+    pub name: String,
+}
+
+/// What to change in an agent's `.env`.
+#[derive(Debug, Default, PartialEq)]
+pub struct Plan {
+    pub changes: Vec<(String, String)>,
+    /// A database to create before the app can use it.
+    pub database: Option<Database>,
+    pub redis_db: Option<u8>,
+    pub mail_user: Option<String>,
+}
+
+/// The settings that shape an agent's environment.
+pub struct Inputs<'a> {
+    /// The worktree's `.env`, as copied from the project.
+    pub env: &'a str,
+    /// Short and unique for the agent: its branch name without Vixen's prefix.
+    pub slug: &'a str,
+    pub port: u16,
+    /// Vixen's mail catcher.
+    pub smtp_port: Option<u16>,
+    pub own_database: bool,
+    /// A Redis database number no other agent uses, for apps configured with REDIS_URL.
+    pub redis_db: Option<u8>,
+}
+
+/// Keys apps of many kinds use for the address they're reached at.
+const URL_KEYS: &[&str] = &["APP_URL", "BASE_URL", "SITE_URL", "PUBLIC_URL", "ROOT_URL", "HOST_URL", "NEXTAUTH_URL", "AUTH_URL", "NEXT_PUBLIC_APP_URL", "NEXT_PUBLIC_SITE_URL", "VITE_APP_URL"];
+/// Keys for the port the app's own server listens on (Node, Rails, Go, Flask, …).
+const PORT_KEYS: &[&str] = &["PORT", "APP_PORT", "SERVER_PORT", "HTTP_PORT"];
+/// A database name given on its own, by framework: Laravel, Django and most Python, Docker images, libpq.
+const DB_NAME_KEYS: &[&str] = &["DB_DATABASE", "DB_NAME", "DATABASE_NAME", "POSTGRES_DB", "MYSQL_DATABASE", "PGDATABASE"];
+const DB_HOST_KEYS: &[&str] = &["DB_HOST", "DATABASE_HOST", "POSTGRES_HOST", "MYSQL_HOST", "PGHOST"];
+const DB_PORT_KEYS: &[&str] = &["DB_PORT", "DATABASE_PORT", "POSTGRES_PORT", "MYSQL_PORT", "PGPORT"];
+const DB_KIND_KEYS: &[&str] = &["DB_CONNECTION", "DB_ENGINE", "DATABASE_ENGINE", "DB_DRIVER", "DB_TYPE", "DATABASE_TYPE", "DB_DIALECT"];
+/// Mail settings given as host, port, username and password: Laravel, Django, Node and Rails, Spring.
+const MAIL_KEYS: &[(&str, &[&str], &[&str], &[&str])] = &[
+    ("MAIL_PORT", &["MAIL_HOST"], &["MAIL_USERNAME"], &["MAIL_PASSWORD"]),
+    ("EMAIL_PORT", &["EMAIL_HOST"], &["EMAIL_HOST_USER", "EMAIL_USER", "EMAIL_USERNAME"], &["EMAIL_HOST_PASSWORD", "EMAIL_PASSWORD"]),
+    ("SMTP_PORT", &["SMTP_HOST", "SMTP_SERVER", "SMTP_ADDRESS"], &["SMTP_USERNAME", "SMTP_USER"], &["SMTP_PASSWORD", "SMTP_PASS"]),
+    ("SPRING_MAIL_PORT", &["SPRING_MAIL_HOST"], &["SPRING_MAIL_USERNAME"], &["SPRING_MAIL_PASSWORD"]),
+];
+/// Mail settings given as one URL: Symfony's MAILER_DSN, Laravel's MAIL_URL, and the generic ones.
+const MAIL_URL_KEYS: &[&str] = &["MAILER_DSN", "MAIL_URL", "MAIL_DSN", "SMTP_URL", "EMAIL_URL"];
+const MAIL_PASSWORD: &str = "vixen";
+
+fn is_local(host: &str) -> bool {
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    host.is_empty() || matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") || host.ends_with(".test") || host.ends_with(".localhost")
+}
+
+/// `mysql`/`pgsql` from a URL scheme or a framework's driver name.
+fn flavor(text: &str) -> Option<&'static str> {
+    let text = text.to_lowercase();
+    if text.contains("postgres") || text.contains("pgsql") {
+        Some("pgsql")
+    } else if text.contains("mysql") || text.contains("maria") {
+        Some("mysql")
+    } else {
+        None
+    }
+}
+
+/// A connection URL, with JDBC's `jdbc:` prefix set aside.
+fn parse_url(value: &str) -> Option<(bool, reqwest::Url)> {
+    let (jdbc, rest) = match value.strip_prefix("jdbc:") {
+        Some(rest) => (true, rest),
+        None => (false, value),
+    };
+    let url = reqwest::Url::parse(rest).ok()?;
+    url.host_str()?;
+    Some((jdbc, url))
+}
+
+fn unparse_url(jdbc: bool, url: &reqwest::Url) -> String {
+    format!("{}{url}", if jdbc { "jdbc:" } else { "" })
+}
+
+/// Work out what to change. Only keys the app already uses are changed, plus a few that
+/// Laravel reads to keep agents apart (its session cookie, `artisan serve`'s port).
+pub fn plan(inputs: &Inputs) -> Plan {
+    let vars = parse(inputs.env);
+    let get = |key: &str| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let has = |key: &str| get(key).is_some();
+    fn first<'v>(vars: &'v [(String, String)], keys: &[&'static str]) -> Option<(&'static str, &'v str)> {
+        keys.iter().find_map(|key| vars.iter().find(|(k, _)| k == key).map(|(_, value)| (*key, value.as_str())))
+    }
+    let first = |keys: &[&'static str]| first(&vars, keys);
+    let laravel = has("APP_KEY") || (has("APP_ENV") && !has("NODE_ENV"));
+    let token = identifier(inputs.slug);
+    let address = format!("http://127.0.0.1:{}", inputs.port);
+    let mut plan = Plan::default();
+    let set = |plan: &mut Plan, key: &str, value: String| {
+        if !plan.changes.iter().any(|(k, _)| k == key) {
+            plan.changes.push((key.to_string(), value));
+        }
+    };
+
+    // Where the app is reached, and the port its server listens on.
+    for key in URL_KEYS {
+        let Some(value) = get(key) else { continue };
+        let local = parse_url(value).map(|(_, url)| is_local(url.host_str().unwrap_or_default())).unwrap_or(value.is_empty());
+        if *key == "APP_URL" || local {
+            set(&mut plan, key, address.clone());
+        }
+    }
+    for key in PORT_KEYS {
+        if has(key) {
+            set(&mut plan, key, inputs.port.to_string());
+        }
+    }
+    if laravel {
+        set(&mut plan, "APP_URL", address.clone());
+        // `php artisan serve` listens on SERVER_PORT.
+        set(&mut plan, "SERVER_PORT", inputs.port.to_string());
+        // Cookies don't keep ports apart: without its own name, two agents' apps would share a session.
+        set(&mut plan, "SESSION_COOKIE", format!("vixen_{token}_session"));
+    }
+
+    // Its own database: named on its own, or inside a connection URL.
+    if inputs.own_database {
+        let separate = first(DB_NAME_KEYS).filter(|(_, name)| !name.is_empty()).and_then(|(key, name)| {
+            let kind = first(DB_KIND_KEYS).and_then(|(_, kind)| flavor(kind)).or_else(|| flavor(key)).or_else(|| (key == "PGDATABASE").then_some("pgsql"))?;
+            let host = first(DB_HOST_KEYS).map(|(_, host)| host).unwrap_or("127.0.0.1");
+            let port = first(DB_PORT_KEYS).and_then(|(_, port)| port.parse().ok()).unwrap_or(if kind == "pgsql" { 5432 } else { 3306 });
+            is_local(host).then(|| (kind, port, name.to_string()))
+        });
+        let in_url = vars.iter().find_map(|(_, value)| {
+            let (_, url) = parse_url(value)?;
+            let kind = flavor(url.scheme())?;
+            let name = url.path().trim_start_matches('/').to_string();
+            let port = url.port().unwrap_or(if kind == "pgsql" { 5432 } else { 3306 });
+            (is_local(url.host_str()?) && !name.is_empty()).then_some((kind, port, name))
+        });
+        if let Some((kind, port, original)) = separate.or(in_url) {
+            let name = database_name(&identifier(&original), &token);
+            for key in DB_NAME_KEYS {
+                if get(key) == Some(original.as_str()) {
+                    set(&mut plan, key, name.clone());
+                }
+            }
+            for (key, value) in &vars {
+                let Some((jdbc, mut url)) = parse_url(value) else { continue };
+                if flavor(url.scheme()).is_some() && url.path().trim_start_matches('/') == original && is_local(url.host_str().unwrap_or_default()) {
+                    url.set_path(&format!("/{name}"));
+                    set(&mut plan, key, unparse_url(jdbc, &url));
+                }
+            }
+            plan.database = Some(Database { connection: kind.into(), port, name });
+        }
+    }
+
+    // Its own corner of Redis: key prefixes where the framework has them, else a database number.
+    if has("REDIS_HOST") || get("CACHE_STORE") == Some("redis") || get("CACHE_DRIVER") == Some("redis") {
+        if laravel {
+            set(&mut plan, "REDIS_PREFIX", format!("vixen_{token}_"));
+            set(&mut plan, "CACHE_PREFIX", format!("vixen_{token}_"));
+        }
+    }
+    if let Some(number) = inputs.redis_db {
+        for (key, value) in &vars {
+            let Some((jdbc, mut url)) = parse_url(value) else { continue };
+            if matches!(url.scheme(), "redis" | "rediss") && is_local(url.host_str().unwrap_or_default()) {
+                url.set_path(&format!("/{number}"));
+                set(&mut plan, key, unparse_url(jdbc, &url));
+                plan.redis_db = Some(number);
+            }
+        }
+    }
+
+    // An SMTP username for mail sent to Vixen's catcher, so it can be traced to this agent.
+    let user = format!("agent-{}", inputs.slug);
+    if let Some(smtp) = inputs.smtp_port {
+        for (port_key, host_keys, user_keys, password_keys) in MAIL_KEYS {
+            let to_catcher = get(port_key).and_then(|port| port.parse::<u16>().ok()) == Some(smtp);
+            let local = host_keys.iter().find_map(|key| get(key)).is_none_or(is_local);
+            if !(to_catcher && local) {
+                continue;
+            }
+            let user_key = user_keys.iter().find(|key| has(key)).unwrap_or(&user_keys[0]);
+            set(&mut plan, user_key, user.clone());
+            let password_key = password_keys.iter().find(|key| has(key)).unwrap_or(&password_keys[0]);
+            if matches!(get(password_key).unwrap_or_default(), "" | "null") {
+                set(&mut plan, password_key, MAIL_PASSWORD.into());
+            }
+            plan.mail_user = Some(user.clone());
+        }
+        for key in MAIL_URL_KEYS {
+            let Some((jdbc, mut url)) = get(key).and_then(parse_url) else { continue };
+            if url.scheme().starts_with("smtp") && url.port() == Some(smtp) && is_local(url.host_str().unwrap_or_default()) {
+                let _ = url.set_username(&user);
+                let _ = url.set_password(Some(MAIL_PASSWORD));
+                set(&mut plan, key, unparse_url(jdbc, &url));
+                plan.mail_user = Some(user.clone());
+            }
+        }
+    }
+    plan
+}
+
+/// `KEY=value` pairs of a `.env`, quotes taken off.
+pub fn parse(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.starts_with('#') {
+                return None;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let (key, value) = line.split_once('=')?;
+            let value = value.trim();
+            let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(value);
+            Some((key.trim().to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// The `.env` with `changes` made: lines already there change in place, others go at the end.
+pub fn apply(text: &str, changes: &[(String, String)]) -> String {
+    let mut done = vec![false; changes.len()];
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let key = trimmed.strip_prefix("export ").unwrap_or(trimmed).split_once('=').map(|(key, _)| key.trim());
+            match key.and_then(|key| changes.iter().position(|(k, _)| k == key)) {
+                Some(index) if !trimmed.starts_with('#') => {
+                    done[index] = true;
+                    format!("{}={}", changes[index].0, quote(&changes[index].1))
+                }
+                _ => line.to_string(),
+            }
+        })
+        .collect();
+    let missing: Vec<String> = changes.iter().zip(&done).filter(|(_, done)| !**done).map(|((key, value), _)| format!("{key}={}", quote(value))).collect();
+    if !missing.is_empty() {
+        if out.last().is_some_and(|line| !line.trim().is_empty()) {
+            out.push(String::new());
+        }
+        out.push("# Set by Vixen for this agent's worktree".into());
+        out.extend(missing);
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
+}
+
+fn quote(value: &str) -> String {
+    if value.is_empty() || value.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c)) {
+        value.to_string()
+    } else {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+/// Letters, digits and underscores only: safe in database names and cookie names.
+pub fn identifier(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_').to_string();
+    if out.is_empty() {
+        "app".into()
+    } else {
+        out
+    }
+}
+
+/// `<base>_<agent>`, kept within the 63 characters both MySQL and PostgreSQL allow.
+fn database_name(base: &str, token: &str) -> String {
+    const MAX: usize = 63;
+    let token: String = token.chars().take(40).collect();
+    let room = MAX.saturating_sub(token.len() + 1).max(1);
+    let base: String = base.chars().take(room).collect();
+    format!("{}_{token}", base.trim_end_matches('_'))
+}
+
+/// A port no other agent has and nothing listens on.
+pub fn free_port(taken: &[u16]) -> Option<u16> {
+    (FIRST_PORT..=LAST_PORT).find(|port| !taken.contains(port) && TcpListener::bind(("127.0.0.1", *port)).is_ok())
+}
+
+/// The command that runs the app for a preview: the project's own, else a guess from its files.
+pub fn dev_command(own: &str, worktree: &Path) -> Option<String> {
+    if !own.trim().is_empty() {
+        return Some(own.trim().to_string());
+    }
+    let has = |path: &str| worktree.join(path).exists();
+    if has("artisan") {
+        return Some("php artisan serve --host=127.0.0.1 --port=$PORT".into());
+    }
+    if has("bin/console") && has("public/index.php") {
+        return Some("php -S 127.0.0.1:$PORT -t public".into());
+    }
+    if has("bin/rails") {
+        return Some("bin/rails server -b 127.0.0.1 -p $PORT".into());
+    }
+    if has("manage.py") {
+        return Some("if [ -x .venv/bin/python ]; then PY=.venv/bin/python; else PY=python3; fi; $PY manage.py runserver 127.0.0.1:$PORT".into());
+    }
+    if has("mix.exs") && std::fs::read_to_string(worktree.join("mix.exs")).is_ok_and(|mix| mix.contains(":phoenix")) {
+        return Some("PORT=$PORT mix phx.server".into());
+    }
+    if let Some(scripts) = std::fs::read_to_string(worktree.join("package.json")).ok().and_then(|package| serde_json::from_str::<serde_json::Value>(&package).ok()).map(|package| package["scripts"].clone()) {
+        if scripts["dev"].is_string() {
+            return Some("PORT=$PORT npm run dev -- --host 127.0.0.1 --port $PORT".into());
+        }
+        if scripts["start"].is_string() {
+            return Some("PORT=$PORT npm start".into());
+        }
+    }
+    if has("main.go") || has("go.mod") && has("cmd") {
+        return Some("PORT=$PORT go run .".into());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LARAVEL: &str = "APP_NAME=Shop\nAPP_ENV=local\nAPP_KEY=base64:abc\nAPP_URL=http://shop.test\n\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3306\nDB_DATABASE=shop\n\nREDIS_HOST=127.0.0.1\nCACHE_STORE=redis\n\nMAIL_MAILER=smtp\nMAIL_HOST=127.0.0.1\nMAIL_PORT=2525\nMAIL_USERNAME=null\nMAIL_PASSWORD=null\n";
+
+    fn inputs(env: &str) -> Inputs<'_> {
+        Inputs { env, slug: "fix-login", port: 8101, smtp_port: Some(2525), own_database: true, redis_db: Some(3) }
+    }
+
+    #[test]
+    fn gives_a_laravel_app_its_own_url_database_cache_session_and_mail_user() {
+        let plan = plan(&inputs(LARAVEL));
+        let value = |key: &str| plan.changes.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(value("APP_URL"), Some("http://127.0.0.1:8101"));
+        assert_eq!(value("SERVER_PORT"), Some("8101"));
+        assert_eq!(value("SESSION_COOKIE"), Some("vixen_fix_login_session"));
+        assert_eq!(value("DB_DATABASE"), Some("shop_fix_login"));
+        assert_eq!(value("REDIS_PREFIX"), Some("vixen_fix_login_"));
+        assert_eq!(value("MAIL_USERNAME"), Some("agent-fix-login"));
+        assert_eq!(plan.database, Some(Database { connection: "mysql".into(), port: 3306, name: "shop_fix_login".into() }));
+        assert_eq!(plan.mail_user.as_deref(), Some("agent-fix-login"));
+    }
+
+    #[test]
+    fn leaves_remote_databases_other_mailers_and_non_laravel_apps_alone() {
+        let remote = LARAVEL.replace("DB_HOST=127.0.0.1", "DB_HOST=db.example.com").replace("MAIL_PORT=2525", "MAIL_PORT=587");
+        let plan = plan(&inputs(&remote));
+        assert!(plan.database.is_none() && plan.mail_user.is_none());
+        assert!(!plan.changes.iter().any(|(k, _)| k == "DB_DATABASE" || k == "MAIL_USERNAME"));
+
+        let off = super::plan(&Inputs { own_database: false, ..inputs(LARAVEL) });
+        assert!(off.database.is_none());
+
+        let node = super::plan(&inputs("NODE_ENV=development\nDATABASE_URL=postgres://db.example.com/shop\n"));
+        assert!(node.changes.is_empty(), "{:?}", node.changes);
+    }
+
+    fn changes(env: &str) -> Plan {
+        plan(&inputs(env))
+    }
+
+    fn value<'a>(plan: &'a Plan, key: &str) -> Option<&'a str> {
+        plan.changes.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn handles_node_and_prisma_style_urls() {
+        let plan = changes("NODE_ENV=development\nPORT=3000\nDATABASE_URL=postgresql://dev:pw@localhost:5432/shop?schema=public\nREDIS_URL=redis://127.0.0.1:6379\nSMTP_HOST=127.0.0.1\nSMTP_PORT=2525\nNEXTAUTH_URL=http://localhost:3000\n");
+        assert_eq!(value(&plan, "PORT"), Some("8101"));
+        assert_eq!(value(&plan, "NEXTAUTH_URL"), Some("http://127.0.0.1:8101"));
+        assert_eq!(value(&plan, "DATABASE_URL"), Some("postgresql://dev:pw@localhost:5432/shop_fix_login?schema=public"));
+        assert_eq!(value(&plan, "REDIS_URL"), Some("redis://127.0.0.1:6379/3"));
+        assert_eq!(value(&plan, "SMTP_USERNAME"), Some("agent-fix-login"));
+        assert_eq!(plan.database, Some(Database { connection: "pgsql".into(), port: 5432, name: "shop_fix_login".into() }));
+        assert_eq!(plan.redis_db, Some(3));
+        assert!(value(&plan, "SESSION_COOKIE").is_none(), "Laravel's keys stay out of other apps");
+    }
+
+    #[test]
+    fn handles_django_rails_symfony_and_spring() {
+        let django = changes("DB_ENGINE=django.db.backends.mysql\nDB_NAME=blog\nDB_HOST=127.0.0.1\nEMAIL_HOST=localhost\nEMAIL_PORT=2525\nEMAIL_HOST_USER=\n");
+        assert_eq!(value(&django, "DB_NAME"), Some("blog_fix_login"));
+        assert_eq!(django.database.as_ref().unwrap().connection, "mysql");
+        assert_eq!(value(&django, "EMAIL_HOST_USER"), Some("agent-fix-login"));
+        assert_eq!(value(&django, "EMAIL_HOST_PASSWORD"), Some("vixen"));
+
+        let rails = changes("DATABASE_URL=mysql2://root@127.0.0.1:3306/shop_development\nPORT=3000\n");
+        assert_eq!(value(&rails, "DATABASE_URL"), Some("mysql2://root@127.0.0.1:3306/shop_development_fix_login"));
+
+        let symfony = changes("APP_ENV=dev\nNODE_ENV=x\nDATABASE_URL=\"postgresql://app:!ChangeMe!@127.0.0.1:5432/app?serverVersion=16\"\nMAILER_DSN=smtp://127.0.0.1:2525\n");
+        assert_eq!(value(&symfony, "MAILER_DSN"), Some("smtp://agent-fix-login:vixen@127.0.0.1:2525"));
+        assert!(value(&symfony, "DATABASE_URL").unwrap().contains("/app_fix_login?serverVersion=16"));
+
+        let spring = changes("SPRING_DATASOURCE_URL=jdbc:mysql://localhost:3306/orders\nSPRING_MAIL_HOST=127.0.0.1\nSPRING_MAIL_PORT=2525\n");
+        assert_eq!(value(&spring, "SPRING_DATASOURCE_URL"), Some("jdbc:mysql://localhost:3306/orders_fix_login"));
+        assert_eq!(value(&spring, "SPRING_MAIL_USERNAME"), Some("agent-fix-login"));
+    }
+
+    #[test]
+    fn keeps_database_names_within_the_limit() {
+        let long = LARAVEL.replace("DB_DATABASE=shop", &format!("DB_DATABASE={}", "x".repeat(60)));
+        let plan = plan(&Inputs { slug: &"very-long-task-name-".repeat(4), ..inputs(&long) });
+        assert!(plan.database.unwrap().name.len() <= 63);
+    }
+
+    #[test]
+    fn edits_the_env_in_place_and_adds_what_is_missing() {
+        let text = "# comment\nAPP_URL=http://shop.test\nexport DB_DATABASE=shop\nKEEP=me\n";
+        let changes = vec![("APP_URL".to_string(), "http://127.0.0.1:8101".to_string()), ("DB_DATABASE".into(), "shop_x".into()), ("SESSION_COOKIE".into(), "a b".into())];
+        let out = apply(text, &changes);
+        assert_eq!(out, "# comment\nAPP_URL=http://127.0.0.1:8101\nDB_DATABASE=shop_x\nKEEP=me\n\n# Set by Vixen for this agent's worktree\nSESSION_COOKIE=\"a b\"\n");
+        assert_eq!(parse(&out).iter().find(|(k, _)| k == "SESSION_COOKIE").unwrap().1, "a b");
+    }
+
+    #[test]
+    fn guesses_how_to_run_the_app() {
+        let dir = std::env::temp_dir().join(format!("vixen-dev-command-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(dev_command("", &dir), None);
+        std::fs::write(dir.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        assert!(dev_command("", &dir).unwrap().contains("npm run dev"));
+        std::fs::write(dir.join("manage.py"), "").unwrap();
+        assert!(dev_command("", &dir).unwrap().contains("manage.py runserver 127.0.0.1:$PORT"));
+        std::fs::write(dir.join("artisan"), "").unwrap();
+        assert!(dev_command("", &dir).unwrap().starts_with("php artisan serve"));
+        assert_eq!(dev_command(" composer run dev ", &dir).as_deref(), Some("composer run dev"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_a_free_port_others_have_not_taken() {
+        let port = free_port(&[FIRST_PORT]).unwrap();
+        assert!(port > FIRST_PORT);
+    }
+}

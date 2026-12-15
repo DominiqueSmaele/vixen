@@ -62,6 +62,13 @@ const agentIcons = {
     shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6Z"/><path d="M12 9v4M12 16h.01"/></svg>',
     chevron: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
     tokens: '<svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg>',
+    globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3Z"/></svg>',
+    database: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></svg>',
+    mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>',
+    gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>',
+    play: '<svg viewBox="0 0 24 24"><path d="M7 5v14l11-7Z"/></svg>',
+    stopSquare: '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+    logs: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13"/></svg>',
     coin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M14.5 9.5c-.5-1-1.4-1.5-2.5-1.5-1.5 0-2.5.8-2.5 2s1 1.6 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1.1 0-2-.5-2.5-1.5M12 6.5V8M12 16v1.5"/></svg>',
     tools: {
         Bash: '<svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 16h7"/></svg>',
@@ -240,7 +247,7 @@ function statusLineHtml(agent) {
     const tools = (agentState.transcripts[agent.id] ?? []).filter((entry) => entry.kind === 'tool').length;
     switch (agent.status) {
         case 'preparing':
-            return '<div class="status-line"><span class="spinner"></span> Creating the worktree and copying dependencies…</div>';
+            return '<div class="status-line"><span class="spinner"></span> Setting up the worktree…</div>';
         case 'working':
             return `<div class="status-line"><span class="spinner"></span> Working${tools ? ` · ${tools} tool ${tools === 1 ? 'call' : 'calls'}` : ''}<button class="link-button" data-action="stop">Stop</button></div>`;
         case 'needs_you':
@@ -262,7 +269,9 @@ function sidePanelHtml(agent) {
             <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="${escapeHtml(agent.worktree)}">${agentIcons.folder}<span>${escapeHtml(project?.name ?? '')}</span></button>
             <button class="panel-row" data-open-in="editor" ${ready ? '' : 'disabled'}>${agentIcons.editor}<span>Open in VS Code</span></button>
             <button class="panel-row" data-open-in="terminal" ${ready ? '' : 'disabled'}>${agentIcons.terminal}<span>Open in Terminal</span></button>
+            <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
         </div>
+        ${appSectionHtml(agent, ready)}
         <div class="panel-section">
             <div class="panel-row static" title="Branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
             ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(pullRequestNumber(agent.pull_request))}</span></a>` : ''}
@@ -278,6 +287,106 @@ function sidePanelHtml(agent) {
             <button class="button ${agent.pull_request ? 'button-primary' : ''}" data-action="pull-request" ${finish ? '' : 'disabled'} title="${finish ? (agent.pull_request ? 'Commit and push to the open pull request' : `Commit, push the branch and open a pull request into ${escapeHtml(agent.base_branch)}`) : 'Available once the agent has finished'}">${agentIcons.pullRequest} ${agent.pull_request ? 'Commit &amp; push to PR' : 'Commit, push &amp; open PR'}</button>
             <button class="button button-ghost danger-text" data-action="discard">${agentIcons.trash} Discard</button>
         </div>`;
+}
+
+/** The agent's app: where it runs, its own database and mail username, and the dev server. */
+function appSectionHtml(agent, ready) {
+    const env = agent.env ?? {};
+    if (!env.port && !env.database && !env.mail_user) return '';
+    const url = env.port ? `http://127.0.0.1:${env.port}` : null;
+    const running = agent.dev_server;
+    return `
+        <div class="panel-section">
+            ${
+                url
+                    ? `<div class="panel-row static" title="${escapeHtml(url)}">${agentIcons.globe}<span>App</span><span class="panel-value mono">${running ? '<span class="live-dot"></span>' : ''}:${env.port}</span></div>
+                       <div class="panel-buttons">
+                           <button class="button button-small" data-action="preview" ${ready ? '' : 'disabled'} title="Run the app and open ${escapeHtml(url)}">${agentIcons.play} Preview</button>
+                           <button class="button button-small button-ghost" data-action="dev-logs" ${ready ? '' : 'disabled'} title="The app's output">${agentIcons.logs} Logs</button>
+                           ${running ? `<button class="button button-small button-ghost" data-action="dev-stop" title="Stop the app">${agentIcons.stopSquare} Stop</button>` : ''}
+                       </div>`
+                    : ''
+            }
+            ${env.database ? `<div class="panel-row static" title="Its own ${env.database.connection === 'pgsql' ? 'PostgreSQL' : 'MySQL'} database, dropped when the agent is merged or discarded">${agentIcons.database}<span>Database</span><span class="panel-value mono">${escapeHtml(env.database.name)}</span></div>` : ''}
+            ${env.mail_user ? `<div class="panel-row static" title="Mail its app sends is tagged with this SMTP username">${agentIcons.mail}<span>Mail as</span><span class="panel-value mono">${escapeHtml(env.mail_user)}</span></div>` : ''}
+        </div>`;
+}
+
+async function previewAgent(agent) {
+    const button = document.querySelector('[data-action="preview"]');
+    if (button) {
+        button.disabled = true;
+        button.innerHTML = '<span class="spinner"></span> Starting…';
+    }
+    try {
+        await call('preview_agent', { id: agent.id });
+    } catch {
+        // The error toast says why; the output usually says more.
+    } finally {
+        renderSidePanel();
+    }
+}
+
+async function openDevLogs(agent) {
+    const view = await call('agent_dev_server', { id: agent.id });
+    openLogDrawer({
+        key: `agent:${agent.id}`,
+        title: `${agent.title} · app`,
+        subtitle: view.command ? `$ ${view.command}` : 'No dev command: set one in the project settings',
+        lines: view.logs,
+        empty: 'The app isn\'t running. Press Preview to start it.',
+    });
+}
+
+/** How a project's worktrees are set up and its app is run. */
+async function editProjectSettings(projectId) {
+    const project = agentState.projects.find((candidate) => candidate.id === projectId);
+    if (!project) return;
+    const { settings, repo_script: repoScript } = await call('project_settings', { projectId });
+    const lines = (list) => escapeHtml(list.join('\n'));
+    const result = await showDialog({
+        title: `${project.name} settings`,
+        body: `
+            <div class="form-stack">
+                <label class="field">
+                    <span class="field-label">Files to copy</span>
+                    <textarea class="input mono" id="ps-files" rows="2" spellcheck="false">${lines(settings.copy_files)}</textarea>
+                    <span class="field-help">Untracked files from the main checkout into each worktree, one per line, such as <code>.env</code>.</span>
+                </label>
+                <label class="field">
+                    <span class="field-label">Folders to copy</span>
+                    <textarea class="input mono" id="ps-folders" rows="2" spellcheck="false">${lines(settings.copy_folders)}</textarea>
+                    <span class="field-help">Installed dependencies, copied as instant APFS clones: <code>vendor</code>, <code>node_modules</code>, <code>.venv</code>…</span>
+                </label>
+                <label class="field">
+                    <span class="field-label">Setup script</span>
+                    <textarea class="input mono" id="ps-script" rows="4" spellcheck="false" placeholder="composer install&#10;php artisan migrate --seed">${escapeHtml(settings.setup_script)}</textarea>
+                    <span class="field-help">Runs with bash in each new worktree before the agent starts. <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> are set. ${repoScript ? 'The repository\'s <code>.vixen/setup.sh</code> runs after it.' : 'A <code>.vixen/setup.sh</code> in the repository runs too.'}</span>
+                </label>
+                <label class="field">
+                    <span class="field-label">Dev command</span>
+                    <input class="input mono" id="ps-dev" spellcheck="false" value="${escapeHtml(settings.dev_command)}" placeholder="Guessed: artisan serve, npm run dev, rails server, manage.py runserver…">
+                    <span class="field-help">How Preview runs the app on the agent's own <code>$PORT</code>.</span>
+                </label>
+                <label class="field-check">
+                    <input type="checkbox" id="ps-db" ${settings.own_database ? 'checked' : ''}>
+                    <span><span class="field-label">Own database for each agent</span>
+                    <span class="field-help">Vixen creates one on its local MySQL or PostgreSQL, points the worktree's <code>.env</code> at it and drops it when the agent is merged or discarded.</span></span>
+                </label>
+            </div>`,
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Save', value: 'save', className: 'button-primary' },
+        ],
+    });
+    if (!result) return;
+    const list = (id) => $(id).value.split('\n').map((line) => line.trim()).filter(Boolean);
+    const saved = await call('save_project_settings', {
+        projectId,
+        settings: { copy_files: list('#ps-files'), copy_folders: list('#ps-folders'), setup_script: $('#ps-script').value, dev_command: $('#ps-dev').value.trim(), own_database: $('#ps-db').checked },
+    });
+    agentState.projects = Agents.upsertById(agentState.projects, saved);
+    toast('Saved. New agents use these settings.');
 }
 
 function renderSidePanel() {
@@ -949,6 +1058,18 @@ function handleAction(action, agent) {
             renderDiff();
             loadDiff();
             break;
+        case 'preview':
+            if (agent) previewAgent(agent);
+            break;
+        case 'dev-logs':
+            if (agent) openDevLogs(agent).catch(() => {});
+            break;
+        case 'dev-stop':
+            if (agent) call('stop_agent_dev_server', { id: agent.id });
+            break;
+        case 'project-settings':
+            editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
+            break;
         case 'toggle-panel':
             agentState.panelOpen = !agentState.panelOpen;
             localStorage.setItem('vixen.panel', agentState.panelOpen ? 'open' : 'closed');
@@ -1125,7 +1246,7 @@ async function listenToAgents() {
         const finished = previous && isBusy(previous) && !isBusy(payload);
         // The first reply settles which models can continue the conversation.
         if (previous?.runtime !== payload.runtime) renderPickers();
-        if (!previous || previous.status !== payload.status || previous.running !== payload.running || previous.base_commit !== payload.base_commit) {
+        if (!previous || previous.status !== payload.status || previous.running !== payload.running || previous.base_commit !== payload.base_commit || previous.dev_server !== payload.dev_server) {
             renderStatusLine();
             renderSidePanel();
             renderTranscript();
@@ -1145,6 +1266,8 @@ async function listenToAgents() {
             renderStatusLine();
         }
     });
+
+    await listen('dev-server-log', ({ payload }) => appendLog({ id: `agent:${payload.agent_id}`, line: payload.line }));
 
     await listen('agent-removed', ({ payload }) => {
         const removed = agentState.agents.find((agent) => agent.id === payload.id);
@@ -1200,6 +1323,8 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
         ...openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit),
         { label: 'Open Pull Request', hidden: !agent.pull_request, run: () => call('open_url', { url: agent.pull_request }) },
         ContextMenu.SEPARATOR,
+        { label: 'Preview App', hidden: !agent.env?.port, disabled: !agent.base_commit, run: () => withAgent(agent.id, () => previewAgent(agent)) },
+        ContextMenu.SEPARATOR,
         { label: 'Copy Branch Name', run: () => copyText(agent.branch) },
         { label: 'Copy Worktree Path', disabled: !agent.base_commit, run: () => copyText(agent.worktree) },
         ContextMenu.SEPARATOR,
@@ -1220,6 +1345,7 @@ ContextMenu.register('.project-chip[data-choose-project]', (chip) => {
         ContextMenu.SEPARATOR,
         ...openInItems((target) => call('open_project_in', { projectId: project.id, target })),
         { label: 'Copy Path', run: () => copyText(project.path) },
+        { label: 'Project Settings…', run: () => editProjectSettings(project.id) },
         ContextMenu.SEPARATOR,
         { label: hasAgents ? 'Remove from Vixen (has agents)' : 'Remove from Vixen…', danger: true, disabled: hasAgents, run: () => removeProject(project.id) },
     ];

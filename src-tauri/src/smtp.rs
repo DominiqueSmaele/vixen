@@ -37,6 +37,8 @@ where
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut recipients: Vec<String> = Vec::new();
+    // The username the client signed in with: Vixen gives each agent's app its own.
+    let mut user: Option<String> = None;
 
     writer.write_all(b"220 vixen ESMTP ready\r\n").await?;
 
@@ -55,7 +57,7 @@ where
             "HELO" => b"250 vixen\r\n",
             // Any credentials are fine: this server only catches mail.
             "AUTH" => {
-                authenticate(&argument, &mut reader, &mut writer).await?;
+                user = authenticate(&argument, &mut reader, &mut writer).await?;
                 b"235 2.7.0 Authentication successful\r\n"
             }
             "MAIL" => {
@@ -74,7 +76,7 @@ where
                     continue;
                 };
 
-                match store.add(message, std::mem::take(&mut recipients)) {
+                match store.add(message, std::mem::take(&mut recipients), user.clone()) {
                     Ok(summary) => {
                         on_mail(summary);
                         b"250 2.0.0 OK: caught by vixen\r\n"
@@ -100,29 +102,45 @@ where
     }
 }
 
-/// Walk through the AUTH exchange without checking what the client sends.
-async fn authenticate<R, W>(argument: &str, reader: &mut R, writer: &mut W) -> std::io::Result<()>
+/// Walk through the AUTH exchange without checking the password; returns the username.
+async fn authenticate<R, W>(argument: &str, reader: &mut R, writer: &mut W) -> std::io::Result<Option<String>>
 where
     R: AsyncBufReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
     let mut parts = argument.split_whitespace();
     let mechanism = parts.next().unwrap_or_default().to_ascii_uppercase();
-    let has_initial_response = parts.next().is_some();
+    let initial = parts.next().map(str::to_string);
 
-    let prompts: &[&[u8]] = match (mechanism.as_str(), has_initial_response) {
-        ("PLAIN", false) => &[b"334 \r\n"],
-        ("LOGIN", false) => &[b"334 VXNlcm5hbWU6\r\n", b"334 UGFzc3dvcmQ6\r\n"],
-        ("LOGIN", true) => &[b"334 UGFzc3dvcmQ6\r\n"],
-        _ => &[],
-    };
-
-    for prompt in prompts {
+    let mut ask = async |prompt: &[u8]| -> std::io::Result<String> {
         writer.write_all(prompt).await?;
-        read_line(reader).await?;
-    }
+        Ok(read_line(reader).await?.map(|line| String::from_utf8_lossy(&line).trim().to_string()).unwrap_or_default())
+    };
+    let user = match mechanism.as_str() {
+        "PLAIN" => {
+            let response = match initial {
+                Some(response) => response,
+                None => ask(b"334 \r\n").await?,
+            };
+            // authzid NUL authcid NUL password
+            decode(&response).and_then(|plain| plain.split('\0').nth(1).map(str::to_string))
+        }
+        "LOGIN" => {
+            let name = match initial {
+                Some(name) => name,
+                None => ask(b"334 VXNlcm5hbWU6\r\n").await?,
+            };
+            ask(b"334 UGFzc3dvcmQ6\r\n").await?;
+            decode(&name)
+        }
+        _ => None,
+    };
+    Ok(user.map(|user| user.trim().to_string()).filter(|user| !user.is_empty() && user != "null"))
+}
 
-    Ok(())
+fn decode(text: &str) -> Option<String> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(text.trim()).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn read_line<R>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>>
@@ -218,10 +236,22 @@ mod tests {
         assert_eq!(mails[0].subject, "Hello");
         assert_eq!(mails[0].from, "App <app@example.com>");
         assert_eq!(mails[0].envelope_to, vec!["client@example.com"]);
+        assert_eq!(mails[0].smtp_user.as_deref(), Some("user"), "the app's SMTP username is kept");
 
         let detail = store.detail(&mails[0].id).unwrap();
         assert!(detail.text.unwrap().starts_with(".leading dot"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reads_the_username_from_auth_plain() {
+        let (client, server) = tokio::io::duplex(4096);
+        let (server_read, mut server_write) = tokio::io::split(server);
+        let mut reader = BufReader::new(server_read);
+        drop(client);
+        // "\0agent-fix-login\0secret"
+        let user = authenticate("PLAIN AGFnZW50LWZpeC1sb2dpbgBzZWNyZXQ=", &mut reader, &mut server_write).await.unwrap();
+        assert_eq!(user.as_deref(), Some("agent-fix-login"));
     }
 }

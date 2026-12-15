@@ -1,0 +1,165 @@
+//! The hub over real HTTP: an MCP client's handshake and tool calls, and its locks.
+
+use super::*;
+use crate::services::{ServiceView, Status};
+
+struct FakeServices;
+
+impl Services for FakeServices {
+    fn list(&self) -> Vec<ServiceView> {
+        vec![ServiceView {
+            id: "mysql",
+            name: "MySQL",
+            description: "",
+            formula: "mysql",
+            port: 3306,
+            autostart: false,
+            installed: true,
+            version: None,
+            status: Status::Running,
+            data_dir: String::new(),
+            env: vec![("DB_PORT".into(), "3306".into())],
+            url: "mysql://root@127.0.0.1:3306".into(),
+            can_create_database: true,
+        }]
+    }
+    fn start<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move { if id == "mysql" { Ok(()) } else { Err(format!("Unknown service “{id}”")) } })
+    }
+    fn stop(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn create_database<'a>(&'a self, _id: &'a str, name: &'a str) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move { Ok(format!("Database “{name}” is ready.")) })
+    }
+}
+
+fn mail_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("vixen-hub-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+async fn started(name: &str) -> (Arc<Hub>, u16, reqwest::Client) {
+    let hub = Hub::new(Arc::new(MailStore::open(mail_dir(name))), Arc::new(FakeServices));
+    let port = hub.start(0).await.unwrap();
+    (hub, port, reqwest::Client::new())
+}
+
+async fn rpc(client: &reqwest::Client, port: u16, token: &str, body: Value) -> (u16, Value) {
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .bearer_auth(token)
+        .header("accept", "application/json, text/event-stream")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn speaks_mcp_to_an_agent_with_its_token() {
+    let (hub, port, client) = started("mcp").await;
+    let token = hub.token_for("agent-1");
+    assert_eq!(hub.token_for("agent-1"), token, "an agent keeps its token");
+
+    let (status, init) = rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}}})).await;
+    assert_eq!(status, 200);
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["serverInfo"]["name"], "vixen");
+
+    let (status, _) = rpc(&client, port, &token, json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+    assert_eq!(status, 202, "notifications get no answer");
+
+    let (_, listed) = rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"mail_list") && names.contains(&"services") && names.contains(&"dev_server"), "{names:?}");
+    assert!(listed["result"]["tools"][0]["inputSchema"].is_object());
+
+    let (_, called) = rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "services", "arguments": {}}})).await;
+    assert_eq!(called["result"]["isError"], false);
+    assert!(called["result"]["content"][0]["text"].as_str().unwrap().contains("MySQL (mysql): running, port 3306, mysql://root@127.0.0.1:3306"));
+
+    let (_, unknown) = rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "service_start", "arguments": {"service": "oracle"}}})).await;
+    assert_eq!(unknown["result"]["isError"], true);
+
+    let (_, missing) = rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list"})).await;
+    assert_eq!(missing["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn refuses_strangers_and_browsers() {
+    let (_hub, port, client) = started("locks").await;
+    let (status, _) = rpc(&client, port, "wrong", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).await;
+    assert_eq!(status, 401);
+
+    let from_page = client.post(format!("http://127.0.0.1:{port}/mcp")).header("origin", "https://evil.example").body("{}").send().await.unwrap();
+    assert_eq!(from_page.status().as_u16(), 403);
+    let rebound = client.get(format!("http://127.0.0.1:{port}/")).header("host", "evil.example").send().await.unwrap();
+    assert_eq!(rebound.status().as_u16(), 403);
+}
+
+#[tokio::test]
+async fn agents_read_and_wait_for_the_mail_their_app_sends() {
+    let (hub, _port, _client) = started("mail").await;
+    let raw = |subject: &str| format!("From: Shop <shop@example.com>\r\nTo: ann@example.com\r\nSubject: {subject}\r\nContent-Type: text/html\r\n\r\n<p>Hi Ann</p><a href=\"http://127.0.0.1:8101/reset?token=abc&amp;email=ann\">Reset</a>").into_bytes();
+    hub.mail.add(raw("Someone else's"), vec!["ann@example.com".into()], Some("agent-other".into())).unwrap();
+
+    // Without an agent manager there is no "own" mail, so every mail counts.
+    let listed = tools::call(&hub, "agent-1", "mail_list", &json!({"subject": "else"})).await;
+    assert!(listed.output.contains("Someone else's"), "{}", listed.output);
+
+    let waiting = {
+        let hub = hub.clone();
+        tokio::spawn(async move { tools::call(&hub, "agent-1", "mail_wait", &json!({"subject": "reset", "timeout_seconds": 5})).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let summary = hub.mail.add(raw("Reset your password"), vec!["ann@example.com".into()], Some("agent-fix".into())).unwrap();
+    hub.mail_received(&summary);
+    let read = waiting.await.unwrap();
+    assert!(!read.is_error, "{}", read.output);
+    assert!(read.output.contains("Subject: Reset your password") && read.output.contains("Hi Ann"), "{}", read.output);
+    assert!(read.output.contains("- http://127.0.0.1:8101/reset?token=abc&email=ann"), "links come out decoded: {}", read.output);
+    assert!(!hub.mail.list()[0].read, "an agent reading mail doesn't mark it read for the user");
+
+    let timed_out = tools::call(&hub, "agent-1", "mail_wait", &json!({"timeout_seconds": 1})).await;
+    assert!(timed_out.is_error);
+
+    let cleared = tools::call(&hub, "agent-1", "mail_clear", &json!({"all": true})).await;
+    assert_eq!(cleared.output, "Deleted 2 mails.");
+}
+
+#[test]
+fn changing_things_asks_first_only_in_ask_first_mode() {
+    assert_eq!(tools::decide("default", "mail_read", &json!({})), Decision::Allow);
+    assert_eq!(tools::decide("default", "service_start", &json!({})), Decision::Ask);
+    assert_eq!(tools::decide("default", "dev_server", &json!({"action": "logs"})), Decision::Allow);
+    assert_eq!(tools::decide("default", "dev_server", &json!({"action": "start"})), Decision::Ask);
+    assert_eq!(tools::decide("auto", "service_start", &json!({})), Decision::Allow);
+}
+
+use std::time::Duration;
+
+/// The real Claude Code CLI reaching the hub as an MCP server. Costs a cent; run with `npm run test:claude`.
+#[tokio::test]
+#[ignore]
+async fn real_claude_calls_vixens_tools() {
+    let (hub, port, _client) = started("real").await;
+    let token = hub.token_for("agent-real");
+    let config = json!({ "mcpServers": { "vixen": { "type": "http", "url": format!("http://127.0.0.1:{port}/mcp"), "headers": { "Authorization": format!("Bearer {token}") } } } });
+    let claude = crate::agents::shell_env::find_executable("claude", &crate::agents::shell_env::login_environment(), &[]).expect("claude on the PATH");
+    let output = tokio::process::Command::new(claude)
+        .args(["-p", "--model", "haiku", "--output-format", "json", "--strict-mcp-config", "--mcp-config", &config.to_string()])
+        .arg("--allowedTools=mcp__vixen__services")
+        .arg("Call the services tool of the vixen MCP server and reply with the service ids it lists, nothing else.")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let answer: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    assert!(answer["num_turns"].as_u64().unwrap_or(0) >= 2, "it called a tool: {text}");
+    assert!(answer["result"].as_str().unwrap_or_default().contains("mysql"), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
+}

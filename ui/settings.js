@@ -263,8 +263,8 @@ function mailSectionHtml() {
                  </form>`,
             ) +
             `<div class="settings-row settings-row-stack">
-                 <div class="settings-label">Laravel <code>.env</code></div>
-                 ${envBlock(mailEnvLines())}
+                 <div class="settings-label">Your app's <code>.env</code></div>
+                 ${stackEnvHtml('mail')}
              </div>`,
         'settings-mail',
     );

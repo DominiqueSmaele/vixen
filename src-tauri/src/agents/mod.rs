@@ -3,6 +3,7 @@
 //! provider's API; both report the same events, so Vixen draws the conversation itself.
 
 pub mod diff;
+pub mod environment;
 pub mod git;
 pub mod setup;
 pub mod shell_env;
@@ -16,8 +17,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use crate::engine::tools::{BoxFuture, Extras};
 use crate::engine::{self, Input};
 use crate::providers::Endpoint;
+use environment::{AgentEnv, Database};
+use setup::ProjectSettings;
 use stream::{Entry, Event, Tokens, Transcript, Usage};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -25,12 +29,38 @@ use tokio::sync::mpsc;
 
 const BRANCH_PREFIX: &str = "vixen/";
 const STDERR_LINES: usize = 30;
+const DEV_LOG_LINES: usize = 500;
+/// How long a preview waits for the app to start listening.
+const DEV_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What the agent manager needs from the app around it; tests use a recorder.
 pub trait Host: Send + Sync + 'static {
     fn emit(&self, event: &str, payload: Value);
     fn notify(&self, title: &str, body: &str);
     fn attention_changed(&self);
+    /// The port Vixen's mail catcher listens on.
+    fn smtp_port(&self) -> Option<u16> {
+        None
+    }
+    /// Create a database on the local server listening on its port.
+    fn create_database(&self, _database: &Database) -> BoxFuture<'static, Result<(), String>> {
+        Box::pin(async { Err("Vixen's services aren't available.".to_string()) })
+    }
+    /// Drop a database Vixen made for an agent.
+    fn drop_database(&self, _database: &Database) -> BoxFuture<'static, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Vixen's own tools (mail, services, other agents), offered to agents of both runtimes.
+pub trait AgentTools: Send + Sync + 'static {
+    /// The tools for an agent in Vixen's engine.
+    fn extras(&self, agent_id: &str) -> Option<Arc<dyn Extras>>;
+    /// For a Claude Code agent: the `--mcp-config` JSON that reaches the tools, and those
+    /// that may run without asking under this permission mode.
+    fn claude_code(&self, agent_id: &str, permission_mode: &str) -> Option<(String, Vec<String>)>;
+    /// What the agent should know about the tools, for its system prompt.
+    fn instructions(&self, agent_id: &str) -> String;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -39,6 +69,9 @@ pub struct Project {
     pub name: String,
     pub path: PathBuf,
     pub base_branch: String,
+    /// How its worktrees are set up and its app is run.
+    #[serde(default)]
+    pub settings: ProjectSettings,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -86,6 +119,9 @@ pub struct Agent {
     /// The pull request opened for its branch, once there is one.
     #[serde(default)]
     pub pull_request: Option<String>,
+    /// The port, database and mail username its app was given.
+    #[serde(default)]
+    pub env: AgentEnv,
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
 }
@@ -96,6 +132,8 @@ pub struct AgentView {
     pub agent: Agent,
     pub pending_permissions: usize,
     pub running: bool,
+    /// Its app is running for a preview.
+    pub dev_server: bool,
     /// Where the agent's conversation lives, so the composer only offers models that can
     /// continue it: Claude Code's session or the engine's history. None before the first reply.
     pub runtime: Option<Runtime>,
@@ -136,6 +174,23 @@ struct Saved {
     transcript: Transcript,
 }
 
+/// An agent's app, running for a preview.
+struct DevServer {
+    pid: u32,
+    token: u64,
+    logs: VecDeque<String>,
+}
+
+/// What the screen shows about an agent's app.
+#[derive(Debug, Clone, Serialize)]
+pub struct DevServerView {
+    pub running: bool,
+    pub url: Option<String>,
+    /// What runs it; None when Vixen can't tell how to run this project.
+    pub command: Option<String>,
+    pub logs: Vec<String>,
+}
+
 /// A running agent: a Claude Code process or an engine task.
 struct Running {
     input: mpsc::UnboundedSender<Input>,
@@ -162,6 +217,9 @@ pub struct AgentManager {
     options: Mutex<AgentOptions>,
     /// The Claude plan's session and weekly usage, as last reported by any agent.
     usage: Mutex<Option<Usage>>,
+    /// Agents' apps running for a preview. Never locked while `agents` is wanted.
+    dev: Mutex<HashMap<String, DevServer>>,
+    tools: OnceLock<Arc<dyn AgentTools>>,
 }
 
 /// Which model an agent runs on, and through which provider.
@@ -303,7 +361,14 @@ impl AgentManager {
             running: Mutex::new(HashMap::new()),
             options: Mutex::new(AgentOptions::default()),
             usage: Mutex::new(usage),
+            dev: Mutex::new(HashMap::new()),
+            tools: OnceLock::new(),
         })
+    }
+
+    /// Give agents Vixen's own tools. Set once, when the app starts.
+    pub fn set_tools(&self, tools: Arc<dyn AgentTools>) {
+        let _ = self.tools.set(tools);
     }
 
     /// Used from the next time an agent's process starts; a running process keeps its settings.
@@ -366,6 +431,7 @@ impl AgentManager {
             name: path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into()),
             base_branch: git::current_branch(&path)?,
             path,
+            settings: ProjectSettings::default(),
         };
         projects.push(project.clone());
         self.save_projects(&projects);
@@ -380,6 +446,22 @@ impl AgentManager {
         projects.retain(|project| project.id != id);
         self.save_projects(&projects);
         Ok(())
+    }
+
+    /// Change how a project's worktrees are set up and its app is run, for agents started from now on.
+    pub fn save_project_settings(&self, id: &str, settings: ProjectSettings) -> Result<Project, String> {
+        settings.validate()?;
+        let mut projects = self.projects.lock().unwrap();
+        let project = projects.iter_mut().find(|project| project.id == id).ok_or("That project no longer exists.")?;
+        project.settings = settings;
+        let saved = project.clone();
+        self.save_projects(&projects);
+        Ok(saved)
+    }
+
+    /// Whether the repository has its own setup script.
+    pub fn has_repo_script(&self, id: &str) -> Result<bool, String> {
+        Ok(self.project(id)?.path.join(setup::REPO_SCRIPT).is_file())
     }
 
     /// The branches a new agent in this project can start from.
@@ -477,6 +559,7 @@ impl AgentManager {
             effort,
             permission_mode,
             pull_request: None,
+            env: AgentEnv::default(),
             created_at: now,
             updated_at: now,
         };
@@ -703,6 +786,7 @@ impl AgentManager {
         }
         let (agent, project) = self.finishable(id)?;
         self.kill(id);
+        self.stop_dev_server(id);
 
         let message = message.to_string();
         let repo = project.path.clone();
@@ -725,6 +809,7 @@ impl AgentManager {
 
         match outcome {
             Ok(summary) => {
+                self.release(id).await;
                 self.forget(id);
                 Ok(summary)
             }
@@ -741,11 +826,174 @@ impl AgentManager {
         let agent = self.with_agent(id, |saved| saved.agent.clone())?;
         let repo = self.project(&agent.project_id).map(|project| project.path).ok();
         self.kill(id);
+        self.stop_dev_server(id);
         if let Some(repo) = repo {
             tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &agent.worktree, &agent.branch)).await.map_err(|e| e.to_string())??;
         }
+        self.release(id).await;
         self.forget(id);
         Ok(())
+    }
+
+    /// Give back what the agent's app was given: its database goes.
+    async fn release(&self, id: &str) {
+        let Ok(Some(database)) = self.with_agent(id, |saved| saved.agent.env.database.clone()) else { return };
+        let _ = self.host.drop_database(&database).await;
+    }
+
+    // ---- Dev servers ------------------------------------------------------------
+
+    /// The agent's app: whether it runs, where, and its recent output.
+    pub fn dev_server(&self, id: &str) -> Result<DevServerView, String> {
+        let (worktree, env, project_id) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.env.clone(), saved.agent.project_id.clone()))?;
+        let own = self.project(&project_id).map(|project| project.settings.dev_command).unwrap_or_default();
+        let dev = self.dev.lock().unwrap();
+        let server = dev.get(id);
+        Ok(DevServerView {
+            running: server.is_some(),
+            url: env.url(),
+            command: environment::dev_command(&own, &worktree),
+            logs: server.map(|server| server.logs.iter().cloned().collect()).unwrap_or_default(),
+        })
+    }
+
+    /// Start the agent's app and wait until it answers. Returns its address.
+    pub async fn preview(self: &Arc<Self>, id: &str) -> Result<String, String> {
+        let url = self.start_dev_server(id)?;
+        let port = self.with_agent(id, |saved| saved.agent.env.port)?.ok_or("This agent has no port for its app.")?;
+        let started = std::time::Instant::now();
+        while started.elapsed() < DEV_START_TIMEOUT {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return Ok(url);
+            }
+            if !self.dev.lock().unwrap().contains_key(id) {
+                let logs = self.dev_server(id).map(|view| view.logs).unwrap_or_default();
+                let tail = logs.iter().rev().take(5).rev().cloned().collect::<Vec<_>>().join("\n");
+                return Err(if tail.is_empty() { "The app stopped before it was ready.".into() } else { format!("The app stopped before it was ready:\n{tail}") });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        Err(format!("The app didn't start listening on port {port} within a minute. Check its output."))
+    }
+
+    /// Start the agent's app in its worktree, unless it runs already. Returns its address.
+    pub fn start_dev_server(self: &Arc<Self>, id: &str) -> Result<String, String> {
+        let (worktree, env, project_id, base_commit) =
+            self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.env.clone(), saved.agent.project_id.clone(), saved.agent.base_commit.clone()))?;
+        if base_commit.is_empty() {
+            return Err("The agent's worktree isn't ready yet.".into());
+        }
+        let url = env.url().ok_or("This agent has no port for its app.")?;
+        if self.dev.lock().unwrap().contains_key(id) {
+            return Ok(url);
+        }
+        let project = self.project(&project_id)?;
+        let command = environment::dev_command(&project.settings.dev_command, &worktree)
+            .ok_or("Vixen can't tell how to run this app. Set a dev command in the project's settings.")?;
+        let variables = self.script_env(id)?;
+
+        let mut child = Command::new("/bin/bash")
+            .args(["-c", &command])
+            .current_dir(&worktree)
+            .env_clear()
+            .envs(variables)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("Couldn't start the app: {e}"))?;
+        let pid = child.id().unwrap_or_default();
+        let token = new_token();
+        self.dev.lock().unwrap().insert(id.to_string(), DevServer { pid, token, logs: VecDeque::from([format!("$ {command}")]) });
+        for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)].into_iter().flatten() {
+            let manager = self.clone();
+            let agent = id.to_string();
+            tauri::async_runtime::spawn(async move {
+                let mut lines = BufReader::new(stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    manager.dev_log(&agent, token, line);
+                }
+            });
+        }
+        let manager = self.clone();
+        let agent = id.to_string();
+        tauri::async_runtime::spawn(async move {
+            let status = child.wait().await.ok();
+            let code = status.and_then(|status| status.code()).map(|code| format!(" (exit code {code})")).unwrap_or_default();
+            manager.dev_log(&agent, token, format!("■ The app stopped{code}."));
+            let removed = {
+                let mut dev = manager.dev.lock().unwrap();
+                if dev.get(&agent).is_some_and(|server| server.token == token) {
+                    dev.remove(&agent);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                manager.emit_agent(&agent);
+            }
+        });
+        self.emit_agent(id);
+        Ok(url)
+    }
+
+    pub fn stop_dev_server(&self, id: &str) {
+        let removed = self.dev.lock().unwrap().remove(id);
+        if let Some(server) = removed {
+            if server.pid > 0 {
+                unsafe {
+                    libc::killpg(server.pid as i32, libc::SIGTERM);
+                }
+            }
+            self.emit_agent(id);
+        }
+    }
+
+    fn dev_log(&self, id: &str, token: u64, line: String) {
+        {
+            let mut dev = self.dev.lock().unwrap();
+            let Some(server) = dev.get_mut(id).filter(|server| server.token == token) else { return };
+            server.logs.push_back(line.clone());
+            while server.logs.len() > DEV_LOG_LINES {
+                server.logs.pop_front();
+            }
+        }
+        self.host.emit("dev-server-log", json!({ "agent_id": id, "line": line }));
+    }
+
+    /// The environment setup scripts and the dev server run with: the login shell's, plus
+    /// where the agent's app lives.
+    fn script_env(&self, id: &str) -> Result<Vec<(String, String)>, String> {
+        let (agent, project) = self.with_agent(id, |saved| saved.agent.clone()).and_then(|agent| Ok((agent.clone(), self.project(&agent.project_id)?)))?;
+        let mut env = self.launch.wait().env.clone();
+        let slug = agent.branch.strip_prefix(BRANCH_PREFIX).unwrap_or(&agent.branch).to_string();
+        let mut add = |key: &str, value: String| {
+            env.retain(|(k, _)| k != key);
+            env.push((key.to_string(), value));
+        };
+        if let Some(port) = agent.env.port {
+            add("PORT", port.to_string());
+            add("VIXEN_PORT", port.to_string());
+            add("VIXEN_VITE_PORT", (port + 1000).to_string());
+            add("VIXEN_URL", format!("http://127.0.0.1:{port}"));
+        }
+        if let Some(database) = &agent.env.database {
+            add("VIXEN_DATABASE", database.name.clone());
+        }
+        add("VIXEN_AGENT", slug);
+        add("VIXEN_BRANCH", agent.branch.clone());
+        add("VIXEN_BASE_BRANCH", agent.base_branch.clone());
+        add("VIXEN_PROJECT_PATH", project.path.display().to_string());
+        add("VIXEN_WORKTREE", agent.worktree.display().to_string());
+        Ok(env)
+    }
+
+    /// One agent, as saved.
+    pub fn agent(&self, id: &str) -> Result<Agent, String> {
+        self.with_agent(id, |saved| saved.agent.clone())
     }
 
     pub fn worktree_of(&self, id: &str) -> Result<PathBuf, String> {
@@ -757,6 +1005,10 @@ impl AgentManager {
         let ids: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
         for id in ids {
             self.kill(&id);
+        }
+        let servers: Vec<String> = self.dev.lock().unwrap().keys().cloned().collect();
+        for id in servers {
+            self.stop_dev_server(&id);
         }
     }
 
@@ -838,34 +1090,126 @@ impl AgentManager {
     async fn prepare(&self, id: &str, project: &Project) -> Result<(), String> {
         let (worktree, branch, base) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.branch.clone(), saved.agent.base_branch.clone()))?;
         let repo = project.path.clone();
+        let settings = project.settings.clone();
+        let target = worktree.clone();
         let (commit, copied) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
-            let commit = git::create_worktree(&repo, &worktree, &branch, &base)?;
-            let copied = setup::prepare(&repo, &worktree)?;
+            let commit = git::create_worktree(&repo, &target, &branch, &base)?;
+            let copied = setup::copy(&repo, &target, &settings)?;
             Ok((commit, copied))
         })
         .await
         .map_err(|e| e.to_string())??;
 
+        let (env, problems) = self.give_environment(id, &worktree, &project.settings).await;
         let index = self.update(id, |saved| {
             // The agent reports resolved paths (/private/var, not /var); match them in summaries.
             if let Ok(resolved) = std::fs::canonicalize(&saved.agent.worktree) {
                 saved.agent.worktree = resolved;
             }
             saved.agent.base_commit = commit;
-            saved.agent.status = AgentStatus::Working;
+            saved.agent.env = env.clone();
             let copied = if copied.is_empty() { String::new() } else { format!(" Copied {} from the project.", copied.join(", ")) };
-            saved.transcript.push(Entry::Notice {
-                text: format!("Working on branch {} in its own worktree.{copied}", saved.agent.branch),
-                is_error: false,
-            })
+            let mut given = Vec::new();
+            if let Some(url) = env.url() {
+                given.push(format!("its app runs at {url}"));
+            }
+            if let Some(database) = &env.database {
+                given.push(format!("its own database {}", database.name));
+            }
+            let given = if given.is_empty() { String::new() } else { format!(" It gets {}.", given.join(" and ")) };
+            saved.transcript.push(Entry::Notice { text: format!("Working on branch {} in its own worktree.{copied}{given}", saved.agent.branch), is_error: false })
         })?;
         self.emit_entry(id, index);
+        for problem in problems {
+            let index = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: problem, is_error: true }))?;
+            self.emit_entry(id, index);
+        }
+
+        self.run_setup_scripts(id, &worktree, &project.settings).await?;
+        self.update(id, |saved| saved.agent.status = AgentStatus::Working)?;
+        Ok(())
+    }
+
+    /// Give the agent's app a port, its own database and mail username, in the worktree's `.env`.
+    /// Returns what it was given, and what went wrong on the way (the agent starts anyway).
+    async fn give_environment(&self, id: &str, worktree: &Path, settings: &ProjectSettings) -> (AgentEnv, Vec<String>) {
+        let slug = self.with_agent(id, |saved| saved.agent.branch.strip_prefix(BRANCH_PREFIX).unwrap_or(&saved.agent.branch).to_string()).unwrap_or_default();
+        let (taken, redis_taken): (Vec<u16>, Vec<u8>) = {
+            let agents = self.agents.lock().unwrap();
+            (agents.values().filter_map(|saved| saved.agent.env.port).collect(), agents.values().filter_map(|saved| saved.agent.env.redis_db).collect())
+        };
+        let mut env = AgentEnv { port: environment::free_port(&taken), ..AgentEnv::default() };
+        let mut problems = Vec::new();
+        let env_file = worktree.join(".env");
+        let Ok(text) = std::fs::read_to_string(&env_file) else { return (env, problems) };
+
+        let mut plan = environment::plan(&environment::Inputs {
+            env: &text,
+            slug: &slug,
+            port: env.port.unwrap_or(environment::FIRST_PORT),
+            smtp_port: self.host.smtp_port(),
+            own_database: settings.own_database,
+            // Redis has databases 0 to 15; 0 stays the main checkout's.
+            redis_db: (1..=15).find(|number| !redis_taken.contains(number)),
+        });
+        if env.port.is_none() {
+            // Without a port of its own the app keeps its usual address.
+            let address_keys: Vec<String> = plan.changes.iter().filter(|(_, value)| value.starts_with("http://127.0.0.1:") || value.parse::<u16>().is_ok()).map(|(key, _)| key.clone()).collect();
+            plan.changes.retain(|(key, _)| !address_keys.contains(key));
+        }
+        if let Some(database) = plan.database.take() {
+            match self.host.create_database(&database).await {
+                Ok(()) => env.database = Some(database),
+                Err(error) => {
+                    let name = database.name.clone();
+                    plan.changes.retain(|(_, value)| !value.contains(&name));
+                    problems.push(format!("Couldn't give this agent its own database, so it shares the project's: {error}"));
+                }
+            }
+        }
+        env.mail_user = plan.mail_user;
+        env.redis_db = plan.redis_db;
+        if !plan.changes.is_empty() {
+            if let Err(error) = std::fs::write(&env_file, environment::apply(&text, &plan.changes)) {
+                problems.push(format!("Couldn't change the worktree's .env: {error}"));
+            } else {
+                env.changed = plan.changes;
+            }
+        }
+        (env, problems)
+    }
+
+    /// Run the project's setup steps, then the repository's own `.vixen/setup.sh`.
+    async fn run_setup_scripts(&self, id: &str, worktree: &Path, settings: &ProjectSettings) -> Result<(), String> {
+        let mut scripts = Vec::new();
+        if !settings.setup_script.trim().is_empty() {
+            scripts.push(("Project setup".to_string(), settings.setup_script.clone()));
+        }
+        if worktree.join(setup::REPO_SCRIPT).is_file() {
+            scripts.push((setup::REPO_SCRIPT.to_string(), format!("bash {}", setup::REPO_SCRIPT)));
+        }
+        if scripts.is_empty() {
+            return Ok(());
+        }
+        let variables = self.script_env(id)?;
+        for (n, (name, script)) in scripts.into_iter().enumerate() {
+            let call = format!("setup-{n}");
+            self.handle_event(id, Event::ToolUse { id: call.clone(), name: "Setup".into(), input: json!({ "name": name, "command": script }) });
+            let run = setup::run_script(&script, worktree, &variables).await;
+            self.handle_event(id, Event::ToolResult { tool_use_id: call, output: run.output, is_error: !run.ok });
+            if !run.ok {
+                let index = self.update(id, |saved| {
+                    saved.transcript.push(Entry::Notice { text: format!("{name} failed. The agent starts anyway; it can look into it."), is_error: true })
+                })?;
+                self.emit_entry(id, index);
+            }
+        }
         Ok(())
     }
 
     /// Start the agent on its model: in Claude Code, or in the engine for any other provider.
     fn start(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let (worktree, session_id, branch, base, choice, own_effort, own_mode) = self.with_agent(id, |saved| {
+        let (worktree, session_id, branch, base, choice, own_effort, own_mode, env) = self.with_agent(id, |saved| {
             let agent = &saved.agent;
             (
                 agent.worktree.clone(),
@@ -875,6 +1219,7 @@ impl AgentManager {
                 agent.choice.clone(),
                 agent.effort.clone(),
                 agent.permission_mode.clone(),
+                agent.env.clone(),
             )
         })?;
 
@@ -894,7 +1239,12 @@ impl AgentManager {
             None => options.effort.clone(),
         };
         let permission_mode = own_mode.unwrap_or_else(|| options.permission_mode.clone());
-        let instructions = system_prompt(&worktree, &branch, &base, &options.instructions);
+        let tools = self.tools.get().cloned();
+        let mut instructions = system_prompt(&worktree, &branch, &base, &options.instructions);
+        instructions.push_str(&environment_prompt(&env));
+        if let Some(tools) = &tools {
+            instructions.push_str(&tools.instructions(id));
+        }
         let launch = self.launch.wait();
 
         if let Some(endpoint) = endpoint {
@@ -908,6 +1258,7 @@ impl AgentManager {
                 env: launch.env.clone(),
                 search: options.search.clone(),
                 history_file: self.history_file(id),
+                extras: tools.as_ref().and_then(|tools| tools.extras(id)),
             };
             return self.start_engine(id, setup);
         }
@@ -915,8 +1266,7 @@ impl AgentManager {
         let mut command = Command::new(&launch.claude);
         command
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
-            .args(["--permission-mode", &permission_mode, "--permission-prompt-tool", "stdio"])
-            .args(["--append-system-prompt", &instructions]);
+            .args(["--permission-mode", &permission_mode, "--permission-prompt-tool", "stdio"]);
         if let Some(model) = &model {
             command.args(["--model", model]);
         }
@@ -926,6 +1276,14 @@ impl AgentManager {
         if let Some(session_id) = &session_id {
             command.args(["--resume", session_id]);
         }
+        if let Some((config, allowed)) = tools.as_ref().and_then(|tools| tools.claude_code(id, &permission_mode)) {
+            command.args(["--mcp-config", &config]);
+            if !allowed.is_empty() {
+                command.arg(format!("--allowedTools={}", allowed.join(",")));
+            }
+        }
+        // Last: it runs over several lines.
+        command.args(["--append-system-prompt", &instructions]);
         let mut child = command
             .current_dir(&worktree)
             .env_clear()
@@ -1130,6 +1488,7 @@ impl AgentManager {
             agent: saved.agent.clone(),
             pending_permissions: saved.transcript.pending_permissions(),
             running,
+            dev_server: self.dev.lock().unwrap().contains_key(&saved.agent.id),
             runtime: self.runtime(&saved.agent),
         }
     }
@@ -1236,6 +1595,28 @@ fn system_prompt(worktree: &Path, branch: &str, base: &str, instructions: &str) 
         prompt.push_str(instructions.trim());
     }
     prompt
+}
+
+/// What the agent should know about its app's corner: where it runs, its database, its mail.
+fn environment_prompt(env: &AgentEnv) -> String {
+    let mut lines = Vec::new();
+    if let Some(url) = env.url() {
+        lines.push(format!("- The app in this worktree runs at {url} (its dev server port is {}). Use that address, not the project's usual one.", env.port.unwrap_or_default()));
+    }
+    if let Some(database) = &env.database {
+        lines.push(format!("- It has its own {} database, `{}`, so migrations and tests can't disturb other agents or the main checkout. Feel free to migrate and seed it.", if database.connection == "pgsql" { "PostgreSQL" } else { "MySQL" }, database.name));
+    }
+    if let Some(user) = &env.mail_user {
+        lines.push(format!("- Mail the app sends is caught by Vixen and tagged with the SMTP username `{user}`."));
+    }
+    if !env.changed.is_empty() {
+        let keys: Vec<&str> = env.changed.iter().map(|(key, _)| key.as_str()).collect();
+        lines.push(format!("- Vixen set these keys in this worktree's .env for that; keep them: {}.", keys.join(", ")));
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("\n\nThis worktree's app:\n{}", lines.join("\n"))
 }
 
 /// Open a pull request with GitHub's `gh` tool: the commit message's first line is its title,

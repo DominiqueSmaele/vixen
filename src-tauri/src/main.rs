@@ -1,5 +1,6 @@
 mod agents;
 mod config;
+mod hub;
 mod mail;
 mod engine;
 mod providers;
@@ -212,6 +213,32 @@ impl agents::Host for TauriHost {
     fn attention_changed(&self) {
         update_badge(&self.app);
     }
+
+    fn smtp_port(&self) -> Option<u16> {
+        Some(self.app.state::<AppState>().config.lock().unwrap().smtp_port)
+    }
+
+    /// On the local server listening on the database's port; started first if it's stopped.
+    fn create_database(&self, database: &agents::environment::Database) -> engine::tools::BoxFuture<'static, Result<(), String>> {
+        let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
+        let database = database.clone();
+        Box::pin(async move {
+            let id = manager
+                .id_on_port(database.port)
+                .ok_or_else(|| format!("No Vixen service listens on port {}. Run the database in Vixen's Services to give agents their own.", database.port))?;
+            manager.ensure_running(id).await?;
+            manager.create_database(id, &database.name).await.map(|_| ())
+        })
+    }
+
+    fn drop_database(&self, database: &agents::environment::Database) -> engine::tools::BoxFuture<'static, Result<(), String>> {
+        let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
+        let database = database.clone();
+        Box::pin(async move {
+            let id = manager.id_on_port(database.port).ok_or("No Vixen service listens on that port.")?;
+            manager.drop_database(id, &database.name).await
+        })
+    }
 }
 
 #[tauri::command]
@@ -266,6 +293,43 @@ fn create_agent(
     base_branch: Option<String>,
 ) -> Result<AgentView, String> {
     manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch })
+}
+
+#[derive(Serialize)]
+struct ProjectSettingsView {
+    settings: agents::setup::ProjectSettings,
+    /// The repository has its own `.vixen/setup.sh`, which runs after the project's script.
+    repo_script: bool,
+}
+
+#[tauri::command]
+fn project_settings(manager: State<Arc<AgentManager>>, project_id: String) -> Result<ProjectSettingsView, String> {
+    let project = manager.projects().into_iter().find(|project| project.id == project_id).ok_or("That project no longer exists.")?;
+    Ok(ProjectSettingsView { settings: project.settings, repo_script: manager.has_repo_script(&project_id)? })
+}
+
+#[tauri::command]
+fn save_project_settings(manager: State<Arc<AgentManager>>, project_id: String, settings: agents::setup::ProjectSettings) -> Result<Project, String> {
+    manager.save_project_settings(&project_id, settings)
+}
+
+#[tauri::command]
+fn agent_dev_server(manager: State<Arc<AgentManager>>, id: String) -> Result<agents::DevServerView, String> {
+    manager.dev_server(&id)
+}
+
+/// Start the agent's app if needed, wait until it answers, and open it in the browser.
+#[tauri::command]
+async fn preview_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<String, String> {
+    let url = manager.inner().clone().preview(&id).await?;
+    open_with_system(&[url.clone()])?;
+    Ok(url)
+}
+
+#[tauri::command]
+fn stop_agent_dev_server(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.stop_dev_server(&id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -686,6 +750,9 @@ async fn start_mail_server(app: &AppHandle, port: u16) {
             let store = app.state::<Arc<MailStore>>().inner().clone();
             let handle = app.clone();
             let task = tauri::async_runtime::spawn(smtp::serve(listener, store, move |summary| {
+                if let Some(hub) = handle.try_state::<Arc<hub::Hub>>() {
+                    hub.mail_received(&summary);
+                }
                 if preferences(&handle).mail_notifications && !window_is_in_front(&handle) {
                     let from = if summary.from.is_empty() { "Unknown sender".to_string() } else { format!("From {}", summary.from) };
                     let subject = if summary.subject.is_empty() { "(no subject)" } else { summary.subject.as_str() };
@@ -783,6 +850,17 @@ fn main() {
             // Copy first: apply_preferences locks the config itself.
             let preferences = config.lock().unwrap().preferences.clone();
             apply_preferences(app.handle(), &agents, &preferences);
+
+            let hub = hub::Hub::new(app.state::<Arc<MailStore>>().inner().clone(), manager.clone());
+            hub.set_agents(&agents);
+            agents.set_tools(Arc::new(hub::HubTools(hub.clone())));
+            let started = hub.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = started.start(hub::DEFAULT_PORT).await {
+                    eprintln!("Vixen's hub couldn't start: {error}");
+                }
+            });
+            app.manage(hub);
             app.manage(agents);
 
             build_tray(app.handle())?;
@@ -839,6 +917,11 @@ fn main() {
             set_agent_effort,
             set_agent_model,
             project_branches,
+            project_settings,
+            save_project_settings,
+            agent_dev_server,
+            preview_agent,
+            stop_agent_dev_server,
             open_pull_request,
             open_project_in,
             read_clipboard,

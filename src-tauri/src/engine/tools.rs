@@ -2,8 +2,11 @@
 //! Names and inputs match Claude Code's, so the transcript shows both engines the same way.
 
 use serde_json::{json, Value};
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_OUTPUT: usize = 30_000;
@@ -41,6 +44,8 @@ pub struct Toolbox {
     pub env: Vec<(String, String)>,
     pub search: Option<Search>,
     pub web: reqwest::Client,
+    /// Vixen's own tools (mail, services, other agents), when the agent runs inside Vixen.
+    pub extras: Option<Arc<dyn Extras>>,
 }
 
 impl Toolbox {
@@ -50,13 +55,22 @@ impl Toolbox {
             .user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"), " (coding agent)"))
             .build()
             .unwrap_or_default();
-        Self { root, env, search, web }
+        Self { root, env, search, web, extras: None }
+    }
+
+    pub fn with_extras(mut self, extras: Option<Arc<dyn Extras>>) -> Self {
+        self.extras = extras;
+        self
     }
 
     /// The tools to offer: WebSearch only with a search service, and not when the
-    /// provider searches by itself.
-    pub fn tools(&self, provider_searches: bool) -> Vec<&'static Tool> {
-        TOOLS.iter().filter(|tool| tool.name != "WebSearch" || (self.search.is_some() && !provider_searches)).collect()
+    /// provider searches by itself; then Vixen's own.
+    pub fn tools(&self, provider_searches: bool) -> Vec<Spec> {
+        let mut specs: Vec<Spec> = TOOLS.iter().filter(|tool| tool.name != "WebSearch" || (self.search.is_some() && !provider_searches)).map(Tool::spec).collect();
+        if let Some(extras) = &self.extras {
+            specs.extend(extras.specs());
+        }
+        specs
     }
 }
 
@@ -64,6 +78,31 @@ pub struct Tool {
     pub name: &'static str,
     pub description: &'static str,
     pub schema: fn() -> Value,
+}
+
+impl Tool {
+    pub fn spec(&self) -> Spec {
+        Spec { name: self.name.into(), description: self.description.into(), schema: (self.schema)() }
+    }
+}
+
+/// A tool as a model is told about it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spec {
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Tools the app around the engine adds: Vixen's mail, services and agents.
+pub trait Extras: Send + Sync {
+    fn specs(&self) -> Vec<Spec>;
+    /// Whether a call of one of these tools may run straight away. None if it isn't one of them.
+    fn decide(&self, mode: &str, name: &str, input: &Value) -> Option<Decision>;
+    /// Run one of these tools. None if it isn't one of them.
+    fn call<'a>(&'a self, name: &'a str, input: &'a Value) -> BoxFuture<'a, Option<Outcome>>;
 }
 
 pub const TOOLS: &[Tool] = &[
@@ -156,11 +195,11 @@ pub struct Outcome {
     pub is_error: bool,
 }
 
-fn ok(output: impl Into<String>) -> Outcome {
+pub fn ok(output: impl Into<String>) -> Outcome {
     Outcome { output: output.into(), is_error: false }
 }
 
-fn fail(output: impl Into<String>) -> Outcome {
+pub fn fail(output: impl Into<String>) -> Outcome {
     Outcome { output: output.into(), is_error: true }
 }
 
@@ -240,7 +279,14 @@ pub async fn run(name: &str, input: &Value, toolbox: &Toolbox) -> Outcome {
             Some(command) => return bash(root, env, &command, input["timeout_seconds"].as_u64().unwrap_or(DEFAULT_TIMEOUT)).await,
             None => Err("command is required.".to_string()),
         },
-        _ => Err(format!("There is no tool called {name}.")),
+        _ => {
+            if let Some(extras) = &toolbox.extras {
+                if let Some(outcome) = extras.call(name, input).await {
+                    return outcome;
+                }
+            }
+            Err(format!("There is no tool called {name}."))
+        }
     };
     match result {
         Ok(output) => ok(output),
@@ -801,12 +847,13 @@ mod tests {
     #[test]
     fn web_search_is_offered_only_with_a_service_and_when_the_provider_doesnt_search() {
         let root = std::env::temp_dir();
-        let names = |toolbox: &Toolbox, native: bool| toolbox.tools(native).iter().map(|tool| tool.name).collect::<Vec<_>>();
+        let names = |toolbox: &Toolbox, native: bool| toolbox.tools(native).into_iter().map(|tool| tool.name).collect::<Vec<_>>();
+        let has = |names: &[String], name: &str| names.iter().any(|n| n == name);
         let without = Toolbox::new(root.clone(), Vec::new(), None);
-        assert!(!names(&without, false).contains(&"WebSearch") && names(&without, false).contains(&"WebFetch"));
+        assert!(!has(&names(&without, false), "WebSearch") && has(&names(&without, false), "WebFetch"));
         let with = Toolbox::new(root, Vec::new(), Some(Search { service: "brave".into(), key: "k".into() }));
-        assert!(names(&with, false).contains(&"WebSearch"));
-        assert!(!names(&with, true).contains(&"WebSearch"));
+        assert!(has(&names(&with, false), "WebSearch"));
+        assert!(!has(&names(&with, true), "WebSearch"));
         assert!(!format!("{:?}", with.search).contains('k'), "keys stay out of logs");
     }
 

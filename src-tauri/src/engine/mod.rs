@@ -88,6 +88,8 @@ pub struct Setup {
     pub search: Option<tools::Search>,
     /// Where the conversation is saved between runs.
     pub history_file: PathBuf,
+    /// Vixen's own tools for this agent.
+    pub extras: Option<Arc<dyn tools::Extras>>,
 }
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
@@ -156,7 +158,7 @@ impl Client {
     }
 
     /// Ask the model. Text is handed to `live` as it streams in, if given.
-    async fn send(&mut self, system: &str, history: &[Item], tools: &[&'static tools::Tool], native_search: bool, live: Option<&Live>) -> Result<Reply, Failure> {
+    async fn send(&mut self, system: &str, history: &[Item], tools: &[tools::Spec], native_search: bool, live: Option<&Live>) -> Result<Reply, Failure> {
         let endpoint = self.endpoint.clone();
         let mut failures = 0;
         let mut shown = false;
@@ -355,7 +357,7 @@ impl Engine {
             extras: true,
             max_tokens: MAX_TOKENS,
         };
-        let toolbox = tools::Toolbox::new(setup.root.clone(), setup.env.clone(), setup.search.clone());
+        let toolbox = tools::Toolbox::new(setup.root.clone(), setup.env.clone(), setup.search.clone()).with_extras(setup.extras.clone());
         Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0, text_tools: false }
     }
 
@@ -551,7 +553,11 @@ impl Engine {
         if call.input.get("unparsed_arguments").is_some() {
             return Some(tools::Outcome { output: "Vixen couldn't read this tool input as JSON, so nothing ran. Send the input again as one JSON object.".into(), is_error: true });
         }
-        if tools::decide(&self.setup.permission_mode, &call.name, &call.input) == Decision::Ask {
+        let decision = match &self.toolbox.extras {
+            Some(extras) => extras.decide(&self.setup.permission_mode, &call.name, &call.input),
+            None => None,
+        };
+        if decision.unwrap_or_else(|| tools::decide(&self.setup.permission_mode, &call.name, &call.input)) == Decision::Ask {
             self.next_request += 1;
             let request_id = format!("vixen-{}-{}", std::process::id(), self.next_request);
             (self.emit)(Event::PermissionRequest { request_id: request_id.clone(), tool_name: call.name.clone(), input: call.input.clone() });

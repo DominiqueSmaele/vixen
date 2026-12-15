@@ -2,7 +2,7 @@
 //! Completions (which most providers copy) and Google Gemini. Each turns the same
 //! conversation into a request body and a reply back into text and tool calls.
 
-use super::tools::Tool;
+use super::tools::Spec;
 use super::{Call, Item, ToolOutput};
 use crate::agents::stream::Tokens;
 use crate::providers::{Api, Endpoint};
@@ -20,7 +20,7 @@ pub struct Ask<'a> {
     /// Only Anthropic's API needs a cap; the others default to the model's own.
     pub max_tokens: u32,
     /// The tools to offer; none for a summary.
-    pub tools: &'a [&'static Tool],
+    pub tools: &'a [Spec],
     /// Offer the provider's own web search (Anthropic's API only).
     pub native_search: bool,
 }
@@ -115,7 +115,7 @@ fn anthropic_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, Strin
             ),
         }
     }
-    let mut tools: Vec<Value> = ask.tools.iter().map(|tool| json!({ "name": tool.name, "description": tool.description, "input_schema": (tool.schema)() })).collect();
+    let mut tools: Vec<Value> = ask.tools.iter().map(|tool| json!({ "name": tool.name, "description": tool.description, "input_schema": tool.schema })).collect();
     if ask.native_search && !ask.tools.is_empty() {
         tools.push(json!({ "type": anthropic_search_tool(ask.model), "name": "web_search", "max_uses": 5 }));
     }
@@ -205,7 +205,7 @@ fn openai_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
     let tools: Vec<Value> = ask
         .tools
         .iter()
-        .map(|tool| json!({ "type": "function", "function": { "name": tool.name, "description": tool.description, "parameters": (tool.schema)() } }))
+        .map(|tool| json!({ "type": "function", "function": { "name": tool.name, "description": tool.description, "parameters": tool.schema } }))
         .collect();
     let mut body = json!({ "model": ask.model, "messages": messages, "stream": true });
     if !tools.is_empty() {
@@ -324,7 +324,7 @@ fn google_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
             Item::Results { outputs } => push(&mut contents, "user", "parts", outputs.iter().map(google_result).collect()),
         }
     }
-    let declarations: Vec<Value> = ask.tools.iter().map(|tool| json!({ "name": tool.name, "description": tool.description, "parameters": (tool.schema)() })).collect();
+    let declarations: Vec<Value> = ask.tools.iter().map(|tool| json!({ "name": tool.name, "description": tool.description, "parameters": tool.schema })).collect();
     let mut body = json!({
         "systemInstruction": { "parts": [{ "text": ask.system }] },
         "contents": contents,
@@ -420,7 +420,7 @@ fn keys(value: &Value) -> Vec<String> {
 mod tests {
     use super::*;
 
-    static ALL: std::sync::LazyLock<Vec<&'static Tool>> = std::sync::LazyLock::new(|| super::super::tools::TOOLS.iter().collect());
+    static ALL: std::sync::LazyLock<Vec<Spec>> = std::sync::LazyLock::new(|| super::super::tools::TOOLS.iter().map(super::super::tools::Tool::spec).collect());
 
     fn endpoint(api: Api, kind: &'static str, url: &str) -> Endpoint {
         Endpoint { api, kind, name: kind.into(), url: url.into(), headers: Vec::new() }

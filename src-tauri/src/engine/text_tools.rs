@@ -3,7 +3,7 @@
 //! and results go back as `<result>` blocks in a user message. Less reliable than native
 //! tool calling, but it lets those models work at all.
 
-use super::tools::Tool;
+use super::tools::Spec;
 use super::{Call, Item};
 use serde_json::{json, Value};
 
@@ -13,7 +13,7 @@ const OPEN: &str = "<tool";
 const CLOSE: &str = "</tool>";
 
 /// The part of the system prompt that teaches the format.
-pub fn instructions(tools: &[&'static Tool]) -> String {
+pub fn instructions(tools: &[Spec]) -> String {
     let mut text = String::from(
         "# Calling tools\n\
          Use a tool by writing a block like this in your reply:\n\n\
@@ -24,7 +24,7 @@ pub fn instructions(tools: &[&'static Tool]) -> String {
          # Tools\n",
     );
     for tool in tools {
-        text.push_str(&format!("\n## {}\n{}\nInput (JSON schema): {}\n", tool.name, tool.description, (tool.schema)()));
+        text.push_str(&format!("\n## {}\n{}\nInput (JSON schema): {}\n", tool.name, tool.description, tool.schema));
     }
     text
 }
@@ -202,7 +202,7 @@ mod tests {
 
     #[test]
     fn describes_every_tool() {
-        let tools: Vec<&'static Tool> = crate::engine::tools::TOOLS.iter().collect();
+        let tools: Vec<Spec> = crate::engine::tools::TOOLS.iter().map(crate::engine::tools::Tool::spec).collect();
         let text = instructions(&tools);
         assert!(text.contains("## Read") && text.contains("## Bash") && text.contains("file_path"));
     }

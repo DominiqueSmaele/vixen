@@ -86,6 +86,8 @@ pub struct ServiceView {
     pub status: Status,
     pub data_dir: String,
     pub env: Vec<(String, String)>,
+    /// How any app reaches it, whatever its language: `mysql://root@127.0.0.1:3306`.
+    pub url: String,
     pub can_create_database: bool,
 }
 
@@ -402,6 +404,57 @@ impl ServiceManager {
         Ok(format!("Database “{name}” is ready."))
     }
 
+    /// Drop a database Vixen made, such as an agent's own.
+    pub async fn drop_database(&self, id: &str, name: &str) -> Result<(), String> {
+        let def = find(id)?;
+        if name.is_empty() || name.len() > 63 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("That isn't a database name Vixen makes.".into());
+        }
+        if self.status(def) != Status::Running {
+            return Err(format!("{} isn't running.", def.name));
+        }
+        let port = self.service_config(def).port.to_string();
+        let mut command = match def.id {
+            "mysql" => {
+                let mut command = Command::new(self.binary_path(def, "mysql"));
+                command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "-e"]);
+                command.arg(format!("DROP DATABASE IF EXISTS `{name}`"));
+                command
+            }
+            "postgres" => {
+                let mut command = Command::new(self.binary_path(def, "dropdb"));
+                command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--if-exists", "--force", name]);
+                command
+            }
+            _ => return Err(format!("{} has no databases.", def.name)),
+        };
+        self.log(def, format!("$ drop database {name}"));
+        self.run_logged(def, &mut command).await
+    }
+
+    /// The service listening on `port`, if Vixen runs one there.
+    pub fn id_on_port(&self, port: u16) -> Option<&'static str> {
+        SERVICES.iter().find(|def| self.service_config(def).port == port).map(|def| def.id)
+    }
+
+    /// Start a service if it's installed but stopped, and wait until it accepts connections.
+    pub async fn ensure_running(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let def = find(id)?;
+        if self.status(def) != Status::Running {
+            self.start(id).await?;
+        }
+        let started = Instant::now();
+        loop {
+            match self.status(def) {
+                Status::Running => return Ok(()),
+                Status::Error(error) => return Err(error),
+                Status::Stopped | Status::NotInstalled => return Err(format!("{} didn't start.", def.name)),
+                _ if started.elapsed() > STARTUP_TIMEOUT => return Err(format!("{} took too long to start.", def.name)),
+                _ => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    }
+
     pub fn data_dir_of(&self, id: &str) -> Result<PathBuf, String> {
         Ok(self.data_dir(find(id)?))
     }
@@ -422,6 +475,7 @@ impl ServiceManager {
             status: self.status(def),
             data_dir: self.data_dir(def).display().to_string(),
             env: env_lines(def, config.port),
+            url: connection_url(def, config.port),
             can_create_database: matches!(def.id, "mysql" | "postgres"),
         }
     }
@@ -611,6 +665,32 @@ impl ServiceManager {
     }
 }
 
+impl crate::hub::Services for ServiceManager {
+    fn list(&self) -> Vec<ServiceView> {
+        self.views()
+    }
+
+    fn start<'a>(&'a self, id: &'a str) -> crate::engine::tools::BoxFuture<'a, Result<(), String>> {
+        let manager = self.shared();
+        Box::pin(async move { manager.ensure_running(id).await })
+    }
+
+    fn stop(&self, id: &str) -> Result<(), String> {
+        self.shared().stop(id)
+    }
+
+    fn create_database<'a>(&'a self, id: &'a str, name: &'a str) -> crate::engine::tools::BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move { ServiceManager::create_database(self, id, name).await })
+    }
+}
+
+impl ServiceManager {
+    /// The managed instance, for work that outlives a borrow.
+    fn shared(&self) -> Arc<ServiceManager> {
+        self.app.state::<Arc<ServiceManager>>().inner().clone()
+    }
+}
+
 fn find(id: &str) -> Result<&'static ServiceDef, String> {
     SERVICES
         .iter()
@@ -641,7 +721,17 @@ fn is_port_open(port: u16) -> bool {
     TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
 }
 
-/// The `.env` lines a Laravel app needs to use this service.
+/// The address any app uses to reach the service.
+fn connection_url(def: &ServiceDef, port: u16) -> String {
+    match def.id {
+        "mysql" => format!("mysql://root@127.0.0.1:{port}"),
+        "postgres" => format!("postgresql://root@127.0.0.1:{port}"),
+        "redis" => format!("redis://127.0.0.1:{port}"),
+        _ => format!("http://127.0.0.1:{port}"),
+    }
+}
+
+/// The `.env` lines a Laravel app needs to use this service. The screen offers other stacks too.
 fn env_lines(def: &ServiceDef, port: u16) -> Vec<(String, String)> {
     let lines: Vec<(&str, String)> = match def.id {
         "redis" => vec![

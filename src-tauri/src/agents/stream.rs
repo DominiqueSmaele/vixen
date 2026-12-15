@@ -359,8 +359,11 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
     let field = |key: &str| input[key].as_str().unwrap_or_default().to_string();
     let path = |key: &str| relative_path(&field(key), worktree);
 
+    // Vixen's own tools reach Claude Code agents as an MCP server called vixen.
+    let name = name.strip_prefix("mcp__vixen__").unwrap_or(name);
     let summary = match name {
         "Bash" => field("command"),
+        "Setup" => field("name"),
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => path("file_path"),
         "Grep" => {
             let pattern = field("pattern");
@@ -374,7 +377,11 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
         "WebSearch" => field("query"),
         "Task" | "Agent" => field("description"),
         "TodoWrite" => "Updated the task list".to_string(),
-        _ => String::new(),
+        _ => ["title", "prompt", "service", "id", "to", "subject", "action", "name"]
+            .iter()
+            .map(|key| field(key))
+            .find(|value| !value.is_empty())
+            .unwrap_or_default(),
     };
 
     let summary = summary.lines().next().unwrap_or_default().trim().to_string();

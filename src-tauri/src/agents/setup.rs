@@ -1,10 +1,13 @@
 //! Makes a fresh worktree usable straight away: the untracked files and installed
-//! dependencies of the main checkout are copied in, so the agent can run tests.
+//! dependencies of the main checkout are copied in, so the agent can run tests, and the
+//! project's own setup steps run.
 
-use std::path::Path;
-use std::process::Command;
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-/// Untracked files copied as they are.
+/// Untracked files copied as they are, unless the project says otherwise.
 const FILES: &[&str] = &[".env", ".env.testing"];
 
 /// Installed dependencies and build output. Copied, never symlinked: Composer's
@@ -12,19 +15,69 @@ const FILES: &[&str] = &[".env", ".env.testing"];
 /// checkout's classes instead of the agent's.
 const FOLDERS: &[&str] = &["vendor", "node_modules", "public/build"];
 
-/// Returns what was copied, for the transcript.
-pub fn prepare(project: &Path, worktree: &Path) -> Result<Vec<String>, String> {
+/// A setup script in the repository itself, run in every new worktree.
+pub const REPO_SCRIPT: &str = ".vixen/setup.sh";
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(900);
+const MAX_SCRIPT_OUTPUT: usize = 20_000;
+
+/// How a project's worktrees are set up and its app run. Kept per project in Vixen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectSettings {
+    /// Untracked files to copy from the main checkout.
+    pub copy_files: Vec<String>,
+    /// Folders to copy (as APFS clones) from the main checkout.
+    pub copy_folders: Vec<String>,
+    /// Shell commands run in each new worktree, after copying and before the agent starts.
+    pub setup_script: String,
+    /// Give each agent's app a database of its own.
+    pub own_database: bool,
+    /// How to run the app for a preview; empty guesses from the project's files.
+    pub dev_command: String,
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        Self {
+            copy_files: FILES.iter().map(|file| file.to_string()).collect(),
+            copy_folders: FOLDERS.iter().map(|folder| folder.to_string()).collect(),
+            setup_script: String::new(),
+            own_database: true,
+            dev_command: String::new(),
+        }
+    }
+}
+
+impl ProjectSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        for path in self.copy_files.iter().chain(&self.copy_folders) {
+            let relative = Path::new(path.trim());
+            if path.trim().is_empty() || relative.is_absolute() || relative.components().any(|part| matches!(part, Component::ParentDir)) {
+                return Err(format!("“{path}” must be a path inside the project."));
+            }
+        }
+        if self.setup_script.len() > 20_000 || self.dev_command.len() > 5_000 {
+            return Err("That script is too long.".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn copy(project: &Path, worktree: &Path, settings: &ProjectSettings) -> Result<Vec<String>, String> {
     let mut copied = Vec::new();
 
-    for file in FILES {
+    for file in settings.copy_files.iter().map(|file| file.trim()) {
         let (source, target) = (project.join(file), worktree.join(file));
         if source.is_file() && !target.exists() {
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             std::fs::copy(&source, &target).map_err(|e| format!("Couldn't copy {file}: {e}"))?;
             copied.push(file.to_string());
         }
     }
 
-    for folder in FOLDERS {
+    for folder in settings.copy_folders.iter().map(|folder| folder.trim()) {
         let (source, target) = (project.join(folder), worktree.join(folder));
         if source.is_dir() && !target.exists() {
             if let Some(parent) = target.parent() {
@@ -36,6 +89,57 @@ pub fn prepare(project: &Path, worktree: &Path) -> Result<Vec<String>, String> {
     }
 
     Ok(copied)
+}
+
+/// What a setup script did.
+#[derive(Debug, PartialEq)]
+pub struct ScriptRun {
+    pub ok: bool,
+    pub output: String,
+}
+
+/// Run one setup script with bash in the worktree, with the agent's environment variables.
+pub async fn run_script(script: &str, worktree: &Path, env: &[(String, String)]) -> ScriptRun {
+    let child = tokio::process::Command::new("/bin/bash")
+        .args(["-c", script])
+        .current_dir(worktree)
+        .env_clear()
+        .envs(env.iter().cloned())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn();
+    let child = match child {
+        Ok(child) => child,
+        Err(error) => return ScriptRun { ok: false, output: format!("Couldn't start bash: {error}") },
+    };
+    let pid = child.id();
+    match tokio::time::timeout(SCRIPT_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(output)) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            let text = if text.chars().count() > MAX_SCRIPT_OUTPUT {
+                let tail: String = text.chars().rev().take(MAX_SCRIPT_OUTPUT).collect::<Vec<_>>().into_iter().rev().collect();
+                format!("…{tail}")
+            } else {
+                text
+            };
+            let ok = output.status.success();
+            let text = if ok { text } else { format!("{}\nExit code {}.", text.trim_end(), output.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into())) };
+            ScriptRun { ok, output: text.trim().to_string() }
+        }
+        Ok(Err(error)) => ScriptRun { ok: false, output: error.to_string() },
+        Err(_) => {
+            if let Some(pid) = pid {
+                unsafe {
+                    libc::killpg(pid as i32, libc::SIGKILL);
+                }
+            }
+            ScriptRun { ok: false, output: format!("The setup script was stopped after {} minutes.", SCRIPT_TIMEOUT.as_secs() / 60) }
+        }
+    }
 }
 
 /// `cp -c` makes an APFS clone: instant and taking no extra disk space until a file changes.
@@ -78,7 +182,7 @@ mod tests {
         std::fs::write(project.join("vendor/composer/autoload.php"), "<?php\n").unwrap();
         std::fs::write(project.join("public/build/manifest.json"), "{}").unwrap();
 
-        let copied = prepare(&project, &worktree).unwrap();
+        let copied = copy(&project, &worktree, &ProjectSettings::default()).unwrap();
 
         assert_eq!(copied, vec![".env", "vendor", "public/build"]);
         assert_eq!(std::fs::read_to_string(worktree.join(".env")).unwrap(), "APP_KEY=secret\n");
@@ -88,10 +192,51 @@ mod tests {
 
         // A worktree that already has them is left alone.
         std::fs::write(worktree.join(".env"), "CHANGED=1\n").unwrap();
-        assert!(prepare(&project, &worktree).unwrap().is_empty());
+        assert!(copy(&project, &worktree, &ProjectSettings::default()).unwrap().is_empty());
         assert_eq!(std::fs::read_to_string(worktree.join(".env")).unwrap(), "CHANGED=1\n");
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn copies_what_the_project_settings_name() {
+        let root = std::env::temp_dir().join(format!("vixen-setup-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (project, worktree) = (root.join("project"), root.join("worktree"));
+        std::fs::create_dir_all(project.join("config/local")).unwrap();
+        std::fs::create_dir_all(project.join(".venv/bin")).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(project.join("config/local/secrets.toml"), "k=1").unwrap();
+        std::fs::write(project.join(".venv/bin/python"), "").unwrap();
+        std::fs::write(project.join(".env"), "A=1").unwrap();
+        let settings = ProjectSettings { copy_files: vec!["config/local/secrets.toml".into()], copy_folders: vec![".venv".into()], ..ProjectSettings::default() };
+
+        assert_eq!(copy(&project, &worktree, &settings).unwrap(), vec!["config/local/secrets.toml", ".venv"]);
+        assert!(worktree.join(".venv/bin/python").is_file());
+        assert!(!worktree.join(".env").exists(), "only what the settings name");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_paths_stay_inside_the_project() {
+        assert!(ProjectSettings::default().validate().is_ok());
+        for bad in ["../secrets", "/etc/hosts", ""] {
+            let settings = ProjectSettings { copy_files: vec![bad.into()], ..ProjectSettings::default() };
+            assert!(settings.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_setup_scripts_with_the_agents_environment() {
+        let dir = std::env::temp_dir().join(format!("vixen-setup-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string()), ("PORT".to_string(), "8123".to_string())];
+        let run = run_script("echo on $PORT && touch ready", &dir, &env).await;
+        assert_eq!(run, ScriptRun { ok: true, output: "on 8123".into() });
+        assert!(dir.join("ready").exists());
+        let failed = run_script("echo nope >&2; exit 4", &dir, &env).await;
+        assert!(!failed.ok && failed.output.contains("nope") && failed.output.contains("Exit code 4"), "{}", failed.output);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -101,7 +246,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&worktree).unwrap();
 
-        assert!(prepare(&project, &worktree).unwrap().is_empty());
+        assert!(copy(&project, &worktree, &ProjectSettings::default()).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(root);
     }

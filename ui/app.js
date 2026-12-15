@@ -95,16 +95,34 @@ function envBlock(lines) {
     return `<div class="env-block">${rows}<button class="icon-button env-copy" title="Copy" data-copy="${escapeHtml(text)}">${icons.copy}</button></div>`;
 }
 
+/** The stack the user last picked for .env lines: Laravel, Rails, Django, … */
+function currentStack() {
+    return window.EnvLogic.stackOf(localStorage.getItem('vixen.stack')).id;
+}
+
 function mailEnvLines() {
-    const port = state.smtp?.port ?? 2525;
-    return [
-        ['MAIL_MAILER', 'smtp'],
-        ['MAIL_HOST', '127.0.0.1'],
-        ['MAIL_PORT', String(port)],
-        ['MAIL_USERNAME', 'null'],
-        ['MAIL_PASSWORD', 'null'],
-        ['MAIL_ENCRYPTION', 'null'],
-    ];
+    return window.EnvLogic.mailLines(currentStack(), state.smtp?.port ?? 2525);
+}
+
+/** `.env` lines for 'mail' or a service id, in the stack picked. */
+function envLinesFor(source) {
+    if (source === 'mail') return mailEnvLines();
+    const service = serviceById(source);
+    return service ? window.EnvLogic.serviceLines(currentStack(), service.id, service.port) : [];
+}
+
+/** A stack picker over the `.env` lines for 'mail' or a service; every one on screen follows the pick. */
+function stackEnvHtml(source) {
+    const stack = currentStack();
+    const chips = window.EnvLogic.STACKS.map(
+        (choice) => `<button type="button" class="stack-chip ${choice.id === stack ? 'selected' : ''}" data-stack="${choice.id}">${escapeHtml(choice.label)}</button>`,
+    ).join('');
+    return `<div class="stack-env" data-stack-env="${escapeHtml(source)}"><div class="stack-picker">${chips}</div>${envBlock(envLinesFor(source))}</div>`;
+}
+
+function pickStack(stack) {
+    localStorage.setItem('vixen.stack', stack);
+    document.querySelectorAll('[data-stack-env]').forEach((element) => (element.outerHTML = stackEnvHtml(element.dataset.stackEnv)));
 }
 
 /**
@@ -215,7 +233,9 @@ function showDialog({ title, body, input, actions }) {
         };
         const onKey = (event) => {
             if (event.key === 'Escape') close(null);
-            if (event.key === 'Enter' && !(event.shiftKey && field?.tagName === 'TEXTAREA')) {
+            // Enter confirms, except in a dialog's own text areas, where it starts a new line.
+            const ownTextarea = event.target.tagName === 'TEXTAREA' && event.target !== field;
+            if (event.key === 'Enter' && !ownTextarea && !(event.shiftKey && field?.tagName === 'TEXTAREA')) {
                 event.preventDefault();
                 close({ action: actions.at(-1).value, value: field?.value });
             }
@@ -313,7 +333,7 @@ function renderMailDetail() {
                 <div class="empty-icon">${icons.mail}</div>
                 <div class="empty-title">${noMail ? 'Waiting for mail' : 'No mail selected'}</div>
                 <div>${noMail ? 'Point your app at Vixen and every mail it sends shows up here.' : 'Choose a mail from the list to read it.'}</div>
-                ${noMail ? envBlock(mailEnvLines()) : ''}
+                ${noMail ? stackEnvHtml('mail') : ''}
             </div>`;
         return;
     }
@@ -593,8 +613,8 @@ async function createDatabase(id) {
 function showEnv(id) {
     const service = serviceById(id);
     showDialog({
-        title: `${service.name} in Laravel`,
-        body: `<p>Add these lines to your project's <code>.env</code>:</p>${envBlock(service.env)}`,
+        title: `${service.name} in your app`,
+        body: `<p>Add these lines to your project's <code>.env</code>:</p>${stackEnvHtml(service.id)}`,
         actions: [{ label: 'Done', value: 'done', className: 'button-primary' }],
     });
 }
@@ -608,12 +628,16 @@ function logLineHtml(line) {
 
 async function openLogs(id) {
     const service = serviceById(id);
-    state.logServiceId = id;
-
-    $('#log-title').textContent = `${service.name} log`;
-    $('#log-subtitle').textContent = service.data_dir;
     const lines = await call('service_logs', { id });
-    $('#log-output').innerHTML = lines.length ? lines.map(logLineHtml).join('') : '<span class="log-empty">Nothing logged yet. Start the service to see its output.</span>';
+    openLogDrawer({ key: id, title: `${service.name} log`, subtitle: service.data_dir, lines, empty: 'Nothing logged yet. Start the service to see its output.' });
+}
+
+/** Show lines in the log drawer; `appendLog` adds to it while `key` is what it shows. */
+function openLogDrawer({ key, title, subtitle, lines, empty }) {
+    state.logServiceId = key;
+    $('#log-title').textContent = title;
+    $('#log-subtitle').textContent = subtitle;
+    $('#log-output').innerHTML = lines.length ? lines.map(logLineHtml).join('') : `<span class="log-empty">${escapeHtml(empty)}</span>`;
 
     $('#drawer-backdrop').hidden = false;
     $('#log-drawer').classList.add('open');
@@ -734,13 +758,16 @@ function bindEvents() {
     $('#log-close').addEventListener('click', closeLogs);
     $('#drawer-backdrop').addEventListener('click', closeLogs);
     $('#log-clear').addEventListener('click', async () => {
-        await call('clear_service_logs', { id: state.logServiceId });
+        // An agent's app keeps its output; only the drawer clears.
+        if (!state.logServiceId?.startsWith('agent:')) await call('clear_service_logs', { id: state.logServiceId });
         $('#log-output').innerHTML = '';
     });
 
     document.addEventListener('click', (event) => {
         const copy = event.target.closest('[data-copy]');
         if (copy) copyText(copy.dataset.copy);
+        const stack = event.target.closest('[data-stack]');
+        if (stack) pickStack(stack.dataset.stack);
     });
 
     document.addEventListener('keydown', (event) => {
@@ -883,7 +910,7 @@ ContextMenu.register('.service-card[data-service]', (card) => {
             { label: 'Show Progress', hidden: status !== 'installing', run: () => openLogs(service.id) },
         ];
     }
-    const env = service.env.map(([key, value]) => `${key}=${value}`).join('\n');
+    const env = envLinesFor(service.id).map(([key, value]) => `${key}=${value}`).join('\n');
     return [
         { label: running || status === 'starting' ? 'Stop' : 'Start', disabled: busy && status !== 'starting', run: () => toggleService(service.id) },
         { label: 'Restart', hidden: !running, run: () => restartService(service.id) },

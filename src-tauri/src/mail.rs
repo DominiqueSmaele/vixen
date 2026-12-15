@@ -18,6 +18,9 @@ pub struct MailSummary {
     pub size: usize,
     pub has_attachments: bool,
     pub read: bool,
+    /// The SMTP username the sending app signed in with; each agent's app gets its own.
+    #[serde(default)]
+    pub smtp_user: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -76,7 +79,7 @@ impl MailStore {
     }
 
     /// Store one message received over SMTP and return its summary.
-    pub fn add(&self, raw: Vec<u8>, envelope_to: Vec<String>) -> std::io::Result<MailSummary> {
+    pub fn add(&self, raw: Vec<u8>, envelope_to: Vec<String>, smtp_user: Option<String>) -> std::io::Result<MailSummary> {
         let now = chrono::Local::now();
         let id = format!(
             "{}-{}",
@@ -115,6 +118,7 @@ impl MailStore {
                 .as_ref()
                 .is_some_and(|message| message.attachments().len() > 0),
             read: false,
+            smtp_user,
         };
 
         std::fs::write(self.eml_path(&id), &raw)?;
@@ -126,7 +130,18 @@ impl MailStore {
 
     pub fn detail(&self, id: &str) -> Result<MailDetail, String> {
         let summary = self.mark_read(id)?;
-        let raw = self.raw(id)?;
+        self.parse(summary)
+    }
+
+    /// The mail without marking it read: for agents and the HTTP API, which aren't the user looking.
+    pub fn peek(&self, id: &str) -> Result<MailDetail, String> {
+        let summary = self.mails.lock().unwrap().iter().find(|mail| mail.id == id).cloned().ok_or("Mail not found")?;
+        self.parse(summary)
+    }
+
+    fn parse(&self, summary: MailSummary) -> Result<MailDetail, String> {
+        let id = summary.id.clone();
+        let raw = self.raw(&id)?;
         let message = MessageParser::new()
             .parse(&raw)
             .ok_or("This mail could not be parsed")?;

@@ -62,6 +62,8 @@ done
 struct RecordingHost {
     events: Mutex<Vec<(String, Value)>>,
     notifications: Mutex<Vec<(String, String)>>,
+    /// "create shop_x" and "drop shop_x", in order.
+    databases: Arc<Mutex<Vec<String>>>,
 }
 
 impl Host for RecordingHost {
@@ -72,6 +74,17 @@ impl Host for RecordingHost {
         self.notifications.lock().unwrap().push((title.to_string(), body.to_string()));
     }
     fn attention_changed(&self) {}
+    fn smtp_port(&self) -> Option<u16> {
+        Some(2525)
+    }
+    fn create_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<(), String>> {
+        self.databases.lock().unwrap().push(format!("create {}", database.name));
+        Box::pin(async { Ok(()) })
+    }
+    fn drop_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<(), String>> {
+        self.databases.lock().unwrap().push(format!("drop {}", database.name));
+        Box::pin(async { Ok(()) })
+    }
 }
 
 struct Fixture {
@@ -199,7 +212,10 @@ async fn creates_an_agent_in_its_own_prepared_worktree_and_runs_the_prompt() {
     assert!((view.agent.cost_usd - 0.01).abs() < 1e-9);
     assert_eq!(git::current_branch(&view.agent.worktree).unwrap(), "vixen/fix-the-mail-filter");
     assert_eq!(view.agent.worktree, std::fs::canonicalize(&view.agent.worktree).unwrap(), "stored resolved");
-    assert_eq!(std::fs::read_to_string(view.agent.worktree.join(".env")).unwrap(), "APP_ENV=local\n");
+    let env = std::fs::read_to_string(view.agent.worktree.join(".env")).unwrap();
+    let port = view.agent.env.port.expect("the agent's app gets a port");
+    assert!(env.starts_with("APP_ENV=local\n") && env.contains(&format!("APP_URL=http://127.0.0.1:{port}")), "{env}");
+    assert!(!std::fs::read_to_string(fixture.test.repo.join(".env")).unwrap().contains("APP_URL"), "the main checkout's .env stays as it was");
 
     let transcript = fixture.manager.transcript(&created.agent.id).unwrap();
     assert_eq!(kinds(&transcript), vec!["user", "notice", "assistant", "turn_ended"]);
@@ -1132,6 +1148,44 @@ async fn discarding_removes_the_worktree_branch_and_agent() {
 }
 
 #[tokio::test]
+async fn gives_each_agent_its_own_app_database_and_setup() {
+    let fixture = Fixture::new("environment");
+    std::fs::write(fixture.test.repo.join(".env"), "APP_KEY=x\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=shop\nMAIL_HOST=127.0.0.1\nMAIL_PORT=2525\n").unwrap();
+    let settings = setup::ProjectSettings {
+        setup_script: "echo \"port $PORT db $VIXEN_DATABASE\" > setup-ran.txt".into(),
+        dev_command: "exec python3 -m http.server $PORT --bind 127.0.0.1".into(),
+        ..setup::ProjectSettings::default()
+    };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let env = &view.agent.env;
+    let port = env.port.unwrap();
+    assert_eq!(env.database.as_ref().map(|database| database.name.as_str()), Some("shop_add_a_checkout_page"));
+    assert_eq!(env.mail_user.as_deref(), Some("agent-add-a-checkout-page"));
+    assert_eq!(*fixture.host.databases.lock().unwrap(), ["create shop_add_a_checkout_page"]);
+    let worktree_env = std::fs::read_to_string(view.agent.worktree.join(".env")).unwrap();
+    assert!(worktree_env.contains("DB_DATABASE=shop_add_a_checkout_page") && worktree_env.contains("MAIL_USERNAME=agent-add-a-checkout-page"), "{worktree_env}");
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("setup-ran.txt")).unwrap(), format!("port {port} db shop_add_a_checkout_page\n"));
+
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(transcript.iter().any(|entry| matches!(entry, Entry::Tool { name, is_error: false, .. } if name == "Setup")), "{transcript:?}");
+    assert!(fixture.log().contains("This worktree's app") && fixture.log().contains("shop_add_a_checkout_page"), "the agent is told about it");
+
+    let url = fixture.manager.preview(&id).await.unwrap();
+    assert_eq!(url, format!("http://127.0.0.1:{port}"));
+    assert!(fixture.agent(&id).dev_server);
+    let page = reqwest::get(&url).await.unwrap();
+    assert!(page.status().is_success());
+
+    fixture.manager.discard(&id).await.unwrap();
+    assert_eq!(fixture.host.databases.lock().unwrap().last().map(String::as_str), Some("drop shop_add_a_checkout_page"), "its database goes with it");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(reqwest::get(&url).await.is_err(), "its app stopped");
+}
+
+#[tokio::test]
 async fn projects_with_agents_cannot_be_removed() {
     let fixture = Fixture::new("remove-project");
     let id = fixture.manager.create(&fixture.project.id, "Something").unwrap().agent.id;
@@ -1214,6 +1268,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 effort: None,
                 permission_mode: None,
                 pull_request: None,
+                env: AgentEnv::default(),
                 created_at: now,
                 updated_at: now,
             },
