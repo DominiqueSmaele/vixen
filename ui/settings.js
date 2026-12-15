@@ -198,6 +198,11 @@ function agentsSectionHtml(view) {
             ) +
             rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents)) +
             rowHtml(
+                'Watch pull requests',
+                'Every two minutes, tell an agent about failed checks and new comments on the pull request it opened, so it can work on them. Uses GitHub’s gh tool.',
+                toggleHtml('watch_pull_requests', preferences.watch_pull_requests ?? true),
+            ) +
+            rowHtml(
                 'Spending limit',
                 escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
                 dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),

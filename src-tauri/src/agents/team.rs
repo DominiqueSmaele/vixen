@@ -162,6 +162,7 @@ impl AgentManager {
             note: None,
             interrupted: false,
             budget_usd: None,
+            pull_request_watch: super::pull_request::Watch::default(),
             created_at: now,
             updated_at: now,
         };

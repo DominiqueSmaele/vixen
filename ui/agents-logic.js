@@ -254,6 +254,14 @@
         return { take, problem };
     }
 
+    /** A pull request in the side panel: its number, and whether it was merged or closed. */
+    function pullRequestLabel(agent) {
+        const number = (agent.pull_request ?? '').match(/\/pull\/(\d+)/)?.[1];
+        const label = number ? `#${number}` : 'Open';
+        const state = { MERGED: 'Merged', CLOSED: 'Closed' }[agent.pull_request_watch?.state];
+        return state ? `${label} · ${state}` : label;
+    }
+
     /** What the new-task composer starts with to run an agent's task again: its project, first message and picks. */
     function rerunDraft(agent, entries) {
         const first = (entries ?? []).find((entry) => entry.kind === 'user');
@@ -425,6 +433,7 @@
 
     return {
         attachable,
+        pullRequestLabel,
         budgetState,
         insertTemplate,
         rerunDraft,

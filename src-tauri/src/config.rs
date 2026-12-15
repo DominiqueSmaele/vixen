@@ -61,6 +61,10 @@ impl Config {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 fn default_smtp_port() -> u16 {
     DEFAULT_SMTP_PORT
 }
@@ -144,6 +148,7 @@ pub const SOUNDS: &[&str] = &["", "Basso", "Blow", "Bottle", "Frog", "Funk", "Gl
 /// The choices on the Settings page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[expect(clippy::struct_excessive_bools, reason = "each is its own switch on the Settings page")]
 pub struct Preferences {
     pub appearance: String,
     /// The provider agents use by default: an id from `Config::providers`.
@@ -168,6 +173,9 @@ pub struct Preferences {
     /// What one agent may spend before it stops: one of `BUDGETS`.
     #[serde(default)]
     pub agent_budget: String,
+    /// Tell agents about failed checks and comments on their pull requests.
+    #[serde(default = "yes")]
+    pub watch_pull_requests: bool,
     pub editor: String,
     pub terminal: String,
     pub sound: String,
@@ -191,6 +199,7 @@ impl Default for Preferences {
             instructions: String::new(),
             max_agents: String::new(),
             agent_budget: String::new(),
+            watch_pull_requests: true,
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             sound: "Glass".into(),
@@ -308,6 +317,7 @@ mod tests {
         assert_eq!(preferences.claude_code_tools, "own");
         assert!(preferences.sandbox, "older settings get the sandbox");
         assert_eq!(preferences.agent_budget, "", "and no spending limit");
+        assert!(preferences.watch_pull_requests, "and pull requests watched");
         assert_eq!(preferences.sound, "Glass");
     }
 

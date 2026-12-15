@@ -7,6 +7,7 @@ mod checkpoint;
 pub mod diff;
 pub mod environment;
 pub mod git;
+pub mod pull_request;
 mod queue;
 pub mod setup;
 pub mod shell_env;
@@ -199,6 +200,9 @@ pub struct Agent {
     /// What it may spend in all, in US dollars; None is no limit.
     #[serde(default)]
     pub budget_usd: Option<f64>,
+    /// What Vixen saw on its pull request.
+    #[serde(default)]
+    pub pull_request_watch: pull_request::Watch,
     pub created_at: Stamp,
     pub updated_at: Stamp,
 }
@@ -346,6 +350,8 @@ pub struct AgentOptions {
     pub sandbox: bool,
     /// What a new agent may spend, in US dollars; None is no limit.
     pub budget_usd: Option<f64>,
+    /// Tell agents about failed checks and comments on their pull requests.
+    pub watch_pull_requests: bool,
 }
 
 impl Default for AgentOptions {
@@ -362,6 +368,7 @@ impl Default for AgentOptions {
             vixen_tools: false,
             sandbox: false,
             budget_usd: None,
+            watch_pull_requests: false,
         }
     }
 }
@@ -692,6 +699,7 @@ impl AgentManager {
             note: None,
             interrupted: false,
             budget_usd: self.options.lock().unwrap().budget_usd,
+            pull_request_watch: pull_request::Watch::default(),
             created_at: now,
             updated_at: now,
         };
@@ -2016,9 +2024,7 @@ fn environment_prompt(env: &AgentEnv) -> String {
 /// Open a pull request with GitHub's `gh` tool: the commit message's first line is its title,
 /// the rest its description.
 fn create_pull_request(launch: &Launch, agent: &Agent, message: &str) -> Result<String, String> {
-    let fallbacks = [PathBuf::from("/opt/homebrew/bin/gh"), PathBuf::from("/usr/local/bin/gh")];
-    let gh = shell_env::find_executable("gh", &launch.env, &fallbacks)
-        .ok_or("Opening pull requests needs GitHub's gh tool. Install it with `brew install gh`, then sign in with `gh auth login`.")?;
+    let gh = pull_request::gh(launch)?;
     let (title, body) = message.split_once('\n').map(|(title, body)| (title.trim(), body.trim())).unwrap_or((message, ""));
     let output = std::process::Command::new(gh)
         .args(["pr", "create", "--base", &agent.base_branch, "--head", &agent.branch, "--title", title, "--body", body])

@@ -372,3 +372,10 @@ test('a message takes a few small images of known types, and says why it left ot
     assert.equal(crowded.take.length, 1);
     assert.match(crowded.problem, /up to 6 images/);
 });
+
+test('a pull request shows its number, and whether it was merged or closed', () => {
+    const agent = { pull_request: 'https://github.com/acme/app/pull/7' };
+    assert.equal(logic.pullRequestLabel(agent), '#7');
+    assert.equal(logic.pullRequestLabel({ ...agent, pull_request_watch: { state: 'MERGED', seen: [] } }), '#7 · Merged');
+    assert.equal(logic.pullRequestLabel({ ...agent, pull_request_watch: { state: 'OPEN', seen: [] } }), '#7');
+});

@@ -903,6 +903,7 @@ fn main() {
             hub.set_agents(&agents);
             agents.set_tools(Arc::new(hub::HubTools(hub.clone())));
             agents.refresh_all();
+            agents.watch_pull_requests();
             let started = hub.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = started.start(hub::DEFAULT_PORT).await {

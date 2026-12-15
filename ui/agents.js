@@ -341,7 +341,7 @@ function sidePanelHtml(agent) {
         <div class="panel-section">
             <div class="panel-row static" title="Branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
             ${finishRowHtml(agent, finish)}
-            ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(pullRequestNumber(agent.pull_request))}</span></a>` : ''}
+            ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(Agents.pullRequestLabel(agent))}</span></a>` : ''}
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${totals ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
             </button>
@@ -911,6 +911,10 @@ function toolGroupHtml(entries, indices, agent, isLast) {
 function entryHtml(entry, index, agent) {
     switch (entry.kind) {
         case 'user':
+            if (entry.text.startsWith('[GitHub] ')) {
+                // News from the agent's pull request, passed on by Vixen.
+                return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.pullRequest} From GitHub</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(9))}</div></div>`;
+            }
             if (entry.text.startsWith('[Vixen] ')) {
                 // A report from one of its agents, sent by Vixen.
                 return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.team} From your team</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(8))}</div></div>`;
@@ -1288,11 +1292,6 @@ async function mergeAgent() {
 }
 
 /** "#7" from a GitHub pull request address. */
-function pullRequestNumber(url) {
-    const number = url.match(/\/pull\/(\d+)/)?.[1];
-    return number ? `#${number}` : '';
-}
-
 /** Open the new-task composer with an agent's task, to change and start again. */
 function runAgain(agent) {
     const draft = Agents.rerunDraft(agent, agentState.transcripts[agent.id]);

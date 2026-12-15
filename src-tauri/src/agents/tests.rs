@@ -1321,6 +1321,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 note: None,
                 interrupted: false,
                 budget_usd: None,
+                pull_request_watch: pull_request::Watch::default(),
                 parent_id: None,
                 role: Role::Solo,
                 reports: false,
@@ -2053,4 +2054,48 @@ async fn only_a_few_small_images_of_known_types_can_be_attached() {
     assert!(fixture.manager.send_with(&id, "Look", &vec![png(); 7]).unwrap_err().contains("up to 6 images"));
     let broken = Upload { media_type: "image/png".into(), data: "not base64!".into() };
     assert!(fixture.manager.send_with(&id, "Look", &[broken]).unwrap_err().contains("couldn't read"));
+}
+
+/// A `gh` that answers `pr view` and `api` with what's in pr.json and inline.json, and logs each call.
+fn watching_gh(fixture: &Fixture) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let (bin, root) = (fixture.test.root.join("bin"), fixture.test.root.clone());
+    std::fs::create_dir_all(&bin).unwrap();
+    let script =
+        format!("#!/bin/sh\necho \"$1 $2\" >> '{root}/gh.log'\ncase \"$1\" in\n  pr) cat '{root}/pr.json' ;;\n  api) cat '{root}/inline.json' ;;\nesac\n", root = root.display());
+    std::fs::write(bin.join("gh"), script).unwrap();
+    std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    root
+}
+
+#[tokio::test]
+async fn an_agent_hears_once_about_failed_checks_and_comments_on_its_pull_request() {
+    let fixture = Fixture::new("watch-pr");
+    let root = watching_gh(&fixture);
+    let pr = json!({"state": "OPEN", "headRefOid": "abc", "reviews": [], "comments": [],
+        "statusCheckRollup": [{"name": "tests", "conclusion": "FAILURE"}]});
+    std::fs::write(root.join("pr.json"), pr.to_string()).unwrap();
+    std::fs::write(root.join("inline.json"), json!([{"id": 3, "user": {"login": "ann"}, "path": "a.rs", "line": 2, "body": "Rename this."}]).to_string()).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.update(&id, |saved| saved.agent.pull_request = Some("https://github.com/acme/app/pull/7".into())).unwrap();
+
+    fixture.manager.check_pull_requests().await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let sent = std::fs::read_to_string(root.join("claude.log.stdin")).unwrap();
+    assert!(sent.contains("[GitHub] News on your pull request https://github.com/acme/app/pull/7"), "{sent}");
+    assert!(sent.contains("The check “tests” failed.") && sent.contains("ann commented on a.rs line 2: “Rename this.”"), "{sent}");
+    let asked = std::fs::read_to_string(root.join("gh.log")).unwrap();
+    assert!(asked.contains("pr view") && asked.contains("api repos/acme/app/pulls/7/comments"), "{asked}");
+
+    fixture.manager.check_pull_requests().await;
+    let again = std::fs::read_to_string(root.join("claude.log.stdin")).unwrap();
+    assert_eq!(again.matches("[GitHub]").count(), 1, "nothing new, nothing sent");
+
+    std::fs::write(root.join("pr.json"), json!({"state": "MERGED", "headRefOid": "abc"}).to_string()).unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert_eq!(fixture.agent(&id).agent.pull_request_watch.state, "MERGED");
+    let calls = std::fs::read_to_string(root.join("gh.log")).unwrap().lines().count();
+    fixture.manager.check_pull_requests().await;
+    assert_eq!(std::fs::read_to_string(root.join("gh.log")).unwrap().lines().count(), calls, "a merged pull request isn't watched");
 }
