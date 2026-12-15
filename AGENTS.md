@@ -1,0 +1,53 @@
+# Vixen: instructions for coding agents
+
+Vixen is a macOS developer toolkit built with Tauri 2. It runs coding agents in git worktrees, catches mail over SMTP, and runs local services (MySQL, Postgres, Redis and more) through Homebrew.
+
+- **Backend:** Rust in `src-tauri/src`.
+- **UI:** plain JavaScript in `ui/`, with no bundler and no framework.
+
+**Read [STYLE.md](STYLE.md) before changing code.** It holds the project's coding rules. Below are the ones broken most often.
+
+## Commands
+
+```sh
+npm run fmt          # format everything (Biome for ui/, rustfmt for Rust)
+npm run check        # lint + all tests: must pass before every commit
+npm test             # UI tests (node --test) and Rust tests (cargo nextest)
+npm run test:claude  # tests against the real Claude CLI; costs money, ask first
+cargo tauri dev      # run the app
+```
+
+Run commands from the repo root. Cargo commands run in `src-tauri/`.
+
+## Layout
+
+| Path | What's there |
+|---|---|
+| `src-tauri/src/main.rs` | Tauri setup and thin `#[tauri::command]` functions |
+| `src-tauri/src/agents/` | `AgentManager`: worktrees, the Claude Code runtime, teams (`team.rs`), queue, sync |
+| `src-tauri/src/engine/` | Vixen's own agent engine: provider wire formats, streaming, tools |
+| `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
+| `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
+| `src-tauri/src/services.rs` | Homebrew services |
+| `ui/*-logic.js` | Pure, DOM-free logic, tested in `ui/tests/` |
+| `ui/app.js`, `agents.js`, `settings.js` | Views |
+
+## Rules you must not break
+
+- **`npm run check` passes before every commit.** Don't silence a lint to get there. If a finding is deliberate, use `#[expect(clippy::…, reason = "…")]` or a `biome-ignore` comment with its reason.
+- **Every change comes with tests.** Name tests as behaviour sentences. Use the existing fakes (fake `claude`, fake `gh`, `MockApi`, `TestRepo`) and no network. Wait for a condition rather than sleeping.
+- **Rust:**
+  - No `unwrap()` outside tests, except `Mutex::lock()`.
+  - Errors are `Result<T, String>` with messages written for the user.
+  - Use `try_from`, not `as` casts.
+  - Never hold a `std` mutex across `.await`, and never take `agents` while holding `dev`.
+  - Signals go through `crate::process`, and child processes get their own process group.
+- **Saved data keeps loading.** New fields get `#[serde(default)]`. Never change a saved format without a test that reads the old one.
+- **UI:**
+  - Every value put into HTML goes through `escapeHtml()`.
+  - Call Rust through `call()`.
+  - Logic you can test without a browser belongs in a `*-logic.js` file, with a test.
+- **Text the user reads** (errors, buttons, notices): plain full sentences that say what to do next.
+- **Commits:** one feature per commit. The subject is imperative and says what the user gets; the body says why.
+- **Don't push, open pull requests, or run `npm run test:claude` unless the user asks.**
+- **New dependencies need a reason** in the commit body, and must pass `cargo deny check`.
