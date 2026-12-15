@@ -1,14 +1,14 @@
 // The .env lines that point an app at Vixen's mail catcher and services, for the stacks
 // people use: Laravel, Symfony, Rails, Django, Node.js, Spring Boot, or plain URLs.
 // No DOM, no Tauri, so Node can test it.
-(function (root, factory) {
+((root, factory) => {
     const api = factory();
     if (typeof module === 'object' && module.exports) {
         module.exports = api;
     } else {
         root.EnvLogic = api;
     }
-})(typeof self !== 'undefined' ? self : this, function () {
+})(typeof self !== 'undefined' ? self : this, () => {
     const STACKS = [
         { id: 'laravel', label: 'Laravel' },
         { id: 'symfony', label: 'Symfony' },
@@ -103,6 +103,7 @@
                 return [['TYPESENSE_HOST', HOST], ['TYPESENSE_PORT', port], ['TYPESENSE_PROTOCOL', 'http'], ['TYPESENSE_API_KEY', 'vixen']];
             case 'soketi': {
                 const pusher = [['PUSHER_APP_ID', 'app-id'], ['PUSHER_APP_KEY', 'app-key'], ['PUSHER_APP_SECRET', 'app-secret'], ['PUSHER_HOST', HOST], ['PUSHER_PORT', port], ['PUSHER_SCHEME', 'http']];
+                // biome-ignore lint/suspicious/noTemplateCurlyInString: .env interpolation, written as is
                 if (stack === 'laravel') return [['BROADCAST_CONNECTION', 'pusher'], ...pusher, ['VITE_PUSHER_APP_KEY', '"${PUSHER_APP_KEY}"'], ['VITE_PUSHER_HOST', '"${PUSHER_HOST}"'], ['VITE_PUSHER_PORT', '"${PUSHER_PORT}"'], ['VITE_PUSHER_SCHEME', '"${PUSHER_SCHEME}"']];
                 return pusher;
             }

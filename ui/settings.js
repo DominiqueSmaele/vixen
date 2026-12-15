@@ -546,6 +546,7 @@ function renderSettings() {
 }
 
 /** The SMTP status changed: refresh only the mail section, so nothing else loses focus. */
+// biome-ignore lint/correctness/noUnusedVariables: app.js calls it when the SMTP status changes
 function renderSettingsMail() {
     const section = $('#settings-mail');
     if (section) section.outerHTML = mailSectionHtml();

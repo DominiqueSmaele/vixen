@@ -1,12 +1,12 @@
 // Pure helpers for the navigation rail and the Settings page: no DOM, no Tauri, so Node can test them.
-(function (root, factory) {
+((root, factory) => {
     const api = factory();
     if (typeof module === 'object' && module.exports) {
         module.exports = api;
     } else {
         root.SettingsLogic = api;
     }
-})(typeof self !== 'undefined' ? self : this, function () {
+})(typeof self !== 'undefined' ? self : this, () => {
     const appearances = [
         { value: 'system', label: 'System' },
         { value: 'light', label: 'Light' },
@@ -160,7 +160,7 @@
         for (let changed = true; changed; ) {
             changed = false;
             for (const suffix of versionSuffixes) {
-                const next = base.replace(suffix, (match, kept) => (typeof kept === 'string' ? kept : ''));
+                const next = base.replace(suffix, (_match, kept) => (typeof kept === 'string' ? kept : ''));
                 if (next !== base && next.length > 1) {
                     base = next;
                     changed = true;

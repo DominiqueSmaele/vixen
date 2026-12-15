@@ -1,12 +1,12 @@
 // Pure helpers for the Agents view: no DOM, no Tauri, so Node can test them.
-(function (root, factory) {
+((root, factory) => {
     const api = factory();
     if (typeof module === 'object' && module.exports) {
         module.exports = api;
     } else {
         root.AgentsLogic = api;
     }
-})(typeof self !== 'undefined' ? self : this, function () {
+})(typeof self !== 'undefined' ? self : this, () => {
     const escapeHtml = (value) =>
         String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
@@ -22,6 +22,7 @@
         text = text
             .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
             .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => `<a href="#" data-href="${url}">${label}</a>`);
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: NUL marks the code spans set aside above
         return text.replace(/\u0000(\d+)\u0000/g, (_, index) => `<code>${codes[Number(index)]}</code>`);
     }
 

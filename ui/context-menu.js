@@ -1,13 +1,13 @@
 // Vixen's own right-click menu. The web view's menu (Reload, Inspect Element) is replaced
 // everywhere; each view registers what its elements offer with ContextMenu.register.
-(function (root, factory) {
+((root, factory) => {
     const api = factory();
     if (typeof module === 'object' && module.exports) {
         module.exports = api;
     } else {
         root.ContextMenu = api;
     }
-})(typeof self !== 'undefined' ? self : this, function () {
+})(typeof self !== 'undefined' ? self : this, () => {
     const SEPARATOR = '-';
 
     /**
@@ -46,7 +46,7 @@
     let menu = null;
     let restoreFocus = null;
 
-    const escape = (value) =>
+    const escapeHtml = (value) =>
         String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
     /** Offer items for elements matching the selector; build(element, event) returns them. */
@@ -98,7 +98,7 @@
                 item === SEPARATOR
                     ? '<div class="context-separator" role="separator"></div>'
                     : `<button class="context-item ${item.danger ? 'danger' : ''}" role="menuitem" data-index="${index}" ${item.disabled ? 'disabled' : ''}>
-                           <span>${escape(item.label)}</span>${item.shortcut ? `<span class="context-shortcut">${escape(item.shortcut)}</span>` : ''}
+                           <span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="context-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}
                        </button>`,
             )
             .join('');
@@ -156,8 +156,16 @@
             }
         };
         return [
-            { label: 'Cut', shortcut: '⌘X', disabled: !selected || !editable || secret, run: () => (back(), document.execCommand('cut')) },
-            { label: 'Copy', shortcut: '⌘C', disabled: !selected || secret, run: () => (back(), document.execCommand('copy')) },
+            { label: 'Cut', shortcut: '⌘X', disabled: !selected || !editable || secret, run: () => {
+                    back();
+                    document.execCommand('cut');
+                },
+            },
+            { label: 'Copy', shortcut: '⌘C', disabled: !selected || secret, run: () => {
+                    back();
+                    document.execCommand('copy');
+                },
+            },
             {
                 label: 'Paste',
                 shortcut: '⌘V',
@@ -169,7 +177,11 @@
                 },
             },
             SEPARATOR,
-            { label: 'Select All', shortcut: '⌘A', disabled: !field.value, run: () => (field.focus(), field.select()) },
+            { label: 'Select All', shortcut: '⌘A', disabled: !field.value, run: () => {
+                    field.focus();
+                    field.select();
+                },
+            },
         ];
     }
 

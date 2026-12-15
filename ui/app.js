@@ -129,6 +129,7 @@ function pickStack(stack) {
  * A dropdown with grouped options. `toggle` and `option` are the data attributes the caller
  * listens for: `data-${toggle}` opens it, `data-${option}="value"` picks a value.
  */
+// biome-ignore lint/correctness/noUnusedVariables: agents.js and settings.js use it
 function choiceMenuHtml({ toggle, option, value, label, groups, open, className = '', align = 'right' }) {
     const chevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>';
     const check = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
@@ -828,7 +829,7 @@ function renderUsage() {
     if (!meter) return;
     const meters = window.SettingsLogic.usageMeters(state.usage, Date.now() / 1000);
     meter.hidden = meters.length === 0;
-    meter.title = meters.map((item) => `${item.label === 'Week' ? 'Weekly' : 'Session'} limit: ${item.percent}% used. ${item.resetText}.`).join('\n') + '\nUpdated whenever an agent runs on Claude Code.';
+    meter.title = `${meters.map((item) => `${item.label === 'Week' ? 'Weekly' : 'Session'} limit: ${item.percent}% used. ${item.resetText}.`).join('\n')}\nUpdated whenever an agent runs on Claude Code.`;
     meter.innerHTML = meters
         .map(
             (item) => `

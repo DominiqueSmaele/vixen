@@ -190,7 +190,7 @@ function renderTaskList() {
     }
 
     const sections = Agents.sectionFamilies(visible);
-    const section = (key, label, agents, collapsible = false) => {
+    const section = (_key, label, agents, collapsible = false) => {
         if (agents.length === 0) return '';
         const open = !collapsible || agentState.settledOpen || agentState.search;
         return `
@@ -876,9 +876,10 @@ function entryHtml(entry, index) {
                     }
                 </div>`;
         }
-        case 'turn_ended':
+        case 'turn_ended': {
             const tokens = Agents.tokenTotal(entry.tokens);
             return `<div class="block turn ${entry.is_error ? 'error' : ''}"${tokens ? ` title="${escapeHtml(Agents.tokenBreakdown(entry.tokens))}"` : ''}>${entry.is_error ? 'Stopped' : 'Worked'} for ${escapeHtml(Agents.formatDuration(entry.duration_ms))}${entry.cost_usd > 0 ? ` · ${escapeHtml(Agents.formatCost(entry.cost_usd))}` : ''}${tokens ? ` · ${escapeHtml(Agents.formatTokens(tokens))} tokens` : ''}</div>`;
+        }
         case 'notice':
             return `<div class="block notice ${entry.is_error ? 'error' : ''}">${escapeHtml(entry.text)}</div>`;
         default:

@@ -110,6 +110,7 @@ code,
 }
 
 [hidden] {
+    /* biome-ignore lint/complexity/noImportantStyles: `hidden` must win over any display rule */
     display: none !important;
 }
 
