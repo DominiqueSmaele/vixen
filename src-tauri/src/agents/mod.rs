@@ -782,7 +782,9 @@ impl AgentManager {
         }
         {
             let mut notification = None;
-            let outcome = self.update(id, |saved| {
+            // Text still being written changes many times a second; only the finished text is saved.
+            let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart);
+            let outcome = self.change(id, save, |saved| {
                 let before = saved.agent.status;
                 let worktree = saved.agent.worktree.to_string_lossy().into_owned();
                 let index = saved.transcript.apply(&event, &worktree);
@@ -802,7 +804,7 @@ impl AgentManager {
                         notification = Some((saved.agent.title.clone(), body.to_string()));
                     }
                     Event::Usage(_) | Event::Notice { .. } => {}
-                    Event::Text(_) | Event::ToolUse { .. } | Event::ToolResult { .. } => {
+                    Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } => {
                         if saved.agent.status == AgentStatus::Idle {
                             saved.agent.status = AgentStatus::Working;
                         }
@@ -899,11 +901,17 @@ impl AgentManager {
 
     /// Change an agent and save it.
     fn update<T>(&self, id: &str, change: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
+        self.change(id, true, change)
+    }
+
+    fn change<T>(&self, id: &str, save: bool, change: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
         let mut agents = self.agents.lock().unwrap();
         let saved = agents.get_mut(id).ok_or_else(|| "That agent no longer exists.".to_string())?;
         let result = change(saved);
-        saved.agent.updated_at = Local::now();
-        self.persist(saved);
+        if save {
+            saved.agent.updated_at = Local::now();
+            self.persist(saved);
+        }
         Ok(result)
     }
 

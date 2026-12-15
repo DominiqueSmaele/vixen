@@ -12,6 +12,10 @@ const MAX_OUTPUT_CHARS: usize = 20_000;
 pub enum Event {
     Init { session_id: String },
     Text(String),
+    /// A piece of text still being written; the whole text follows as `Text`.
+    TextDelta(String),
+    /// Drop the text being written: the request is being made again.
+    TextRestart,
     ToolUse { id: String, name: String, input: Value },
     ToolResult { tool_use_id: String, output: String, is_error: bool },
     PermissionRequest { request_id: String, tool_name: String, input: Value },
@@ -206,7 +210,12 @@ pub fn interrupt_request(request_id: &str) -> String {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Entry {
     User { text: String },
-    Assistant { text: String },
+    Assistant {
+        text: String,
+        /// Still being written. Not saved: after a restart the text is final.
+        #[serde(skip)]
+        live: bool,
+    },
     Tool {
         id: String,
         name: String,
@@ -248,7 +257,29 @@ impl Transcript {
     pub fn apply(&mut self, event: &Event, worktree: &str) -> Option<usize> {
         match event {
             Event::Init { .. } | Event::Usage(_) => None,
-            Event::Text(text) => Some(self.push(Entry::Assistant { text: text.clone() })),
+            Event::Text(text) => match self.live_text() {
+                Some(index) => {
+                    self.entries[index] = Entry::Assistant { text: text.clone(), live: false };
+                    Some(index)
+                }
+                None => Some(self.push(Entry::Assistant { text: text.clone(), live: false })),
+            },
+            Event::TextDelta(piece) => match self.live_text() {
+                Some(index) => {
+                    if let Entry::Assistant { text, .. } = &mut self.entries[index] {
+                        text.push_str(piece);
+                    }
+                    Some(index)
+                }
+                None => Some(self.push(Entry::Assistant { text: piece.clone(), live: true })),
+            },
+            Event::TextRestart => {
+                let index = self.live_text()?;
+                if let Entry::Assistant { text, .. } = &mut self.entries[index] {
+                    text.clear();
+                }
+                Some(index)
+            }
             Event::ToolUse { id, name, input } => Some(self.push(Entry::Tool {
                 id: id.clone(),
                 name: name.clone(),
@@ -282,6 +313,14 @@ impl Transcript {
                 tokens: *tokens,
                 duration_ms: *duration_ms,
             })),
+        }
+    }
+
+    /// The text being written, if the last entry is one.
+    fn live_text(&self) -> Option<usize> {
+        match self.entries.last() {
+            Some(Entry::Assistant { live: true, .. }) => Some(self.entries.len() - 1),
+            _ => None,
         }
     }
 

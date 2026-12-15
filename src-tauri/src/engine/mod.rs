@@ -3,6 +3,7 @@
 //! events Claude Code's stream gives, so the rest of Vixen treats both alike.
 
 mod prices;
+mod sse;
 pub mod tools;
 pub mod wire;
 
@@ -24,7 +25,11 @@ pub use tools::{Search, SEARCH_SERVICES};
 /// Tool rounds in one turn before the engine stops and asks the user to continue.
 const MAX_STEPS: usize = 150;
 const MAX_TOKENS: u32 = 16_000;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// A whole streamed reply may take long; a stream that goes quiet this long has stalled.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(1800);
+const QUIET_TIMEOUT: Duration = Duration::from_secs(180);
+/// Streamed text goes to the screen at most this often.
+const LIVE_EVERY: Duration = Duration::from_millis(80);
 /// Retries for rate limits, overload and dropped connections.
 const RETRIES: u32 = 4;
 /// Summarize the conversation once a request is this big (in the provider's tokens).
@@ -128,9 +133,11 @@ impl Client {
         self.extras && self.endpoint.kind == "anthropic"
     }
 
-    async fn send(&mut self, system: &str, history: &[Item], tools: &[&'static tools::Tool], native_search: bool) -> Result<Reply, Failure> {
+    /// Ask the model. Text is handed to `live` as it streams in, if given.
+    async fn send(&mut self, system: &str, history: &[Item], tools: &[&'static tools::Tool], native_search: bool, live: Option<&Live>) -> Result<Reply, Failure> {
         let endpoint = self.endpoint.clone();
         let mut failures = 0;
+        let mut shown = false;
         loop {
             let ask = Ask {
                 endpoint: &endpoint,
@@ -147,13 +154,16 @@ impl Client {
             for (name, value) in endpoint.headers.iter().chain(&extra_headers) {
                 request = request.header(name, value);
             }
-
-            let (status, retry_after, text) = match request.send().await {
-                Ok(response) => {
-                    let status = response.status().as_u16();
-                    let retry_after = response.headers().get("retry-after").and_then(|value| value.to_str().ok()?.trim().parse::<u64>().ok());
-                    (status, retry_after, response.text().await.unwrap_or_default())
+            // Text shown by an attempt that failed goes away before the next one.
+            if shown {
+                if let Some(live) = live {
+                    live(LiveText::Restart);
                 }
+                shown = false;
+            }
+
+            let response = match request.send().await {
+                Ok(response) => response,
                 Err(_) if failures < RETRIES => {
                     failures += 1;
                     tokio::time::sleep(backoff(failures, None)).await;
@@ -161,28 +171,97 @@ impl Client {
                 }
                 Err(error) => return Err(Failure::Other(format!("Couldn't reach {}: {}", endpoint.name, plain_error(&error)))),
             };
+            let status = response.status().as_u16();
+            let retry_after = response.headers().get("retry-after").and_then(|value| value.to_str().ok()?.trim().parse::<u64>().ok());
+            let streamed = response.headers().get("content-type").and_then(|value| value.to_str().ok()).is_some_and(|value| value.contains("text/event-stream"));
 
-            match status {
-                200..=299 => {
-                    let json: Value = serde_json::from_str(&text).map_err(|_| Failure::Other(format!("{} sent an answer Vixen couldn't read.", endpoint.name)))?;
-                    let mut reply = wire::parse(endpoint.api, &json).map_err(Failure::Other)?;
-                    if reply.cost.is_none() {
-                        // A fallback may have answered on another model; price the one that did.
-                        reply.cost = prices::cost(endpoint.kind, reply.model.as_deref().unwrap_or(&self.model), &reply.usage);
+            let json = if (200..300).contains(&status) && streamed {
+                match read_stream(response, endpoint.api, live, &mut shown).await {
+                    Ok(json) => json,
+                    Err(broken) if broken.retry && failures < RETRIES => {
+                        failures += 1;
+                        tokio::time::sleep(backoff(failures, None)).await;
+                        continue;
                     }
-                    return Ok(reply);
+                    Err(broken) => return Err(Failure::Other(format!("{}: {}", endpoint.name, broken.message))),
                 }
-                _ if is_overflow(status, &text) => return Err(Failure::Overflow),
-                400 | 422 if self.extras && (self.effort.is_some() || endpoint.kind == "anthropic") => self.extras = false,
-                400 | 422 if self.max_tokens > 4096 && text.to_lowercase().contains("max_tokens") => self.max_tokens /= 2,
-                408 | 409 | 425 | 429 | 500..=599 if failures < RETRIES => {
-                    failures += 1;
-                    tokio::time::sleep(backoff(failures, retry_after)).await;
+            } else {
+                let text = response.text().await.unwrap_or_default();
+                match status {
+                    200..=299 => serde_json::from_str(&text).map_err(|_| Failure::Other(format!("{} sent an answer Vixen couldn't read.", endpoint.name)))?,
+                    _ if is_overflow(status, &text) => return Err(Failure::Overflow),
+                    // Optional settings (effort, caching, usage in streams): drop them once and ask again.
+                    400 | 422 if self.extras => {
+                        self.extras = false;
+                        continue;
+                    }
+                    400 | 422 if self.max_tokens > 4096 && text.to_lowercase().contains("max_tokens") => {
+                        self.max_tokens /= 2;
+                        continue;
+                    }
+                    408 | 409 | 425 | 429 | 500..=599 if failures < RETRIES => {
+                        failures += 1;
+                        tokio::time::sleep(backoff(failures, retry_after)).await;
+                        continue;
+                    }
+                    _ => return Err(Failure::Other(format!("{}: {}", endpoint.name, error_message(status, &text)))),
                 }
-                _ => return Err(Failure::Other(format!("{}: {}", endpoint.name, error_message(status, &text)))),
+            };
+            let mut reply = wire::parse(endpoint.api, &json).map_err(Failure::Other)?;
+            if reply.cost.is_none() {
+                // A fallback may have answered on another model; price the one that did.
+                reply.cost = prices::cost(endpoint.kind, reply.model.as_deref().unwrap_or(&self.model), &reply.usage);
+            }
+            return Ok(reply);
+        }
+    }
+}
+
+/// Streamed text on its way to the screen.
+pub(crate) enum LiveText {
+    More(String),
+    /// Forget the text shown so far: the request is being made again.
+    Restart,
+}
+
+type Live = dyn Fn(LiveText) + Send + Sync;
+
+/// Read a streamed reply into the body the provider would have sent whole, handing out text
+/// in batches as it arrives.
+async fn read_stream(mut response: reqwest::Response, api: Api, live: Option<&Live>, shown: &mut bool) -> Result<Value, sse::Broken> {
+    let mut parser = sse::Parser::default();
+    let mut assembler = sse::Assembler::new(api);
+    let mut pending = String::new();
+    let mut last_sent = Instant::now();
+    let mut take = |event: sse::Event, pending: &mut String| -> Result<(), sse::Broken> {
+        if let Some(text) = assembler.take(&event)? {
+            pending.push_str(&text);
+        }
+        Ok(())
+    };
+    loop {
+        match response.chunk().await {
+            Ok(Some(bytes)) => {
+                for event in parser.feed(&bytes) {
+                    take(event, &mut pending)?;
+                }
+            }
+            Ok(None) => break,
+            Err(error) => return Err(sse::Broken { message: format!("The reply broke off: {}", plain_error(&error)), retry: true }),
+        }
+        if let Some(live) = live {
+            if !pending.is_empty() && last_sent.elapsed() >= LIVE_EVERY {
+                live(LiveText::More(std::mem::take(&mut pending)));
+                *shown = true;
+                last_sent = Instant::now();
             }
         }
     }
+    if let Some(event) = parser.finish() {
+        take(event, &mut pending)?;
+    }
+    // Whatever text is left over comes with the finished reply.
+    assembler.finish()
 }
 
 /// Whether an error answer says the request was too big for the model.
@@ -225,7 +304,7 @@ impl Engine {
         let history = load_history(&setup.history_file);
         let system = system_prompt(&setup.root, &setup.instructions);
         let client = Client {
-            http: reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build().unwrap_or_default(),
+            http: reqwest::Client::builder().timeout(REQUEST_TIMEOUT).read_timeout(QUIET_TIMEOUT).build().unwrap_or_default(),
             endpoint: setup.endpoint.clone(),
             model: setup.model.clone(),
             effort: setup.effort.clone(),
@@ -294,7 +373,14 @@ impl Engine {
         loop {
             let native = self.client.searches();
             let tools = self.toolbox.tools(native);
-            match until_interrupted(self.client.send(&self.system, &self.history, &tools, native), inbox, queued).await? {
+            let emit = self.emit.clone();
+            let live = move |text: LiveText| {
+                emit(match text {
+                    LiveText::More(text) => Event::TextDelta(text),
+                    LiveText::Restart => Event::TextRestart,
+                })
+            };
+            match until_interrupted(self.client.send(&self.system, &self.history, &tools, native, Some(&live)), inbox, queued).await? {
                 Ok(reply) => {
                     self.last_input = reply.usage.prompt();
                     self.charge(&reply);
@@ -317,7 +403,7 @@ impl Engine {
     /// Replace the conversation with a summary the model writes of it, so it fits again.
     async fn compact(&mut self) -> Result<(), String> {
         let request = vec![Item::User { text: format!("{SUMMARY_REQUEST}\n\n<session>\n{}\n</session>", condense(&self.history)) }];
-        let reply = self.client.send(SUMMARY_SYSTEM, &request, &[], false).await.map_err(|failure| match failure {
+        let reply = self.client.send(SUMMARY_SYSTEM, &request, &[], false, None).await.map_err(|failure| match failure {
             Failure::Overflow => "The conversation is too long for this model to summarize. Start a new agent, or pick a model with a larger context window.".to_string(),
             Failure::Other(error) => error,
         })?;

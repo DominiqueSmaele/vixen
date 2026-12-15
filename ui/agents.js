@@ -458,6 +458,8 @@ function entryHtml(entry) {
         case 'user':
             return `<div class="block message-user"><div class="bubble">${escapeHtml(entry.text)}</div></div>`;
         case 'assistant':
+            // A reply being written can be empty for a moment (a retried request).
+            if (!entry.text.trim()) return '';
             return `<div class="block message-assistant markdown">${Agents.renderMarkdown(entry.text)}</div>`;
         case 'permission': {
             const decided = entry.decision != null;

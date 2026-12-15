@@ -124,6 +124,7 @@ fn anthropic_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, Strin
         "max_tokens": ask.max_tokens,
         "system": ask.system,
         "messages": messages,
+        "stream": true,
     });
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
@@ -206,9 +207,13 @@ fn openai_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
         .iter()
         .map(|tool| json!({ "type": "function", "function": { "name": tool.name, "description": tool.description, "parameters": (tool.schema)() } }))
         .collect();
-    let mut body = json!({ "model": ask.model, "messages": messages });
+    let mut body = json!({ "model": ask.model, "messages": messages, "stream": true });
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
+    }
+    if ask.extras {
+        // Token counts come in a last chunk, but only when asked for.
+        body["stream_options"] = json!({ "include_usage": true });
     }
     if ask.endpoint.kind == "openrouter" {
         // Ask OpenRouter to report what each request cost.
@@ -342,7 +347,7 @@ fn google_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
         };
         body["generationConfig"] = json!({ "thinkingConfig": thinking });
     }
-    (format!("{}/models/{model}:generateContent", ask.endpoint.url), Vec::new(), body)
+    (format!("{}/models/{model}:streamGenerateContent?alt=sse", ask.endpoint.url), Vec::new(), body)
 }
 
 fn google_result(out: &ToolOutput) -> Value {
@@ -453,7 +458,7 @@ mod tests {
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
 
         let plain = request(&Ask { extras: false, ..ask(&end, Some("high")) }, &conversation(Api::Anthropic, raw)).2;
-        assert!(keys(&plain).iter().all(|key| ["model", "max_tokens", "system", "messages", "tools"].contains(&key.as_str())), "{:?}", keys(&plain));
+        assert!(keys(&plain).iter().all(|key| ["model", "max_tokens", "system", "messages", "tools", "stream"].contains(&key.as_str())), "{:?}", keys(&plain));
 
         let gateway = endpoint(Api::Anthropic, "deepseek", "https://api.deepseek.com/anthropic/v1/messages");
         let (_, headers, body) = request(&ask(&gateway, None), &[]);
@@ -550,7 +555,7 @@ mod tests {
             Item::Results { outputs: vec![ToolOutput { id: "vixen_1".into(), name: "Read".into(), output: "boom".into(), is_error: true }] },
         ];
         let (url, _, body) = request(&Ask { model: "models/gemini-2.5-pro", ..ask(&end, Some("medium")) }, &history);
-        assert_eq!(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent");
+        assert_eq!(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
         assert_eq!(body["contents"][1]["parts"], raw["parts"]);
         assert_eq!(body["contents"][2]["parts"][0], json!({"functionResponse": {"name": "Read", "response": {"error": "boom"}}}));
         assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 8192);

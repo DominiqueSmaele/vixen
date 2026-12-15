@@ -271,6 +271,16 @@ impl MockApi {
                     let headers = head.lines().skip(1).filter_map(|line| line.split_once(':')).map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_string())).collect();
                     log.lock().unwrap().push((headers, serde_json::from_slice(&body).unwrap_or(Value::Null)));
                     let (status, reply) = replies.lock().unwrap().pop_front().unwrap_or((200, text_reply("(no more replies)")));
+                    // A string is a stream of events, sent one at a time with a pause between.
+                    if let Value::String(stream) = reply {
+                        let head = format!("HTTP/1.1 {status} Mock\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        for event in stream.split_inclusive("\n\n") {
+                            let _ = socket.write_all(event.as_bytes()).await;
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                        return;
+                    }
                     let reply = reply.to_string();
                     let response = format!("HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
                     let _ = socket.write_all(response.as_bytes()).await;
@@ -368,6 +378,64 @@ async fn runs_an_agent_on_a_providers_api_with_vixens_tools() {
     assert_eq!(messages.len(), 6, "{messages:?}");
     assert_eq!(messages[5]["content"], "What does it say?");
     reopened.stop_all();
+}
+
+/// A reply streamed in pieces, the way OpenAI-style providers send it.
+fn streamed_reply(pieces: &[&str]) -> Value {
+    let mut stream: String = pieces.iter().map(|piece| format!("data: {}\n\n", json!({ "choices": [{ "delta": { "content": piece } }] }))).collect();
+    stream.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
+    stream.push_str("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n");
+    Value::String(stream)
+}
+
+#[tokio::test]
+async fn streamed_text_shows_while_it_is_written_and_is_saved_once_done() {
+    let api = MockApi::start(vec![(200, streamed_reply(&["Looking ", "at the ", "code now."]))]).await;
+    let fixture = Fixture::new("engine-stream");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", on_test("m"), None).unwrap().agent.id;
+
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(api.request(0)["stream"], true);
+    assert_eq!(api.request(0)["stream_options"]["include_usage"], true);
+    let shown: Vec<String> = fixture
+        .host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, payload)| name == "agent-entry" && payload["entry"]["kind"] == "assistant")
+        .map(|(_, payload)| payload["entry"]["text"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(shown.len() >= 3, "the text grew in steps: {shown:?}");
+    assert!(shown[0].len() < "Looking at the code now.".len(), "{shown:?}");
+    assert_eq!(shown.last().map(String::as_str), Some("Looking at the code now."));
+    assert!(shown.windows(2).all(|pair| pair[1].starts_with(&pair[0])), "{shown:?}");
+
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(kinds(&transcript), ["user", "notice", "assistant", "turn_ended"], "one message, not one per piece: {transcript:?}");
+    assert_eq!(view.agent.tokens.output, 5);
+    fixture.manager.stop_all();
+
+    // Saved as finished text.
+    let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
+    assert!(entry_texts(&reopened.transcript(&id).unwrap()).contains("Looking at the code now."));
+}
+
+#[tokio::test]
+async fn a_stream_that_breaks_off_is_asked_again_without_doubling_the_text() {
+    let broken = Value::String(format!("data: {}\n\n", json!({ "choices": [{ "delta": { "content": "Half a tho" } }] })));
+    let api = MockApi::start(vec![(200, broken), (200, streamed_reply(&["A whole ", "thought."]))]).await;
+    let fixture = Fixture::new("engine-broken-stream");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Think", on_test("m"), None).unwrap().agent.id;
+
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(api.count(), 2);
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(kinds(&transcript), ["user", "notice", "assistant", "turn_ended"], "{transcript:?}");
+    assert!(matches!(&transcript[2], Entry::Assistant { text, .. } if text == "A whole thought."), "{transcript:?}");
+    fixture.manager.stop_all();
 }
 
 #[tokio::test]
@@ -947,7 +1015,7 @@ async fn real_claude_round_trip() {
     manager.send(&id, "Which file did you change? Answer with just the file name.").unwrap();
     let entries = wait_for_turns(2).await;
     let last_reply = entries.iter().rev().find_map(|entry| match entry {
-        Entry::Assistant { text } => Some(text.clone()),
+        Entry::Assistant { text, .. } => Some(text.clone()),
         _ => None,
     });
     assert!(last_reply.unwrap_or_default().contains("greet.py"));
