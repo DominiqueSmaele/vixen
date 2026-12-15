@@ -13,7 +13,8 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         .iter()
         .filter(|provider| provider.enabled)
         .filter_map(|provider| {
-            let key = if provider.kind().needs_key() { Some(key_of(&provider.id)?) } else { None };
+            let kind = provider.kind();
+            let key = if kind.needs_key() { Some(key_of(&provider.id)?) } else if kind.takes_key() { key_of(&provider.id) } else { None };
             Some((provider.id.clone(), providers::endpoint(provider, key.as_deref())?))
         })
         .collect();

@@ -16,7 +16,10 @@ pub enum Auth {
     Anthropic,
     /// Google's `x-goog-api-key`.
     Google,
-    /// Local servers such as Ollama.
+    /// A Bearer key only when one is saved: Ollama runs locally without one, and its cloud
+    /// (https://ollama.com) with one.
+    OptionalBearer,
+    /// Local servers.
     None,
 }
 
@@ -77,7 +80,13 @@ pub struct Kind {
 }
 
 impl Kind {
+    /// The provider can't be used without a key.
     pub fn needs_key(&self) -> bool {
+        !matches!(self.auth, Auth::None | Auth::OptionalBearer)
+    }
+
+    /// The provider can be given a key.
+    pub fn takes_key(&self) -> bool {
         self.auth != Auth::None
     }
 
@@ -285,7 +294,7 @@ pub const KINDS: &[Kind] = &[
         name: "Ollama",
         default_base_url: "http://localhost:11434",
         models_path: "/api/tags",
-        auth: Auth::None,
+        auth: Auth::OptionalBearer,
         listing: Listing::Ollama,
         key_url: "",
         api: Api::OpenAi,
@@ -504,7 +513,7 @@ pub fn auth_headers(kind: &Kind, key: Option<&str>) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     if let Some(key) = key.filter(|key| !key.is_empty()) {
         match kind.auth {
-            Auth::Bearer => headers.push(("Authorization".into(), format!("Bearer {key}"))),
+            Auth::Bearer | Auth::OptionalBearer => headers.push(("Authorization".into(), format!("Bearer {key}"))),
             Auth::Anthropic => {
                 headers.push(("x-api-key".into(), key.to_string()));
                 if kind.id != "anthropic" {
@@ -826,6 +835,22 @@ mod tests {
         let (url, headers) = models_request(&provider("ollama"), None);
         assert_eq!(url, "http://localhost:11434/api/tags");
         assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn ollama_takes_a_key_only_for_its_cloud() {
+        let kind = kind("ollama").unwrap();
+        assert!(!kind.needs_key(), "a local Ollama runs without a key");
+        assert!(kind.takes_key());
+
+        let mut cloud = provider("ollama");
+        cloud.base_url = "https://ollama.com".into();
+        let (url, headers) = models_request(&cloud, Some("ollama-key"));
+        assert_eq!(url, "https://ollama.com/api/tags");
+        assert_eq!(headers, vec!["Authorization: Bearer ollama-key".to_string()]);
+        let chat = endpoint(&cloud, Some("ollama-key")).unwrap();
+        assert_eq!(chat.url, "https://ollama.com/v1/chat/completions");
+        assert!(chat.headers.contains(&("Authorization".to_string(), "Bearer ollama-key".to_string())));
     }
 
     #[test]

@@ -207,3 +207,11 @@ test('usage meters show each window, warn near the limit and restart after a res
     const [reset] = logic.usageMeters({ session: { utilization: 0.9, resets_at: now - 1, status: 'allowed' } }, now);
     assert.deepEqual([reset.percent, reset.tone], [0, 'ok']);
 });
+
+test("Ollama's key is optional: only its cloud needs one", () => {
+    const ollama = { auth: 'optional_bearer' };
+    assert.equal(logic.needsKey(ollama), false);
+    assert.equal(logic.takesKey(ollama), true);
+    assert.equal(logic.needsKey({ auth: 'bearer' }), true);
+    assert.equal(logic.takesKey({ auth: 'none' }), false);
+});

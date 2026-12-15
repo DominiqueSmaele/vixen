@@ -216,7 +216,13 @@
         return kinds.find((kind) => kind.id === provider.kind) ?? { id: provider.kind, name: provider.kind, auth: 'bearer', api: null };
     }
 
+    /** The provider can't be used without a key. */
     function needsKey(kind) {
+        return kind.auth !== 'none' && kind.auth !== 'optional_bearer';
+    }
+
+    /** The provider can be given a key (Ollama's is optional: only its cloud needs one). */
+    function takesKey(kind) {
         return kind.auth !== 'none';
     }
 
@@ -313,6 +319,7 @@
         withModel,
         kindOf,
         needsKey,
+        takesKey,
         agentsCanUse,
         providerStatus,
         choiceValue,

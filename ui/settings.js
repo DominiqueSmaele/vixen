@@ -288,7 +288,7 @@ function providerBadgeHtml(kind) {
 
 function addProviderMenuHtml(kinds) {
     const addable = kinds.filter((kind) => !kind.builtin);
-    const own = (kind) => kind.needs_base_url || kind.auth === 'none';
+    const own = (kind) => kind.needs_base_url || !Settings.needsKey(kind);
     const option = (kind) => ({ value: kind.id, label: kind.name });
     const groups = [
         { label: 'Providers', options: addable.filter((kind) => !own(kind)).map(option) },
@@ -355,10 +355,11 @@ function providerCardHtml(provider, kind) {
 
 function providerBodyHtml(provider, kind) {
     const id = escapeHtml(provider.id);
-    const keyRow = Settings.needsKey(kind)
+    const optional = !Settings.needsKey(kind);
+    const keyRow = Settings.takesKey(kind)
         ? rowHtml(
-              'API key',
-              `${provider.key_hint ? `Saved in the Keychain, ends in <span class="mono">${escapeHtml(provider.key_hint)}</span>.` : 'Not set.'}${
+              optional ? 'API key (optional)' : 'API key',
+              `${provider.key_hint ? `Saved in the Keychain, ends in <span class="mono">${escapeHtml(provider.key_hint)}</span>.` : optional ? 'Only needed for Ollama’s cloud: set the base URL to <span class="mono">https://ollama.com</span> and paste a key from ollama.com.' : 'Not set.'}${
                   kind.key_url ? ` <button class="link-button" data-open-url="${escapeHtml(kind.key_url)}">Get a key ${settingsIcons.external}</button>` : ''
               }`,
               `<form class="inline-form" data-key-form="${id}">
