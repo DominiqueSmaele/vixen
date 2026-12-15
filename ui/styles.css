@@ -2986,10 +2986,10 @@ button.panel-row:hover {
 
 .composer-bar {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 6px 8px;
+    gap: 8px;
+    min-width: 0;
 }
 
 .composer-meta {
@@ -3111,7 +3111,7 @@ button.panel-row:hover {
 }
 
 .composer-large {
-    width: min(660px, 100%);
+    width: min(760px, 100%);
 }
 
 .composer-large textarea {
@@ -3288,17 +3288,49 @@ button.panel-row:hover {
 .composer-options {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
+}
+
+/* One row of controls: labels shorten with an ellipsis before anything wraps. */
+.composer-options > span,
+.composer-actions > span,
+.composer-bar > span {
+    display: flex;
+    min-width: 0;
+}
+
+.composer-bar .dropdown {
+    display: flex;
+    min-width: 0;
+    max-width: 240px;
+}
+
+.composer-bar .dropdown.base-picker {
+    max-width: 210px;
+}
+
+/* Mode and effort are short: they keep their size, and the branch and model names give way. */
+#permission-slot,
+#effort-slot {
+    flex-shrink: 0;
+}
+
+.composer-bar .dropdown-button {
+    min-width: 0;
+    max-width: 100%;
 }
 
 .composer-actions {
     margin-left: auto;
 }
 
-.base-picker .dropdown-button-label {
-    font-family: var(--mono, ui-monospace, monospace);
-    font-size: 11px;
+.composer-bar .dropdown-button {
+    gap: 6px;
+}
+
+.composer-bar .dropdown-button svg {
+    flex-shrink: 0;
 }
 
 .base-picker .dropdown-menu {
