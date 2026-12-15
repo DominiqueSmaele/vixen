@@ -1378,3 +1378,55 @@ async fn real_claude_round_trip() {
     assert!(std::fs::read_to_string(repo.join("greet.py")).unwrap().contains("def shout"));
     assert!(manager.views().is_empty());
 }
+
+#[tokio::test]
+async fn the_engine_hands_research_to_task_subagents_that_only_look() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "Task", json!({ "description": "Find the readme", "prompt": "What does the README say?" }))),
+        (200, tool_reply("", "Read", json!({ "file_path": "README.md" }))),
+        (200, text_reply("The README says hello.")),
+        (200, text_reply("Done: it says hello.")),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-task");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Look into the readme", on_test("m"), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let offered = |request: &Value| request["tools"].as_array().map(|tools| tools.iter().map(|tool| tool["function"]["name"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(offered(&api.request(0)).contains(&"Task".to_string()));
+    let sub = api.request(1);
+    assert!(sub["messages"][0]["content"].as_str().unwrap_or_default().contains("research subagent"), "{sub}");
+    assert_eq!(sub["messages"][1]["content"], "What does the README say?");
+    let sub_tools = offered(&sub);
+    assert!(sub_tools.contains(&"Read".to_string()) && !sub_tools.iter().any(|name| name == "Bash" || name == "Edit" || name == "Task"), "{sub_tools:?}");
+    let back = api.request(3);
+    let result = back["messages"].as_array().unwrap().iter().find(|message| message["role"] == "tool").unwrap();
+    assert_eq!(result["content"], "The README says hello.");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Done: it says hello."));
+}
+
+#[tokio::test]
+async fn several_task_calls_run_side_by_side() {
+    let two = json!({ "choices": [{ "message": { "role": "assistant", "content": "", "tool_calls": [
+        { "id": "a", "type": "function", "function": { "name": "Task", "arguments": json!({ "prompt": "First question" }).to_string() } },
+        { "id": "b", "type": "function", "function": { "name": "Task", "arguments": json!({ "prompt": "Second question" }).to_string() } }
+    ] }, "finish_reason": "tool_calls" }] });
+    // The subagents' answers stream slowly: one after the other they'd take twice as long.
+    let slow = |text: &str| Value::String(format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": { "content": text } }] }), json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })));
+    let api = MockApi::start(vec![(200, two), (200, slow("one")), (200, slow("two")), (200, text_reply("Both answered."))]).await;
+    let fixture = Fixture::new("engine-tasks");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Ask two things", on_test("m"), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let back = api.request(3);
+    let results: Vec<&str> = back["messages"].as_array().unwrap().iter().filter(|message| message["role"] == "tool").map(|message| message["content"].as_str().unwrap()).collect();
+    assert_eq!(results.len(), 2, "{back}");
+    let mut sorted = results.clone();
+    sorted.sort();
+    assert_eq!(sorted, ["one", "two"]);
+    // Both subagents asked before either finished.
+    let firsts: Vec<String> = (1..=2).map(|n| api.request(n)["messages"][1]["content"].as_str().unwrap().to_string()).collect();
+    assert!(firsts.contains(&"First question".to_string()) && firsts.contains(&"Second question".to_string()));
+}

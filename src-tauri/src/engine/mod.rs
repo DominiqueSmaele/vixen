@@ -37,6 +37,10 @@ const RETRIES: u32 = 4;
 const COMPACT_AT: u64 = 150_000;
 /// How much of the conversation (in characters) goes into a summary request.
 const SUMMARY_SOURCE: usize = 80_000;
+/// Tool rounds a Task subagent gets before it must answer.
+const TASK_STEPS: usize = 40;
+/// Tools a Task subagent may use: looking only, so several can run at once without stepping on each other.
+const TASK_TOOLS: &[&str] = &["Read", "Glob", "Grep", "WebFetch", "WebSearch"];
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"];
 const MAX_PROJECT_INSTRUCTIONS: usize = 40_000;
 
@@ -141,6 +145,7 @@ enum Failure {
 }
 
 /// Sends requests to the provider, retrying through rate limits and dropping settings it refuses.
+#[derive(Clone)]
 struct Client {
     http: reqwest::Client,
     endpoint: Endpoint,
@@ -423,7 +428,10 @@ impl Engine {
         loop {
             let text_tools = self.text_tools;
             let native = !text_tools && self.client.searches();
-            let tools = self.toolbox.tools(native);
+            let mut tools = self.toolbox.tools(native);
+            if !text_tools {
+                tools.push(task_spec());
+            }
             let live = self.live_text(text_tools);
             let sent = if text_tools {
                 let system = format!("{}\n\n{}", self.system, text_tools::instructions(&tools));
@@ -527,6 +535,10 @@ impl Engine {
     /// Run a reply's tool calls in order, asking the user where the permission mode says to.
     /// False if the user stopped the agent; the calls that didn't run are answered for the model.
     async fn run_calls(&mut self, reply: &Reply, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> bool {
+        // Several Task calls in one reply run side by side.
+        if reply.calls.len() > 1 && reply.calls.iter().all(|call| call.name == "Task") {
+            return self.run_tasks(&reply.calls, inbox, queued).await;
+        }
         let mut outputs = Vec::new();
         let mut stopped = false;
         for call in &reply.calls {
@@ -549,9 +561,86 @@ impl Engine {
         !stopped
     }
 
+    async fn run_tasks(&mut self, calls: &[Call], inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> bool {
+        for call in calls {
+            (self.emit)(Event::ToolUse { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() });
+        }
+        let work = join_all(calls.iter().map(|call| Box::pin(self.subtask(call))).collect());
+        let finished = until_interrupted(work, inbox, queued).await;
+        let stopped = finished.is_none();
+        let results = finished.unwrap_or_else(|| calls.iter().map(|_| (tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true }, Tokens::default(), 0.0)).collect());
+        let mut outputs = Vec::new();
+        for (call, (outcome, tokens, cost)) in calls.iter().zip(results) {
+            self.spent += tokens;
+            self.cost_usd += cost;
+            (self.emit)(Event::ToolResult { tool_use_id: call.id.clone(), output: outcome.output.clone(), is_error: outcome.is_error });
+            outputs.push(ToolOutput { id: call.id.clone(), name: call.name.clone(), output: outcome.output, is_error: outcome.is_error });
+        }
+        self.record(Item::Results { outputs });
+        !stopped
+    }
+
+    /// Run a Task call: a fresh conversation on the same model, with tools that only look,
+    /// which answers with what it found. Comes with what it used.
+    async fn subtask(&self, call: &Call) -> (tools::Outcome, Tokens, f64) {
+        let prompt = call.input["prompt"].as_str().unwrap_or_default().trim().to_string();
+        if prompt.is_empty() {
+            return (tools::fail("prompt is required: say what to find out."), Tokens::default(), 0.0);
+        }
+        let mut client = self.client.clone();
+        let native = client.searches() && self.setup.permission_mode != "default";
+        let specs: Vec<tools::Spec> = self
+            .toolbox
+            .tools(native)
+            .into_iter()
+            .filter(|spec| TASK_TOOLS.contains(&spec.name.as_str()) && (self.setup.permission_mode != "default" || !spec.name.starts_with("Web")))
+            .collect();
+        let system = format!("{TASK_SYSTEM}\n\nThe project root is {}. Today is {}.", self.setup.root.display(), chrono::Local::now().format("%Y-%m-%d"));
+        let mut history = vec![Item::User { text: prompt }];
+        let (mut spent, mut cost) = (Tokens::default(), 0.0);
+        for step in 0..TASK_STEPS {
+            // The last round gets no tools, so it has to answer.
+            let offered: &[tools::Spec] = if step + 1 == TASK_STEPS { &[] } else { &specs };
+            let reply = match client.send(&system, &history, offered, native && !offered.is_empty(), None).await {
+                Ok(reply) => reply,
+                Err(Failure::Other(error)) => return (tools::fail(format!("The subagent stopped: {error}")), spent, cost),
+                Err(_) => return (tools::fail("The subagent's conversation got too long. Ask a narrower question."), spent, cost),
+            };
+            spent += reply.usage;
+            cost += reply.cost.unwrap_or(0.0);
+            history.push(Item::Assistant { api: self.setup.endpoint.api, raw: reply.raw.clone(), text: reply.text.clone(), calls: reply.calls.clone() });
+            match reply.stop {
+                Stop::Pause => continue,
+                _ if reply.calls.is_empty() => {
+                    let answer = reply.text.trim();
+                    let answer = if answer.is_empty() { "The subagent found nothing to report." } else { answer };
+                    return (tools::ok(answer.to_string()), spent, cost);
+                }
+                _ => {}
+            }
+            let mut outputs = Vec::new();
+            for inner in &reply.calls {
+                let outcome = if TASK_TOOLS.contains(&inner.name.as_str()) && specs.iter().any(|spec| spec.name == inner.name) {
+                    tools::run(&inner.name, &inner.input, &self.toolbox).await
+                } else {
+                    tools::fail(format!("{} isn't available to a subagent: it can only read, search and look things up.", inner.name))
+                };
+                outputs.push(ToolOutput { id: inner.id.clone(), name: inner.name.clone(), output: outcome.output, is_error: outcome.is_error });
+            }
+            history.push(Item::Results { outputs });
+        }
+        (tools::fail("The subagent didn't finish."), spent, cost)
+    }
+
     async fn run_call(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<String>) -> Option<tools::Outcome> {
         if call.input.get("unparsed_arguments").is_some() {
             return Some(tools::Outcome { output: "Vixen couldn't read this tool input as JSON, so nothing ran. Send the input again as one JSON object.".into(), is_error: true });
+        }
+        if call.name == "Task" {
+            let (outcome, tokens, cost) = until_interrupted(self.subtask(call), inbox, queued).await?;
+            self.spent += tokens;
+            self.cost_usd += cost;
+            return Some(outcome);
         }
         let decision = match &self.toolbox.extras {
             Some(extras) => extras.decide(&self.setup.permission_mode, &call.name, &call.input),
@@ -596,6 +685,23 @@ impl Engine {
         }
     }
 }
+
+fn task_spec() -> tools::Spec {
+    tools::Spec {
+        name: "Task".into(),
+        description: "Hand a research question to a subagent: a fresh conversation on your model that can read, search (Glob, Grep) and look things up on the web, but not change anything. It answers with what it found. Use it to explore a large codebase or several questions at once without filling your own context: several Task calls in one reply run at the same time. Say exactly what to find and what to report back; it can't see this conversation.".into(),
+        schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "description": { "type": "string", "description": "A few words on what it looks into, shown to the user." },
+                "prompt": { "type": "string", "description": "The question, with everything the subagent needs to know." }
+            },
+            "required": ["prompt"]
+        }),
+    }
+}
+
+const TASK_SYSTEM: &str = "You are a research subagent for a coding agent. Answer the question you're given by reading and searching the project (and the web, when that tool is offered). You can't change anything. Be thorough but quick: search broadly, then read what matters. Answer with the facts found: file paths with line numbers, names, short code excerpts where they help. No preamble.";
 
 const SUMMARY_SYSTEM: &str = "You summarize coding sessions so another instance of a coding agent can continue the work without the original conversation. Be precise and complete; never invent anything.";
 
@@ -666,6 +772,29 @@ fn plain_error(error: &reqwest::Error) -> String {
     } else {
         error.to_string()
     }
+}
+
+/// Wait for all of `futures`, polled side by side; their outputs come back in order.
+async fn join_all<F: Future + Unpin>(mut futures: Vec<F>) -> Vec<F::Output> {
+    let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|context| {
+        let mut pending = false;
+        for (future, output) in futures.iter_mut().zip(outputs.iter_mut()) {
+            if output.is_none() {
+                match std::pin::Pin::new(future).poll(context) {
+                    std::task::Poll::Ready(value) => *output = Some(value),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    outputs.into_iter().map(|output| output.expect("every future finished")).collect()
 }
 
 /// Run `work`, unless the user stops the agent first. Messages that arrive meanwhile are kept.

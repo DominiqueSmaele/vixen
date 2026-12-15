@@ -216,7 +216,7 @@ pub enum Decision {
 /// reading and editing run, commands ask. Ask first: only reading runs.
 pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
     match name {
-        "Read" | "Glob" | "Grep" => Decision::Allow,
+        "Read" | "Glob" | "Grep" | "Task" => Decision::Allow,
         "WebFetch" | "WebSearch" if mode == "default" => Decision::Ask,
         "WebFetch" | "WebSearch" => Decision::Allow,
         "Write" | "Edit" if mode == "default" => Decision::Ask,
