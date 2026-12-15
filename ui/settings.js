@@ -153,6 +153,20 @@ function defaultModelHtml(view) {
     });
 }
 
+/** Saved prompts, to remove ones no longer wanted. They're saved from the composer. */
+function templatesHtml(templates) {
+    if (!templates.length) return rowHtml('Templates', 'Save a prompt with Templates in the composer to start agents from it.', '');
+    return templates
+        .map((template, index) =>
+            rowHtml(
+                index === 0 ? `Templates · ${escapeHtml(template.name)}` : escapeHtml(template.name),
+                escapeHtml(Settings.templatePreview(template.text)),
+                `<button class="button" data-delete-template="${escapeHtml(template.name)}">Remove</button>`,
+            ),
+        )
+        .join('');
+}
+
 function agentsSectionHtml(view) {
     const preferences = view.preferences;
     const options = (values) => values.map((value) => ({ value, label: value }));
@@ -198,6 +212,7 @@ function agentsSectionHtml(view) {
              </div>` +
             rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', preferences.editor, options(view.editors))) +
             rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', preferences.terminal, options(view.terminals))) +
+            templatesHtml(view.templates ?? []) +
             rowHtml(
                 'Claude Code',
                 'Found through your login shell.',
@@ -834,6 +849,14 @@ function bindSettingsEvents() {
         if (data.pref) {
             settingsState.openMenu = null;
             savePreference(data.pref, data.value);
+            return;
+        }
+        if (data.deleteTemplate) {
+            call('delete_template', { name: data.deleteTemplate }).then((templates) => {
+                settingsState.view.templates = templates;
+                agentState.templates = templates;
+                renderSettings();
+            });
             return;
         }
         if (data.togglePref) {

@@ -47,6 +47,12 @@
 
     const maxAgents = [{ value: '', label: 'No limit' }, ...['1', '2', '3', '4', '5', '6', '8', '10'].map((value) => ({ value, label: value }))];
 
+    /** A template's prompt in one short line. */
+    function templatePreview(text) {
+        const line = text.replace(/\s+/g, ' ').trim();
+        return line.length > 90 ? `${line.slice(0, 89).trimEnd()}…` : line;
+    }
+
     const agentBudgets = [{ value: '', label: 'No limit' }, ...['1', '5', '20', '50'].map((value) => ({ value, label: `$${value}` }))];
 
     function agentBudgetHelp(value) {
@@ -355,6 +361,7 @@
         maxAgentsHelp,
         agentBudgets,
         agentBudgetHelp,
+        templatePreview,
         badgeText,
         smtpStatus,
         soundLabel,

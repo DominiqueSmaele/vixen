@@ -329,3 +329,8 @@ test('the spending limit offers a few amounts and says what each does', () => {
     assert.match(logic.agentBudgetHelp('5'), /spent \$5/);
     assert.match(logic.agentBudgetHelp(''), /what their work takes/);
 });
+
+test('a template shows as one short line of its prompt', () => {
+    assert.equal(logic.templatePreview('Upgrade the\n  dependencies.'), 'Upgrade the dependencies.');
+    assert.equal(logic.templatePreview('x'.repeat(200)).length, 90);
+});

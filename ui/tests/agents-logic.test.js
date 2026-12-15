@@ -338,3 +338,27 @@ test('an agent with a spending limit shows what it spent of it, and stops at it'
     assert.deepEqual(logic.budgetState({ cost_usd: 1.5, budget_usd: 5 }), { spent: 1.5, budget: 5, reached: false, label: '$1.50 of $5.00' });
     assert.equal(logic.budgetState({ cost_usd: 5.02, budget_usd: 5 }).reached, true);
 });
+
+test('running a task again starts from its first message and its picks', () => {
+    const agent = { project_id: 'p1', title: 'Fix login', choice: { provider: 'x', model: 'm' }, effort: 'high', permission_mode: 'default', base_branch: 'dev', role: 'lead' };
+    const entries = [
+        { kind: 'notice', text: 'n' },
+        { kind: 'user', text: 'Fix the login form' },
+        { kind: 'user', text: 'Also the test' },
+    ];
+    assert.deepEqual(logic.rerunDraft(agent, entries), {
+        projectId: 'p1',
+        text: 'Fix the login form',
+        choice: { provider: 'x', model: 'm' },
+        effort: 'high',
+        permission: 'default',
+        base: 'dev',
+        lead: true,
+    });
+    assert.equal(logic.rerunDraft({ ...agent, role: 'solo' }, undefined).text, 'Fix login', 'without its transcript, the title');
+});
+
+test('a template goes in place of an empty prompt, or after what is typed', () => {
+    assert.equal(logic.insertTemplate('  ', 'Add tests.'), 'Add tests.');
+    assert.equal(logic.insertTemplate('Fix it\n', 'Add tests.'), 'Fix it\n\nAdd tests.');
+});

@@ -238,6 +238,25 @@
     }
 
     /** "Read, Edit, Bash": each tool once, in the order first used. */
+    /** What the new-task composer starts with to run an agent's task again: its project, first message and picks. */
+    function rerunDraft(agent, entries) {
+        const first = (entries ?? []).find((entry) => entry.kind === 'user');
+        return {
+            projectId: agent.project_id,
+            text: first?.text ?? agent.title,
+            choice: agent.choice ?? null,
+            effort: agent.effort ?? null,
+            permission: agent.permission_mode ?? null,
+            base: agent.base_branch,
+            lead: agent.role === 'lead',
+        };
+    }
+
+    /** Put a template's prompt in the composer: in place of nothing, or after what's there. */
+    function insertTemplate(current, text) {
+        return current.trim() ? `${current.trimEnd()}\n\n${text}` : text;
+    }
+
     /** An agent's spending against its limit: null without one. `reached` stops it until it's allowed more. */
     function budgetState(agent) {
         if (!(agent?.budget_usd > 0)) return null;
@@ -390,6 +409,8 @@
 
     return {
         budgetState,
+        insertTemplate,
+        rerunDraft,
         canRestore,
         escapeHtml,
         renderMarkdown,

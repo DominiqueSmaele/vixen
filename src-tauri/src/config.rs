@@ -23,8 +23,42 @@ pub struct Config {
     /// AI providers added on the Settings page. Their keys are in the Keychain.
     #[serde(default)]
     pub providers: Vec<Provider>,
+    /// Prompts saved to start agents with.
+    #[serde(default)]
+    pub templates: Vec<Template>,
     #[serde(skip)]
     path: PathBuf,
+}
+
+/// A prompt saved to start agents with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Template {
+    pub name: String,
+    pub text: String,
+}
+
+impl Config {
+    /// Save `text` as the template `name`, replacing one of the same name.
+    pub fn save_template(&mut self, name: &str, text: &str) -> Result<(), String> {
+        let (name, text) = (name.trim(), text.trim());
+        if name.is_empty() || name.chars().count() > 60 {
+            return Err("Give the template a name of up to 60 characters.".into());
+        }
+        if text.is_empty() || text.len() > 20_000 {
+            return Err("A template needs a prompt, of up to 20,000 characters.".into());
+        }
+        let template = Template { name: name.to_string(), text: text.to_string() };
+        match self.templates.iter_mut().find(|saved| saved.name.eq_ignore_ascii_case(name)) {
+            Some(saved) => *saved = template,
+            None => self.templates.push(template),
+        }
+        self.templates.sort_by_key(|template| template.name.to_lowercase());
+        Ok(())
+    }
+
+    pub fn delete_template(&mut self, name: &str) {
+        self.templates.retain(|template| template.name != name);
+    }
 }
 
 fn default_smtp_port() -> u16 {
@@ -38,6 +72,7 @@ impl Config {
             services: HashMap::new(),
             preferences: Preferences::default(),
             providers: vec![Provider::claude_code()],
+            templates: Vec::new(),
             path: PathBuf::new(),
         });
         config.path = path.to_path_buf();
@@ -220,6 +255,22 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn templates_are_kept_by_name_in_order_and_replaced_when_saved_again() {
+        let mut config: Config = serde_json::from_str("{}").unwrap();
+        assert!(config.templates.is_empty(), "a config from before templates has none");
+        config.save_template("Upgrade deps", "Upgrade the dependencies.").unwrap();
+        config.save_template("add tests", "Add tests for the last change.").unwrap();
+        config.save_template("upgrade deps", "Upgrade them, one commit each.").unwrap();
+        let names: Vec<&str> = config.templates.iter().map(|template| template.name.as_str()).collect();
+        assert_eq!(names, ["add tests", "upgrade deps"]);
+        assert_eq!(config.templates[1].text, "Upgrade them, one commit each.");
+        assert!(config.save_template(" ", "x").unwrap_err().contains("name"));
+        assert!(config.save_template("Empty", "  ").unwrap_err().contains("needs a prompt"));
+        config.delete_template("add tests");
+        assert_eq!(config.templates.len(), 1);
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("vixen-config-{name}-{}", std::process::id()));

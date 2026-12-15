@@ -68,6 +68,8 @@ const agentIcons = {
     shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6Z"/><path d="M12 9v4M12 16h.01"/></svg>',
     chevron: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
     refresh: '<svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.6"/><path d="M20 4v4.6h-4.6"/></svg>',
+    repeat: '<svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>',
+    template: '<svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg>',
     undo: '<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
     tokens: '<svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg>',
     globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3Z"/></svg>',
@@ -327,6 +329,7 @@ function sidePanelHtml(agent) {
             <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="Show ${escapeHtml(agent.worktree)} in Finder">${agentIcons.folder}<span>${escapeHtml(project?.name ?? '')}</span></button>
             ${menuRowHtml('open-in', agentIcons.editor, 'Open in…', !ready)}
             <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
+            <button class="panel-row" data-action="run-again" title="Start a new agent with this task's first message and choices, to change before it starts">${agentIcons.repeat}<span>Run again</span></button>
         </div>
         ${appSectionHtml(agent, ready)}
         ${standingHtml(agent)}
@@ -831,6 +834,7 @@ function renderNewTask(main) {
                         <span id="base-slot">${basePickerHtml(project)}</span>
                         <span id="permission-slot">${permissionPickerHtml(null)}</span>
                         <span id="after-slot">${afterPickerHtml(project)}</span>
+                        <button type="button" class="picker-button lead-toggle" data-action="templates" aria-haspopup="menu" title="Start from a saved prompt, or save this one">${agentIcons.template}<span>Templates</span></button>
                         <button type="button" class="picker-button lead-toggle ${agentState.leadChoice ? 'on' : ''}" data-action="toggle-lead" aria-pressed="${agentState.leadChoice}" title="Lead a team: the agent splits the task among worker agents, each in its own worktree, and merges their work">${agentIcons.team}<span>Lead</span></button>
                     </div>
                     <div class="composer-actions">
@@ -1200,6 +1204,58 @@ function pullRequestNumber(url) {
     return number ? `#${number}` : '';
 }
 
+/** Open the new-task composer with an agent's task, to change and start again. */
+function runAgain(agent) {
+    const draft = Agents.rerunDraft(agent, agentState.transcripts[agent.id]);
+    agentState.newTaskProjectId = draft.projectId;
+    agentState.drafts[`new:${draft.projectId}`] = draft.text;
+    agentState.modelChoice = draft.choice ? ModelChoices.choiceValue(draft.choice) : null;
+    agentState.effortChoice = draft.effort;
+    agentState.permissionChoice = draft.permission;
+    agentState.baseChoice = draft.base;
+    agentState.afterChoice = null;
+    agentState.leadChoice = draft.lead;
+    showNewTask(draft.projectId);
+}
+
+/** The composer's templates: put one in, or save what's typed as one. */
+function openTemplates(button) {
+    const input = $('#new-agent-input');
+    if (!button || !input) return;
+    const box = button.getBoundingClientRect();
+    const typed = input.value.trim();
+    const templates = agentState.templates ?? [];
+    ContextMenu.open(box.left, box.bottom + 4, [
+        ...(templates.length
+            ? templates.map((template) => ({
+                  label: template.name,
+                  run: () => {
+                      input.value = Agents.insertTemplate(input.value, template.text);
+                      input.dispatchEvent(new Event('input', { bubbles: true }));
+                      input.focus();
+                  },
+              }))
+            : [{ label: 'No templates yet', disabled: true }]),
+        ContextMenu.SEPARATOR,
+        { label: 'Save this prompt as a template…', disabled: !typed, run: () => saveTemplate(typed).catch(() => {}) },
+    ]);
+}
+
+async function saveTemplate(text) {
+    const result = await showDialog({
+        title: 'Save as a template',
+        body: '<p class="dialog-text">Start agents from it with Templates in the composer. A template with the same name is replaced; remove them on the Settings page.</p>',
+        input: { value: '', placeholder: 'Name, like “Upgrade dependencies”' },
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Save template', value: 'save', className: 'button-primary' },
+        ],
+    });
+    if (!result?.value?.trim()) return;
+    agentState.templates = await call('save_template', { name: result.value, text });
+    toast('Template saved.');
+}
+
 /** Put the agent's files back to how they were before one of the user's messages. */
 async function restoreFiles(agent, entry) {
     const result = await showDialog({
@@ -1311,6 +1367,12 @@ function handleAction(action, agent) {
             break;
         case 'project-settings':
             editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
+            break;
+        case 'run-again':
+            if (agent) runAgain(agent);
+            break;
+        case 'templates':
+            openTemplates(document.querySelector('[data-action="templates"]'));
             break;
         case 'raise-budget':
             if (agent) call('raise_budget', { id: agent.id, more: agentState.budgetStep ?? 5 }).catch(() => {});
@@ -1587,8 +1649,9 @@ async function listenToAgents() {
 async function initAgents() {
     bindAgentEvents();
     await listenToAgents();
-    const [projects, agents] = await Promise.all([invoke('list_projects'), invoke('list_agents')]);
+    const [projects, agents, templates] = await Promise.all([invoke('list_projects'), invoke('list_agents'), invoke('list_templates')]);
     agentState.projects = projects;
+    agentState.templates = templates;
     agentState.agents = agents;
     renderAgentsAll();
 

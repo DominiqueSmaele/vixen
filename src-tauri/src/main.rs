@@ -370,6 +370,27 @@ fn continue_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), S
 }
 
 #[tauri::command]
+fn list_templates(state: State<AppState>) -> Vec<config::Template> {
+    state.config.lock().unwrap().templates.clone()
+}
+
+#[tauri::command]
+fn save_template(state: State<AppState>, name: String, text: String) -> Result<Vec<config::Template>, String> {
+    let mut config = state.config.lock().unwrap();
+    config.save_template(&name, &text)?;
+    config.save();
+    Ok(config.templates.clone())
+}
+
+#[tauri::command]
+fn delete_template(state: State<AppState>, name: String) -> Vec<config::Template> {
+    let mut config = state.config.lock().unwrap();
+    config.delete_template(&name);
+    config.save();
+    config.templates.clone()
+}
+
+#[tauri::command]
 fn raise_budget(manager: State<Arc<AgentManager>>, id: String, more: f64) -> Result<(), String> {
     manager.raise_budget(&id, more)
 }
@@ -481,15 +502,16 @@ struct SettingsView {
     worktree_root: String,
     data_dir: String,
     version: String,
+    templates: Vec<config::Template>,
 }
 
 #[tauri::command]
 fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>) -> Result<SettingsView, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     let roots = settings::application_roots(&home);
-    let (preferences, providers) = {
+    let (preferences, providers, templates) = {
         let config = state.config.lock().unwrap();
-        (config.preferences.clone(), config.providers.clone())
+        (config.preferences.clone(), config.providers.clone(), config.templates.clone())
     };
     // Keep the chosen app in the list even if it was uninstalled since.
     let with_chosen = |mut apps: Vec<String>, chosen: &str| {
@@ -511,6 +533,7 @@ fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<Agent
         data_dir: state.data_dir.display().to_string(),
         version: app.package_info().version.to_string(),
         preferences,
+        templates,
     })
 }
 
@@ -933,6 +956,9 @@ fn main() {
             restore_checkpoint,
             continue_agent,
             raise_budget,
+            list_templates,
+            save_template,
+            delete_template,
             stop_agent,
             mark_agent_seen,
             claude_usage,
