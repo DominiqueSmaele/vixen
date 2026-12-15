@@ -267,6 +267,17 @@
         return groups;
     }
 
+    /**
+     * The choices that can continue a conversation: Claude Code's models for one in
+     * Claude Code ('claude_code'), every other provider's for one in Vixen's engine
+     * ('engine'), and everything before the agent's first reply (null).
+     */
+    function choicesForRuntime(groups, runtime) {
+        if (runtime === 'claude_code') return groups.filter((group) => group.provider === CLAUDE_CODE);
+        if (runtime === 'engine') return groups.filter((group) => group.provider !== CLAUDE_CODE);
+        return groups;
+    }
+
     /** The label for a choice, such as "GPT-5 · OpenRouter", or null if it isn't offered. */
     function choiceLabel(value, groups) {
         for (const group of groups) {
@@ -307,6 +318,7 @@
         choiceValue,
         parseChoice,
         modelChoices,
+        choicesForRuntime,
         choiceLabel,
     };
 });

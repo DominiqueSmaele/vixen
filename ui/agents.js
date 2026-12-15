@@ -25,11 +25,14 @@ const agentState = {
     defaultModel: ModelChoices.choiceValue({ provider: '', model: '' }),
     /** The model picked for the next agent; null follows the default. */
     modelChoice: null,
-    modelMenuOpen: false,
     /** The Settings default effort, and the one picked for the next agent (null follows it). */
     defaultEffort: '',
     effortChoice: null,
-    effortMenuOpen: false,
+    /** The Settings permission mode, and the one picked for the next agent (null follows it). */
+    defaultPermission: 'auto',
+    permissionChoice: null,
+    /** The composer menu that is open: 'model', 'effort', 'permission' or null. */
+    openMenu: null,
 };
 
 const agentIcons = {
@@ -219,9 +222,10 @@ function composerHtml(agent) {
         <form class="composer" id="agent-composer">
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
             <div class="composer-bar">
-                <span class="composer-meta">${agentIcons.shield} Auto mode</span>
+                <span id="permission-slot">${permissionPickerHtml(agent)}</span>
                 <div class="composer-actions">
                     <span id="effort-slot">${effortPickerHtml(agent)}</span>
+                    <span id="model-slot">${modelPickerHtml(agent)}</span>
                     <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
                 </div>
             </div>
@@ -285,19 +289,91 @@ function agentModelLabel(agent) {
     return ModelChoices.choiceLabel(value, agentState.modelGroups) ?? `${agent.choice.model || 'Default'} (provider unavailable)`;
 }
 
-function modelPickerHtml() {
-    const value = agentState.modelChoice ?? agentState.defaultModel;
-    const label = ModelChoices.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default';
+/** The model for the next agent, or for the open agent from its next message. */
+function modelPickerHtml(agent) {
+    const value = agent ? (agent.choice ? ModelChoices.choiceValue(agent.choice) : agentState.defaultModel) : agentState.modelChoice ?? agentState.defaultModel;
+    const label = agent ? agentModelLabel(agent) : ModelChoices.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default';
+    // An agent's conversation can only go on in the runtime it started in.
+    const groups = agent ? ModelChoices.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
     return choiceMenuHtml({
         toggle: 'agent-model-menu',
         option: 'agent-model',
         value,
         label,
-        groups: agentState.modelGroups,
-        open: agentState.modelMenuOpen,
+        groups,
+        open: agentState.openMenu === 'model',
         className: 'model-picker',
         align: 'right',
     });
+}
+
+async function pickModel(value) {
+    agentState.openMenu = null;
+    const agent = selectedAgent();
+    if (!agent) {
+        agentState.modelChoice = value === agentState.defaultModel ? null : value;
+        renderPickers();
+        $('#new-agent-input')?.focus();
+        return;
+    }
+    const current = agent.choice ? ModelChoices.choiceValue(agent.choice) : agentState.defaultModel;
+    if (value === current) {
+        renderPickers();
+        return;
+    }
+    const previous = agent.choice;
+    agent.choice = ModelChoices.parseChoice(value);
+    renderPickers();
+    renderSidePanel();
+    try {
+        await call('set_agent_model', { id: agent.id, choice: agent.choice });
+        $('#agent-input')?.focus();
+    } catch {
+        agent.choice = previous;
+        renderPickers();
+        renderSidePanel();
+    }
+}
+
+function permissionLabel(value) {
+    return ModelChoices.permissionModes.find((mode) => mode.value === value)?.label ?? value;
+}
+
+/** What the next agent, or the open agent from its next message, may do without asking. */
+function permissionPickerHtml(agent) {
+    const value = agent ? agent.permission_mode ?? agentState.defaultPermission : agentState.permissionChoice ?? agentState.defaultPermission;
+    return choiceMenuHtml({
+        toggle: 'agent-permission-menu',
+        option: 'agent-permission',
+        value,
+        // The modes read clearly on their own; a shorter label leaves room in the composer.
+        label: value === 'auto' ? 'Auto mode' : permissionLabel(value),
+        groups: [{ label: 'Permissions', options: ModelChoices.permissionModes.map((mode) => ({ value: mode.value, label: mode.label, model: mode.help })) }],
+        open: agentState.openMenu === 'permission',
+        className: 'model-picker permission-picker',
+        align: agent ? 'left' : 'right',
+    });
+}
+
+async function pickPermission(value) {
+    agentState.openMenu = null;
+    const agent = selectedAgent();
+    if (!agent) {
+        agentState.permissionChoice = value === agentState.defaultPermission ? null : value;
+        renderPickers();
+        $('#new-agent-input')?.focus();
+        return;
+    }
+    const previous = agent.permission_mode;
+    agent.permission_mode = value;
+    renderPickers();
+    try {
+        await call('set_agent_permission_mode', { id: agent.id, permissionMode: value });
+        $('#agent-input')?.focus();
+    } catch {
+        agent.permission_mode = previous;
+        renderPickers();
+    }
 }
 
 function effortLabel(value) {
@@ -313,52 +389,63 @@ function effortPickerHtml(agent) {
         value,
         label: `Effort: ${effortLabel(value)}`,
         groups: [{ label: 'Effort', options: ModelChoices.efforts.map((effort) => ({ value: effort.value, label: effort.label, model: effort.help })) }],
-        open: agentState.effortMenuOpen,
+        open: agentState.openMenu === 'effort',
         className: 'model-picker effort-picker',
     });
 }
 
-function renderEffortPicker() {
-    const slot = $('#effort-slot');
-    if (slot) slot.innerHTML = effortPickerHtml(selectedAgent());
-}
-
 async function pickEffort(value) {
-    agentState.effortMenuOpen = false;
+    agentState.openMenu = null;
     const agent = selectedAgent();
     if (!agent) {
         agentState.effortChoice = value === agentState.defaultEffort ? null : value;
-        renderEffortPicker();
+        renderPickers();
         $('#new-agent-input')?.focus();
         return;
     }
     const previous = agent.effort;
     agent.effort = value;
-    renderEffortPicker();
+    renderPickers();
     try {
         await call('set_agent_effort', { id: agent.id, effort: value });
         $('#agent-input')?.focus();
     } catch {
         agent.effort = previous;
-        renderEffortPicker();
+        renderPickers();
     }
 }
 
-function renderModelPicker() {
-    const slot = $('#new-agent-model');
-    if (slot) slot.innerHTML = modelPickerHtml();
-    slot?.querySelector('.dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
+/** Redraw the composer's permission, effort and model menus. */
+function renderPickers() {
+    const agent = selectedAgent();
+    const slots = [
+        ['#permission-slot', permissionPickerHtml],
+        ['#effort-slot', effortPickerHtml],
+        ['#model-slot', modelPickerHtml],
+    ];
+    for (const [selector, html] of slots) {
+        const slot = $(selector);
+        if (!slot) continue;
+        slot.innerHTML = html(agent);
+        slot.querySelector('.dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
+    }
+}
+
+function toggleMenu(menu) {
+    agentState.openMenu = agentState.openMenu === menu ? null : menu;
+    renderPickers();
 }
 
 function takeModelChoices({ providers, kinds, preferences }) {
     agentState.defaultEffort = preferences.effort ?? '';
     if (agentState.effortChoice === agentState.defaultEffort) agentState.effortChoice = null;
-    renderEffortPicker();
+    agentState.defaultPermission = preferences.permission_mode ?? 'auto';
+    if (agentState.permissionChoice === agentState.defaultPermission) agentState.permissionChoice = null;
     agentState.modelGroups = ModelChoices.modelChoices(providers, kinds);
     agentState.defaultModel = ModelChoices.choiceValue({ provider: preferences.provider, model: preferences.model });
     const offered = (value) => ModelChoices.choiceLabel(value, agentState.modelGroups) !== null;
     if (agentState.modelChoice && (!offered(agentState.modelChoice) || agentState.modelChoice === agentState.defaultModel)) agentState.modelChoice = null;
-    renderModelPicker();
+    renderPickers();
     renderSidePanel();
 }
 
@@ -390,8 +477,9 @@ function renderNewTask(main) {
                 <div class="composer-bar">
                     <span class="composer-meta">${agentIcons.branch} New worktree off <span class="mono">${escapeHtml(project?.base_branch ?? '')}</span></span>
                     <div class="composer-actions">
+                        <span id="permission-slot">${permissionPickerHtml(null)}</span>
                         <span id="effort-slot">${effortPickerHtml(null)}</span>
-                        <span id="new-agent-model">${modelPickerHtml()}</span>
+                        <span id="model-slot">${modelPickerHtml(null)}</span>
                         <button class="send-button" type="submit" title="Start agent (Enter)">${agentIcons.send}</button>
                     </div>
                 </div>
@@ -685,10 +773,12 @@ async function startAgent(projectId, prompt) {
     if (!projectId || !prompt.trim()) return;
     const choice = agentState.modelChoice ? ModelChoices.parseChoice(agentState.modelChoice) : null;
     const effort = agentState.effortChoice;
-    const created = await call('create_agent', { projectId, prompt, choice, effort });
+    const permissionMode = agentState.permissionChoice;
+    const created = await call('create_agent', { projectId, prompt, choice, effort, permissionMode });
     agentState.drafts[`new:${projectId}`] = '';
     agentState.modelChoice = null;
     agentState.effortChoice = null;
+    agentState.permissionChoice = null;
     agentState.agents = Agents.upsertById(agentState.agents, created);
     renderAgentCounts();
     await selectAgent(created.id);
@@ -827,11 +917,16 @@ function bindAgentEvents() {
         if (!target || target.disabled) return;
         const agent = selectedAgent();
 
+        if (target.dataset.agentPermissionMenu) {
+            toggleMenu('permission');
+            return;
+        }
+        if (target.dataset.agentPermission !== undefined) {
+            pickPermission(target.dataset.agentPermission).catch(() => {});
+            return;
+        }
         if (target.dataset.agentEffortMenu) {
-            agentState.effortMenuOpen = !agentState.effortMenuOpen;
-            agentState.modelMenuOpen = false;
-            renderEffortPicker();
-            renderModelPicker();
+            toggleMenu('effort');
             return;
         }
         if (target.dataset.agentEffort !== undefined) {
@@ -839,17 +934,11 @@ function bindAgentEvents() {
             return;
         }
         if (target.dataset.agentModelMenu) {
-            agentState.effortMenuOpen = false;
-            renderEffortPicker();
-            agentState.modelMenuOpen = !agentState.modelMenuOpen;
-            renderModelPicker();
+            toggleMenu('model');
             return;
         }
         if (target.dataset.agentModel !== undefined) {
-            agentState.modelMenuOpen = false;
-            agentState.modelChoice = target.dataset.agentModel === agentState.defaultModel ? null : target.dataset.agentModel;
-            renderModelPicker();
-            $('#new-agent-input')?.focus();
+            pickModel(target.dataset.agentModel).catch(() => {});
             return;
         }
 
@@ -907,19 +996,15 @@ function bindAgentEvents() {
     // The Settings page announces which models agents can use.
     window.addEventListener('vixen:providers-changed', (event) => takeModelChoices(event.detail));
     document.addEventListener('click', (event) => {
-        if ((agentState.modelMenuOpen || agentState.effortMenuOpen) && event.target.isConnected && !event.target.closest('.model-picker')) {
-            agentState.modelMenuOpen = false;
-            agentState.effortMenuOpen = false;
-            renderModelPicker();
-            renderEffortPicker();
+        if (agentState.openMenu && event.target.isConnected && !event.target.closest('.model-picker')) {
+            agentState.openMenu = null;
+            renderPickers();
         }
     });
     document.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape' && (agentState.modelMenuOpen || agentState.effortMenuOpen)) {
-            agentState.modelMenuOpen = false;
-            agentState.effortMenuOpen = false;
-            renderModelPicker();
-            renderEffortPicker();
+        if (event.key === 'Escape' && agentState.openMenu) {
+            agentState.openMenu = null;
+            renderPickers();
         }
     });
 
@@ -939,6 +1024,8 @@ async function listenToAgents() {
 
         if (payload.id !== agentState.selectedAgentId) return;
         const finished = previous && isBusy(previous) && !isBusy(payload);
+        // The first reply settles which models can continue the conversation.
+        if (previous?.runtime !== payload.runtime) renderPickers();
         if (!previous || previous.status !== payload.status || previous.running !== payload.running || previous.base_commit !== payload.base_commit) {
             renderStatusLine();
             renderSidePanel();

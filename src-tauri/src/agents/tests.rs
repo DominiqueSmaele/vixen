@@ -709,6 +709,97 @@ async fn an_agent_can_have_its_own_effort_and_change_it_between_messages() {
     assert!(!restart.contains("--effort"), "{restart}");
 }
 
+fn claude_code(model: &str) -> Option<ModelChoice> {
+    Some(ModelChoice { provider: "claude_code".into(), model: model.into() })
+}
+
+fn last_start(log: &str) -> String {
+    log.lines().filter(|line| line.starts_with("-p")).last().unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
+    let fixture = Fixture::new("switch");
+    let picks = Picks { choice: claude_code("sonnet"), effort: None, permission_mode: Some("default".into()) };
+    assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
+
+    let id = fixture.manager.create_picked(&fixture.project.id, "Tidy up", picks).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.runtime, Some(Runtime::ClaudeCode));
+    let first = last_start(&fixture.log());
+    assert!(first.contains("--model sonnet") && first.contains("--permission-mode default"), "{first}");
+
+    fixture.manager.set_model(&id, claude_code("claude-opus-5-5")).unwrap();
+    fixture.manager.set_permission_mode(&id, Some("acceptEdits".into())).unwrap();
+    assert!(fixture.manager.set_permission_mode(&id, Some("yolo".into())).is_err());
+    fixture.manager.send(&id, "Again").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let restart = last_start(&fixture.log());
+    assert!(restart.contains("--model claude-opus-5-5") && restart.contains("--permission-mode acceptEdits") && restart.contains("--resume sess-1"), "{restart}");
+
+    // Back to the Settings page's mode, and Claude Code's own default model.
+    fixture.manager.set_model(&id, None).unwrap();
+    fixture.manager.set_permission_mode(&id, None).unwrap();
+    fixture.manager.send(&id, "Once more").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let restart = last_start(&fixture.log());
+    assert!(!restart.contains("--model") && restart.contains("--permission-mode auto"), "{restart}");
+}
+
+#[tokio::test]
+async fn a_change_while_busy_applies_from_the_next_message() {
+    let fixture = Fixture::new("switch-busy");
+    let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+
+    fixture.manager.set_model(&id, claude_code("haiku")).unwrap();
+    assert!(fixture.agent(&id).running, "a waiting agent isn't stopped");
+    let request_id = fixture
+        .manager
+        .transcript(&id)
+        .unwrap()
+        .iter()
+        .find_map(|entry| match entry {
+            Entry::Permission { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    fixture.manager.answer_permission(&id, &request_id, true).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(fixture.log().lines().filter(|line| line.starts_with("-p")).count(), 1);
+
+    fixture.manager.send(&id, "Again").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let restart = last_start(&fixture.log());
+    assert!(restart.contains("--model haiku") && restart.contains("--resume sess-1"), "{restart}");
+}
+
+#[tokio::test]
+async fn a_conversation_stays_in_the_runtime_it_started_in() {
+    let api = MockApi::start(vec![(200, text_reply("Hello.")), (200, text_reply("Hello again."))]).await;
+    let fixture = Fixture::new("switch-runtime");
+    fixture.manager.set_options(api.options());
+
+    // Before its first reply, an agent can still go anywhere.
+    let fresh = fixture.manager.create_picked(&fixture.project.id, "please-ask first", Picks::default()).unwrap().agent.id;
+    fixture.wait_for(&fresh, AgentStatus::NeedsYou).await;
+    assert!(fixture.manager.set_model(&fresh, on_test("gpt-test")).is_err(), "Claude Code's session can't move into the engine");
+    assert!(fixture.manager.set_model(&fresh, claude_code("opus")).is_ok());
+
+    let id = fixture.manager.create_with(&fixture.project.id, "Say hello", on_test("gpt-test"), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.runtime, Some(Runtime::Engine));
+    assert!(fixture.manager.set_model(&id, claude_code("opus")).is_err());
+    assert!(fixture.manager.set_model(&id, None).is_err(), "the Settings default is Claude Code");
+    assert!(fixture.manager.set_model(&id, Some(ModelChoice { provider: "gone".into(), model: "m".into() })).is_err());
+
+    fixture.manager.set_model(&id, on_test("gpt-other")).unwrap();
+    fixture.manager.send(&id, "And again").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(api.request(1)["model"], "gpt-other");
+    assert_eq!(api.request(1)["messages"].as_array().unwrap().len(), 4, "the conversation goes on: {}", api.request(1));
+}
+
 #[tokio::test]
 async fn keeps_the_plan_usage_agents_report_and_remembers_it() {
     let fixture = Fixture::new("usage");
@@ -967,6 +1058,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 unseen: false,
                 choice: None,
                 effort: None,
+                permission_mode: None,
                 created_at: now,
                 updated_at: now,
             },

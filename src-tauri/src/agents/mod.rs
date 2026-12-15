@@ -74,12 +74,15 @@ pub struct Agent {
     pub tokens: Tokens,
     /// Finished or asking for something since the user last looked.
     pub unseen: bool,
-    /// The model picked when the agent was started. None follows the Settings page.
+    /// The model picked for this agent. None follows the Settings page.
     #[serde(default)]
     pub choice: Option<ModelChoice>,
     /// The effort picked for this agent: None follows the Settings page, empty is Claude Code's default.
     #[serde(default)]
     pub effort: Option<String>,
+    /// The permission mode picked for this agent. None follows the Settings page.
+    #[serde(default)]
+    pub permission_mode: Option<String>,
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
 }
@@ -90,6 +93,25 @@ pub struct AgentView {
     pub agent: Agent,
     pub pending_permissions: usize,
     pub running: bool,
+    /// Where the agent's conversation lives, so the composer only offers models that can
+    /// continue it: Claude Code's session or the engine's history. None before the first reply.
+    pub runtime: Option<Runtime>,
+}
+
+/// What runs an agent: Claude Code itself, or Vixen's engine on a provider's API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Runtime {
+    ClaudeCode,
+    Engine,
+}
+
+/// What the composer picked for a new agent. None follows the Settings page.
+#[derive(Debug, Clone, Default)]
+pub struct Picks {
+    pub choice: Option<ModelChoice>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +129,9 @@ struct Running {
     token: u64,
     /// Stops the engine task; None for Claude Code, which is stopped by its process group.
     abort: Option<tokio::task::AbortHandle>,
+    /// The model, effort or permission mode changed while it was busy: start it again
+    /// before the next message, so that message runs with the new ones.
+    stale: bool,
 }
 
 pub struct AgentManager {
@@ -177,6 +202,15 @@ impl AgentOptions {
                     (route, model, true)
                 }
             },
+        }
+    }
+
+    /// Which runtime a pick runs on.
+    fn runtime(&self, choice: Option<&ModelChoice>) -> Runtime {
+        if self.resolve(choice).0.is_some() {
+            Runtime::Engine
+        } else {
+            Runtime::ClaudeCode
         }
     }
 
@@ -346,7 +380,7 @@ impl AgentManager {
     pub fn views(&self) -> Vec<AgentView> {
         let agents = self.agents.lock().unwrap();
         let running = self.running.lock().unwrap();
-        let mut views: Vec<AgentView> = agents.values().map(|saved| view(saved, running.contains_key(&saved.agent.id))).collect();
+        let mut views: Vec<AgentView> = agents.values().map(|saved| self.view(saved, running.contains_key(&saved.agent.id))).collect();
         views.sort_by(|a, b| a.agent.created_at.cmp(&b.agent.created_at));
         views
     }
@@ -365,15 +399,24 @@ impl AgentManager {
             .count()
     }
 
-    /// Start a new agent on `prompt` in its own worktree. Returns at once; the
-    /// worktree is prepared and Claude Code started in the background.
+    /// An agent that follows the Settings page in everything.
+    #[cfg(test)]
     pub fn create(self: &Arc<Self>, project_id: &str, prompt: &str) -> Result<AgentView, String> {
         self.create_with(project_id, prompt, None, None)
     }
 
-    /// Like `create`, on a model and effort picked for this agent. None follows the Settings page.
+    /// An agent on a model and effort of its own.
+    #[cfg(test)]
     pub fn create_with(self: &Arc<Self>, project_id: &str, prompt: &str, choice: Option<ModelChoice>, effort: Option<String>) -> Result<AgentView, String> {
+        self.create_picked(project_id, prompt, Picks { choice, effort, permission_mode: None })
+    }
+
+    /// Start a new agent on `prompt` in its own worktree, with what the composer picked for it.
+    /// Returns at once; the worktree is prepared and the agent started in the background.
+    pub fn create_picked(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks) -> Result<AgentView, String> {
+        let Picks { choice, effort, permission_mode } = picks;
         check_effort(effort.as_deref())?;
+        check_permission_mode(permission_mode.as_deref())?;
         let prompt = prompt.trim();
         if prompt.is_empty() {
             return Err("Tell the agent what to do.".into());
@@ -402,6 +445,7 @@ impl AgentManager {
             unseen: false,
             choice,
             effort,
+            permission_mode,
             created_at: now,
             updated_at: now,
         };
@@ -410,7 +454,7 @@ impl AgentManager {
         transcript.push(Entry::User { text: prompt.to_string() });
         let saved = Saved { agent, transcript };
         self.persist(&saved);
-        let created = view(&saved, false);
+        let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(id.clone(), saved);
         self.host.emit("agent-changed", json!(created));
 
@@ -442,6 +486,11 @@ impl AgentManager {
         let status = self.with_agent(id, |saved| saved.agent.status)?;
         if status == AgentStatus::Preparing {
             return Err("The agent is still being set up. Try again in a moment.".into());
+        }
+        // Between turns, a run started before a change to its model, effort or permission mode makes way for one with it.
+        let stale = self.running.lock().unwrap().get(id).is_some_and(|process| process.stale);
+        if stale && matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
+            self.kill(id);
         }
 
         let index = self.update(id, |saved| {
@@ -477,16 +526,51 @@ impl AgentManager {
         Ok(())
     }
 
-    /// Change how hard the agent thinks, from its next message. An idle agent is stopped so
-    /// the next message starts it again, with its conversation and the new effort.
+    /// Change how hard the agent thinks, from its next message.
     pub fn set_effort(&self, id: &str, effort: Option<String>) -> Result<(), String> {
         check_effort(effort.as_deref())?;
+        self.reconfigure(id, |agent| agent.effort = effort)
+    }
+
+    /// Change what the agent may do without asking, from its next message.
+    pub fn set_permission_mode(&self, id: &str, mode: Option<String>) -> Result<(), String> {
+        check_permission_mode(mode.as_deref())?;
+        self.reconfigure(id, |agent| agent.permission_mode = mode)
+    }
+
+    /// Change the model the agent runs on, from its next message. The conversation goes on
+    /// in the same runtime only: Claude Code's session can't move into the engine, nor back.
+    pub fn set_model(&self, id: &str, choice: Option<ModelChoice>) -> Result<(), String> {
+        let target = {
+            let options = self.options.lock().unwrap();
+            if let Some(choice) = &choice {
+                options.check(choice)?;
+            }
+            options.runtime(choice.as_ref())
+        };
+        let current = self.with_agent(id, |saved| self.runtime(&saved.agent))?;
+        if current.is_some_and(|current| current != target) {
+            return Err(match target {
+                Runtime::ClaudeCode => "This conversation runs on another provider, so Claude Code can't continue it. Start a new agent for Claude Code.",
+                Runtime::Engine => "This conversation runs in Claude Code, so another provider can't continue it. Start a new agent for that provider.",
+            }
+            .into());
+        }
+        self.reconfigure(id, |agent| agent.choice = choice)
+    }
+
+    /// Save a change to how the agent runs. An idle agent is stopped so the next message
+    /// starts it again with its conversation and the change; a busy one is restarted before
+    /// the next message that finds it idle.
+    fn reconfigure(&self, id: &str, change: impl FnOnce(&mut Agent)) -> Result<(), String> {
         let status = self.update(id, |saved| {
-            saved.agent.effort = effort;
+            change(&mut saved.agent);
             saved.agent.status
         })?;
         if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
             self.kill(id);
+        } else if let Some(process) = self.running.lock().unwrap().get_mut(id) {
+            process.stale = true;
         }
         self.emit_agent(id);
         Ok(())
@@ -638,9 +722,17 @@ impl AgentManager {
 
     /// Start the agent on its model: in Claude Code, or in the engine for any other provider.
     fn start(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let (worktree, session_id, branch, base, choice, own_effort) = self.with_agent(id, |saved| {
+        let (worktree, session_id, branch, base, choice, own_effort, own_mode) = self.with_agent(id, |saved| {
             let agent = &saved.agent;
-            (agent.worktree.clone(), agent.session_id.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.choice.clone(), agent.effort.clone())
+            (
+                agent.worktree.clone(),
+                agent.session_id.clone(),
+                agent.branch.clone(),
+                agent.base_branch.clone(),
+                agent.choice.clone(),
+                agent.effort.clone(),
+                agent.permission_mode.clone(),
+            )
         })?;
 
         let options = self.options.lock().unwrap().clone();
@@ -658,6 +750,7 @@ impl AgentManager {
             Some(effort) => (!effort.is_empty()).then_some(effort),
             None => options.effort.clone(),
         };
+        let permission_mode = own_mode.unwrap_or_else(|| options.permission_mode.clone());
         let instructions = system_prompt(&worktree, &branch, &base, &options.instructions);
         let launch = self.launch.wait();
 
@@ -666,12 +759,12 @@ impl AgentManager {
                 endpoint: endpoint.clone(),
                 model: model.ok_or("Pick a model for this agent on the Settings page.")?,
                 effort,
-                permission_mode: options.permission_mode.clone(),
+                permission_mode: permission_mode.clone(),
                 instructions,
                 root: worktree,
                 env: launch.env.clone(),
                 search: options.search.clone(),
-                history_file: self.data_dir.join("agents").join(format!("{id}.engine.json")),
+                history_file: self.history_file(id),
             };
             return self.start_engine(id, setup);
         }
@@ -679,7 +772,7 @@ impl AgentManager {
         let mut command = Command::new(&launch.claude);
         command
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
-            .args(["--permission-mode", &options.permission_mode, "--permission-prompt-tool", "stdio"])
+            .args(["--permission-mode", &permission_mode, "--permission-prompt-tool", "stdio"])
             .args(["--append-system-prompt", &instructions]);
         if let Some(model) = &model {
             command.args(["--model", model]);
@@ -735,7 +828,7 @@ impl AgentManager {
         });
 
         let token = new_token();
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None });
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false });
 
         let manager = self.clone();
         let id = id.to_string();
@@ -765,7 +858,7 @@ impl AgentManager {
         let emit: engine::Emit = Arc::new(move |event| manager.handle_event(&agent, event));
         let task = tauri::async_runtime::spawn(engine::run(setup, inbox, emit));
         let abort = Some(task.inner().abort_handle());
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort });
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false });
 
         // Watch the task, so a crash marks the agent failed instead of leaving it "working".
         let manager = self.clone();
@@ -889,10 +982,37 @@ impl AgentManager {
         }
     }
 
+    fn view(&self, saved: &Saved, running: bool) -> AgentView {
+        AgentView {
+            agent: saved.agent.clone(),
+            pending_permissions: saved.transcript.pending_permissions(),
+            running,
+            runtime: self.runtime(&saved.agent),
+        }
+    }
+
+    fn history_file(&self, id: &str) -> PathBuf {
+        self.data_dir.join("agents").join(format!("{id}.engine.json"))
+    }
+
+    /// Where the agent's conversation lives. Should both exist (the Settings default moved
+    /// it once), the one it runs on now wins.
+    fn runtime(&self, agent: &Agent) -> Option<Runtime> {
+        let claude_code = agent.session_id.is_some();
+        let engine = self.history_file(&agent.id).exists();
+        let current = self.options.lock().unwrap().runtime(agent.choice.as_ref());
+        match (claude_code, engine) {
+            (true, true) => Some(current),
+            (true, false) => Some(Runtime::ClaudeCode),
+            (false, true) => Some(Runtime::Engine),
+            (false, false) => None,
+        }
+    }
+
     fn forget(&self, id: &str) {
         self.agents.lock().unwrap().remove(id);
         let _ = std::fs::remove_file(self.agent_file(id));
-        let _ = std::fs::remove_file(self.data_dir.join("agents").join(format!("{id}.engine.json")));
+        let _ = std::fs::remove_file(self.history_file(id));
         self.host.emit("agent-removed", json!({ "id": id }));
         self.host.attention_changed();
     }
@@ -935,9 +1055,16 @@ impl AgentManager {
 
     fn emit_agent(&self, id: &str) {
         let running = self.running.lock().unwrap().contains_key(id);
-        if let Ok(view) = self.with_agent(id, |saved| view(saved, running)) {
+        if let Ok(view) = self.with_agent(id, |saved| self.view(saved, running)) {
             self.host.emit("agent-changed", json!(view));
         }
+    }
+}
+
+fn check_permission_mode(mode: Option<&str>) -> Result<(), String> {
+    match mode {
+        Some(mode) if !crate::config::PERMISSION_MODES.contains(&mode) => Err(format!("Unknown permission mode: {mode}")),
+        _ => Ok(()),
     }
 }
 
@@ -953,13 +1080,6 @@ fn data_dir_usage(data_dir: &Path) -> PathBuf {
     data_dir.join("usage.json")
 }
 
-fn view(saved: &Saved, running: bool) -> AgentView {
-    AgentView {
-        agent: saved.agent.clone(),
-        pending_permissions: saved.transcript.pending_permissions(),
-        running,
-    }
-}
 
 fn system_prompt(worktree: &Path, branch: &str, base: &str, instructions: &str) -> String {
     let mut prompt = format!(

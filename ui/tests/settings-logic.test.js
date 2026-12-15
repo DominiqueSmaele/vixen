@@ -160,6 +160,14 @@ test('agents can choose Claude Code first, then every usable provider', () => {
     assert.equal(logic.agentsCanUse({ id: 'gone', name: 'gone', auth: 'bearer', api: null }), false, 'an unknown kind can’t run agents');
 });
 
+test('an agent only offers the models that can continue its conversation', () => {
+    const groups = [{ provider: 'claude_code', options: [] }, { provider: 'or', options: [] }, { provider: 'local', options: [] }];
+    const providers = (runtime) => logic.choicesForRuntime(groups, runtime).map((group) => group.provider);
+    assert.deepEqual(providers('claude_code'), ['claude_code']);
+    assert.deepEqual(providers('engine'), ['or', 'local']);
+    assert.deepEqual(providers(null), ['claude_code', 'or', 'local'], 'before the first reply, anything goes');
+});
+
 test('choices survive a round trip, including model ids with separators of their own', () => {
     for (const choice of [{ provider: 'claude_code', model: '' }, { provider: 'or', model: 'openai/gpt-5' }, { provider: 'x', model: 'a|b' }]) {
         assert.deepEqual(logic.parseChoice(logic.choiceValue(choice)), choice);

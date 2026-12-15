@@ -8,7 +8,7 @@ mod services;
 mod settings;
 mod smtp;
 
-use agents::{AgentManager, AgentView, Launch, ModelChoice, Project};
+use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
 use config::{Config, Preferences};
 use mail::{MailDetail, MailStore, MailSummary};
 use serde::Serialize;
@@ -256,11 +256,15 @@ fn agent_transcript(manager: State<Arc<AgentManager>>, id: String) -> Result<Vec
 }
 
 #[tauri::command]
-fn create_agent(manager: State<Arc<AgentManager>>, project_id: String, prompt: String, choice: Option<ModelChoice>, effort: Option<String>) -> Result<AgentView, String> {
-    if choice.is_some() || effort.is_some() {
-        return manager.create_with(&project_id, &prompt, choice, effort);
-    }
-    manager.create(&project_id, &prompt)
+fn create_agent(
+    manager: State<Arc<AgentManager>>,
+    project_id: String,
+    prompt: String,
+    choice: Option<ModelChoice>,
+    effort: Option<String>,
+    permission_mode: Option<String>,
+) -> Result<AgentView, String> {
+    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode })
 }
 
 #[tauri::command]
@@ -281,6 +285,16 @@ fn stop_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), Strin
 #[tauri::command]
 fn set_agent_effort(manager: State<Arc<AgentManager>>, id: String, effort: Option<String>) -> Result<(), String> {
     manager.set_effort(&id, effort)
+}
+
+#[tauri::command]
+fn set_agent_model(manager: State<Arc<AgentManager>>, id: String, choice: Option<ModelChoice>) -> Result<(), String> {
+    manager.set_model(&id, choice)
+}
+
+#[tauri::command]
+fn set_agent_permission_mode(manager: State<Arc<AgentManager>>, id: String, permission_mode: Option<String>) -> Result<(), String> {
+    manager.set_permission_mode(&id, permission_mode)
 }
 
 #[tauri::command]
@@ -798,6 +812,8 @@ fn main() {
             mark_agent_seen,
             claude_usage,
             set_agent_effort,
+            set_agent_model,
+            set_agent_permission_mode,
             set_search_key,
             agent_diff,
             merge_agent,
