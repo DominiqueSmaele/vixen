@@ -175,11 +175,12 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
 }
 
 fn busy(status: AgentStatus) -> bool {
-    matches!(status, AgentStatus::Preparing | AgentStatus::Working)
+    matches!(status, AgentStatus::Queued | AgentStatus::Preparing | AgentStatus::Working)
 }
 
 fn line(view: &ChildView, max: usize) -> String {
     let status = match view.status {
+        AgentStatus::Queued => "queued (waits for room: the user limits how many agents work at once)",
         AgentStatus::Preparing => "preparing",
         AgentStatus::Working => "working",
         AgentStatus::NeedsYou => "needs_you (waiting for the user to allow something)",

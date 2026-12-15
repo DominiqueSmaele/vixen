@@ -261,16 +261,19 @@
         const families = agents
             .filter((agent) => !agent.parent_id || !shown.has(agent.parent_id))
             .map((agent) => ({ agent, children: agents.filter((child) => child.parent_id === agent.id).sort(byCreated) }));
-        const sections = { attention: [], working: [], ready: [], settled: [] };
+        const sections = { attention: [], working: [], queued: [], ready: [], settled: [] };
         for (const family of families) {
             const members = [family.agent, ...family.children];
-            if (members.some((agent) => agent.status === 'needs_you' || (agent.status === 'failed' && agent.unseen))) sections.attention.push(family);
+            if (family.agent.status === 'queued') sections.queued.push(family);
+            else if (members.some((agent) => agent.status === 'needs_you' || (agent.status === 'failed' && agent.unseen))) sections.attention.push(family);
             else if (members.some((agent) => agent.status === 'working' || agent.status === 'preparing')) sections.working.push(family);
             else if (members.some((agent) => agent.unseen)) sections.ready.push(family);
             else sections.settled.push(family);
         }
         const latest = (family) => [family.agent, ...family.children].map((agent) => agent.updated_at).sort().at(-1);
         Object.values(sections).forEach((list) => list.sort((a, b) => latest(b).localeCompare(latest(a))));
+        // Queued tasks start oldest first: list them in that order.
+        sections.queued.sort((a, b) => a.agent.created_at.localeCompare(b.agent.created_at));
         return sections;
     }
 
@@ -299,6 +302,11 @@
         const names = files.slice(0, shown).map((file) => file.split('/').pop());
         const rest = files.length - names.length;
         return rest > 0 ? `${names.join(', ')} and ${rest} more` : names.join(', ');
+    }
+
+    /** Open tasks of a project a new task can follow: it starts once the chosen one is merged. */
+    function followable(agents, projectId) {
+        return agents.filter((agent) => agent.project_id === projectId && !agent.parent_id && agent.role !== 'reviewer');
     }
 
     /** The short label a card shows for what an agent is, if anything. */
@@ -357,6 +365,7 @@
         sectionAgents,
         sectionFamilies,
         roleLabel,
+        followable,
         overlaps,
         baseClashes,
         fileList,

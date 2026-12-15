@@ -89,7 +89,7 @@ impl AgentManager {
         if lead.base_commit.is_empty() {
             return Err("Your worktree isn't set up yet.".into());
         }
-        let picks = Picks { choice: lead.choice.clone(), effort: lead.effort.clone(), permission_mode: lead.permission_mode.clone(), base_branch: Some(lead.branch.clone()), lead: false };
+        let picks = Picks { choice: lead.choice.clone(), effort: lead.effort.clone(), permission_mode: lead.permission_mode.clone(), base_branch: Some(lead.branch.clone()), lead: false, after: None };
         let role = if reviewer { Role::Reviewer } else { Role::Worker };
         self.create_agent(&lead.project_id, task, picks, Some(&lead), role, true)
     }
@@ -135,6 +135,7 @@ impl AgentManager {
             role: Role::Reviewer,
             reports,
             unreported: false,
+            after: None,
             project_id: project.id.clone(),
             title: format!("Review: {}", author.title),
             branch: author.branch.clone(),
@@ -214,6 +215,7 @@ impl AgentManager {
                 let index = self.update(&lead.id, |saved| saved.transcript.push(Entry::Notice { text: summary.clone(), is_error: false }))?;
                 self.emit_entry(&lead.id, index);
                 self.release(id).await;
+                self.followers_go(id);
                 self.forget(id);
                 self.refresh_project(&project.id);
                 Ok(summary)

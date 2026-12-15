@@ -246,3 +246,15 @@ test('agents changing the same files are warned about, reviewers aside', () => {
     assert.deepEqual(logic.baseClashes(agent), ['README.md']);
     assert.equal(logic.fileList(['a/b/one.rs', 'two.rs', 'three.rs', 'four.rs', 'five.rs']), 'one.rs, two.rs, three.rs and 2 more');
 });
+
+test('queued tasks get a section of their own, oldest first, and only open tasks can be followed', () => {
+    const agents = [
+        { id: 'q2', status: 'queued', created_at: '2026-12-15T10:02', updated_at: '2026-12-15T10:09', project_id: 'p' },
+        { id: 'q1', status: 'queued', created_at: '2026-12-15T10:01', updated_at: '2026-12-15T10:01', project_id: 'p' },
+        { id: 'w', status: 'working', created_at: '2026-12-15T10:00', updated_at: '2026-12-15T10:00', project_id: 'p' },
+        { id: 'child', parent_id: 'w', role: 'worker', status: 'idle', created_at: '2026-12-15T10:03', updated_at: '2026-12-15T10:03', project_id: 'p' },
+        { id: 'elsewhere', status: 'idle', created_at: '2026-12-15T10:04', updated_at: '2026-12-15T10:04', project_id: 'other' },
+    ];
+    assert.deepEqual(logic.sectionFamilies(agents).queued.map((family) => family.agent.id), ['q1', 'q2']);
+    assert.deepEqual(logic.followable(agents, 'p').map((agent) => agent.id), ['q2', 'q1', 'w']);
+});

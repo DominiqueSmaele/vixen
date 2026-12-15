@@ -24,6 +24,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         permission_mode: preferences.permission_mode.clone(),
         effort: (!preferences.effort.is_empty()).then(|| preferences.effort.clone()),
         instructions: preferences.instructions.clone(),
+        max_agents: preferences.max_agents.parse().ok().filter(|limit| *limit > 0),
         endpoints,
         search: (!preferences.web_search.is_empty())
             .then(|| key_of(&config::search_account(&preferences.web_search)))

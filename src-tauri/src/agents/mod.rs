@@ -7,6 +7,7 @@ pub mod environment;
 pub mod git;
 pub mod setup;
 pub mod shell_env;
+mod queue;
 pub mod stream;
 mod sync;
 pub mod team;
@@ -79,6 +80,8 @@ pub struct Project {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
+    /// Waiting to start: for the task it follows to be merged, or for room to work.
+    Queued,
     /// Creating the worktree and copying dependencies.
     Preparing,
     /// A turn is in progress.
@@ -119,6 +122,9 @@ pub struct Agent {
     /// Finished a turn its parent hasn't heard about yet.
     #[serde(default)]
     pub unreported: bool,
+    /// The agent whose merge it waits for before it starts.
+    #[serde(default)]
+    pub after: Option<String>,
     pub project_id: String,
     pub title: String,
     pub branch: String,
@@ -193,6 +199,8 @@ pub struct Picks {
     pub base_branch: Option<String>,
     /// Lead a team: split the task among worker agents.
     pub lead: bool,
+    /// Start only once this agent is merged.
+    pub after: Option<String>,
 }
 
 /// The branches a new agent can start from.
@@ -285,6 +293,8 @@ pub struct AgentOptions {
     pub effort: Option<String>,
     /// The user's own instructions, added to the system prompt.
     pub instructions: String,
+    /// How many agents may work at once; more wait in the queue. None is no limit.
+    pub max_agents: Option<usize>,
     /// How the engine reaches each provider agents can use, by provider id. Claude Code isn't here.
     pub endpoints: HashMap<String, Endpoint>,
     /// The web search service engine agents use, if one is set up with its key.
@@ -293,7 +303,7 @@ pub struct AgentOptions {
 
 impl Default for AgentOptions {
     fn default() -> Self {
-        Self { model: None, provider: None, permission_mode: "auto".into(), effort: None, instructions: String::new(), endpoints: HashMap::new(), search: None }
+        Self { model: None, provider: None, permission_mode: "auto".into(), effort: None, instructions: String::new(), max_agents: None, endpoints: HashMap::new(), search: None }
     }
 }
 
@@ -379,7 +389,7 @@ impl AgentManager {
                         is_error: false,
                     });
                 }
-                AgentStatus::Idle | AgentStatus::Failed => {}
+                AgentStatus::Idle | AgentStatus::Failed | AgentStatus::Queued => {}
             }
             agents.insert(saved.agent.id.clone(), saved);
         }
@@ -415,6 +425,8 @@ impl AgentManager {
     /// Used from the next time an agent's process starts; a running process keeps its settings.
     pub fn set_options(&self, options: AgentOptions) {
         *self.options.lock().unwrap() = options;
+        // A higher limit makes room for waiting tasks.
+        self.start_queued();
     }
 
     /// The Claude plan's usage, as last reported. None until an agent has run on Claude Code's sign-in.
@@ -568,7 +580,13 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _ } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after } = picks;
+        if let Some(after) = &after {
+            let first = self.agent(after).map_err(|_| "The task it should follow no longer exists.".to_string())?;
+            if first.project_id != project_id || first.role == Role::Reviewer {
+                return Err("It can only follow another task of the same project.".into());
+            }
+        }
         check_effort(effort.as_deref())?;
         check_permission_mode(permission_mode.as_deref())?;
         let prompt = prompt.trim();
@@ -589,6 +607,7 @@ impl AgentManager {
         };
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title));
+        let starts_now = after.is_none() && self.has_room();
         let now = Local::now();
 
         let agent = Agent {
@@ -597,6 +616,7 @@ impl AgentManager {
             role,
             reports,
             unreported: false,
+            after,
             project_id: project.id.clone(),
             title,
             branch,
@@ -604,7 +624,7 @@ impl AgentManager {
             base_branch,
             base_commit: String::new(),
             session_id: None,
-            status: AgentStatus::Preparing,
+            status: if starts_now { AgentStatus::Preparing } else { AgentStatus::Queued },
             error: None,
             cost_usd: 0.0,
             tokens: Tokens::default(),
@@ -628,9 +648,16 @@ impl AgentManager {
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(id.clone(), saved);
         self.host.emit("agent-changed", json!(created));
+        if starts_now {
+            self.launch(&id, project, prompt.to_string());
+        }
+        Ok(created)
+    }
 
+    /// Set the agent up and start it on its task, in the background.
+    fn launch(self: &Arc<Self>, id: &str, project: Project, prompt: String) {
+        let id = id.to_string();
         let manager = self.clone();
-        let prompt = prompt.to_string();
         tauri::async_runtime::spawn(async move {
             // A model names the task while setup waits a moment for it. A name that comes in
             // time names the branch too; a later one only renames the task.
@@ -659,8 +686,6 @@ impl AgentManager {
             manager.emit_agent(&id);
             manager.write(&id, Input::User(prompt));
         });
-
-        Ok(created)
     }
 
     /// Send a follow-up. A stopped agent (after a restart, or a crash) is resumed first.
@@ -672,6 +697,9 @@ impl AgentManager {
         let status = self.with_agent(id, |saved| saved.agent.status)?;
         if status == AgentStatus::Preparing {
             return Err("The agent is still being set up. Try again in a moment.".into());
+        }
+        if status == AgentStatus::Queued {
+            return Err("This task hasn't started yet. Start it now, or wait for its turn.".into());
         }
         // Between turns, a run started before a change to its model, effort or permission mode makes way for one with it.
         let stale = self.running.lock().unwrap().get(id).is_some_and(|process| process.stale);
@@ -805,6 +833,10 @@ impl AgentManager {
             change(&mut saved.agent);
             saved.agent.status
         })?;
+        if status == AgentStatus::Queued {
+            self.emit_agent(id);
+            return Ok(());
+        }
         if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
             self.kill(id);
         } else if let Some(process) = self.running.lock().unwrap().get_mut(id) {
@@ -878,6 +910,7 @@ impl AgentManager {
         match outcome {
             Ok(summary) => {
                 self.release(id).await;
+                self.followers_go(id);
                 self.forget(id);
                 self.refresh_project(&project.id);
                 Ok(summary)
@@ -910,6 +943,7 @@ impl AgentManager {
             tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &agent.worktree, &agent.branch)).await.map_err(|e| e.to_string())??;
         }
         self.release(id).await;
+        self.followers_held(id);
         self.forget(id);
         Ok(())
     }
@@ -1096,6 +1130,7 @@ impl AgentManager {
     fn finishable(&self, id: &str) -> Result<(Agent, Project), String> {
         let agent = self.with_agent(id, |saved| saved.agent.clone())?;
         match agent.status {
+            AgentStatus::Queued => Err("This task hasn't started yet.".into()),
             AgentStatus::Preparing => Err("The agent is still being set up.".into()),
             AgentStatus::Working | AgentStatus::NeedsYou => Err("The agent is still working. Wait for it to finish, or stop it first.".into()),
             _ if agent.base_commit.is_empty() => Err("This agent has no worktree to merge.".into()),
@@ -1511,6 +1546,7 @@ impl AgentManager {
             if matches!(event, Event::TurnEnded { .. }) {
                 self.report_after_turn(id);
                 self.refresh_standing(id);
+                self.start_queued();
             }
         }
     }
@@ -1555,6 +1591,7 @@ impl AgentManager {
                 self.host.notify(&title, "The agent failed.");
             }
             self.report_after_turn(id);
+            self.start_queued();
         }
     }
 
@@ -1607,6 +1644,7 @@ impl AgentManager {
 
     fn forget(&self, id: &str) {
         self.agents.lock().unwrap().remove(id);
+        self.start_queued();
         let _ = std::fs::remove_file(self.agent_file(id));
         let _ = std::fs::remove_file(self.history_file(id));
         self.host.emit("agent-removed", json!({ "id": id }));

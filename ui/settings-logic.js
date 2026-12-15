@@ -31,6 +31,14 @@
         { value: 'max', label: 'Max', help: 'As much thinking as the model allows. Slowest, and uses the most of your limits.' },
     ];
 
+    const maxAgents = [{ value: '', label: 'No limit' }, ...['1', '2', '3', '4', '5', '6', '8', '10'].map((value) => ({ value, label: value }))];
+
+    function maxAgentsHelp(value) {
+        return value
+            ? `At most ${value} ${value === '1' ? 'agent works' : 'agents work'} at a time. New tasks wait in the queue and start, oldest first, when one finishes.`
+            : 'Every task starts right away. Set a limit to queue tasks instead, so they start when one finishes.';
+    }
+
     /** The web search menu: off, then each service. */
     function webSearchOptions(services) {
         return [{ value: '', label: 'Off' }, ...services.map((service) => ({ value: service.id, label: service.name }))];
@@ -303,6 +311,8 @@
         usageMeters,
         CLAUDE_CODE,
         permissionModes,
+        maxAgents,
+        maxAgentsHelp,
         badgeText,
         smtpStatus,
         soundLabel,

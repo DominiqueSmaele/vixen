@@ -830,7 +830,7 @@ fn last_start(log: &str) -> String {
 #[tokio::test]
 async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
     let fixture = Fixture::new("switch");
-    let picks = Picks { choice: claude_code("sonnet"), effort: None, permission_mode: Some("default".into()), base_branch: None, lead: false };
+    let picks = Picks { choice: claude_code("sonnet"), effort: None, permission_mode: Some("default".into()), base_branch: None, lead: false, after: None };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
 
     let id = fixture.manager.create_picked(&fixture.project.id, "Tidy up", picks).unwrap().agent.id;
@@ -1259,6 +1259,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 role: Role::Solo,
                 reports: false,
                 unreported: false,
+                after: None,
                 id: id.into(),
                 project_id: "p".into(),
                 title: id.into(),
@@ -1577,4 +1578,52 @@ async fn agents_see_what_others_change_and_catch_up_with_their_base_branch() {
     assert_eq!(std::fs::read_to_string(c_tree.join("made.txt")).unwrap(), "mine\n");
     assert_eq!(git::run(&c_tree, &["rev-parse", "HEAD"]).unwrap(), c_head);
     assert_eq!(fixture.agent(&c).agent.behind, 1);
+}
+
+#[tokio::test]
+async fn tasks_wait_for_room_when_the_user_limits_how_many_agents_work() {
+    let fixture = Fixture::new("queue-limit");
+    fixture.manager.set_options(AgentOptions { max_agents: Some(1), ..AgentOptions::default() });
+    let a = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    fixture.wait_for(&a, AgentStatus::NeedsYou).await;
+    let b = fixture.manager.create(&fixture.project.id, "Second task").unwrap().agent;
+    assert_eq!(b.status, AgentStatus::Queued);
+    assert!(fixture.manager.send(&b.id, "hello?").unwrap_err().contains("hasn't started"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fixture.agent(&b.id).agent.status, AgentStatus::Queued, "still no room");
+
+    // A finishes, which makes room.
+    fixture.manager.answer_permission(&a, "req-1", true).unwrap();
+    fixture.wait_for(&a, AgentStatus::Idle).await;
+    let started = fixture.wait_for(&b.id, AgentStatus::Idle).await;
+    assert!(!started.agent.base_commit.is_empty());
+    assert!(entry_texts(&fixture.manager.transcript(&b.id).unwrap()).contains("Got it"));
+}
+
+#[tokio::test]
+async fn a_task_can_follow_another_and_starts_once_it_is_merged() {
+    let fixture = Fixture::new("queue-after");
+    let first = fixture.manager.create(&fixture.project.id, "please-write it").unwrap().agent.id;
+    fixture.wait_for(&first, AgentStatus::Idle).await;
+    let then = fixture.manager.create_picked(&fixture.project.id, "Build on it", Picks { after: Some(first.clone()), ..Picks::default() }).unwrap().agent;
+    assert_eq!((then.status, then.after.as_deref()), (AgentStatus::Queued, Some(first.as_str())));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fixture.agent(&then.id).agent.status, AgentStatus::Queued);
+
+    fixture.manager.merge(&first, "Add made.txt").await.unwrap();
+    let started = fixture.wait_for(&then.id, AgentStatus::Idle).await;
+    assert!(started.agent.worktree.join("made.txt").exists(), "it starts from main with the first task in it");
+    assert!(entry_texts(&fixture.manager.transcript(&then.id).unwrap()).contains("was merged, so this task can start"));
+
+    // Its task discarded instead: it waits for the user.
+    let other = fixture.manager.create(&fixture.project.id, "Something").unwrap().agent.id;
+    fixture.wait_for(&other, AgentStatus::Idle).await;
+    let held = fixture.manager.create_picked(&fixture.project.id, "After something", Picks { after: Some(other.clone()), ..Picks::default() }).unwrap().agent.id;
+    fixture.manager.discard(&other).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fixture.agent(&held).agent.status, AgentStatus::Queued);
+    assert!(entry_texts(&fixture.manager.transcript(&held).unwrap()).contains("was discarded"));
+    fixture.manager.start_now(&held).unwrap();
+    fixture.wait_for(&held, AgentStatus::Idle).await;
+    assert!(fixture.manager.create_picked(&fixture.project.id, "x", Picks { after: Some("nope".into()), ..Picks::default() }).is_err());
 }

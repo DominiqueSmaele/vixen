@@ -292,8 +292,15 @@ fn create_agent(
     permission_mode: Option<String>,
     base_branch: Option<String>,
     lead: Option<bool>,
+    after: Option<String>,
 ) -> Result<AgentView, String> {
-    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false) })
+    let after = after.filter(|id| !id.is_empty());
+    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after })
+}
+
+#[tauri::command]
+fn start_agent_now(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.start_now(&id)
 }
 
 #[tauri::command]
@@ -938,6 +945,7 @@ fn main() {
             save_project_settings,
             agent_dev_server,
             review_agent,
+            start_agent_now,
             update_agent_from_base,
             send_review,
             preview_agent,

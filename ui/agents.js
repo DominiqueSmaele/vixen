@@ -33,6 +33,8 @@ const agentState = {
     permissionChoice: null,
     /** The next new agent leads a team. */
     leadChoice: false,
+    /** The task the next new agent follows: it starts once that one is merged. */
+    afterChoice: null,
     /** The composer menu that is open: 'model', 'effort', 'permission' or null. */
     openMenu: null,
     /** Branches a new agent can start from, per project, and the one picked (null: the checked-out one). */
@@ -74,6 +76,7 @@ const agentIcons = {
     team: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.4"/><path d="M3.5 19c.6-3 2.8-5 5.5-5s4.9 2 5.5 5M15 14.2c2.6-.4 4.8 1.3 5.5 4.3"/></svg>',
     review: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5M8.5 11l1.8 1.8 3.4-3.6"/></svg>',
     corner: '<svg viewBox="0 0 24 24"><path d="M7 4v8a4 4 0 0 0 4 4h7m-3-3 3 3-3 3"/></svg>',
+    clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     coin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M14.5 9.5c-.5-1-1.4-1.5-2.5-1.5-1.5 0-2.5.8-2.5 2s1 1.6 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1.1 0-2-.5-2.5-1.5M12 6.5V8M12 16v1.5"/></svg>',
     tools: {
         Bash: '<svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 16h7"/></svg>',
@@ -123,6 +126,7 @@ function cardStatus(agent) {
     if (agent.status === 'needs_you') return `<span class="card-status attention">${agentIcons.alert} Needs you</span>`;
     if (agent.status === 'failed') return `<span class="card-status error">${agentIcons.alert} Failed</span>`;
     if (agent.status === 'preparing') return '<span class="card-status busy"><span class="spinner"></span> Setting up</span>';
+    if (agent.status === 'queued') return `<span class="card-status">${agentIcons.clock} ${agent.after ? 'Waiting' : 'Queued'}</span>`;
     if (agent.status === 'working') return '<span class="card-status busy"><span class="spinner"></span> Working</span>';
     if (agent.unseen) return `<span class="card-status ready">${agentIcons.checkCircle} Done</span>`;
     return `<span class="card-status">${escapeHtml(relativeTime(agent.updated_at))}</span>`;
@@ -202,6 +206,7 @@ function renderTaskList() {
     list.innerHTML =
         section('attention', 'Needs you', sections.attention) +
         section('working', 'Working', sections.working) +
+        section('queued', 'Queued', sections.queued) +
         section('ready', 'Ready for review', sections.ready) +
         section('settled', 'Settled', sections.settled, true);
 }
@@ -291,6 +296,15 @@ function statusLineHtml(agent) {
     switch (agent.status) {
         case 'preparing':
             return '<div class="status-line"><span class="spinner"></span> Setting up the worktree…</div>';
+        case 'queued': {
+            const first = agent.after ? agentState.agents.find((candidate) => candidate.id === agent.after) : null;
+            const why = agent.after
+                ? first
+                    ? `Starts once “${escapeHtml(first.title)}” is merged`
+                    : 'The task it waited for was discarded'
+                : 'Starts when another agent finishes: you limit how many work at once';
+            return `<div class="status-line">${agentIcons.clock} ${why}<button class="link-button" data-action="start-now">Start now</button></div>`;
+        }
         case 'working':
             return `<div class="status-line"><span class="spinner"></span> Working${tools ? ` · ${tools} tool ${tools === 1 ? 'call' : 'calls'}` : ''}<button class="link-button" data-action="stop">Stop</button></div>`;
         case 'needs_you':
@@ -667,6 +681,23 @@ function basePickerHtml(project) {
     });
 }
 
+function afterPickerHtml(project) {
+    const open = Agents.followable(agentState.agents, project?.id);
+    if (!open.length) return '';
+    const value = open.some((agent) => agent.id === agentState.afterChoice) ? agentState.afterChoice : '';
+    const chosen = open.find((agent) => agent.id === value);
+    return choiceMenuHtml({
+        toggle: 'agent-after-menu',
+        option: 'agent-after',
+        value,
+        label: chosen ? `After ${chosen.title}` : 'Start now',
+        groups: [{ label: 'When', options: [{ value: '', label: 'Start now' }, ...open.map((agent) => ({ value: agent.id, label: `After “${agent.title}” is merged` }))] }],
+        open: agentState.openMenu === 'after',
+        className: 'model-picker base-picker',
+        align: 'left',
+    });
+}
+
 /** Fetch the project's branches; the list changes as you work, so it's fetched each time. */
 async function loadBranches(projectId) {
     if (!projectId) return;
@@ -685,6 +716,7 @@ function renderPickers() {
     const agent = selectedAgent();
     const slots = [
         ['#base-slot', () => basePickerHtml(newTaskProject())],
+        ['#after-slot', () => afterPickerHtml(newTaskProject())],
         ['#permission-slot', permissionPickerHtml],
         ['#effort-slot', effortPickerHtml],
         ['#model-slot', modelPickerHtml],
@@ -744,6 +776,7 @@ function renderNewTask(main) {
                     <div class="composer-options">
                         <span id="base-slot">${basePickerHtml(project)}</span>
                         <span id="permission-slot">${permissionPickerHtml(null)}</span>
+                        <span id="after-slot">${afterPickerHtml(project)}</span>
                         <button type="button" class="picker-button lead-toggle ${agentState.leadChoice ? 'on' : ''}" data-action="toggle-lead" aria-pressed="${agentState.leadChoice}" title="Lead a team: the agent splits the task among worker agents, each in its own worktree, and merges their work">${agentIcons.team}<span>Lead</span></button>
                     </div>
                     <div class="composer-actions">
@@ -1000,7 +1033,10 @@ async function selectAgent(id) {
 
 function showNewTask(projectId) {
     agentState.selectedAgentId = null;
-    if (projectId && projectId !== agentState.newTaskProjectId) agentState.baseChoice = null;
+    if (projectId && projectId !== agentState.newTaskProjectId) {
+        agentState.baseChoice = null;
+        agentState.afterChoice = null;
+    }
     if (projectId) agentState.newTaskProjectId = projectId;
     renderTaskList();
     renderAgentMain();
@@ -1050,8 +1086,9 @@ async function startAgent(projectId, prompt) {
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
     const baseBranch = agentState.baseChoice;
-    const created = await call('create_agent', { projectId, prompt, choice, effort, permissionMode, baseBranch, lead: agentState.leadChoice });
+    const created = await call('create_agent', { projectId, prompt, choice, effort, permissionMode, baseBranch, lead: agentState.leadChoice, after: agentState.afterChoice });
     agentState.baseChoice = null;
+    agentState.afterChoice = null;
     agentState.leadChoice = false;
     agentState.drafts[`new:${projectId}`] = '';
     agentState.modelChoice = null;
@@ -1210,6 +1247,9 @@ function handleAction(action, agent) {
         case 'project-settings':
             editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
             break;
+        case 'start-now':
+            if (agent) call('start_agent_now', { id: agent.id }).catch(() => {});
+            break;
         case 'update-from-base':
             if (agent) updateFromBase(agent);
             break;
@@ -1295,6 +1335,17 @@ function bindAgentEvents() {
             agentState.openMenu = null;
             const fallback = agentState.branches[newTaskProject()?.id]?.default;
             agentState.baseChoice = target.dataset.agentBase === fallback ? null : target.dataset.agentBase;
+            renderPickers();
+            $('#new-agent-input')?.focus();
+            return;
+        }
+        if (target.dataset.agentAfterMenu) {
+            toggleMenu('after');
+            return;
+        }
+        if (target.dataset.agentAfter !== undefined) {
+            agentState.openMenu = null;
+            agentState.afterChoice = target.dataset.agentAfter || null;
             renderPickers();
             $('#new-agent-input')?.focus();
             return;

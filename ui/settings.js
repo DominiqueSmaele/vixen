@@ -166,6 +166,7 @@ function agentsSectionHtml(view) {
         ) +
             rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts)) +
             rowHtml('Permissions', escapeHtml(Settings.permissionHelp(preferences.permission_mode)), segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes)) +
+            rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents)) +
             webSearchRowsHtml(view) +
             `<div class="settings-row settings-row-stack">
                  <div class="settings-text">

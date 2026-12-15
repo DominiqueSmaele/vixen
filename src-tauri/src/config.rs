@@ -73,6 +73,8 @@ impl Config {
 
 pub const APPEARANCES: &[&str] = &["system", "light", "dark"];
 pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default"];
+/// How many agents may work at once; empty is no limit.
+pub const MAX_AGENTS: &[&str] = &["", "1", "2", "3", "4", "5", "6", "8", "10"];
 /// Web search services for agents in Vixen's engine; empty is off.
 pub const WEB_SEARCH: &[&str] = &["", "brave", "tavily"];
 
@@ -125,6 +127,9 @@ pub struct Preferences {
     pub web_search: String,
     /// Added to every agent's system prompt.
     pub instructions: String,
+    /// How many agents may work at once; more wait in the queue. Empty is no limit. One of `MAX_AGENTS`.
+    #[serde(default)]
+    pub max_agents: String,
     pub editor: String,
     pub terminal: String,
     pub sound: String,
@@ -144,6 +149,7 @@ impl Default for Preferences {
             effort: String::new(),
             web_search: String::new(),
             instructions: String::new(),
+            max_agents: String::new(),
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             sound: "Glass".into(),
@@ -183,6 +189,7 @@ impl Preferences {
         check(&self.permission_mode, PERMISSION_MODES, "permission mode")?;
         check(&self.effort, EFFORTS, "effort")?;
         check(&self.web_search, WEB_SEARCH, "web search")?;
+        check(&self.max_agents, MAX_AGENTS, "number of agents")?;
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
         if !is_fun_sound(&self.sound) {
