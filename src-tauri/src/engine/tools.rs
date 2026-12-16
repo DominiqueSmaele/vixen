@@ -274,43 +274,223 @@ pub fn needs_worktree(name: &str, input: &Value) -> bool {
 /// Whether a command plainly only reads: each part a program that only shows things, with
 /// nothing written to a file, run inside it, or swapped in. Anything else counts as a change.
 pub fn only_looks(command: &str) -> bool {
-    const PROGRAMS: &[&str] =
-        &["ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "stat", "pwd", "echo", "which", "du", "cut", "diff", "basename", "dirname", "realpath", "find"];
-    const GIT: &[&str] = &["log", "show", "status", "diff", "ls-files", "rev-parse", "blame", "grep", "shortlog", "describe"];
-    // Writing to files, substituting commands, running others, or setting variables.
-    const NEVER: &[&str] = &[">", "$(", "`", "<(", "-ok", "-delete", "-fprint", "-fls", "--output", "--pre", "=", "\n", "\r"];
-    // Throwing output away is fine, and so is the end of find's -exec.
+    // Throwing output away is fine.
     let command =
-        ["2>/dev/null", "2> /dev/null", "&>/dev/null", ">/dev/null", "> /dev/null", "2>&1", "\\;"].iter().fold(command.to_string(), |command, quiet| command.replace(quiet, " "));
-    if command.trim().is_empty() || NEVER.iter().any(|sign| command.contains(sign)) || is_risky(&command) {
+        ["2>/dev/null", "2> /dev/null", "&>/dev/null", ">/dev/null", "> /dev/null", "2>&1"].iter().fold(command.to_string(), |command, quiet| command.replace(quiet, " "));
+    if command.trim().is_empty() || is_risky(&command) {
         return false;
     }
-    command.split(['|', ';', '&']).map(str::trim).filter(|part| !part.is_empty()).all(|part| {
-        let mut words = part.split_whitespace();
-        match words.next() {
-            Some("git") => {
-                // The first word that isn't an option, or the folder -C names, is the subcommand.
-                let mut sub = None;
-                while let Some(word) = words.next() {
-                    if word == "-C" {
-                        words.next();
-                    } else if !word.starts_with('-') {
-                        sub = Some(word);
-                        break;
-                    }
-                }
-                sub.is_some_and(|sub| GIT.contains(&sub))
-            }
-            // find may run another program on what it finds, if that one only reads too.
-            Some("find") => {
-                let words: Vec<&str> = words.collect();
-                let runs_readers = words.windows(2).all(|pair| !matches!(pair[0], "-exec" | "-execdir") || (pair[1] != "find" && PROGRAMS.contains(&pair[1])));
-                runs_readers && !matches!(words.last(), Some(&("-exec" | "-execdir")))
-            }
-            Some(program) => PROGRAMS.contains(&program),
-            None => false,
+    let Some(parts) = shell_parts(&command) else { return false };
+    let mut parts = parts.into_iter().peekable();
+    if parts.peek().is_none() {
+        return false;
+    }
+    parts.all(|mut words| {
+        // A for loop only names things; the commands it runs are checked like any other.
+        if matches!(words.first().map(String::as_str), Some("do" | "then" | "else")) {
+            words.remove(0);
+        }
+        match words.as_slice() {
+            [only] if matches!(only.as_str(), "done" | "fi") => true,
+            [keyword, name, word, ..] if keyword == "for" && word == "in" => !name.contains('='),
+            _ => only_reads(&words),
         }
     })
+}
+
+/// Programs that only show things, whatever they are given.
+const READERS: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "stat", "pwd", "echo", "printf", "which", "du", "cut", "diff", "basename", "dirname", "realpath", "tr",
+    "nl", "true", "cd",
+];
+
+/// Whether one simple command, split into words, only reads.
+fn only_reads(words: &[String]) -> bool {
+    const GIT: &[&str] = &["log", "show", "status", "diff", "ls-files", "rev-parse", "blame", "grep", "shortlog", "describe"];
+    let Some((program, args)) = words.split_first() else { return false };
+    // Setting a variable, or an option that writes a file or runs a program.
+    let writes = |word: &String| {
+        ["--output", "--pre"].iter().any(|option| word == option || word.starts_with(&format!("{option}=")))
+            || matches!(word.as_str(), "-ok" | "-okdir" | "-delete" | "-fls")
+            || word.starts_with("-fprint")
+    };
+    if program.contains('=') || args.iter().any(writes) {
+        return false;
+    }
+    let options = |word: &&String| word.starts_with('-');
+    match program.as_str() {
+        "git" => {
+            // The first word that isn't an option, or the folder -C names, is the subcommand.
+            let mut args = args.iter();
+            while let Some(word) = args.next() {
+                match word.as_str() {
+                    "-C" => _ = args.next(),
+                    // -c sets configuration, which can name a program to run.
+                    "-c" => return false,
+                    word if word.starts_with('-') => {}
+                    sub => return GIT.contains(&sub),
+                }
+            }
+            false
+        }
+        // find may run another program on what it finds, if that one only reads too.
+        "find" => {
+            let runs_readers = args.windows(2).all(|pair| !matches!(pair[0].as_str(), "-exec" | "-execdir") || (pair[1] != "cd" && READERS.contains(&pair[1].as_str())));
+            runs_readers && !matches!(args.last().map(String::as_str), Some("-exec" | "-execdir"))
+        }
+        // xargs runs a program on what it reads, which must only read too.
+        "xargs" => {
+            let mut args = args.iter();
+            while let Some(word) = args.next() {
+                match word.as_str() {
+                    "-n" | "-I" | "-L" | "-P" | "-d" | "-s" | "-E" => _ = args.next(),
+                    word if word.starts_with('-') => {}
+                    reader => return reader != "cd" && READERS.contains(&reader),
+                }
+            }
+            false
+        }
+        "sort" => !args.iter().any(|word| word.starts_with("-o") || (word.starts_with('-') && !word.starts_with("--") && word.contains('o'))),
+        // A second file is one uniq writes to.
+        "uniq" => args.iter().filter(|word| !options(word)).count() <= 1,
+        "sed" => sed_only_prints(args),
+        "tree" => !args.iter().any(|word| word == "-o"),
+        program => READERS.contains(&program),
+    }
+}
+
+/// Whether sed's arguments only print: no editing in place, no script file, and scripts
+/// that print, delete from the output, quit or substitute, never write or run anything.
+fn sed_only_prints(args: &[String]) -> bool {
+    let mut scripts = Vec::new();
+    let mut args = args.iter();
+    while let Some(word) = args.next() {
+        match word.as_str() {
+            "-e" | "--expression" => scripts.extend(args.next()),
+            "-n" | "-E" | "-r" | "-s" | "-u" | "-z" | "--quiet" | "--silent" | "--regexp-extended" => {}
+            word if word.starts_with('-') => return false,
+            // Without -e, the first word is the script and the rest are files.
+            _ if scripts.is_empty() => scripts.push(word),
+            _ => {}
+        }
+    }
+    !scripts.is_empty() && scripts.iter().all(|script| sed_script_only_prints(script))
+}
+
+fn sed_script_only_prints(script: &str) -> bool {
+    let chars: Vec<char> = script.chars().collect();
+    let mut at = 0;
+    // A /regex/ or the delimited parts of s: true if it ends where expected.
+    let skip_delimited = |at: &mut usize, delimiter: char| -> bool {
+        while *at < chars.len() {
+            match chars[*at] {
+                '\\' => *at += 2,
+                c if c == delimiter => {
+                    *at += 1;
+                    return true;
+                }
+                _ => *at += 1,
+            }
+        }
+        false
+    };
+    while at < chars.len() {
+        let c = chars[at];
+        match c {
+            // Addresses, separators, and commands that print, delete from the output or quit.
+            ' ' | ';' | '\n' | ',' | '!' | '$' | '{' | '}' | '0'..='9' | '~' | '+' | 'p' | 'P' | 'd' | 'D' | 'q' | 'Q' | 'n' | 'N' | '=' | 'l' | 'g' | 'G' | 'h' | 'H' | 'x' => {
+                at += 1;
+            }
+            '/' => {
+                at += 1;
+                if !skip_delimited(&mut at, '/') {
+                    return false;
+                }
+            }
+            's' | 'y' => {
+                let Some(&delimiter) = chars.get(at + 1) else { return false };
+                if delimiter == '\\' || delimiter == '\n' {
+                    return false;
+                }
+                at += 2;
+                if !skip_delimited(&mut at, delimiter) || !skip_delimited(&mut at, delimiter) {
+                    return false;
+                }
+                // Flags that only change what matches, never w (write) or e (run).
+                while at < chars.len() && matches!(chars[at], 'g' | 'p' | 'i' | 'I' | 'm' | 'M' | '0'..='9') {
+                    at += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// A command line split into simple commands and their words, the way the shell would:
+/// quotes kept together, and |, ;, & and new lines between commands. None if something is
+/// written to a file, a command is swapped in, or a quote is left open.
+fn shell_parts(command: &str) -> Option<Vec<Vec<String>>> {
+    let mut parts = vec![Vec::new()];
+    let mut word: Option<String> = None;
+    let mut chars = command.chars().peekable();
+    let end_word = |parts: &mut Vec<Vec<String>>, word: &mut Option<String>| {
+        if let Some(done) = word.take()
+            && let Some(part) = parts.last_mut()
+        {
+            part.push(done);
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                let text = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        inner => text.push(inner),
+                    }
+                }
+            }
+            '"' => {
+                let text = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '`' => return None,
+                        '$' if chars.peek() == Some(&'(') => return None,
+                        // In double quotes a backslash only escapes these; elsewhere it stays.
+                        '\\' => match chars.next()? {
+                            escaped @ ('$' | '`' | '"' | '\\') => text.push(escaped),
+                            '\n' => {}
+                            other => {
+                                text.push('\\');
+                                text.push(other);
+                            }
+                        },
+                        inner => text.push(inner),
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                Some('\n') | None => {}
+                Some(escaped) => word.get_or_insert_with(String::new).push(escaped),
+            },
+            '>' | '`' => return None,
+            '$' | '<' if chars.peek() == Some(&'(') => return None,
+            '|' | ';' | '&' | '\n' => {
+                end_word(&mut parts, &mut word);
+                if parts.last().is_some_and(|part| !part.is_empty()) {
+                    parts.push(Vec::new());
+                }
+            }
+            c if c.is_whitespace() => end_word(&mut parts, &mut word),
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    end_word(&mut parts, &mut word);
+    parts.retain(|part| !part.is_empty());
+    Some(parts)
 }
 
 /// Commands that delete, rewrite history, reach out or escalate: auto mode asks first.
@@ -1117,6 +1297,17 @@ mod tests {
             "rg -n shout src | wc -l",
             r"find /work/shop -name greet.py -not -path '*/.git/*' -exec cat {} \;",
             "find . -name '*.py' -exec grep -n def {} +",
+            // What an agent asked for ideas actually ran first.
+            "cd /work/shop && ls -la && cat README* 2>/dev/null | head -80 && git log --oneline | head -30",
+            "cat FEATURE_IDEAS.md; echo ----; git log --oneline | wc -l; git log --oneline | sed -n '30,120p'",
+            r"find app -name '*.php' | sed 's|/[^/]*$||' | sort | uniq -c | sort -rn | head -40",
+            r#"ls app/Enums | tr '\n' ' ' ; echo; sed -n '150,400p' routes/web.php | grep -E "livewire|get\(|post\(""#,
+            r#"for w in invoice "follow.?up" webhook; do printf "%-40s %s\n" "$w" "$w"; done"#,
+            "grep -rliE \"ical|caldav\" app | head -5",
+            "git log --format=%h -3",
+            "sed -n '/^## /,/^---/p' notes.md",
+            "grep -rl TODO src | xargs wc -l",
+            "sed -e 1d -e '$d' data.csv",
         ] {
             assert!(only_looks(looking), "{looking}");
         }
@@ -1142,6 +1333,23 @@ mod tests {
             "ls\nrm -rf src",
             "sort -o out.txt in.txt",
             "rg --pre ./run.sh x",
+            "sort -rno out.txt in.txt",
+            "uniq in.txt out.txt",
+            "sed -i '' 's/a/b/' file",
+            "sed 's/a/b/w out.txt' file",
+            "sed 's/a/date/e' file",
+            "sed -n '1,5w out.txt' file",
+            "sed -f script.sed file",
+            "grep -l x | xargs rm",
+            "grep -l x | xargs -n 1 sh -c 'rm $0'",
+            "echo \"$(touch x)\"",
+            "cat <(make)",
+            "echo 'open",
+            "cd build && make",
+            "for f in *; do rm $f; done",
+            "git -c core.pager=less log",
+            "git branch new",
+            "tree -o out.txt",
         ] {
             assert!(!only_looks(changing), "{changing}");
         }
