@@ -18,6 +18,9 @@ pub struct Config {
     pub smtp_port: u16,
     #[serde(default)]
     pub services: HashMap<String, ServiceConfig>,
+    /// Older service versions run beside the usual ones, as `mysql@8.0`.
+    #[serde(default)]
+    pub service_versions: Vec<String>,
     #[serde(default)]
     pub preferences: Preferences,
     /// AI providers added on the Settings page. Their keys are in the Keychain.
@@ -78,6 +81,7 @@ impl Config {
         let mut config = std::fs::read_to_string(path).ok().and_then(|json| serde_json::from_str::<Config>(&json).ok()).unwrap_or(Config {
             smtp_port: DEFAULT_SMTP_PORT,
             services: HashMap::new(),
+            service_versions: Vec::new(),
             preferences: Preferences::default(),
             providers: vec![Provider::claude_code()],
             templates: Vec::new(),
@@ -309,6 +313,7 @@ mod tests {
         assert_eq!(config.smtp_port, 2626);
         assert_eq!(config.preferences, Preferences::default());
         assert!(!config.relay.is_set_up(), "no outgoing server until one is set up");
+        assert!(config.service_versions.is_empty(), "only the usual versions until others are added");
     }
 
     #[test]

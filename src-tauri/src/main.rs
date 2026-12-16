@@ -239,6 +239,17 @@ async fn create_database(manager: State<'_, Arc<ServiceManager>>, id: String, na
     manager.create_database(&id, &name).await
 }
 
+/// Run another version of a service beside the usual one, such as `mysql@8.0`.
+#[tauri::command]
+fn add_service_version(manager: State<Arc<ServiceManager>>, id: String) -> Result<Vec<ServiceView>, String> {
+    manager.add_version(&id)
+}
+
+#[tauri::command]
+fn remove_service_version(manager: State<Arc<ServiceManager>>, id: String, delete_data: bool) -> Result<Vec<ServiceView>, String> {
+    manager.remove_version(&id, delete_data)
+}
+
 #[tauri::command]
 async fn list_databases(manager: State<'_, Arc<ServiceManager>>, id: String) -> Result<Vec<services::databases::DatabaseView>, String> {
     manager.databases(&id).await
@@ -309,8 +320,8 @@ impl agents::Host for TauriHost {
             let id = manager
                 .id_on_port(database.port)
                 .ok_or_else(|| format!("No Vixen service listens on port {}. Run the database in Vixen's Services to give agents their own.", database.port))?;
-            manager.ensure_running(id).await?;
-            manager.create_database(id, &database.name).await.map(|_| ())
+            manager.ensure_running(&id).await?;
+            manager.create_database(&id, &database.name).await.map(|_| ())
         })
     }
 
@@ -319,7 +330,7 @@ impl agents::Host for TauriHost {
         let database = database.clone();
         Box::pin(async move {
             let id = manager.id_on_port(database.port).ok_or("No Vixen service listens on that port.")?;
-            manager.drop_database(id, &database.name).await
+            manager.drop_database(&id, &database.name).await
         })
     }
 }
@@ -1132,6 +1143,8 @@ fn main() {
             set_service_autostart,
             create_database,
             list_databases,
+            add_service_version,
+            remove_service_version,
             take_snapshot,
             restore_snapshot,
             delete_snapshot,

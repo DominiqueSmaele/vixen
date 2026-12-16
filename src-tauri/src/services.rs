@@ -1,5 +1,6 @@
 //! Runs Homebrew-installed database and cache servers as child processes,
-//! each with its own data folder and port.
+//! each with its own data folder and port. A service can run in more than one version at
+//! once: MySQL 8.0 next to the latest MySQL, each on its own port with its own data.
 
 pub mod databases;
 
@@ -19,6 +20,7 @@ const MAX_LOG_LINES: usize = 1000;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(Debug)]
 pub struct ServiceDef {
     pub id: &'static str,
     pub name: &'static str,
@@ -29,13 +31,24 @@ pub struct ServiceDef {
     pub install: &'static str,
     pub binary: &'static str,
     pub default_port: u16,
+    /// Older versions Homebrew has as `formula@version`, which can run beside this one.
+    pub versions: &'static [&'static str],
 }
 
 /// The API key Vixen gives Typesense; it only listens on this Mac.
 pub const TYPESENSE_KEY: &str = "vixen";
 
 pub const SERVICES: &[ServiceDef] = &[
-    ServiceDef { id: "redis", name: "Redis", description: "Cache, sessions and queues", formula: "redis", install: "redis", binary: "redis-server", default_port: 6379 },
+    ServiceDef {
+        id: "redis",
+        name: "Redis",
+        description: "Cache, sessions and queues",
+        formula: "redis",
+        install: "redis",
+        binary: "redis-server",
+        default_port: 6379,
+        versions: &[],
+    },
     ServiceDef {
         id: "mysql",
         name: "MySQL",
@@ -44,6 +57,7 @@ pub const SERVICES: &[ServiceDef] = &[
         install: "mysql",
         binary: "mysqld",
         default_port: 3306,
+        versions: &["8.4", "8.0"],
     },
     ServiceDef {
         id: "postgres",
@@ -53,6 +67,7 @@ pub const SERVICES: &[ServiceDef] = &[
         install: "postgresql@18",
         binary: "postgres",
         default_port: 5432,
+        versions: &["17", "16", "15"],
     },
     ServiceDef {
         id: "meilisearch",
@@ -62,6 +77,7 @@ pub const SERVICES: &[ServiceDef] = &[
         install: "meilisearch",
         binary: "meilisearch",
         default_port: 7700,
+        versions: &[],
     },
     ServiceDef {
         id: "typesense",
@@ -71,6 +87,7 @@ pub const SERVICES: &[ServiceDef] = &[
         install: "typesense/tap/typesense-server@30.2",
         binary: "typesense-server",
         default_port: 8108,
+        versions: &["29.0", "28.0"],
     },
     ServiceDef {
         id: "mongodb",
@@ -80,9 +97,64 @@ pub const SERVICES: &[ServiceDef] = &[
         install: "mongodb/brew/mongodb-community",
         binary: "mongod",
         default_port: 27017,
+        versions: &["8.0", "7.0"],
     },
-    ServiceDef { id: "memcached", name: "Memcached", description: "Cache", formula: "memcached", install: "memcached", binary: "memcached", default_port: 11211 },
+    ServiceDef { id: "memcached", name: "Memcached", description: "Cache", formula: "memcached", install: "memcached", binary: "memcached", default_port: 11211, versions: &[] },
 ];
+
+/// One server Vixen can run: a service at its usual version, with the id `mysql`, or another
+/// version added beside it, with the id `mysql@8.0`.
+#[derive(Debug, Clone)]
+pub struct Instance {
+    pub id: String,
+    pub def: &'static ServiceDef,
+    pub version: Option<&'static str>,
+}
+
+impl Instance {
+    pub fn parse(id: &str) -> Result<Self, String> {
+        let (kind, version) = id.split_once('@').map_or((id, None), |(kind, version)| (kind, Some(version)));
+        let def = SERVICES.iter().find(|def| def.id == kind).ok_or_else(|| format!("Unknown service “{id}”"))?;
+        let version = match version {
+            None => None,
+            Some(version) => Some(*def.versions.iter().find(|offered| **offered == version).ok_or_else(|| format!("Vixen doesn't offer {} {version}.", def.name))?),
+        };
+        Ok(Self { id: id.to_string(), def, version })
+    }
+
+    fn of(def: &'static ServiceDef) -> Self {
+        Self { id: def.id.to_string(), def, version: None }
+    }
+
+    /// What kind of server it is, whatever its version: `mysql`.
+    pub fn kind(&self) -> &'static str {
+        self.def.id
+    }
+
+    pub fn name(&self) -> String {
+        self.version.map_or_else(|| self.def.name.to_string(), |version| format!("{} {version}", self.def.name))
+    }
+
+    pub fn formula(&self) -> String {
+        match self.version {
+            None => self.def.formula.to_string(),
+            Some(version) => format!("{}@{version}", self.def.formula.split('@').next().unwrap_or(self.def.formula)),
+        }
+    }
+
+    pub fn install(&self) -> String {
+        match self.def.install.rsplit_once('/') {
+            Some((tap, _)) => format!("{tap}/{}", self.formula()),
+            None => self.formula(),
+        }
+    }
+
+    /// The port it starts on: older versions take the ports just above the usual one.
+    pub fn default_port(&self) -> u16 {
+        let offset = self.version.and_then(|version| self.def.versions.iter().position(|offered| *offered == version)).and_then(|index| u16::try_from(index + 1).ok());
+        self.def.default_port.saturating_add(offset.unwrap_or(0))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
 #[serde(tag = "state", content = "message", rename_all = "snake_case")]
@@ -99,12 +171,15 @@ pub enum Status {
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct ServiceView {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub description: &'static str,
-    pub formula: &'static str,
+    /// `mysql`, or `mysql@8.0` for a version added beside it, which can be removed again.
+    pub id: String,
+    /// What kind of server it is, whatever its version: `mysql`.
+    pub kind: String,
+    pub name: String,
+    pub description: String,
+    pub formula: String,
     /// What `brew install` is given, tap included.
-    pub install: &'static str,
+    pub install: String,
     pub port: u16,
     pub autostart: bool,
     pub installed: bool,
@@ -115,12 +190,14 @@ pub struct ServiceView {
     /// How any app reaches it, whatever its language: `mysql://root@127.0.0.1:3306`.
     pub url: String,
     pub can_create_database: bool,
+    /// Versions that can still be added beside this one; only on the usual version.
+    pub addable: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(export)]
 struct LogLine {
-    id: &'static str,
+    id: String,
     line: String,
 }
 
@@ -136,7 +213,7 @@ pub struct ServiceManager {
     brew_prefix: PathBuf,
     data_root: PathBuf,
     config: Arc<Mutex<Config>>,
-    runtimes: Mutex<HashMap<&'static str, Runtime>>,
+    runtimes: Mutex<HashMap<String, Runtime>>,
 }
 
 impl ServiceManager {
@@ -145,38 +222,102 @@ impl ServiceManager {
         let brew_prefix = brew.as_ref().and_then(|brew| brew.parent()?.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("/opt/homebrew"));
 
         let manager = Arc::new(Self { app, brew, brew_prefix, data_root, config, runtimes: Mutex::new(HashMap::new()) });
-
-        for def in SERVICES {
-            manager.stop_leftover_process(def);
-            let status = if manager.is_installed(def) { Status::Stopped } else { Status::NotInstalled };
-            manager.runtimes.lock().unwrap().insert(def.id, Runtime { status, pid: None, logs: VecDeque::new() });
+        for instance in manager.instances() {
+            manager.stop_leftover_process(&instance);
         }
-
         manager
     }
 
+    /// Every service at its usual version, each followed by the versions added beside it.
+    pub fn instances(&self) -> Vec<Instance> {
+        let added = self.config.lock().unwrap().service_versions.clone();
+        let mut instances = Vec::new();
+        for def in SERVICES {
+            instances.push(Instance::of(def));
+            for version in def.versions {
+                let id = format!("{}@{version}", def.id);
+                if added.contains(&id) {
+                    instances.push(Instance { id, def, version: Some(version) });
+                }
+            }
+        }
+        instances
+    }
+
+    /// The instance with `id`, if it's the usual version or one the user added.
+    fn instance(&self, id: &str) -> Result<Instance, String> {
+        let instance = Instance::parse(id)?;
+        if instance.version.is_some() && !self.config.lock().unwrap().service_versions.iter().any(|added| added == id) {
+            return Err(format!("Add {} on the Services page first.", instance.name()));
+        }
+        Ok(instance)
+    }
+
     pub fn views(&self) -> Vec<ServiceView> {
-        SERVICES.iter().map(|def| self.view(def)).collect()
+        self.instances().iter().map(|instance| self.view(instance)).collect()
+    }
+
+    /// Run another version of a service beside the usual one, on the first free port above it.
+    pub fn add_version(&self, id: &str) -> Result<Vec<ServiceView>, String> {
+        let instance = Instance::parse(id)?;
+        if instance.version.is_none() {
+            return Err(format!("{} is already on the Services page.", instance.name()));
+        }
+        {
+            let mut config = self.config.lock().unwrap();
+            if !config.service_versions.contains(&instance.id) {
+                let taken: Vec<u16> = config.services.values().map(|service| service.port).chain(SERVICES.iter().map(|def| def.default_port)).collect();
+                let port = first_free_port(instance.default_port(), &taken);
+                config.service_versions.push(instance.id.clone());
+                config.services.insert(instance.id.clone(), crate::config::ServiceConfig { port, autostart: false });
+                config.save();
+            }
+        }
+        Ok(self.views())
+    }
+
+    /// Take an added version off the Services page; with `delete_data`, its data and snapshots go too.
+    /// Homebrew keeps the version installed.
+    pub fn remove_version(&self, id: &str, delete_data: bool) -> Result<Vec<ServiceView>, String> {
+        let instance = self.instance(id)?;
+        if instance.version.is_none() {
+            return Err(format!("{} is the usual version, so it stays.", instance.name()));
+        }
+        if !matches!(self.status(&instance), Status::Stopped | Status::NotInstalled | Status::Error(_)) {
+            return Err(format!("Stop {} before removing it.", instance.name()));
+        }
+        {
+            let mut config = self.config.lock().unwrap();
+            config.service_versions.retain(|added| *added != instance.id);
+            config.services.remove(&instance.id);
+            config.save();
+        }
+        self.runtimes.lock().unwrap().remove(&instance.id);
+        if delete_data {
+            let _ = std::fs::remove_dir_all(self.data_dir(&instance));
+            let _ = std::fs::remove_dir_all(self.snapshot_root(&instance));
+        }
+        Ok(self.views())
     }
 
     pub fn logs(&self, id: &str) -> Result<Vec<String>, String> {
-        let def = find(id)?;
-        Ok(self.runtimes.lock().unwrap()[def.id].logs.iter().cloned().collect())
+        let instance = self.instance(id)?;
+        Ok(self.with_runtime(&instance, |runtime| runtime.logs.iter().cloned().collect()))
     }
 
     pub fn clear_logs(&self, id: &str) -> Result<(), String> {
-        let def = find(id)?;
-        self.runtimes.lock().unwrap().get_mut(def.id).unwrap().logs.clear();
+        let instance = self.instance(id)?;
+        self.with_runtime(&instance, |runtime| runtime.logs.clear());
         Ok(())
     }
 
     pub fn autostart_all(self: &Arc<Self>) {
-        for def in SERVICES {
-            if self.service_config(def).autostart && self.is_installed(def) {
+        for instance in self.instances() {
+            if self.service_config(&instance).autostart && self.is_installed(&instance) {
                 let manager = self.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(error) = manager.start(def.id).await {
-                        manager.set_status(def, Status::Error(error));
+                    if let Err(error) = manager.start(&instance.id).await {
+                        manager.set_status(&instance, Status::Error(error));
                     }
                 });
             }
@@ -184,32 +325,33 @@ impl ServiceManager {
     }
 
     pub async fn start(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let def = find(id)?;
+        let instance = self.instance(id)?;
+        let name = instance.name();
 
-        match self.status(def) {
+        match self.status(&instance) {
             Status::Running | Status::Starting | Status::Installing | Status::Stopping => return Ok(()),
             _ => {}
         }
 
-        if !self.is_installed(def) {
-            return Err(format!("{} is not installed yet.", def.name));
+        if !self.is_installed(&instance) {
+            return Err(format!("{name} is not installed yet."));
         }
 
-        let port = self.service_config(def).port;
+        let port = self.service_config(&instance).port;
         if is_port_open(port) {
-            return Err(format!("Port {port} is already in use by another program. If Homebrew runs {}, stop that with: brew services stop {}", def.name, def.formula));
+            return Err(format!("Port {port} is already in use by another program. If Homebrew runs {name}, stop that with: brew services stop {}", instance.formula()));
         }
 
-        self.set_status(def, Status::Starting);
-        let data_dir = self.data_dir(def);
+        self.set_status(&instance, Status::Starting);
+        let data_dir = self.data_dir(&instance);
 
-        if let Err(error) = self.initialize(def, &data_dir).await {
-            self.set_status(def, Status::Error(error.clone()));
+        if let Err(error) = self.initialize(&instance, &data_dir).await {
+            self.set_status(&instance, Status::Error(error.clone()));
             return Err(error);
         }
 
-        let mut child = Command::new(self.binary_path(def, def.binary))
-            .args(Self::start_args(def, &data_dir, port))
+        let mut child = Command::new(self.binary_path(&instance, instance.def.binary))
+            .args(Self::start_args(instance.kind(), &data_dir, port))
             .current_dir(&data_dir)
             .env("PATH", self.path_env())
             .stdin(Stdio::null())
@@ -218,37 +360,39 @@ impl ServiceManager {
             .process_group(0)
             .spawn()
             .map_err(|error| {
-                let message = format!("Could not start {}: {error}", def.name);
-                self.set_status(def, Status::Error(message.clone()));
+                let message = format!("Could not start {name}: {error}");
+                self.set_status(&instance, Status::Error(message.clone()));
                 message
             })?;
 
         let pid = child.id().unwrap_or_default();
-        let _ = std::fs::write(self.pid_file(def), pid.to_string());
-        self.runtimes.lock().unwrap().get_mut(def.id).unwrap().pid = Some(pid);
-        self.log(def, format!("▶ Started {} (pid {pid}) on port {port}", def.name));
+        let _ = std::fs::write(self.pid_file(&instance), pid.to_string());
+        self.with_runtime(&instance, |runtime| runtime.pid = Some(pid));
+        self.log(&instance, format!("▶ Started {name} (pid {pid}) on port {port}"));
 
-        self.pipe_logs(def, child.stdout.take());
-        self.pipe_logs(def, child.stderr.take());
+        self.pipe_logs(&instance, child.stdout.take());
+        self.pipe_logs(&instance, child.stderr.take());
 
         // Reap the process and work out whether it was asked to stop or crashed.
         let manager = self.clone();
+        let reaped = instance.clone();
         tauri::async_runtime::spawn(async move {
             let exit = child.wait().await;
-            let _ = std::fs::remove_file(manager.pid_file(def));
-            manager.runtimes.lock().unwrap().get_mut(def.id).unwrap().pid = None;
+            let _ = std::fs::remove_file(manager.pid_file(&reaped));
+            manager.with_runtime(&reaped, |runtime| runtime.pid = None);
+            let name = reaped.name();
 
-            if manager.status(def) == Status::Stopping {
-                manager.log(def, format!("■ Stopped {}", def.name));
-                manager.set_status(def, Status::Stopped);
+            if manager.status(&reaped) == Status::Stopping {
+                manager.log(&reaped, format!("■ Stopped {name}"));
+                manager.set_status(&reaped, Status::Stopped);
             } else {
                 let code = exit.ok().and_then(|status| status.code());
                 let message = match code {
-                    Some(code) => format!("{} stopped unexpectedly (exit code {code}). Check the log.", def.name),
-                    None => format!("{} stopped unexpectedly. Check the log.", def.name),
+                    Some(code) => format!("{name} stopped unexpectedly (exit code {code}). Check the log."),
+                    None => format!("{name} stopped unexpectedly. Check the log."),
                 };
-                manager.log(def, format!("✕ {message}"));
-                manager.set_status(def, Status::Error(message));
+                manager.log(&reaped, format!("✕ {message}"));
+                manager.set_status(&reaped, Status::Error(message));
             }
         });
 
@@ -256,14 +400,14 @@ impl ServiceManager {
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
             let started = Instant::now();
-            while manager.status(def) == Status::Starting {
+            while manager.status(&instance) == Status::Starting {
                 if is_port_open(port) {
-                    manager.set_status(def, Status::Running);
+                    manager.set_status(&instance, Status::Running);
                     return;
                 }
                 if started.elapsed() > STARTUP_TIMEOUT {
-                    manager.log(def, "✕ Did not start listening in time".into());
-                    manager.stop(def.id).ok();
+                    manager.log(&instance, "✕ Did not start listening in time".into());
+                    manager.stop(&instance.id).ok();
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -274,22 +418,22 @@ impl ServiceManager {
     }
 
     pub fn stop(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let def = find(id)?;
-        let Some(pid) = self.runtimes.lock().unwrap()[def.id].pid else {
-            if matches!(self.status(def), Status::Error(_)) {
-                self.set_status(def, Status::Stopped);
+        let instance = self.instance(id)?;
+        let Some(pid) = self.with_runtime(&instance, |runtime| runtime.pid) else {
+            if matches!(self.status(&instance), Status::Error(_)) {
+                self.set_status(&instance, Status::Stopped);
             }
             return Ok(());
         };
 
-        self.set_status(def, Status::Stopping);
+        self.set_status(&instance, Status::Stopping);
         signal(pid, libc::SIGTERM);
 
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(STOP_TIMEOUT).await;
-            if manager.runtimes.lock().unwrap()[def.id].pid == Some(pid) {
-                manager.log(def, "Did not stop in time, forcing it.".into());
+            if manager.with_runtime(&instance, |runtime| runtime.pid) == Some(pid) {
+                manager.log(&instance, "Did not stop in time, forcing it.".into());
                 signal(pid, libc::SIGKILL);
             }
         });
@@ -300,8 +444,8 @@ impl ServiceManager {
     /// Ask every running service to stop and wait for them, so quitting the
     /// app never leaves a database half-written.
     pub fn stop_all_blocking(self: &Arc<Self>) {
-        for def in SERVICES {
-            let _ = self.stop(def.id);
+        for instance in self.instances() {
+            let _ = self.stop(&instance.id);
         }
 
         let deadline = Instant::now() + STOP_TIMEOUT;
@@ -321,170 +465,181 @@ impl ServiceManager {
     }
 
     pub async fn install(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let def = find(id)?;
+        let instance = self.instance(id)?;
         let brew = self.brew.clone().ok_or("Homebrew was not found. Install it from https://brew.sh first.")?;
 
-        if self.status(def) == Status::Installing {
+        if self.status(&instance) == Status::Installing {
             return Ok(());
         }
 
-        self.set_status(def, Status::Installing);
-        self.log(def, format!("$ brew install {}", def.install));
+        self.set_status(&instance, Status::Installing);
+        let install = instance.install();
+        self.log(&instance, format!("$ brew install {install}"));
 
-        let result = self.run_logged(def, Command::new(brew).args(["install", def.install])).await;
+        let result = self.run_logged(&instance, Command::new(brew).args(["install", &install])).await;
 
-        if self.is_installed(def) {
-            self.log(def, format!("✓ Installed {}", def.name));
-            self.set_status(def, Status::Stopped);
+        if self.is_installed(&instance) {
+            self.log(&instance, format!("✓ Installed {}", instance.name()));
+            self.set_status(&instance, Status::Stopped);
             Ok(())
         } else {
             let message = result.err().unwrap_or_else(|| "Installation failed. Check the log.".into());
-            self.set_status(def, Status::Error(message.clone()));
+            self.set_status(&instance, Status::Error(message.clone()));
             Err(message)
         }
     }
 
     pub fn set_port(&self, id: &str, port: u16) -> Result<(), String> {
-        let def = find(id)?;
+        let instance = self.instance(id)?;
         if port < 1024 {
             return Err("Choose a port of 1024 or higher.".into());
         }
-        if !matches!(self.status(def), Status::Stopped | Status::NotInstalled | Status::Error(_)) {
-            return Err(format!("Stop {} before changing its port.", def.name));
+        if !matches!(self.status(&instance), Status::Stopped | Status::NotInstalled | Status::Error(_)) {
+            return Err(format!("Stop {} before changing its port.", instance.name()));
+        }
+        if let Some(other) = self.instances().into_iter().find(|other| other.id != instance.id && self.service_config(other).port == port) {
+            return Err(format!("{} already uses port {port}. Choose another.", other.name()));
         }
 
-        self.update_config(def, |service| service.port = port);
+        self.update_config(&instance, |service| service.port = port);
         Ok(())
     }
 
     pub fn set_autostart(&self, id: &str, autostart: bool) -> Result<(), String> {
-        let def = find(id)?;
-        self.update_config(def, |service| service.autostart = autostart);
+        let instance = self.instance(id)?;
+        self.update_config(&instance, |service| service.autostart = autostart);
         Ok(())
     }
 
     pub async fn create_database(&self, id: &str, name: &str) -> Result<String, String> {
-        let def = find(id)?;
+        let instance = self.instance(id)?;
         let valid = !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
         if !valid {
             return Err("Use only letters, numbers, - and _ in a database name, up to 63 of them.".into());
         }
-        if self.status(def) != Status::Running {
-            return Err(format!("Start {} first.", def.name));
+        if self.status(&instance) != Status::Running {
+            return Err(format!("Start {} first.", instance.name()));
         }
 
-        let port = self.service_config(def).port.to_string();
-        let mut command = match def.id {
+        let port = self.service_config(&instance).port.to_string();
+        let mut command = match instance.kind() {
             "mysql" => {
-                let mut command = Command::new(self.binary_path(def, "mysql"));
+                let mut command = Command::new(self.binary_path(&instance, "mysql"));
                 command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "-e"]);
                 command.arg(format!("CREATE DATABASE IF NOT EXISTS `{name}`"));
                 command
             }
             "postgres" => {
-                let mut command = Command::new(self.binary_path(def, "createdb"));
+                let mut command = Command::new(self.binary_path(&instance, "createdb"));
                 command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", name]);
                 command
             }
-            _ => return Err(format!("{} has no databases.", def.name)),
+            _ => return Err(format!("{} has no databases.", instance.name())),
         };
 
-        self.log(def, format!("$ create database {name}"));
-        self.run_logged(def, &mut command).await?;
+        self.log(&instance, format!("$ create database {name}"));
+        self.run_logged(&instance, &mut command).await?;
 
         Ok(format!("Database “{name}” is ready."))
     }
 
     /// Drop a database Vixen made, such as an agent's own.
     pub async fn drop_database(&self, id: &str, name: &str) -> Result<(), String> {
-        let def = find(id)?;
+        let instance = self.instance(id)?;
         if name.is_empty() || name.len() > 63 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
             return Err("That isn't a database name Vixen makes.".into());
         }
-        if self.status(def) != Status::Running {
-            return Err(format!("{} isn't running.", def.name));
+        if self.status(&instance) != Status::Running {
+            return Err(format!("{} isn't running.", instance.name()));
         }
-        let port = self.service_config(def).port.to_string();
-        let mut command = match def.id {
+        let port = self.service_config(&instance).port.to_string();
+        let mut command = match instance.kind() {
             "mysql" => {
-                let mut command = Command::new(self.binary_path(def, "mysql"));
+                let mut command = Command::new(self.binary_path(&instance, "mysql"));
                 command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "-e"]);
                 command.arg(format!("DROP DATABASE IF EXISTS `{name}`"));
                 command
             }
             "postgres" => {
-                let mut command = Command::new(self.binary_path(def, "dropdb"));
+                let mut command = Command::new(self.binary_path(&instance, "dropdb"));
                 command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--if-exists", "--force", name]);
                 command
             }
-            _ => return Err(format!("{} has no databases.", def.name)),
+            _ => return Err(format!("{} has no databases.", instance.name())),
         };
-        self.log(def, format!("$ drop database {name}"));
-        self.run_logged(def, &mut command).await
+        self.log(&instance, format!("$ drop database {name}"));
+        self.run_logged(&instance, &mut command).await
     }
 
     /// The service listening on `port`, if Vixen runs one there.
-    pub fn id_on_port(&self, port: u16) -> Option<&'static str> {
-        SERVICES.iter().find(|def| self.service_config(def).port == port).map(|def| def.id)
+    pub fn id_on_port(&self, port: u16) -> Option<String> {
+        self.instances().into_iter().find(|instance| self.service_config(instance).port == port).map(|instance| instance.id)
     }
 
     /// Start a service if it's installed but stopped, and wait until it accepts connections.
     pub async fn ensure_running(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let def = find(id)?;
-        if self.status(def) != Status::Running {
+        let instance = self.instance(id)?;
+        if self.status(&instance) != Status::Running {
             self.start(id).await?;
         }
         let started = Instant::now();
         loop {
-            match self.status(def) {
+            match self.status(&instance) {
                 Status::Running => return Ok(()),
                 Status::Error(error) => return Err(error),
-                Status::Stopped | Status::NotInstalled => return Err(format!("{} didn't start.", def.name)),
-                _ if started.elapsed() > STARTUP_TIMEOUT => return Err(format!("{} took too long to start.", def.name)),
+                Status::Stopped | Status::NotInstalled => return Err(format!("{} didn't start.", instance.name())),
+                _ if started.elapsed() > STARTUP_TIMEOUT => return Err(format!("{} took too long to start.", instance.name())),
                 _ => tokio::time::sleep(Duration::from_millis(200)).await,
             }
         }
     }
 
     pub fn data_dir_of(&self, id: &str) -> Result<PathBuf, String> {
-        Ok(self.data_dir(find(id)?))
+        Ok(self.data_dir(&self.instance(id)?))
     }
 
-    fn view(&self, def: &'static ServiceDef) -> ServiceView {
-        let config = self.service_config(def);
-        let installed = self.is_installed(def);
+    fn view(&self, instance: &Instance) -> ServiceView {
+        let config = self.service_config(instance);
+        let installed = self.is_installed(instance);
+        let added = self.config.lock().unwrap().service_versions.clone();
+        let addable = match instance.version {
+            Some(_) => Vec::new(),
+            None => instance.def.versions.iter().filter(|version| !added.contains(&format!("{}@{version}", instance.kind()))).map(|version| (*version).to_string()).collect(),
+        };
 
         ServiceView {
-            id: def.id,
-            name: def.name,
-            description: def.description,
-            formula: def.formula,
-            install: def.install,
+            id: instance.id.clone(),
+            kind: instance.kind().to_string(),
+            name: instance.name(),
+            description: instance.def.description.to_string(),
+            formula: instance.formula(),
+            install: instance.install(),
             port: config.port,
             autostart: config.autostart,
             installed,
-            version: installed.then(|| self.version(def)).flatten(),
-            status: self.status(def),
-            data_dir: self.data_dir(def).display().to_string(),
-            env: env_lines(def, config.port),
-            url: connection_url(def, config.port),
-            can_create_database: matches!(def.id, "mysql" | "postgres"),
+            version: installed.then(|| self.version(instance)).flatten(),
+            status: self.status(instance),
+            data_dir: self.data_dir(instance).display().to_string(),
+            env: env_lines(instance.kind(), config.port),
+            url: connection_url(instance.kind(), config.port),
+            can_create_database: matches!(instance.kind(), "mysql" | "postgres"),
+            addable,
         }
     }
 
     /// First start: create the database cluster the server expects in its data folder.
-    async fn initialize(&self, def: &'static ServiceDef, data_dir: &Path) -> Result<(), String> {
+    async fn initialize(&self, instance: &Instance, data_dir: &Path) -> Result<(), String> {
         let _ = std::fs::create_dir_all(&self.data_root);
 
-        let mut command = match def.id {
+        let mut command = match instance.kind() {
             "mysql" if !data_dir.join("mysql").exists() => {
                 let _ = std::fs::remove_dir(data_dir);
-                let mut command = Command::new(self.binary_path(def, "mysqld"));
+                let mut command = Command::new(self.binary_path(instance, "mysqld"));
                 command.arg("--initialize-insecure").arg(format!("--datadir={}", data_dir.display()));
                 command
             }
             "postgres" if !data_dir.join("PG_VERSION").exists() => {
-                let mut command = Command::new(self.binary_path(def, "initdb"));
+                let mut command = Command::new(self.binary_path(instance, "initdb"));
                 command.arg("-D").arg(data_dir).args(["-U", "root", "--auth=trust", "-E", "UTF8", "--locale=C"]);
                 command
             }
@@ -494,16 +649,16 @@ impl ServiceManager {
             }
         };
 
-        self.log(def, format!("Initializing a new {} data folder…", def.name));
+        self.log(instance, format!("Initializing a new {} data folder…", instance.name()));
         command.current_dir(&self.data_root);
-        self.run_logged(def, &mut command).await
+        self.run_logged(instance, &mut command).await
     }
 
-    fn start_args(def: &ServiceDef, data_dir: &Path, port: u16) -> Vec<String> {
+    fn start_args(kind: &str, data_dir: &Path, port: u16) -> Vec<String> {
         let data = data_dir.display().to_string();
         let port = port.to_string();
 
-        match def.id {
+        match kind {
             "redis" => vec!["--port".into(), port, "--bind".into(), "127.0.0.1".into(), "--dir".into(), data, "--daemonize".into(), "no".into()],
             "mysql" => vec![format!("--datadir={data}"), format!("--port={port}"), "--bind-address=127.0.0.1".into(), format!("--socket={data}/mysql.sock"), "--mysqlx=OFF".into()],
             "postgres" => vec!["-D".into(), data, "-p".into(), port, "-c".into(), "listen_addresses=127.0.0.1".into()],
@@ -527,7 +682,7 @@ impl ServiceManager {
     }
 
     /// Run a command to completion, streaming its output into the service log.
-    async fn run_logged(&self, def: &'static ServiceDef, command: &mut Command) -> Result<(), String> {
+    async fn run_logged(&self, instance: &Instance, command: &mut Command) -> Result<(), String> {
         let mut child = command
             .env("PATH", self.path_env())
             .env("HOMEBREW_NO_AUTO_UPDATE", "1")
@@ -538,83 +693,98 @@ impl ServiceManager {
             .spawn()
             .map_err(|e| e.to_string())?;
 
-        self.pipe_logs(def, child.stdout.take());
-        self.pipe_logs(def, child.stderr.take());
+        self.pipe_logs(instance, child.stdout.take());
+        self.pipe_logs(instance, child.stderr.take());
 
         let status = child.wait().await.map_err(|e| e.to_string())?;
         if status.success() { Ok(()) } else { Err(format!("Command failed ({status}). Check the log.")) }
     }
 
-    fn pipe_logs<R: AsyncRead + Unpin + Send + 'static>(&self, def: &'static ServiceDef, stream: Option<R>) {
+    fn pipe_logs<R: AsyncRead + Unpin + Send + 'static>(&self, instance: &Instance, stream: Option<R>) {
         let Some(stream) = stream else { return };
         let app = self.app.clone();
+        let instance = instance.clone();
 
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stream).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(manager) = app.try_state::<Arc<ServiceManager>>() {
-                    manager.log(def, line);
+                    manager.log(&instance, line);
                 }
             }
         });
     }
 
-    fn log(&self, def: &'static ServiceDef, line: String) {
-        {
-            let mut runtimes = self.runtimes.lock().unwrap();
-            let logs = &mut runtimes.get_mut(def.id).unwrap().logs;
-            logs.push_back(line.clone());
-            while logs.len() > MAX_LOG_LINES {
-                logs.pop_front();
+    fn log(&self, instance: &Instance, line: String) {
+        self.with_runtime(instance, |runtime| {
+            runtime.logs.push_back(line.clone());
+            while runtime.logs.len() > MAX_LOG_LINES {
+                runtime.logs.pop_front();
             }
-        }
-        let _ = self.app.emit("service-log", LogLine { id: def.id, line });
+        });
+        let _ = self.app.emit("service-log", LogLine { id: instance.id.clone(), line });
     }
 
-    fn status(&self, def: &ServiceDef) -> Status {
-        self.runtimes.lock().unwrap()[def.id].status.clone()
+    /// Work on the instance's runtime state, made on first use.
+    fn with_runtime<T>(&self, instance: &Instance, work: impl FnOnce(&mut Runtime) -> T) -> T {
+        let mut runtimes = self.runtimes.lock().unwrap();
+        let runtime = runtimes.entry(instance.id.clone()).or_insert_with(|| Runtime {
+            status: if self.is_installed(instance) { Status::Stopped } else { Status::NotInstalled },
+            pid: None,
+            logs: VecDeque::new(),
+        });
+        work(runtime)
     }
 
-    fn set_status(&self, def: &'static ServiceDef, status: Status) {
-        self.runtimes.lock().unwrap().get_mut(def.id).unwrap().status = status;
-        let _ = self.app.emit("service-changed", self.view(def));
+    fn status(&self, instance: &Instance) -> Status {
+        self.with_runtime(instance, |runtime| runtime.status.clone())
     }
 
-    fn update_config(&self, def: &'static ServiceDef, change: impl FnOnce(&mut crate::config::ServiceConfig)) {
+    fn set_status(&self, instance: &Instance, status: Status) {
+        self.with_runtime(instance, |runtime| runtime.status = status);
+        let _ = self.app.emit("service-changed", self.view(instance));
+    }
+
+    fn update_config(&self, instance: &Instance, change: impl FnOnce(&mut crate::config::ServiceConfig)) {
         {
             let mut config = self.config.lock().unwrap();
-            let mut service = config.service(def.id, def.default_port);
+            let mut service = config.service(&instance.id, instance.default_port());
             change(&mut service);
-            config.services.insert(def.id.to_string(), service);
+            config.services.insert(instance.id.clone(), service);
             config.save();
         }
-        let _ = self.app.emit("service-changed", self.view(def));
+        let _ = self.app.emit("service-changed", self.view(instance));
     }
 
-    fn service_config(&self, def: &ServiceDef) -> crate::config::ServiceConfig {
-        self.config.lock().unwrap().service(def.id, def.default_port)
+    fn service_config(&self, instance: &Instance) -> crate::config::ServiceConfig {
+        self.config.lock().unwrap().service(&instance.id, instance.default_port())
     }
 
-    fn binary_path(&self, def: &ServiceDef, binary: &str) -> PathBuf {
-        self.brew_prefix.join("opt").join(def.formula).join("bin").join(binary)
+    fn binary_path(&self, instance: &Instance, binary: &str) -> PathBuf {
+        self.brew_prefix.join("opt").join(instance.formula()).join("bin").join(binary)
     }
 
-    fn is_installed(&self, def: &ServiceDef) -> bool {
-        self.binary_path(def, def.binary).exists()
+    fn is_installed(&self, instance: &Instance) -> bool {
+        self.binary_path(instance, instance.def.binary).exists()
     }
 
     /// `opt/redis` links to `Cellar/redis/8.2.2`; the last part is the version.
-    fn version(&self, def: &ServiceDef) -> Option<String> {
-        let target = std::fs::read_link(self.brew_prefix.join("opt").join(def.formula)).ok()?;
+    fn version(&self, instance: &Instance) -> Option<String> {
+        let target = std::fs::read_link(self.brew_prefix.join("opt").join(instance.formula())).ok()?;
         Some(target.file_name()?.to_string_lossy().into_owned())
     }
 
-    fn data_dir(&self, def: &ServiceDef) -> PathBuf {
-        self.data_root.join(def.id)
+    fn data_dir(&self, instance: &Instance) -> PathBuf {
+        self.data_root.join(&instance.id)
     }
 
-    fn pid_file(&self, def: &ServiceDef) -> PathBuf {
-        self.data_root.join(format!("{}.pid", def.id))
+    /// Where a server's database snapshots are kept, one folder per database.
+    fn snapshot_root(&self, instance: &Instance) -> PathBuf {
+        self.data_root.join("snapshots").join(&instance.id)
+    }
+
+    fn pid_file(&self, instance: &Instance) -> PathBuf {
+        self.data_root.join(format!("{}.pid", instance.id))
     }
 
     fn path_env(&self) -> String {
@@ -623,15 +793,15 @@ impl ServiceManager {
     }
 
     /// A process from a session that crashed would hold the port and data folder.
-    fn stop_leftover_process(&self, def: &ServiceDef) {
-        let pid_file = self.pid_file(def);
+    fn stop_leftover_process(&self, instance: &Instance) {
+        let pid_file = self.pid_file(instance);
         let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|pid| pid.trim().parse::<u32>().ok()) else {
             return;
         };
         let _ = std::fs::remove_file(&pid_file);
 
         // Only stop it when that pid still is our server, not a recycled pid.
-        if runs_program(pid, def.binary) {
+        if runs_program(pid, instance.def.binary) {
             signal(pid, libc::SIGTERM);
             let deadline = Instant::now() + STOP_TIMEOUT;
             while Instant::now() < deadline && crate::process::alive(pid) {
@@ -667,10 +837,6 @@ impl ServiceManager {
     }
 }
 
-fn find(id: &str) -> Result<&'static ServiceDef, String> {
-    SERVICES.iter().find(|def| def.id == id).ok_or_else(|| format!("Unknown service “{id}”"))
-}
-
 /// Whether the process runs the program called `binary`. This reads the program's file, not
 /// the name `ps` shows: Redis renames itself to "redis-server 127.0.0.1:6379", for one.
 fn runs_program(pid: u32, binary: &str) -> bool {
@@ -681,14 +847,19 @@ fn signal(pid: u32, signal: i32) {
     crate::process::signal(pid, signal);
 }
 
+/// The first port from `start` up that no other service has taken.
+fn first_free_port(start: u16, taken: &[u16]) -> u16 {
+    (start..u16::MAX).find(|port| !taken.contains(port)).unwrap_or(start)
+}
+
 fn is_port_open(port: u16) -> bool {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
 }
 
-/// The address any app uses to reach the service.
-fn connection_url(def: &ServiceDef, port: u16) -> String {
-    match def.id {
+/// The address any app uses to reach a server of this kind.
+fn connection_url(kind: &str, port: u16) -> String {
+    match kind {
         "mysql" => format!("mysql://root@127.0.0.1:{port}"),
         "postgres" => format!("postgresql://root@127.0.0.1:{port}"),
         "redis" => format!("redis://127.0.0.1:{port}"),
@@ -698,9 +869,9 @@ fn connection_url(def: &ServiceDef, port: u16) -> String {
     }
 }
 
-/// The `.env` lines a Laravel app needs to use this service. The screen offers other stacks too.
-fn env_lines(def: &ServiceDef, port: u16) -> Vec<(String, String)> {
-    let lines: Vec<(&str, String)> = match def.id {
+/// The `.env` lines a Laravel app needs to use a server of this kind. The screen offers other stacks too.
+fn env_lines(kind: &str, port: u16) -> Vec<(String, String)> {
+    let lines: Vec<(&str, String)> = match kind {
         "redis" => vec![("REDIS_HOST", "127.0.0.1".into()), ("REDIS_PASSWORD", "null".into()), ("REDIS_PORT", port.to_string())],
         "mysql" => {
             vec![("DB_CONNECTION", "mysql".into()), ("DB_HOST", "127.0.0.1".into()), ("DB_PORT", port.to_string()), ("DB_USERNAME", "root".into()), ("DB_PASSWORD", String::new())]
@@ -728,27 +899,55 @@ fn env_lines(def: &ServiceDef, port: u16) -> Vec<(String, String)> {
 mod tests {
     use super::*;
 
+    /// Every service at its usual version and every version it offers.
+    fn every_instance() -> Vec<Instance> {
+        SERVICES
+            .iter()
+            .flat_map(|def| std::iter::once(Instance::of(def)).chain(def.versions.iter().map(|version| Instance::parse(&format!("{}@{version}", def.id)).unwrap())))
+            .collect()
+    }
+
     #[test]
     fn every_service_listens_only_on_this_mac_on_its_own_port_and_folder() {
-        for def in SERVICES {
-            let args = ServiceManager::start_args(def, Path::new("/data/x"), 4321).join(" ");
-            assert!(args.contains("127.0.0.1"), "{} listens on this Mac only: {args}", def.id);
-            assert!(args.contains("4321"), "{} uses its port: {args}", def.id);
-            assert!(def.id == "memcached" || args.contains("/data/x"), "{} keeps its data in its folder: {args}", def.id);
-            assert!(def.install.ends_with(def.formula), "{} installs the formula it runs", def.id);
+        for instance in every_instance() {
+            let args = ServiceManager::start_args(instance.kind(), Path::new("/data/x"), 4321).join(" ");
+            assert!(args.contains("127.0.0.1"), "{} listens on this Mac only: {args}", instance.id);
+            assert!(args.contains("4321"), "{} uses its port: {args}", instance.id);
+            assert!(instance.kind() == "memcached" || args.contains("/data/x"), "{} keeps its data in its folder: {args}", instance.id);
+            assert!(instance.install().ends_with(&instance.formula()), "{} installs the formula it runs", instance.id);
         }
-        let ids: Vec<&str> = SERVICES.iter().map(|def| def.id).collect();
-        let ports: std::collections::HashSet<u16> = SERVICES.iter().map(|def| def.default_port).collect();
-        assert_eq!(ports.len(), ids.len(), "no two services share a default port");
+        let instances = every_instance();
+        let ports: std::collections::HashSet<u16> = instances.iter().map(Instance::default_port).collect();
+        assert_eq!(ports.len(), instances.len(), "no two services or versions share a default port");
+    }
+
+    #[test]
+    fn an_older_version_installs_its_own_formula_from_the_same_tap_on_the_next_port() {
+        let mysql = Instance::parse("mysql@8.0").unwrap();
+        assert_eq!((mysql.name().as_str(), mysql.formula().as_str(), mysql.install().as_str(), mysql.default_port()), ("MySQL 8.0", "mysql@8.0", "mysql@8.0", 3308));
+        let postgres = Instance::parse("postgres@16").unwrap();
+        assert_eq!((postgres.formula().as_str(), postgres.default_port()), ("postgresql@16", 5434));
+        let mongodb = Instance::parse("mongodb@7.0").unwrap();
+        assert_eq!(mongodb.install(), "mongodb/brew/mongodb-community@7.0");
+        let typesense = Instance::parse("typesense@29.0").unwrap();
+        assert_eq!(typesense.install(), "typesense/tap/typesense-server@29.0");
+        assert_eq!(Instance::parse("postgres").unwrap().formula(), "postgresql@18");
+        assert!(Instance::parse("mysql@5.1").unwrap_err().contains("doesn't offer MySQL 5.1"));
+        assert!(Instance::parse("oracle").is_err());
+    }
+
+    #[test]
+    fn an_added_version_skips_ports_other_services_already_use() {
+        assert_eq!(first_free_port(3308, &[3306, 3307]), 3308);
+        assert_eq!(first_free_port(3307, &[3306, 3307, 3308]), 3309, "MySQL 8.4 moved onto 3308 by hand pushes 8.0 up");
     }
 
     #[test]
     fn new_services_tell_apps_how_to_reach_them() {
-        let find = |id| SERVICES.iter().find(|def| def.id == id).unwrap();
-        assert_eq!(connection_url(find("mongodb"), 27017), "mongodb://127.0.0.1:27017");
-        assert_eq!(connection_url(find("typesense"), 8108), "http://127.0.0.1:8108");
-        assert!(env_lines(find("typesense"), 8108).contains(&("TYPESENSE_API_KEY".into(), TYPESENSE_KEY.into())));
-        assert!(env_lines(find("memcached"), 11211).contains(&("MEMCACHED_PORT".into(), "11211".into())));
+        assert_eq!(connection_url("mongodb", 27017), "mongodb://127.0.0.1:27017");
+        assert_eq!(connection_url("typesense", 8108), "http://127.0.0.1:8108");
+        assert!(env_lines("typesense", 8108).contains(&("TYPESENSE_API_KEY".into(), TYPESENSE_KEY.into())));
+        assert!(env_lines("memcached", 11211).contains(&("MEMCACHED_PORT".into(), "11211".into())));
     }
 
     #[test]

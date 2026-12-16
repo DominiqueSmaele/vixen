@@ -9,11 +9,12 @@ pub(crate) struct FakeServices;
 impl Services for FakeServices {
     fn list(&self) -> Vec<ServiceView> {
         vec![ServiceView {
-            id: "mysql",
-            name: "MySQL",
-            description: "",
-            formula: "mysql",
-            install: "mysql",
+            id: "mysql".into(),
+            kind: "mysql".into(),
+            name: "MySQL".into(),
+            description: String::new(),
+            formula: "mysql".into(),
+            install: "mysql".into(),
             port: 3306,
             autostart: false,
             installed: true,
@@ -23,6 +24,7 @@ impl Services for FakeServices {
             env: vec![("DB_PORT".into(), "3306".into())],
             url: "mysql://root@127.0.0.1:3306".into(),
             can_create_database: true,
+            addable: Vec::new(),
         }]
     }
     fn start<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {

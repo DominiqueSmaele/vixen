@@ -1,0 +1,32 @@
+import { expect, test } from 'vitest';
+import type { ServiceView } from '../rust/ServiceView.ts';
+import * as logic from '../services-logic.ts';
+
+const service = (id: string, name: string, addable: string[] = []): ServiceView => ({
+    id,
+    kind: id.split('@')[0],
+    name,
+    description: '',
+    formula: id,
+    install: id,
+    port: 3306,
+    autostart: false,
+    installed: true,
+    version: null,
+    status: { state: 'stopped' },
+    data_dir: '',
+    env: [],
+    url: '',
+    can_create_database: true,
+    addable,
+});
+
+test('older versions are offered from the usual one and can be removed once added', () => {
+    const mysql = service('mysql', 'MySQL', ['8.4', '8.0']);
+    expect(logic.versionChoices(mysql)).toStrictEqual([
+        { id: 'mysql@8.4', label: 'Add MySQL 8.4' },
+        { id: 'mysql@8.0', label: 'Add MySQL 8.0' },
+    ]);
+    expect(logic.isAddedVersion(mysql)).toBe(false);
+    expect(logic.isAddedVersion(service('mysql@8.0', 'MySQL 8.0'))).toBe(true);
+});

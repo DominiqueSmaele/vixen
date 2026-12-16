@@ -11,6 +11,7 @@ import type { ServiceView } from './rust/ServiceView.ts';
 import type { Status } from './rust/Status.ts';
 import type { Usage } from './rust/Usage.ts';
 import * as MailLogic from './mail-logic.ts';
+import * as ServicesLogic from './services-logic.ts';
 import * as SettingsLogic from './settings-logic.ts';
 import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
@@ -786,7 +787,9 @@ function serviceCard(service: ServiceView): string {
         ? `
             <label class="checkbox"><input type="checkbox" data-autostart="${service.id}" ${service.autostart ? 'checked' : ''}> Start with Vixen</label>
             ${service.can_create_database ? `<button class="button button-ghost" data-databases="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to see its databases"'}>Databases</button>` : ''}
-            ${['redis', 'mongodb'].includes(service.id) ? `<button class="button button-ghost" data-open-db="${service.id}" ${status === 'running' ? '' : 'disabled'} title="Open in TablePlus">Open</button>` : ''}
+            ${service.addable.length ? `<button class="icon-button" data-add-version="${escapeHtml(service.id)}" title="Run another version beside it">${icons.plus}</button>` : ''}
+            ${ServicesLogic.isAddedVersion(service) ? `<button class="button button-ghost" data-remove-version="${escapeHtml(service.id)}" ${on || busy ? 'disabled title="Stop it to remove it"' : ''}>Remove</button>` : ''}
+            ${['redis', 'mongodb'].includes(service.kind) ? `<button class="button button-ghost" data-open-db="${service.id}" ${status === 'running' ? '' : 'disabled'} title="Open in TablePlus">Open</button>` : ''}
             <button class="button button-ghost" data-env="${service.id}">${icons.code} .env</button>
             <button class="button button-ghost" data-logs="${service.id}">${icons.logs} Logs</button>
             <button class="icon-button" data-folder="${service.id}" title="Open data folder">${icons.folder}</button>`
@@ -798,7 +801,7 @@ function serviceCard(service: ServiceView): string {
     return `
         <article class="service-card ${status === 'running' ? 'running' : ''}" data-service="${service.id}">
             <div class="service-main">
-                <div class="service-icon" style="background:${serviceColors[service.id]}">${icons[service.id]}</div>
+                <div class="service-icon" style="background:${serviceColors[service.kind]}">${icons[service.kind]}</div>
                 <div class="service-info">
                     <div class="service-name">${escapeHtml(service.name)} ${service.version ? `<span class="version">${escapeHtml(service.version)}</span>` : ''}</div>
                     <div class="service-description">${escapeHtml(service.description)}</div>
@@ -847,6 +850,41 @@ async function changePort(id: string): Promise<void> {
     if (!result) return;
 
     await call('set_service_port', { id, port: Number(result.value) });
+}
+
+/** The versions that can run beside a service, as a menu under its button. */
+function showVersionMenu(button: HTMLElement, id: string): void {
+    const service = serviceById(id);
+    if (!service) return;
+    const box = button.getBoundingClientRect();
+    ContextMenu.open(
+        box.left,
+        box.bottom + 4,
+        ServicesLogic.versionChoices(service).map((choice) => ({
+            label: choice.label,
+            run: async () => {
+                state.services = await call<ServiceView[]>('add_service_version', { id: choice.id });
+                renderServices();
+            },
+        })),
+    );
+}
+
+async function removeVersion(id: string): Promise<void> {
+    const service = serviceById(id);
+    if (!service) return;
+    const choice = await showDialog({
+        title: `Remove ${service.name}?`,
+        body: 'It leaves the Services page; Homebrew keeps it installed. Keep its data to pick up where you left off if you add it again.',
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Delete Data', value: 'delete', className: 'button-danger' },
+            { label: 'Keep Data', value: 'keep', className: 'button-primary' },
+        ],
+    });
+    if (!choice) return;
+    state.services = await call<ServiceView[]>('remove_service_version', { id, deleteData: choice.action === 'delete' });
+    renderServices();
 }
 
 function showEnv(id: string): void {
@@ -1010,6 +1048,8 @@ function bindEvents() {
         if (target.dataset.env) showEnv(target.dataset.env);
         if (target.dataset.port) void changePort(target.dataset.port);
         if (target.dataset.databases) void openDatabases(target.dataset.databases);
+        if (target.dataset.addVersion) showVersionMenu(target, target.dataset.addVersion);
+        if (target.dataset.removeVersion) void removeVersion(target.dataset.removeVersion).catch(() => {});
         if (target.dataset.openDb) void call('open_database', { id: target.dataset.openDb }).catch(() => {});
         if (target.dataset.folder) void call('open_data_folder', { id: target.dataset.folder });
     });
@@ -1219,7 +1259,7 @@ ContextMenu.register('.service-card[data-service]', (card) => {
         { label: 'Databases…', hidden: !service.can_create_database, disabled: !running, run: () => openDatabases(service.id) },
         {
             label: 'Open in TablePlus',
-            hidden: !['mysql', 'postgres', 'redis', 'mongodb'].includes(service.id),
+            hidden: !['mysql', 'postgres', 'redis', 'mongodb'].includes(service.kind),
             disabled: !running,
             run: () => call('open_database', { id: service.id }),
         },
