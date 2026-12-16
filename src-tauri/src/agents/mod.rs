@@ -1374,6 +1374,17 @@ impl AgentManager {
         self.with_agent(id, |saved| saved.agent.clone())
     }
 
+    /// The project whose inbox gets mail an app sent signed in as `smtp_user`: an agent's app
+    /// signs in as the agent, and any other app can sign in with its project's name.
+    pub fn inbox_for(&self, smtp_user: &str) -> Option<String> {
+        let project_id = self.agents.lock().unwrap().values().find(|saved| saved.agent.env.mail_user.as_deref() == Some(smtp_user)).map(|saved| saved.agent.project_id.clone());
+        let projects = self.projects();
+        match project_id {
+            Some(id) => projects.into_iter().find(|project| project.id == id).map(|project| project.name),
+            None => projects.into_iter().find(|project| project.name.eq_ignore_ascii_case(smtp_user)).map(|project| project.name),
+        }
+    }
+
     pub fn worktree_of(&self, id: &str) -> Result<PathBuf, String> {
         self.with_agent(id, |saved| saved.agent.worktree.clone())
     }

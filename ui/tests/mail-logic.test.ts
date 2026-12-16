@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 import type { LinkCheck } from '../rust/LinkCheck.ts';
+import type { MailSummary } from '../rust/MailSummary.ts';
 import * as logic from '../mail-logic.ts';
 
 const check = (url: string, state: LinkCheck['state'], status: number | null = null, note = ''): LinkCheck => ({ url, state, status, note });
@@ -23,4 +24,32 @@ test('the summary says what to do before a check and when all is well', () => {
     expect(logic.linkSummary(['a', 'b'], [check('a', 'works', 200), check('b', 'works', 301)])).toBe('All 2 links work.');
     expect(logic.linkSummary(['a'], [check('a', 'works', 200)])).toBe('The link works.');
     expect(logic.hasSkippedOneTime([check('mailto:x', 'skipped', null, 'Not a web address.')])).toBe(false);
+});
+
+const mail = (inbox: string | null, read = false): MailSummary => ({
+    id: Math.random().toString(),
+    from: 'shop@example.com',
+    to: [],
+    envelope_to: [],
+    subject: 'Hi',
+    preview: '',
+    received_at: '2026-12-16T10:00:00Z',
+    size: 1,
+    has_attachments: false,
+    read,
+    smtp_user: inbox,
+    inbox,
+});
+
+test('inboxes are named by project with apps that did not sign in last', () => {
+    const mails = [mail(null), mail('shop'), mail('blog', true), mail('shop', true)];
+    expect(logic.inboxes(mails)).toStrictEqual([
+        { value: 'blog', label: 'blog', unread: 0 },
+        { value: 'shop', label: 'shop', unread: 1 },
+        { value: '', label: 'Other apps', unread: 1 },
+    ]);
+    expect(mails.filter((candidate) => logic.inInbox(candidate, 'shop'))).toHaveLength(2);
+    expect(mails.filter((candidate) => logic.inInbox(candidate, ''))).toHaveLength(1);
+    expect(mails.filter((candidate) => logic.inInbox(candidate, null))).toHaveLength(4);
+    expect([logic.inboxLabel(null), logic.inboxLabel(''), logic.inboxLabel('shop')]).toStrictEqual(['All inboxes', 'Other apps', 'shop']);
 });

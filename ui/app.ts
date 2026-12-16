@@ -36,6 +36,9 @@ type AppState = {
     linkChecks: Record<string, LinkCheck[]>;
     /** The mail whose links are being checked. */
     checkingLinks: string | null;
+    /** The inbox shown: a project's name, '' for apps that didn't sign in, or null for all. */
+    inbox: string | null;
+    inboxMenuOpen: boolean;
 };
 
 const state: AppState = {
@@ -53,6 +56,8 @@ const state: AppState = {
     usage: null,
     linkChecks: {},
     checkingLinks: null,
+    inbox: null,
+    inboxMenuOpen: false,
 };
 
 /** The first element matching `selector`, or null. `T` is the kind of element it is. */
@@ -383,17 +388,65 @@ function renderCounts() {
     servicesCount.hidden = running === 0;
     servicesCount.textContent = SettingsLogic.badgeText(running);
 
-    const total = state.mails.length;
-    need('#mail-subtitle').textContent = total === 0 ? '' : unread > 0 ? `${unread} unread` : `${total} ${total === 1 ? 'mail' : 'mails'}`;
+    const shown = inboxMails();
+    const shownUnread = shown.filter((mail) => !mail.read).length;
+    const total = shown.length;
+    need('#mail-subtitle').textContent = total === 0 ? '' : shownUnread > 0 ? `${shownUnread} unread` : `${total} ${total === 1 ? 'mail' : 'mails'}`;
+    renderInboxPicker();
+}
+
+/** The mail in the inbox picked. */
+function inboxMails(): MailSummary[] {
+    return state.mails.filter((mail) => MailLogic.inInbox(mail, state.inbox));
+}
+
+/** The inbox picker, once mail came from more than one place. */
+function renderInboxPicker(): void {
+    const picker = need('#inbox-picker');
+    const found = MailLogic.inboxes(state.mails);
+    // A picked inbox that emptied stays pickable, so the view doesn't jump.
+    if (state.inbox !== null && !found.some((inbox) => inbox.value === state.inbox)) found.push({ value: state.inbox, label: MailLogic.inboxLabel(state.inbox), unread: 0 });
+    if (found.length < 2) {
+        picker.innerHTML = '';
+        return;
+    }
+    const count = (unread: number) => (unread ? ` (${unread})` : '');
+    const total = found.reduce((sum, inbox) => sum + inbox.unread, 0);
+    picker.innerHTML = choiceMenuHtml({
+        toggle: 'inbox-menu',
+        option: 'inbox',
+        value: state.inbox ?? '*',
+        label: MailLogic.inboxLabel(state.inbox),
+        groups: [
+            {
+                label: 'Inboxes',
+                options: [{ value: '*', label: `All inboxes${count(total)}` }, ...found.map((inbox) => ({ value: inbox.value, label: `${inbox.label}${count(inbox.unread)}` }))],
+            },
+        ],
+        open: state.inboxMenuOpen,
+        className: 'inbox-picker',
+        align: 'left',
+    });
+}
+
+function pickInbox(value: string): void {
+    state.inbox = value === '*' ? null : value;
+    state.inboxMenuOpen = false;
+    if (state.selectedId && !inboxMails().some((mail) => mail.id === state.selectedId)) {
+        state.selectedId = null;
+        state.detail = null;
+        renderMailDetail();
+    }
+    renderMailList();
 }
 
 // ---- Mail -------------------------------------------------------------------
 
 function filteredMails() {
     const query = state.search.trim().toLowerCase();
-    if (!query) return state.mails;
+    if (!query) return inboxMails();
 
-    return state.mails.filter((mail) => [mail.from, mail.subject, mail.preview, ...mail.to].some((field) => field?.toLowerCase().includes(query)));
+    return inboxMails().filter((mail) => [mail.from, mail.subject, mail.preview, ...mail.to].some((field) => field?.toLowerCase().includes(query)));
 }
 
 function renderMailList() {
@@ -405,15 +458,18 @@ function renderMailList() {
     } else if (mails.length === 0) {
         list.innerHTML = '<div class="list-empty">No mail matches your search</div>';
     } else {
+        // In "All inboxes", each mail says which project it came from.
+        const showInboxes = state.inbox === null && MailLogic.inboxes(state.mails).length > 1;
         list.innerHTML = mails
             .map((mail) => {
+                const inbox = showInboxes && mail.inbox ? `<span class="mail-item-inbox">${escapeHtml(mail.inbox)}</span>` : '';
                 const classes = ['mail-item', mail.read ? '' : 'unread', mail.id === state.selectedId ? 'selected' : '', state.newIds.has(mail.id) ? 'new' : ''].join(' ');
                 return `
                     <button class="${classes}" data-id="${escapeHtml(mail.id)}">
                         ${mail.read ? '' : '<span class="mail-item-unread"></span>'}
                         <div class="mail-item-top">
                             <span class="mail-item-from">${escapeHtml(displayName(mail.from))}</span>
-                            <span class="mail-item-meta">${mail.has_attachments ? icons.paperclip : ''}${escapeHtml(relativeTime(mail.received_at))}</span>
+                            <span class="mail-item-meta">${inbox}${mail.has_attachments ? icons.paperclip : ''}${escapeHtml(relativeTime(mail.received_at))}</span>
                         </div>
                         <div class="mail-item-subject">${escapeHtml(mail.subject)}</div>
                         <div class="mail-item-to">To ${escapeHtml(mail.to.map(displayName).join(', '))}</div>
@@ -843,16 +899,33 @@ function bindEvents() {
     });
 
     need('#mark-all-read').addEventListener('click', async () => {
-        await call('mark_all_read');
-        state.mails.forEach((mail) => (mail.read = true));
+        await call('mark_all_read', { inbox: state.inbox });
+        inboxMails().forEach((mail) => (mail.read = true));
         renderMailList();
     });
 
+    need('#inbox-picker').addEventListener('click', (event) => {
+        const option = closest(event, '[data-inbox]');
+        if (option) return pickInbox(option.dataset.inbox ?? '*');
+        if (closest(event, '[data-inbox-menu]')) {
+            state.inboxMenuOpen = !state.inboxMenuOpen;
+            renderInboxPicker();
+        }
+    });
+    document.addEventListener('mousedown', (event) => {
+        if (state.inboxMenuOpen && !closest(event, '#inbox-picker')) {
+            state.inboxMenuOpen = false;
+            renderInboxPicker();
+        }
+    });
+
     need('#clear-mails').addEventListener('click', async () => {
-        if (state.mails.length === 0) return;
+        const doomed = inboxMails();
+        if (doomed.length === 0) return;
+        const where = state.inbox === null ? '' : ` in ${MailLogic.inboxLabel(state.inbox)}`;
         const result = await showDialog({
-            title: 'Delete all mail?',
-            body: `All ${state.mails.length} caught mails are removed. This can't be undone.`,
+            title: state.inbox === null ? 'Delete all mail?' : `Delete the mail in ${MailLogic.inboxLabel(state.inbox)}?`,
+            body: `All ${doomed.length} caught mails${where} are removed. This can't be undone.`,
             actions: [
                 { label: 'Cancel', value: null },
                 { label: 'Delete all', value: 'delete', className: 'button-danger' },
@@ -860,8 +933,8 @@ function bindEvents() {
         });
         if (!result) return;
 
-        await call('clear_mails');
-        state.mails = [];
+        await call('clear_mails', { inbox: state.inbox });
+        state.mails = state.mails.filter((mail) => !MailLogic.inInbox(mail, state.inbox));
         state.selectedId = null;
         state.detail = null;
         renderMailList();
@@ -1059,10 +1132,10 @@ ContextMenu.register('.mail-item[data-id]', (item) => {
         { label: 'Copy Sender Address', run: () => copyText(emailAddress(mail.from)) },
         { label: 'Copy Subject', disabled: !mail.subject, run: () => copyText(mail.subject) },
         ContextMenu.SEPARATOR,
-        { label: 'Mark All as Read', disabled: !state.mails.some((candidate) => !candidate.read), run: () => need('#mark-all-read').click() },
+        { label: 'Mark All as Read', disabled: !inboxMails().some((candidate) => !candidate.read), run: () => need('#mark-all-read').click() },
         ContextMenu.SEPARATOR,
         { label: 'Delete', shortcut: mail.id === state.selectedId ? '⌫' : '', danger: true, run: () => deleteMail(mail.id) },
-        { label: 'Delete All Mail…', danger: true, run: () => need('#clear-mails').click() },
+        { label: state.inbox === null ? 'Delete All Mail…' : 'Delete All Mail in This Inbox…', danger: true, run: () => need('#clear-mails').click() },
     ];
 });
 

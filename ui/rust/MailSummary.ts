@@ -7,4 +7,8 @@ export type MailSummary = { id: string, from: string, to: Array<string>, envelop
 /**
  * The SMTP username the sending app signed in with; each agent's app gets its own.
  */
-smtp_user: string | null, };
+smtp_user: string | null, 
+/**
+ * The project it came from, named when it arrived; None for apps that didn't sign in.
+ */
+inbox: string | null, };

@@ -385,7 +385,7 @@ function mailSectionHtml(): string {
         ) +
             rowHtml(
                 'SMTP port',
-                'Send your apps’ mail to 127.0.0.1 on this port.',
+                'Send your apps’ mail to 127.0.0.1 on this port. Use the project’s name as the username to give it its own inbox.',
                 `<form class="inline-form" id="smtp-port-form">
                      <input type="text" inputmode="numeric" class="input input-port" id="smtp-port" value="${escapeHtml(state.smtp?.port ?? '')}" spellcheck="false">
                      <button class="button" type="submit">Apply</button>

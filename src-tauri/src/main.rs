@@ -102,14 +102,14 @@ fn delete_mail(app: AppHandle, store: State<Arc<MailStore>>, id: String) {
 }
 
 #[tauri::command]
-fn clear_mails(app: AppHandle, store: State<Arc<MailStore>>) {
-    store.clear();
+fn clear_mails(app: AppHandle, store: State<Arc<MailStore>>, inbox: Option<String>) {
+    store.clear(inbox.as_deref());
     update_badge(&app);
 }
 
 #[tauri::command]
-fn mark_all_read(app: AppHandle, store: State<Arc<MailStore>>) {
-    store.mark_all_read();
+fn mark_all_read(app: AppHandle, store: State<Arc<MailStore>>, inbox: Option<String>) {
+    store.mark_all_read(inbox.as_deref());
     update_badge(&app);
 }
 
@@ -994,6 +994,9 @@ fn main() {
             let hub = hub::Hub::new(app.state::<Arc<MailStore>>().inner().clone(), manager.clone());
             hub.set_agents(&agents);
             hub.set_browser(browser.clone());
+            // Weak: the agents reach the mail store through the hub, so a strong link would be a cycle.
+            let namer = Arc::downgrade(&agents);
+            app.state::<Arc<MailStore>>().name_inboxes_with(Box::new(move |user| namer.upgrade()?.inbox_for(user)));
             agents.set_tools(Arc::new(hub::HubTools(hub.clone())));
             agents.refresh_all();
             agents.watch_pull_requests();

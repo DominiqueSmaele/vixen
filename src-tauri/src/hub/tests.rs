@@ -151,6 +151,8 @@ async fn a_test_suite_lists_reads_waits_for_and_deletes_mail_over_http() {
     assert_eq!(all[0]["subject"], "Verify your address", "newest first");
     let (_, filtered) = get(api("?to=ANN&user=agent-1")).await;
     assert_eq!(filtered.as_array().map(Vec::len), Some(1));
+    let (_, inbox) = get(api("?inbox=agent-1")).await;
+    assert_eq!(inbox.as_array().map(Vec::len), Some(1));
 
     let (status, latest) = get(api("/latest?subject=verify")).await;
     assert_eq!(status, 200);

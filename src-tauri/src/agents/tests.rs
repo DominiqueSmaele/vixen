@@ -1343,6 +1343,10 @@ async fn gives_each_agent_its_own_app_database_and_setup() {
     assert!(notices.contains(&format!("It gets the address http://127.0.0.1:{port} for its app and its own database shop_add_a_checkout_page.")), "{notices}");
     let worktree_env = std::fs::read_to_string(view.agent.worktree.join(".env")).unwrap();
     assert!(worktree_env.contains("DB_DATABASE=shop_add_a_checkout_page") && worktree_env.contains("MAIL_USERNAME=agent-add-a-checkout-page"), "{worktree_env}");
+    let project = fixture.project.name.clone();
+    assert_eq!(fixture.manager.inbox_for("agent-add-a-checkout-page"), Some(project.clone()), "the agent's mail goes to its project's inbox");
+    assert_eq!(fixture.manager.inbox_for(&project.to_uppercase()), Some(project), "an app signed in as its project's name too");
+    assert_eq!(fixture.manager.inbox_for("someone-else"), None);
     assert_eq!(std::fs::read_to_string(view.agent.worktree.join("setup-ran.txt")).unwrap(), format!("port {port} db shop_add_a_checkout_page\n"));
 
     let transcript = fixture.manager.transcript(&id).unwrap();

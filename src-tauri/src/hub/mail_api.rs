@@ -2,7 +2,7 @@
 //! its links, wait for the next, and delete them. It lives on the hub's port, answers only
 //! programs on this Mac, and never marks mail read, since no person is looking.
 //!
-//! - `GET /api/mails?to=&subject=&user=&limit=` lists summaries, newest first.
+//! - `GET /api/mails?to=&subject=&user=&inbox=&limit=` lists summaries, newest first.
 //! - `GET /api/mails/latest?…` reads the newest match.
 //! - `GET /api/mails/wait?…&timeout=` waits for the next match to arrive.
 //! - `GET /api/mails/{id}` reads one; `GET /api/mails/{id}/raw` gives its source.
@@ -19,24 +19,25 @@ const DEFAULT_WAIT: u64 = 30;
 const MAX_WAIT: u64 = 300;
 const DEFAULT_LIMIT: usize = 50;
 
-/// What the query asks for: parts of the recipient and subject, and the SMTP username.
+/// What the query asks for: parts of the recipient and subject, the SMTP username and the inbox.
 struct Filter {
     to: Option<String>,
     subject: Option<String>,
     user: Option<String>,
+    inbox: Option<String>,
 }
 
 impl Filter {
     fn from(request: &Request) -> Self {
         let lower = |key: &str| request.query(key).map(str::to_lowercase);
-        Self { to: lower("to"), subject: lower("subject"), user: request.query("user").map(str::to_string) }
+        Self { to: lower("to"), subject: lower("subject"), user: request.query("user").map(str::to_string), inbox: request.query("inbox").map(str::to_string) }
     }
 
     fn matches(&self, mail: &MailSummary) -> bool {
         let to_ok = self.to.as_deref().is_none_or(|to| mail.to.iter().chain(&mail.envelope_to).any(|address| address.to_lowercase().contains(to)));
         let subject_ok = self.subject.as_deref().is_none_or(|subject| mail.subject.to_lowercase().contains(subject));
         let user_ok = self.user.as_deref().is_none_or(|user| mail.smtp_user.as_deref() == Some(user));
-        to_ok && subject_ok && user_ok
+        to_ok && subject_ok && user_ok && crate::mail::in_inbox(mail, self.inbox.as_deref())
     }
 }
 

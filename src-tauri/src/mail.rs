@@ -2,8 +2,8 @@ use base64::Engine;
 use mail_parser::{AddressList, Message, MessageParser};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// What the inbox list shows. Stored next to the raw `.eml` as `<id>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
@@ -22,6 +22,9 @@ pub struct MailSummary {
     /// The SMTP username the sending app signed in with; each agent's app gets its own.
     #[serde(default)]
     pub smtp_user: Option<String>,
+    /// The project it came from, named when it arrived; None for apps that didn't sign in.
+    #[serde(default)]
+    pub inbox: Option<String>,
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -46,11 +49,20 @@ pub struct MailDetail {
     pub links: Vec<String>,
 }
 
+/// Names the inbox for an SMTP username, or None to use the username itself.
+pub type InboxNamer = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// The caught mails, kept on disk so they survive a restart.
 pub struct MailStore {
     dir: PathBuf,
     mails: Mutex<Vec<MailSummary>>,
     counter: AtomicU64,
+    namer: OnceLock<InboxNamer>,
+}
+
+/// Whether `mail` is in `inbox`: None means every inbox, and "" the mail of apps that didn't sign in.
+pub fn in_inbox(mail: &MailSummary, inbox: Option<&str>) -> bool {
+    inbox.is_none_or(|inbox| mail.inbox.as_deref().unwrap_or_default() == inbox)
 }
 
 impl MailStore {
@@ -63,11 +75,18 @@ impl MailStore {
             .flatten()
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
             .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .filter_map(|json| serde_json::from_str(&json).ok())
+            .filter_map(|json| serde_json::from_str::<MailSummary>(&json).ok())
+            // Mail caught before inboxes goes in the inbox of the name its app signed in with.
+            .map(|mail| MailSummary { inbox: mail.inbox.clone().or_else(|| mail.smtp_user.clone()), ..mail })
             .collect();
         mails.sort_by(|a, b| b.received_at.cmp(&a.received_at));
 
-        Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0) }
+        Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0), namer: OnceLock::new() }
+    }
+
+    /// Set how SMTP usernames become inbox names; the first call wins.
+    pub fn name_inboxes_with(&self, namer: InboxNamer) {
+        let _ = self.namer.set(namer);
     }
 
     pub fn list(&self) -> Vec<MailSummary> {
@@ -84,6 +103,7 @@ impl MailStore {
         let id = format!("{}-{}", now.millis(), self.counter.fetch_add(1, Ordering::Relaxed));
 
         let parsed = MessageParser::new().parse(&raw);
+        let inbox = smtp_user.as_deref().map(|user| self.namer.get().and_then(|namer| namer(user)).unwrap_or_else(|| user.to_string()));
         let summary = MailSummary {
             id: id.clone(),
             from: parsed.as_ref().and_then(mail_parser::Message::from).map(|list| first_address(&list)).unwrap_or_default(),
@@ -96,6 +116,7 @@ impl MailStore {
             has_attachments: parsed.as_ref().is_some_and(|message| message.attachments().len() > 0),
             read: false,
             smtp_user,
+            inbox,
         };
 
         std::fs::write(self.eml_path(&id), &raw)?;
@@ -167,16 +188,18 @@ impl MailStore {
         self.mails.lock().unwrap().retain(|mail| mail.id != id);
     }
 
-    pub fn clear(&self) {
-        let ids: Vec<String> = self.list().into_iter().map(|mail| mail.id).collect();
+    /// Delete the mail in `inbox`, or all mail with None.
+    pub fn clear(&self, inbox: Option<&str>) {
+        let ids: Vec<String> = self.list().into_iter().filter(|mail| in_inbox(mail, inbox)).map(|mail| mail.id).collect();
         for id in ids {
             self.delete(&id);
         }
     }
 
-    pub fn mark_all_read(&self) {
+    /// Mark the mail in `inbox` read, or all mail with None.
+    pub fn mark_all_read(&self, inbox: Option<&str>) {
         let mut mails = self.mails.lock().unwrap();
-        for mail in mails.iter_mut().filter(|mail| !mail.read) {
+        for mail in mails.iter_mut().filter(|mail| !mail.read && in_inbox(mail, inbox)) {
             mail.read = true;
             let _ = self.write_summary(mail);
         }
@@ -297,4 +320,64 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
         })
         .find(|path| !path.exists())
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(subject: &str) -> Vec<u8> {
+        format!("From: shop@example.com\r\nTo: ann@example.com\r\nSubject: {subject}\r\n\r\nHello").into_bytes()
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vixen-mail-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn mail_goes_to_the_inbox_of_the_name_its_app_signed_in_as() {
+        let store = MailStore::open(folder("inboxes"));
+        store.name_inboxes_with(Box::new(|user| (user == "agent-fix-login").then(|| "Shop".to_string())));
+
+        let agent = store.add(raw("From an agent"), vec![], Some("agent-fix-login".into())).unwrap();
+        let named = store.add(raw("From the blog"), vec![], Some("blog".into())).unwrap();
+        let anonymous = store.add(raw("From anywhere"), vec![], None).unwrap();
+
+        assert_eq!(agent.inbox.as_deref(), Some("Shop"));
+        assert_eq!(named.inbox.as_deref(), Some("blog"));
+        assert_eq!(anonymous.inbox, None);
+    }
+
+    #[test]
+    fn clearing_or_reading_an_inbox_leaves_the_others_alone() {
+        let store = MailStore::open(folder("scoped"));
+        store.add(raw("Shop 1"), vec![], Some("shop".into())).unwrap();
+        store.add(raw("Shop 2"), vec![], Some("shop".into())).unwrap();
+        store.add(raw("Blog"), vec![], Some("blog".into())).unwrap();
+        store.add(raw("Nobody"), vec![], None).unwrap();
+
+        store.mark_all_read(Some("shop"));
+        assert_eq!(store.unread_count(), 2);
+        store.clear(Some(""));
+        let left: Vec<String> = store.list().into_iter().map(|mail| mail.subject).collect();
+        assert_eq!(left, ["Blog", "Shop 2", "Shop 1"]);
+        store.clear(None);
+        assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn mail_caught_before_inboxes_still_loads_into_the_inbox_it_signed_in_as() {
+        let dir = folder("old");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = r#"{"id":"1-0","from":"shop@example.com","to":["ann@example.com"],"envelope_to":["ann@example.com"],"subject":"Old","preview":"Hi","received_at":"2026-12-01T10:00:00Z","size":10,"has_attachments":false,"read":true,"smtp_user":"agent-fix-login"}"#;
+        std::fs::write(dir.join("1-0.json"), old).unwrap();
+        std::fs::write(dir.join("1-0.eml"), raw("Old")).unwrap();
+
+        let mails = MailStore::open(dir).list();
+
+        assert_eq!(mails.len(), 1);
+        assert_eq!(mails[0].inbox.as_deref(), Some("agent-fix-login"));
+    }
 }
