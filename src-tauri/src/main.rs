@@ -972,6 +972,7 @@ fn main() {
 
             let hub = hub::Hub::new(app.state::<Arc<MailStore>>().inner().clone(), manager.clone());
             hub.set_agents(&agents);
+            hub.set_browser(browser.clone());
             agents.set_tools(Arc::new(hub::HubTools(hub.clone())));
             agents.refresh_all();
             agents.watch_pull_requests();
@@ -1088,6 +1089,7 @@ fn main() {
         RunEvent::Reopen { .. } => show_main_window(app),
         RunEvent::Exit => {
             app.state::<Arc<AgentManager>>().stop_all();
+            app.state::<Arc<browser::Browser>>().stop_now();
             app.state::<Arc<ServiceManager>>().stop_all_blocking();
         }
         _ => {}

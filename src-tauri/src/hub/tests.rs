@@ -137,6 +137,56 @@ fn changing_things_asks_first_only_in_ask_first_mode() {
     assert_eq!(tools::decide("auto", "service_start", &json!({})), Decision::Allow);
 }
 
+#[tokio::test]
+async fn the_browser_tools_are_offered_once_vixen_has_a_browser_and_looking_never_asks() {
+    let hub = Hub::new(Arc::new(MailStore::open(mail_dir("browser-tools"))), Arc::new(FakeServices));
+    let names = |hub: &Hub| tools::specs(hub, "agent-1").into_iter().map(|spec| spec.name).collect::<Vec<_>>();
+    assert!(!names(&hub).iter().any(|name| name.starts_with("browser_")));
+    assert!(!tools::is_ours(&hub, "agent-1", "browser_open"));
+
+    let dir = std::env::temp_dir().join(format!("vixen-hub-browser-{}", std::process::id()));
+    hub.set_browser(crate::browser::Browser::new(dir, Arc::new(|_: &crate::browser::BrowserStatus| {})));
+    let offered = names(&hub);
+    for tool in ["browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_select", "browser_press", "browser_console", "browser_close"] {
+        assert!(offered.iter().any(|name| name == tool), "{tool} in {offered:?}");
+        assert!(tools::is_ours(&hub, "agent-1", tool));
+    }
+    assert!(tools::instructions(&hub, "agent-1").contains("browser_open"));
+    assert_eq!(tools::decide("default", "browser_snapshot", &json!({})), Decision::Allow);
+    assert_eq!(tools::decide("default", "browser_console", &json!({})), Decision::Allow);
+    assert_eq!(tools::decide("default", "browser_click", &json!({"ref": "e1"})), Decision::Ask);
+    assert_eq!(tools::decide("auto", "browser_open", &json!({"url": "/"})), Decision::Allow);
+
+    // Looking at a page that was never opened doesn't start the browser.
+    let snapshot = tools::call(&hub, "agent-1", "browser_snapshot", &json!({})).await;
+    assert!(snapshot.is_error && snapshot.output.contains("Open one with browser_open first"), "{}", snapshot.output);
+    let closed = tools::call(&hub, "agent-1", "browser_close", &json!({})).await;
+    assert_eq!(closed.output, "No tab was open.");
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_through_vixens_tools_signs_up_and_reads_the_console() {
+    let hub = Hub::new(Arc::new(MailStore::open(mail_dir("browser-real"))), Arc::new(FakeServices));
+    hub.set_browser(crate::browser::tests::real_browser());
+    let site = crate::browser::tests::site().await;
+    let call = |name: &'static str, input: Value| {
+        let hub = hub.clone();
+        async move { tools::call(&hub, "agent-1", name, &input).await }
+    };
+    let page = call("browser_open", json!({"url": format!("{site}/")})).await;
+    assert!(!page.is_error && page.output.contains("textbox \"Email\""), "{}", page.output);
+    let email = page.output.lines().find(|line| line.contains("textbox \"Email\"")).and_then(|line| line.split("[ref=").nth(1)).and_then(|rest| rest.split(']').next()).unwrap();
+    let welcome = call("browser_type", json!({"ref": email, "text": "ada@example.com", "submit": true})).await;
+    assert!(welcome.output.contains("Welcome ada@example.com"), "{}", welcome.output);
+    let console = call("browser_console", json!({})).await;
+    assert!(console.output.contains("[error] boom"), "{}", console.output);
+    let missing = call("browser_press", json!({"key": "F13"})).await;
+    assert!(missing.is_error && missing.output.contains("Type text with browser_type"), "{}", missing.output);
+    assert_eq!(call("browser_close", json!({})).await.output, "Closed the tab; its cookies are gone.");
+    hub.browser().unwrap().stop().await;
+}
+
 use std::time::Duration;
 
 /// The real Claude Code CLI reaching the hub as an MCP server. Costs a cent; run with `npm run test:claude`.

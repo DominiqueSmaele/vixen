@@ -1,6 +1,7 @@
 //! Vixen's hub: a small HTTP server on 127.0.0.1 that gives agents Vixen's own tools. Claude
 //! Code reaches them as an MCP server; agents in Vixen's engine call the same tools directly.
 
+mod browser;
 pub mod http;
 pub mod team;
 mod tools;
@@ -36,6 +37,8 @@ pub struct Hub {
     pub mail: Arc<MailStore>,
     pub services: Arc<dyn Services>,
     agents: OnceLock<Weak<AgentManager>>,
+    /// The headless browser agents try their app in.
+    browser: OnceLock<Arc<crate::browser::Browser>>,
     /// Each caller's secret for the MCP endpoint, so one agent can't act as another.
     tokens: Mutex<HashMap<String, Caller>>,
     port: AtomicU16,
@@ -55,11 +58,28 @@ struct Caller {
 impl Hub {
     pub fn new(mail: Arc<MailStore>, services: Arc<dyn Services>) -> Arc<Self> {
         let (mail_events, _) = broadcast::channel(64);
-        Arc::new(Self { mail, services, agents: OnceLock::new(), tokens: Mutex::new(HashMap::new()), port: AtomicU16::new(0), mail_events, calls: Mutex::new(HashMap::new()) })
+        Arc::new(Self {
+            mail,
+            services,
+            agents: OnceLock::new(),
+            browser: OnceLock::new(),
+            tokens: Mutex::new(HashMap::new()),
+            port: AtomicU16::new(0),
+            mail_events,
+            calls: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn set_agents(&self, agents: &Arc<AgentManager>) {
         let _ = self.agents.set(Arc::downgrade(agents));
+    }
+
+    pub fn set_browser(&self, browser: Arc<crate::browser::Browser>) {
+        let _ = self.browser.set(browser);
+    }
+
+    pub fn browser(&self) -> Option<&Arc<crate::browser::Browser>> {
+        self.browser.get()
     }
 
     pub fn agents(&self) -> Option<Arc<AgentManager>> {
@@ -213,7 +233,7 @@ impl Hub {
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": SERVER_NAME, "title": "Vixen", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app and its fellow agents."
+                "instructions": "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app, a headless browser to try it in, and its fellow agents."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(

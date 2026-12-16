@@ -1,0 +1,510 @@
+//! One agent's tab in the browser, with its own cookies and storage. It opens pages, acts
+//! on elements by the refs the outline shows, and keeps what the page logged (console
+//! messages, uncaught errors, failed requests) until the agent reads it.
+
+use super::cdp::{Connection, Event};
+use super::snapshot;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+/// The window size pages are laid out for.
+const VIEWPORT: (u32, u32) = (1280, 800);
+/// How long a page may take to load after it was opened or a click started a navigation.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a click or key may keep the page busy before the outline is taken anyway.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long nothing may be loading before the page counts as settled.
+const QUIET: Duration = Duration::from_millis(300);
+/// How long an action waits for the requests or navigation it started to show up.
+const REACTION: Duration = Duration::from_millis(150);
+/// The most log lines kept between reads.
+const MAX_LOG: usize = 200;
+/// The keys `press` knows: name, DOM code, Windows key code, and the text it types.
+const KEYS: &[(&str, &str, i64, &str)] = &[
+    ("Enter", "Enter", 13, "\r"),
+    ("Tab", "Tab", 9, ""),
+    ("Escape", "Escape", 27, ""),
+    ("Backspace", "Backspace", 8, ""),
+    ("Delete", "Delete", 46, ""),
+    ("Space", "Space", 32, " "),
+    ("ArrowUp", "ArrowUp", 38, ""),
+    ("ArrowDown", "ArrowDown", 40, ""),
+    ("ArrowLeft", "ArrowLeft", 37, ""),
+    ("ArrowRight", "ArrowRight", 39, ""),
+    ("Home", "Home", 36, ""),
+    ("End", "End", 35, ""),
+    ("PageUp", "PageUp", 33, ""),
+    ("PageDown", "PageDown", 34, ""),
+];
+
+/// What the page did, as its events report it.
+struct Activity {
+    log: VecDeque<String>,
+    /// Lines that didn't fit since the last read.
+    dropped: usize,
+    /// Errors among the lines not read yet.
+    unread_errors: usize,
+    loads: u64,
+    navigations: u64,
+    loading: bool,
+    /// Requests still waiting for an answer, by id, with their address.
+    requests: HashMap<String, String>,
+    /// When the last request in flight finished.
+    quiet_since: Instant,
+}
+
+impl Activity {
+    fn note(&mut self, line: String, error: bool) {
+        if self.log.len() >= MAX_LOG {
+            self.log.pop_front();
+            self.dropped += 1;
+        }
+        self.log.push_back(line);
+        if error {
+            self.unread_errors += 1;
+        }
+    }
+}
+
+pub struct Page {
+    connection: Arc<Connection>,
+    session: String,
+    /// The tab's id, which is also its main frame's id.
+    target: String,
+    /// Its own cookies and storage, gone when it closes.
+    context: String,
+    activity: Arc<Mutex<Activity>>,
+    changed: Arc<Notify>,
+    last_used: Mutex<Instant>,
+}
+
+impl Page {
+    /// A new tab in a context of its own, sized like a laptop's window.
+    pub async fn create(connection: Arc<Connection>, user_agent: &str) -> Result<Arc<Self>, String> {
+        let context = connection.call(None, "Target.createBrowserContext", json!({})).await?["browserContextId"].as_str().unwrap_or_default().to_string();
+        let target =
+            connection.call(None, "Target.createTarget", json!({ "url": "about:blank", "browserContextId": context })).await?["targetId"].as_str().unwrap_or_default().to_string();
+        let session = connection.call(None, "Target.attachToTarget", json!({ "targetId": target, "flatten": true })).await?["sessionId"].as_str().unwrap_or_default().to_string();
+        let page = Arc::new(Self {
+            connection: connection.clone(),
+            session: session.clone(),
+            target,
+            context,
+            activity: Arc::new(Mutex::new(Activity {
+                log: VecDeque::new(),
+                dropped: 0,
+                unread_errors: 0,
+                loads: 0,
+                navigations: 0,
+                loading: false,
+                requests: HashMap::new(),
+                quiet_since: Instant::now(),
+            })),
+            changed: Arc::new(Notify::new()),
+            last_used: Mutex::new(Instant::now()),
+        });
+        page.watch(connection.listen(&session));
+        for domain in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
+            page.call(domain, json!({})).await?;
+        }
+        page.call("Emulation.setDeviceMetricsOverride", json!({ "width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false })).await?;
+        if !user_agent.is_empty() {
+            page.call("Network.setUserAgentOverride", json!({ "userAgent": user_agent })).await?;
+        }
+        Ok(page)
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.connection.call(Some(&self.session), method, params).await
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.connection.is_closed()
+    }
+
+    pub fn idle_for(&self) -> Duration {
+        self.last_used.lock().unwrap().elapsed()
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
+    }
+
+    /// Close the tab and forget its cookies.
+    pub async fn close(&self) {
+        self.connection.forget(&self.session);
+        let _ = self.connection.call(None, "Target.disposeBrowserContext", json!({ "browserContextId": self.context })).await;
+    }
+
+    /// Keep track of what the page does, and accept the dialogs it opens so it never hangs on one.
+    fn watch(&self, mut events: tokio::sync::mpsc::UnboundedReceiver<Event>) {
+        let (activity, changed, target) = (self.activity.clone(), self.changed.clone(), self.target.clone());
+        let (connection, session) = (self.connection.clone(), self.session.clone());
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if event.method == "Page.javascriptDialogOpening" {
+                    let (connection, session) = (connection.clone(), session.clone());
+                    tokio::spawn(async move {
+                        let _ = connection.call(Some(&session), "Page.handleJavaScriptDialog", json!({ "accept": true })).await;
+                    });
+                }
+                record(&mut activity.lock().unwrap(), &target, &event);
+                changed.notify_waiters();
+            }
+        });
+    }
+
+    fn counts(&self) -> (u64, u64) {
+        let activity = self.activity.lock().unwrap();
+        (activity.navigations, activity.loads)
+    }
+
+    /// Wait until a navigation that started after `before` has loaded and no request is in
+    /// flight for a moment, or `limit` has passed.
+    async fn settle(&self, before: (u64, u64), limit: Duration) {
+        let started = Instant::now();
+        loop {
+            let notified = self.changed.notified();
+            let settled = {
+                let activity = self.activity.lock().unwrap();
+                let navigating = activity.navigations > before.0 && (activity.loading || activity.loads == before.1);
+                !navigating && activity.requests.is_empty() && activity.quiet_since.elapsed() >= QUIET
+            };
+            if settled || started.elapsed() >= limit {
+                return;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
+        }
+    }
+
+    /// Open `url` and wait for it to load. Returns the outline.
+    pub async fn open(&self, url: &str) -> Result<String, String> {
+        self.touch();
+        let before = self.counts();
+        let answer = self.call("Page.navigate", json!({ "url": url })).await?;
+        if let Some(error) = answer["errorText"].as_str().filter(|error| !error.is_empty()) {
+            return Err(navigation_error(url, error));
+        }
+        self.settle(before, LOAD_TIMEOUT).await;
+        self.snapshot().await
+    }
+
+    /// The page as an outline, with refs on what can be acted on.
+    pub async fn snapshot(&self) -> Result<String, String> {
+        self.touch();
+        let tree = self.call("Accessibility.getFullAXTree", json!({})).await?;
+        let mut outline = snapshot::render(tree["nodes"].as_array().map(Vec::as_slice).unwrap_or_default());
+        let errors = self.activity.lock().unwrap().unread_errors;
+        if errors > 0 {
+            outline.push_str(&format!(
+                "\n\nThe page logged {errors} new {}; read {} with browser_console.",
+                if errors == 1 { "error" } else { "errors" },
+                if errors == 1 { "it" } else { "them" }
+            ));
+        }
+        Ok(outline)
+    }
+
+    /// Click the middle of the element, as a person would.
+    pub async fn click(&self, reference: &str) -> Result<String, String> {
+        self.touch();
+        let node = node_id(reference)?;
+        let hidden = || format!("{reference} isn't visible on the page, so it can't be clicked. Take a new snapshot; it may be hidden, covered or gone.");
+        let _ = self.call("DOM.scrollIntoViewIfNeeded", json!({ "backendNodeId": node })).await;
+        let quads = self
+            .call("DOM.getContentQuads", json!({ "backendNodeId": node }))
+            .await
+            .map_err(|error| if error.contains("content quads") { hidden() } else { stale_or(reference, error) })?;
+        let (x, y) = middle(&quads["quads"]).ok_or_else(hidden)?;
+        let before = self.counts();
+        let mouse = |kind: &str| json!({ "type": kind, "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 });
+        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y })).await?;
+        self.call("Input.dispatchMouseEvent", mouse("mousePressed")).await?;
+        self.call("Input.dispatchMouseEvent", mouse("mouseReleased")).await?;
+        self.after_action(before).await
+    }
+
+    /// Replace what's in a field with `text`, and press Enter after it when `submit` is set.
+    pub async fn type_text(&self, reference: &str, text: &str, submit: bool) -> Result<String, String> {
+        self.touch();
+        let node = node_id(reference)?;
+        self.call("DOM.focus", json!({ "backendNodeId": node })).await.map_err(|error| stale_or(reference, error))?;
+        let object = self.object(node).await.map_err(|error| stale_or(reference, error))?;
+        // Select what's there, so typing replaces it.
+        let select_all = "function() { if (typeof this.select === 'function' && this.tagName !== 'SELECT') { this.select(); } else if (this.isContentEditable) { const range = document.createRange(); range.selectNodeContents(this); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range); } }";
+        self.call("Runtime.callFunctionOn", json!({ "objectId": object, "functionDeclaration": select_all })).await?;
+        let before = self.counts();
+        if text.is_empty() {
+            self.key("Backspace").await?;
+        } else {
+            self.call("Input.insertText", json!({ "text": text })).await?;
+        }
+        if submit {
+            self.key("Enter").await?;
+        }
+        self.after_action(before).await
+    }
+
+    /// Pick an option of a select box by its label or value.
+    pub async fn select(&self, reference: &str, option: &str) -> Result<String, String> {
+        self.touch();
+        let object = self.object(node_id(reference)?).await.map_err(|error| stale_or(reference, error))?;
+        let pick = "function(wanted) { if (this.tagName !== 'SELECT') return 'not a select'; const options = [...this.options]; const option = options.find((o) => o.label === wanted || o.value === wanted || o.text.trim() === wanted); if (!option) return 'no option: ' + options.map((o) => o.label).join(', '); this.value = option.value; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); return ''; }";
+        let before = self.counts();
+        let answer =
+            self.call("Runtime.callFunctionOn", json!({ "objectId": object, "functionDeclaration": pick, "arguments": [{ "value": option }], "returnByValue": true })).await?;
+        match answer["result"]["value"].as_str().unwrap_or_default() {
+            "" => self.after_action(before).await,
+            "not a select" => Err(format!("{reference} isn't a select box. Click it, then click the option instead.")),
+            other => Err(format!("{reference} has no option “{option}”. Its options: {}.", other.trim_start_matches("no option: "))),
+        }
+    }
+
+    /// Press a key on whatever has focus.
+    pub async fn press(&self, key: &str) -> Result<String, String> {
+        self.touch();
+        let before = self.counts();
+        self.key(key).await?;
+        self.after_action(before).await
+    }
+
+    async fn key(&self, name: &str) -> Result<(), String> {
+        let wanted = name.trim();
+        let (key, code, key_code, text) = KEYS.iter().find(|(key, ..)| key.eq_ignore_ascii_case(wanted)).copied().ok_or_else(|| {
+            format!("Vixen can't press “{wanted}”. It can press {}. Type text with browser_type.", KEYS.iter().map(|(key, ..)| *key).collect::<Vec<_>>().join(", "))
+        })?;
+        let key = if key == "Space" { " " } else { key };
+        let down = if text.is_empty() {
+            json!({ "type": "rawKeyDown", "key": key, "code": code, "windowsVirtualKeyCode": key_code })
+        } else {
+            json!({ "type": "keyDown", "key": key, "code": code, "windowsVirtualKeyCode": key_code, "text": text, "unmodifiedText": text })
+        };
+        self.call("Input.dispatchKeyEvent", down).await?;
+        self.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": key_code })).await?;
+        Ok(())
+    }
+
+    /// Give what the action started a moment to show up, wait for it, then show the page.
+    async fn after_action(&self, before: (u64, u64)) -> Result<String, String> {
+        tokio::time::sleep(REACTION).await;
+        let navigated = self.counts().0 > before.0;
+        self.settle(before, if navigated { LOAD_TIMEOUT } else { ACTION_TIMEOUT }).await;
+        self.snapshot().await
+    }
+
+    async fn object(&self, node: i64) -> Result<String, String> {
+        let answer = self.call("DOM.resolveNode", json!({ "backendNodeId": node })).await?;
+        answer["object"]["objectId"].as_str().map(str::to_string).ok_or_else(|| "The browser couldn't find that element.".to_string())
+    }
+
+    /// What the page logged since the last read: console messages, uncaught errors, failed requests.
+    pub fn console(&self) -> String {
+        self.touch();
+        let mut activity = self.activity.lock().unwrap();
+        let dropped = std::mem::take(&mut activity.dropped);
+        activity.unread_errors = 0;
+        let lines: Vec<String> = activity.log.drain(..).collect();
+        if lines.is_empty() {
+            return "Nothing new in the console.".into();
+        }
+        let mut out = String::new();
+        if dropped > 0 {
+            out.push_str(&format!("({dropped} older lines didn't fit and are gone.)\n"));
+        }
+        out.push_str(&lines.join("\n"));
+        out
+    }
+}
+
+/// Update what the page did from one of its events.
+fn record(activity: &mut Activity, main_frame: &str, event: &Event) {
+    let params = &event.params;
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    match event.method.as_str() {
+        "Page.frameStartedLoading" if params["frameId"] == main_frame => {
+            activity.loading = true;
+            activity.navigations += 1;
+        }
+        "Page.frameStoppedLoading" if params["frameId"] == main_frame => activity.loading = false,
+        "Page.loadEventFired" => activity.loads += 1,
+        "Network.requestWillBeSent" => {
+            // These stay open on purpose; waiting for them would never end.
+            if !matches!(params["type"].as_str(), Some("EventSource" | "WebSocket" | "Ping")) {
+                activity.requests.insert(text(&params["requestId"]), text(&params["request"]["url"]));
+            }
+        }
+        "Network.loadingFinished" => finish_request(activity, &text(&params["requestId"])),
+        "Network.loadingFailed" => {
+            let url = activity.requests.get(&text(&params["requestId"])).cloned().unwrap_or_default();
+            finish_request(activity, &text(&params["requestId"]));
+            if !params["canceled"].as_bool().unwrap_or(false) && !url.is_empty() {
+                activity.note(format!("[request failed] {url}: {}", text(&params["errorText"])), true);
+            }
+        }
+        "Network.responseReceived" => {
+            // Answered is enough: a body the page never reads never finishes loading.
+            finish_request(activity, &text(&params["requestId"]));
+            let status = params["response"]["status"].as_u64().unwrap_or(0);
+            if status >= 400 {
+                activity.note(format!("[http {status}] {}", text(&params["response"]["url"])), true);
+            }
+        }
+        "Runtime.consoleAPICalled" => {
+            let kind = params["type"].as_str().unwrap_or("log");
+            let words: Vec<String> = params["args"].as_array().into_iter().flatten().map(remote_value).collect();
+            activity.note(format!("[{kind}] {}", words.join(" ")), matches!(kind, "error" | "assert"));
+        }
+        "Runtime.exceptionThrown" => {
+            let details = &params["exceptionDetails"];
+            let message = details["exception"]["description"].as_str().or_else(|| details["text"].as_str()).unwrap_or("Uncaught error");
+            activity.note(format!("[uncaught] {message}"), true);
+        }
+        // Network problems already arrive above; the rest (security, CSP, deprecations) only shows here.
+        "Log.entryAdded" if params["entry"]["source"] != "network" => {
+            let level = params["entry"]["level"].as_str().unwrap_or("info");
+            if matches!(level, "error" | "warning") {
+                activity.note(format!("[{level}] {}", text(&params["entry"]["text"])), level == "error");
+            }
+        }
+        "Page.javascriptDialogOpening" => {
+            activity.note(format!("[dialog] {} “{}”: Vixen accepted it.", text(&params["type"]), text(&params["message"])), false);
+        }
+        _ => {}
+    }
+}
+
+fn finish_request(activity: &mut Activity, id: &str) {
+    if activity.requests.remove(id).is_some() && activity.requests.is_empty() {
+        activity.quiet_since = Instant::now();
+    }
+}
+
+/// A console argument as it would print: strings bare, objects by their description.
+fn remote_value(object: &Value) -> String {
+    match &object["value"] {
+        Value::String(text) => text.clone(),
+        Value::Null => object["description"].as_str().or_else(|| object["type"].as_str()).unwrap_or_default().to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn node_id(reference: &str) -> Result<i64, String> {
+    snapshot::parse_ref(reference).ok_or_else(|| format!("“{reference}” isn't a ref. Use one the snapshot shows, such as e12."))
+}
+
+/// Chrome's answer for an element that no longer exists, said so the agent knows what to do.
+fn stale_or(reference: &str, error: String) -> String {
+    if error.contains("No node") || error.contains("Could not find node") || error.contains("not found") {
+        format!("{reference} is no longer on the page. Take a new snapshot and use a ref from it.")
+    } else {
+        error
+    }
+}
+
+/// The middle of the first box with an area.
+fn middle(quads: &Value) -> Option<(f64, f64)> {
+    quads.as_array()?.iter().filter_map(Value::as_array).find_map(|quad| {
+        let points: Vec<f64> = quad.iter().filter_map(Value::as_f64).collect();
+        if points.len() != 8 {
+            return None;
+        }
+        let xs = [points[0], points[2], points[4], points[6]];
+        let ys = [points[1], points[3], points[5], points[7]];
+        let width = xs.iter().copied().fold(f64::MIN, f64::max) - xs.iter().copied().fold(f64::MAX, f64::min);
+        let height = ys.iter().copied().fold(f64::MIN, f64::max) - ys.iter().copied().fold(f64::MAX, f64::min);
+        (width > 0.5 && height > 0.5).then(|| (xs.iter().sum::<f64>() / 4.0, ys.iter().sum::<f64>() / 4.0))
+    })
+}
+
+/// Chrome's network error, said so the agent knows what to do.
+fn navigation_error(url: &str, error: &str) -> String {
+    match error {
+        "net::ERR_CONNECTION_REFUSED" => format!("Nothing answers at {url}. If it's this worktree's app, start it with dev_server first."),
+        "net::ERR_NAME_NOT_RESOLVED" => format!("{url}'s host name doesn't exist. Check the address."),
+        "net::ERR_INTERNET_DISCONNECTED" => "This Mac isn't connected to the internet.".into(),
+        "net::ERR_ABORTED" => format!("Opening {url} stopped before it finished; it may be a download, which the browser doesn't save."),
+        _ => format!("Couldn't open {url}: {error}."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn activity() -> Activity {
+        Activity { log: VecDeque::new(), dropped: 0, unread_errors: 0, loads: 0, navigations: 0, loading: false, requests: HashMap::new(), quiet_since: Instant::now() }
+    }
+
+    fn event(method: &str, params: Value) -> Event {
+        Event { method: method.into(), params }
+    }
+
+    #[test]
+    fn the_console_keeps_errors_failed_requests_and_dialogs_but_not_open_streams() {
+        let mut seen = activity();
+        let events = [
+            event("Runtime.consoleAPICalled", json!({"type": "log", "args": [{"type": "string", "value": "hello"}, {"type": "number", "value": 3}]})),
+            event("Runtime.consoleAPICalled", json!({"type": "error", "args": [{"type": "object", "description": "TypeError: x is undefined"}]})),
+            event("Runtime.exceptionThrown", json!({"exceptionDetails": {"text": "Uncaught", "exception": {"description": "ReferenceError: foo is not defined"}}})),
+            event("Network.requestWillBeSent", json!({"requestId": "1", "request": {"url": "http://localhost:8000/api/users"}, "type": "Fetch"})),
+            event("Network.responseReceived", json!({"requestId": "1", "response": {"status": 500, "url": "http://localhost:8000/api/users"}})),
+            event("Network.requestWillBeSent", json!({"requestId": "2", "request": {"url": "http://localhost:8000/missing.js"}, "type": "Script"})),
+            event("Network.loadingFailed", json!({"requestId": "2", "errorText": "net::ERR_CONNECTION_RESET"})),
+            event("Network.requestWillBeSent", json!({"requestId": "3", "request": {"url": "http://localhost:8000/events"}, "type": "EventSource"})),
+            event("Log.entryAdded", json!({"entry": {"source": "network", "level": "error", "text": "Failed to load resource"}})),
+            event("Log.entryAdded", json!({"entry": {"source": "security", "level": "error", "text": "Refused to load the script"}})),
+            event("Page.javascriptDialogOpening", json!({"type": "confirm", "message": "Delete it?"})),
+        ];
+        for event in &events {
+            record(&mut seen, "main", event);
+        }
+        assert!(seen.requests.is_empty(), "answered requests and streams that stay open aren't waited for");
+        assert_eq!(seen.unread_errors, 5);
+        assert_eq!(
+            seen.log.iter().cloned().collect::<Vec<_>>(),
+            [
+                "[log] hello 3",
+                "[error] TypeError: x is undefined",
+                "[uncaught] ReferenceError: foo is not defined",
+                "[http 500] http://localhost:8000/api/users",
+                "[request failed] http://localhost:8000/missing.js: net::ERR_CONNECTION_RESET",
+                "[error] Refused to load the script",
+                "[dialog] confirm “Delete it?”: Vixen accepted it.",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_main_frame_counts_as_navigating_and_old_lines_make_room() {
+        let mut seen = activity();
+        record(&mut seen, "main", &event("Page.frameStartedLoading", json!({"frameId": "iframe"})));
+        assert_eq!((seen.navigations, seen.loading), (0, false));
+        record(&mut seen, "main", &event("Page.frameStartedLoading", json!({"frameId": "main"})));
+        assert_eq!((seen.navigations, seen.loading), (1, true));
+        record(&mut seen, "main", &event("Page.frameStoppedLoading", json!({"frameId": "main"})));
+        assert!(!seen.loading);
+        for i in 0..MAX_LOG + 5 {
+            seen.note(format!("line {i}"), false);
+        }
+        assert_eq!((seen.log.len(), seen.dropped), (MAX_LOG, 5));
+        assert_eq!(seen.log.front().map(String::as_str), Some("line 5"));
+    }
+
+    #[test]
+    fn clicks_land_in_the_middle_of_the_first_visible_box() {
+        assert_eq!(middle(&json!([[0, 0, 0, 0, 0, 0, 0, 0], [10, 20, 110, 20, 110, 60, 10, 60]])), Some((60.0, 40.0)));
+        assert_eq!(middle(&json!([])), None);
+        assert_eq!(middle(&json!([[1, 2, 3]])), None);
+    }
+
+    #[test]
+    fn errors_say_what_to_do_next() {
+        assert!(navigation_error("http://localhost:8001/", "net::ERR_CONNECTION_REFUSED").contains("dev_server"));
+        assert!(stale_or("e12", "No node with given id found".into()).contains("Take a new snapshot"));
+        assert_eq!(stale_or("e12", "Something else".into()), "Something else");
+        assert!(node_id("button").unwrap_err().contains("isn't a ref"));
+    }
+}

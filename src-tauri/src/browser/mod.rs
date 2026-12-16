@@ -1,12 +1,40 @@
 //! The browser agents use to try their app end to end: a headless Chrome that Vixen
-//! downloads into its own folder the first time it's needed (`install`). Settings shows
-//! whether it's there and lets the user download or remove it.
+//! downloads into its own folder the first time it's needed (`install`), starts when an
+//! agent first opens a page, and talks to over a pipe (`cdp`). Each agent gets a tab with
+//! its own cookies (`page`); tabs nobody used for a while close, and the browser stops
+//! once none are left.
 
+mod cdp;
 pub mod install;
+pub mod page;
+mod snapshot;
 
+use page::Page;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+/// How long a tab stays open without being used.
+const IDLE: Duration = Duration::from_mins(10);
+/// How often idle tabs are looked for.
+const IDLE_CHECK: Duration = Duration::from_mins(1);
+/// Chrome's switches: a fresh profile that never syncs, updates, prompts or asks the Keychain.
+const SWITCHES: &[&str] = &[
+    "--remote-debugging-pipe",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--use-mock-keychain",
+    "--password-store=basic",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--mute-audio",
+    "--hide-scrollbars",
+];
 
 /// What Settings shows about the browser.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, ts_rs::TS)]
@@ -33,7 +61,32 @@ pub struct Browser {
     announce: Announce,
     /// One download at a time: agents that need the browser together wait for the same one.
     installing: tokio::sync::Mutex<()>,
+    /// The browser while it runs. Taken before `tabs` when both are wanted.
+    running: tokio::sync::Mutex<Option<Running>>,
+    /// Each agent's tab, by agent id.
+    tabs: Mutex<HashMap<String, Arc<Page>>>,
 }
+
+/// A running browser.
+struct Running {
+    connection: Arc<cdp::Connection>,
+    /// Its process group, which its helper processes share.
+    pid: u32,
+    profile: PathBuf,
+    /// Chrome's own, without the "Headless" that makes some sites serve a different page.
+    user_agent: String,
+    _child: tokio::process::Child,
+}
+
+impl Running {
+    fn stop(&self) {
+        crate::process::signal_group(self.pid, libc::SIGKILL);
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+/// Numbers each browser's profile folder, so two never share one.
+static PROFILES: AtomicU64 = AtomicU64::new(0);
 
 impl Browser {
     pub fn new(dir: PathBuf, announce: Announce) -> Arc<Self> {
@@ -43,7 +96,16 @@ impl Browser {
     pub fn with_index(dir: PathBuf, index_url: String, announce: Announce) -> Arc<Self> {
         let status = BrowserStatus { version: install::installed(&dir).map(|(version, _)| version), ..BrowserStatus::default() };
         let web = reqwest::Client::builder().user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"))).build().unwrap_or_default();
-        Arc::new(Self { dir, index_url, web, status: Mutex::new(status), announce, installing: tokio::sync::Mutex::new(()) })
+        Arc::new(Self {
+            dir,
+            index_url,
+            web,
+            status: Mutex::new(status),
+            announce,
+            installing: tokio::sync::Mutex::new(()),
+            running: tokio::sync::Mutex::new(None),
+            tabs: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn status(&self) -> BrowserStatus {
@@ -95,16 +157,140 @@ impl Browser {
     /// Delete the downloaded browser. Agents download it again when they next need it.
     pub async fn remove(&self) -> Result<(), String> {
         let _not_while_installing = self.installing.lock().await;
+        self.stop().await;
         if self.dir.exists() {
             std::fs::remove_dir_all(&self.dir).map_err(|e| format!("Couldn't remove the browser: {e}"))?;
         }
         self.set_status(|status| *status = BrowserStatus::default());
         Ok(())
     }
+
+    /// The browser's program, downloading it first if it isn't there yet.
+    async fn program(&self) -> Result<PathBuf, String> {
+        if let Some((_, program)) = install::installed(&self.dir) {
+            return Ok(program);
+        }
+        self.install().await
+    }
+
+    /// `owner`'s tab, opening the browser and the tab first if needed.
+    pub async fn tab(self: &Arc<Self>, owner: &str) -> Result<Arc<Page>, String> {
+        let mut running = self.running.lock().await;
+        if let Some(tab) = self.tabs.lock().unwrap().get(owner).filter(|tab| !tab.is_closed()) {
+            return Ok(tab.clone());
+        }
+        if running.as_ref().is_none_or(|browser| browser.connection.is_closed()) {
+            if let Some(stopped) = running.take() {
+                stopped.stop();
+            }
+            *running = Some(self.launch().await?);
+            self.watch_idle();
+        }
+        let Some(browser) = running.as_ref() else { return Err(cdp::STOPPED.into()) };
+        let tab = Page::create(browser.connection.clone(), &browser.user_agent).await?;
+        self.tabs.lock().unwrap().insert(owner.to_string(), tab.clone());
+        Ok(tab)
+    }
+
+    /// `owner`'s tab if it has one open.
+    pub fn open_tab(&self, owner: &str) -> Option<Arc<Page>> {
+        self.tabs.lock().unwrap().get(owner).filter(|tab| !tab.is_closed()).cloned()
+    }
+
+    /// Close `owner`'s tab, forgetting its cookies.
+    pub async fn close_tab(&self, owner: &str) -> bool {
+        let tab = self.tabs.lock().unwrap().remove(owner);
+        match tab {
+            Some(tab) => {
+                tab.close().await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    async fn launch(&self) -> Result<Running, String> {
+        let program = self.program().await?;
+        let profile = std::env::temp_dir().join(format!("vixen-browser-{}-{}", std::process::id(), PROFILES.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&profile);
+        let pipe_error = |e: std::io::Error| format!("Couldn't start the browser: {e}");
+        let (child_reads, we_write) = std::io::pipe().map_err(pipe_error)?;
+        let (we_read, child_writes) = std::io::pipe().map_err(pipe_error)?;
+        let mut command = tokio::process::Command::new(&program);
+        command
+            .args(SWITCHES)
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("about:blank")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true);
+        crate::process::pass_pipes(&mut command, child_reads.into(), child_writes.into());
+        let child = command.spawn().map_err(|e| format!("Couldn't start the browser: {e}. Remove it in Settings and download it again."))?;
+        // The child's ends close here, so Vixen sees the pipe end when the browser does.
+        drop(command);
+        let pid = child.id().unwrap_or(0);
+        let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(we_read.into()).map_err(pipe_error)?;
+        let writer = tokio::net::unix::pipe::Sender::from_owned_fd(we_write.into()).map_err(pipe_error)?;
+        let connection = cdp::Connection::start(reader, writer);
+        let running = Running { connection: connection.clone(), pid, profile, user_agent: String::new(), _child: child };
+        let version = match connection.call(None, "Browser.getVersion", serde_json::json!({})).await {
+            Ok(version) => version,
+            Err(error) => {
+                running.stop();
+                return Err(format!("The browser didn't start: {error} Remove it in Settings and download it again."));
+            }
+        };
+        // Downloads would land in the profile and vanish; refuse them so the agent hears why.
+        let _ = connection.call(None, "Browser.setDownloadBehavior", serde_json::json!({ "behavior": "deny" })).await;
+        let user_agent = version["userAgent"].as_str().unwrap_or_default().replace("HeadlessChrome", "Chrome");
+        Ok(Running { user_agent, ..running })
+    }
+
+    /// Close tabs nobody used for a while, and the browser once none are left.
+    fn watch_idle(self: &Arc<Self>) {
+        let browser: Weak<Self> = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(IDLE_CHECK).await;
+                let Some(browser) = browser.upgrade() else { return };
+                let idle: Vec<String> = browser.tabs.lock().unwrap().iter().filter(|(_, tab)| tab.is_closed() || tab.idle_for() >= IDLE).map(|(owner, _)| owner.clone()).collect();
+                for owner in idle {
+                    browser.close_tab(&owner).await;
+                }
+                if browser.tabs.lock().unwrap().is_empty() {
+                    browser.stop().await;
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Stop the browser, closing every tab.
+    pub async fn stop(&self) {
+        let mut running = self.running.lock().await;
+        self.tabs.lock().unwrap().clear();
+        if let Some(browser) = running.take() {
+            browser.stop();
+        }
+    }
+
+    /// Stop the browser right away, for when Vixen quits.
+    pub fn stop_now(&self) {
+        if let Ok(mut running) = self.running.try_lock()
+            && let Some(browser) = running.take()
+        {
+            browser.stop();
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests;
+
+#[cfg(test)]
+mod status_tests {
     use super::*;
 
     #[tokio::test]

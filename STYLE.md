@@ -156,7 +156,7 @@ This applies to code comments, UI copy, error messages and commit messages alike
   - For the UI, the builders in `ui/tests/fixtures.ts`, which make whole objects of the shapes Rust sends.
   - No network, no real Keychain, no shared folders.
 - **Don't wait with fixed sleeps.** Wait for the condition (`wait_until`) with a deadline. A test that can be FLAKY under nextest has to be fixed.
-- Tests that need the real Claude CLI or cost money are `#[ignore = "reason"]` and run with `npm run test:claude`.
+- Tests that need the real Claude CLI or cost money are `#[ignore = "reason"]` and run with `npm run test:claude`. Tests that drive a real browser are ignored the same way, named `real_browser_…`, and run with `npm run test:browser`.
 - Unit tests live in a `#[cfg(test)] mod tests` at the bottom of the file. Tests across modules go in `agents/tests.rs` and `hub/tests.rs`.
 
 ---

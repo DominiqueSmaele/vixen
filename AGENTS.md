@@ -15,6 +15,7 @@ npm run check        # lint + all tests: must pass before every commit
 npm test             # UI tests (Vitest) and Rust tests (cargo nextest)
 npm run types        # regenerate ui/rust/, the UI's types for what Rust sends it
 npm run test:claude  # tests against the real Claude CLI; costs money, ask first
+npm run test:browser # tests in a real headless Chrome (downloads it once, about 100 MB)
 cargo tauri dev      # run the app (starts the Vite dev server too)
 ```
 
@@ -28,6 +29,7 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
 | `src-tauri/src/agents/` | `AgentManager`: worktrees, the Claude Code runtime, teams (`team.rs`), the built-in terminal (`terminal.rs`), queue, sync |
 | `src-tauri/src/pty.rs` | Pseudo-terminals for the built-in terminal |
 | `src-tauri/src/engine/` | Vixen's own agent engine: provider wire formats, streaming, tools |
+| `src-tauri/src/browser/` | The headless Chrome agents try their app in: download, the pipe to it, tabs, page outlines |
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
 | `src-tauri/src/services.rs` | Homebrew services |
