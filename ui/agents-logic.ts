@@ -223,6 +223,13 @@ function diffTotals(files: FileDiff[]): { files: number; additions: number; dele
  * Where an agent's worktree stands: set up, still being set up, or not there yet because
  * the agent only reads the project until it changes something.
  */
+/** Whether a finished tool call may have changed the worktree, so its diff is worth loading again. */
+function mayChangeFiles(entry: Entry): boolean {
+    if (entry.kind !== 'tool' || entry.output === null) return false;
+    const name = entry.name.replace(/^mcp__vixen__/, '');
+    return ['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash'].includes(name);
+}
+
 /** What the task list says under a task: its branch, or that it has none while it only reads. */
 function branchLine(agent: Pick<AgentView, 'base_commit' | 'looking' | 'branch'>): string {
     return worktreeState(agent) === 'looking' ? 'No branch yet' : agent.branch;
@@ -597,6 +604,7 @@ export {
     canFinish,
     worktreeState,
     branchLine,
+    mayChangeFiles,
     defaultModelLabel,
     changesView,
     applyEntry,

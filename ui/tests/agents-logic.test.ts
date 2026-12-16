@@ -148,6 +148,15 @@ test('shows changes only once there is a worktree and its diff has loaded', () =
     expect(logic.changesView(ready, [fileDiff()], null)).toBe('files');
 });
 
+test('the diff loads again after a call that may have changed files, once it has finished', () => {
+    const tool = (name: string, output: string | null) => ({ kind: 'tool' as const, id: 't', name, summary: '', input: {}, output, is_error: false });
+    expect(logic.mayChangeFiles(tool('Edit', 'ok'))).toBe(true);
+    expect(logic.mayChangeFiles(tool('mcp__vixen__Bash', 'ok'))).toBe(true);
+    expect(logic.mayChangeFiles(tool('Edit', null))).toBe(false);
+    expect(logic.mayChangeFiles(tool('Read', 'text'))).toBe(false);
+    expect(logic.mayChangeFiles({ kind: 'notice', text: 'x', is_error: false })).toBe(false);
+});
+
 test('a task that only reads shows no branch in the list, since it has none yet', () => {
     expect(logic.branchLine(agent({ base_commit: '', looking: true, branch: 'vixen/what-does-it-do' }))).toBe('No branch yet');
     expect(logic.branchLine(agent({ base_commit: 'abc', branch: 'vixen/fix-cart' }))).toBe('vixen/fix-cart');

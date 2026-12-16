@@ -1265,6 +1265,9 @@ function fileDiffHtml(file: FileDiff, comments: DiffComment[] = []): string {
         </details>`;
 }
 
+/** A diff load waiting for a burst of tool calls to settle. */
+let diffRefresh: ReturnType<typeof setTimeout> | undefined;
+
 async function loadDiff(): Promise<void> {
     const agent = selectedAgent();
     if (!agent) return;
@@ -2040,6 +2043,11 @@ async function listenToAgents(): Promise<void> {
         if (payload.agent_id === agentState.selectedAgentId) {
             renderTranscript();
             renderStatusLine();
+            // Changes keeps up while the agent works, not only when its turn ends.
+            if (Agents.mayChangeFiles(payload.entry) && selectedAgent()?.base_commit) {
+                clearTimeout(diffRefresh);
+                diffRefresh = setTimeout(() => void loadDiff(), 800);
+            }
         }
     });
 
