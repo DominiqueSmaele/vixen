@@ -130,11 +130,35 @@ async fn agents_read_and_wait_for_the_mail_their_app_sends() {
     assert!(read.output.contains("- http://127.0.0.1:8101/reset?token=abc&email=ann"), "links come out decoded: {}", read.output);
     assert!(!hub.mail.list()[0].read, "an agent reading mail doesn't mark it read for the user");
 
+    // The other mail arrived a moment ago and no wait has given it yet; after that, nothing is left.
+    let earlier = tools::call(&hub, "agent-1", "mail_wait", &json!({"timeout_seconds": 1})).await;
+    assert!(earlier.output.contains("Subject: Someone else's"), "{}", earlier.output);
     let timed_out = tools::call(&hub, "agent-1", "mail_wait", &json!({"timeout_seconds": 1})).await;
-    assert!(timed_out.is_error);
+    assert!(timed_out.is_error, "{}", timed_out.output);
 
     let cleared = tools::call(&hub, "agent-1", "mail_clear", &json!({"all": true})).await;
     assert_eq!(cleared.output, "Deleted 2 mails.");
+}
+
+#[tokio::test]
+async fn a_wait_right_after_the_click_that_sent_the_mail_still_gets_it() {
+    let (hub, port, client) = started("mail-after").await;
+    let send = |subject: &str| {
+        let raw = format!("From: Shop <shop@example.com>\r\nTo: dan@example.com\r\nSubject: {subject}\r\n\r\nConfirm: http://shop.test/confirm").into_bytes();
+        let summary = hub.mail.add(raw, vec!["dan@example.com".into()], None).unwrap();
+        hub.mail_received(&summary);
+    };
+    // Apps send mail while the request runs, so it's there before the wait starts.
+    send("Confirm your address");
+    let agent = tools::call(&hub, "agent-1", "mail_wait", &json!({"to": "dan", "timeout_seconds": 1})).await;
+    assert!(agent.output.contains("Subject: Confirm your address"), "{}", agent.output);
+
+    send("Your order");
+    let suite = client.get(format!("http://127.0.0.1:{port}/api/mails/wait?to=dan&timeout=1")).send().await.unwrap();
+    assert_eq!(suite.status(), 200);
+    assert_eq!(suite.json::<Value>().await.unwrap()["subject"], "Your order", "the mail an earlier wait gave isn't given again");
+    let none = client.get(format!("http://127.0.0.1:{port}/api/mails/wait?to=dan&timeout=1")).send().await.unwrap();
+    assert_eq!(none.status(), 408);
 }
 
 #[tokio::test]

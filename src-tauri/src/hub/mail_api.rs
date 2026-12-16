@@ -4,7 +4,8 @@
 //!
 //! - `GET /api/mails?to=&subject=&user=&inbox=&limit=` lists summaries, newest first.
 //! - `GET /api/mails/latest?…` reads the newest match.
-//! - `GET /api/mails/wait?…&timeout=` waits for the next match to arrive.
+//! - `GET /api/mails/wait?…&timeout=` gives the first match that arrived in the last minute
+//!   and no wait gave yet, or else waits for the next to arrive.
 //! - `GET /api/mails/{id}` reads one; `GET /api/mails/{id}/raw` gives its source.
 //! - `DELETE /api/mails/{id}` deletes one; `DELETE /api/mails?…` deletes the matches.
 
@@ -109,18 +110,8 @@ fn detail_json(detail: &MailDetail) -> Value {
 
 async fn wait(hub: &Hub, filter: &Filter, request: &Request) -> Response {
     let seconds = request.query("timeout").and_then(|timeout| timeout.parse().ok()).unwrap_or(DEFAULT_WAIT).clamp(1, MAX_WAIT);
-    let mut arrivals = hub.subscribe_mail();
-    let next = async {
-        loop {
-            match arrivals.recv().await {
-                Ok(mail) if filter.matches(&mail) => return Some(mail),
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(_) => return None,
-            }
-        }
-    };
-    match tokio::time::timeout(Duration::from_secs(seconds), next).await {
-        Ok(Some(mail)) => read(hub, &mail.id),
-        _ => Response::json(408, &json!({ "error": format!("No matching mail arrived within {}.", super::seconds(seconds)) })),
+    match hub.wait_for_mail(Duration::from_secs(seconds), |mail| filter.matches(mail)).await {
+        Some(mail) => read(hub, &mail.id),
+        None => Response::json(408, &json!({ "error": format!("No matching mail arrived within {}.", super::seconds(seconds)) })),
     }
 }

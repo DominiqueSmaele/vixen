@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
 
@@ -46,7 +47,14 @@ pub struct Hub {
     mail_events: broadcast::Sender<MailSummary>,
     /// Tool calls still running, by agent and JSON-RPC id, so they can be cancelled.
     calls: Mutex<HashMap<(String, String), AbortHandle>>,
+    /// Mail a wait has returned already, so the next wait gets the next mail.
+    waited: Mutex<std::collections::HashSet<String>>,
 }
+
+/// How long before a wait starts a mail may have arrived and still be the one it waits for.
+/// Apps usually send mail while the request that causes it runs, so by the time anyone
+/// asks, it's often there.
+const RECENT_MAIL: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
 /// Who is calling the MCP endpoint.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +76,7 @@ impl Hub {
             port: AtomicU16::new(0),
             mail_events,
             calls: Mutex::new(HashMap::new()),
+            waited: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -98,6 +107,36 @@ impl Hub {
 
     pub fn subscribe_mail(&self) -> broadcast::Receiver<MailSummary> {
         self.mail_events.subscribe()
+    }
+
+    /// The first mail `wanted` accepts that no wait has returned yet: one that arrived in
+    /// the last minute, or else the next to arrive within `timeout`.
+    pub async fn wait_for_mail(&self, timeout: Duration, wanted: impl Fn(&MailSummary) -> bool) -> Option<MailSummary> {
+        // Listening first, a mail that arrives while the store is read isn't missed.
+        let mut arrivals = self.subscribe_mail();
+        let fresh = |mail: &MailSummary| wanted(mail) && !self.waited.lock().unwrap().contains(&mail.id);
+        let since = jiff::Timestamp::now() - RECENT_MAIL;
+        // The store lists the newest first; the oldest waiting mail comes first.
+        let recent = self.mail.list().into_iter().rev().find(|mail| mail.received_at.parse::<jiff::Timestamp>().is_ok_and(|at| at >= since) && fresh(mail));
+        let found = match recent {
+            Some(mail) => Some(mail),
+            None => tokio::time::timeout(timeout, async {
+                loop {
+                    match arrivals.recv().await {
+                        Ok(mail) if fresh(&mail) => return Some(mail),
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten(),
+        };
+        if let Some(mail) = &found {
+            self.waited.lock().unwrap().insert(mail.id.clone());
+        }
+        found
     }
 
     /// Listen on `preferred`, or the next free port after it. Returns the port it got.

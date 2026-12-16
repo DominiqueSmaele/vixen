@@ -47,7 +47,7 @@ const DEFS: &[Def] = &[
     },
     Def {
         name: "mail_wait",
-        description: "Wait for the next mail to arrive (sent after this call starts), then read it. Start the action that sends mail first in the background, or call this right after it. Gives up after timeout_seconds.",
+        description: "Wait for a mail and read it: the first one that arrived in the last minute and no wait returned yet, or else the next to arrive. Call it right after the action that sends the mail. Gives up after timeout_seconds.",
         schema: || {
             json!({"type": "object", "properties": {
                 "to": {"type": "string", "description": "Only mail to an address containing this."},
@@ -301,19 +301,9 @@ async fn mail_wait(hub: &Hub, agent: &str, input: &Value) -> Result<String, Stri
     let user = if input["all"].as_bool().unwrap_or(false) { None } else { mail_user(hub, agent) };
     let timeout = input["timeout_seconds"].as_u64().unwrap_or(30).clamp(1, MAX_WAIT);
     let (to, subject) = (input["to"].as_str().map(str::to_string), input["subject"].as_str().map(str::to_string));
-    let mut events = hub.subscribe_mail();
-    let wait = async {
-        loop {
-            match events.recv().await {
-                Ok(mail) if matches(&mail, to.as_deref(), subject.as_deref(), user.as_deref()) => return Some(mail),
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(_) => return None,
-            }
-        }
-    };
-    match tokio::time::timeout(Duration::from_secs(timeout), wait).await {
-        Ok(Some(mail)) => mail_read(hub, &mail.id),
-        _ => Err(format!(
+    match hub.wait_for_mail(Duration::from_secs(timeout), |mail| matches(mail, to.as_deref(), subject.as_deref(), user.as_deref())).await {
+        Some(mail) => mail_read(hub, &mail.id),
+        None => Err(format!(
             "No matching mail arrived within {}.{}",
             super::seconds(timeout),
             if user.is_some() { " Only mail from this worktree's app counts unless all is set." } else { "" }
