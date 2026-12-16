@@ -223,6 +223,17 @@ function diffTotals(files: FileDiff[]): { files: number; additions: number; dele
  * Where an agent's worktree stands: set up, still being set up, or not there yet because
  * the agent only reads the project until it changes something.
  */
+/** What the task list says under a task: its branch, or that it has none while it only reads. */
+function branchLine(agent: Pick<AgentView, 'base_commit' | 'looking' | 'branch'>): string {
+    return worktreeState(agent) === 'looking' ? 'No branch yet' : agent.branch;
+}
+
+/** The model an agent on the default runs on, said once: "Claude Code default", not "… default (default)". */
+function defaultModelLabel(label: string | null): string {
+    if (!label) return 'Claude Code default';
+    return /\bdefault$/i.test(label) ? label : `${label} (default)`;
+}
+
 function worktreeState(agent: Pick<AgentView, 'base_commit' | 'looking'>): 'ready' | 'preparing' | 'looking' {
     if (agent.base_commit) return 'ready';
     return agent.looking ? 'looking' : 'preparing';
@@ -585,6 +596,8 @@ export {
     diffTotals,
     canFinish,
     worktreeState,
+    branchLine,
+    defaultModelLabel,
     changesView,
     applyEntry,
     upsertById,

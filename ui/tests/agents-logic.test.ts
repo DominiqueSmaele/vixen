@@ -148,6 +148,17 @@ test('shows changes only once there is a worktree and its diff has loaded', () =
     expect(logic.changesView(ready, [fileDiff()], null)).toBe('files');
 });
 
+test('a task that only reads shows no branch in the list, since it has none yet', () => {
+    expect(logic.branchLine(agent({ base_commit: '', looking: true, branch: 'vixen/what-does-it-do' }))).toBe('No branch yet');
+    expect(logic.branchLine(agent({ base_commit: 'abc', branch: 'vixen/fix-cart' }))).toBe('vixen/fix-cart');
+});
+
+test('an agent on the default model names it once', () => {
+    expect(logic.defaultModelLabel('Claude Code default')).toBe('Claude Code default');
+    expect(logic.defaultModelLabel('Sonnet · OpenRouter')).toBe('Sonnet · OpenRouter (default)');
+    expect(logic.defaultModelLabel(null)).toBe('Claude Code default');
+});
+
 test('applies transcript entries by index without mutating', () => {
     const user: Entry = { kind: 'user', text: 'Fix it' };
     const reply: Entry = { kind: 'assistant', text: 'On it' };

@@ -250,7 +250,7 @@ function taskCard(agent: AgentView): string {
                 ${cardStatus(agent)}
             </span>
             <span class="task-title">${escapeHtml(agent.title)}</span>
-            <span class="task-line task-branch">${agentIcons.branch}<span>${escapeHtml(agent.branch)}</span></span>
+            <span class="task-line task-branch">${agentIcons.branch}<span>${escapeHtml(Agents.branchLine(agent))}</span></span>
         </button>`;
 }
 
@@ -730,7 +730,7 @@ function renderSidePanel(): void {
 
 /** The model an agent runs on, for its side panel. */
 function agentModelLabel(agent: AgentView): string {
-    if (!agent.choice) return `${Settings.choiceLabel(agentState.defaultModel, agentState.modelGroups) ?? 'Claude Code default'} (default)`;
+    if (!agent.choice) return Agents.defaultModelLabel(Settings.choiceLabel(agentState.defaultModel, agentState.modelGroups));
     const value = Settings.choiceValue(agent.choice);
     return Settings.choiceLabel(value, agentState.modelGroups) ?? `${agent.choice.model || 'Default'} (provider unavailable)`;
 }
@@ -2004,6 +2004,14 @@ async function listenToAgents(): Promise<void> {
             return;
         }
         if (standingMoved) renderSidePanel();
+        // Vixen names the task once it has read the first message.
+        if (previous && previous.title !== payload.title) {
+            const title = $('.crumb-title');
+            if (title) {
+                title.textContent = payload.title;
+                title.title = payload.title;
+            }
+        }
         const finished = previous && isBusy(previous) && !isBusy(payload);
         // The first reply settles which models can continue the conversation.
         if (previous?.runtime !== payload.runtime) renderPickers();
