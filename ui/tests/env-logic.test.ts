@@ -23,7 +23,7 @@ test("database lines use each stack's own format", () => {
 });
 
 test('every service has lines for every stack', () => {
-    for (const service of ['mysql', 'postgres', 'redis', 'meilisearch', 'memcached', 'mongodb', 'typesense', 'soketi']) {
+    for (const service of ['mysql', 'postgres', 'redis', 'meilisearch', 'memcached', 'mongodb', 'typesense']) {
         for (const stack of env.STACKS) {
             expect(env.serviceLines(stack.id, service, 1234).length > 0, `${service} in ${stack.id}`).toBeTruthy();
         }

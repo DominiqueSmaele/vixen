@@ -187,27 +187,6 @@ function serviceLines(chosen: string, serviceId: string, servicePort: number): E
                 ['TYPESENSE_PROTOCOL', 'http'],
                 ['TYPESENSE_API_KEY', 'vixen'],
             ];
-        case 'soketi': {
-            const pusher: EnvLine[] = [
-                ['PUSHER_APP_ID', 'app-id'],
-                ['PUSHER_APP_KEY', 'app-key'],
-                ['PUSHER_APP_SECRET', 'app-secret'],
-                ['PUSHER_HOST', HOST],
-                ['PUSHER_PORT', port],
-                ['PUSHER_SCHEME', 'http'],
-            ];
-            // .env interpolation, written as is: these aren't JavaScript template strings.
-            if (stack === 'laravel')
-                return [
-                    ['BROADCAST_CONNECTION', 'pusher'],
-                    ...pusher,
-                    ['VITE_PUSHER_APP_KEY', '"${PUSHER_APP_KEY}"'],
-                    ['VITE_PUSHER_HOST', '"${PUSHER_HOST}"'],
-                    ['VITE_PUSHER_PORT', '"${PUSHER_PORT}"'],
-                    ['VITE_PUSHER_SCHEME', '"${PUSHER_SCHEME}"'],
-                ];
-            return pusher;
-        }
         default:
             return [];
     }
