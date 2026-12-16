@@ -732,7 +732,7 @@ impl AgentManager {
             None => default_base(&git::local_branches(&project.path)?, git::current_branch(&project.path).ok().as_deref(), &project),
         };
         let title = title_from(prompt);
-        let (branch, worktree) = self.free_branch(&project, &git::slugify(&title));
+        let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None);
         let starts_now = after.is_none() && self.has_room();
         let now = Stamp::now();
 
@@ -1445,7 +1445,7 @@ impl AgentManager {
         if slug.is_empty() {
             return self.retitle(id, title.to_string());
         }
-        let (branch, worktree) = self.free_branch(project, &slug);
+        let (branch, worktree) = self.free_branch(project, &slug, Some(id));
         let renamed = self.update(id, |saved| {
             let agent = &mut saved.agent;
             if agent.status != AgentStatus::Preparing || !agent.base_commit.is_empty() {
@@ -1468,14 +1468,22 @@ impl AgentManager {
         }
     }
 
-    /// A branch name and folder not used by another agent or an existing branch.
-    fn free_branch(&self, project: &Project, slug: &str) -> (String, PathBuf) {
-        let taken: Vec<String> = self.agents.lock().unwrap().values().map(|saved| saved.agent.branch.clone()).collect();
+    /// A branch name and folder not used by another agent or an existing branch. Those of
+    /// agent `own`, renamed before its worktree is made, are still free for it.
+    fn free_branch(&self, project: &Project, slug: &str, own: Option<&str>) -> (String, PathBuf) {
+        let (mine, taken): (Option<(String, PathBuf)>, Vec<String>) = {
+            let agents = self.agents.lock().unwrap();
+            let mine = own.and_then(|id| agents.get(id)).map(|saved| (saved.agent.branch.clone(), saved.agent.worktree.clone()));
+            (mine, agents.values().filter(|saved| Some(saved.agent.id.as_str()) != own).map(|saved| saved.agent.branch.clone()).collect())
+        };
         let folder = self.worktree_root.join(git::slugify(&project.name));
         (1..=u32::MAX)
             .map(|n| if n == 1 { slug.to_string() } else { format!("{slug}-{n}") })
             .map(|name| (format!("{BRANCH_PREFIX}{name}"), folder.join(&name)))
-            .find(|(branch, worktree)| !taken.contains(branch) && !worktree.exists() && git::run(&project.path, &["rev-parse", "--verify", "--quiet", branch]).is_err())
+            .find(|candidate| {
+                mine.as_ref() == Some(candidate)
+                    || (!taken.contains(&candidate.0) && !candidate.1.exists() && git::run(&project.path, &["rev-parse", "--verify", "--quiet", &candidate.0]).is_err())
+            })
             .expect("an unused branch name")
     }
 

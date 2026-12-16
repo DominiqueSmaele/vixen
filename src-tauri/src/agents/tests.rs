@@ -331,6 +331,16 @@ async fn a_model_names_the_task_and_its_branch() {
 }
 
 #[tokio::test]
+async fn a_model_name_like_the_prompts_own_keeps_the_branch_without_a_number() {
+    let fixture = Fixture::new("naming-same");
+    let created = fixture.manager.create(&fixture.project.id, "Mail filter: ignore case\nname-this").unwrap();
+    assert_eq!(created.agent.branch, "vixen/mail-filter-ignore-case");
+    let view = fixture.wait_for(&created.agent.id, AgentStatus::Idle).await;
+    assert_eq!(view.agent.branch, "vixen/mail-filter-ignore-case", "its own branch isn't taken by someone else");
+    assert!(view.agent.worktree.ends_with("mail-filter-ignore-case"));
+}
+
+#[tokio::test]
 async fn a_late_name_renames_the_task_but_not_its_branch() {
     let fixture = Fixture::new("naming-late");
     let created = fixture.manager.create(&fixture.project.id, "name-late: tidy the settings page").unwrap();
