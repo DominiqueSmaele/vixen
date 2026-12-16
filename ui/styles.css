@@ -841,6 +841,16 @@ h1 {
     justify-content: flex-end;
 }
 
+/* The Mail apps tab: what common mail apps will get wrong. */
+.issue-row {
+    padding: 8px 0;
+    border-top: 1px solid var(--border);
+}
+
+.issue-title {
+    font-weight: 550;
+}
+
 /* The Links tab: each link, and how it fared when checked. */
 .links-view {
     padding: 16px 20px;

@@ -47,6 +47,8 @@ pub struct MailDetail {
     pub source: String,
     /// The addresses the HTML links to, once each, in order.
     pub links: Vec<String>,
+    /// What common mail apps will get wrong.
+    pub issues: Vec<crate::mail_check::Issue>,
 }
 
 /// Names the inbox for an SMTP username, or None to use the username itself.
@@ -142,8 +144,13 @@ impl MailStore {
         let raw = self.raw(&id)?;
         let message = MessageParser::new().parse(&raw).ok_or("This mail could not be parsed")?;
 
-        let html = message.body_html(0).map(|html| inline_cid_images(&message, &html));
+        let sent_html = message.body_html(0);
+        // mail-parser offers the HTML as text when there's no plain-text part, so look at the part's kind.
+        let has_text = message.text_body().any(|part| matches!(part.kind(), mail_parser::PartKind::Text));
+        let issues = crate::mail_check::compatibility(sent_html.as_deref(), has_text);
+        let html = sent_html.map(|html| inline_cid_images(&message, &html));
         Ok(MailDetail {
+            issues,
             links: html.as_deref().map(links).unwrap_or_default(),
             cc: message.cc().map(|list| addresses(&list)).unwrap_or_default(),
             html,
@@ -379,5 +386,17 @@ mod tests {
 
         assert_eq!(mails.len(), 1);
         assert_eq!(mails[0].inbox.as_deref(), Some("agent-fix-login"));
+    }
+
+    #[test]
+    fn a_mail_with_only_html_is_told_it_has_no_plain_text_version() {
+        let store = MailStore::open(folder("text-part"));
+        let html_only = store.add(b"Subject: A\r\nContent-Type: text/html\r\n\r\n<p>Hi</p>".to_vec(), vec![], None).unwrap();
+        let both = b"Subject: B\r\nContent-Type: multipart/alternative; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nHi\r\n--x\r\nContent-Type: text/html\r\n\r\n<p>Hi</p>\r\n--x--\r\n";
+        let both = store.add(both.to_vec(), vec![], None).unwrap();
+
+        let titles = |id: &str| store.peek(id).unwrap().issues.into_iter().map(|issue| issue.title).collect::<Vec<_>>();
+        assert_eq!(titles(&html_only.id), ["No plain-text version"]);
+        assert!(titles(&both.id).is_empty());
     }
 }

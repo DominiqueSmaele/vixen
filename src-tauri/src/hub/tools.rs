@@ -284,6 +284,10 @@ fn mail_read(hub: &Hub, id: &str) -> Result<String, String> {
             out.push_str(&format!("\nLinks:\n{}\n", links.iter().map(|link| format!("- {link}")).collect::<Vec<_>>().join("\n")));
         }
     }
+    if !detail.issues.is_empty() {
+        let issues: Vec<String> = detail.issues.iter().map(|issue| format!("- {}: {}", issue.title, issue.detail)).collect();
+        out.push_str(&format!("\nWhat common mail apps will get wrong:\n{}\n", issues.join("\n")));
+    }
     if !detail.attachments.is_empty() {
         out.push_str(&format!(
             "\nAttachments:\n{}\n",

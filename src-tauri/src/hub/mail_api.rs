@@ -103,6 +103,7 @@ fn detail_json(detail: &MailDetail) -> Value {
     value["headers"] = json!(detail.headers.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect::<Vec<_>>());
     value["attachments"] = json!(detail.attachments);
     value["links"] = json!(detail.links);
+    value["issues"] = json!(detail.issues);
     value
 }
 

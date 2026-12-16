@@ -157,6 +157,7 @@ async fn a_test_suite_lists_reads_waits_for_and_deletes_mail_over_http() {
     let (status, latest) = get(api("/latest?subject=verify")).await;
     assert_eq!(status, 200);
     assert_eq!(latest["links"], json!(["http://shop.test/verify?id=1&hash=x"]), "links come decoded");
+    assert_eq!(latest["issues"][0]["title"], "No plain-text version");
     assert!(latest["html"].as_str().unwrap().contains("Verify"));
     assert!(!hub.mail.list().iter().any(|mail| mail.read), "the API doesn't mark mail read");
     let id = latest["id"].as_str().unwrap().to_string();

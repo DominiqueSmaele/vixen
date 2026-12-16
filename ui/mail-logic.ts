@@ -1,4 +1,5 @@
 // Pure helpers for the mail view's checks: no DOM, no Tauri, so they can be tested without a browser.
+import type { Issue } from './rust/Issue.ts';
 import type { LinkCheck } from './rust/LinkCheck.ts';
 import type { MailSummary } from './rust/MailSummary.ts';
 
@@ -62,4 +63,11 @@ function hasSkippedOneTime(checks: LinkCheck[] | undefined): boolean {
     return !!checks?.some((check) => check.state === 'skipped' && check.note.includes('one-time'));
 }
 
-export { inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime };
+/** One sentence above the mail-app findings. */
+function issueSummary(issues: Issue[], hasHtml: boolean): string {
+    if (!hasHtml) return 'A plain-text mail looks the same in every mail app.';
+    if (!issues.length) return 'Vixen found none of the well-known problems in Gmail, Outlook and Apple Mail. Send it to a real inbox to be sure.';
+    return issues.length === 1 ? '1 thing some mail apps show differently:' : `${issues.length} things some mail apps show differently:`;
+}
+
+export { issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime };

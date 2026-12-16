@@ -1,6 +1,6 @@
-//! Checks on a caught mail before real people get it: whether its links open.
-//! Links that look like they work only once (password resets, verifications) are left alone
-//! unless the user asks, since opening one can use it up.
+//! Checks on a caught mail before real people get it: whether its links open, and what common
+//! mail apps will get wrong. Links that look like they work only once (password resets,
+//! verifications) are left alone unless the user asks, since opening one can use it up.
 
 use serde::Serialize;
 use std::sync::Arc;
@@ -82,10 +82,170 @@ async fn check_link(client: &reqwest::Client, url: &str, include_one_time: bool)
     }
 }
 
+/// Something in a mail that some mail apps show differently, or not at all.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct Issue {
+    pub title: String,
+    /// What happens and what to do instead.
+    pub detail: String,
+}
+
+/// Gmail cuts off HTML larger than this and shows a "View entire message" link.
+const GMAIL_CLIP: usize = 102 * 1024;
+
+/// Well-known gaps in mail apps: what to look for in the squeezed HTML (lower case, no
+/// whitespace), the title, and what happens. Only gaps that are long and widely documented.
+const RULES: &[(&[&str], &str, &str)] = &[
+    (&["<script"], "Scripts", "Every mail app removes scripts, so nothing they do happens."),
+    (&["@font-face", "fonts.googleapis.com"], "Web fonts", "Gmail and Outlook for Windows show a fallback font instead. Name one in font-family."),
+    (&["<svg", ".svg\"", ".svg'"], "SVG images", "Gmail and Outlook for Windows don't show SVG. Use PNG or JPEG."),
+    (&["var(--"], "CSS variables", "Gmail and Outlook for Windows ignore var(), so those styles are lost. Write the values out."),
+    (&["position:absolute", "position:fixed"], "Positioning", "Gmail and Outlook for Windows ignore position, so the layout falls apart."),
+    (
+        &["display:flex", "display:inline-flex", "display:grid", "display:inline-grid"],
+        "Flexbox or grid",
+        "Outlook for Windows ignores them and stacks everything. Lay out with tables.",
+    ),
+    (&["background-image:", "background:url("], "Background images", "Outlook for Windows doesn't show CSS background images. Keep text readable without them."),
+    (&["border-radius"], "Rounded corners", "Outlook for Windows draws square corners."),
+    (&["<video"], "Video", "Only Apple Mail plays video in a mail. Elsewhere it's missing, so link to it from an image."),
+];
+
+/// What common mail apps will get wrong in this mail. `html` is the HTML as sent, before
+/// Vixen inlines its images; `has_text` says whether there's a plain-text version.
+pub fn compatibility(html: Option<&str>, has_text: bool) -> Vec<Issue> {
+    let issue = |title: &str, detail: String| Issue { title: title.to_string(), detail };
+    let mut issues = Vec::new();
+    let Some(html) = html else { return issues };
+    let squeezed: String = html.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    for (patterns, title, detail) in RULES {
+        if patterns.iter().any(|pattern| squeezed.contains(pattern)) {
+            issues.push(issue(title, (*detail).to_string()));
+        }
+    }
+    if html.len() > GMAIL_CLIP {
+        issues.push(issue("Gmail cuts it off", format!("The HTML is {} KB. Gmail hides everything past 102 KB behind a link.", html.len() / 1024)));
+    }
+    let images = images(html);
+    let local = images.iter().filter(|image| is_local(&image.src)).count();
+    if local > 0 {
+        issues.push(issue("Images only this Mac can load", format!("{} point at this Mac or use a relative address. Sent anywhere else, they're missing.", count(local, "image"))));
+    }
+    if images.iter().any(|image| image.src.starts_with("data:")) {
+        issues.push(issue("Images written into the HTML", "Gmail doesn't show data: images. Host them, or attach them and refer to them with cid:.".to_string()));
+    }
+    let unlabelled = images.iter().filter(|image| !image.has_alt).count();
+    if unlabelled > 0 {
+        issues.push(issue(
+            "Images without alt text",
+            format!(
+                "{} {} no alt text. People who block images or use a screen reader get nothing in their place.",
+                count(unlabelled, "image"),
+                if unlabelled == 1 { "has" } else { "have" }
+            ),
+        ));
+    }
+    if !has_text {
+        issues.push(issue("No plain-text version", "Some mail apps and spam filters expect one next to the HTML.".to_string()));
+    }
+    issues
+}
+
+fn count(n: usize, noun: &str) -> String {
+    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
+}
+
+struct Image {
+    src: String,
+    has_alt: bool,
+}
+
+/// Each `<img>`'s address and whether it has an alt attribute.
+fn images(html: &str) -> Vec<Image> {
+    let lower = html.to_ascii_lowercase();
+    let mut found = Vec::new();
+    let mut rest = 0;
+    while let Some(at) = lower[rest..].find("<img") {
+        let start = rest + at;
+        let end = lower[start..].find('>').map_or(lower.len(), |end| start + end);
+        let tag = &html[start..end];
+        let tag_lower = &lower[start..end];
+        let src = tag_lower.find("src=").map(|at| attribute_value(&tag[at + 4..])).unwrap_or_default();
+        found.push(Image { src, has_alt: tag_lower.contains("alt=") });
+        rest = end;
+    }
+    found
+}
+
+/// The value at the start of `text`, quoted or not.
+fn attribute_value(text: &str) -> String {
+    match text.chars().next() {
+        Some(quote @ ('"' | '\'')) => text[1..].split(quote).next().unwrap_or_default().trim().to_string(),
+        _ => text.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or_default().to_string(),
+    }
+}
+
+/// Whether an image address only works on this Mac: localhost, a local domain, or relative.
+fn is_local(src: &str) -> bool {
+    let lower = src.to_ascii_lowercase();
+    if lower.starts_with("cid:") || lower.starts_with("data:") || lower.is_empty() {
+        return false;
+    }
+    let Some(rest) = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")).or_else(|| lower.strip_prefix("//")) else {
+        return true;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit_once(':').filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit())).map_or(host, |(host, _)| host);
+    let last_label = host.rsplit_once('.').map(|(_, label)| label);
+    matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]") || matches!(last_label, Some("test" | "local" | "localhost"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn titles(issues: &[Issue]) -> Vec<&str> {
+        issues.iter().map(|issue| issue.title.as_str()).collect()
+    }
+
+    #[test]
+    fn a_table_layout_with_hosted_images_and_a_text_part_has_no_known_problems() {
+        let html = r#"<table><tr><td style="font-family: Arial"><img src="https://cdn.shop.example/logo.png" alt="Shop"><img src="cid:banner" alt=""></td></tr></table>"#;
+        assert!(compatibility(Some(html), true).is_empty());
+        assert!(compatibility(None, true).is_empty(), "a text-only mail has nothing to check");
+    }
+
+    #[test]
+    fn modern_css_and_local_images_are_named_with_what_happens() {
+        let html = r#"<style>@font-face{font-family:Inter} .row { display : flex; color: var(--ink) } .card{border-radius:8px}</style>
+            <div style="position: absolute"><img src="http://127.0.0.1:8101/logo.png"><img src='/img/hero.jpg' alt="Hero"><img src="https://shop.test/a.png" alt="A"><img src="data:image/png;base64,xx" alt="B"></div><script>track()</script>"#;
+        let issues = compatibility(Some(html), false);
+        assert_eq!(
+            titles(&issues),
+            [
+                "Scripts",
+                "Web fonts",
+                "CSS variables",
+                "Positioning",
+                "Flexbox or grid",
+                "Rounded corners",
+                "Images only this Mac can load",
+                "Images written into the HTML",
+                "Images without alt text",
+                "No plain-text version"
+            ]
+        );
+        assert!(issues[6].detail.starts_with("3 images point at this Mac"), "{}", issues[6].detail);
+        assert!(issues[8].detail.starts_with("1 image has no alt text"), "{}", issues[8].detail);
+    }
+
+    #[test]
+    fn gmail_clipping_counts_the_html_as_sent() {
+        let big = format!("<p>{}</p>", "x".repeat(GMAIL_CLIP));
+        assert_eq!(titles(&compatibility(Some(&big), true)), ["Gmail cuts it off"]);
+    }
 
     /// A site where `/ok` works, `/gone` is 404, and every request is counted.
     async fn site() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {

@@ -550,6 +550,7 @@ function renderMailDetail() {
                 ${tab('source', 'Source')}
                 ${tab('headers', 'Headers')}
                 ${tab('links', `Links${detail.links.length ? ` ${detail.links.length}` : ''}`)}
+                ${tab('apps', `Mail apps${detail.issues.length ? ` ${detail.issues.length}` : ''}`)}
             </div>
             <div class="segmented" ${state.tab === 'html' ? '' : 'hidden'}>
                 ${device('desktop')}${device('tablet')}${device('mobile')}
@@ -591,6 +592,11 @@ function renderMailBody() {
         frame.srcdoc = detail.html;
     } else if (state.tab === 'links') {
         body.innerHTML = linksHtml(detail);
+    } else if (state.tab === 'apps') {
+        const issues = detail.issues
+            .map((issue) => `<div class="issue-row"><div class="issue-title">${escapeHtml(issue.title)}</div><div class="link-note">${escapeHtml(issue.detail)}</div></div>`)
+            .join('');
+        body.innerHTML = `<div class="links-view"><div class="links-head">${escapeHtml(MailLogic.issueSummary(detail.issues, !!detail.html))}</div>${issues}</div>`;
     } else if (state.tab === 'headers') {
         const rows = detail.headers.map(([name, value]) => `<tr><td>${escapeHtml(name)}</td><td>${escapeHtml(value)}</td></tr>`).join('');
         body.innerHTML = `<table class="headers-table">${rows}</table>`;
