@@ -16,6 +16,7 @@ npm test             # UI tests (Vitest) and Rust tests (cargo nextest)
 npm run types        # regenerate ui/rust/, the UI's types for what Rust sends it
 npm run test:claude  # tests against the real Claude CLI; costs money, ask first
 npm run test:browser # tests in a real headless Chrome (downloads it once, about 100 MB)
+npm run test:services # MySQL, PostgreSQL and Memcached run for real (installs them with Homebrew)
 cargo tauri dev      # run the app (starts the Vite dev server too)
 ```
 

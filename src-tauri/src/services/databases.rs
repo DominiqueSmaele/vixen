@@ -119,7 +119,7 @@ impl ServiceManager {
         let port = self.service_config(&instance).port.to_string();
         let mut command = if instance.kind() == "mysql" {
             let mut command = Command::new(self.binary_path(&instance, "mysqldump"));
-            command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "--single-transaction", "--routines", "--triggers", "--events"]);
+            command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "--single-transaction", "--routines", "--triggers", "--events", "--set-gtid-purged=OFF"]);
             command.arg(format!("--result-file={}", file.display())).arg(name);
             command
         } else {
@@ -207,7 +207,7 @@ impl ServiceManager {
     }
 
     /// Run a command and give back what it printed; what it printed as an error becomes the error.
-    async fn run_captured(&self, command: &mut Command, input: Option<&Path>) -> Result<String, String> {
+    pub(super) async fn run_captured(&self, command: &mut Command, input: Option<&Path>) -> Result<String, String> {
         let stdin = match input {
             Some(path) => Stdio::from(std::fs::File::open(path).map_err(|error| format!("Vixen couldn't read the snapshot: {error}"))?),
             None => Stdio::null(),

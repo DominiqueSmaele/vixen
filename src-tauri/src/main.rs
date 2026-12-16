@@ -1060,7 +1060,7 @@ fn main() {
 
             app.manage(Arc::new(MailStore::open(data_dir.join("mails"))));
             app.manage(MailServer { status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }), task: Mutex::new(None) });
-            let manager = ServiceManager::new(app.handle().clone(), data_dir.join("services"), config.clone());
+            let manager = ServiceManager::new(Arc::new(services::TauriEvents(app.handle().clone())), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
             app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()) });
             let announcer = app.handle().clone();

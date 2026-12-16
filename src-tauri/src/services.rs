@@ -3,6 +3,8 @@
 //! once: MySQL 8.0 next to the latest MySQL, each on its own port with its own data.
 
 pub mod databases;
+#[cfg(test)]
+mod real_tests;
 
 use crate::config::Config;
 use serde::Serialize;
@@ -12,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 
@@ -207,8 +208,33 @@ struct Runtime {
     logs: VecDeque<String>,
 }
 
+/// Where the manager tells the screen what changed: Tauri events in the app.
+pub trait ServiceEvents: Send + Sync {
+    /// A service's status, port or settings changed.
+    fn changed(&self, view: &ServiceView);
+    /// A service printed a line to its log.
+    fn logged(&self, id: &str, line: &str);
+}
+
+/// The app's screen, told through the `service-changed` and `service-log` events.
+pub struct TauriEvents(pub tauri::AppHandle);
+
+impl ServiceEvents for TauriEvents {
+    fn changed(&self, view: &ServiceView) {
+        use tauri::Emitter;
+        let _ = self.0.emit("service-changed", view);
+    }
+
+    fn logged(&self, id: &str, line: &str) {
+        use tauri::Emitter;
+        let _ = self.0.emit("service-log", LogLine { id: id.to_string(), line: line.to_string() });
+    }
+}
+
 pub struct ServiceManager {
-    app: AppHandle,
+    events: Arc<dyn ServiceEvents>,
+    /// The manager itself, for work that outlives a borrow.
+    me: std::sync::Weak<ServiceManager>,
     brew: Option<PathBuf>,
     brew_prefix: PathBuf,
     data_root: PathBuf,
@@ -217,11 +243,11 @@ pub struct ServiceManager {
 }
 
 impl ServiceManager {
-    pub fn new(app: AppHandle, data_root: PathBuf, config: Arc<Mutex<Config>>) -> Arc<Self> {
+    pub fn new(events: Arc<dyn ServiceEvents>, data_root: PathBuf, config: Arc<Mutex<Config>>) -> Arc<Self> {
         let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].iter().map(PathBuf::from).find(|path| path.exists());
         let brew_prefix = brew.as_ref().and_then(|brew| brew.parent()?.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("/opt/homebrew"));
 
-        let manager = Arc::new(Self { app, brew, brew_prefix, data_root, config, runtimes: Mutex::new(HashMap::new()) });
+        let manager = Arc::new_cyclic(|me| Self { events, me: me.clone(), brew, brew_prefix, data_root, config, runtimes: Mutex::new(HashMap::new()) });
         for instance in manager.instances() {
             manager.stop_leftover_process(&instance);
         }
@@ -711,13 +737,13 @@ impl ServiceManager {
 
     fn pipe_logs<R: AsyncRead + Unpin + Send + 'static>(&self, instance: &Instance, stream: Option<R>) {
         let Some(stream) = stream else { return };
-        let app = self.app.clone();
+        let me = self.me.clone();
         let instance = instance.clone();
 
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stream).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(manager) = app.try_state::<Arc<ServiceManager>>() {
+                if let Some(manager) = me.upgrade() {
                     manager.log(&instance, line);
                 }
             }
@@ -731,7 +757,7 @@ impl ServiceManager {
                 runtime.logs.pop_front();
             }
         });
-        let _ = self.app.emit("service-log", LogLine { id: instance.id.clone(), line });
+        self.events.logged(&instance.id, &line);
     }
 
     /// Work on the instance's runtime state, made on first use.
@@ -751,7 +777,7 @@ impl ServiceManager {
 
     fn set_status(&self, instance: &Instance, status: Status) {
         self.with_runtime(instance, |runtime| runtime.status = status);
-        let _ = self.app.emit("service-changed", self.view(instance));
+        self.events.changed(&self.view(instance));
     }
 
     fn update_config(&self, instance: &Instance, change: impl FnOnce(&mut crate::config::ServiceConfig)) {
@@ -762,7 +788,7 @@ impl ServiceManager {
             config.services.insert(instance.id.clone(), service);
             config.save();
         }
-        let _ = self.app.emit("service-changed", self.view(instance));
+        self.events.changed(&self.view(instance));
     }
 
     fn service_config(&self, instance: &Instance) -> crate::config::ServiceConfig {
@@ -827,11 +853,11 @@ impl crate::hub::Services for ServiceManager {
 
     fn start<'a>(&'a self, id: &'a str) -> crate::engine::tools::BoxFuture<'a, Result<(), String>> {
         let manager = self.shared();
-        Box::pin(async move { manager.ensure_running(id).await })
+        Box::pin(async move { manager.ok_or("Vixen is quitting.")?.ensure_running(id).await })
     }
 
     fn stop(&self, id: &str) -> Result<(), String> {
-        self.shared().stop(id)
+        self.shared().ok_or("Vixen is quitting.")?.stop(id)
     }
 
     fn create_database<'a>(&'a self, id: &'a str, name: &'a str) -> crate::engine::tools::BoxFuture<'a, Result<String, String>> {
@@ -840,9 +866,9 @@ impl crate::hub::Services for ServiceManager {
 }
 
 impl ServiceManager {
-    /// The managed instance, for work that outlives a borrow.
-    fn shared(&self) -> Arc<ServiceManager> {
-        self.app.state::<Arc<ServiceManager>>().inner().clone()
+    /// The manager itself, for work that outlives a borrow; None only while it's being dropped.
+    fn shared(&self) -> Option<Arc<ServiceManager>> {
+        self.me.upgrade()
     }
 }
 

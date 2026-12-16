@@ -10,7 +10,8 @@
         "test:browser": "cd src-tauri && cargo nextest run --run-ignored only real_browser",
         "fmt": "vp fmt && cd src-tauri && cargo fmt",
         "lint": "typos && sh scripts/rust-types.sh check && vp check --deny-warnings && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",
-        "check": "npm run lint && npm test"
+        "check": "npm run lint && npm test",
+        "test:services": "cd src-tauri && cargo nextest run --run-ignored only real_services --test-threads 1"
     },
     "dependencies": {
         "@xterm/addon-fit": "0.11.0",
