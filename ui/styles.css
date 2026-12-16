@@ -3526,9 +3526,10 @@ button.panel-row:hover {
 /* The pickers' labels line up with the message above them: their padding hangs into the composer's. */
 .composer-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 4px 8px;
     min-width: 0;
     margin-left: -11px;
 }
@@ -3652,7 +3653,8 @@ button.panel-row:hover {
 }
 
 .composer-large {
-    width: min(760px, 100%);
+    /* Wide enough that its controls fit on one row in a usual window; narrower, they wrap. */
+    width: min(860px, 100%);
 }
 
 .composer-large textarea {
@@ -3854,12 +3856,14 @@ button.panel-row:hover {
 .composer-actions,
 .composer-options {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 4px 6px;
     min-width: 0;
 }
 
-/* One row of controls: labels shorten with an ellipsis before anything wraps. */
+/* Controls wrap onto a second row before their labels shorten; only a name longer than a
+   control's widest, such as a long branch, ends in an ellipsis. */
 .composer-options > span,
 .composer-actions > span,
 .composer-bar > span {
