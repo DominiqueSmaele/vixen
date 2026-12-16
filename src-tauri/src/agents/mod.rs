@@ -2043,6 +2043,18 @@ impl AgentManager {
                 git::remove_worktree(&project.path, &worktree, &branch)?;
                 std::fs::create_dir_all(&worktree).map_err(|e| e.to_string())?;
             }
+            // A follow-up asked for the change, not the first message: the task, and so its
+            // branch, are named after what it is changing.
+            let mut title = title;
+            let asked: Vec<String> = self.with_agent(id, |saved| {
+                saved.transcript.entries.iter().filter_map(|entry| if let Entry::User { text, .. } = entry { Some(text.clone()) } else { None }).collect()
+            })?;
+            if let [_, .., latest] = asked.as_slice()
+                && let Ok(Some(named)) = tokio::time::timeout(NAMING_LIMIT, self.name_task(id, latest)).await
+            {
+                self.retitle(id, named.clone());
+                title = named;
+            }
             // The branch takes the name the task has now.
             let slug = git::slugify(&title);
             if !slug.is_empty() {

@@ -1123,6 +1123,22 @@ async fn the_first_change_sets_up_the_worktree_and_the_agent_makes_it_there() {
 }
 
 #[tokio::test]
+async fn a_follow_up_that_makes_the_first_change_names_the_task_and_its_branch() {
+    let fixture = looking_fixture("follow-up-change", "acceptEdits");
+    let id = fixture.manager.create(&fixture.project.id, "Hello there").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let asked = fixture.agent(&id).agent;
+    assert!(asked.looking, "a question sets nothing up");
+
+    fixture.manager.send(&id, "please-change a file, name-this").unwrap();
+    fixture.wait_until(|| !fixture.agent(&id).agent.base_commit.is_empty()).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.agent.title, "Mail filter: ignore case");
+    assert_eq!(view.agent.branch, "vixen/mail-filter-ignore-case");
+    assert_eq!(git::current_branch(&view.agent.worktree).unwrap(), view.agent.branch);
+}
+
+#[tokio::test]
 async fn while_only_looking_it_reads_the_project_but_the_user_decides_about_other_files() {
     let fixture = looking_fixture("peek", "auto");
     let id = fixture.manager.create(&fixture.project.id, "please-look at the readme").unwrap().agent.id;
