@@ -262,26 +262,6 @@ fn mail_list(hub: &Hub, agent: &str, input: &Value) -> String {
     out
 }
 
-pub fn links(html: &str) -> Vec<String> {
-    let lower = html.to_ascii_lowercase();
-    let mut found = Vec::new();
-    let mut rest = 0;
-    while let Some(at) = lower[rest..].find("href=") {
-        let start = rest + at + 5;
-        let quote = html[start..].chars().next();
-        let value: String = match quote {
-            Some(q @ ('"' | '\'')) => html[start + 1..].split(q).next().unwrap_or_default().to_string(),
-            _ => html[start..].split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or_default().to_string(),
-        };
-        let value = value.replace("&amp;", "&");
-        if !value.is_empty() && !value.starts_with('#') && !found.contains(&value) {
-            found.push(value);
-        }
-        rest = start;
-    }
-    found
-}
-
 fn mail_read(hub: &Hub, id: &str) -> Result<String, String> {
     let detail = hub.mail.peek(id)?;
     let summary = &detail.summary;
@@ -299,7 +279,7 @@ fn mail_read(hub: &Hub, id: &str) -> Result<String, String> {
     };
     out.push_str(&format!("\n{}\n", body.trim()));
     if let Some(html) = &detail.html {
-        let links = links(html);
+        let links = crate::mail::links(html);
         if !links.is_empty() {
             out.push_str(&format!("\nLinks:\n{}\n", links.iter().map(|link| format!("- {link}")).collect::<Vec<_>>().join("\n")));
         }

@@ -2,4 +2,8 @@
 import type { Attachment } from "./Attachment.ts";
 import type { MailSummary } from "./MailSummary.ts";
 
-export type MailDetail = { summary: MailSummary, cc: Array<string>, html: string | null, text: string | null, headers: Array<[string, string]>, attachments: Array<Attachment>, source: string, };
+export type MailDetail = { summary: MailSummary, cc: Array<string>, html: string | null, text: string | null, headers: Array<[string, string]>, attachments: Array<Attachment>, source: string, 
+/**
+ * The addresses the HTML links to, once each, in order.
+ */
+links: Array<string>, };

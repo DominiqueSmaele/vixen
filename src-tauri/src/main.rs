@@ -5,6 +5,7 @@ mod config;
 mod engine;
 mod hub;
 mod mail;
+mod mail_check;
 mod process;
 mod providers;
 mod pty;
@@ -84,6 +85,14 @@ fn get_mail(app: AppHandle, store: State<Arc<MailStore>>, id: String) -> Result<
     let detail = store.detail(&id);
     update_badge(&app);
     detail
+}
+
+/// Open each link in a mail and say which work; one-time links only with `include_one_time`.
+#[tauri::command]
+async fn check_mail_links(store: State<'_, Arc<MailStore>>, id: String, include_one_time: bool) -> Result<Vec<mail_check::LinkCheck>, String> {
+    let links = store.peek(&id)?.links;
+    let client = reqwest::Client::builder().user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"), " (link check)")).build().map_err(|e| e.to_string())?;
+    Ok(mail_check::check_links(&client, &links, include_one_time).await)
 }
 
 #[tauri::command]
@@ -1018,6 +1027,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             list_mails,
             get_mail,
+            check_mail_links,
             delete_mail,
             clear_mails,
             mark_all_read,

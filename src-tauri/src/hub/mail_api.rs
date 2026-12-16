@@ -101,7 +101,7 @@ fn detail_json(detail: &MailDetail) -> Value {
     value["html"] = json!(detail.html);
     value["headers"] = json!(detail.headers.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect::<Vec<_>>());
     value["attachments"] = json!(detail.attachments);
-    value["links"] = json!(detail.html.as_deref().map(super::tools::links).unwrap_or_default());
+    value["links"] = json!(detail.links);
     value
 }
 

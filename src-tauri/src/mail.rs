@@ -42,6 +42,8 @@ pub struct MailDetail {
     pub headers: Vec<(String, String)>,
     pub attachments: Vec<Attachment>,
     pub source: String,
+    /// The addresses the HTML links to, once each, in order.
+    pub links: Vec<String>,
 }
 
 /// The caught mails, kept on disk so they survive a restart.
@@ -119,9 +121,11 @@ impl MailStore {
         let raw = self.raw(&id)?;
         let message = MessageParser::new().parse(&raw).ok_or("This mail could not be parsed")?;
 
+        let html = message.body_html(0).map(|html| inline_cid_images(&message, &html));
         Ok(MailDetail {
+            links: html.as_deref().map(links).unwrap_or_default(),
             cc: message.cc().map(|list| addresses(&list)).unwrap_or_default(),
-            html: message.body_html(0).map(|html| inline_cid_images(&message, &html)),
+            html,
             text: message.body_text(0).map(std::borrow::Cow::into_owned),
             headers: message.headers().iter().map(|header| (header.raw_name().to_string(), collapse_whitespace(&String::from_utf8_lossy(header.raw_value())))).collect(),
             attachments: message
@@ -206,6 +210,27 @@ impl MailStore {
     fn summary_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{}.json", sanitize_file_name(id)))
     }
+}
+
+/// The addresses an HTML body links to, once each, in order. Same-page anchors are left out.
+pub fn links(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut found = Vec::new();
+    let mut rest = 0;
+    while let Some(at) = lower[rest..].find("href=") {
+        let start = rest + at + 5;
+        let quote = html[start..].chars().next();
+        let value: String = match quote {
+            Some(q @ ('"' | '\'')) => html[start + 1..].split(q).next().unwrap_or_default().to_string(),
+            _ => html[start..].split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or_default().to_string(),
+        };
+        let value = value.replace("&amp;", "&");
+        if !value.is_empty() && !value.starts_with('#') && !found.contains(&value) {
+            found.push(value);
+        }
+        rest = start;
+    }
+    found
 }
 
 fn format_mailbox(name: Option<&str>, address: Option<&str>) -> String {

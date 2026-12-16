@@ -1,6 +1,7 @@
 import { ContextMenu } from './context-menu.ts';
 import * as EnvLogic from './env-logic.ts';
 import type { EnvLine } from './env-logic.ts';
+import type { LinkCheck } from './rust/LinkCheck.ts';
 import type { LogLine } from './rust/LogLine.ts';
 import type { MailDetail } from './rust/MailDetail.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
@@ -8,6 +9,7 @@ import type { MailSummary } from './rust/MailSummary.ts';
 import type { ServiceView } from './rust/ServiceView.ts';
 import type { Status } from './rust/Status.ts';
 import type { Usage } from './rust/Usage.ts';
+import * as MailLogic from './mail-logic.ts';
 import * as SettingsLogic from './settings-logic.ts';
 import { renderSettingsMail } from './settings.ts';
 
@@ -30,6 +32,10 @@ type AppState = {
     /** What the log drawer shows: a service's id, or `agent:<id>` for an agent's app. */
     logServiceId: string | null;
     usage: Usage | null;
+    /** How each mail's links fared when last checked, by mail id. */
+    linkChecks: Record<string, LinkCheck[]>;
+    /** The mail whose links are being checked. */
+    checkingLinks: string | null;
 };
 
 const state: AppState = {
@@ -45,6 +51,8 @@ const state: AppState = {
     smtp: null,
     logServiceId: null,
     usage: null,
+    linkChecks: {},
+    checkingLinks: null,
 };
 
 /** The first element matching `selector`, or null. `T` is the kind of element it is. */
@@ -482,6 +490,7 @@ function renderMailDetail() {
                 ${tab('text', 'Text', !detail.text)}
                 ${tab('source', 'Source')}
                 ${tab('headers', 'Headers')}
+                ${tab('links', `Links${detail.links.length ? ` ${detail.links.length}` : ''}`)}
             </div>
             <div class="segmented" ${state.tab === 'html' ? '' : 'hidden'}>
                 ${device('desktop')}${device('tablet')}${device('mobile')}
@@ -521,12 +530,54 @@ function renderMailBody() {
             frame.contentDocument?.addEventListener('mousedown', () => ContextMenu.close());
         });
         frame.srcdoc = detail.html;
+    } else if (state.tab === 'links') {
+        body.innerHTML = linksHtml(detail);
     } else if (state.tab === 'headers') {
         const rows = detail.headers.map(([name, value]) => `<tr><td>${escapeHtml(name)}</td><td>${escapeHtml(value)}</td></tr>`).join('');
         body.innerHTML = `<table class="headers-table">${rows}</table>`;
     } else {
         const content = state.tab === 'source' ? detail.source : (detail.text ?? '');
         body.innerHTML = `<pre class="code-view">${escapeHtml(content)}</pre>`;
+    }
+}
+
+function linksHtml(detail: MailDetail): string {
+    const id = detail.summary.id;
+    const checks = state.linkChecks[id];
+    const checking = state.checkingLinks === id;
+    const rows = MailLogic.linkRows(detail.links, checks)
+        .map(
+            (row) => `
+            <div class="link-row ${row.state}">
+                <span class="link-state">${escapeHtml(row.label)}</span>
+                <div class="link-text">
+                    <button class="link-url mono" data-open-link="${escapeHtml(row.url)}" title="Open in your browser">${escapeHtml(row.url)}</button>
+                    ${row.note ? `<div class="link-note">${escapeHtml(row.note)}</div>` : ''}
+                </div>
+            </div>`,
+        )
+        .join('');
+    const actions = detail.links.length
+        ? `<button class="button" data-check-links="false" ${checking ? 'disabled' : ''}>${checking ? 'Checking…' : checks ? 'Check Again' : 'Check Links'}</button>
+           ${MailLogic.hasSkippedOneTime(checks) && !checking ? '<button class="button button-ghost" data-check-links="true" title="Opening a one-time link can use it up">Include One-Time Links</button>' : ''}`
+        : '';
+    return `
+        <div class="links-view">
+            <div class="links-head"><span>${escapeHtml(MailLogic.linkSummary(detail.links, checks))}</span><span class="links-actions">${actions}</span></div>
+            ${rows}
+        </div>`;
+}
+
+async function checkLinks(includeOneTime: boolean): Promise<void> {
+    const id = state.selectedId;
+    if (!id) return;
+    state.checkingLinks = id;
+    renderMailBody();
+    try {
+        state.linkChecks[id] = await call<LinkCheck[]>('check_mail_links', { id, includeOneTime });
+    } finally {
+        state.checkingLinks = null;
+        if (state.selectedId === id && state.tab === 'links') renderMailBody();
     }
 }
 
@@ -831,6 +882,8 @@ function bindEvents() {
             $('#detail-body iframe')?.setAttribute('class', `preview-frame ${state.device}`);
             document.querySelectorAll('[data-device]').forEach((button) => button.classList.toggle('active', button === target));
         }
+        if (target.dataset.checkLinks) void checkLinks(target.dataset.checkLinks === 'true').catch(() => {});
+        if (target.dataset.openLink) void call('open_url', { url: target.dataset.openLink });
         if (target.dataset.openAttachment) {
             void call('open_attachment', { id: state.selectedId, index: Number(target.dataset.openAttachment) });
         }
