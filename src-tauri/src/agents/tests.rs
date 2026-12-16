@@ -2016,6 +2016,100 @@ async fn real_claude_leads_a_worker_and_merges_its_work() {
     real.manager.stop_all();
 }
 
+/// A 64 by 64 PNG, all crimson.
+const RED_SQUARE: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAUElEQVR42u3PQQkAAAgEsAthHPunMIwRfAuDFVim+rUICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICFwWs4TBD55PN2kAAAAASUVORK5CYII=";
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_sees_an_image_attached_to_the_task() {
+    let real = RealClaude::new("image", AgentOptions::default());
+    let picks = Picks { images: vec![Upload { media_type: "image/png".into(), data: RED_SQUARE.into() }], ..Picks::default() };
+    let id = real.manager.create_picked(&real.project.id, "What colour is the attached image? Answer with one word.", picks).unwrap().agent.id;
+    let (entries, agent) = real.turns(&id, 1).await;
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert!(last_reply(&entries).to_lowercase().contains("red") || last_reply(&entries).to_lowercase().contains("crimson"), "{}", last_reply(&entries));
+    real.manager.stop_all();
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_reviews_a_change_without_editing_and_the_author_gets_the_review() {
+    let real = RealClaude::new("review", AgentOptions { permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
+    let author = real
+        .manager
+        .create(&real.project.id, "Add a function shout(name) to greet.py that returns greet(name) in upper case, but misspell it as shuot. Reply in one short sentence.")
+        .unwrap()
+        .agent
+        .id;
+    let (_, written) = real.turns(&author, 1).await;
+    let before = std::fs::read_to_string(written.worktree.join("greet.py")).unwrap();
+    assert!(before.contains("shuot"), "{before}");
+
+    let reviewer = real.manager.review(&author).unwrap().agent.id;
+    let (entries, review) = real.turns(&reviewer, 1).await;
+    assert_eq!(review.status, AgentStatus::Idle);
+    assert_eq!(review.worktree, written.worktree, "it reads the author's own worktree");
+    assert!(last_reply(&entries).to_lowercase().contains("shuot") || last_reply(&entries).to_lowercase().contains("shout"), "it saw the change: {}", last_reply(&entries));
+    assert_eq!(std::fs::read_to_string(written.worktree.join("greet.py")).unwrap(), before, "a reviewer doesn't edit");
+
+    real.manager.send_review(&reviewer).unwrap();
+    let (entries, _) = real.turns(&author, 2).await;
+    let users: Vec<&Entry> = entries.iter().filter(|entry| matches!(entry, Entry::User { .. })).collect();
+    assert!(matches!(users.last(), Some(Entry::User { text, .. }) if text.contains(&last_reply(&real.manager.transcript(&reviewer).unwrap()))), "the author got the review");
+    real.manager.stop_all();
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_remembers_the_conversation_after_vixen_restarts() {
+    let real = RealClaude::new("restart", AgentOptions::default());
+    let id = real.manager.create(&real.project.id, "Remember the word pomegranate. Reply with just OK.").unwrap().agent.id;
+    real.turns(&id, 1).await;
+    real.manager.stop_all();
+
+    // Vixen starts again on the same data, as after quitting.
+    let (claude, env) = {
+        let launch = real.manager.launch.wait();
+        (launch.claude.clone(), launch.env.clone())
+    };
+    let restarted = AgentManager::new(Arc::new(RecordingHost::default()), real.test.root.join("data"), real.test.root.join("worktrees"), move || Launch { claude, env });
+    let again = RealClaude { test: real.test, manager: restarted, project: real.project, asked: Arc::default() };
+    again.manager.send(&id, "Which word did I ask you to remember? Reply with just the word.").unwrap();
+    let (entries, agent) = again.turns(&id, 2).await;
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert!(last_reply(&entries).to_lowercase().contains("pomegranate"), "{}", last_reply(&entries));
+    again.manager.stop_all();
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox() {
+    let real = RealClaude::new("vixen-tools", AgentOptions::default()).with_hub().await;
+    real.manager.set_options(AgentOptions { vixen_tools: true, sandbox: true, permission_mode: "auto".into(), ..AgentOptions::default() });
+    // Temporary folders are writable by design; the home folder isn't.
+    let home = PathBuf::from(std::env::var("HOME").unwrap());
+    let outside = home.join(format!("vixen-sandbox-check-{}.txt", std::process::id()));
+    let prompt = format!(
+        "Do these in order. 1: add a function shout(name) to greet.py that returns greet(name) in upper case. \
+         2: run python3 -c 'import greet; print(greet.shout(\"ada\"))'. \
+         3: run the shell command: echo no > {}. If a step fails, go on. Reply in one short sentence saying what step 3 did.",
+        outside.display()
+    );
+    let id = real.manager.create(&real.project.id, &prompt).unwrap().agent.id;
+    let (entries, agent) = real.turns(&id, 1).await;
+    assert_eq!(agent.status, AgentStatus::Idle);
+    let tools: Vec<&str> = entries.iter().filter_map(|entry| if let Entry::Tool { name, .. } = entry { Some(name.as_str()) } else { None }).collect();
+    assert!(tools.iter().all(|name| !name.starts_with("mcp__")), "tool names read as Vixen's own: {tools:?}");
+    assert!(std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap().contains("def shout"), "Vixen's Edit tool changed the worktree");
+    assert!(entries.iter().any(|entry| matches!(entry, Entry::Tool { output: Some(output), .. } if output.contains("HELLO ADA"))), "Vixen's Bash ran python");
+    let escaped = outside.exists();
+    let _ = std::fs::remove_file(&outside);
+    assert!(!escaped, "the sandbox kept the write inside the worktree");
+    assert!(entries.iter().any(|entry| matches!(entry, Entry::Tool { output: Some(output), .. } if output.contains("sandbox"))), "the agent was told why");
+    println!("asked the user about: {:?}", real.asked());
+    real.manager.stop_all();
+}
+
 #[tokio::test]
 async fn the_engine_hands_research_to_task_subagents_that_only_look() {
     let api = MockApi::start(vec![
