@@ -811,8 +811,31 @@ h1 {
     font-size: 11px;
 }
 
+/* The picker gives way to the inbox's title and count, which stay on one line. */
+.mail-list-pane .pane-header {
+    gap: 10px;
+}
+
+.mail-list-pane .pane-title {
+    flex-shrink: 0;
+}
+
+.mail-list-pane .pane-subtitle {
+    white-space: nowrap;
+}
+
+.mail-list-pane .toolbar,
+#inbox-picker {
+    min-width: 0;
+}
+
+.mail-list-pane .toolbar > button {
+    flex-shrink: 0;
+}
+
 .inbox-picker .dropdown-button {
-    max-width: 160px;
+    min-width: 0;
+    max-width: 150px;
 }
 
 /* Settings > Mail: the server caught mail is sent on through. */
