@@ -1084,7 +1084,7 @@ async fn an_agent_that_only_answers_gets_no_worktree_or_branch() {
     assert_eq!(std::fs::read_dir(&view.agent.worktree).unwrap().count(), 0, "Claude Code runs in the empty folder its worktree will be in");
     assert_eq!(branches(&fixture), "", "no branch yet");
     assert!(fixture.log().contains("--permission-mode default"), "so Vixen hears of its first change: {}", fixture.log());
-    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("gets its own worktree and branch the first time it changes something"));
+    assert!(!entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("worktree"), "the conversation says nothing about a worktree it doesn't have");
     assert!(fixture.manager.merge(&id, "Nothing").await.unwrap_err().contains("hasn't changed anything"));
 
     fixture.manager.discard(&id).await.unwrap();

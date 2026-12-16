@@ -796,7 +796,7 @@ impl AgentManager {
                     Some(title) => manager.retitle(&id, title),
                     None => manager.name_later(&id, &prompt),
                 }
-                if let Err(error) = manager.start_looking(&id, &project) {
+                if let Err(error) = manager.start_looking(&id) {
                     manager.fail(&id, error);
                     return;
                 }
@@ -853,19 +853,13 @@ impl AgentManager {
 
     /// Start an agent by only looking: in the empty folder its worktree will be in, which
     /// Claude Code keeps its conversation by, reading the project in place.
-    fn start_looking(&self, id: &str, project: &Project) -> Result<(), String> {
+    fn start_looking(&self, id: &str) -> Result<(), String> {
         let worktree = self.worktree_of(id)?;
         std::fs::create_dir_all(&worktree).map_err(|e| format!("Couldn't make the folder for the agent's worktree, {}: {e}", worktree.display()))?;
-        let index = self.update(id, |saved| {
+        self.update(id, |saved| {
             saved.agent.looking = true;
             saved.agent.status = AgentStatus::Working;
-            saved.transcript.push(Entry::Notice {
-                text: format!("Reading {} as it is for now. The agent gets its own worktree and branch the first time it changes something.", project.name),
-                is_error: false,
-            })
-        })?;
-        self.emit_entry(id, index);
-        Ok(())
+        })
     }
 
     /// For a task that links to an issue: the first message with the issue added, and the
