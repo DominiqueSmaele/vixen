@@ -49,6 +49,8 @@ pub struct Hub {
     calls: Mutex<HashMap<(String, String), AbortHandle>>,
     /// Mail a wait has returned already, so the next wait gets the next mail.
     waited: Mutex<std::collections::HashSet<String>>,
+    /// Whether the window's page has loaded and asked for the tasks.
+    ui_loaded: std::sync::atomic::AtomicBool,
 }
 
 /// How long before a wait starts a mail may have arrived and still be the one it waits for.
@@ -77,6 +79,7 @@ impl Hub {
             mail_events,
             calls: Mutex::new(HashMap::new()),
             waited: Mutex::new(std::collections::HashSet::new()),
+            ui_loaded: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -90,6 +93,29 @@ impl Hub {
 
     pub fn browser(&self) -> Option<&Arc<crate::browser::Browser>> {
         self.browser.get()
+    }
+
+    /// The window's page has loaded: it asks for the tasks first.
+    pub fn ui_loaded(&self) {
+        self.ui_loaded.store(true, Ordering::Relaxed);
+    }
+
+    /// How this Vixen is doing, for scripts and for checking a build: its version, the
+    /// Claude Code and PATH it found, what it loaded, and whether its window's page came up.
+    fn status(&self) -> Value {
+        let agents = self.agents();
+        json!({
+            "name": "Vixen",
+            "version": env!("CARGO_PKG_VERSION"),
+            "mcp": "/mcp",
+            "mails": "/api/mails",
+            "claude_code": agents.as_ref().and_then(|agents| agents.claude_path()).map(|path| path.display().to_string()),
+            "agent_path": agents.as_ref().and_then(|agents| agents.agent_path()),
+            "projects": agents.as_ref().map_or(0, |agents| agents.projects().len()),
+            "tasks": agents.as_ref().map_or(0, |agents| agents.views().len()),
+            "mail": self.mail.list().len(),
+            "ui": self.ui_loaded.load(Ordering::Relaxed),
+        })
     }
 
     pub fn agents(&self) -> Option<Arc<AgentManager>> {
@@ -169,7 +195,7 @@ impl Hub {
         }
         match request.path.as_str() {
             "/mcp" => self.mcp(&request).await,
-            "/" => Response::json(200, &json!({ "name": "Vixen", "mcp": "/mcp", "mails": "/api/mails" })),
+            "/" => Response::json(200, &self.status()),
             _ => match mail_api::answer(&self, &request).await {
                 Some(response) => response,
                 None => Response::text(404, "Not found"),

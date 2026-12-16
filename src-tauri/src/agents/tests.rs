@@ -225,6 +225,14 @@ fn titles_come_from_the_first_line_cut_at_a_word() {
 }
 
 #[tokio::test]
+async fn it_tells_which_claude_code_and_path_agents_get_once_the_login_shell_is_read() {
+    let fixture = Fixture::new("launch");
+    fixture.wait_until(|| fixture.manager.claude_path().is_some()).await;
+    assert_eq!(fixture.manager.claude_path(), Some(fixture.test.root.join("fake-claude")));
+    assert_eq!(fixture.manager.agent_path(), Some(format!("{}:/usr/bin:/bin", fixture.test.root.join("bin").display())));
+}
+
+#[tokio::test]
 async fn adds_projects_once_and_rejects_folders_without_git() {
     let fixture = Fixture::new("projects");
     assert_eq!(fixture.project.name, "project");

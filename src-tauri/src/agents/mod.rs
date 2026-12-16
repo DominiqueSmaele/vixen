@@ -585,6 +585,11 @@ impl AgentManager {
         self.launch.get().map(|launch| launch.claude.clone())
     }
 
+    /// The PATH agents and their commands get, once the login shell has been read.
+    pub fn agent_path(&self) -> Option<String> {
+        self.launch.get().and_then(|launch| launch.env.iter().find(|(key, _)| key == "PATH").map(|(_, path)| path.clone()))
+    }
+
     pub fn worktree_root(&self) -> &Path {
         &self.worktree_root
     }

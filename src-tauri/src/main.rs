@@ -365,7 +365,8 @@ fn remove_project(manager: State<Arc<AgentManager>>, id: String) -> Result<(), S
 }
 
 #[tauri::command]
-fn list_agents(manager: State<Arc<AgentManager>>) -> Vec<AgentView> {
+fn list_agents(manager: State<Arc<AgentManager>>, hub: State<Arc<hub::Hub>>) -> Vec<AgentView> {
+    hub.ui_loaded();
     manager.views()
 }
 
@@ -1052,6 +1053,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 /// Tauri runs plain (not async) commands on the main thread, which isn't one of its async
 /// runtime's: a Tokio process, timer or task one of them starts panics there and aborts the
 /// app, as Review Changes once did. Entered for the app's whole life, the runtime is there.
+/// The port the hub tries first. A second Vixen, such as a build being checked next to
+/// the one in use, sets `VIXEN_DATA_DIR` and `VIXEN_HUB_PORT` to keep out of its way.
+fn hub_port(chosen: Option<&str>) -> u16 {
+    chosen.and_then(|port| port.trim().parse().ok()).filter(|&port| port != 0).unwrap_or(hub::DEFAULT_PORT)
+}
+
 fn enter_async_runtime() -> tokio::runtime::EnterGuard<'static> {
     let handle: &'static tokio::runtime::Handle = Box::leak(Box::new(tauri::async_runtime::handle().inner().clone()));
     handle.enter()
@@ -1061,7 +1068,10 @@ fn main() {
     let _inside = enter_async_runtime();
     let app = tauri::Builder::default()
         .setup(|app| {
-            let data_dir: PathBuf = app.path().app_data_dir()?;
+            let data_dir: PathBuf = match std::env::var_os("VIXEN_DATA_DIR") {
+                Some(dir) => PathBuf::from(dir),
+                None => app.path().app_data_dir()?,
+            };
             std::fs::create_dir_all(&data_dir)?;
 
             let config = Arc::new(Mutex::new(Config::load(&data_dir.join("config.json"))));
@@ -1103,7 +1113,7 @@ fn main() {
             agents.watch_pull_requests();
             let started = hub.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = started.start(hub::DEFAULT_PORT).await {
+                if let Err(error) = started.start(hub_port(std::env::var("VIXEN_HUB_PORT").ok().as_deref())).await {
                     eprintln!("Vixen's hub couldn't start: {error}");
                 }
             });
@@ -1235,7 +1245,15 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{enter_async_runtime, tray_tooltip};
+    use super::{enter_async_runtime, hub_port, tray_tooltip};
+
+    #[test]
+    fn a_second_vixen_can_put_its_hub_on_another_port() {
+        assert_eq!(hub_port(Some("2680")), 2680);
+        assert_eq!(hub_port(None), crate::hub::DEFAULT_PORT);
+        assert_eq!(hub_port(Some("soon")), crate::hub::DEFAULT_PORT, "a port that isn't a number is ignored");
+        assert_eq!(hub_port(Some("0")), crate::hub::DEFAULT_PORT);
+    }
 
     #[test]
     fn a_plain_command_on_the_main_thread_can_start_tokio_work() {

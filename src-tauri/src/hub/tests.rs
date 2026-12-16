@@ -106,6 +106,23 @@ async fn refuses_strangers_and_browsers() {
 }
 
 #[tokio::test]
+async fn the_hub_says_what_this_vixen_loaded_and_whether_its_window_came_up() {
+    let (hub, port, client) = started("status").await;
+    let status = |client: reqwest::Client| async move { client.get(format!("http://127.0.0.1:{port}/")).send().await.unwrap().json::<Value>().await.unwrap() };
+    let before = status(client.clone()).await;
+    assert_eq!(before["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(before["mail"], 0);
+    assert_eq!(before["ui"], false);
+    assert_eq!(before["claude_code"], Value::Null, "without agents there's no Claude Code to report");
+
+    hub.mail.add(b"From: a@example.com\r\nTo: b@example.com\r\nSubject: Hi\r\n\r\nHello".to_vec(), vec![], None).unwrap();
+    hub.ui_loaded();
+    let after = status(client).await;
+    assert_eq!(after["mail"], 1);
+    assert_eq!(after["ui"], true);
+}
+
+#[tokio::test]
 async fn agents_read_and_wait_for_the_mail_their_app_sends() {
     let (hub, _port, _client) = started("mail").await;
     let raw = |subject: &str| {
