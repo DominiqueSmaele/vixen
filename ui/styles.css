@@ -4275,3 +4275,50 @@ a.panel-row {
     font-size: 12px;
     font-weight: 400;
 }
+
+/* The Databases drawer: each database, its actions and its snapshots. */
+.db-list {
+    flex: 1;
+    overflow: auto;
+    padding: 8px 20px 20px;
+}
+
+.db-row {
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+}
+
+.db-head,
+.db-snapshot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.db-text {
+    flex: 1;
+    min-width: 0;
+}
+
+.db-name {
+    font-weight: 550;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.db-detail,
+.db-snapshot span {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.db-snapshots {
+    margin: 8px 0 0 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.db-snapshot span {
+    flex: 1;
+}

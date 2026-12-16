@@ -240,6 +240,37 @@ async fn create_database(manager: State<'_, Arc<ServiceManager>>, id: String, na
 }
 
 #[tauri::command]
+async fn list_databases(manager: State<'_, Arc<ServiceManager>>, id: String) -> Result<Vec<services::databases::DatabaseView>, String> {
+    manager.databases(&id).await
+}
+
+#[tauri::command]
+async fn take_snapshot(manager: State<'_, Arc<ServiceManager>>, id: String, name: String) -> Result<services::databases::Snapshot, String> {
+    manager.take_snapshot(&id, &name).await
+}
+
+#[tauri::command]
+async fn restore_snapshot(manager: State<'_, Arc<ServiceManager>>, id: String, name: String, snapshot: String) -> Result<(), String> {
+    manager.restore_snapshot(&id, &name, &snapshot).await
+}
+
+#[tauri::command]
+fn delete_snapshot(manager: State<Arc<ServiceManager>>, id: String, name: String, snapshot: String) -> Result<(), String> {
+    manager.delete_snapshot(&id, &name, &snapshot)
+}
+
+#[tauri::command]
+async fn drop_database(manager: State<'_, Arc<ServiceManager>>, id: String, name: String) -> Result<(), String> {
+    manager.drop_database(&id, &name).await
+}
+
+/// Open a service, or one of its databases, in a database app such as TablePlus.
+#[tauri::command]
+fn open_database(manager: State<Arc<ServiceManager>>, id: String, name: Option<String>) -> Result<(), String> {
+    manager.open_in_app(&id, name.as_deref())
+}
+
+#[tauri::command]
 fn open_data_folder(manager: State<Arc<ServiceManager>>, id: String) -> Result<(), String> {
     let dir = manager.data_dir_of(&id)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1100,6 +1131,12 @@ fn main() {
             set_service_port,
             set_service_autostart,
             create_database,
+            list_databases,
+            take_snapshot,
+            restore_snapshot,
+            delete_snapshot,
+            drop_database,
+            open_database,
             open_data_folder,
             open_url,
             list_projects,

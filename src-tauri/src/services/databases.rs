@@ -1,0 +1,270 @@
+//! The databases in MySQL and PostgreSQL: listing them, opening one in a database app, and
+//! snapshots, which dump a database to a file in Vixen's folder so it can be put back later.
+
+use super::{ServiceDef, ServiceManager, Status, connection_url, find};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::Command;
+
+/// The databases a server makes for itself, which aren't the user's.
+const SYSTEM_DATABASES: &[&str] = &["mysql", "information_schema", "performance_schema", "sys", "postgres"];
+
+/// Apps that open a database from its address, best first, with the services each knows.
+const DATABASE_APPS: &[(&str, &[&str])] = &[("TablePlus", &["mysql", "postgres", "redis", "mongodb"]), ("Sequel Ace", &["mysql"]), ("Postico 2", &["postgres"])];
+
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct Snapshot {
+    /// The file's name in the database's snapshot folder.
+    pub id: String,
+    pub taken_at: crate::clock::Stamp,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct DatabaseView {
+    pub name: String,
+    /// Bytes on disk; None when the database is gone and only its snapshots are left.
+    pub size: Option<u64>,
+    pub snapshots: Vec<Snapshot>,
+}
+
+/// Whether Vixen can name `name` in a command and a folder: letters, digits, `_` and `-`.
+fn check_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if valid { Ok(()) } else { Err(format!("Vixen only works with databases named with letters, numbers, - and _, so not “{name}”.")) }
+}
+
+/// "name<TAB>bytes" lines, as both servers are asked to print them, without the system's own.
+fn parse_list(output: &str) -> Vec<(String, u64)> {
+    output
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(name, size)| (name.trim().to_string(), size.trim().parse().unwrap_or(0)))
+        .filter(|(name, _)| !name.is_empty() && !SYSTEM_DATABASES.contains(&name.as_str()))
+        .collect()
+}
+
+/// The first app in `DATABASE_APPS` that is installed and knows the service.
+fn database_app(service: &str, installed: impl Fn(&str) -> bool) -> Option<&'static str> {
+    DATABASE_APPS.iter().find(|(app, services)| services.contains(&service) && installed(app)).map(|(app, _)| *app)
+}
+
+fn app_installed(app: &str) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    [PathBuf::from("/Applications"), home.join("Applications")].iter().any(|dir| dir.join(format!("{app}.app")).exists())
+}
+
+/// Snapshots in `dir`, newest first. Files are named by the millisecond they were taken.
+fn read_snapshots(dir: &Path) -> Vec<Snapshot> {
+    let mut snapshots: Vec<Snapshot> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let millis: i64 = id.split('.').next()?.parse().ok()?;
+            let taken_at = crate::clock::Stamp::from_millis(millis)?;
+            Some(Snapshot { id, taken_at, size: entry.metadata().map(|meta| meta.len()).unwrap_or(0) })
+        })
+        .collect();
+    snapshots.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.taken_at));
+    snapshots
+}
+
+impl ServiceManager {
+    /// The user's databases on a running MySQL or PostgreSQL, with their snapshots, by name.
+    /// Databases that are gone but have snapshots are listed too, so they can be put back.
+    pub async fn databases(&self, id: &str) -> Result<Vec<DatabaseView>, String> {
+        let def = self.database_service(id)?;
+        let port = self.service_config(def).port.to_string();
+        let mut command = if def.id == "mysql" {
+            let mut command = Command::new(self.binary_path(def, "mysql"));
+            command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "-N", "-B", "-e"]).arg(
+                "SELECT s.schema_name, COALESCE(SUM(t.data_length + t.index_length), 0) FROM information_schema.schemata s \
+                     LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name GROUP BY s.schema_name ORDER BY s.schema_name",
+            );
+            command
+        } else {
+            let mut command = Command::new(self.binary_path(def, "psql"));
+            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "-d", "postgres", "-At", "-F", "\t", "-c"]);
+            command.arg("SELECT datname, pg_database_size(datname) FROM pg_database WHERE NOT datistemplate ORDER BY datname");
+            command
+        };
+
+        let listed = parse_list(&self.run_captured(&mut command, None).await?);
+        let root = self.snapshot_root(def);
+        let mut views: Vec<DatabaseView> = listed.into_iter().map(|(name, size)| DatabaseView { snapshots: read_snapshots(&root.join(&name)), name, size: Some(size) }).collect();
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let snapshots = read_snapshots(&entry.path());
+            if !snapshots.is_empty() && !views.iter().any(|view| view.name == name) {
+                views.push(DatabaseView { name, size: None, snapshots });
+            }
+        }
+        views.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(views)
+    }
+
+    /// Dump `name` to a new snapshot file.
+    pub async fn take_snapshot(&self, id: &str, name: &str) -> Result<Snapshot, String> {
+        let def = self.database_service(id)?;
+        check_name(name)?;
+        let dir = self.snapshot_root(def).join(name);
+        std::fs::create_dir_all(&dir).map_err(|error| format!("Vixen couldn't make the snapshot folder: {error}"))?;
+        let stamp = crate::clock::Stamp::now();
+        let file = dir.join(format!("{}.{}", stamp.millis(), if def.id == "mysql" { "sql" } else { "dump" }));
+        let port = self.service_config(def).port.to_string();
+        let mut command = if def.id == "mysql" {
+            let mut command = Command::new(self.binary_path(def, "mysqldump"));
+            command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "--single-transaction", "--routines", "--triggers", "--events"]);
+            command.arg(format!("--result-file={}", file.display())).arg(name);
+            command
+        } else {
+            let mut command = Command::new(self.binary_path(def, "pg_dump"));
+            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--format=custom", "--no-owner", "-f"]).arg(&file).arg(name);
+            command
+        };
+
+        self.log(def, format!("$ snapshot {name}"));
+        if let Err(error) = self.run_captured(&mut command, None).await {
+            let _ = std::fs::remove_file(&file);
+            return Err(error);
+        }
+        let size = std::fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0);
+        Ok(Snapshot { id: file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), taken_at: stamp, size })
+    }
+
+    /// Replace `name` with what it held in `snapshot`: the database is emptied first.
+    pub async fn restore_snapshot(&self, id: &str, name: &str, snapshot: &str) -> Result<(), String> {
+        let def = self.database_service(id)?;
+        check_name(name)?;
+        let file = self.snapshot_file(def, name, snapshot)?;
+        self.log(def, format!("$ restore {name} from {snapshot}"));
+        self.drop_database(def.id, name).await?;
+        self.create_database(def.id, name).await?;
+        let port = self.service_config(def).port.to_string();
+        let mut command = if def.id == "mysql" {
+            let mut command = Command::new(self.binary_path(def, "mysql"));
+            command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), name]);
+            command
+        } else {
+            let mut command = Command::new(self.binary_path(def, "pg_restore"));
+            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--no-owner", "-d", name]).arg(&file);
+            command
+        };
+
+        let input = (def.id == "mysql").then_some(file.as_path());
+        self.run_captured(&mut command, input).await.map(|_| ())
+    }
+
+    pub fn delete_snapshot(&self, id: &str, name: &str, snapshot: &str) -> Result<(), String> {
+        let def = self.database_service(id)?;
+        check_name(name)?;
+        let file = self.snapshot_file(def, name, snapshot)?;
+        std::fs::remove_file(&file).map_err(|error| format!("Vixen couldn't delete the snapshot: {error}"))?;
+        // A gone database's folder goes with its last snapshot.
+        let _ = std::fs::remove_dir(file.parent().unwrap_or(&file));
+        Ok(())
+    }
+
+    /// Open the service, or one database on it, in a database app such as TablePlus.
+    pub fn open_in_app(&self, id: &str, name: Option<&str>) -> Result<(), String> {
+        let def = find(id)?;
+        let app = database_app(def.id, app_installed).ok_or_else(|| {
+            let apps: Vec<&str> = DATABASE_APPS.iter().filter(|(_, services)| services.contains(&def.id)).map(|(app, _)| *app).collect();
+            format!("Install {} to open {} from Vixen, or connect to {} in the app you use.", apps.join(" or "), def.name, connection_url(def, self.service_config(def).port))
+        })?;
+        if let Some(name) = name {
+            check_name(name)?;
+        }
+        let mut url = connection_url(def, self.service_config(def).port);
+        if let Some(name) = name {
+            url = format!("{url}/{name}");
+        }
+        std::process::Command::new("/usr/bin/open").args(["-a", app, &url]).status().map_err(|error| format!("Vixen couldn't open {app}: {error}"))?;
+        Ok(())
+    }
+
+    /// The service, if it's a running MySQL or PostgreSQL.
+    fn database_service(&self, id: &str) -> Result<&'static ServiceDef, String> {
+        let def = find(id)?;
+        if !matches!(def.id, "mysql" | "postgres") {
+            return Err(format!("{} has no databases to list or snapshot.", def.name));
+        }
+        if self.status(def) != Status::Running {
+            return Err(format!("Start {} first.", def.name));
+        }
+        Ok(def)
+    }
+
+    fn snapshot_root(&self, def: &ServiceDef) -> PathBuf {
+        self.data_root.join("snapshots").join(def.id)
+    }
+
+    /// The snapshot's file, refusing names that would reach outside its folder.
+    fn snapshot_file(&self, def: &ServiceDef, name: &str, snapshot: &str) -> Result<PathBuf, String> {
+        let file = self.snapshot_root(def).join(name).join(snapshot);
+        let plain = !snapshot.is_empty() && snapshot.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') && !snapshot.starts_with('.');
+        if plain && file.is_file() { Ok(file) } else { Err("That snapshot isn't there anymore.".into()) }
+    }
+
+    /// Run a command and give back what it printed; what it printed as an error becomes the error.
+    async fn run_captured(&self, command: &mut Command, input: Option<&Path>) -> Result<String, String> {
+        let stdin = match input {
+            Some(path) => Stdio::from(std::fs::File::open(path).map_err(|error| format!("Vixen couldn't read the snapshot: {error}"))?),
+            None => Stdio::null(),
+        };
+        let output = command.env("PATH", self.path_env()).stdin(stdin).output().await.map_err(|error| format!("Vixen couldn't run the database tool: {error}"))?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        let error = String::from_utf8_lossy(&output.stderr);
+        let error = error.lines().rfind(|line| !line.trim().is_empty()).unwrap_or("it stopped with an error").trim();
+        Err(format!("The database tool failed: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_leaves_out_the_servers_own_databases() {
+        let mysql = "information_schema\t0\nmysql\t2637824\nperformance_schema\t0\nshop\t49152\nshop_fix_login\t16384\nsys\t16384\n";
+        assert_eq!(parse_list(mysql), [("shop".to_string(), 49152), ("shop_fix_login".to_string(), 16384)]);
+        assert_eq!(parse_list("postgres\t7631663\nblog\t8000000\n"), [("blog".to_string(), 8_000_000)]);
+    }
+
+    #[test]
+    fn a_database_opens_in_the_best_app_installed_that_knows_it() {
+        assert_eq!(database_app("mysql", |_| true), Some("TablePlus"));
+        assert_eq!(database_app("mysql", |app| app == "Sequel Ace"), Some("Sequel Ace"));
+        assert_eq!(database_app("postgres", |app| app == "Sequel Ace"), None);
+        assert_eq!(database_app("memcached", |_| true), None);
+    }
+
+    #[test]
+    fn snapshots_list_newest_first_by_when_they_were_taken() {
+        let dir = std::env::temp_dir().join(format!("vixen-snapshots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1765880000000.sql"), "older").unwrap();
+        std::fs::write(dir.join("1765890000000.sql"), "newer!").unwrap();
+        std::fs::write(dir.join(".DS_Store"), "").unwrap();
+
+        let snapshots = read_snapshots(&dir);
+
+        assert_eq!(snapshots.iter().map(|snapshot| (snapshot.id.as_str(), snapshot.size)).collect::<Vec<_>>(), [("1765890000000.sql", 6), ("1765880000000.sql", 5)]);
+    }
+
+    #[test]
+    fn names_that_could_escape_a_command_or_folder_are_refused() {
+        assert!(check_name("shop_fix-login").is_ok());
+        for bad in ["", "../etc", "shop; DROP", "a`b", "x/y"] {
+            assert!(check_name(bad).is_err(), "{bad}");
+        }
+    }
+}

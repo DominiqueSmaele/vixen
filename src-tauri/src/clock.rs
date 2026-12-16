@@ -19,6 +19,11 @@ impl Stamp {
         Stamp(Timestamp::now())
     }
 
+    /// The moment `millis` milliseconds after 1970, if that's a moment jiff can hold.
+    pub fn from_millis(millis: i64) -> Option<Self> {
+        Timestamp::from_millisecond(millis).ok().map(Stamp)
+    }
+
     /// Milliseconds since 1970.
     pub fn millis(self) -> i64 {
         self.0.as_millisecond()

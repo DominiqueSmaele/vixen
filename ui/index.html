@@ -160,6 +160,24 @@
             <pre class="log" id="log-output"></pre>
         </aside>
 
+        <!-- Databases drawer -->
+        <aside class="drawer" id="db-drawer" aria-hidden="true">
+            <header class="drawer-header">
+                <div>
+                    <div class="drawer-title" id="db-title">Databases</div>
+                    <div class="drawer-subtitle" id="db-subtitle"></div>
+                </div>
+                <div class="toolbar">
+                    <button type="button" class="button" id="db-new">New Database</button>
+                    <button type="button" class="button" id="db-open-server" title="Open the server in TablePlus or another database app">Open</button>
+                    <button type="button" class="icon-button" id="db-close" title="Close">
+                        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></svg>
+                    </button>
+                </div>
+            </header>
+            <div class="db-list" id="db-list"></div>
+        </aside>
+
         <!-- Dialog -->
         <div class="dialog-backdrop" id="dialog" hidden>
             <div class="dialog" role="dialog" aria-modal="true">

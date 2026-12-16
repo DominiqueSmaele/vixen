@@ -2,6 +2,7 @@
 // views can use each other's functions.
 import { init } from './app.ts';
 import { initAgents } from './agents.ts';
+import { initDatabases } from './databases.ts';
 import { installContextMenu } from './context-menu.ts';
 import { initSettings } from './settings.ts';
 import { initTerminals } from './terminal.ts';
@@ -11,3 +12,4 @@ void init();
 void initAgents();
 void initSettings();
 void initTerminals();
+initDatabases();

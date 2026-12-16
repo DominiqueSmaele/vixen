@@ -12,6 +12,7 @@ import type { Status } from './rust/Status.ts';
 import type { Usage } from './rust/Usage.ts';
 import * as MailLogic from './mail-logic.ts';
 import * as SettingsLogic from './settings-logic.ts';
+import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
 
 const { invoke } = window.__TAURI__.core;
@@ -784,7 +785,8 @@ function serviceCard(service: ServiceView): string {
     const footer = service.installed
         ? `
             <label class="checkbox"><input type="checkbox" data-autostart="${service.id}" ${service.autostart ? 'checked' : ''}> Start with Vixen</label>
-            ${service.can_create_database ? `<button class="button button-ghost" data-create-db="${service.id}" ${status === 'running' ? '' : 'disabled'}>${icons.plus} Database</button>` : ''}
+            ${service.can_create_database ? `<button class="button button-ghost" data-databases="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to see its databases"'}>Databases</button>` : ''}
+            ${['redis', 'mongodb'].includes(service.id) ? `<button class="button button-ghost" data-open-db="${service.id}" ${status === 'running' ? '' : 'disabled'} title="Open in TablePlus">Open</button>` : ''}
             <button class="button button-ghost" data-env="${service.id}">${icons.code} .env</button>
             <button class="button button-ghost" data-logs="${service.id}">${icons.logs} Logs</button>
             <button class="icon-button" data-folder="${service.id}" title="Open data folder">${icons.folder}</button>`
@@ -845,24 +847,6 @@ async function changePort(id: string): Promise<void> {
     if (!result) return;
 
     await call('set_service_port', { id, port: Number(result.value) });
-}
-
-async function createDatabase(id: string): Promise<void> {
-    const service = serviceById(id);
-    if (!service) return;
-    const result = await showDialog({
-        title: `New ${service.name} database`,
-        body: 'Letters, numbers and underscores.',
-        input: { placeholder: 'my_app', spellcheck: false },
-        actions: [
-            { label: 'Cancel', value: null },
-            { label: 'Create', value: 'create', className: 'button-primary' },
-        ],
-    });
-    if (!result?.value) return;
-
-    const message = await call<string>('create_database', { id, name: result.value.trim() });
-    toast(message);
 }
 
 function showEnv(id: string): void {
@@ -1025,7 +1009,8 @@ function bindEvents() {
         if (target.dataset.logs) void openLogs(target.dataset.logs);
         if (target.dataset.env) showEnv(target.dataset.env);
         if (target.dataset.port) void changePort(target.dataset.port);
-        if (target.dataset.createDb) void createDatabase(target.dataset.createDb);
+        if (target.dataset.databases) void openDatabases(target.dataset.databases);
+        if (target.dataset.openDb) void call('open_database', { id: target.dataset.openDb }).catch(() => {});
         if (target.dataset.folder) void call('open_data_folder', { id: target.dataset.folder });
     });
 
@@ -1231,7 +1216,13 @@ ContextMenu.register('.service-card[data-service]', (card) => {
         { label: 'Show Logs', run: () => openLogs(service.id) },
         { label: 'Show .env Lines', run: () => showEnv(service.id) },
         { label: 'Copy .env Lines', disabled: !env, run: () => copyText(env) },
-        { label: 'New Database…', hidden: !service.can_create_database, disabled: !running, run: () => createDatabase(service.id) },
+        { label: 'Databases…', hidden: !service.can_create_database, disabled: !running, run: () => openDatabases(service.id) },
+        {
+            label: 'Open in TablePlus',
+            hidden: !['mysql', 'postgres', 'redis', 'mongodb'].includes(service.id),
+            disabled: !running,
+            run: () => call('open_database', { id: service.id }),
+        },
         ContextMenu.SEPARATOR,
         { label: 'Copy Port', run: () => copyText(String(service.port)) },
         { label: 'Change Port…', disabled: running || busy, run: () => changePort(service.id) },

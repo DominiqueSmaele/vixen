@@ -1,6 +1,8 @@
 //! Runs Homebrew-installed database and cache servers as child processes,
 //! each with its own data folder and port.
 
+pub mod databases;
+
 use crate::config::Config;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -363,9 +365,9 @@ impl ServiceManager {
 
     pub async fn create_database(&self, id: &str, name: &str) -> Result<String, String> {
         let def = find(id)?;
-        let valid = !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let valid = !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
         if !valid {
-            return Err("Use only letters, numbers and underscores (max 63).".into());
+            return Err("Use only letters, numbers, - and _ in a database name, up to 63 of them.".into());
         }
         if self.status(def) != Status::Running {
             return Err(format!("Start {} first.", def.name));
@@ -396,7 +398,7 @@ impl ServiceManager {
     /// Drop a database Vixen made, such as an agent's own.
     pub async fn drop_database(&self, id: &str, name: &str) -> Result<(), String> {
         let def = find(id)?;
-        if name.is_empty() || name.len() > 63 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if name.is_empty() || name.len() > 63 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
             return Err("That isn't a database name Vixen makes.".into());
         }
         if self.status(def) != Status::Running {
