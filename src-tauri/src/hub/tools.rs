@@ -1,7 +1,6 @@
 //! The tools Vixen gives its agents: the mail it caught, the services it runs, and the
 //! agent's own app. Engine agents call them directly; Claude Code agents through MCP.
 
-use super::http::{Request, Response};
 use super::{Hub, browser, team, worktree};
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
 use crate::mail::MailSummary;
@@ -380,10 +379,4 @@ async fn dev_server(hub: &Hub, agent: &str, action: &str) -> Result<String, Stri
         }
         other => Err(format!("Unknown action {other}: use start, stop, status or logs.")),
     }
-}
-
-/// The HTTP API beside the MCP endpoint. None for paths it doesn't know.
-#[allow(clippy::unused_async, reason = "the mail API it will serve reads from async stores")]
-pub async fn api(_hub: &Hub, _request: &Request) -> Option<Response> {
-    None
 }

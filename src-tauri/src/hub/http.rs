@@ -15,7 +15,6 @@ const IDLE: Duration = Duration::from_secs(120);
 pub struct Request {
     pub method: String,
     pub path: String,
-    #[allow(dead_code)]
     pub query: Vec<(String, String)>,
     /// Names in lower case.
     pub headers: Vec<(String, String)>,
@@ -27,7 +26,6 @@ impl Request {
         self.headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
     }
 
-    #[allow(dead_code)] // For the mail HTTP API, next.
     pub fn query(&self, key: &str) -> Option<&str> {
         self.query.iter().find(|(k, _)| k == key).map(|(_, value)| value.as_str()).filter(|value| !value.is_empty())
     }

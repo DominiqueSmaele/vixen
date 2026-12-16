@@ -19,4 +19,8 @@ linear_key_hint: string,
 /**
  * The browser agents use to try their app.
  */
-browser: BrowserStatus, };
+browser: BrowserStatus, 
+/**
+ * Where test suites read caught mail; empty until the hub listens.
+ */
+mail_api: string, };

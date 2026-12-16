@@ -3,6 +3,7 @@
 
 mod browser;
 pub mod http;
+mod mail_api;
 pub mod team;
 mod tools;
 mod worktree;
@@ -129,8 +130,8 @@ impl Hub {
         }
         match request.path.as_str() {
             "/mcp" => self.mcp(&request).await,
-            "/" => Response::json(200, &json!({ "name": "Vixen", "mcp": "/mcp" })),
-            _ => match crate::hub::tools::api(&self, &request).await {
+            "/" => Response::json(200, &json!({ "name": "Vixen", "mcp": "/mcp", "mails": "/api/mails" })),
+            _ => match mail_api::answer(&self, &request).await {
                 Some(response) => response,
                 None => Response::text(404, "Not found"),
             },

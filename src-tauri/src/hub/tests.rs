@@ -128,6 +128,64 @@ async fn agents_read_and_wait_for_the_mail_their_app_sends() {
     assert_eq!(cleared.output, "Deleted 2 mails.");
 }
 
+#[tokio::test]
+async fn a_test_suite_lists_reads_waits_for_and_deletes_mail_over_http() {
+    let (hub, port, client) = started("mail-api").await;
+    let raw = |to: &str, subject: &str| {
+        format!("From: Shop <shop@example.com>\r\nTo: {to}\r\nSubject: {subject}\r\nContent-Type: text/html\r\n\r\n<p>Hi</p><a href=\"http://shop.test/verify?id=1&amp;hash=x\">Verify</a>")
+            .into_bytes()
+    };
+    let api = |path: &str| format!("http://127.0.0.1:{port}/api/mails{path}");
+    let get = |path: String| {
+        let client = client.clone();
+        async move {
+            let response = client.get(path).send().await.unwrap();
+            (response.status().as_u16(), response.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    hub.mail.add(raw("ann@example.com", "Welcome"), vec!["ann@example.com".into()], Some("agent-1".into())).unwrap();
+    hub.mail.add(raw("bob@example.com", "Verify your address"), vec!["bob@example.com".into()], None).unwrap();
+
+    let (status, all) = get(api("")).await;
+    assert_eq!((status, all.as_array().map(Vec::len)), (200, Some(2)));
+    assert_eq!(all[0]["subject"], "Verify your address", "newest first");
+    let (_, filtered) = get(api("?to=ANN&user=agent-1")).await;
+    assert_eq!(filtered.as_array().map(Vec::len), Some(1));
+
+    let (status, latest) = get(api("/latest?subject=verify")).await;
+    assert_eq!(status, 200);
+    assert_eq!(latest["links"], json!(["http://shop.test/verify?id=1&hash=x"]), "links come decoded");
+    assert!(latest["html"].as_str().unwrap().contains("Verify"));
+    assert!(!hub.mail.list().iter().any(|mail| mail.read), "the API doesn't mark mail read");
+    let id = latest["id"].as_str().unwrap().to_string();
+    let raw_source = client.get(api(&format!("/{id}/raw"))).send().await.unwrap();
+    assert_eq!(raw_source.headers()["content-type"], "message/rfc822");
+    assert!(raw_source.text().await.unwrap().starts_with("From: Shop"));
+    assert_eq!(get(api("/nope")).await.0, 404);
+    assert_eq!(get(api("/latest?to=nobody")).await.0, 404);
+
+    let waiting = tokio::spawn(get(api("/wait?to=cara&timeout=10")));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hub.mail_events.receiver_count() == 0 && std::time::Instant::now() < deadline {
+        tokio::task::yield_now().await;
+    }
+    let other = hub.mail.add(raw("dan@example.com", "Not this one"), vec!["dan@example.com".into()], None).unwrap();
+    hub.mail_received(&other);
+    let arrived = hub.mail.add(raw("cara@example.com", "Your order"), vec!["cara@example.com".into()], None).unwrap();
+    hub.mail_received(&arrived);
+    let (status, waited) = waiting.await.unwrap();
+    assert_eq!((status, waited["subject"].as_str()), (200, Some("Your order")));
+    assert_eq!(get(api("/wait?to=nobody&timeout=1")).await.0, 408);
+
+    let deleted: Value = client.delete(api(&format!("/{id}"))).send().await.unwrap().json().await.unwrap();
+    assert_eq!(deleted["deleted"], 1);
+    let cleared: Value = client.delete(api("?to=example.com")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(cleared["deleted"], 3);
+    assert!(hub.mail.list().is_empty());
+    let posted = client.post(api("")).send().await.unwrap();
+    assert_eq!(posted.status().as_u16(), 405);
+}
+
 #[test]
 fn changing_things_asks_first_only_in_ask_first_mode() {
     assert_eq!(tools::decide("default", "mail_read", &json!({})), Decision::Allow);

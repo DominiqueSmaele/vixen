@@ -391,6 +391,14 @@ function mailSectionHtml(): string {
                      <button class="button" type="submit">Apply</button>
                  </form>`,
             ) +
+            rowHtml(
+                'Test API',
+                'Your tests read caught mail here: add <span class="mono">/latest?to=…</span> or <span class="mono">/wait?to=…</span>.',
+                settingsState.view?.mail_api
+                    ? `<span class="mono settings-path" title="${escapeHtml(settingsState.view.mail_api)}">${escapeHtml(settingsState.view.mail_api)}</span>
+                       <button class="button button-ghost" type="button" data-copy="${escapeHtml(settingsState.view.mail_api)}">Copy</button>`
+                    : '<span class="settings-help">Starting…</span>',
+            ) +
             `<div class="settings-row settings-row-stack">
                  <div class="settings-label">Your app's <code>.env</code></div>
                  ${stackEnvHtml('mail')}

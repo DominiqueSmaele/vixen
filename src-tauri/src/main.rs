@@ -540,10 +540,18 @@ struct SettingsView {
     linear_key_hint: String,
     /// The browser agents use to try their app.
     browser: browser::BrowserStatus,
+    /// Where test suites read caught mail; empty until the hub listens.
+    mail_api: String,
 }
 
 #[tauri::command]
-fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>, browser: State<Arc<browser::Browser>>) -> Result<SettingsView, String> {
+fn get_settings(
+    app: AppHandle,
+    state: State<AppState>,
+    manager: State<Arc<AgentManager>>,
+    browser: State<Arc<browser::Browser>>,
+    hub: State<Arc<hub::Hub>>,
+) -> Result<SettingsView, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     let roots = settings::application_roots(&home);
     let (preferences, providers, templates) = {
@@ -573,6 +581,10 @@ fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<Agent
         templates,
         linear_key_hint: state.key_of(config::LINEAR_ACCOUNT).map(|key| providers::key_hint(&key)).unwrap_or_default(),
         browser: browser.status(),
+        mail_api: match hub.port() {
+            0 => String::new(),
+            port => format!("http://127.0.0.1:{port}/api/mails"),
+        },
     })
 }
 
