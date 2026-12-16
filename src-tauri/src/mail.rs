@@ -149,12 +149,19 @@ impl MailStore {
         let has_text = message.text_body().any(|part| matches!(part.kind(), mail_parser::PartKind::Text));
         let issues = crate::mail_check::compatibility(sent_html.as_deref(), has_text);
         let html = sent_html.map(|html| inline_cid_images(&message, &html));
+        let text = message.body_text(0).map(std::borrow::Cow::into_owned);
         Ok(MailDetail {
             issues,
-            links: html.as_deref().map(links).unwrap_or_default(),
+            // A plain-text mail has no links to click, but the addresses in it work the same.
+            // mail-parser makes HTML of plain text too, so look at the parts' kinds.
+            links: if message.html_body().any(|part| matches!(part.kind(), mail_parser::PartKind::Html)) {
+                html.as_deref().map(links).unwrap_or_default()
+            } else {
+                text.as_deref().map(text_links).unwrap_or_default()
+            },
             cc: message.cc().map(|list| addresses(&list)).unwrap_or_default(),
             html,
-            text: message.body_text(0).map(std::borrow::Cow::into_owned),
+            text,
             headers: message.headers().iter().map(|header| (header.raw_name().to_string(), collapse_whitespace(&String::from_utf8_lossy(header.raw_value())))).collect(),
             attachments: message
                 .attachments()
@@ -263,6 +270,20 @@ pub fn links(html: &str) -> Vec<String> {
     found
 }
 
+/// The web addresses written in a plain-text body, once each, in order, without the
+/// punctuation that ends the sentence around them.
+pub fn text_links(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"')) {
+        let Some(at) = word.find("http://").or_else(|| word.find("https://")) else { continue };
+        let link = word[at..].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '\'']);
+        if link.len() > "https://".len() && !found.iter().any(|seen| seen == link) {
+            found.push(link.to_string());
+        }
+    }
+    found
+}
+
 fn format_mailbox(name: Option<&str>, address: Option<&str>) -> String {
     match (name, address) {
         (Some(name), Some(address)) if !name.is_empty() => format!("{name} <{address}>"),
@@ -341,6 +362,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vixen-mail-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn a_plain_text_mail_lists_the_addresses_written_in_it() {
+        let store = MailStore::open(folder("text-links"));
+        let body = "Welcome!\r\nConfirm your address: http://127.0.0.1:8101/confirm?token=t-77.\r\nOr see https://shop.test/help (any time), http://127.0.0.1:8101/confirm?token=t-77 again.";
+        let raw = format!("From: shop@example.com\r\nTo: ann@example.com\r\nSubject: Confirm\r\n\r\n{body}").into_bytes();
+        let summary = store.add(raw, vec![], None).unwrap();
+        assert_eq!(store.peek(&summary.id).unwrap().links, ["http://127.0.0.1:8101/confirm?token=t-77", "https://shop.test/help"]);
     }
 
     #[test]
