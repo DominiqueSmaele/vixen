@@ -228,6 +228,22 @@ function worktreeState(agent: Pick<AgentView, 'base_commit' | 'looking'>): 'read
     return agent.looking ? 'looking' : 'preparing';
 }
 
+/**
+ * What the Changes view shows: why there's no worktree to look at yet, a failed or
+ * unfinished load, no changes, or the changed files.
+ */
+function changesView(
+    agent: Pick<AgentView, 'base_commit' | 'looking'>,
+    files: FileDiff[] | null,
+    error: string | null,
+): 'looking' | 'preparing' | 'error' | 'loading' | 'empty' | 'files' {
+    const worktree = worktreeState(agent);
+    if (worktree !== 'ready') return worktree;
+    if (error) return 'error';
+    if (!files) return 'loading';
+    return files.length ? 'files' : 'empty';
+}
+
 /** Agents can merge once they've stopped working and have a worktree. */
 function canFinish(agent: AgentView): boolean {
     return ['idle', 'failed'].includes(agent.status) && !!agent.base_commit;
@@ -543,6 +559,7 @@ export {
     diffTotals,
     canFinish,
     worktreeState,
+    changesView,
     applyEntry,
     upsertById,
     describeInput,

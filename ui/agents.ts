@@ -54,6 +54,8 @@ type AgentState = {
     diff: FileDiff[] | null;
     diffFor: string | null;
     diffLoading: boolean;
+    /** Why the last diff didn't load, for the agent in `diffFor`. */
+    diffError: string | null;
     expanded: Set<string>;
     drafts: Record<string, string>;
     search: string;
@@ -96,6 +98,7 @@ const agentState: AgentState = {
     diff: null,
     diffFor: null,
     diffLoading: false,
+    diffError: null,
     expanded: new Set(),
     drafts: {},
     search: '',
@@ -1123,20 +1126,38 @@ function renderDiff(): void {
     const agent = selectedAgent();
     if (!body || !agent || agentState.view !== 'changes') return;
     const files = agentState.diffFor === agent.id ? agentState.diff : null;
+    const error = agentState.diffFor === agent.id ? agentState.diffError : null;
+    const empty = (title: string, text: string, action = ''): string => `
+        <div class="empty">
+            <div class="empty-icon">${agentIcons.diff}</div>
+            <div class="empty-title">${escapeHtml(title)}</div>
+            <div>${escapeHtml(text)}</div>
+            ${action}
+        </div>`;
 
-    if (!files) {
-        body.innerHTML = '<div class="task-empty"><span class="spinner"></span> Loading changes…</div>';
-        return;
+    switch (Agents.changesView(agent, files, error)) {
+        case 'looking':
+            body.innerHTML = empty(
+                'No changes yet',
+                'The agent only reads your project so far. It gets its own worktree the first time it changes something, and its changes show up here.',
+            );
+            return;
+        case 'preparing':
+            body.innerHTML = '<div class="task-empty"><span class="spinner"></span> Setting up the agent’s worktree…</div>';
+            return;
+        case 'error':
+            body.innerHTML = empty('Couldn’t load the changes', error ?? '', '<button class="button button-ghost empty-action" data-action="refresh-diff">Try again</button>');
+            return;
+        case 'loading':
+            body.innerHTML = '<div class="task-empty"><span class="spinner"></span> Loading changes…</div>';
+            return;
+        case 'empty':
+            body.innerHTML = empty('No changes yet', 'Changes the agent makes in its worktree show up here.');
+            return;
+        case 'files':
+            break;
     }
-    if (files.length === 0) {
-        body.innerHTML = `
-            <div class="empty">
-                <div class="empty-icon">${agentIcons.diff}</div>
-                <div class="empty-title">No changes yet</div>
-                <div>Changes the agent makes in its worktree show up here.</div>
-            </div>`;
-        return;
-    }
+    if (!files) return;
 
     const totals = Agents.diffTotals(files);
     const comments = agentState.diffComments[agent.id] ?? [];
@@ -1221,7 +1242,12 @@ function fileDiffHtml(file: FileDiff, comments: DiffComment[] = []): string {
 
 async function loadDiff(): Promise<void> {
     const agent = selectedAgent();
-    if (!agent?.base_commit) return;
+    if (!agent) return;
+    // Without a worktree there's nothing to load; the view says why.
+    if (!agent.base_commit) {
+        renderDiff();
+        return;
+    }
     agentState.diffLoading = true;
     renderSidePanel();
     try {
@@ -1229,6 +1255,13 @@ async function loadDiff(): Promise<void> {
         if (selectedAgent()?.id === agent.id) {
             agentState.diff = diff;
             agentState.diffFor = agent.id;
+            agentState.diffError = null;
+        }
+    } catch (error) {
+        if (selectedAgent()?.id === agent.id) {
+            agentState.diff = null;
+            agentState.diffFor = agent.id;
+            agentState.diffError = error instanceof Error ? error.message : String(error);
         }
     } finally {
         agentState.diffLoading = false;
@@ -1259,6 +1292,7 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
     if (agentState.diffFor !== id) {
         agentState.diff = null;
         agentState.diffFor = null;
+        agentState.diffError = null;
     }
     renderTaskList();
     agentState.transcripts[id] = await call<Entry[]>('agent_transcript', { id });
@@ -1616,6 +1650,7 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'refresh-diff':
             agentState.diff = null;
+            agentState.diffError = null;
             renderDiff();
             void loadDiff();
             break;

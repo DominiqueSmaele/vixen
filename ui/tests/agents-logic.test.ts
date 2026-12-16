@@ -138,6 +138,16 @@ test('tells a worktree being set up from one an agent that only reads does not h
     expect(logic.worktreeState(agent({ base_commit: '', looking: true }))).toBe('looking');
 });
 
+test('shows changes only once there is a worktree and its diff has loaded', () => {
+    const ready = agent({ base_commit: 'abc' });
+    expect(logic.changesView(agent({ looking: true }), null, null)).toBe('looking');
+    expect(logic.changesView(agent(), null, null)).toBe('preparing');
+    expect(logic.changesView(ready, null, null)).toBe('loading');
+    expect(logic.changesView(ready, null, 'git failed')).toBe('error');
+    expect(logic.changesView(ready, [], null)).toBe('empty');
+    expect(logic.changesView(ready, [fileDiff()], null)).toBe('files');
+});
+
 test('applies transcript entries by index without mutating', () => {
     const user: Entry = { kind: 'user', text: 'Fix it' };
     const reply: Entry = { kind: 'assistant', text: 'On it' };
