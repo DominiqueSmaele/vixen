@@ -102,6 +102,8 @@ struct RecordingHost {
     notifications: Mutex<Vec<(String, String)>>,
     /// "create `shop_x`" and "drop `shop_x`", in order.
     databases: Arc<Mutex<Vec<String>>>,
+    /// The port of the test's own mail catcher; 2525 when it has none.
+    smtp: std::sync::OnceLock<u16>,
 }
 
 impl Host for RecordingHost {
@@ -113,7 +115,7 @@ impl Host for RecordingHost {
     }
     fn attention_changed(&self) {}
     fn smtp_port(&self) -> Option<u16> {
-        Some(2525)
+        Some(self.smtp.get().copied().unwrap_or(2525))
     }
     fn create_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<(), String>> {
         self.databases.lock().unwrap().push(format!("create {}", database.name));
@@ -1818,6 +1820,7 @@ async fn real_claude_sets_up_its_worktree_only_once_it_changes_something() {
 /// `npm run test:claude` runs. Each costs a few cents.
 struct RealClaude {
     test: TestRepo,
+    host: Arc<RecordingHost>,
     manager: Arc<AgentManager>,
     project: Project,
     /// The tools Claude Code asked the user about. The test said yes to each.
@@ -1834,20 +1837,26 @@ impl RealClaude {
         std::fs::write(test.repo.join("greet.py"), "def greet(name):\n    return \"Hello \" + name\n").unwrap();
         git::run(&test.repo, &["add", "."]).unwrap();
         git::run(&test.repo, &["commit", "--quiet", "-m", "Add greet"]).unwrap();
-        let manager = AgentManager::new(Arc::new(RecordingHost::default()), test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env });
+        let host = Arc::new(RecordingHost::default());
+        let manager = AgentManager::new(host.clone(), test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env });
         manager.set_options(options);
         let project = manager.add_project(&test.repo).unwrap();
-        Self { test, manager, project, asked: Arc::default() }
+        Self { test, host, manager, project, asked: Arc::default() }
     }
 
     /// Give the agents Vixen's tools, the team's among them, through a hub of their own.
     async fn with_hub(self) -> Self {
+        self.hub().await;
+        self
+    }
+
+    async fn hub(&self) -> (Arc<crate::hub::Hub>, Arc<crate::mail::MailStore>) {
         let mail = Arc::new(crate::mail::MailStore::open(self.test.root.join("mail")));
-        let hub = crate::hub::Hub::new(mail, Arc::new(crate::hub::tests::FakeServices));
+        let hub = crate::hub::Hub::new(mail.clone(), Arc::new(crate::hub::tests::FakeServices));
         hub.set_agents(&self.manager);
         hub.start(0).await.unwrap();
-        self.manager.set_tools(Arc::new(crate::hub::HubTools(hub)));
-        self
+        self.manager.set_tools(Arc::new(crate::hub::HubTools(hub.clone())));
+        (hub, mail)
     }
 
     /// Say yes to whatever any agent asks, and remember what it was.
@@ -2016,6 +2025,93 @@ async fn real_claude_leads_a_worker_and_merges_its_work() {
     real.manager.stop_all();
 }
 
+/// A small web app that signs people up and mails them a link to confirm, for an agent to
+/// try end to end. Its port, address and mail settings come from `.env`, as most apps' do.
+const SIGNUP_APP: &str = r##"import smtplib, urllib.parse
+from email.message import EmailMessage
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+env = dict(line.strip().split("=", 1) for line in open(".env") if "=" in line and not line.startswith("#"))
+
+class App(BaseHTTPRequestHandler):
+    def page(self, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(f"<!doctype html><title>Plum</title><main>{body}</main>".encode())
+
+    def do_GET(self):
+        if self.path.startswith("/confirm?token=t-77"):
+            self.page("<h1>Address confirmed</h1><p>Your welcome code is PLUM-42.</p>")
+        else:
+            self.page('<h1>Sign up</h1><form method="post" action="/signup"><label>Email <input name="email" type="email"></label><button>Sign up</button></form>')
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        email = urllib.parse.parse_qs(self.rfile.read(length).decode()).get("email", [""])[0]
+        mail = EmailMessage()
+        mail["From"], mail["To"], mail["Subject"] = "Plum <hello@plum.test>", email, "Confirm your address"
+        mail.set_content(f"Confirm your address: {env['APP_URL']}/confirm?token=t-77")
+        with smtplib.SMTP(env["SMTP_HOST"], int(env["SMTP_PORT"])) as smtp:
+            if env.get("SMTP_USERNAME"):
+                smtp.login(env["SMTP_USERNAME"], env.get("SMTP_PASSWORD", ""))
+            smtp.send_message(mail)
+        self.page("<h1>Check your inbox</h1><p>We sent you a link to confirm your address.</p>")
+
+HTTPServer(("127.0.0.1", int(env["PORT"])), App).serve_forever()
+"##;
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and a real browser, and costs a few cents: npm run test:claude"]
+async fn real_claude_tries_its_app_in_the_browser_and_follows_the_mail_it_sends() {
+    let real = RealClaude::new("try-the-app", AgentOptions { permission_mode: "auto".into(), ..AgentOptions::default() });
+    std::fs::write(real.test.repo.join("app.py"), SIGNUP_APP).unwrap();
+    std::fs::write(real.test.repo.join(".gitignore"), ".env\n").unwrap();
+    git::run(&real.test.repo, &["add", "."]).unwrap();
+    git::run(&real.test.repo, &["commit", "--quiet", "-m", "Add the sign-up app"]).unwrap();
+    let mut settings = real.project.settings.clone();
+    settings.copy_files = vec![".env".into()];
+    settings.dev_command = "python3 app.py".into();
+    real.manager.save_project_settings(&real.project.id, settings).unwrap();
+
+    let (hub, mail) = real.hub().await;
+    let browser = crate::browser::tests::real_browser();
+    hub.set_browser(browser.clone());
+    let manager = Arc::downgrade(&real.manager);
+    mail.name_inboxes_with(Box::new(move |user| manager.upgrade()?.inbox_for(user)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    real.host.smtp.set(listener.local_addr().unwrap().port()).unwrap();
+    let catcher = listener.local_addr().unwrap().port();
+    tokio::spawn(crate::smtp::serve(listener, mail.clone(), |_| {}));
+    // The project's own settings: its usual port, and mail to Vixen's catcher, as a project set up for Vixen sends it.
+    std::fs::write(real.test.repo.join(".env"), format!("PORT=8000\nAPP_URL=http://127.0.0.1:8000\nSMTP_HOST=127.0.0.1\nSMTP_PORT={catcher}\nSMTP_USERNAME=\nSMTP_PASSWORD=\n"))
+        .unwrap();
+
+    let prompt = "Try this app the way a person would, without changing any files: start it with the dev_server tool, open it with browser_open, \
+                  sign up as ada@example.com, wait for the confirmation mail with mail_wait, open the link in that mail in the browser, \
+                  and tell me the welcome code the page shows.";
+    let id = real.manager.create(&real.project.id, prompt).unwrap().agent.id;
+    let (entries, agent) = real.turns(&id, 1).await;
+    assert_eq!(agent.status, AgentStatus::Idle);
+    let tools: Vec<&str> = entries.iter().filter_map(|entry| if let Entry::Tool { name, .. } = entry { Some(name.as_str()) } else { None }).collect();
+    for tool in ["dev_server", "browser_open", "mail_wait"] {
+        assert!(tools.iter().any(|name| name.ends_with(tool)), "it used {tool}: {tools:?}");
+    }
+    assert!(last_reply(&entries).contains("PLUM-42"), "it followed the mail's link to the page: {}", last_reply(&entries));
+
+    // The mail went to this test's catcher, signed in as the agent, with a link to the agent's own app.
+    let caught = mail.list();
+    let signup = caught.iter().find(|mail| mail.to.iter().any(|to| to.contains("ada@example.com"))).expect("the sign-up mail was caught");
+    assert_eq!(signup.smtp_user, agent.env.mail_user, "tagged with the agent's mail username");
+    assert_eq!(signup.inbox.as_deref(), Some(real.project.name.as_str()), "sorted into the project's inbox");
+    let url = agent.env.url().expect("an address of its own");
+    assert!(mail.detail(&signup.id).unwrap().links.iter().any(|link| link.starts_with(&url)), "the link points at the agent's app, {url}");
+    assert!(!std::fs::read_to_string(real.test.repo.join(".env")).unwrap().contains(&url), "the user's own .env stays as it was");
+
+    real.manager.stop_all();
+    browser.stop().await;
+}
+
 /// A 64 by 64 PNG, all crimson.
 const RED_SQUARE: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAUElEQVR42u3PQQkAAAgEsAthHPunMIwRfAuDFVim+rUICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICFwWs4TBD55PN2kAAAAASUVORK5CYII=";
 
@@ -2073,7 +2169,7 @@ async fn real_claude_remembers_the_conversation_after_vixen_restarts() {
         (launch.claude.clone(), launch.env.clone())
     };
     let restarted = AgentManager::new(Arc::new(RecordingHost::default()), real.test.root.join("data"), real.test.root.join("worktrees"), move || Launch { claude, env });
-    let again = RealClaude { test: real.test, manager: restarted, project: real.project, asked: Arc::default() };
+    let again = RealClaude { test: real.test, host: real.host, manager: restarted, project: real.project, asked: Arc::default() };
     again.manager.send(&id, "Which word did I ask you to remember? Reply with just the word.").unwrap();
     let (entries, agent) = again.turns(&id, 2).await;
     assert_eq!(agent.status, AgentStatus::Idle);
