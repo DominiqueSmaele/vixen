@@ -37,17 +37,17 @@ const appearances = [
 const CLAUDE_CODE = 'claude_code';
 
 const permissionModes = [
-    { value: 'auto', label: 'Auto', help: 'The agent decides what is safe to run and only asks for risky actions.' },
-    { value: 'acceptEdits', label: 'Accept edits', help: 'File edits go through. Commands and other tools ask you first.' },
-    { value: 'default', label: 'Ask first', help: 'Every edit and command waits for your approval.' },
+    { value: 'auto', label: 'Auto', help: 'Only risky actions ask first.' },
+    { value: 'acceptEdits', label: 'Accept edits', help: 'Edits go through; commands ask first.' },
+    { value: 'default', label: 'Ask first', help: 'Every edit and command asks first.' },
 ];
 
 const claudeCodeTools = [
-    { value: 'own', label: 'Its own', help: 'Claude Code agents use Claude Code’s own tools and permission rules.' },
+    { value: 'own', label: 'Its own', help: 'Claude Code uses its own tools and rules.' },
     {
         value: 'vixen',
         label: 'Vixen’s',
-        help: 'Claude Code agents use Vixen’s tools, the same ones agents on other providers use, and Vixen decides what asks you first.',
+        help: 'Claude Code uses Vixen’s tools, like agents on other providers.',
     },
 ];
 
@@ -58,11 +58,11 @@ function claudeCodeToolsHelp(value: string | null | undefined): string {
 
 const efforts = [
     { value: '', label: 'Default', help: 'The model decides how much to think.' },
-    { value: 'low', label: 'Low', help: 'Quick answers, the least thinking. Fastest and cheapest.' },
-    { value: 'medium', label: 'Medium', help: 'Some thinking: a balance for everyday tasks.' },
-    { value: 'high', label: 'High', help: 'Thinks things through before acting.' },
-    { value: 'xhigh', label: 'Extra high', help: 'Thinks harder for tricky changes. Uses more of your limits.' },
-    { value: 'max', label: 'Max', help: 'As much thinking as the model allows. Slowest, and uses the most of your limits.' },
+    { value: 'low', label: 'Low', help: 'Least thinking. Fastest and cheapest.' },
+    { value: 'medium', label: 'Medium', help: 'Balanced, for everyday tasks.' },
+    { value: 'high', label: 'High', help: 'Thinks things through.' },
+    { value: 'xhigh', label: 'Extra high', help: 'Thinks harder. Uses more of your limits.' },
+    { value: 'max', label: 'Max', help: 'As much thinking as possible. Slowest.' },
 ];
 
 const maxAgents = [{ value: '', label: 'No limit' }, ...['1', '2', '3', '4', '5', '6', '8', '10'].map((value) => ({ value, label: value }))];
@@ -76,15 +76,11 @@ function templatePreview(text: string): string {
 const agentBudgets = [{ value: '', label: 'No limit' }, ...['1', '5', '20', '50'].map((value) => ({ value, label: `$${value}` }))];
 
 function agentBudgetHelp(value: string): string {
-    return value
-        ? `An agent stops once it has spent $${value} in all, and asks before it goes on. Raise it for one agent from its status line.`
-        : 'Agents spend what their work takes.';
+    return value ? `An agent stops at $${value} and asks before going on.` : 'No limit.';
 }
 
 function maxAgentsHelp(value: string): string {
-    return value
-        ? `At most ${value} ${value === '1' ? 'agent works' : 'agents work'} at a time. New tasks wait in the queue and start, oldest first, when one finishes.`
-        : 'Every task starts right away. Set a limit to queue tasks instead, so they start when one finishes.';
+    return value ? 'The rest wait in a queue.' : 'Every task starts right away.';
 }
 
 /** The web search menu: off, then each service. */
@@ -94,11 +90,10 @@ function webSearchOptions(services: SearchService[]) {
 
 /** What the web search row says, for the chosen service and whether it has a key. */
 function webSearchHelp(chosen: string, services: SearchService[]): string {
-    const native = 'Agents on Anthropic’s API use Anthropic’s own search.';
     const service = services.find((candidate) => candidate.id === chosen);
-    if (!service) return `Agents can read web pages. Pick a service to let them search too. ${native}`;
+    if (!service) return 'Pick a service to let agents search the web.';
     if (!service.key_hint) return `Paste your ${service.name} key to turn search on.`;
-    return `Agents search with ${service.name}. ${native}`;
+    return `Agents search with ${service.name}.`;
 }
 
 function effortHelp(value: string): string {

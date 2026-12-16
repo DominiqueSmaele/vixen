@@ -171,7 +171,7 @@ function generalSectionHtml(view: SettingsView): string {
     return sectionHtml(
         'General',
         rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
-            rowHtml('Open at login', 'Start Vixen in the menu bar when you log in, so mail and services are always ready.', toggleHtml('open_at_login', view.open_at_login)),
+            rowHtml('Open at login', 'Start Vixen in the menu bar when you log in.', toggleHtml('open_at_login', view.open_at_login)),
     );
 }
 
@@ -191,7 +191,7 @@ function defaultModelHtml(view: SettingsView): string {
 
 /** Saved prompts, to remove ones no longer wanted. They're saved from the composer. */
 function templatesHtml(templates: Template[]): string {
-    if (!templates.length) return rowHtml('Templates', 'Save a prompt with Templates in the composer to start agents from it.', '');
+    if (!templates.length) return rowHtml('Templates', 'Save one from the composer’s Templates menu.', '');
     return templates
         .map((template, index) =>
             rowHtml(
@@ -207,74 +207,85 @@ function agentsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
     const options = (values: string[]): Option[] => values.map((value) => ({ value, label: value }));
     const usable = view.providers.some((provider) => provider.id !== Settings.CLAUDE_CODE);
-    return sectionHtml(
-        'Agents',
-        rowHtml(
-            'Default model',
-            usable
-                ? 'New agents start on this model. You can pick another one for each agent.'
-                : `New agents start on this model. <button class="link-button" data-section-link="providers">Add a provider</button> to run agents on other models too.`,
-            defaultModelHtml(view),
-        ) +
-            rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts)) +
+    return (
+        sectionHtml(
+            'Model',
             rowHtml(
-                'Permissions',
+                'Default model',
+                usable
+                    ? 'New agents start on this model.'
+                    : `New agents start on this model. <button class="link-button" data-section-link="providers">Add a provider</button> for more.`,
+                defaultModelHtml(view),
+            ) +
+                rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts)) +
+                webSearchRowsHtml(view),
+        ) +
+        sectionHtml(
+            'Permissions',
+            rowHtml(
+                'Mode',
                 escapeHtml(Settings.permissionHelp(preferences.permission_mode)),
                 segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes),
             ) +
-            rowHtml(
-                'Claude Code’s tools',
-                escapeHtml(Settings.claudeCodeToolsHelp(preferences.claude_code_tools)),
-                segmentedHtml('claude_code_tools', preferences.claude_code_tools ?? 'own', Settings.claudeCodeTools),
-            ) +
-            rowHtml(
-                'Sandbox commands',
-                'Agents’ commands can only write inside their worktree, its git data, temporary folders and package caches, and can’t read your SSH, GPG or cloud keys. Applies to Vixen’s own tools; Claude Code’s own tools follow its rules.',
-                toggleHtml('sandbox', preferences.sandbox ?? true),
-            ) +
+                rowHtml(
+                    'Claude Code’s tools',
+                    escapeHtml(Settings.claudeCodeToolsHelp(preferences.claude_code_tools)),
+                    segmentedHtml('claude_code_tools', preferences.claude_code_tools ?? 'own', Settings.claudeCodeTools),
+                ) +
+                rowHtml('Sandbox commands', 'Commands can only write inside the agent’s worktree.', toggleHtml('sandbox', preferences.sandbox ?? true)) +
+                rowHtml(
+                    'Spending limit',
+                    escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
+                    dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
+                ),
+        ) +
+        sectionHtml(
+            'Tasks',
             rowHtml(
                 'Worktrees when needed',
-                'A new task reads your project as it is, and gets its own worktree, branch and setup the first time it changes a file or runs a command. Questions then cost no setup. Leads and their workers always start in a worktree.',
+                'Set up a worktree only once an agent changes something.',
                 toggleHtml('worktree_when_needed', preferences.worktree_when_needed ?? true),
             ) +
-            rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents)) +
-            rowHtml(
-                'Watch pull requests',
-                'Every two minutes, tell an agent about failed checks and new comments on the pull request it opened, so it can work on them. Uses GitHub’s gh tool.',
-                toggleHtml('watch_pull_requests', preferences.watch_pull_requests ?? true),
-            ) +
-            rowHtml(
-                'Spending limit',
-                escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
-                dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
-            ) +
-            webSearchRowsHtml(view) +
-            `<div class="settings-row settings-row-stack">
-                 <div class="settings-text">
-                     <div class="settings-label">Your instructions <span class="saved-hint" id="instructions-saved" hidden>Saved</span></div>
-                     <div class="settings-help">Added to every agent's instructions, on top of the project's own (such as CLAUDE.md or AGENTS.md).</div>
-                 </div>
-                 <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
-             </div>` +
-            rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', preferences.editor, options(view.editors))) +
-            rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', preferences.terminal, options(view.terminals))) +
-            templatesHtml(view.templates ?? []) +
-            rowHtml(
-                'Linear',
-                view.linear_key_hint
-                    ? `Tasks that link to a Linear issue start with it. Key saved in your Keychain, ending in <span class="mono">${escapeHtml(view.linear_key_hint)}</span>.`
-                    : 'Add a personal API key (Linear → Settings → Security & access) to start tasks from a Linear issue’s link. GitHub issues need nothing: Vixen reads them with gh.',
-                `<form class="inline-form" data-linear-key-form>
+                rowHtml(
+                    'Agents at once',
+                    escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)),
+                    dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents),
+                ) +
+                rowHtml(
+                    'Watch pull requests',
+                    'Tell agents about failed checks and comments on their pull requests.',
+                    toggleHtml('watch_pull_requests', preferences.watch_pull_requests ?? true),
+                ) +
+                rowHtml(
+                    'Linear',
+                    view.linear_key_hint ? `Key ends in <span class="mono">${escapeHtml(view.linear_key_hint)}</span>.` : 'Add an API key to start tasks from Linear issues.',
+                    `<form class="inline-form" data-linear-key-form>
                      <input type="password" class="input input-key" name="key" placeholder="${view.linear_key_hint ? 'Replace key' : 'Paste key'}" autocomplete="off" spellcheck="false">
                      <button class="button" type="submit">Save</button>
                      ${view.linear_key_hint ? '<button class="button button-ghost" type="button" data-remove-linear-key>Remove</button>' : ''}
                  </form>`,
-            ) +
-            rowHtml(
-                'Claude Code',
-                'Found through your login shell.',
-                `<span class="mono settings-path" id="claude-path" title="${escapeHtml(view.claude_path ?? '')}">${escapeHtml(view.claude_path ?? 'Looking…')}</span>`,
-            ),
+                ),
+        ) +
+        sectionHtml(
+            'Instructions',
+            `<div class="settings-row settings-row-stack">
+                 <div class="settings-text">
+                     <div class="settings-label">Your instructions <span class="saved-hint" id="instructions-saved" hidden>Saved</span></div>
+                     <div class="settings-help">Added to every agent’s instructions.</div>
+                 </div>
+                 <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
+             </div>` + templatesHtml(view.templates ?? []),
+        ) +
+        sectionHtml(
+            'Apps',
+            rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', preferences.editor, options(view.editors))) +
+                rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', preferences.terminal, options(view.terminals))) +
+                rowHtml(
+                    'Claude Code',
+                    'Found through your login shell.',
+                    `<span class="mono settings-path" id="claude-path" title="${escapeHtml(view.claude_path ?? '')}">${escapeHtml(view.claude_path ?? 'Looking…')}</span>`,
+                ),
+        )
     );
 }
 
@@ -289,8 +300,8 @@ function webSearchRowsHtml(view: SettingsView): string {
         rowHtml(
             `${escapeHtml(service.name)} key`,
             service.key_hint
-                ? `Saved in your Keychain, ending in <span class="mono">${escapeHtml(service.key_hint)}</span>.`
-                : `<button class="link-button" data-open-url="${escapeHtml(service.key_url)}">Get a key</button>; there is a free tier.`,
+                ? `Key ends in <span class="mono">${escapeHtml(service.key_hint)}</span>.`
+                : `<button class="link-button" data-open-url="${escapeHtml(service.key_url)}">Get a free key</button>.`,
             `<form class="inline-form" data-search-key-form="${escapeHtml(service.id)}">
                  <input type="password" class="input input-key" name="key" placeholder="${service.key_hint ? 'Replace key' : 'Paste key'}" autocomplete="off" spellcheck="false">
                  <button class="button" type="submit">Save</button>
@@ -332,7 +343,7 @@ function notificationsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
     return sectionHtml(
         'Notifications',
-        rowHtml('Banners', 'Show a macOS notification when an agent needs you or finishes while Vixen is in the background.', toggleHtml('banners', preferences.banners)) +
+        rowHtml('Banners', 'Notify when an agent needs you or finishes.', toggleHtml('banners', preferences.banners)) +
             rowHtml(
                 'Sound',
                 '',
@@ -356,7 +367,7 @@ function mailSectionHtml(): string {
         ) +
             rowHtml(
                 'SMTP port',
-                'Point your apps at 127.0.0.1 on this port.',
+                'Send your apps’ mail to 127.0.0.1 on this port.',
                 `<form class="inline-form" id="smtp-port-form">
                      <input type="text" inputmode="numeric" class="input input-port" id="smtp-port" value="${escapeHtml(state.smtp?.port ?? '')}" spellcheck="false">
                      <button class="button" type="submit">Apply</button>
@@ -465,7 +476,7 @@ function providerBodyHtml(provider: Provider, kind: KindInfo): string {
     const keyRow = Settings.takesKey(kind)
         ? rowHtml(
               optional ? 'API key (optional)' : 'API key',
-              `${provider.key_hint ? `Saved in the Keychain, ends in <span class="mono">${escapeHtml(provider.key_hint)}</span>.` : optional ? 'Only needed for Ollama’s cloud: set the base URL to <span class="mono">https://ollama.com</span> and paste a key from ollama.com.' : 'Not set.'}${
+              `${provider.key_hint ? `Key ends in <span class="mono">${escapeHtml(provider.key_hint)}</span>.` : optional ? 'Only for Ollama’s cloud.' : 'Not set.'}${
                   kind.key_url ? ` <button class="link-button" data-open-url="${escapeHtml(kind.key_url)}">Get a key ${settingsIcons.external}</button>` : ''
               }`,
               `<form class="inline-form" data-key-form="${id}">
@@ -475,9 +486,7 @@ function providerBodyHtml(provider: Provider, kind: KindInfo): string {
                </form>`,
           )
         : '';
-    const agentsHelp = kind.builtin
-        ? 'Agents run in Claude Code, with however it is signed in: your Claude subscription, an API key, or a cloud provider set up in Claude Code.'
-        : 'Agents run on these models in Vixen’s own engine: reading, editing, searching and running commands in their worktree, under your permission setting. Models need to support tool calling.';
+    const agentsHelp = kind.builtin ? 'Agents run in Claude Code, signed in as it is.' : 'Agents run on these models in Vixen’s engine. Models need tool calling.';
 
     return `
         <div class="provider-body ${settingsState.entering.provider === provider.id ? 'entering' : ''}">
@@ -488,7 +497,7 @@ function providerBodyHtml(provider: Provider, kind: KindInfo): string {
                     ? ''
                     : rowHtml(
                           'Base URL',
-                          kind.needs_base_url ? 'Required. Where the provider’s API lives.' : `Leave empty for <span class="mono">${escapeHtml(kind.default_base_url)}</span>.`,
+                          kind.needs_base_url ? 'Where the provider’s API lives.' : `Leave empty for <span class="mono">${escapeHtml(kind.default_base_url)}</span>.`,
                           `<input type="text" class="input input-wide mono" data-provider-field="base_url" data-id="${id}" value="${escapeHtml(provider.base_url)}" placeholder="${escapeHtml(kind.default_base_url || 'https://')}" spellcheck="false">`,
                       )
             }

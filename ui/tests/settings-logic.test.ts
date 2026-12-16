@@ -118,7 +118,7 @@ test('a group switches all its versions together and shows when only some are on
 test('the web search row says what agents can do with the chosen service', () => {
     const services = [searchService('brave', 'Brave Search'), searchService('tavily', 'Tavily', 'abcd')];
     expect(logic.webSearchOptions(services).map((option) => option.value)).toStrictEqual(['', 'brave', 'tavily']);
-    expect(logic.webSearchHelp('', services)).toMatch(/read web pages/);
+    expect(logic.webSearchHelp('', services)).toMatch(/Pick a service/);
     expect(logic.webSearchHelp('brave', services)).toMatch(/Paste your Brave Search key/);
     expect(logic.webSearchHelp('tavily', services)).toMatch(/search with Tavily/);
 });
@@ -197,7 +197,7 @@ test('choices survive a round trip, including model ids with separators of their
 
 test('every effort level explains itself and matches the backend', () => {
     expect(logic.efforts.map((effort) => effort.value)).toStrictEqual(['', 'low', 'medium', 'high', 'xhigh', 'max']);
-    for (const effort of logic.efforts) expect(logic.effortHelp(effort.value).length > 30, effort.value).toBeTruthy();
+    for (const effort of logic.efforts) expect(logic.effortHelp(effort.value).length > 10, effort.value).toBeTruthy();
 });
 
 test('reset times read naturally', () => {
@@ -277,8 +277,8 @@ test('the usage ring shows the session, in the most worrying tone of either wind
 
 test('the spending limit offers a few amounts and says what each does', () => {
     expect(logic.agentBudgets.map((option) => option.label)).toStrictEqual(['No limit', '$1', '$5', '$20', '$50']);
-    expect(logic.agentBudgetHelp('5')).toMatch(/spent \$5/);
-    expect(logic.agentBudgetHelp('')).toMatch(/what their work takes/);
+    expect(logic.agentBudgetHelp('5')).toMatch(/stops at \$5/);
+    expect(logic.agentBudgetHelp('')).toBe('No limit.');
 });
 
 test('a template shows as one short line of its prompt', () => {
