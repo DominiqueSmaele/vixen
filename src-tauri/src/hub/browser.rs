@@ -4,7 +4,8 @@
 
 use super::Hub;
 use super::team::Def;
-use crate::engine::tools::Spec;
+use crate::engine::Attachment;
+use crate::engine::tools::{Outcome, Spec, fail};
 use serde_json::{Value, json};
 
 pub const DEFS: &[Def] = &[
@@ -56,6 +57,12 @@ pub const DEFS: &[Def] = &[
         read_only: false,
     },
     Def {
+        name: "browser_screenshot",
+        description: "A picture of the page open in your browser, to check layout and looks. The outline is cheaper for reading text and finding refs; take a screenshot only when how it looks matters and your model can see images.",
+        schema: || json!({"type": "object", "properties": {"full_page": {"type": "boolean", "description": "The whole page, not only the window."}}}),
+        read_only: true,
+    },
+    Def {
         name: "browser_console",
         description: "What the page logged since you last asked: console messages, uncaught errors, failed requests and HTTP errors.",
         schema: || json!({"type": "object", "properties": {}}),
@@ -104,6 +111,26 @@ pub fn address(url: &str, app: Option<&str>) -> Result<String, String> {
     let host = url.split(['/', ':', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
     let local = host == "localhost" || host == "127.0.0.1" || host.rsplit('.').next() == Some("test");
     Ok(format!("{}://{url}", if local { "http" } else { "https" }))
+}
+
+/// Take a screenshot and save it with the agent's attachments, where the conversation shows it.
+pub async fn screenshot(hub: &Hub, agent: &str, input: &Value) -> Outcome {
+    let taken = async {
+        let tab = hub.browser().and_then(|browser| browser.open_tab(agent)).ok_or("No page is open. Open one with browser_open first.")?;
+        let jpeg = tab.screenshot(input["full_page"].as_bool().unwrap_or(false)).await?;
+        if let Some(agents) = hub.agents() {
+            return agents.store_screenshot(agent, &jpeg);
+        }
+        // Only tests run the hub without agents.
+        let path = std::env::temp_dir().join(format!("vixen-screenshot-{agent}-{}.jpg", std::process::id()));
+        std::fs::write(&path, &jpeg).map_err(|e| format!("Vixen couldn't save the screenshot: {e}"))?;
+        Ok(Attachment { media_type: "image/jpeg".into(), path })
+    }
+    .await;
+    match taken {
+        Ok(image) => Outcome { output: "The screenshot follows.".into(), is_error: false, image: Some(image) },
+        Err(error) => fail(error),
+    }
 }
 
 pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<String, String> {

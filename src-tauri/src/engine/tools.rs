@@ -213,19 +213,21 @@ pub fn task_spec() -> Spec {
     }
 }
 
-/// What a tool did: its text for the model, and whether it failed.
+/// What a tool did: its text for the model, whether it failed, and a picture it took.
 #[derive(Debug, PartialEq)]
 pub struct Outcome {
     pub output: String,
     pub is_error: bool,
+    /// A screenshot, saved in Vixen's data folder, that the model sees after the text.
+    pub image: Option<super::Attachment>,
 }
 
 pub fn ok(output: impl Into<String>) -> Outcome {
-    Outcome { output: output.into(), is_error: false }
+    Outcome { output: output.into(), is_error: false, image: None }
 }
 
 pub fn fail(output: impl Into<String>) -> Outcome {
-    Outcome { output: output.into(), is_error: true }
+    Outcome { output: output.into(), is_error: true, image: None }
 }
 
 // ---- Permissions -------------------------------------------------------------------

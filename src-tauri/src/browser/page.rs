@@ -20,6 +20,8 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(300);
 /// How long an action waits for the requests or navigation it started to show up.
 const REACTION: Duration = Duration::from_millis(150);
+/// JPEG quality of screenshots: sharp enough to read text, small enough for a model.
+const SCREENSHOT_QUALITY: u8 = 80;
 /// The most log lines kept between reads.
 const MAX_LOG: usize = 200;
 /// The keys `press` knows: name, DOM code, Windows key code, and the text it types.
@@ -293,6 +295,16 @@ impl Page {
         let navigated = self.counts().0 > before.0;
         self.settle(before, if navigated { LOAD_TIMEOUT } else { ACTION_TIMEOUT }).await;
         self.snapshot().await
+    }
+
+    /// What the window shows, as a JPEG; with `full_page`, the whole page however tall.
+    pub async fn screenshot(&self, full_page: bool) -> Result<Vec<u8>, String> {
+        use base64::Engine as _;
+        self.touch();
+        let answer = self.call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": SCREENSHOT_QUALITY, "captureBeyondViewport": full_page })).await?;
+        base64::engine::general_purpose::STANDARD
+            .decode(answer["data"].as_str().unwrap_or_default())
+            .map_err(|_| "The browser sent a screenshot Vixen couldn't read. Try again.".to_string())
     }
 
     async fn object(&self, node: i64) -> Result<String, String> {

@@ -463,6 +463,48 @@ mod tests {
     }
 
     #[test]
+    fn a_screenshot_a_tool_took_follows_its_answer_on_the_users_side() {
+        let path = std::env::temp_dir().join(format!("vixen-wire-shot-{}.jpg", std::process::id()));
+        std::fs::write(&path, b"jpg!").unwrap();
+        let attachment = crate::engine::Attachment::from_path(&path).unwrap();
+        let call = Call { id: "c1".into(), name: "browser_screenshot".into(), input: json!({}) };
+        let results = Item::Results { outputs: vec![ToolOutput { id: "c1".into(), name: "browser_screenshot".into(), output: "The screenshot follows.".into(), is_error: false }] };
+        let history = |api: Api, raw: Value| {
+            vec![
+                Item::User { text: "Check the page".into() },
+                Item::Assistant { api, raw, text: String::new(), calls: vec![call.clone()] },
+                results.clone(),
+                Item::Image { attachment: attachment.clone() },
+            ]
+        };
+
+        let anthropic = endpoint(Api::Anthropic, "anthropic", "https://api.anthropic.com/v1/messages");
+        let raw = json!({"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "browser_screenshot", "input": {}}]});
+        let (_, _, body) = request(&ask(&anthropic, None), &history(Api::Anthropic, raw));
+        let last = &body["messages"][2];
+        assert_eq!(body["messages"].as_array().unwrap().len(), 3, "the answer and the picture are one user turn");
+        assert_eq!(last["content"][0]["type"], "tool_result");
+        assert_eq!(last["content"][1]["source"]["media_type"], "image/jpeg");
+
+        let openai = endpoint(Api::OpenAi, "openai", "https://api.openai.com/v1/chat/completions");
+        let raw = json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_screenshot", "arguments": "{}"}}]});
+        let (_, _, body) = request(&ask(&openai, None), &history(Api::OpenAi, raw));
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[messages.len() - 2]["role"], "tool");
+        assert_eq!(messages[messages.len() - 1]["role"], "user");
+        assert_eq!(messages[messages.len() - 1]["content"][0]["image_url"]["url"], "data:image/jpeg;base64,anBnIQ==");
+
+        let google = endpoint(Api::Google, "google", "https://generativelanguage.googleapis.com/v1beta/models");
+        let raw = json!({"role": "model", "parts": [{"functionCall": {"name": "browser_screenshot", "args": {}}}]});
+        let (_, _, body) = request(&ask(&google, None), &history(Api::Google, raw));
+        let contents = body["contents"].as_array().unwrap();
+        let parts = contents[contents.len() - 1]["parts"].as_array().unwrap();
+        assert!(parts[0].get("functionResponse").is_some() || parts[0].get("function_response").is_some(), "{parts:?}");
+        assert_eq!(parts[1]["inline_data"]["data"], "anBnIQ==");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn anthropic_replays_thinking_unchanged_and_merges_user_turns() {
         let raw = json!([{"type": "thinking", "thinking": "", "signature": "sig"}, {"type": "text", "text": "Looking"}, {"type": "tool_use", "id": "c1", "name": "Read", "input": {"file_path": "a.rs"}}]);
         let end = endpoint(Api::Anthropic, "anthropic", "https://api.anthropic.com/v1/messages");

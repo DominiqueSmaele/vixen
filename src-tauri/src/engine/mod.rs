@@ -628,22 +628,23 @@ impl Engine {
         if reply.calls.len() > 1 && reply.calls.iter().all(|call| call.name == "Task") {
             return self.run_tasks(&reply.calls, inbox, queued).await;
         }
-        let mut outputs = Vec::new();
+        let (mut outputs, mut images) = (Vec::new(), Vec::new());
         let mut stopped = false;
         for call in &reply.calls {
             (self.emit)(Event::ToolUse { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() });
             let outcome = if stopped {
-                tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true }
+                tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true, image: None }
             } else if let Some(outcome) = self.run_call(call, inbox, queued).await {
                 outcome
             } else {
                 stopped = true;
-                tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true }
+                tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true, image: None }
             };
             (self.emit)(Event::ToolResult { tool_use_id: call.id.clone(), output: outcome.output.clone(), is_error: outcome.is_error });
+            images.extend(outcome.image);
             outputs.push(ToolOutput { id: call.id.clone(), name: call.name.clone(), output: outcome.output, is_error: outcome.is_error });
         }
-        self.record(Item::Results { outputs });
+        self.record_results(outputs, images);
         !stopped
     }
 
@@ -654,16 +655,18 @@ impl Engine {
         let work = join_all(calls.iter().map(|call| Box::pin(self.subtask(call))).collect());
         let finished = until_interrupted(work, inbox, queued).await;
         let stopped = finished.is_none();
-        let results = finished
-            .unwrap_or_else(|| calls.iter().map(|_| (tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true }, Tokens::default(), 0.0)).collect());
-        let mut outputs = Vec::new();
+        let results = finished.unwrap_or_else(|| {
+            calls.iter().map(|_| (tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true, image: None }, Tokens::default(), 0.0)).collect()
+        });
+        let (mut outputs, mut images) = (Vec::new(), Vec::new());
         for (call, (outcome, tokens, cost)) in calls.iter().zip(results) {
             self.spent += tokens;
             self.cost_usd += cost;
             (self.emit)(Event::ToolResult { tool_use_id: call.id.clone(), output: outcome.output.clone(), is_error: outcome.is_error });
+            images.extend(outcome.image);
             outputs.push(ToolOutput { id: call.id.clone(), name: call.name.clone(), output: outcome.output, is_error: outcome.is_error });
         }
-        self.record(Item::Results { outputs });
+        self.record_results(outputs, images);
         !stopped
     }
 
@@ -724,7 +727,11 @@ impl Engine {
 
     async fn run_call(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<tools::Outcome> {
         if call.input.get("unparsed_arguments").is_some() {
-            return Some(tools::Outcome { output: "Vixen couldn't read this tool input as JSON, so nothing ran. Send the input again as one JSON object.".into(), is_error: true });
+            return Some(tools::Outcome {
+                output: "Vixen couldn't read this tool input as JSON, so nothing ran. Send the input again as one JSON object.".into(),
+                is_error: true,
+                image: None,
+            });
         }
         if self.setup.read_only && matches!(call.name.as_str(), "Write" | "Edit") {
             return Some(tools::fail("This agent reviews only: it can't change files. Describe the change in your review instead."));
@@ -765,7 +772,11 @@ impl Engine {
             let request_id = format!("vixen-{}-{}", std::process::id(), self.next_request);
             (self.emit)(Event::PermissionRequest { request_id: request_id.clone(), tool_name: call.name.clone(), input: call.input.clone() });
             if !permission(&request_id, inbox, queued).await? {
-                return Some(tools::Outcome { output: "The user denied this in Vixen. Don't try it another way; ask what they'd like instead.".into(), is_error: true });
+                return Some(tools::Outcome {
+                    output: "The user denied this in Vixen. Don't try it another way; ask what they'd like instead.".into(),
+                    is_error: true,
+                    image: None,
+                });
             }
         }
         until_interrupted(tools::run(&call.name, &call.input, &self.toolbox), inbox, queued).await
@@ -798,6 +809,14 @@ impl Engine {
             self.record(Item::Image { attachment });
         }
         self.record(Item::User { text: message.text });
+    }
+
+    /// The tools' answers, then the screenshots they took, which models only take from the user's side.
+    fn record_results(&mut self, outputs: Vec<ToolOutput>, images: Vec<Attachment>) {
+        self.record(Item::Results { outputs });
+        for attachment in images {
+            self.record(Item::Image { attachment });
+        }
     }
 
     fn record(&mut self, item: Item) {

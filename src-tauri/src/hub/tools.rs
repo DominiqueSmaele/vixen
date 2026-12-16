@@ -154,6 +154,9 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
     {
         return worktree::call(hub, agent, &vixen, name, input).await;
     }
+    if name == "browser_screenshot" && browser::offered(hub) {
+        return browser::screenshot(hub, agent, input).await;
+    }
     let text = |key: &str| input[key].as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
     let result = match name {
         "environment" => Ok(environment(hub, agent)),

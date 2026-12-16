@@ -49,6 +49,15 @@ impl AgentManager {
         Ok(saved)
     }
 
+    /// Save a screenshot an agent took, so its conversation can show it and send it to the model.
+    pub fn store_screenshot(&self, id: &str, jpeg: &[u8]) -> Result<Attachment, String> {
+        let dir = self.attachments_dir(id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Vixen couldn't save the screenshot: {e}"))?;
+        let path = dir.join(format!("screenshot-{}.jpg", super::new_id()));
+        std::fs::write(&path, jpeg).map_err(|e| format!("Vixen couldn't save the screenshot: {e}"))?;
+        Ok(Attachment { media_type: "image/jpeg".into(), path })
+    }
+
     pub(super) fn forget_images(&self, id: &str) {
         let _ = std::fs::remove_dir_all(self.attachments_dir(id));
     }

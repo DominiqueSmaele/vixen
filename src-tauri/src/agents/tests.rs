@@ -1986,6 +1986,36 @@ async fn tool_names(port: u16, token: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_screenshots_reach_the_model_and_claude_code() {
+    let site = crate::browser::tests::site().await;
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "browser_open", json!({ "url": format!("{site}/") }))),
+        (200, tool_reply("", "browser_screenshot", json!({}))),
+        (200, text_reply("The form looks right.")),
+    ])
+    .await;
+    let fixture = Fixture::new("browser-screenshot");
+    let (hub, port) = with_hub(&fixture, false).await;
+    hub.set_browser(crate::browser::tests::real_browser());
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Check the sign-up form", Some(on_test("gpt-test")), None).unwrap().agent.id;
+    fixture.wait_until(|| api.count() >= 3).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(api.request(1).to_string().contains("button \\\"Sign up\\\""), "the outline reached the model: {}", api.request(1));
+    let after = api.request(2).to_string();
+    assert!(after.contains("The screenshot follows.") && after.contains("data:image/jpeg;base64,"), "the picture reached the model");
+    let saved = std::fs::read_dir(fixture.test.root.join("data").join("attachments").join(&id)).map(Iterator::count).unwrap_or(0);
+    assert_eq!(saved, 1, "the screenshot is kept with the agent's attachments");
+
+    // A Claude Code agent gets the same picture as MCP image content.
+    let shot = mcp(port, &hub.token_for(&id), "tools/call", json!({"name": "browser_screenshot", "arguments": {}})).await;
+    assert_eq!(shot["result"]["content"][1]["type"], "image", "{shot}");
+    assert_eq!(shot["result"]["content"][1]["mimeType"], "image/jpeg");
+    hub.browser().unwrap().stop().await;
+}
+
+#[tokio::test]
 async fn a_claude_code_agent_on_vixens_tools_starts_without_its_own() {
     let fixture = Fixture::new("vixen-tools-start");
     let (hub, port) = with_hub(&fixture, true).await;

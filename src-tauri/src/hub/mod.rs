@@ -243,7 +243,11 @@ impl Hub {
                 let name = params["name"].as_str().unwrap_or_default().to_string();
                 let arguments = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
                 let outcome = self.call_for(caller, &id, name, arguments).await;
-                Ok(json!({ "content": [{ "type": "text", "text": outcome.output }], "isError": outcome.is_error }))
+                let mut content = vec![json!({ "type": "text", "text": outcome.output })];
+                if let Some(data) = outcome.image.as_ref().and_then(crate::engine::Attachment::base64) {
+                    content.push(json!({ "type": "image", "data": data, "mimeType": outcome.image.as_ref().map(|image| image.media_type.as_str()) }));
+                }
+                Ok(json!({ "content": content, "isError": outcome.is_error }))
             }
             other => Err(json!({ "code": -32601, "message": format!("Method not found: {other}") })),
         };
