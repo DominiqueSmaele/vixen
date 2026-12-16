@@ -7,6 +7,7 @@
         "types": "sh scripts/rust-types.sh",
         "test": "vp test run && cd src-tauri && cargo nextest run",
         "test:claude": "cd src-tauri && cargo nextest run --run-ignored only --no-capture real_claude",
+        "test:api": "cd src-tauri && cargo nextest run --run-ignored only --no-capture real_api",
         "test:browser": "cd src-tauri && cargo nextest run --run-ignored only real_browser",
         "fmt": "vp fmt && cd src-tauri && cargo fmt",
         "lint": "typos && sh scripts/rust-types.sh check && vp check --deny-warnings && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",

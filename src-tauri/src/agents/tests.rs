@@ -1826,9 +1826,59 @@ async fn real_claude_sets_up_its_worktree_only_once_it_changes_something() {
     manager.stop_all();
 }
 
-/// The real Claude Code CLI on Haiku, in a fresh repo with `greet.py`, for the tests that
-/// `npm run test:claude` runs. Each costs a few cents.
-struct RealClaude {
+/// An API provider set up in the Vixen on this Mac, with its key from the Keychain: the one
+/// `VIXEN_TEST_PROVIDER` names (its kind or its name), or else the first. Its model is
+/// `VIXEN_TEST_MODEL`, or else a small one: these tests check Vixen, not the model.
+fn real_api_options(mut options: AgentOptions) -> AgentOptions {
+    let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
+    let config = crate::config::Config::load(&home.join("Library/Application Support/be.vulpo.vixen/config.json"));
+    let wanted = std::env::var("VIXEN_TEST_PROVIDER").ok().map(|wanted| wanted.to_lowercase());
+    let provider = config
+        .providers
+        .iter()
+        .filter(|provider| provider.enabled && !crate::providers::is_claude_code(&provider.id))
+        .find(|provider| wanted.as_ref().is_none_or(|wanted| provider.kind == *wanted || provider.name.to_lowercase() == *wanted))
+        .expect("an API provider set up in Vixen's settings (or the one VIXEN_TEST_PROVIDER names)");
+    let key = crate::secrets::get(&provider.id);
+    let endpoint = crate::providers::endpoint(provider, key.as_deref()).expect("the provider's key is in the Keychain");
+    let model = std::env::var("VIXEN_TEST_MODEL").unwrap_or_else(|_| {
+        match provider.kind.as_str() {
+            "anthropic" => "claude-haiku-5-5",
+            "openrouter" => "anthropic/claude-haiku-5.5",
+            "openai" => "gpt-5-mini",
+            "google" => "gemini-2.5-flash",
+            _ => provider.models.first().map(String::as_str).expect("set VIXEN_TEST_MODEL to one of the provider's models"),
+        }
+        .to_string()
+    });
+    println!("over the API: {} ({}), {model}", provider.name, provider.kind);
+    options.provider = Some(provider.id.clone());
+    options.model = Some(model);
+    options.endpoints = HashMap::from([(provider.id.clone(), endpoint)]);
+    options
+}
+
+/// Each real scenario runs twice: in Claude Code on Haiku (`npm run test:claude`), and in
+/// Vixen's own engine over an API provider set up in Vixen (`npm run test:api`).
+macro_rules! in_claude_code_and_over_the_api {
+    ($($scenario:ident => $claude:ident, $api:ident;)*) => {$(
+        #[tokio::test]
+        #[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+        async fn $claude() {
+            $scenario(Runtime::ClaudeCode).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "calls a real API provider set up in Vixen and costs a cent: npm run test:api"]
+        async fn $api() {
+            $scenario(Runtime::Engine).await;
+        }
+    )*};
+}
+
+/// A real agent in a fresh repo with `greet.py`, for the tests `npm run test:claude` and
+/// `npm run test:api` run. Each costs a cent or a few.
+struct RealAgent {
     test: TestRepo,
     host: Arc<RecordingHost>,
     manager: Arc<AgentManager>,
@@ -1837,13 +1887,19 @@ struct RealClaude {
     asked: Arc<Mutex<Vec<String>>>,
 }
 
-impl RealClaude {
-    fn new(name: &str, options: AgentOptions) -> Self {
+impl RealAgent {
+    fn new(name: &str, runtime: Runtime, options: AgentOptions) -> Self {
         let mut env = shell_env::login_environment();
         env.push(("ANTHROPIC_MODEL".into(), "haiku".into()));
         let home = PathBuf::from(env.iter().find(|(key, _)| key == "HOME").expect("HOME").1.clone());
-        let claude = shell_env::find_executable("claude", &env, &[home.join(".local/bin/claude")]).expect("claude is installed");
-        let test = TestRepo::new(&format!("real-claude-{name}"));
+        let fallback = home.join(".local/bin/claude");
+        let claude = match runtime {
+            Runtime::ClaudeCode => shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).expect("claude is installed"),
+            // Never started: the engine talks to the API itself.
+            Runtime::Engine => fallback,
+        };
+        let options = if runtime == Runtime::Engine { real_api_options(options) } else { options };
+        let test = TestRepo::new(&format!("real-{runtime:?}-{name}").to_lowercase());
         std::fs::write(test.repo.join("greet.py"), "def greet(name):\n    return \"Hello \" + name\n").unwrap();
         git::run(&test.repo, &["add", "."]).unwrap();
         git::run(&test.repo, &["commit", "--quiet", "-m", "Add greet"]).unwrap();
@@ -1886,6 +1942,12 @@ impl RealClaude {
         for _ in 0..2400 {
             self.answer_all();
             let entries = self.manager.transcript(id).unwrap();
+            // Nothing a scenario checks can work without a key: say so rather than fail on something else.
+            if let Some(refused) =
+                entries.iter().find_map(|entry| if let Entry::Notice { text, is_error: true } = entry { text.contains("key was refused").then_some(text) } else { None })
+            {
+                panic!("{refused}");
+            }
             let ended = entries.iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count();
             let agent = self.manager.agent(id).unwrap();
             if ended >= turns && matches!(agent.status, AgentStatus::Idle | AgentStatus::Failed) {
@@ -1909,10 +1971,8 @@ fn last_reply(entries: &[Entry]) -> String {
     entries.iter().rev().find_map(|entry| if let Entry::Assistant { text, .. } = entry { Some(text.clone()) } else { None }).unwrap_or_default()
 }
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
-async fn real_claude_in_allow_all_asks_nothing_but_still_obeys_never_allow() {
-    let real = RealClaude::new("allow-all", AgentOptions { permission_mode: "allowAll".into(), ..AgentOptions::default() });
+async fn in_allow_all_asks_nothing_but_still_obeys_never_allow(runtime: Runtime) {
+    let real = RealAgent::new("allow-all", runtime, AgentOptions { permission_mode: "allowAll".into(), ..AgentOptions::default() });
     let mut settings = real.project.settings.clone();
     settings.rules = Rules { allow: vec![], deny: vec!["Bash(touch:*)".into()] };
     real.manager.save_project_settings(&real.project.id, settings).unwrap();
@@ -1930,10 +1990,8 @@ async fn real_claude_in_allow_all_asks_nothing_but_still_obeys_never_allow() {
     real.manager.stop_all();
 }
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
-async fn real_claude_names_the_branch_after_the_follow_up_and_learns_its_port_at_once() {
-    let real = RealClaude::new("follow-up", AgentOptions { worktree_when_needed: true, permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
+async fn names_the_branch_after_the_follow_up_and_learns_its_port_at_once(runtime: Runtime) {
+    let real = RealAgent::new("follow-up", runtime, AgentOptions { worktree_when_needed: true, permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
     let id = real.manager.create(&real.project.id, "What does greet() in greet.py return? Answer in one sentence, and don't change anything.").unwrap().agent.id;
     let (_, asked) = real.turns(&id, 1).await;
     assert!(asked.looking, "a question sets nothing up");
@@ -1960,10 +2018,8 @@ async fn real_claude_names_the_branch_after_the_follow_up_and_learns_its_port_at
     real.manager.stop_all();
 }
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
-async fn real_claude_carries_on_from_a_restored_checkpoint() {
-    let real = RealClaude::new("checkpoint", AgentOptions { permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
+async fn carries_on_from_a_restored_checkpoint(runtime: Runtime) {
+    let real = RealAgent::new("checkpoint", runtime, AgentOptions { permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
     let id = real.manager.create(&real.project.id, "Create a file a.txt that contains the word one. Reply in one short sentence.").unwrap().agent.id;
     real.turns(&id, 1).await;
     real.manager.send(&id, "Create a file b.txt that contains the word two. Reply in one short sentence.").unwrap();
@@ -1981,13 +2037,11 @@ async fn real_claude_carries_on_from_a_restored_checkpoint() {
     real.manager.stop_all();
 }
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
-async fn real_claude_stops_at_its_spending_limit_until_allowed_more() {
-    let real = RealClaude::new("budget", AgentOptions { budget_usd: Some(0.001), ..AgentOptions::default() });
+async fn stops_at_its_spending_limit_until_allowed_more(runtime: Runtime) {
+    let real = RealAgent::new("budget", runtime, AgentOptions { budget_usd: Some(0.001), ..AgentOptions::default() });
     let id = real.manager.create(&real.project.id, "Say hello in one word.").unwrap().agent.id;
     let (_, agent) = real.turns(&id, 1).await;
-    assert!(agent.cost_usd > 0.0, "Claude Code reported what the turn cost: {agent:?}");
+    assert!(agent.cost_usd > 0.0, "what the turn cost is known: {agent:?}");
 
     let refused = real.manager.send(&id, "Say goodbye in one word.").unwrap_err();
     assert!(refused.contains("limit"), "{refused}");
@@ -1998,10 +2052,8 @@ async fn real_claude_stops_at_its_spending_limit_until_allowed_more() {
     real.manager.stop_all();
 }
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
-async fn real_claude_starts_a_queued_task_once_the_one_before_is_merged() {
-    let real = RealClaude::new("queue", AgentOptions { permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
+async fn starts_a_queued_task_once_the_one_before_is_merged(runtime: Runtime) {
+    let real = RealAgent::new("queue", runtime, AgentOptions { permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
     let first = real.manager.create(&real.project.id, "Create a file notes.txt that contains the word first. Reply in one short sentence.").unwrap().agent.id;
     let picks = Picks { after: Some(first.clone()), ..Picks::default() };
     let second = real.manager.create_picked(&real.project.id, "What does notes.txt in your working folder say? Reply with its contents only.", picks).unwrap().agent.id;
@@ -2018,10 +2070,8 @@ async fn real_claude_starts_a_queued_task_once_the_one_before_is_merged() {
     real.manager.stop_all();
 }
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a few cents: npm run test:claude"]
-async fn real_claude_leads_a_worker_and_merges_its_work() {
-    let real = RealClaude::new("team", AgentOptions { permission_mode: "auto".into(), ..AgentOptions::default() }).with_hub().await;
+async fn leads_a_worker_and_merges_its_work(runtime: Runtime) {
+    let real = RealAgent::new("team", runtime, AgentOptions { permission_mode: "auto".into(), ..AgentOptions::default() }).with_hub().await;
     let prompt = "Lead this as a team: use agent_spawn to start one worker with the task \"Add a function shout(name) to greet.py that returns greet(name) in upper case.\", \
                   wait for it with agent_wait, then merge its work with agent_merge. Don't write the code yourself. Reply in one short sentence.";
     let lead = real.manager.create_picked(&real.project.id, prompt, Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
@@ -2071,10 +2121,8 @@ class App(BaseHTTPRequestHandler):
 HTTPServer(("127.0.0.1", int(env["PORT"])), App).serve_forever()
 "##;
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and a real browser, and costs a few cents: npm run test:claude"]
-async fn real_claude_tries_its_app_in_the_browser_and_follows_the_mail_it_sends() {
-    let real = RealClaude::new("try-the-app", AgentOptions { permission_mode: "auto".into(), ..AgentOptions::default() });
+async fn tries_its_app_in_the_browser_and_follows_the_mail_it_sends(runtime: Runtime) {
+    let real = RealAgent::new("try-the-app", runtime, AgentOptions { permission_mode: "auto".into(), ..AgentOptions::default() });
     std::fs::write(real.test.repo.join("app.py"), SIGNUP_APP).unwrap();
     std::fs::write(real.test.repo.join(".gitignore"), ".env\n").unwrap();
     git::run(&real.test.repo, &["add", "."]).unwrap();
@@ -2125,10 +2173,8 @@ async fn real_claude_tries_its_app_in_the_browser_and_follows_the_mail_it_sends(
 /// A 64 by 64 PNG, all crimson.
 const RED_SQUARE: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAUElEQVR42u3PQQkAAAgEsAthHPunMIwRfAuDFVim+rUICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICFwWs4TBD55PN2kAAAAASUVORK5CYII=";
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
-async fn real_claude_sees_an_image_attached_to_the_task() {
-    let real = RealClaude::new("image", AgentOptions::default());
+async fn sees_an_image_attached_to_the_task(runtime: Runtime) {
+    let real = RealAgent::new("image", runtime, AgentOptions::default());
     let picks = Picks { images: vec![Upload { media_type: "image/png".into(), data: RED_SQUARE.into() }], ..Picks::default() };
     let id = real.manager.create_picked(&real.project.id, "What colour is the attached image? Answer with one word.", picks).unwrap().agent.id;
     let (entries, agent) = real.turns(&id, 1).await;
@@ -2137,10 +2183,8 @@ async fn real_claude_sees_an_image_attached_to_the_task() {
     real.manager.stop_all();
 }
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
-async fn real_claude_reviews_a_change_without_editing_and_the_author_gets_the_review() {
-    let real = RealClaude::new("review", AgentOptions { permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
+async fn reviews_a_change_without_editing_and_the_author_gets_the_review(runtime: Runtime) {
+    let real = RealAgent::new("review", runtime, AgentOptions { permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
     let author = real
         .manager
         .create(&real.project.id, "Add a function shout(name) to greet.py that returns greet(name) in upper case, but misspell it as shuot. Reply in one short sentence.")
@@ -2165,10 +2209,8 @@ async fn real_claude_reviews_a_change_without_editing_and_the_author_gets_the_re
     real.manager.stop_all();
 }
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
-async fn real_claude_remembers_the_conversation_after_vixen_restarts() {
-    let real = RealClaude::new("restart", AgentOptions::default());
+async fn remembers_the_conversation_after_vixen_restarts(runtime: Runtime) {
+    let real = RealAgent::new("restart", runtime, AgentOptions::default());
     let id = real.manager.create(&real.project.id, "Remember the word pomegranate. Reply with just OK.").unwrap().agent.id;
     real.turns(&id, 1).await;
     real.manager.stop_all();
@@ -2179,7 +2221,8 @@ async fn real_claude_remembers_the_conversation_after_vixen_restarts() {
         (launch.claude.clone(), launch.env.clone())
     };
     let restarted = AgentManager::new(Arc::new(RecordingHost::default()), real.test.root.join("data"), real.test.root.join("worktrees"), move || Launch { claude, env });
-    let again = RealClaude { test: real.test, host: real.host, manager: restarted, project: real.project, asked: Arc::default() };
+    restarted.set_options(real.manager.options.lock().unwrap().clone());
+    let again = RealAgent { test: real.test, host: real.host, manager: restarted, project: real.project, asked: Arc::default() };
     again.manager.send(&id, "Which word did I ask you to remember? Reply with just the word.").unwrap();
     let (entries, agent) = again.turns(&id, 2).await;
     assert_eq!(agent.status, AgentStatus::Idle);
@@ -2187,11 +2230,9 @@ async fn real_claude_remembers_the_conversation_after_vixen_restarts() {
     again.manager.stop_all();
 }
 
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
-async fn real_claude_on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox() {
-    let real = RealClaude::new("vixen-tools", AgentOptions::default()).with_hub().await;
-    real.manager.set_options(AgentOptions { vixen_tools: true, sandbox: true, permission_mode: "auto".into(), ..AgentOptions::default() });
+async fn on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox(runtime: Runtime) {
+    let options = AgentOptions { vixen_tools: true, sandbox: true, permission_mode: "auto".into(), ..AgentOptions::default() };
+    let real = RealAgent::new("vixen-tools", runtime, options).with_hub().await;
     // Temporary folders are writable by design; the home folder isn't.
     let home = PathBuf::from(std::env::var("HOME").unwrap());
     let outside = home.join(format!("vixen-sandbox-check-{}.txt", std::process::id()));
@@ -2214,6 +2255,20 @@ async fn real_claude_on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbo
     assert!(entries.iter().any(|entry| matches!(entry, Entry::Tool { output: Some(output), .. } if output.contains("sandbox"))), "the agent was told why");
     println!("asked the user about: {:?}", real.asked());
     real.manager.stop_all();
+}
+
+in_claude_code_and_over_the_api! {
+    in_allow_all_asks_nothing_but_still_obeys_never_allow => real_claude_in_allow_all_asks_nothing_but_still_obeys_never_allow, real_api_in_allow_all_asks_nothing_but_still_obeys_never_allow;
+    names_the_branch_after_the_follow_up_and_learns_its_port_at_once => real_claude_names_the_branch_after_the_follow_up_and_learns_its_port_at_once, real_api_names_the_branch_after_the_follow_up_and_learns_its_port_at_once;
+    carries_on_from_a_restored_checkpoint => real_claude_carries_on_from_a_restored_checkpoint, real_api_carries_on_from_a_restored_checkpoint;
+    stops_at_its_spending_limit_until_allowed_more => real_claude_stops_at_its_spending_limit_until_allowed_more, real_api_stops_at_its_spending_limit_until_allowed_more;
+    starts_a_queued_task_once_the_one_before_is_merged => real_claude_starts_a_queued_task_once_the_one_before_is_merged, real_api_starts_a_queued_task_once_the_one_before_is_merged;
+    leads_a_worker_and_merges_its_work => real_claude_leads_a_worker_and_merges_its_work, real_api_leads_a_worker_and_merges_its_work;
+    tries_its_app_in_the_browser_and_follows_the_mail_it_sends => real_claude_tries_its_app_in_the_browser_and_follows_the_mail_it_sends, real_api_tries_its_app_in_the_browser_and_follows_the_mail_it_sends;
+    sees_an_image_attached_to_the_task => real_claude_sees_an_image_attached_to_the_task, real_api_sees_an_image_attached_to_the_task;
+    reviews_a_change_without_editing_and_the_author_gets_the_review => real_claude_reviews_a_change_without_editing_and_the_author_gets_the_review, real_api_reviews_a_change_without_editing_and_the_author_gets_the_review;
+    remembers_the_conversation_after_vixen_restarts => real_claude_remembers_the_conversation_after_vixen_restarts, real_api_remembers_the_conversation_after_vixen_restarts;
+    on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox => real_claude_on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox, real_api_on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox;
 }
 
 #[tokio::test]
