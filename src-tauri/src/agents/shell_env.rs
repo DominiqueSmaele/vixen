@@ -13,8 +13,16 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(8);
 const SKIPPED: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CLAUDE_AGENT_SDK_VERSION"];
 
 pub fn login_environment() -> Vec<(String, String)> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    capture(&shell).map(|bytes| parse(&bytes)).unwrap_or_else(|| std::env::vars().filter(|(key, _)| !SKIPPED.contains(&key.as_str())).collect())
+    environment_of(&std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()))
+}
+
+/// What `shell` sets up as a login shell, or Vixen's own environment if it can't be read.
+/// A shell that ran but gave no PATH counts as unread: agents would get no commands at all.
+fn environment_of(shell: &str) -> Vec<(String, String)> {
+    capture(shell)
+        .map(|bytes| parse(&bytes))
+        .filter(|env| env.iter().any(|(key, value)| key == "PATH" && !value.is_empty()))
+        .unwrap_or_else(|| std::env::vars().filter(|(key, _)| !SKIPPED.contains(&key.as_str())).collect())
 }
 
 fn capture(shell: &str) -> Option<Vec<u8>> {
@@ -69,6 +77,14 @@ fn is_executable(path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_shell_that_gives_nothing_leaves_agents_vixens_own_environment() {
+        let env = environment_of("/usr/bin/false");
+        assert!(env.iter().any(|(key, value)| key == "PATH" && value == &std::env::var("PATH").unwrap()), "{env:?}");
+        let read = environment_of("/bin/sh");
+        assert!(read.iter().any(|(key, value)| key == "PATH" && !value.is_empty()), "a shell that works is read: {read:?}");
+    }
 
     #[test]
     fn parses_nul_separated_variables() {
