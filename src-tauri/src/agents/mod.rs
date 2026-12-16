@@ -2333,8 +2333,9 @@ fn looking_prompt(project: &Path, folder: &Path, base: &str, instructions: &str)
 /// What an agent that was only looking hears when its worktree is set up.
 fn set_up_note(worktree: &Path, branch: &str, base: &str, project: &Path) -> String {
     format!(
-        "Vixen has now set up this task's own git worktree at {}, on branch `{branch}` from `{base}`. Nothing ran yet: do it again there. \
+        "{} at {}, on branch `{branch}` from `{base}`. Nothing ran yet: do it again there. \
          From now on, change files and run commands only inside {}; {} is the user's own checkout and stays as it is.",
+        stream::SET_UP_NOTE,
         worktree.display(),
         worktree.display(),
         project.display()

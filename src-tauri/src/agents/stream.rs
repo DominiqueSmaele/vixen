@@ -9,6 +9,9 @@ const MAX_OUTPUT_CHARS: usize = 20_000;
 /// How `browser_screenshot`'s answer starts: the saved picture's path follows, which the
 /// conversation shows.
 pub const SCREENSHOT_SAVED: &str = "Screenshot saved as ";
+/// How the answer to an agent's first change begins: Vixen set up its worktree and nothing
+/// ran. The call is to be made again, not counted as failed.
+pub const SET_UP_NOTE: &str = "Vixen has now set up this task's own git worktree";
 
 /// One thing Claude Code reported, reduced to what Vixen shows or acts on.
 #[derive(Debug, Clone, PartialEq)]
@@ -336,7 +339,7 @@ impl Transcript {
                 let index = self.entries.iter().rposition(|entry| matches!(entry, Entry::Tool { id, .. } if id == tool_use_id))?;
                 if let Entry::Tool { name, output: slot, is_error: error_slot, image, .. } = &mut self.entries[index] {
                     *slot = Some(output.clone());
-                    *error_slot = *is_error;
+                    *error_slot = *is_error && !output.starts_with(SET_UP_NOTE);
                     if name == "browser_screenshot" && !*is_error {
                         *image = output.lines().next().and_then(|line| line.strip_prefix(SCREENSHOT_SAVED)).map(std::path::PathBuf::from);
                     }
@@ -550,6 +553,17 @@ mod tests {
         assert_eq!(output.as_deref(), Some("?? b.txt"));
         assert!(matches!(transcript.entries[1], Entry::Permission { decision: None, .. }));
         assert!(matches!(transcript.entries[2], Entry::TurnEnded { is_error: false, .. }));
+    }
+
+    #[test]
+    fn a_call_held_back_while_vixen_sets_up_the_worktree_does_not_count_as_failed() {
+        let mut transcript = Transcript::default();
+        transcript.apply(&Event::ToolUse { id: "t1".into(), name: "Bash".into(), input: json!({ "command": "make" }) }, "/w");
+        transcript.apply(&Event::ToolResult { tool_use_id: "t1".into(), output: format!("{SET_UP_NOTE} at /w. Nothing ran yet: do it again there."), is_error: true }, "/w");
+        transcript.apply(&Event::ToolUse { id: "t2".into(), name: "Bash".into(), input: json!({ "command": "make" }) }, "/w");
+        transcript.apply(&Event::ToolResult { tool_use_id: "t2".into(), output: "make: *** No targets.".into(), is_error: true }, "/w");
+        let errors: Vec<bool> = transcript.entries.iter().filter_map(|entry| if let Entry::Tool { is_error, .. } = entry { Some(*is_error) } else { None }).collect();
+        assert_eq!(errors, [false, true]);
     }
 
     #[test]
