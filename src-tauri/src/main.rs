@@ -1049,7 +1049,16 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Tauri runs plain (not async) commands on the main thread, which isn't one of its async
+/// runtime's: a Tokio process, timer or task one of them starts panics there and aborts the
+/// app, as Review Changes once did. Entered for the app's whole life, the runtime is there.
+fn enter_async_runtime() -> tokio::runtime::EnterGuard<'static> {
+    let handle: &'static tokio::runtime::Handle = Box::leak(Box::new(tauri::async_runtime::handle().inner().clone()));
+    handle.enter()
+}
+
 fn main() {
+    let _inside = enter_async_runtime();
     let app = tauri::Builder::default()
         .setup(|app| {
             let data_dir: PathBuf = app.path().app_data_dir()?;
@@ -1226,7 +1235,26 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::tray_tooltip;
+    use super::{enter_async_runtime, tray_tooltip};
+
+    #[test]
+    fn a_plain_command_on_the_main_thread_can_start_tokio_work() {
+        // A thread outside the runtime, as Tauri's main thread is.
+        let outside = std::thread::spawn(|| tokio::process::Command::new("/usr/bin/true").spawn().map(|_| ())).join();
+        assert!(outside.is_err(), "without the runtime, starting a Tokio process panics");
+
+        std::thread::spawn(|| {
+            let _inside = enter_async_runtime();
+            let child = tokio::process::Command::new("/usr/bin/true").kill_on_drop(true).spawn().expect("a Tokio process starts");
+            let task = tauri::async_runtime::spawn(async { 1 + 1 });
+            // Tauri's own blocking calls on the main thread keep working too.
+            let (status, sum) = tauri::async_runtime::block_on(async move { (child.wait_with_output().await, task.await) });
+            assert!(status.unwrap().status.success());
+            assert_eq!(sum.unwrap(), 2);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn tray_tooltip_mentions_agents_first_then_mail() {
