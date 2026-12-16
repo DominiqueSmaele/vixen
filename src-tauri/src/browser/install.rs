@@ -1,0 +1,297 @@
+//! Getting the browser agents use: Google's Chrome for Testing build of the headless shell,
+//! downloaded into Vixen's own folder the first time it's needed, so it works on a Mac
+//! without Chrome and never touches the user's own browser. A download that stops halfway
+//! leaves nothing behind: the new version only takes its place once it has started once.
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+/// Google's list of current Chrome for Testing builds and where to download them.
+pub const INDEX_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+/// The program inside the download.
+const PROGRAM: &str = "chrome-headless-shell";
+/// How long the whole download may take.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(30);
+/// How long the new browser gets to report its version.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The download's name for this Mac's kind of processor.
+pub fn platform() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "aarch64" => Some("mac-arm64"),
+        "x86_64" => Some("mac-x64"),
+        _ => None,
+    }
+}
+
+/// The stable version and its download address for `platform`, from Google's list.
+pub fn pick_download(index: &Value, platform: &str) -> Option<(String, String)> {
+    let stable = &index["channels"]["Stable"];
+    let version = stable["version"].as_str()?.to_string();
+    let url = stable["downloads"][PROGRAM].as_array()?.iter().find(|download| download["platform"] == platform)?["url"].as_str()?.to_string();
+    Some((version, url))
+}
+
+/// A version's parts as numbers, so 10.0 sorts after 9.0.
+fn version_key(version: &str) -> Vec<u64> {
+    version.split('.').map(|part| part.parse().unwrap_or(0)).collect()
+}
+
+/// The program inside an unpacked version folder: the download keeps it in a folder named
+/// after the platform.
+fn program_in(version_dir: &Path) -> Option<PathBuf> {
+    let direct = version_dir.join(PROGRAM);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    std::fs::read_dir(version_dir).ok()?.flatten().map(|entry| entry.path().join(PROGRAM)).find(|program| program.is_file())
+}
+
+/// The newest installed version in `dir` and its program.
+pub fn installed(dir: &Path) -> Option<(String, PathBuf)> {
+    let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Half-finished downloads and unpacks start with a dot.
+            if name.starts_with('.') {
+                return None;
+            }
+            Some((name, program_in(&entry.path())?))
+        })
+        .collect();
+    found.sort_by_key(|(version, _)| version_key(version));
+    found.pop()
+}
+
+/// Download the current stable version into `dir`, unless it's already there, and remove
+/// older ones. `progress` hears the bytes so far and the total, when the server says it.
+pub async fn install(client: &reqwest::Client, dir: &Path, index_url: &str, progress: impl Fn(u64, Option<u64>)) -> Result<(String, PathBuf), String> {
+    let platform = platform().ok_or("The browser is only available for Macs with Apple or Intel processors.")?;
+    let index: Value = client
+        .get(index_url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("Couldn't reach Google's list of browser versions: {e}. Check the internet connection and try again."))?
+        .json()
+        .await
+        .map_err(|_| "Google's list of browser versions couldn't be read. Try again later.".to_string())?;
+    let (version, url) = pick_download(&index, platform).ok_or("Google's list of browser versions has no download for this Mac. Try again later.")?;
+    if let Some((current, program)) = installed(dir)
+        && current == version
+    {
+        return Ok((current, program));
+    }
+
+    std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
+    let zip = dir.join(format!(".download-{version}.zip"));
+    let unpacked = dir.join(format!(".unpack-{version}"));
+    let result = async {
+        download(client, &url, &zip, &progress).await?;
+        unpack(&zip, &unpacked).await?;
+        let program = program_in(&unpacked).ok_or("The download didn't contain the browser. Try again later.")?;
+        check(&program).await?;
+        Ok::<(), String>(())
+    }
+    .await;
+    let _ = std::fs::remove_file(&zip);
+    if let Err(error) = result {
+        let _ = std::fs::remove_dir_all(&unpacked);
+        return Err(error);
+    }
+
+    let target = dir.join(&version);
+    let _ = std::fs::remove_dir_all(&target);
+    std::fs::rename(&unpacked, &target).map_err(|e| format!("Couldn't put the browser in place: {e}"))?;
+    remove_others(dir, &version);
+    let program = program_in(&target).ok_or("The browser went missing right after it was unpacked. Try again.")?;
+    Ok((version, program))
+}
+
+async fn download(client: &reqwest::Client, url: &str, to: &Path, progress: &impl Fn(u64, Option<u64>)) -> Result<(), String> {
+    let failed = |e: &dyn std::fmt::Display| format!("The browser download stopped: {e}. Check the internet connection and try again.");
+    let mut response = client.get(url).timeout(DOWNLOAD_TIMEOUT).send().await.and_then(reqwest::Response::error_for_status).map_err(|e| failed(&e))?;
+    let total = response.content_length();
+    let mut file = tokio::fs::File::create(to).await.map_err(|e| format!("Couldn't save the browser download: {e}"))?;
+    let mut so_far = 0u64;
+    progress(0, total);
+    while let Some(chunk) = response.chunk().await.map_err(|e| failed(&e))? {
+        file.write_all(&chunk).await.map_err(|e| format!("Couldn't save the browser download: {e}"))?;
+        so_far += u64::try_from(chunk.len()).unwrap_or(0);
+        progress(so_far, total);
+    }
+    file.flush().await.map_err(|e| format!("Couldn't save the browser download: {e}"))?;
+    if total.is_some_and(|total| total != so_far) {
+        return Err("The browser download ended early. Try again.".into());
+    }
+    Ok(())
+}
+
+/// Unpack with macOS's own `ditto`, which keeps the program's permissions and links.
+async fn unpack(zip: &Path, to: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(to);
+    let output = tokio::process::Command::new("/usr/bin/ditto").arg("-x").arg("-k").arg(zip).arg(to).output().await.map_err(|e| format!("Couldn't unpack the browser: {e}"))?;
+    if output.status.success() { Ok(()) } else { Err(format!("Couldn't unpack the browser: {}", String::from_utf8_lossy(&output.stderr).trim())) }
+}
+
+/// Start the new browser once, so a download that can't run on this Mac never replaces one that can.
+async fn check(program: &Path) -> Result<(), String> {
+    let run = tokio::process::Command::new(program).arg("--version").kill_on_drop(true).output();
+    match tokio::time::timeout(CHECK_TIMEOUT, run).await {
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => Err(format!("The downloaded browser doesn't start on this Mac: {}", String::from_utf8_lossy(&output.stderr).trim())),
+        Ok(Err(e)) => Err(format!("The downloaded browser doesn't start on this Mac: {e}")),
+        Err(_) => Err("The downloaded browser didn't start in time. Try again.".into()),
+    }
+}
+
+/// Remove every version but `keep`, and leftovers of downloads that stopped.
+fn remove_others(dir: &Path, keep: &str) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy() != keep {
+            let path = entry.path();
+            let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vixen-browser-install-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn index(version: &str, url: &str) -> Value {
+        json!({"timestamp": "2026-12-14T00:00:00Z", "channels": {
+            "Beta": {"version": "999.0.0.0", "downloads": {PROGRAM: [{"platform": "mac-arm64", "url": "https://example.invalid/beta.zip"}]}},
+            "Stable": {"channel": "Stable", "version": version, "revision": "1", "downloads": {
+                "chrome": [{"platform": "mac-arm64", "url": "https://example.invalid/chrome.zip"}],
+                PROGRAM: [
+                    {"platform": "linux64", "url": "https://example.invalid/linux.zip"},
+                    {"platform": "mac-arm64", "url": url},
+                    {"platform": "mac-x64", "url": format!("{url}?x64")}
+                ]
+            }}
+        }})
+    }
+
+    /// A zip like Google's: a platform folder holding the program, here a script that
+    /// prints a version (or fails, when `works` is false).
+    fn fake_download(dir: &Path, works: bool) -> Vec<u8> {
+        let folder = dir.join("zip-source").join("chrome-headless-shell-mac-arm64");
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join(PROGRAM);
+        std::fs::write(&program, if works { "#!/bin/sh\necho 'Google Chrome for Testing 1.2.3.4'\n" } else { "#!/bin/sh\necho 'nope' >&2\nexit 1\n" }).unwrap();
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let zip = dir.join("fake.zip");
+        assert!(std::process::Command::new("/usr/bin/ditto").args(["-c", "-k", "--keepParent"]).arg(&folder).arg(&zip).status().unwrap().success());
+        std::fs::read(zip).unwrap()
+    }
+
+    /// Serve the version list at `/index.json` and the zip at `/shell.zip`, for as many requests as come.
+    async fn serve(version: &'static str, zip: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let list = index(version, &format!("{base}/shell.zip")).to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let (list, zip) = (list.clone(), zip.clone());
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let (kind, body) = if request.starts_with("GET /index.json") { ("application/json", list.into_bytes()) } else { ("application/zip", zip) };
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn picks_the_stable_headless_shell_for_this_kind_of_mac() {
+        let list = index("159.0.8154.107", "https://example.invalid/arm.zip");
+        assert_eq!(pick_download(&list, "mac-arm64"), Some(("159.0.8154.107".into(), "https://example.invalid/arm.zip".into())));
+        assert_eq!(pick_download(&list, "mac-x64").map(|(_, url)| url), Some("https://example.invalid/arm.zip?x64".into()));
+        assert_eq!(pick_download(&list, "win64"), None);
+        assert_eq!(pick_download(&json!({}), "mac-arm64"), None);
+    }
+
+    #[test]
+    fn the_newest_installed_version_wins_and_half_finished_ones_are_ignored() {
+        let dir = temp("installed");
+        assert_eq!(installed(&dir), None);
+        for version in ["9.0.1.0", "10.0.0.0", ".unpack-11.0.0.0"] {
+            let folder = dir.join(version).join("chrome-headless-shell-mac-arm64");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(PROGRAM), "").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("12.0.0.0")).unwrap();
+        let (version, program) = installed(&dir).unwrap();
+        assert_eq!(version, "10.0.0.0");
+        assert!(program.ends_with("10.0.0.0/chrome-headless-shell-mac-arm64/chrome-headless-shell"), "{}", program.display());
+    }
+
+    #[tokio::test]
+    async fn downloads_unpacks_and_checks_the_browser_then_removes_older_versions() {
+        let dir = temp("download");
+        let old = dir.join("1.0.0.0").join("chrome-headless-shell-mac-arm64");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(PROGRAM), "").unwrap();
+        let base = serve("2.0.0.0", fake_download(&temp("download-source"), true)).await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heard = seen.clone();
+        let (version, program) =
+            install(&reqwest::Client::new(), &dir, &format!("{base}/index.json"), move |so_far, total| heard.lock().unwrap().push((so_far, total))).await.unwrap();
+        assert_eq!(version, "2.0.0.0");
+        assert!(program.is_file());
+        assert_eq!(installed(&dir).map(|(version, _)| version), Some("2.0.0.0".into()));
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["2.0.0.0"], "the old version and the zip are gone");
+        let (last, total) = *seen.lock().unwrap().last().unwrap();
+        assert_eq!(Some(last), total, "progress ends at the full size");
+
+        // Asking again with the same version downloads nothing.
+        let again = install(&reqwest::Client::new(), &dir, &format!("{base}/index.json"), |_, _| panic!("downloaded again")).await.unwrap();
+        assert_eq!(again.0, "2.0.0.0");
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_doesnt_start_never_replaces_the_one_that_works() {
+        let dir = temp("broken");
+        let old = dir.join("1.0.0.0").join("chrome-headless-shell-mac-arm64");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(PROGRAM), "").unwrap();
+        let base = serve("2.0.0.0", fake_download(&temp("broken-source"), false)).await;
+        let error = install(&reqwest::Client::new(), &dir, &format!("{base}/index.json"), |_, _| {}).await.unwrap_err();
+        assert!(error.contains("doesn't start"), "{error}");
+        assert_eq!(installed(&dir).map(|(version, _)| version), Some("1.0.0.0".into()));
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["1.0.0.0"], "nothing half-finished is left behind");
+    }
+
+    #[tokio::test]
+    async fn says_what_to_do_when_the_list_cant_be_reached() {
+        let dir = temp("offline");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let error = install(&reqwest::Client::new(), &dir, &format!("http://{address}/index.json"), |_, _| {}).await.unwrap_err();
+        assert!(error.contains("Check the internet connection"), "{error}");
+    }
+}

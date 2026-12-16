@@ -1,4 +1,5 @@
 mod agents;
+mod browser;
 mod clock;
 mod config;
 mod engine;
@@ -537,10 +538,12 @@ struct SettingsView {
     templates: Vec<config::Template>,
     /// The end of the saved Linear API key; empty when there's none.
     linear_key_hint: String,
+    /// The browser agents use to try their app.
+    browser: browser::BrowserStatus,
 }
 
 #[tauri::command]
-fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>) -> Result<SettingsView, String> {
+fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>, browser: State<Arc<browser::Browser>>) -> Result<SettingsView, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     let roots = settings::application_roots(&home);
     let (preferences, providers, templates) = {
@@ -569,7 +572,21 @@ fn get_settings(app: AppHandle, state: State<AppState>, manager: State<Arc<Agent
         preferences,
         templates,
         linear_key_hint: state.key_of(config::LINEAR_ACCOUNT).map(|key| providers::key_hint(&key)).unwrap_or_default(),
+        browser: browser.status(),
     })
+}
+
+/// Download the browser agents use; progress arrives as `browser-changed` events.
+#[tauri::command]
+async fn install_browser(browser: State<'_, Arc<browser::Browser>>) -> Result<browser::BrowserStatus, String> {
+    browser.install().await?;
+    Ok(browser.status())
+}
+
+#[tauri::command]
+async fn remove_browser(browser: State<'_, Arc<browser::Browser>>) -> Result<browser::BrowserStatus, String> {
+    browser.remove().await?;
+    Ok(browser.status())
 }
 
 #[tauri::command]
@@ -933,6 +950,14 @@ fn main() {
             let manager = ServiceManager::new(app.handle().clone(), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
             app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()) });
+            let announcer = app.handle().clone();
+            let browser = browser::Browser::new(
+                data_dir.join("browser"),
+                Arc::new(move |status: &browser::BrowserStatus| {
+                    let _ = announcer.emit("browser-changed", status);
+                }),
+            );
+            app.manage(browser.clone());
 
             let home = app.path().home_dir()?;
             let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), home.join(".vixen").join("worktrees"), move || {
@@ -1039,6 +1064,8 @@ fn main() {
             read_clipboard,
             set_agent_permission_mode,
             set_search_key,
+            install_browser,
+            remove_browser,
             agent_diff,
             merge_agent,
             discard_agent,

@@ -1,4 +1,5 @@
 // Pure helpers for the sidebar's footer and the Settings page: no DOM, no Tauri, so they can be tested without a browser.
+import type { BrowserStatus } from './rust/BrowserStatus.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
@@ -94,6 +95,20 @@ function webSearchHelp(chosen: string, services: SearchService[]): string {
     if (!service) return 'Pick a service to let agents search the web.';
     if (!service.key_hint) return `Paste your ${service.name} key to turn search on.`;
     return `Agents search with ${service.name}.`;
+}
+
+/** What the browser row says: downloading, failed, installed, or not there yet. */
+function browserHelp(status: BrowserStatus): string {
+    if (status.downloading !== null) return `Downloading… ${status.downloading}%`;
+    if (status.error) return status.error;
+    if (status.version) return `Agents try their app in headless Chrome ${status.version}.`;
+    return 'Agents download headless Chrome (about 100 MB) the first time they need it.';
+}
+
+/** The browser row's button: none while it downloads. */
+function browserAction(status: BrowserStatus): { action: 'install' | 'remove'; label: string } | null {
+    if (status.downloading !== null) return null;
+    return status.version ? { action: 'remove', label: 'Remove' } : { action: 'install', label: 'Download' };
 }
 
 function effortHelp(value: string): string {
@@ -364,6 +379,8 @@ export {
     efforts,
     webSearchOptions,
     webSearchHelp,
+    browserHelp,
+    browserAction,
     effortHelp,
     formatResetIn,
     usageMeters,

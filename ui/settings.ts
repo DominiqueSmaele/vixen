@@ -4,6 +4,7 @@
 // relativeTime, choiceMenuHtml, stackEnvHtml).
 
 import { agentState } from './agents.ts';
+import type { BrowserStatus } from './rust/BrowserStatus.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
@@ -14,7 +15,7 @@ import type { SearchService } from './rust/SearchService.ts';
 import type { SettingsView } from './rust/SettingsView.ts';
 import type { Template } from './rust/Template.ts';
 import type { KindInfo } from './settings-logic.ts';
-import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, relativeTime, renderSmtp, showDialog, stackEnvHtml, state, toast } from './app.ts';
+import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, listen, relativeTime, renderSmtp, showDialog, stackEnvHtml, state, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
 
@@ -280,6 +281,7 @@ function agentsSectionHtml(view: SettingsView): string {
             'Apps',
             rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', preferences.editor, options(view.editors))) +
                 rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', preferences.terminal, options(view.terminals))) +
+                browserRowHtml(view.browser) +
                 rowHtml(
                     'Claude Code',
                     'Found through your login shell.',
@@ -309,6 +311,22 @@ function webSearchRowsHtml(view: SettingsView): string {
              </form>`,
         )
     );
+}
+
+function browserRowHtml(status: BrowserStatus): string {
+    const action = Settings.browserAction(status);
+    const button = action
+        ? `<button class="button ${action.action === 'remove' ? 'button-ghost' : ''}" type="button" data-browser="${action.action}">${action.label}</button>`
+        : '';
+    return `<div id="browser-row">${rowHtml('Browser', escapeHtml(Settings.browserHelp(status)), button)}</div>`;
+}
+
+/** Redraw only the browser row, so a download's progress doesn't disturb typing elsewhere. */
+function showBrowserStatus(status: BrowserStatus): void {
+    if (!settingsState.view) return;
+    settingsState.view.browser = status;
+    const row = $('#browser-row');
+    if (row) row.outerHTML = browserRowHtml(status);
 }
 
 async function saveLinearKey(key: string): Promise<void> {
@@ -954,6 +972,11 @@ function bindSettingsEvents() {
         if (data.removeLinearKey !== undefined) return saveLinearKey('').catch(() => {});
         if (data.removeProvider) return removeProvider(data.removeProvider).catch(() => {});
         if (data.openUrl) return call('open_url', { url: data.openUrl }).catch(() => {});
+        if (data.browser === 'install' || data.browser === 'remove') {
+            return call<BrowserStatus>(`${data.browser}_browser`)
+                .then(showBrowserStatus)
+                .catch(() => {});
+        }
         if (data.modelFilter) {
             settingsState.modelFilter[data.modelFilter] = data.value ?? 'all';
             renderSettings();
@@ -1056,6 +1079,7 @@ async function waitForClaudePath(attempt = 0): Promise<void> {
 
 async function initSettings(): Promise<void> {
     bindSettingsEvents();
+    await listen<BrowserStatus>('browser-changed', ({ payload }) => showBrowserStatus(payload));
     settingsState.view = await invoke<SettingsView>('get_settings');
     renderSettings();
     announceProviders();

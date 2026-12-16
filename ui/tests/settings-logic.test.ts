@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 import type { MenuItem } from '../context-menu.ts';
 import { ContextMenu as menu } from '../context-menu.ts';
+import type { BrowserStatus } from '../rust/BrowserStatus.ts';
 import type { Provider } from '../rust/Provider.ts';
 import type { Runtime } from '../rust/Runtime.ts';
 import type { ChoiceGroup, Meter } from '../settings-logic.ts';
@@ -121,6 +122,17 @@ test('the web search row says what agents can do with the chosen service', () =>
     expect(logic.webSearchHelp('', services)).toMatch(/Pick a service/);
     expect(logic.webSearchHelp('brave', services)).toMatch(/Paste your Brave Search key/);
     expect(logic.webSearchHelp('tavily', services)).toMatch(/search with Tavily/);
+});
+
+test('the browser row says what is happening and offers the one button that makes sense', () => {
+    const status = (fields: Partial<BrowserStatus>): BrowserStatus => ({ version: null, downloading: null, error: null, ...fields });
+    expect(logic.browserHelp(status({}))).toMatch(/first time they need it/);
+    expect(logic.browserAction(status({}))).toStrictEqual({ action: 'install', label: 'Download' });
+    expect(logic.browserHelp(status({ downloading: 42 }))).toBe('Downloading… 42%');
+    expect(logic.browserAction(status({ downloading: 0 }))).toBeNull();
+    expect(logic.browserHelp(status({ error: 'The browser download stopped.' }))).toBe('The browser download stopped.');
+    expect(logic.browserHelp(status({ version: '159.0.8154.107' }))).toMatch(/headless Chrome 159\.0\.8154\.107/);
+    expect(logic.browserAction(status({ version: '159.0.8154.107' }))).toStrictEqual({ action: 'remove', label: 'Remove' });
 });
 
 const kinds = [
