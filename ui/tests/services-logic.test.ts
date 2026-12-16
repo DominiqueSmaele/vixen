@@ -30,3 +30,9 @@ test('older versions are offered from the usual one and can be removed once adde
     expect(logic.isAddedVersion(mysql)).toBe(false);
     expect(logic.isAddedVersion(service('mysql@8.0', 'MySQL 8.0'))).toBe(true);
 });
+
+test('a version shows without the Homebrew rebuild number', () => {
+    expect(logic.shownVersion('26.10.0.1_1')).toBe('26.10.0.1');
+    expect(logic.shownVersion('18.7')).toBe('18.7');
+    expect(logic.shownVersion('8.2.2_12')).toBe('8.2.2');
+});

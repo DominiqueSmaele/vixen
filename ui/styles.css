@@ -1237,6 +1237,16 @@ h1 {
     font-size: 12px;
 }
 
+.service-meta .status-pill {
+    margin-left: auto;
+}
+
+.service-description {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .service-meta strong {
     color: var(--text);
     font-family: var(--mono);

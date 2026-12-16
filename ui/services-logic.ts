@@ -11,4 +11,9 @@ function versionChoices(service: ServiceView): { id: string; label: string }[] {
     return service.addable.map((version) => ({ id: `${service.kind}@${version}`, label: `Add ${service.name} ${version}` }));
 }
 
-export { isAddedVersion, versionChoices };
+/** A version as people know it: Homebrew's rebuild suffix dropped, so 9.5.0_1 reads 9.5.0. */
+function shownVersion(version: string): string {
+    return version.replace(/_\d+$/, '');
+}
+
+export { isAddedVersion, shownVersion, versionChoices };
