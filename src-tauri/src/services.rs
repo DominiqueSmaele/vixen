@@ -656,6 +656,7 @@ impl ServiceManager {
 
     fn start_args(kind: &str, data_dir: &Path, port: u16) -> Vec<String> {
         let data = data_dir.display().to_string();
+        let peering_port = typesense_peering_port(port);
         let port = port.to_string();
 
         match kind {
@@ -671,9 +672,17 @@ impl ServiceManager {
                 "development".into(),
                 "--no-analytics".into(),
             ],
-            "typesense" => {
-                vec![format!("--data-dir={data}"), format!("--api-key={TYPESENSE_KEY}"), "--api-address=127.0.0.1".into(), format!("--api-port={port}"), "--enable-cors".into()]
-            }
+            // Typesense also opens a port for other Typesense servers, on the network unless told
+            // otherwise; it stays on this Mac, away from the API ports of other versions.
+            "typesense" => vec![
+                format!("--data-dir={data}"),
+                format!("--api-key={TYPESENSE_KEY}"),
+                "--api-address=127.0.0.1".into(),
+                format!("--api-port={port}"),
+                "--peering-address=127.0.0.1".into(),
+                format!("--peering-port={peering_port}"),
+                "--enable-cors".into(),
+            ],
             "mongodb" => vec!["--dbpath".into(), data, "--port".into(), port, "--bind_ip".into(), "127.0.0.1".into()],
             // -U 0 turns UDP off, which Memcached otherwise opens on the same port.
             "memcached" => vec!["-l".into(), "127.0.0.1".into(), "-p".into(), port, "-U".into(), "0".into()],
@@ -847,6 +856,11 @@ fn signal(pid: u32, signal: i32) {
     crate::process::signal(pid, signal);
 }
 
+/// The port Typesense talks to other Typesense servers on: 10000 away from its API port.
+fn typesense_peering_port(api_port: u16) -> u16 {
+    api_port.checked_add(10_000).unwrap_or_else(|| api_port - 10_000)
+}
+
 /// The first port from `start` up that no other service has taken.
 fn first_free_port(start: u16, taken: &[u16]) -> u16 {
     (start..u16::MAX).find(|port| !taken.contains(port)).unwrap_or(start)
@@ -934,6 +948,18 @@ mod tests {
         assert_eq!(Instance::parse("postgres").unwrap().formula(), "postgresql@18");
         assert!(Instance::parse("mysql@5.1").unwrap_err().contains("doesn't offer MySQL 5.1"));
         assert!(Instance::parse("oracle").is_err());
+    }
+
+    #[test]
+    fn typesense_keeps_its_peering_port_on_this_mac_and_clear_of_other_services() {
+        let args = ServiceManager::start_args("typesense", Path::new("/data/x"), 8108);
+        assert!(args.contains(&"--peering-address=127.0.0.1".to_string()), "{args:?}");
+        assert!(args.contains(&"--peering-port=18108".to_string()), "{args:?}");
+        let ports: Vec<u16> = every_instance().iter().map(Instance::default_port).collect();
+        for instance in every_instance().iter().filter(|instance| instance.kind() == "typesense") {
+            assert!(!ports.contains(&typesense_peering_port(instance.default_port())), "{} peers on a free port", instance.id);
+        }
+        assert_eq!(typesense_peering_port(60_000), 50_000);
     }
 
     #[test]
