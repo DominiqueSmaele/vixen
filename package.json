@@ -11,6 +11,7 @@
         "fmt": "vp fmt && cd src-tauri && cargo fmt",
         "lint": "typos && sh scripts/rust-types.sh check && vp check --deny-warnings && cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo deny --log-level error check",
         "check": "npm run lint && npm test",
+        "test:terminal": "cd src-tauri && cargo nextest run --run-ignored only --no-capture real_terminal",
         "test:ui": "VIXEN_UI_TESTS=1 vp test run",
         "test:services": "cd src-tauri && cargo nextest run --run-ignored only real_services --test-threads 1"
     },

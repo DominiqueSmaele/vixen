@@ -1427,6 +1427,78 @@ async fn the_terminal_runs_a_shell_in_the_agents_worktree_with_its_environment()
     assert!(fixture.manager.write_terminal(&id, "ls\n").is_err(), "the shell went with its agent");
 }
 
+/// The built-in terminal with your own login shell and its setup, as the app opens it.
+/// Run with `npm run test:terminal`.
+#[tokio::test]
+#[ignore = "runs your own login shell and its setup: npm run test:terminal"]
+async fn real_terminal_runs_your_login_shell_and_ends_its_jobs_when_closed() {
+    let fixture = Fixture::new("real-terminal");
+    let mut env = shell_env::login_environment();
+    env.push(("FAKE_CLAUDE_LOG".into(), fixture.test.root.join("claude.log").display().to_string()));
+    let shell = env.iter().find(|(key, _)| key == "SHELL").map(|(_, shell)| shell.clone()).unwrap_or_else(|| "/bin/zsh".into());
+    let host = Arc::new(RecordingHost::default());
+    let claude = fixture.test.root.join("fake-claude");
+    let manager = AgentManager::new(host.clone(), fixture.test.root.join("real-data"), fixture.test.root.join("real-worktrees"), move || Launch { claude, env });
+    let project = manager.add_project(&fixture.test.repo).unwrap();
+    let id = manager.create(&project.id, "Fix the login form").unwrap().agent.id;
+    let output = || -> String {
+        let events = host.events.lock().unwrap();
+        events.iter().filter(|(event, payload)| event == "terminal-output" && payload["agent_id"] == id.as_str()).filter_map(|(_, payload)| payload["data"].as_str()).collect()
+    };
+    let exited = || host.events.lock().unwrap().iter().any(|(event, payload)| event == "terminal-exited" && payload["agent_id"] == id.as_str());
+    // A login shell with its setup can take a while to start.
+    let wait = |what: &str, condition: &dyn Fn() -> bool| {
+        let what = what.to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "waited in vain for {what}; the terminal showed:\n{}", output());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    for _ in 0..400 {
+        if manager.agent(&id).is_ok_and(|agent| agent.status == AgentStatus::Idle) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let agent = manager.agent(&id).unwrap();
+    let worktree = agent.worktree.canonicalize().unwrap().display().to_string();
+
+    manager.open_terminal(&id, 80, 24).unwrap();
+    manager.write_terminal(&id, "echo \"[$TERM_PROGRAM $VIXEN_BRANCH]\"; echo \"[shell ${0##*/}]\"; pwd -P\r").unwrap();
+    let expected = format!("[Vixen {}]", agent.branch);
+    wait("the shell to answer in the worktree", &|| output().contains(&expected) && output().contains(&worktree));
+    let name = Path::new(&shell).file_name().unwrap().to_string_lossy().trim_start_matches('-').to_string();
+    assert!(output().contains(&format!("[shell {name}]")) || output().contains(&format!("[shell -{name}]")), "your own shell, {name}");
+    if name == "zsh" {
+        manager.write_terminal(&id, "[[ -o login ]] && echo \"[login shell]\"\r").unwrap();
+        wait("a login shell, which reads your profile", &|| output().contains("[login shell]\r\n"));
+    }
+
+    manager.write_terminal(&id, "printf '\\303\\251t\\303\\251 \\342\\234\\223\\n'\r").unwrap();
+    wait("UTF-8 to come through whole", &|| output().contains("été ✓"));
+
+    manager.write_terminal(&id, "sleep 30\r").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    manager.write_terminal(&id, "\u{3}").unwrap();
+    manager.write_terminal(&id, "echo after-interrupt\r").unwrap();
+    wait("Ctrl-C to stop the command", &|| output().matches("after-interrupt").count() >= 2);
+
+    manager.write_terminal(&id, "sleep 600 & echo \"JOB=$!=\"\r").unwrap();
+    // The typed line shows `JOB=$!=` too, so only a number counts.
+    let job = || -> Option<i32> { output().match_indices("JOB=").find_map(|(at, _)| output()[at + 4..].split('=').next()?.parse().ok()) };
+    wait("the job to start", &|| job().is_some());
+    let job = job().expect("the job's pid");
+    // SAFETY: signal 0 only asks whether the process exists.
+    let alive = || unsafe { libc::kill(job, 0) } == 0;
+    assert!(alive());
+
+    manager.close_terminal(&id);
+    wait("the shell to end", &|| exited());
+    wait("its background job to end with it", &|| !alive());
+    manager.stop_all();
+}
+
 #[tokio::test]
 async fn closing_the_terminal_ends_its_shell_and_opening_it_starts_a_new_one() {
     let fixture = Fixture::new("terminal-close");
