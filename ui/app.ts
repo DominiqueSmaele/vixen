@@ -382,6 +382,7 @@ function showDialog({
 // ---- Navigation -------------------------------------------------------------
 
 function setView(view: string): void {
+    if (!SettingsLogic.isView(view)) return;
     state.view = view;
     document.querySelectorAll<HTMLElement>('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
     document.querySelectorAll('.view').forEach((section) => section.classList.toggle('active', section.id === `view-${view}`));
@@ -946,7 +947,8 @@ function appendLog({ id, line }: LogLine): void {
 // ---- Events -----------------------------------------------------------------
 
 function bindEvents() {
-    document.querySelectorAll<HTMLElement>('.nav-item').forEach((item) => item.addEventListener('click', () => setView(item.dataset.view ?? '')));
+    // Only the buttons that name a view switch to it; the usage ring opens its card instead.
+    document.querySelectorAll<HTMLElement>('.nav-item[data-view]').forEach((item) => item.addEventListener('click', () => setView(item.dataset.view ?? '')));
     need('#usage-ring').addEventListener('click', () => toggleUsageCard());
     document.addEventListener('mousedown', (event) => {
         if (!need('#usage-card').hidden && !closest(event, '#usage')) toggleUsageCard(false);

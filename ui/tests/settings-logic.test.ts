@@ -307,3 +307,10 @@ test('the outgoing server picks the usual port unless one was typed and says how
     expect(logic.relayHelp(gmail, false)).toBe('Sends through smtp.gmail.com:587 with STARTTLS as me@gmail.com, with no password saved.');
     expect(logic.relayHelp({ ...gmail, security: 'none', username: '' }, false)).toBe('Sends through smtp.gmail.com:587 without encryption.');
 });
+
+test('only a real view is shown, so a button without one never empties the window', () => {
+    for (const view of ['agents', 'mail', 'services', 'settings']) expect(logic.isView(view)).toBe(true);
+    expect(logic.isView('')).toBe(false);
+    expect(logic.isView(undefined)).toBe(false);
+    expect(logic.isView('usage')).toBe(false);
+});

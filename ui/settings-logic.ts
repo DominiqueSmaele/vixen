@@ -392,7 +392,16 @@ function relayHelp(relay: Relay, passwordSaved: boolean): string {
     return `Sends through ${relay.host}:${relay.port} ${how}${who}.`;
 }
 
+/** The app's views, one per button in the sidebar's footer. */
+const VIEWS = ['agents', 'mail', 'services', 'settings'];
+
+/** Whether `view` is one of the app's views. Anything else would hide them all. */
+function isView(view: string | undefined): view is string {
+    return VIEWS.includes(view ?? '');
+}
+
 export {
+    isView,
     relayPort,
     relayHelp,
     appearances,
