@@ -385,9 +385,35 @@ function canRestore(agent: AgentView | null | undefined, index: number): boolean
     return !!agent && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
 }
 
+/** What the browser tools are called in the conversation. */
+const TOOL_LABELS: Record<string, string> = {
+    browser_open: 'Open page',
+    browser_snapshot: 'Read page',
+    browser_click: 'Click',
+    browser_type: 'Type',
+    browser_select: 'Choose',
+    browser_press: 'Press',
+    browser_screenshot: 'Screenshot',
+    browser_console: 'Console',
+    browser_close: 'Close tab',
+};
+
+/** A tool's name as the conversation shows it. */
+function toolLabel(name: string): string {
+    return TOOL_LABELS[name] ?? name;
+}
+
 /** "Read, Edit, Bash": each tool once, in the order first used. */
 function toolNames(entries: Entry[], indices: number[]): string {
-    return [...new Set(indices.flatMap((index) => (entries[index]?.kind === 'tool' ? [entries[index].name] : [])))].join(', ');
+    return [...new Set(indices.flatMap((index) => (entries[index]?.kind === 'tool' ? [toolLabel(entries[index].name)] : [])))].join(', ');
+}
+
+/** The screenshots tools took in a group, in order. */
+function toolImages(entries: Entry[], indices: number[]): string[] {
+    return indices.flatMap((index) => {
+        const entry = entries[index];
+        return entry?.kind === 'tool' && entry.image ? [entry.image] : [];
+    });
 }
 
 /** Sidebar sections, each newest first. */
@@ -565,6 +591,8 @@ export {
     describeInput,
     groupEntries,
     toolNames,
+    toolLabel,
+    toolImages,
     sectionAgents,
     sectionFamilies,
     sidebarLayout,

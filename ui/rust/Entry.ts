@@ -6,4 +6,8 @@ export type Entry = { "kind": "user", text: string,
 /**
  * Images attached to it, saved in Vixen's data folder.
  */
-images?: Array<string>, } | { "kind": "assistant", text: string, } | { "kind": "tool", id: string, name: string, summary: string, input: JsonValue, output: string | null, is_error: boolean, } | { "kind": "permission", request_id: string, tool_name: string, summary: string, input: JsonValue, decision: boolean | null, } | { "kind": "turn_ended", is_error: boolean, cost_usd: number, tokens: Tokens, duration_ms: number, } | { "kind": "notice", text: string, is_error: boolean, };
+images?: Array<string>, } | { "kind": "assistant", text: string, } | { "kind": "tool", id: string, name: string, summary: string, input: JsonValue, output: string | null, is_error: boolean, 
+/**
+ * A screenshot the tool took, saved in Vixen's data folder.
+ */
+image?: string, } | { "kind": "permission", request_id: string, tool_name: string, summary: string, input: JsonValue, decision: boolean | null, } | { "kind": "turn_ended", is_error: boolean, cost_usd: number, tokens: Tokens, duration_ms: number, } | { "kind": "notice", text: string, is_error: boolean, };

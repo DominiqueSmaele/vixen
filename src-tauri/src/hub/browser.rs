@@ -4,6 +4,7 @@
 
 use super::Hub;
 use super::team::Def;
+use crate::agents::stream::SCREENSHOT_SAVED;
 use crate::engine::Attachment;
 use crate::engine::tools::{Outcome, Spec, fail};
 use serde_json::{Value, json};
@@ -24,7 +25,12 @@ pub const DEFS: &[Def] = &[
     Def {
         name: "browser_click",
         description: "Click an element by its ref from the latest outline, then wait for what the click started (a navigation or requests) and return the new outline.",
-        schema: || json!({"type": "object", "properties": {"ref": {"type": "string", "description": "Such as e12."}}, "required": ["ref"]}),
+        schema: || {
+            json!({"type": "object", "properties": {
+                "ref": {"type": "string", "description": "Such as e12."},
+                "element": {"type": "string", "description": "What it is in a few words, such as “Sign up button”, for the user following along."}
+            }, "required": ["ref"]})
+        },
         read_only: false,
     },
     Def {
@@ -33,6 +39,7 @@ pub const DEFS: &[Def] = &[
         schema: || {
             json!({"type": "object", "properties": {
                 "ref": {"type": "string", "description": "The field's ref, such as e12."},
+                "element": {"type": "string", "description": "What it is in a few words, such as “email field”, for the user following along."},
                 "text": {"type": "string", "description": "What to type; empty clears the field."},
                 "submit": {"type": "boolean", "description": "Press Enter after typing."}
             }, "required": ["ref", "text"]})
@@ -45,6 +52,7 @@ pub const DEFS: &[Def] = &[
         schema: || {
             json!({"type": "object", "properties": {
                 "ref": {"type": "string", "description": "The select box's ref."},
+                "element": {"type": "string", "description": "What it is in a few words, such as “plan picker”, for the user following along."},
                 "option": {"type": "string", "description": "The option's label or value."}
             }, "required": ["ref", "option"]})
         },
@@ -128,7 +136,7 @@ pub async fn screenshot(hub: &Hub, agent: &str, input: &Value) -> Outcome {
     }
     .await;
     match taken {
-        Ok(image) => Outcome { output: "The screenshot follows.".into(), is_error: false, image: Some(image) },
+        Ok(image) => Outcome { output: format!("{SCREENSHOT_SAVED}{}\nThe picture follows.", image.path.display()), is_error: false, image: Some(image) },
         Err(error) => fail(error),
     }
 }

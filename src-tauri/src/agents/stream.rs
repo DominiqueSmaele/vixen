@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const MAX_OUTPUT_CHARS: usize = 20_000;
+/// How `browser_screenshot`'s answer starts: the saved picture's path follows, which the
+/// conversation shows.
+pub const SCREENSHOT_SAVED: &str = "Screenshot saved as ";
 
 /// One thing Claude Code reported, reduced to what Vixen shows or acts on.
 #[derive(Debug, Clone, PartialEq)]
@@ -256,6 +259,10 @@ pub enum Entry {
         input: Value,
         output: Option<String>,
         is_error: bool,
+        /// A screenshot the tool took, saved in Vixen's data folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        image: Option<std::path::PathBuf>,
     },
     Permission {
         request_id: String,
@@ -323,12 +330,16 @@ impl Transcript {
                 input: input.clone(),
                 output: None,
                 is_error: false,
+                image: None,
             })),
             Event::ToolResult { tool_use_id, output, is_error } => {
                 let index = self.entries.iter().rposition(|entry| matches!(entry, Entry::Tool { id, .. } if id == tool_use_id))?;
-                if let Entry::Tool { output: slot, is_error: error_slot, .. } = &mut self.entries[index] {
+                if let Entry::Tool { name, output: slot, is_error: error_slot, image, .. } = &mut self.entries[index] {
                     *slot = Some(output.clone());
                     *error_slot = *is_error;
+                    if name == "browser_screenshot" && !*is_error {
+                        *image = output.lines().next().and_then(|line| line.strip_prefix(SCREENSHOT_SAVED)).map(std::path::PathBuf::from);
+                    }
                 }
                 Some(index)
             }
@@ -400,15 +411,29 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
             }
         }
         "Glob" => field("pattern"),
-        "WebFetch" => field("url"),
+        "WebFetch" | "browser_open" => field("url"),
         "WebSearch" => field("query"),
         "Task" | "Agent" => field("description"),
         "TodoWrite" => "Updated the task list".to_string(),
+        "browser_click" => element(input),
+        "browser_type" => {
+            let typed = if field("text").is_empty() { format!("Cleared {}", element(input)) } else { format!("“{}” into {}", field("text"), element(input)) };
+            if input["submit"].as_bool().unwrap_or(false) { format!("{typed}, then Enter") } else { typed }
+        }
+        "browser_select" => format!("{} in {}", field("option"), element(input)),
+        "browser_press" => field("key"),
+        "browser_screenshot" if input["full_page"].as_bool().unwrap_or(false) => "Whole page".to_string(),
         _ => ["title", "prompt", "service", "id", "to", "subject", "action", "name"].iter().map(|key| field(key)).find(|value| !value.is_empty()).unwrap_or_default(),
     };
 
     let summary = summary.lines().next().unwrap_or_default().trim().to_string();
     if summary.is_empty() { name.to_string() } else { summary }
+}
+
+/// What a browser action acted on: the agent's description of it, or its ref.
+fn element(input: &Value) -> String {
+    let described = input["element"].as_str().map(str::trim).filter(|element| !element.is_empty());
+    described.or_else(|| input["ref"].as_str()).unwrap_or_default().to_string()
 }
 
 fn relative_path(path: &str, worktree: &str) -> String {
@@ -528,6 +553,27 @@ mod tests {
     }
 
     #[test]
+    fn a_screenshot_shows_in_the_conversation_and_older_transcripts_still_load() {
+        let mut transcript = Transcript::default();
+        let path = "/data/attachments/a1/screenshot-1.jpg";
+        transcript.apply(&Event::ToolUse { id: "t1".into(), name: "browser_screenshot".into(), input: json!({}) }, "/w");
+        transcript.apply(&Event::ToolResult { tool_use_id: "t1".into(), output: format!("{SCREENSHOT_SAVED}{path}\nThe picture follows."), is_error: false }, "/w");
+        let Entry::Tool { image, .. } = &transcript.entries[0] else { panic!() };
+        assert_eq!(image.as_deref(), Some(std::path::Path::new(path)));
+
+        let saved = serde_json::to_value(&transcript.entries[0]).unwrap();
+        assert_eq!(saved["image"], path);
+        let older = r#"{"kind": "tool", "id": "t1", "name": "Bash", "summary": "ls", "input": {}, "output": "a", "is_error": false}"#;
+        let Entry::Tool { image, .. } = serde_json::from_str::<Entry>(older).unwrap() else { panic!() };
+        assert_eq!(image, None);
+        assert!(
+            !serde_json::to_string(&Entry::Tool { id: "t".into(), name: "Bash".into(), summary: String::new(), input: json!({}), output: None, is_error: false, image: None })
+                .unwrap()
+                .contains("image")
+        );
+    }
+
+    #[test]
     fn records_and_expires_permission_decisions() {
         let mut transcript = Transcript::default();
         for event in parse_line(PERMISSION) {
@@ -553,6 +599,17 @@ mod tests {
         assert_eq!(tool_summary("Read", &json!({"file_path": "/elsewhere/x.php"}), "/w"), "/elsewhere/x.php");
         assert_eq!(tool_summary("Grep", &json!({"pattern": "Outbox", "path": "/w/app"}), "/w"), "Outbox in app");
         assert_eq!(tool_summary("SomethingNew", &json!({}), "/w"), "SomethingNew");
+        assert_eq!(tool_summary("browser_open", &json!({"url": "http://127.0.0.1:8001/register"}), "/w"), "http://127.0.0.1:8001/register");
+        assert_eq!(tool_summary("browser_click", &json!({"ref": "e12", "element": "Sign up button"}), "/w"), "Sign up button");
+        assert_eq!(tool_summary("browser_click", &json!({"ref": "e12"}), "/w"), "e12");
+        assert_eq!(
+            tool_summary("browser_type", &json!({"ref": "e3", "element": "email field", "text": "ada@example.com", "submit": true}), "/w"),
+            "“ada@example.com” into email field, then Enter"
+        );
+        assert_eq!(tool_summary("browser_type", &json!({"ref": "e3", "text": ""}), "/w"), "Cleared e3");
+        assert_eq!(tool_summary("browser_select", &json!({"ref": "e5", "option": "Pro"}), "/w"), "Pro in e5");
+        assert_eq!(tool_summary("browser_screenshot", &json!({"full_page": true}), "/w"), "Whole page");
+        assert_eq!(tool_summary("browser_snapshot", &json!({}), "/w"), "browser_snapshot");
     }
 
     #[test]

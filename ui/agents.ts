@@ -142,6 +142,21 @@ const toolIcons: Record<string, string> = {
 };
 toolIcons.MultiEdit = toolIcons.Edit;
 toolIcons.Glob = toolIcons.Grep;
+/** A browser window, for every browser tool. */
+const browserIcon = '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M6.5 6.5h.01M9 6.5h.01"/></svg>';
+for (const name of [
+    'browser_open',
+    'browser_snapshot',
+    'browser_click',
+    'browser_type',
+    'browser_select',
+    'browser_press',
+    'browser_screenshot',
+    'browser_console',
+    'browser_close',
+]) {
+    toolIcons[name] = browserIcon;
+}
 
 const agentIcons = {
     folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
@@ -997,7 +1012,7 @@ function toolRowHtml(entry: ToolEntry, index: number, agent: AgentView): string 
         <div class="tool ${open ? 'open' : ''} ${entry.is_error ? 'error' : ''}">
             <button class="tool-row" data-toggle="${key}">
                 <span class="tool-icon">${icon}</span>
-                <span class="tool-name">${escapeHtml(entry.name)}</span>
+                <span class="tool-name">${escapeHtml(Agents.toolLabel(entry.name))}</span>
                 <span class="tool-summary mono">${escapeHtml(entry.summary === entry.name ? '' : entry.summary)}</span>
                 ${state}
             </button>
@@ -1023,6 +1038,11 @@ function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView, is
     const errors = tools.filter(({ entry }) => entry.is_error).length;
     const count = tools.length;
     const label = running ? `Using ${count === 1 ? 'a tool' : `${count} tools`}` : `Used ${count === 1 ? 'a tool' : `${count} tools`}`;
+    // Screenshots show without opening the group: they're what the agent saw.
+    const images = Agents.toolImages(entries, indices);
+    const shots = images.length
+        ? `<div class="tool-images">${images.map((path) => `<img class="tool-image" data-attachment="${escapeHtml(path)}" alt="Screenshot the agent took" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>`
+        : '';
     return `
         <div class="block tool-group ${open ? 'open' : ''}">
             <button class="tool-group-row" data-toggle="${key}">
@@ -1032,6 +1052,7 @@ function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView, is
                 ${errors ? `<span class="tool-group-errors">${errors} failed</span>` : ''}
             </button>
             ${open ? `<div class="tool-list">${tools.map(({ entry, index }) => toolRowHtml(entry, index, agent)).join('')}</div>` : ''}
+            ${shots}
         </div>`;
 }
 

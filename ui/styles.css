@@ -2703,6 +2703,23 @@ h1 {
     object-fit: cover;
 }
 
+/* Screenshots an agent took, under its tool group. */
+.tool-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+.tool-image {
+    max-width: 360px;
+    max-height: 240px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    object-fit: cover;
+    object-position: top;
+}
+
 /* Images waiting to go with the message: small thumbnails above the text. */
 .composer-attachments {
     display: flex;

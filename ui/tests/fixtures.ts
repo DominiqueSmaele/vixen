@@ -69,8 +69,8 @@ export function fileDiff(fields: Partial<FileDiff> = {}): FileDiff {
     return { path: 'file.txt', old_path: null, status: 'modified', binary: false, additions: 0, deletions: 0, hunks: [], ...fields };
 }
 
-export function tool(name: string): Entry {
-    return { kind: 'tool', id: name, name, summary: name, input: null, output: null, is_error: false };
+export function tool(name: string, image?: string): Entry {
+    return { kind: 'tool', id: name, name, summary: name, input: null, output: null, is_error: false, ...(image ? { image } : {}) };
 }
 
 export function permission(): Entry {

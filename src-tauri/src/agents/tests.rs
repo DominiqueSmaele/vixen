@@ -2004,7 +2004,13 @@ async fn real_browser_screenshots_reach_the_model_and_claude_code() {
     fixture.wait_for(&id, AgentStatus::Idle).await;
     assert!(api.request(1).to_string().contains("button \\\"Sign up\\\""), "the outline reached the model: {}", api.request(1));
     let after = api.request(2).to_string();
-    assert!(after.contains("The screenshot follows.") && after.contains("data:image/jpeg;base64,"), "the picture reached the model");
+    assert!(after.contains("The picture follows.") && after.contains("data:image/jpeg;base64,"), "the picture reached the model");
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    let shown = transcript.iter().find_map(|entry| match entry {
+        Entry::Tool { name, image: Some(image), .. } if name == "browser_screenshot" => Some(image.clone()),
+        _ => None,
+    });
+    assert!(shown.is_some_and(|path| path.is_file()), "the conversation shows the screenshot: {transcript:?}");
     let saved = std::fs::read_dir(fixture.test.root.join("data").join("attachments").join(&id)).map(Iterator::count).unwrap_or(0);
     assert_eq!(saved, 1, "the screenshot is kept with the agent's attachments");
 

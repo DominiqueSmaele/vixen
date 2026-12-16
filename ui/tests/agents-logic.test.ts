@@ -196,6 +196,14 @@ test('collapses consecutive tool calls into one block', () => {
     expect(logic.toolNames(entries, [1, 2, 3])).toBe('Read, Edit');
 });
 
+test('browser tools read as actions and their screenshots are collected', () => {
+    const entries: Entry[] = [tool('browser_open'), tool('browser_click'), tool('browser_screenshot', '/data/attachments/a1/screenshot-1.jpg'), tool('Bash')];
+    expect(logic.toolNames(entries, [0, 1, 2, 3])).toBe('Open page, Click, Screenshot, Bash');
+    expect(logic.toolLabel('browser_type')).toBe('Type');
+    expect(logic.toolLabel('mail_wait')).toBe('mail_wait');
+    expect(logic.toolImages(entries, [0, 1, 2, 3])).toStrictEqual(['/data/attachments/a1/screenshot-1.jpg']);
+});
+
 test('sorts agents into sidebar sections, newest first', () => {
     const at = (id: string, status: AgentStatus, unseen: boolean, minute: string) => agent({ id, status, unseen, updated_at: `2026-12-15T10:${minute}:00+01:00` });
     const sections = logic.sectionAgents([
