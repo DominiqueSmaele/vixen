@@ -1266,6 +1266,17 @@ h1 {
 
 .service-footer .checkbox {
     margin-right: auto;
+    white-space: nowrap;
+}
+
+.service-footer .button {
+    padding: 0 8px;
+}
+
+.service-name .icon-button {
+    width: 22px;
+    height: 22px;
+    color: var(--muted);
 }
 
 .install-hint {

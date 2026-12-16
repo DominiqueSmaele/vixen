@@ -787,7 +787,6 @@ function serviceCard(service: ServiceView): string {
         ? `
             <label class="checkbox"><input type="checkbox" data-autostart="${service.id}" ${service.autostart ? 'checked' : ''}> Start with Vixen</label>
             ${service.can_create_database ? `<button class="button button-ghost" data-databases="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to see its databases"'}>Databases</button>` : ''}
-            ${service.addable.length ? `<button class="icon-button" data-add-version="${escapeHtml(service.id)}" title="Run another version beside it">${icons.plus}</button>` : ''}
             ${ServicesLogic.isAddedVersion(service) ? `<button class="button button-ghost" data-remove-version="${escapeHtml(service.id)}" ${on || busy ? 'disabled title="Stop it to remove it"' : ''}>Remove</button>` : ''}
             ${['redis', 'mongodb'].includes(service.kind) ? `<button class="button button-ghost" data-open-db="${service.id}" ${status === 'running' ? '' : 'disabled'} title="Open in TablePlus">Open</button>` : ''}
             <button class="button button-ghost" data-env="${service.id}">${icons.code} .env</button>
@@ -803,7 +802,7 @@ function serviceCard(service: ServiceView): string {
             <div class="service-main">
                 <div class="service-icon" style="background:${serviceColors[service.kind]}">${icons[service.kind]}</div>
                 <div class="service-info">
-                    <div class="service-name">${escapeHtml(service.name)} ${service.version ? `<span class="version">${escapeHtml(service.version)}</span>` : ''}</div>
+                    <div class="service-name">${escapeHtml(service.name)} ${service.version ? `<span class="version">${escapeHtml(service.version)}</span>` : ''}${service.installed && service.addable.length ? `<button class="icon-button" data-add-version="${escapeHtml(service.id)}" title="Run another version beside it">${icons.plus}</button>` : ''}</div>
                     <div class="service-description">${escapeHtml(service.description)}</div>
                 </div>
                 <span class="status-pill ${pillClass}"><span class="dot"></span>${statusLabels[status]}</span>

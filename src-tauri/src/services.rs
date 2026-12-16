@@ -73,7 +73,7 @@ pub const SERVICES: &[ServiceDef] = &[
     ServiceDef {
         id: "meilisearch",
         name: "Meilisearch",
-        description: "Search engine for Laravel Scout",
+        description: "Search engine",
         formula: "meilisearch",
         install: "meilisearch",
         binary: "meilisearch",
@@ -83,7 +83,7 @@ pub const SERVICES: &[ServiceDef] = &[
     ServiceDef {
         id: "typesense",
         name: "Typesense",
-        description: "Search engine for Laravel Scout · API key vixen",
+        description: "Search engine · API key vixen",
         formula: "typesense-server@30.2",
         install: "typesense/tap/typesense-server@30.2",
         binary: "typesense-server",
@@ -992,6 +992,13 @@ mod tests {
     fn an_added_version_skips_ports_other_services_already_use() {
         assert_eq!(first_free_port(3308, &[3306, 3307]), 3308);
         assert_eq!(first_free_port(3307, &[3306, 3307, 3308]), 3309, "MySQL 8.4 moved onto 3308 by hand pushes 8.0 up");
+    }
+
+    #[test]
+    fn service_descriptions_say_what_a_service_is_for_any_stack() {
+        for def in SERVICES {
+            assert!(!def.description.contains("Laravel") && !def.description.contains("Scout"), "{}: {}", def.id, def.description);
+        }
     }
 
     #[test]
