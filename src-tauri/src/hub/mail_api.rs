@@ -121,6 +121,6 @@ async fn wait(hub: &Hub, filter: &Filter, request: &Request) -> Response {
     };
     match tokio::time::timeout(Duration::from_secs(seconds), next).await {
         Ok(Some(mail)) => read(hub, &mail.id),
-        _ => Response::json(408, &json!({ "error": format!("No matching mail arrived within {seconds} seconds.") })),
+        _ => Response::json(408, &json!({ "error": format!("No matching mail arrived within {}.", super::seconds(seconds)) })),
     }
 }

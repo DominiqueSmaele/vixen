@@ -130,7 +130,12 @@ pub fn compatibility(html: Option<&str>, has_text: bool) -> Vec<Issue> {
     let images = images(html);
     let local = images.iter().filter(|image| is_local(&image.src)).count();
     if local > 0 {
-        issues.push(issue("Images only this Mac can load", format!("{} point at this Mac or use a relative address. Sent anywhere else, they're missing.", count(local, "image"))));
+        let detail = if local == 1 {
+            "1 image points at this Mac or uses a relative address. Sent anywhere else, it's missing.".to_string()
+        } else {
+            format!("{local} images point at this Mac or use a relative address. Sent anywhere else, they're missing.")
+        };
+        issues.push(issue("Images only this Mac can load", detail));
     }
     if images.iter().any(|image| image.src.starts_with("data:")) {
         issues.push(issue("Images written into the HTML", "Gmail doesn't show data: images. Host them, or attach them and refer to them with cid:.".to_string()));
@@ -239,6 +244,13 @@ mod tests {
         );
         assert!(issues[6].detail.starts_with("3 images point at this Mac"), "{}", issues[6].detail);
         assert!(issues[8].detail.starts_with("1 image has no alt text"), "{}", issues[8].detail);
+    }
+
+    #[test]
+    fn one_local_image_is_named_in_the_singular() {
+        let issues = compatibility(Some(r#"<img src="https://shop.test/logo.png" alt="Logo">"#), true);
+        let local = issues.iter().find(|issue| issue.title == "Images only this Mac can load").expect("a local image is named");
+        assert!(local.detail.starts_with("1 image points at this Mac or uses a relative address. Sent anywhere else, it's missing."), "{}", local.detail);
     }
 
     #[test]

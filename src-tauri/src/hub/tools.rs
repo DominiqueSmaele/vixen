@@ -313,9 +313,11 @@ async fn mail_wait(hub: &Hub, agent: &str, input: &Value) -> Result<String, Stri
     };
     match tokio::time::timeout(Duration::from_secs(timeout), wait).await {
         Ok(Some(mail)) => mail_read(hub, &mail.id),
-        _ => {
-            Err(format!("No matching mail arrived within {timeout} seconds.{}", if user.is_some() { " Only mail from this worktree's app counts unless all is set." } else { "" }))
-        }
+        _ => Err(format!(
+            "No matching mail arrived within {}.{}",
+            super::seconds(timeout),
+            if user.is_some() { " Only mail from this worktree's app counts unless all is set." } else { "" }
+        )),
     }
 }
 

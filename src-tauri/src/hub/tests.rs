@@ -56,6 +56,12 @@ async fn rpc(client: &reqwest::Client, port: u16, token: &str, body: Value) -> (
     (status, response.json().await.unwrap_or(Value::Null))
 }
 
+#[test]
+fn waiting_for_one_second_reads_as_one_second() {
+    assert_eq!(seconds(1), "1 second");
+    assert_eq!(seconds(30), "30 seconds");
+}
+
 #[tokio::test]
 async fn speaks_mcp_to_an_agent_with_its_token() {
     let (hub, port, client) = started("mcp").await;
