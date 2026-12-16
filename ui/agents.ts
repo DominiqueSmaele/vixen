@@ -460,31 +460,35 @@ function sidePanelHtml(agent: AgentView): string {
     const ready = !!agent.base_commit;
     const totals = agentState.diffFor === agent.id && agentState.diff ? Agents.diffTotals(agentState.diff) : null;
     const finish = Agents.canFinish(agent);
+    const looking = Agents.worktreeState(agent) === 'looking';
     return `
         <div class="panel-section">
             <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="Show ${escapeHtml(agent.worktree)} in Finder">${agentIcons.folder}<span>${escapeHtml(project?.name ?? '')}</span></button>
             ${menuRowHtml('open-in', agentIcons.editor, 'Open in…', !ready)}
             <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
             <button class="panel-row" data-action="run-again" title="Start a new agent with this task's first message and choices, to change before it starts">${agentIcons.repeat}<span>Run again</span></button>
-            ${
-                Agents.worktreeState(agent) === 'looking'
-                    ? `<div class="panel-row static" title="The agent reads your project as it is. It gets its own worktree and branch the first time it changes something.">${agentIcons.branch}<span>No worktree yet</span></div>`
-                    : ''
-            }
+            ${looking ? `<div class="panel-row static" title="The agent reads your project as it is. It gets its own worktree and branch the first time it changes something.">${agentIcons.branch}<span>No worktree yet</span></div>` : ''}
         </div>
         ${appSectionHtml(agent, ready)}
         ${standingHtml(agent)}
         <div class="panel-section">
-            <div class="panel-row static" title="Branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
-            ${finishRowHtml(agent, finish)}
-            ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(Agents.pullRequestLabel(agent))}</span></a>` : ''}
-            <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
-                <span class="panel-value">${totals ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
-            </button>
+            ${looking ? '' : worktreeRowsHtml(agent, finish, totals)}
             <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
             ${agent.cost_usd > 0 || agent.budget_usd ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.budgetState(agent)?.label ?? Agents.formatCost(agent.cost_usd))}</span></div>` : ''}
             ${Agents.tokenTotal(agent.tokens) > 0 ? `<div class="panel-row static" title="${escapeHtml(Agents.tokenBreakdown(agent.tokens))}">${agentIcons.tokens}<span>Tokens</span><span class="panel-value">${escapeHtml(Agents.formatTokens(Agents.tokenTotal(agent.tokens)))}</span></div>` : ''}
         </div>`;
+}
+
+/** The branch, finishing, pull request and changes: only once the agent has a worktree. */
+function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<typeof Agents.diffTotals> | null): string {
+    const changed = totals && (totals.additions || totals.deletions);
+    return `
+            <div class="panel-row static" title="${escapeHtml(agent.branch)}, branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
+            ${finishRowHtml(agent, finish)}
+            ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(Agents.pullRequestLabel(agent))}</span></a>` : ''}
+            <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
+                <span class="panel-value">${changed ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : totals ? 'None' : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
+            </button>`;
 }
 
 /** A panel row that opens a menu of what can be done there. */
@@ -617,8 +621,8 @@ function appSectionHtml(agent: AgentView, ready: boolean): string {
                       )
                     : ''
             }
-            ${env.database ? `<div class="panel-row static" title="Its own ${env.database.connection === 'pgsql' ? 'PostgreSQL' : 'MySQL'} database, dropped when the agent is merged or discarded">${agentIcons.database}<span>Database</span><span class="panel-value mono">${escapeHtml(env.database.name)}</span></div>` : ''}
-            ${env.mail_user ? `<div class="panel-row static" title="Mail its app sends is tagged with this SMTP username">${agentIcons.mail}<span>Mail as</span><span class="panel-value mono">${escapeHtml(env.mail_user)}</span></div>` : ''}
+            ${env.database ? `<div class="panel-row static" title="Its own ${env.database.connection === 'pgsql' ? 'PostgreSQL' : 'MySQL'} database, dropped when the agent is merged or discarded">${agentIcons.database}<span>Database</span><span class="panel-value panel-text mono" title="${escapeHtml(env.database.name)}">${escapeHtml(env.database.name)}</span></div>` : ''}
+            ${env.mail_user ? `<div class="panel-row static" title="Mail its app sends is tagged with this SMTP username: ${escapeHtml(env.mail_user)}">${agentIcons.mail}<span>Mail as</span><span class="panel-value panel-text mono">${escapeHtml(env.mail_user)}</span></div>` : ''}
         </div>`;
 }
 

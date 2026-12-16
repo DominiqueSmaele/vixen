@@ -3350,13 +3350,31 @@ button.panel-row:hover {
     font-size: 11.5px;
 }
 
+/* A label with a value after it keeps its words; the value gives way. */
+.panel-row > span:not(.panel-value):has(+ .panel-value) {
+    flex-shrink: 0;
+}
+
 .panel-value {
     display: flex;
     align-items: center;
     gap: 4px;
+    min-width: 0;
     margin-left: auto;
     color: var(--muted);
     font-size: 12px;
+    white-space: nowrap;
+}
+
+/* A value that is only text, such as a name: cut off with an ellipsis on one line. */
+.panel-value.panel-text {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.panel-value.mono {
+    font-size: 11.5px;
 }
 
 /* A row that opens a menu: its chevron points down, and its value sits before it. */
