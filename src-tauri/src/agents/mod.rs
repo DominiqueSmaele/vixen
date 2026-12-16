@@ -1700,8 +1700,9 @@ impl AgentManager {
         let mut command = Command::new(&launch.claude);
         // On Vixen's tools, Claude Code asks Vixen about every call and Vixen applies the agent's
         // mode. So it does on Claude Code's own tools while the agent is only looking, so that
-        // Vixen hears of its first change.
-        let mode_by_vixen = (looking && vixen.is_none()).then(|| permission_mode.clone());
+        // Vixen hears of its first change, and in Allow all, which Vixen answers itself rather
+        // than leave the project's Never allow rules to Claude Code's bypass mode.
+        let mode_by_vixen = ((looking || permission_mode == engine::tools::ALLOW_ALL) && vixen.is_none()).then(|| permission_mode.clone());
         let claude_mode = if vixen.is_some() || mode_by_vixen.is_some() { "default" } else { permission_mode.as_str() };
         command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]).args([
             "--permission-mode",
@@ -2003,8 +2004,9 @@ impl AgentManager {
             self.write(id, Input::Refuse { request_id: request_id.to_string(), message });
             return true;
         }
-        // Outside the project and the worktree, the user decides.
-        if paths.iter().all(|path| inside(path, &[&worktree, &project.path])) && engine::tools::decide(&mode, tool_name, input) == Decision::Allow {
+        // Outside the project and the worktree, the user decides, unless they allowed all.
+        let reachable = mode == engine::tools::ALLOW_ALL || paths.iter().all(|path| inside(path, &[&worktree, &project.path]));
+        if reachable && engine::tools::decide(&mode, tool_name, input) == Decision::Allow {
             self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
             return true;
         }

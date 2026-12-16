@@ -241,6 +241,9 @@ pub fn fail(output: impl Into<String>) -> Outcome {
 
 // ---- Permissions -------------------------------------------------------------------
 
+/// The permission mode in which nothing asks first.
+pub const ALLOW_ALL: &str = "allowAll";
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Decision {
     Allow,
@@ -248,10 +251,12 @@ pub enum Decision {
 }
 
 /// Whether a call may run straight away under the permission mode, or needs the user.
-/// Auto: reading and editing run, commands run unless they look risky. Accept edits:
-/// reading and editing run, commands ask. Ask first: only reading runs.
+/// Allow all: everything runs. Auto: reading and editing run, commands run unless they look
+/// risky. Accept edits: reading and editing run, commands ask. Ask first: only reading runs.
+/// The project's rules and the sandbox apply before and around this, in every mode.
 pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
     match name {
+        _ if mode == ALLOW_ALL => Decision::Allow,
         "Read" | "Glob" | "Grep" | "Task" => Decision::Allow,
         "WebFetch" | "WebSearch" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if mode != "default" => Decision::Allow,
         "Bash" if mode == "auto" && !is_risky(input["command"].as_str().unwrap_or_default()) => Decision::Allow,
@@ -1169,6 +1174,8 @@ mod tests {
         assert_eq!(decide("auto", "Edit", &edit), Decision::Allow);
         assert_eq!(decide("auto", "Bash", &safe), Decision::Allow);
         assert_eq!(decide("auto", "Bash", &risky), Decision::Ask);
+        assert_eq!(decide("allowAll", "Bash", &json!({ "command": "git push --force" })), Decision::Allow, "Allow all asks about nothing");
+        assert_eq!(decide("allowAll", "Write", &edit), Decision::Allow);
         assert_eq!(decide("acceptEdits", "Write", &edit), Decision::Allow);
         assert_eq!(decide("acceptEdits", "Bash", &safe), Decision::Ask);
         assert_eq!(decide("default", "Edit", &edit), Decision::Ask);

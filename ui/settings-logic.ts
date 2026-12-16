@@ -42,6 +42,7 @@ const permissionModes = [
     { value: 'auto', label: 'Auto', help: 'Only risky actions ask first.' },
     { value: 'acceptEdits', label: 'Accept edits', help: 'Edits go through; commands ask first.' },
     { value: 'default', label: 'Ask first', help: 'Every edit and command asks first.' },
+    { value: 'allowAll', label: 'Allow all', help: 'Nothing asks first. Never allow rules still apply.' },
 ];
 
 const claudeCodeTools = [

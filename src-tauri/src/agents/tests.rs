@@ -2229,6 +2229,32 @@ async fn the_engine_follows_the_projects_rules_before_its_mode() {
 }
 
 #[tokio::test]
+async fn allow_all_runs_everything_without_asking_except_what_the_rules_never_allow() {
+    let fixture = Fixture::new("allow-all");
+    fixture.manager.set_options(AgentOptions { permission_mode: "allowAll".into(), ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0, "nothing asked");
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--permission-mode default") && !start.contains("bypassPermissions"), "Vixen answers, not Claude Code's bypass: {start}");
+    let replies = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert!(replies.contains(r#""behavior":"allow""#), "{replies}");
+
+    // A Never allow rule still refuses, in this mode too.
+    set_rules(&fixture, &[], &["Bash(touch:*)"]);
+    fixture.manager.send(&id, "please-ask again").unwrap();
+    fixture.wait_until(|| std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap().contains("never allow this (Bash(touch:*))")).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0);
+}
+
+#[test]
+fn allow_all_is_a_mode_an_agent_can_be_given_but_claude_codes_bypass_is_not() {
+    assert!(check_permission_mode(Some("allowAll")).is_ok());
+    assert!(check_permission_mode(Some("bypassPermissions")).is_err());
+}
+
+#[tokio::test]
 async fn the_hub_refuses_what_the_projects_rules_never_allow() {
     let fixture = Fixture::new("rules-hub");
     let (hub, port) = with_hub(&fixture, true).await;

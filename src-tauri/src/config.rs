@@ -114,7 +114,7 @@ impl Config {
 }
 
 pub const APPEARANCES: &[&str] = &["system", "light", "dark"];
-pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default"];
+pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default", "allowAll"];
 /// Whose tools Claude Code agents use: their own, or Vixen's (served over MCP, as engine agents use them).
 pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 /// How many agents may work at once; empty is no limit.
