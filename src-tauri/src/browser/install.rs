@@ -16,6 +16,11 @@ const PROGRAM: &str = "chrome-headless-shell";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(30);
 /// How long the new browser gets to report its version.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How old a half-finished download must be before it counts as abandoned.
+const ABANDONED: Duration = Duration::from_hours(1);
+
+/// Numbers this process's downloads, so two at once never share a file.
+static DOWNLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The download's name for this Mac's kind of processor.
 pub fn platform() -> Option<&'static str> {
@@ -88,8 +93,10 @@ pub async fn install(client: &reqwest::Client, dir: &Path, index_url: &str, prog
     }
 
     std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
-    let zip = dir.join(format!(".download-{version}.zip"));
-    let unpacked = dir.join(format!(".unpack-{version}"));
+    // Another Vixen (a second copy, or tests) may download at the same moment.
+    let attempt = format!("{version}-{}-{}", std::process::id(), DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let zip = dir.join(format!(".download-{attempt}.zip"));
+    let unpacked = dir.join(format!(".unpack-{attempt}"));
     let result = async {
         download(client, &url, &zip, &progress).await?;
         unpack(&zip, &unpacked).await?;
@@ -105,8 +112,13 @@ pub async fn install(client: &reqwest::Client, dir: &Path, index_url: &str, prog
     }
 
     let target = dir.join(&version);
-    let _ = std::fs::remove_dir_all(&target);
-    std::fs::rename(&unpacked, &target).map_err(|e| format!("Couldn't put the browser in place: {e}"))?;
+    if program_in(&target).is_some() {
+        // Someone else finished first; theirs is just as good.
+        let _ = std::fs::remove_dir_all(&unpacked);
+    } else {
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::rename(&unpacked, &target).map_err(|e| format!("Couldn't put the browser in place: {e}"))?;
+    }
     remove_others(dir, &version);
     let program = program_in(&target).ok_or("The browser went missing right after it was unpacked. Try again.")?;
     Ok((version, program))
@@ -149,10 +161,12 @@ async fn check(program: &Path) -> Result<(), String> {
     }
 }
 
-/// Remove every version but `keep`, and leftovers of downloads that stopped.
+/// Remove every version but `keep`, and leftovers of downloads that stopped long ago.
 fn remove_others(dir: &Path, keep: &str) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy() != keep {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let abandoned = || entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age >= ABANDONED);
+        if name != keep && (!name.starts_with('.') || abandoned()) {
             let path = entry.path();
             let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
         }
@@ -236,7 +250,7 @@ mod tests {
     fn the_newest_installed_version_wins_and_half_finished_ones_are_ignored() {
         let dir = temp("installed");
         assert_eq!(installed(&dir), None);
-        for version in ["9.0.1.0", "10.0.0.0", ".unpack-11.0.0.0"] {
+        for version in ["9.0.1.0", "10.0.0.0", ".unpack-11.0.0.0-1-0"] {
             let folder = dir.join(version).join("chrome-headless-shell-mac-arm64");
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join(PROGRAM), "").unwrap();
@@ -269,6 +283,21 @@ mod tests {
         // Asking again with the same version downloads nothing.
         let again = install(&reqwest::Client::new(), &dir, &format!("{base}/index.json"), |_, _| panic!("downloaded again")).await.unwrap();
         assert_eq!(again.0, "2.0.0.0");
+    }
+
+    #[tokio::test]
+    async fn two_vixens_downloading_at_once_both_get_the_browser_and_leave_others_downloads_alone() {
+        let dir = temp("together");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".download-2.0.0.0-99999-0.zip"), "another Vixen's download, still going").unwrap();
+        let base = serve("2.0.0.0", fake_download(&temp("together-source"), true)).await;
+        let (client, list) = (reqwest::Client::new(), format!("{base}/index.json"));
+        let (first, second) = tokio::join!(install(&client, &dir, &list, |_, _| {}), install(&client, &dir, &list, |_, _| {}));
+        assert_eq!(first.unwrap().0, "2.0.0.0");
+        assert_eq!(second.unwrap().0, "2.0.0.0");
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, [".download-2.0.0.0-99999-0.zip", "2.0.0.0"]);
     }
 
     #[tokio::test]
