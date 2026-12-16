@@ -17,6 +17,8 @@ npm run types        # regenerate ui/rust/, the UI's types for what Rust sends i
 npm run test:claude  # tests against the real Claude CLI; costs money, ask first
 npm run test:browser # tests in a real headless Chrome (downloads it once, about 100 MB)
 npm run test:services # MySQL, PostgreSQL and Memcached run for real (installs them with Homebrew)
+npm run test:ui      # the real UI in headless Chrome with a scripted backend (needs test:browser's Chrome)
+npm run test:terminal # the built-in terminal with your own login shell
 cargo tauri dev      # run the app (starts the Vite dev server too)
 ```
 
@@ -40,7 +42,7 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
 ## Rules you must not break
 
 - **`npm run check` passes before every commit.** Don't silence a lint to get there. If a finding is deliberate, use `#[expect(clippy::…, reason = "…")]` or an `oxlint-disable-next-line rule -- reason` comment.
-- **Every change comes with tests.** Name tests as behaviour sentences. Use the existing fakes (fake `claude`, fake `gh`, `MockApi`, `TestRepo`) and no network. Wait for a condition rather than sleeping.
+- **Every change comes with tests.** A change that might not work on the first try (processes, Claude Code's protocol, git, UI flows and layout) also gets an end-to-end test in one of the suites above. Name tests as behaviour sentences. Use the existing fakes (fake `claude`, fake `gh`, `MockApi`, `TestRepo`) and no network. Wait for a condition rather than sleeping.
 - **Rust:**
   - No `unwrap()` outside tests, except `Mutex::lock()`.
   - Errors are `Result<T, String>` with messages written for the user.
