@@ -104,6 +104,9 @@ const icons: Record<string, string> = {
     postgres:
         '<svg viewBox="0 0 24 24"><path d="M12 3c-4.5 0-7 2.6-7 6.3 0 2.6 1 4.5 2 6 .9 1.4 1 3.4 1 4.7 0 .6.6 1 1.2.8 1.4-.5 1.8-2 1.8-3.3"/><path d="M12 3c4.5 0 7 2.6 7 6.3 0 2.6-1 4.5-2 6-.9 1.4-1 3.4-1 4.7 0 .6-.6 1-1.2.8-1.4-.5-1.8-2-1.8-3.3"/><circle cx="9.5" cy="9" r=".8"/><circle cx="14.5" cy="9" r=".8"/><path d="M10 13.5c1.2.8 2.8.8 4 0"/></svg>',
     meilisearch: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/><path d="M8.5 11h5"/></svg>',
+    typesense: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/><path d="M11 8v6M9 8h4"/></svg>',
+    mongodb: '<svg viewBox="0 0 24 24"><path d="M12 3c3 3.5 5 7 5 10.5S14.8 19 12 20c-2.8-1-5-3-5-6.5S9 6.5 12 3Z"/><path d="M12 9v12"/></svg>',
+    memcached: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9v6M12 9v6M16 9v6"/></svg>',
 };
 
 const serviceColors: Record<string, string> = {
@@ -111,6 +114,9 @@ const serviceColors: Record<string, string> = {
     mysql: 'linear-gradient(135deg, #2b9bb8, #00617a)',
     postgres: 'linear-gradient(135deg, #5a8fd0, #2c5b91)',
     meilisearch: 'linear-gradient(135deg, #ff7eb3, #e2387f)',
+    typesense: 'linear-gradient(135deg, #b16dff, #6d28d9)',
+    mongodb: 'linear-gradient(135deg, #4cc26a, #13843a)',
+    memcached: 'linear-gradient(135deg, #9aa6b5, #56606e)',
 };
 
 const avatarColors = ['#5b47e0', '#e2387f', '#0ea5e9', '#16a34a', '#d97706', '#9333ea', '#0d9488', '#dc2626'];
@@ -783,7 +789,7 @@ function serviceCard(service: ServiceView): string {
             <button class="button button-ghost" data-logs="${service.id}">${icons.logs} Logs</button>
             <button class="icon-button" data-folder="${service.id}" title="Open data folder">${icons.folder}</button>`
         : `
-            <span class="install-hint">Installs <code>${escapeHtml(service.formula)}</code> with Homebrew</span>
+            <span class="install-hint">Installs <code>${escapeHtml(service.install)}</code> with Homebrew</span>
             ${status === 'installing' ? `<button class="button button-ghost" data-logs="${service.id}">${icons.logs} Progress</button>` : ''}
             <button class="button button-primary" data-install="${service.id}" ${status === 'installing' ? 'disabled' : ''}>${status === 'installing' ? 'Installing…' : 'Install'}</button>`;
 

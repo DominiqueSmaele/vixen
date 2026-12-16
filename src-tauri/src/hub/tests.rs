@@ -13,6 +13,7 @@ impl Services for FakeServices {
             name: "MySQL",
             description: "",
             formula: "mysql",
+            install: "mysql",
             port: 3306,
             autostart: false,
             installed: true,

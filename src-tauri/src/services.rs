@@ -21,23 +21,65 @@ pub struct ServiceDef {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
+    /// The formula's name, as Homebrew links it under `opt/`.
     pub formula: &'static str,
+    /// What `brew install` takes: the formula, with its tap when it isn't in Homebrew's own.
+    pub install: &'static str,
     pub binary: &'static str,
     pub default_port: u16,
 }
 
+/// The API key Vixen gives Typesense; it only listens on this Mac.
+pub const TYPESENSE_KEY: &str = "vixen";
+
 pub const SERVICES: &[ServiceDef] = &[
-    ServiceDef { id: "redis", name: "Redis", description: "Cache, sessions and queues", formula: "redis", binary: "redis-server", default_port: 6379 },
-    ServiceDef { id: "mysql", name: "MySQL", description: "Relational database · user root, no password", formula: "mysql", binary: "mysqld", default_port: 3306 },
+    ServiceDef { id: "redis", name: "Redis", description: "Cache, sessions and queues", formula: "redis", install: "redis", binary: "redis-server", default_port: 6379 },
+    ServiceDef {
+        id: "mysql",
+        name: "MySQL",
+        description: "Relational database · user root, no password",
+        formula: "mysql",
+        install: "mysql",
+        binary: "mysqld",
+        default_port: 3306,
+    },
     ServiceDef {
         id: "postgres",
         name: "PostgreSQL",
         description: "Relational database · user root, no password",
         formula: "postgresql@18",
+        install: "postgresql@18",
         binary: "postgres",
         default_port: 5432,
     },
-    ServiceDef { id: "meilisearch", name: "Meilisearch", description: "Search engine for Laravel Scout", formula: "meilisearch", binary: "meilisearch", default_port: 7700 },
+    ServiceDef {
+        id: "meilisearch",
+        name: "Meilisearch",
+        description: "Search engine for Laravel Scout",
+        formula: "meilisearch",
+        install: "meilisearch",
+        binary: "meilisearch",
+        default_port: 7700,
+    },
+    ServiceDef {
+        id: "typesense",
+        name: "Typesense",
+        description: "Search engine for Laravel Scout · API key vixen",
+        formula: "typesense-server@30.2",
+        install: "typesense/tap/typesense-server@30.2",
+        binary: "typesense-server",
+        default_port: 8108,
+    },
+    ServiceDef {
+        id: "mongodb",
+        name: "MongoDB",
+        description: "Document database · no password",
+        formula: "mongodb-community",
+        install: "mongodb/brew/mongodb-community",
+        binary: "mongod",
+        default_port: 27017,
+    },
+    ServiceDef { id: "memcached", name: "Memcached", description: "Cache", formula: "memcached", install: "memcached", binary: "memcached", default_port: 11211 },
 ];
 
 #[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
@@ -59,6 +101,8 @@ pub struct ServiceView {
     pub name: &'static str,
     pub description: &'static str,
     pub formula: &'static str,
+    /// What `brew install` is given, tap included.
+    pub install: &'static str,
     pub port: u16,
     pub autostart: bool,
     pub installed: bool,
@@ -151,12 +195,7 @@ impl ServiceManager {
 
         let port = self.service_config(def).port;
         if is_port_open(port) {
-            let hint = if def.formula == "redis" || def.formula == "mysql" || def.formula.starts_with("postgresql") {
-                format!(" If Homebrew runs it, stop that with: brew services stop {}", def.formula)
-            } else {
-                String::new()
-            };
-            return Err(format!("Port {port} is already in use by another program.{hint}"));
+            return Err(format!("Port {port} is already in use by another program. If Homebrew runs {}, stop that with: brew services stop {}", def.name, def.formula));
         }
 
         self.set_status(def, Status::Starting);
@@ -288,9 +327,9 @@ impl ServiceManager {
         }
 
         self.set_status(def, Status::Installing);
-        self.log(def, format!("$ brew install {}", def.formula));
+        self.log(def, format!("$ brew install {}", def.install));
 
-        let result = self.run_logged(def, Command::new(brew).args(["install", def.formula])).await;
+        let result = self.run_logged(def, Command::new(brew).args(["install", def.install])).await;
 
         if self.is_installed(def) {
             self.log(def, format!("✓ Installed {}", def.name));
@@ -418,6 +457,7 @@ impl ServiceManager {
             name: def.name,
             description: def.description,
             formula: def.formula,
+            install: def.install,
             port: config.port,
             autostart: config.autostart,
             installed,
@@ -474,6 +514,12 @@ impl ServiceManager {
                 "development".into(),
                 "--no-analytics".into(),
             ],
+            "typesense" => {
+                vec![format!("--data-dir={data}"), format!("--api-key={TYPESENSE_KEY}"), "--api-address=127.0.0.1".into(), format!("--api-port={port}"), "--enable-cors".into()]
+            }
+            "mongodb" => vec!["--dbpath".into(), data, "--port".into(), port, "--bind_ip".into(), "127.0.0.1".into()],
+            // -U 0 turns UDP off, which Memcached otherwise opens on the same port.
+            "memcached" => vec!["-l".into(), "127.0.0.1".into(), "-p".into(), port, "-U".into(), "0".into()],
             _ => vec![],
         }
     }
@@ -644,6 +690,8 @@ fn connection_url(def: &ServiceDef, port: u16) -> String {
         "mysql" => format!("mysql://root@127.0.0.1:{port}"),
         "postgres" => format!("postgresql://root@127.0.0.1:{port}"),
         "redis" => format!("redis://127.0.0.1:{port}"),
+        "mongodb" => format!("mongodb://127.0.0.1:{port}"),
+        "memcached" => format!("127.0.0.1:{port}"),
         _ => format!("http://127.0.0.1:{port}"),
     }
 }
@@ -659,6 +707,15 @@ fn env_lines(def: &ServiceDef, port: u16) -> Vec<(String, String)> {
             vec![("DB_CONNECTION", "pgsql".into()), ("DB_HOST", "127.0.0.1".into()), ("DB_PORT", port.to_string()), ("DB_USERNAME", "root".into()), ("DB_PASSWORD", String::new())]
         }
         "meilisearch" => vec![("SCOUT_DRIVER", "meilisearch".into()), ("MEILISEARCH_HOST", format!("http://127.0.0.1:{port}")), ("MEILISEARCH_KEY", String::new())],
+        "typesense" => vec![
+            ("SCOUT_DRIVER", "typesense".into()),
+            ("TYPESENSE_HOST", "127.0.0.1".into()),
+            ("TYPESENSE_PORT", port.to_string()),
+            ("TYPESENSE_PROTOCOL", "http".into()),
+            ("TYPESENSE_API_KEY", TYPESENSE_KEY.into()),
+        ],
+        "mongodb" => vec![("DB_CONNECTION", "mongodb".into()), ("MONGODB_URI", format!("mongodb://127.0.0.1:{port}/app"))],
+        "memcached" => vec![("CACHE_STORE", "memcached".into()), ("MEMCACHED_HOST", "127.0.0.1".into()), ("MEMCACHED_PORT", port.to_string())],
         _ => vec![],
     };
 
@@ -667,7 +724,30 @@ fn env_lines(def: &ServiceDef, port: u16) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::runs_program;
+    use super::*;
+
+    #[test]
+    fn every_service_listens_only_on_this_mac_on_its_own_port_and_folder() {
+        for def in SERVICES {
+            let args = ServiceManager::start_args(def, Path::new("/data/x"), 4321).join(" ");
+            assert!(args.contains("127.0.0.1"), "{} listens on this Mac only: {args}", def.id);
+            assert!(args.contains("4321"), "{} uses its port: {args}", def.id);
+            assert!(def.id == "memcached" || args.contains("/data/x"), "{} keeps its data in its folder: {args}", def.id);
+            assert!(def.install.ends_with(def.formula), "{} installs the formula it runs", def.id);
+        }
+        let ids: Vec<&str> = SERVICES.iter().map(|def| def.id).collect();
+        let ports: std::collections::HashSet<u16> = SERVICES.iter().map(|def| def.default_port).collect();
+        assert_eq!(ports.len(), ids.len(), "no two services share a default port");
+    }
+
+    #[test]
+    fn new_services_tell_apps_how_to_reach_them() {
+        let find = |id| SERVICES.iter().find(|def| def.id == id).unwrap();
+        assert_eq!(connection_url(find("mongodb"), 27017), "mongodb://127.0.0.1:27017");
+        assert_eq!(connection_url(find("typesense"), 8108), "http://127.0.0.1:8108");
+        assert!(env_lines(find("typesense"), 8108).contains(&("TYPESENSE_API_KEY".into(), TYPESENSE_KEY.into())));
+        assert!(env_lines(find("memcached"), 11211).contains(&("MEMCACHED_PORT".into(), "11211".into())));
+    }
 
     #[test]
     fn knows_a_server_by_its_program_even_when_it_renames_itself() {
