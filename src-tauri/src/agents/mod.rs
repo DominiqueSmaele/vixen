@@ -2072,7 +2072,7 @@ impl AgentManager {
             }
             self.emit_agent(id);
         }
-        self.with_agent(id, |saved| set_up_note(&saved.agent.worktree, &saved.agent.branch, &saved.agent.base_branch, &project.path))
+        self.with_agent(id, |saved| set_up_note(&saved.agent.worktree, &saved.agent.branch, &saved.agent.base_branch, &project.path, &saved.agent.env))
     }
 
     /// An unused branch name for the agent `id`, which may keep its own.
@@ -2334,15 +2334,17 @@ fn looking_prompt(project: &Path, folder: &Path, base: &str, instructions: &str)
     prompt
 }
 
-/// What an agent that was only looking hears when its worktree is set up.
-fn set_up_note(worktree: &Path, branch: &str, base: &str, project: &Path) -> String {
+/// What an agent that was only looking hears when its worktree is set up: where to work
+/// now, and its app's address, database and mail, which it needs for the rest of this turn.
+fn set_up_note(worktree: &Path, branch: &str, base: &str, project: &Path, env: &AgentEnv) -> String {
     format!(
         "{} at {}, on branch `{branch}` from `{base}`. Nothing ran yet: do it again there. \
-         From now on, change files and run commands only inside {}; {} is the user's own checkout and stays as it is.",
+         From now on, change files and run commands only inside {}; {} is the user's own checkout and stays as it is.{}",
         stream::SET_UP_NOTE,
         worktree.display(),
         worktree.display(),
-        project.display()
+        project.display(),
+        environment_prompt(env)
     )
 }
 

@@ -28,7 +28,7 @@ echo "$@" >> "$FAKE_CLAUDE_LOG"
 echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset}" >> "$FAKE_CLAUDE_LOG"
 echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
 while IFS= read -r line; do
-  echo "$line" >> "$FAKE_CLAUDE_LOG.stdin"
+  printf '%s\n' "$line" >> "$FAKE_CLAUDE_LOG.stdin"
   case "$line" in
     *control_response*)
       case "$line" in
@@ -1108,6 +1108,9 @@ async fn the_first_change_sets_up_the_worktree_and_the_agent_makes_it_there() {
     let answers = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
     let answers: Vec<&str> = answers.lines().filter(|line| line.contains("control_response")).collect();
     assert!(answers[0].contains("deny") && answers[0].contains("own git worktree") && answers[0].contains(&view.agent.branch), "{answers:?}");
+    // It needs its app's address for the rest of this turn, not from its next message.
+    let url = view.agent.env.url().expect("the agent's app has an address");
+    assert!(answers[0].contains(&format!("runs at {url}")), "{answers:?}");
     assert!(answers[1].contains("allow"), "{answers:?}");
     assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Working on branch"));
     let files = fixture.manager.diff(&id).await.unwrap();
