@@ -757,7 +757,9 @@ async fn a_provider_error_ends_the_turn_with_its_reason() {
         Entry::Notice { text, is_error: true } => Some(text.clone()),
         _ => None,
     });
-    assert!(notice.as_deref().unwrap_or_default().starts_with("Test AI:"), "{transcript:?}");
+    let notice = notice.unwrap_or_default();
+    assert!(notice.starts_with("Test AI: The key was refused (401): Invalid API key"), "{transcript:?}");
+    assert!(notice.ends_with("Save a new key for Test AI on the Settings page."), "it says what to do: {notice}");
     assert!(matches!(transcript.last(), Some(Entry::TurnEnded { is_error: true, .. })));
 }
 

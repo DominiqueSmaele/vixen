@@ -317,6 +317,9 @@ impl Client {
                         tokio::time::sleep(backoff(failures, retry_after)).await;
                         continue;
                     }
+                    401 | 403 => {
+                        return Err(Failure::Other(format!("{}: {} Save a new key for {} on the Settings page.", endpoint.name, error_message(status, &text), endpoint.name)));
+                    }
                     _ => return Err(Failure::Other(format!("{}: {}", endpoint.name, error_message(status, &text)))),
                 }
             };
