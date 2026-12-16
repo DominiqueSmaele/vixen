@@ -1606,6 +1606,10 @@ impl AgentManager {
 
     /// Start the agent on its model: in Claude Code, or in the engine for any other provider.
     fn start(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        // Tauri runs plain commands, such as a review or a follow-up, on its main thread,
+        // outside the async runtime; the process and its readers need to be inside it.
+        let runtime = tauri::async_runtime::handle();
+        let _inside = tokio::runtime::Handle::try_current().is_err().then(|| runtime.inner().enter());
         let agent_now = self.agent(id)?;
         let role = agent_now.role;
         let (worktree, session_id, branch, base, choice, own_effort, own_mode, env) = self.with_agent(id, |saved| {

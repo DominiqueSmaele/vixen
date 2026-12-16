@@ -1854,6 +1854,36 @@ async fn a_reviewer_reads_the_authors_worktree_without_editing_and_hands_back_it
 }
 
 #[tokio::test]
+async fn reviews_and_follow_ups_start_their_agent_from_the_main_thread_too() {
+    // Tauri runs plain commands on its main thread, outside the async runtime.
+    let fixture = Fixture::new("main-thread");
+    let author = fixture.manager.create(&fixture.project.id, "please-write something").unwrap().agent;
+    fixture.wait_for(&author.id, AgentStatus::Idle).await;
+    let off_runtime = |run: Box<dyn FnOnce() + Send>| std::thread::spawn(run).join().expect("nothing panics off the runtime");
+
+    let (manager, id) = (fixture.manager.clone(), author.id.clone());
+    let reviewer = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = reviewer.clone();
+    off_runtime(Box::new(move || *slot.lock().unwrap() = Some(manager.review(&id).unwrap().agent.id)));
+    let reviewer = reviewer.lock().unwrap().clone().unwrap();
+    fixture.wait_for(&reviewer, AgentStatus::Idle).await;
+
+    // After a restart nothing runs, so a follow-up starts the agent again.
+    fixture.manager.stop_all();
+    let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
+    let (manager, id) = (reopened.clone(), author.id.clone());
+    off_runtime(Box::new(move || manager.send(&id, "And one more thing").unwrap()));
+    for _ in 0..200 {
+        if reopened.agent(&author.id).unwrap().status == AgentStatus::Idle && user_texts(&reopened.transcript(&author.id).unwrap()).len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(user_texts(&reopened.transcript(&author.id).unwrap()).last().map(String::as_str), Some("And one more thing"));
+    reopened.stop_all();
+}
+
+#[tokio::test]
 async fn a_lead_runs_its_team_through_its_tools() {
     use crate::hub::team::call;
     let fixture = Fixture::new("team-tools");
