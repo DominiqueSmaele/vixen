@@ -87,6 +87,8 @@ impl Running {
 
 /// Numbers each browser's profile folder, so two never share one.
 static PROFILES: AtomicU64 = AtomicU64::new(0);
+/// Numbers the tabs pages are rendered in for WebFetch.
+static RENDERS: AtomicU64 = AtomicU64::new(0);
 
 impl Browser {
     pub fn new(dir: PathBuf, announce: Announce) -> Arc<Self> {
@@ -171,6 +173,23 @@ impl Browser {
             return Ok(program);
         }
         self.install().await
+    }
+
+    /// Whether the browser is downloaded, so using it costs no download.
+    pub fn is_installed(&self) -> bool {
+        install::installed(&self.dir).is_some()
+    }
+
+    /// The HTML of `url` once its scripts ran, from a tab of its own that closes afterwards.
+    pub async fn render(self: &Arc<Self>, url: &str) -> Result<String, String> {
+        let owner = format!("render-{}", RENDERS.fetch_add(1, Ordering::Relaxed));
+        let tab = self.tab(&owner).await?;
+        let html = match tab.load(url).await {
+            Ok(()) => tab.html().await,
+            Err(error) => Err(error),
+        };
+        self.close_tab(&owner).await;
+        html
     }
 
     /// `owner`'s tab, opening the browser and the tab first if needed.

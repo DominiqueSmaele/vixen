@@ -323,6 +323,10 @@ impl AgentTools for HubTools {
     fn stopped(&self, agent_id: &str) {
         self.0.cancel_calls(agent_id);
     }
+
+    fn browser(&self) -> Option<Arc<crate::browser::Browser>> {
+        self.0.browser().cloned()
+    }
 }
 
 struct EngineTools {

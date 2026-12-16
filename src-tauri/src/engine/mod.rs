@@ -157,6 +157,8 @@ pub struct Setup {
     pub history_file: PathBuf,
     /// Vixen's own tools for this agent.
     pub extras: Option<Arc<dyn tools::Extras>>,
+    /// Vixen's headless browser, for web pages built by their scripts.
+    pub browser: Option<Arc<crate::browser::Browser>>,
     /// A reviewer: it looks and runs things, but doesn't edit files.
     pub read_only: bool,
     /// Bash runs its commands in a sandbox that keeps their writes inside the worktree.
@@ -444,7 +446,10 @@ impl Engine {
             extras: true,
             max_tokens: MAX_TOKENS,
         };
-        let toolbox = tools::Toolbox::new(setup.root.clone(), setup.env.clone(), setup.search.clone()).with_extras(setup.extras.clone()).sandboxed(setup.sandbox);
+        let toolbox = tools::Toolbox::new(setup.root.clone(), setup.env.clone(), setup.search.clone())
+            .with_extras(setup.extras.clone())
+            .with_browser(setup.browser.clone())
+            .sandboxed(setup.sandbox);
         Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0, text_tools: false }
     }
 

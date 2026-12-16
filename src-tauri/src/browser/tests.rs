@@ -43,6 +43,10 @@ pub(crate) async fn site() -> String {
             },
             "/account" => html(if request.header("cookie").is_some_and(|cookie| cookie.contains("who=ada")) { "<p>Signed in as Ada</p>" } else { "<p>Signed out</p>" }),
             "/alert" => html("<script>alert('Saved!')</script><p>After the alert</p>"),
+            "/app" => html(
+                "<title>App</title><div id=\"root\"></div>
+                 <script>setTimeout(() => { document.getElementById('root').innerHTML = '<h1>Built by script</h1><p>' + 'The cart holds three items. '.repeat(20) + '</p>'; }, 50);</script>",
+            ),
             _ => Response::text(404, "Not found"),
         }
     }));

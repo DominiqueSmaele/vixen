@@ -184,6 +184,12 @@ impl Page {
 
     /// Open `url` and wait for it to load. Returns the outline.
     pub async fn open(&self, url: &str) -> Result<String, String> {
+        self.load(url).await?;
+        self.snapshot().await
+    }
+
+    /// Open `url` and wait for it to load.
+    pub async fn load(&self, url: &str) -> Result<(), String> {
         self.touch();
         let before = self.counts();
         let answer = self.call("Page.navigate", json!({ "url": url })).await?;
@@ -191,7 +197,7 @@ impl Page {
             return Err(navigation_error(url, error));
         }
         self.settle(before, LOAD_TIMEOUT).await;
-        self.snapshot().await
+        Ok(())
     }
 
     /// The page as an outline, with refs on what can be acted on.
@@ -295,6 +301,13 @@ impl Page {
         let navigated = self.counts().0 > before.0;
         self.settle(before, if navigated { LOAD_TIMEOUT } else { ACTION_TIMEOUT }).await;
         self.snapshot().await
+    }
+
+    /// The page's HTML as it is now, after its scripts ran.
+    pub async fn html(&self) -> Result<String, String> {
+        self.touch();
+        let answer = self.call("Runtime.evaluate", json!({ "expression": "document.documentElement.outerHTML", "returnByValue": true })).await?;
+        Ok(answer["result"]["value"].as_str().unwrap_or_default().to_string())
     }
 
     /// What the window shows, as a JPEG; with `full_page`, the whole page however tall.

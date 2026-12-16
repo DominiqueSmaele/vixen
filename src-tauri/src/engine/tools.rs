@@ -17,6 +17,8 @@ const MAX_TIMEOUT: u64 = 600;
 const MAX_PAGE_BYTES: usize = 5 * 1024 * 1024;
 const WEB_TIMEOUT: Duration = Duration::from_secs(30);
 const SEARCH_RESULTS: usize = 8;
+/// Fewer visible characters than this, with scripts on the page, means the page builds itself.
+const MIN_PAGE_TEXT: usize = 200;
 
 /// The web search services agents can use, with where to get a key.
 pub const SEARCH_SERVICES: &[(&str, &str, &str)] =
@@ -46,12 +48,14 @@ pub struct Toolbox {
     pub extras: Option<Arc<dyn Extras>>,
     /// Where Bash runs its commands; None runs them as they are.
     pub sandbox: Option<super::sandbox::Sandbox>,
+    /// Vixen's headless browser, for pages that only show their content once their scripts run.
+    pub browser: Option<Arc<crate::browser::Browser>>,
 }
 
 impl Toolbox {
     pub fn new(root: PathBuf, env: Vec<(String, String)>, search: Option<Search>) -> Self {
         let web = reqwest::Client::builder().timeout(WEB_TIMEOUT).user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"), " (coding agent)")).build().unwrap_or_default();
-        Self { root, env, search, web, extras: None, sandbox: None }
+        Self { root, env, search, web, extras: None, sandbox: None, browser: None }
     }
 
     /// Run Bash's commands in a sandbox that keeps their writes inside the worktree.
@@ -64,7 +68,12 @@ impl Toolbox {
     /// project and now has its own worktree.
     pub fn moved_to(&self, root: PathBuf) -> Self {
         let sandbox = self.sandbox.as_ref().map(|_| super::sandbox::Sandbox::for_worktree(&root, &self.env));
-        Self { root, env: self.env.clone(), search: self.search.clone(), web: self.web.clone(), extras: self.extras.clone(), sandbox }
+        Self { root, env: self.env.clone(), search: self.search.clone(), web: self.web.clone(), extras: self.extras.clone(), sandbox, browser: self.browser.clone() }
+    }
+
+    pub fn with_browser(mut self, browser: Option<Arc<crate::browser::Browser>>) -> Self {
+        self.browser = browser;
+        self
     }
 
     pub fn with_extras(mut self, extras: Option<Arc<dyn Extras>>) -> Self {
@@ -388,7 +397,7 @@ pub async fn run(name: &str, input: &Value, toolbox: &Toolbox) -> Outcome {
             None => Err("pattern is required.".to_string()),
         },
         "WebFetch" => match text("url") {
-            Some(url) => web_fetch(&toolbox.web, &url).await,
+            Some(url) => web_fetch(&toolbox.web, toolbox.browser.as_ref(), &url).await,
             None => Err("url is required.".to_string()),
         },
         "WebSearch" => match (text("query"), &toolbox.search) {
@@ -625,7 +634,7 @@ impl Drop for Group {
 
 // ---- Web ---------------------------------------------------------------------------
 
-async fn web_fetch(client: &reqwest::Client, url: &str) -> Result<String, String> {
+async fn web_fetch(client: &reqwest::Client, browser: Option<&Arc<crate::browser::Browser>>, url: &str) -> Result<String, String> {
     let parsed = reqwest::Url::parse(url.trim()).map_err(|_| format!("{url} isn't a valid URL."))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http and https URLs can be fetched.".into());
@@ -645,9 +654,32 @@ async fn web_fetch(client: &reqwest::Client, url: &str) -> Result<String, String
         }
     }
     let body = String::from_utf8_lossy(&bytes);
-    let text = if content_type.contains("html") || (content_type.is_empty() && body.trim_start().starts_with('<')) { html_to_text(&body) } else { body.into_owned() };
-    let heading = if status.is_success() { format!("{final_url}\n\n") } else { format!("{final_url} answered {status}.\n\n") };
+    let html = content_type.contains("html") || (content_type.is_empty() && body.trim_start().starts_with('<'));
+    let mut text = if html { html_to_text(&body) } else { body.clone().into_owned() };
+    let mut note = "";
+    // Only with a browser already downloaded: a fetch never starts a 100 MB download.
+    if html
+        && status.is_success()
+        && needs_scripts(&body, &text)
+        && let Some(browser) = browser.filter(|browser| browser.is_installed())
+        && let Ok(rendered) = browser.render(&final_url).await
+    {
+        let rendered = html_to_text(&rendered);
+        if rendered.trim().len() > text.trim().len() {
+            text = rendered;
+            note = "(The page builds itself with scripts, so Vixen read it in its browser.)\n\n";
+        }
+    }
+    let heading = if status.is_success() { format!("{final_url}\n\n{note}") } else { format!("{final_url} answered {status}.\n\n") };
     if status.is_success() { Ok(cut(&format!("{heading}{}", text.trim()))) } else { Err(cut(&format!("{heading}{}", text.trim()))) }
+}
+
+/// Whether a page shows almost nothing until its scripts run, like an app's empty shell.
+fn needs_scripts(html: &str, text: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let visible = text.chars().filter(|c| !c.is_whitespace()).count();
+    // Text in <noscript> isn't counted: html_to_text leaves it out.
+    lower.contains("<script") && visible < MIN_PAGE_TEXT
 }
 
 async fn web_search(client: &reqwest::Client, search: &Search, query: &str) -> Result<String, String> {
@@ -1026,6 +1058,53 @@ mod tests {
         assert!(file.is_error);
         let search = run("WebSearch", &json!({"query": "x"}), &tools(&root)).await;
         assert!(search.is_error && search.output.contains("isn't set up"));
+    }
+
+    #[test]
+    fn only_pages_that_show_almost_nothing_without_their_scripts_are_read_in_the_browser() {
+        let check = |html: &str| needs_scripts(html, &html_to_text(html));
+        assert!(check("<html><head><title>Shop</title></head><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>"));
+        assert!(check("<body><noscript>You need to enable JavaScript to run this app.</noscript><div id=\"app\"></div><script>start()</script></body>"));
+        let article = format!("<body><article>{}</article><script>track()</script></body>", "Laravel's queue docs explain workers in detail. ".repeat(10));
+        assert!(!check(&article), "a page with its text in the HTML is read as it is");
+        assert!(!check("<body><p>Short page.</p></body>"), "a short page without scripts is just short");
+    }
+
+    #[tokio::test]
+    async fn fetching_an_app_shell_never_downloads_the_browser() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            let body = "<title>Shop</title><div id=\"root\"></div><script src=\"/app.js\"></script>";
+            let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        });
+        let dir = std::env::temp_dir().join(format!("vixen-no-browser-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let browser = crate::browser::Browser::with_index(dir, "http://127.0.0.1:9/never".into(), Arc::new(|_: &crate::browser::BrowserStatus| panic!("no download starts")));
+        let toolbox = tools(&project("web-shell")).with_browser(Some(browser.clone()));
+        let page = run("WebFetch", &json!({"url": format!("http://{address}/")}), &toolbox).await;
+        assert!(!page.is_error && !page.output.contains("its browser"), "{}", page.output);
+        assert_eq!(browser.status(), crate::browser::BrowserStatus::default());
+    }
+
+    #[tokio::test]
+    #[ignore = "starts a real browser: npm run test:browser"]
+    async fn real_browser_reads_a_page_that_builds_itself_with_scripts() {
+        let site = crate::browser::tests::site().await;
+        let root = project("web-rendered");
+        let toolbox = tools(&root).with_browser(Some(crate::browser::tests::real_browser()));
+        // Make sure it's downloaded: WebFetch never downloads it itself.
+        toolbox.browser.as_ref().unwrap().tab("warm-up").await.unwrap();
+        let page = run("WebFetch", &json!({"url": format!("{site}/app")}), &toolbox).await;
+        assert!(!page.is_error, "{}", page.output);
+        assert!(page.output.contains("Built by script") && page.output.contains("read it in its browser"), "{}", page.output);
+        let plain = run("WebFetch", &json!({"url": format!("{site}/")}), &toolbox).await;
+        assert!(!plain.output.contains("read it in its browser"), "a page with its text in the HTML isn't rendered: {}", plain.output);
+        toolbox.browser.as_ref().unwrap().stop().await;
     }
 
     #[test]

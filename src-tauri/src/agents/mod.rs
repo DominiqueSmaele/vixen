@@ -77,6 +77,10 @@ pub trait AgentTools: Send + Sync + 'static {
     fn decide(&self, agent_id: &str, permission_mode: &str, name: &str, input: &Value) -> Decision;
     /// The agent stopped: its tool calls still running are cancelled.
     fn stopped(&self, _agent_id: &str) {}
+    /// Vixen's headless browser, which Vixen's WebFetch uses for pages built by their scripts.
+    fn browser(&self) -> Option<Arc<crate::browser::Browser>> {
+        None
+    }
 }
 
 /// What Vixen's tools need to serve a Claude Code agent that runs on them instead of its own.
@@ -1642,7 +1646,9 @@ impl AgentManager {
         // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
         let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
             Arc::new(VixenTools {
-                toolbox: Toolbox::new(root.clone(), launch.env.clone(), options.search.clone()).sandboxed(options.sandbox),
+                toolbox: Toolbox::new(root.clone(), launch.env.clone(), options.search.clone())
+                    .with_browser(tools.as_ref().and_then(|tools| tools.browser()))
+                    .sandboxed(options.sandbox),
                 permission_mode: permission_mode.clone(),
                 read_only: role == Role::Reviewer,
                 model: model.clone(),
@@ -1665,6 +1671,7 @@ impl AgentManager {
                 search: options.search.clone(),
                 history_file: self.history_file(id),
                 extras: tools.as_ref().and_then(|tools| tools.extras(id)),
+                browser: tools.as_ref().and_then(|tools| tools.browser()),
                 read_only: role == Role::Reviewer,
                 sandbox: options.sandbox,
                 rules: self.rules_source(id),
