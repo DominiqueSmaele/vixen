@@ -1,0 +1,277 @@
+// Runs the real UI in headless Chrome for the end-to-end tests: Vite serves it as in
+// `cargo tauri dev`, with fake-backend.ts in Rust's place, and the tests click and type
+// the way a person does, through Chrome's own input events.
+
+import { Buffer } from 'node:buffer';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import type { Readable, Writable } from 'node:stream';
+import { createServer, type ViteDevServer } from 'vite-plus';
+import type { Scenario } from './fake-backend.ts';
+
+const root = resolve(import.meta.dirname, '../..');
+
+/** The Chrome that `npm run test:browser` downloads, which the agents' browser uses too. */
+function chromePath(): string {
+    const dir = join(homedir(), 'Library/Caches/Vixen/test-browser');
+    for (const version of existsSync(dir) ? readdirSync(dir) : []) {
+        for (const build of readdirSync(join(dir, version), { withFileTypes: true })) {
+            const program = join(dir, version, build.name, 'chrome-headless-shell');
+            if (build.isDirectory() && existsSync(program)) return program;
+        }
+    }
+    throw new Error('No Chrome for the UI tests yet. Run npm run test:browser once: it downloads it.');
+}
+
+/** Serve the UI with the fake backend loaded first. */
+export async function startUi(): Promise<ViteDevServer> {
+    const server = await createServer({
+        configFile: join(root, 'vite.config.ts'),
+        root: join(root, 'ui'),
+        logLevel: 'error',
+        server: { port: 0, strictPort: false, hmr: false },
+        plugins: [
+            {
+                name: 'vixen-fake-backend',
+                transformIndexHtml: (html) => html.replace('<script type="module" src="./main.ts"></script>', '<script type="module" src="./e2e/fake-backend.ts"></script>$&'),
+            },
+        ],
+    });
+    await server.listen();
+    return server;
+}
+
+type Message = { id?: number; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown>; error?: { message: string }; sessionId?: string };
+
+/** Chrome, spoken to over the DevTools protocol on the pipe it opens on file descriptors 3 and 4. */
+export class Chrome {
+    private next = 1;
+    private waiting = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }>();
+    private listeners: ((message: Message) => void)[] = [];
+    private buffer = '';
+
+    private constructor(
+        private readonly process: ChildProcess,
+        private readonly profile: string,
+    ) {
+        const output = process.stdio[4] as Readable;
+        output.setEncoding('utf8');
+        output.on('data', (chunk: string) => {
+            this.buffer += chunk;
+            let end;
+            while ((end = this.buffer.indexOf('\0')) >= 0) {
+                const message = JSON.parse(this.buffer.slice(0, end)) as Message;
+                this.buffer = this.buffer.slice(end + 1);
+                const waiter = message.id === undefined ? undefined : this.waiting.get(message.id);
+                if (waiter && message.id !== undefined) {
+                    this.waiting.delete(message.id);
+                    if (message.error) waiter.reject(new Error(message.error.message));
+                    else waiter.resolve(message.result ?? {});
+                }
+                for (const listener of this.listeners) listener(message);
+            }
+        });
+    }
+
+    static launch(): Chrome {
+        const profile = mkdtempSync(join(tmpdir(), 'vixen-ui-chrome-'));
+        const child = spawn(
+            chromePath(),
+            ['--remote-debugging-pipe', '--no-first-run', '--use-mock-keychain', '--hide-scrollbars', '--mute-audio', `--user-data-dir=${profile}`, 'about:blank'],
+            {
+                stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+            },
+        );
+        return new Chrome(child, profile);
+    }
+
+    send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
+        const id = this.next++;
+        const input = this.process.stdio[3] as Writable;
+        input.write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
+        return new Promise((resolve, reject) => this.waiting.set(id, { resolve, reject }));
+    }
+
+    on(listener: (message: Message) => void): void {
+        this.listeners.push(listener);
+    }
+
+    /** A new tab of `width` by `height`, with what the page sees of the backend set by `scenario`. */
+    async open(url: string, scenario: Scenario = {}, { width = 1240, height = 800 } = {}): Promise<Page> {
+        const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' })) as { targetId: string };
+        const { sessionId } = (await this.send('Target.attachToTarget', { targetId, flatten: true })) as { sessionId: string };
+        const page = new Page(this, sessionId);
+        await page.start(url, scenario, width, height);
+        return page;
+    }
+
+    close(): void {
+        this.process.kill();
+        rmSync(this.profile, { recursive: true, force: true });
+    }
+}
+
+type Box = { x: number; y: number; width: number; height: number };
+
+export class Page {
+    /** Uncaught exceptions and console errors: a test fails if there are any. */
+    readonly errors: string[] = [];
+
+    constructor(
+        private readonly chrome: Chrome,
+        private readonly session: string,
+    ) {
+        chrome.on((message) => {
+            if (message.sessionId !== session) return;
+            if (message.method === 'Runtime.exceptionThrown') {
+                const details = message.params?.exceptionDetails as { exception?: { description?: string }; text?: string };
+                this.errors.push(details.exception?.description ?? details.text ?? 'exception');
+            }
+            if (message.method === 'Log.entryAdded') {
+                const entry = message.params?.entry as { level: string; text: string; url?: string };
+                if (entry.level === 'error') this.errors.push(`${entry.text} ${entry.url ?? ''}`.trim());
+            }
+            if (message.method === 'Runtime.consoleAPICalled' && message.params?.type === 'error') {
+                const args = message.params.args as { value?: unknown; description?: string }[];
+                this.errors.push(args.map((arg) => (typeof arg.value === 'string' ? arg.value : (arg.description ?? JSON.stringify(arg.value)))).join(' '));
+            }
+        });
+    }
+
+    private send(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+        return this.chrome.send(method, params, this.session);
+    }
+
+    async start(url: string, scenario: Scenario, width: number, height: number): Promise<void> {
+        await this.send('Runtime.enable');
+        await this.send('Log.enable');
+        await this.send('Page.enable');
+        await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+        await this.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+        await this.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.vixenScenario = ${JSON.stringify(scenario)}; localStorage.clear();` });
+        await this.send('Page.navigate', { url });
+        await this.waitFor('document.querySelector("#agent-main")?.children.length > 0 && window.vixenFake.callsOf("list_agents").length > 0', 'the UI to start');
+    }
+
+    /** Run `expression` in the page and give back its value. */
+    async eval<T = unknown>(expression: string): Promise<T> {
+        const { result, exceptionDetails } = (await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })) as {
+            result: { value?: T };
+            exceptionDetails?: { exception?: { description?: string } };
+        };
+        if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? `${expression} failed`);
+        return result.value as T;
+    }
+
+    /** Wait up to five seconds for `expression` to be true in the page. */
+    async waitFor(expression: string, what = expression): Promise<void> {
+        for (let tries = 0; tries < 100; tries++) {
+            if (await this.eval<boolean>(`Boolean(${expression})`).catch(() => false)) return;
+            await new Promise((done) => setTimeout(done, 50));
+        }
+        const seen = await this.eval<string>(
+            'location.href + " | fake: " + typeof window.vixenFake + " | tauri: " + typeof window.__TAURI__ +  " | cards: " + document.querySelectorAll("[data-agent]").length + " | state: " + document.readyState + " | loaded: " + performance.getEntriesByType("resource").map((e) => e.name.split("/").slice(3).join("/") + ":" + e.responseStatus).join(",") + " | pane: " + (document.querySelector("#task-pane")?.outerHTML.slice(0, 200))',
+        ).catch((error: unknown) => String(error));
+        throw new Error(`Waited in vain for ${what}. The page: ${seen}. Errors: ${this.errors.join('; ') || 'none'}`);
+    }
+
+    async box(selector: string): Promise<Box> {
+        const box = await this.eval<Box | null>(
+            `(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()`,
+        );
+        if (!box) throw new Error(`Nothing on the page matches ${selector}.`);
+        return box;
+    }
+
+    /** Click the middle of what `selector` matches with the mouse, so whatever is on top there gets it. */
+    async click(selector: string): Promise<void> {
+        await this.waitFor(`document.querySelector(${JSON.stringify(selector)})`, selector);
+        const box = await this.box(selector);
+        const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
+        await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', clickCount: 1 });
+        await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', clickCount: 1 });
+    }
+
+    /** Type text into whatever has the keyboard. */
+    async type(text: string): Promise<void> {
+        await this.send('Input.insertText', { text });
+    }
+
+    /** Press a key, such as Enter or Escape, or ⌘J as `{ key: 'j', meta: true }`. */
+    async press(key: string, { meta = false } = {}): Promise<void> {
+        const special: Record<string, { code: string; keyCode: number; text?: string }> = {
+            Enter: { code: 'Enter', keyCode: 13, text: '\r' },
+            Escape: { code: 'Escape', keyCode: 27 },
+        };
+        const known = special[key] ?? { code: `Key${key.toUpperCase()}`, keyCode: key.toUpperCase().charCodeAt(0), text: meta ? undefined : key };
+        const event = { key, code: known.code, windowsVirtualKeyCode: known.keyCode, modifiers: meta ? 4 : 0 };
+        await this.send('Input.dispatchKeyEvent', { type: known.text ? 'keyDown' : 'rawKeyDown', ...event, text: known.text });
+        await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+    }
+
+    /** Labels of controls in `within` whose text doesn't fit and is cut off. Long content,
+     *  such as titles and branch names, may be shortened; a button's own label may not. */
+    async clipped(within = 'body'): Promise<string[]> {
+        return this.eval<string[]>(`(() => {
+            const labels = document.querySelectorAll(${JSON.stringify(within)} + ' :is(button, .dropdown-button-label, .panel-row > span:not(.panel-value, .panel-branch), .segmented > *, .pane-title, h1, h2, label)');
+            return [...labels]
+                .filter((label) => label.offsetParent !== null && label.children.length === 0 || label.matches('.dropdown-button-label'))
+                .filter((label) => label.offsetParent !== null && label.scrollWidth > label.clientWidth + 1)
+                .map((label) => label.innerText.trim() || label.getAttribute('title') || label.className);
+        })()`);
+    }
+
+    /** Whether the page is wider than the window, so it scrolls sideways. */
+    async overflowsSideways(): Promise<boolean> {
+        return this.eval<boolean>('document.documentElement.scrollWidth > window.innerWidth');
+    }
+
+    async visible(selector: string): Promise<boolean> {
+        return this.eval<boolean>(
+            `(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return false; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; })()`,
+        );
+    }
+
+    async text(selector: string): Promise<string> {
+        return this.eval<string>(`document.querySelector(${JSON.stringify(selector)})?.innerText ?? ''`);
+    }
+
+    /** The calls the UI made of `command`, oldest first. */
+    async calls(command: string): Promise<Record<string, unknown>[]> {
+        return this.eval(`window.vixenFake.callsOf(${JSON.stringify(command)}).map((call) => call.args)`);
+    }
+
+    /** Send an event as Rust would. */
+    async emit(event: string, payload: unknown): Promise<void> {
+        await this.eval(`window.vixenFake.emit(${JSON.stringify(event)}, ${JSON.stringify(payload)})`);
+    }
+
+    /** What went wrong on the page: errors, error toasts, and commands the fake doesn't know. */
+    async problems(): Promise<string[]> {
+        const toasts = await this.eval<string[]>(`[...document.querySelectorAll('.toast.error')].map((toast) => toast.innerText)`);
+        const unhandled = await this.eval<string[]>('window.vixenFake.unhandled');
+        return [...this.errors, ...toasts.map((toast) => `toast: ${toast}`), ...unhandled.map((command) => `unhandled: ${command}`)];
+    }
+
+    /** Save a picture of the page, to look at when a test fails. */
+    async screenshot(name: string): Promise<string> {
+        const { data } = (await this.send('Page.captureScreenshot', { format: 'png' })) as { data: string };
+        const dir = join(tmpdir(), 'vixen-ui-screenshots');
+        mkdirSync(dir, { recursive: true });
+        const file = join(dir, `${name}.png`);
+        writeFileSync(file, Buffer.from(data, 'base64'));
+        return file;
+    }
+
+    async close(): Promise<void> {
+        await this.chrome.send('Target.closeTarget', { targetId: await this.targetId() });
+    }
+
+    private async targetId(): Promise<string> {
+        const { targetInfo } = (await this.send('Target.getTargetInfo')) as { targetInfo: { targetId: string } };
+        return targetInfo.targetId;
+    }
+}

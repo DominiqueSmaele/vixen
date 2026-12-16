@@ -1,0 +1,306 @@
+// What the UI end-to-end tests put in Rust's place: `window.__TAURI__`, answering each
+// command from a scenario of agents, mail and services, and recording every call. The
+// tests drive it from outside through `window.vixenFake`. Loaded before main.ts.
+
+import type { AgentView } from '../rust/AgentView.ts';
+import type { Branches } from '../rust/Branches.ts';
+import type { Entry } from '../rust/Entry.ts';
+import type { FileDiff } from '../rust/FileDiff.ts';
+import type { MailDetail } from '../rust/MailDetail.ts';
+import type { MailSummary } from '../rust/MailSummary.ts';
+import type { Preferences } from '../rust/Preferences.ts';
+import type { Project } from '../rust/Project.ts';
+import type { ServiceView } from '../rust/ServiceView.ts';
+import type { SettingsView } from '../rust/SettingsView.ts';
+import type { Usage } from '../rust/Usage.ts';
+import { agent, fileDiff, project } from '../tests/fixtures.ts';
+
+type Handler = (event: { payload: unknown }) => void;
+type Call = { command: string; args: Record<string, unknown> };
+
+/** What a test can change about the world the UI starts in. */
+export type Scenario = {
+    agents?: AgentView[];
+    transcripts?: Record<string, Entry[]>;
+    usage?: Usage | null;
+    preferences?: Partial<Preferences>;
+};
+
+const now = Math.floor(Date.now() / 1000);
+
+const shop: Project = project({ id: 'shop', name: 'shop', path: '/Users/me/shop' });
+
+const ready = agent({
+    id: 'ready',
+    project_id: 'shop',
+    title: 'Add a confirmation page after signing up',
+    branch: 'vixen/add-a-confirmation-page-after-signing-up',
+    worktree: '/Users/me/.vixen/worktrees/shop/add-a-confirmation-page-after-signing-up',
+    base_commit: 'abc123',
+    cost_usd: 0.42,
+    env: {
+        port: 8101,
+        database: { connection: 'mysql', port: 3306, name: 'shop_add_a_confirmation_page' },
+        redis_db: null,
+        mail_user: 'agent-add-a-confirmation-page',
+        changed: [['APP_URL', 'http://127.0.0.1:8101']],
+    },
+    changed_files: ['server.js', 'views/confirm.html'],
+});
+
+const looking = agent({
+    id: 'looking',
+    project_id: 'shop',
+    title: 'Explain how checkout works',
+    branch: 'vixen/explain-how-checkout-works',
+    worktree: '/Users/me/.vixen/worktrees/shop/explain-how-checkout-works',
+    base_commit: '',
+    looking: true,
+});
+
+const transcripts: Record<string, Entry[]> = {
+    ready: [
+        { kind: 'user', text: 'Add a confirmation page after signing up.' },
+        { kind: 'tool', id: 't1', name: 'Edit', summary: 'server.js', input: { file_path: 'server.js' }, output: 'Edited', is_error: false },
+        { kind: 'assistant', text: 'I added a **confirmation page** at `/confirm` and linked it from the signup mail.' },
+        { kind: 'turn_ended', is_error: false, cost_usd: 0.42, tokens: { input: 1200, cache_read: 40000, cache_write: 9000, output: 800 }, duration_ms: 42000 },
+    ],
+    looking: [
+        { kind: 'user', text: 'How does checkout work?' },
+        { kind: 'assistant', text: 'Checkout totals the cart in `cart.js` and charges in `server.js`.' },
+        { kind: 'turn_ended', is_error: false, cost_usd: 0.03, tokens: { input: 300, cache_read: 9000, cache_write: 2000, output: 120 }, duration_ms: 6000 },
+    ],
+};
+
+const diff: FileDiff[] = [
+    fileDiff({
+        path: 'server.js',
+        additions: 2,
+        deletions: 1,
+        hunks: [
+            {
+                header: '@@ -1,2 +1,3 @@',
+                lines: [
+                    { kind: 'context', old_number: 1, new_number: 1, text: "const express = require('express');" },
+                    { kind: 'removed', old_number: 2, new_number: null, text: 'app.listen(3000);' },
+                    { kind: 'added', old_number: null, new_number: 2, text: "app.get('/confirm', confirm);" },
+                    { kind: 'added', old_number: null, new_number: 3, text: 'app.listen(process.env.PORT);' },
+                ],
+            },
+        ],
+    }),
+];
+
+const mails: MailSummary[] = [
+    {
+        id: 'm1',
+        from: 'Shop <hello@shop.test>',
+        to: ['ada@example.com'],
+        envelope_to: ['ada@example.com'],
+        subject: 'Confirm your email address',
+        preview: 'Welcome to the shop! Confirm your address to start ordering.',
+        received_at: new Date(Date.now() - 120_000).toISOString(),
+        size: 2048,
+        has_attachments: false,
+        read: false,
+        smtp_user: 'agent-add-a-confirmation-page',
+        inbox: 'shop',
+    },
+];
+
+const mailDetail: MailDetail = {
+    summary: mails[0],
+    cc: [],
+    html: '<p>Welcome to the shop!</p><p><a href="http://127.0.0.1:8101/confirm?token=abc">Confirm your address</a></p>',
+    text: 'Welcome to the shop!\nConfirm: http://127.0.0.1:8101/confirm?token=abc',
+    headers: [
+        ['From', 'Shop <hello@shop.test>'],
+        ['Subject', 'Confirm your email address'],
+    ],
+    attachments: [],
+    source: 'From: Shop <hello@shop.test>\r\nSubject: Confirm your email address\r\n\r\nWelcome to the shop!',
+    links: ['http://127.0.0.1:8101/confirm?token=abc'],
+    issues: [],
+};
+
+function service(fields: Partial<ServiceView> & Pick<ServiceView, 'id' | 'name' | 'port'>): ServiceView {
+    return {
+        kind: fields.id,
+        description: 'A database server.',
+        formula: fields.id,
+        install: fields.id,
+        autostart: false,
+        installed: true,
+        version: '8.4.3',
+        status: { state: 'stopped' },
+        data_dir: `/opt/homebrew/var/${fields.id}`,
+        env: [],
+        url: `${fields.id}://127.0.0.1:${fields.port}`,
+        can_create_database: false,
+        addable: [],
+        ...fields,
+    };
+}
+
+const services: ServiceView[] = [
+    service({ id: 'mysql', name: 'MySQL', port: 3306, status: { state: 'running' }, can_create_database: true, env: [['DB_HOST', '127.0.0.1']] }),
+    service({ id: 'redis', name: 'Redis', port: 6379, installed: false, version: null, status: { state: 'not_installed' } }),
+];
+
+const preferences: Preferences = {
+    appearance: 'dark',
+    provider: 'claude_code',
+    model: '',
+    permission_mode: 'auto',
+    claude_code_tools: 'own',
+    sandbox: true,
+    worktree_when_needed: true,
+    effort: '',
+    web_search: '',
+    instructions: '',
+    max_agents: '',
+    agent_budget: '',
+    watch_pull_requests: true,
+    editor: '',
+    terminal: '',
+    sound: '',
+    banners: true,
+    mail_notifications: true,
+};
+
+function settingsView(): SettingsView {
+    return {
+        preferences: state.preferences,
+        open_at_login: false,
+        editors: ['Visual Studio Code'],
+        terminals: ['Terminal'],
+        sounds: [{ value: 'Glass', label: 'Glass', group: 'macOS' }],
+        providers: [],
+        provider_kinds: [],
+        search_services: [],
+        claude_path: '/usr/local/bin/claude',
+        worktree_root: '/Users/me/.vixen/worktrees',
+        data_dir: '/Users/me/Library/Application Support/be.vulpo.vixen',
+        version: '0.0.0-test',
+        templates: [],
+        linear_key_hint: '',
+        browser: { version: null, downloading: null, error: null },
+        mail_api: 'http://127.0.0.1:2580/api/mails',
+        relay: { host: '', port: 587, security: 'starttls', username: '', from: '', last_to: '' },
+        relay_password: false,
+    };
+}
+
+const scenario: Scenario = (window as unknown as { vixenScenario?: Scenario }).vixenScenario ?? {};
+const state = {
+    agents: scenario.agents ?? [ready, looking],
+    transcripts: scenario.transcripts ?? transcripts,
+    usage:
+        scenario.usage === undefined
+            ? { session: { utilization: 0.12, resets_at: now + 2580, status: 'allowed' }, weekly: { utilization: 0.4, resets_at: now + 4 * 86400, status: 'allowed' } }
+            : scenario.usage,
+    preferences: { ...preferences, ...scenario.preferences },
+    /** What each agent's pretend shell has been typed since its last Enter. */
+    lines: {} as Record<string, string>,
+};
+
+const calls: Call[] = [];
+const unhandled: string[] = [];
+const handlers = new Map<string, Set<Handler>>();
+
+function emit(event: string, payload: unknown): void {
+    for (const handler of handlers.get(event) ?? []) handler({ payload });
+}
+
+/** A shell that echoes what's typed and, on Enter, says what it ran. */
+function typeInShell(id: string, data: string): void {
+    for (const char of data) {
+        if (char === '\r') {
+            emit('terminal-output', { agent_id: id, data: `\r\nran: ${state.lines[id] ?? ''}\r\n$ ` });
+            state.lines[id] = '';
+        } else {
+            state.lines[id] = (state.lines[id] ?? '') + char;
+            emit('terminal-output', { agent_id: id, data: char });
+        }
+    }
+}
+
+/** Commands that change something and send nothing back. */
+const quiet = new Set([
+    'mark_agent_seen',
+    'resize_terminal',
+    'close_terminal',
+    'save_preferences',
+    'set_agent_permission_mode',
+    'set_agent_effort',
+    'set_agent_model',
+    'play_sound',
+    'open_url',
+    'stop_agent',
+    'mark_all_read',
+]);
+
+async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
+    calls.push({ command, args });
+    const id = typeof args.id === 'string' ? args.id : '';
+    switch (command) {
+        case 'list_projects':
+            return [shop];
+        case 'list_agents':
+            return state.agents;
+        case 'list_templates':
+            return [];
+        case 'list_mails':
+            return mails;
+        case 'get_mail':
+            return mailDetail;
+        case 'list_services':
+            return services;
+        case 'mail_server_status':
+            return { port: 2525, running: true, error: null };
+        case 'claude_usage':
+            return state.usage;
+        case 'get_settings':
+            return settingsView();
+        case 'agent_transcript':
+            return state.transcripts[id] ?? [];
+        case 'agent_diff':
+            return diff;
+        case 'agent_dev_server':
+            return { running: false, url: null, command: null, logs: [] };
+        case 'project_branches':
+            return { default: 'main', current: 'main', branches: ['main', 'develop'] } satisfies Branches;
+        case 'open_terminal':
+            emit('terminal-output', { agent_id: id, data: '$ ' });
+            return '';
+        case 'write_terminal':
+            typeInShell(id, String(args.data));
+            return null;
+        case 'service_logs':
+            return [];
+        case 'list_databases':
+            return [];
+        case 'check_mail_links':
+            return [];
+        default:
+            if (quiet.has(command)) return null;
+            unhandled.push(command);
+            throw new Error(`The test backend has no answer for ${command}.`);
+    }
+}
+
+async function listen(event: string, handler: Handler): Promise<() => void> {
+    const set = handlers.get(event) ?? new Set<Handler>();
+    set.add(handler);
+    handlers.set(event, set);
+    return () => set.delete(handler);
+}
+
+(window as unknown as { __TAURI__: unknown }).__TAURI__ = { core: { invoke }, event: { listen } };
+(window as unknown as { vixenFake: unknown }).vixenFake = {
+    calls,
+    unhandled,
+    emit,
+    /** The calls of one command, oldest first. */
+    callsOf: (command: string) => calls.filter((call) => call.command === command),
+};

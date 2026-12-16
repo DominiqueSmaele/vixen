@@ -1,3 +1,4 @@
+import process from 'node:process';
 import { defineConfig } from 'vite-plus';
 
 // One config for the whole UI toolchain: the dev server and build Tauri loads, Vitest,
@@ -19,7 +20,9 @@ export default defineConfig({
     },
     test: {
         root: '.',
-        include: ['ui/tests/**/*.test.ts'],
+        // `npm run test:ui` runs the UI in a real browser instead: slower, so apart.
+        include: process.env.VIXEN_UI_TESTS ? ['ui/e2e/**/*.e2e.ts'] : ['ui/tests/**/*.test.ts'],
+        testTimeout: process.env.VIXEN_UI_TESTS ? 30_000 : 5_000,
     },
     fmt: {
         ignorePatterns: ['dist/**', 'src-tauri/**', 'package-lock.json', '**/*.md', 'ui/rust/**'],
