@@ -1742,6 +1742,208 @@ async fn real_claude_sets_up_its_worktree_only_once_it_changes_something() {
     manager.stop_all();
 }
 
+/// The real Claude Code CLI on Haiku, in a fresh repo with `greet.py`, for the tests that
+/// `npm run test:claude` runs. Each costs a few cents.
+struct RealClaude {
+    test: TestRepo,
+    manager: Arc<AgentManager>,
+    project: Project,
+    /// The tools Claude Code asked the user about. The test said yes to each.
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl RealClaude {
+    fn new(name: &str, options: AgentOptions) -> Self {
+        let mut env = shell_env::login_environment();
+        env.push(("ANTHROPIC_MODEL".into(), "haiku".into()));
+        let home = PathBuf::from(env.iter().find(|(key, _)| key == "HOME").expect("HOME").1.clone());
+        let claude = shell_env::find_executable("claude", &env, &[home.join(".local/bin/claude")]).expect("claude is installed");
+        let test = TestRepo::new(&format!("real-claude-{name}"));
+        std::fs::write(test.repo.join("greet.py"), "def greet(name):\n    return \"Hello \" + name\n").unwrap();
+        git::run(&test.repo, &["add", "."]).unwrap();
+        git::run(&test.repo, &["commit", "--quiet", "-m", "Add greet"]).unwrap();
+        let manager = AgentManager::new(Arc::new(RecordingHost::default()), test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env });
+        manager.set_options(options);
+        let project = manager.add_project(&test.repo).unwrap();
+        Self { test, manager, project, asked: Arc::default() }
+    }
+
+    /// Give the agents Vixen's tools, the team's among them, through a hub of their own.
+    async fn with_hub(self) -> Self {
+        let mail = Arc::new(crate::mail::MailStore::open(self.test.root.join("mail")));
+        let hub = crate::hub::Hub::new(mail, Arc::new(crate::hub::tests::FakeServices));
+        hub.set_agents(&self.manager);
+        hub.start(0).await.unwrap();
+        self.manager.set_tools(Arc::new(crate::hub::HubTools(hub)));
+        self
+    }
+
+    /// Say yes to whatever any agent asks, and remember what it was.
+    fn answer_all(&self) {
+        for view in self.manager.views() {
+            for entry in self.manager.transcript(&view.agent.id).unwrap_or_default() {
+                if let Entry::Permission { request_id, tool_name, decision: None, .. } = entry {
+                    self.asked.lock().unwrap().push(tool_name);
+                    let _ = self.manager.answer_permission(&view.agent.id, &request_id, true);
+                }
+            }
+        }
+    }
+
+    /// Wait until agent `id` has ended `turns` turns and stopped working.
+    async fn turns(&self, id: &str, turns: usize) -> (Vec<Entry>, Agent) {
+        for _ in 0..2400 {
+            self.answer_all();
+            let entries = self.manager.transcript(id).unwrap();
+            let ended = entries.iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count();
+            let agent = self.manager.agent(id).unwrap();
+            if ended >= turns && matches!(agent.status, AgentStatus::Idle | AgentStatus::Failed) {
+                for entry in &entries {
+                    println!("{entry:?}");
+                }
+                return (entries, agent);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("the agent didn't finish in time: {:#?}", self.manager.transcript(id));
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+/// The agent's last reply.
+fn last_reply(entries: &[Entry]) -> String {
+    entries.iter().rev().find_map(|entry| if let Entry::Assistant { text, .. } = entry { Some(text.clone()) } else { None }).unwrap_or_default()
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_in_allow_all_asks_nothing_but_still_obeys_never_allow() {
+    let real = RealClaude::new("allow-all", AgentOptions { permission_mode: "allowAll".into(), ..AgentOptions::default() });
+    let mut settings = real.project.settings.clone();
+    settings.rules = Rules { allow: vec![], deny: vec!["Bash(touch:*)".into()] };
+    real.manager.save_project_settings(&real.project.id, settings).unwrap();
+    let prompt = "Run these three shell commands with the Bash tool, one call each: `curl --version`, then `touch blocked.txt`, then `echo ok > done.txt`. \
+                  If one is refused, don't try it another way; go on with the next. Reply in one short sentence.";
+    let id = real.manager.create(&real.project.id, prompt).unwrap().agent.id;
+    let (entries, agent) = real.turns(&id, 1).await;
+
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert!(real.asked().is_empty(), "Allow all asked about: {:?}", real.asked());
+    assert!(agent.worktree.join("done.txt").exists(), "the plain command ran");
+    // Claude Code hears the rule too, so it may refuse before Vixen is asked.
+    assert!(entries.iter().any(|entry| matches!(entry, Entry::Tool { summary, is_error: true, .. } if summary.starts_with("touch"))), "the Never allow rule refused touch");
+    assert!(!agent.worktree.join("blocked.txt").exists());
+    real.manager.stop_all();
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_names_the_branch_after_the_follow_up_and_learns_its_port_at_once() {
+    let real = RealClaude::new("follow-up", AgentOptions { worktree_when_needed: true, permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
+    let id = real.manager.create(&real.project.id, "What does greet() in greet.py return? Answer in one sentence, and don't change anything.").unwrap().agent.id;
+    let (_, asked) = real.turns(&id, 1).await;
+    assert!(asked.looking, "a question sets nothing up");
+    // The question's own name comes from the model in the background; wait for it.
+    for _ in 0..120 {
+        if real.manager.agent(&id).unwrap().title != asked.title {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let question = real.manager.agent(&id).unwrap().title;
+
+    real.manager
+        .send(&id, "Now add a function shout(name) to greet.py that returns greet(name) in upper case. Then tell me which port this worktree's app runs on, as Vixen told you. Reply in one short sentence.")
+        .unwrap();
+    let (entries, agent) = real.turns(&id, 2).await;
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert!(!agent.looking, "{agent:?}");
+    assert_ne!(agent.title, question, "named after the change, not the question");
+    assert!(agent.branch.starts_with(&format!("{BRANCH_PREFIX}{}", git::slugify(&agent.title))), "{} / {}", agent.branch, agent.title);
+    let port = agent.env.port.expect("a port of its own").to_string();
+    assert!(last_reply(&entries).contains(&port), "it knew its port {port} in the same turn: {}", last_reply(&entries));
+    assert!(std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap().contains("def shout"));
+    real.manager.stop_all();
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_carries_on_from_a_restored_checkpoint() {
+    let real = RealClaude::new("checkpoint", AgentOptions { permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
+    let id = real.manager.create(&real.project.id, "Create a file a.txt that contains the word one. Reply in one short sentence.").unwrap().agent.id;
+    real.turns(&id, 1).await;
+    real.manager.send(&id, "Create a file b.txt that contains the word two. Reply in one short sentence.").unwrap();
+    let (entries, agent) = real.turns(&id, 2).await;
+    assert!(agent.worktree.join("b.txt").exists());
+
+    let second = entries.iter().enumerate().filter(|(_, entry)| matches!(entry, Entry::User { .. })).nth(1).unwrap().0;
+    real.manager.restore_checkpoint(&id, second).unwrap();
+    assert!(agent.worktree.join("a.txt").exists() && !agent.worktree.join("b.txt").exists(), "back to before the second message");
+
+    real.manager.send(&id, "Which .txt files are in your working folder now? Check with ls, then reply with just their names.").unwrap();
+    let (entries, _) = real.turns(&id, 3).await;
+    let reply = last_reply(&entries);
+    assert!(reply.contains("a.txt") && !reply.contains("b.txt"), "it looked again rather than remember: {reply}");
+    real.manager.stop_all();
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_stops_at_its_spending_limit_until_allowed_more() {
+    let real = RealClaude::new("budget", AgentOptions { budget_usd: Some(0.001), ..AgentOptions::default() });
+    let id = real.manager.create(&real.project.id, "Say hello in one word.").unwrap().agent.id;
+    let (_, agent) = real.turns(&id, 1).await;
+    assert!(agent.cost_usd > 0.0, "Claude Code reported what the turn cost: {agent:?}");
+
+    let refused = real.manager.send(&id, "Say goodbye in one word.").unwrap_err();
+    assert!(refused.contains("limit"), "{refused}");
+    real.manager.raise_budget(&id, 1.0).unwrap();
+    real.manager.send(&id, "Say goodbye in one word.").unwrap();
+    let (_, agent) = real.turns(&id, 2).await;
+    assert_eq!(agent.status, AgentStatus::Idle);
+    real.manager.stop_all();
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_starts_a_queued_task_once_the_one_before_is_merged() {
+    let real = RealClaude::new("queue", AgentOptions { permission_mode: "acceptEdits".into(), ..AgentOptions::default() });
+    let first = real.manager.create(&real.project.id, "Create a file notes.txt that contains the word first. Reply in one short sentence.").unwrap().agent.id;
+    let picks = Picks { after: Some(first.clone()), ..Picks::default() };
+    let second = real.manager.create_picked(&real.project.id, "What does notes.txt in your working folder say? Reply with its contents only.", picks).unwrap().agent.id;
+    assert_eq!(real.manager.agent(&second).unwrap().status, AgentStatus::Queued);
+
+    real.turns(&first, 1).await;
+    assert_eq!(real.manager.agent(&second).unwrap().status, AgentStatus::Queued, "it waits for the merge, not the turn");
+    real.manager.merge(&first, "Add notes").await.unwrap();
+
+    let (entries, agent) = real.turns(&second, 1).await;
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert!(agent.worktree.join("notes.txt").exists(), "it started from the merged work");
+    assert!(last_reply(&entries).contains("first"), "{}", last_reply(&entries));
+    real.manager.stop_all();
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a few cents: npm run test:claude"]
+async fn real_claude_leads_a_worker_and_merges_its_work() {
+    let real = RealClaude::new("team", AgentOptions { permission_mode: "auto".into(), ..AgentOptions::default() }).with_hub().await;
+    let prompt = "Lead this as a team: use agent_spawn to start one worker with the task \"Add a function shout(name) to greet.py that returns greet(name) in upper case.\", \
+                  wait for it with agent_wait, then merge its work with agent_merge. Don't write the code yourself. Reply in one short sentence.";
+    let lead = real.manager.create_picked(&real.project.id, prompt, Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    let (_, agent) = real.turns(&lead, 1).await;
+
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert!(std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap().contains("def shout"), "the worker's change reached the lead's worktree");
+    let log = git::run(&agent.worktree, &["log", "--format=%s"]).unwrap();
+    assert!(log.lines().count() >= 2, "the worker's commit was merged: {log}");
+    assert!(real.manager.views().iter().all(|view| view.agent.parent_id.is_none()), "the merged worker is gone");
+    real.manager.stop_all();
+}
+
 #[tokio::test]
 async fn the_engine_hands_research_to_task_subagents_that_only_look() {
     let api = MockApi::start(vec![
