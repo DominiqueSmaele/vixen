@@ -6,6 +6,7 @@ mod engine;
 mod hub;
 mod mail;
 mod mail_check;
+mod mail_relay;
 mod process;
 mod providers;
 mod pty;
@@ -85,6 +86,50 @@ fn get_mail(app: AppHandle, store: State<Arc<MailStore>>, id: String) -> Result<
     let detail = store.detail(&id);
     update_badge(&app);
     detail
+}
+
+/// Save the server caught mail is sent on through. A password of None keeps the saved one; "" removes it.
+#[tauri::command]
+fn save_relay(state: State<AppState>, relay: mail_relay::Relay, password: Option<String>) -> Result<(), String> {
+    relay.validate()?;
+    match password.as_deref() {
+        Some("") => secrets::delete(mail_relay::PASSWORD_ACCOUNT),
+        Some(password) => secrets::set(mail_relay::PASSWORD_ACCOUNT, password)?,
+        None => {}
+    }
+    if let Some(password) = password {
+        state.keys.lock().unwrap().insert(mail_relay::PASSWORD_ACCOUNT.to_string(), (!password.is_empty()).then_some(password));
+    }
+    let mut config = state.config.lock().unwrap();
+    config.relay = mail_relay::Relay { last_to: config.relay.last_to.clone(), ..relay };
+    config.save();
+    Ok(())
+}
+
+#[tauri::command]
+fn get_relay(state: State<AppState>) -> mail_relay::Relay {
+    state.config.lock().unwrap().relay.clone()
+}
+
+/// Send a caught mail on to real addresses through the server set up in Settings > Mail.
+#[tauri::command]
+async fn release_mail(state: State<'_, AppState>, store: State<'_, Arc<MailStore>>, id: String, to: String) -> Result<(), String> {
+    let relay = state.config.lock().unwrap().relay.clone();
+    if !relay.is_set_up() {
+        return Err("Set up an outgoing server in Settings > Mail to send mail on to a real inbox.".into());
+    }
+    let addresses = mail_relay::recipients(&to)?;
+    let detail = store.peek(&id)?;
+    let sender = if relay.from.is_empty() { mail_relay::bare_address(&detail.summary.from).to_string() } else { relay.from.clone() };
+    if sender.is_empty() {
+        return Err("This mail has no sender. Enter one under Sender in Settings > Mail.".into());
+    }
+    let password = state.key_of(mail_relay::PASSWORD_ACCOUNT);
+    mail_relay::send(&relay, password.as_deref(), detail.source.as_bytes(), &sender, &addresses).await?;
+    let mut config = state.config.lock().unwrap();
+    config.relay.last_to = addresses.join(", ");
+    config.save();
+    Ok(())
 }
 
 /// Open each link in a mail and say which work; one-time links only with `include_one_time`.
@@ -551,6 +596,9 @@ struct SettingsView {
     browser: browser::BrowserStatus,
     /// Where test suites read caught mail; empty until the hub listens.
     mail_api: String,
+    /// The server caught mail is sent on through, and whether its password is saved.
+    relay: mail_relay::Relay,
+    relay_password: bool,
 }
 
 #[tauri::command]
@@ -594,6 +642,8 @@ fn get_settings(
             0 => String::new(),
             port => format!("http://127.0.0.1:{port}/api/mails"),
         },
+        relay: state.config.lock().unwrap().relay.clone(),
+        relay_password: state.key_of(mail_relay::PASSWORD_ACCOUNT).is_some(),
     })
 }
 
@@ -1031,6 +1081,9 @@ fn main() {
             list_mails,
             get_mail,
             check_mail_links,
+            save_relay,
+            get_relay,
+            release_mail,
             delete_mail,
             clear_mails,
             mark_all_read,

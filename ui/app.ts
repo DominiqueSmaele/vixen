@@ -6,12 +6,13 @@ import type { LogLine } from './rust/LogLine.ts';
 import type { MailDetail } from './rust/MailDetail.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { MailSummary } from './rust/MailSummary.ts';
+import type { Relay } from './rust/Relay.ts';
 import type { ServiceView } from './rust/ServiceView.ts';
 import type { Status } from './rust/Status.ts';
 import type { Usage } from './rust/Usage.ts';
 import * as MailLogic from './mail-logic.ts';
 import * as SettingsLogic from './settings-logic.ts';
-import { renderSettingsMail } from './settings.ts';
+import { openSettingsSection, renderSettingsMail } from './settings.ts';
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -86,6 +87,7 @@ const escapeHtml = (value: string | number | boolean | null | undefined): string
 const icons: Record<string, string> = {
     mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>',
     paperclip: '<svg viewBox="0 0 24 24"><path d="m21 11-8.6 8.6a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/></svg>',
+    send: '<svg viewBox="0 0 24 24"><path d="M21 3 10 14"/><path d="m21 3-7 18-4-7-7-4z"/></svg>',
     trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
     eye: '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>',
     download: '<svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/></svg>',
@@ -527,6 +529,7 @@ function renderMailDetail() {
     container.innerHTML = `
         <div class="detail-header" data-tauri-drag-region>
             <div class="detail-actions">
+                <button class="icon-button" id="release-mail" title="Send to a real inbox">${icons.send}</button>
                 <button class="icon-button danger" id="delete-mail" title="Delete (⌫)">${icons.trash}</button>
             </div>
             <h2 class="detail-subject">${escapeHtml(mail.subject)}</h2>
@@ -653,6 +656,38 @@ async function selectMail(id: string): Promise<void> {
 
     renderMailList();
     renderMailDetail();
+}
+
+/** Send the open mail on to real addresses, through the server set up in Settings > Mail. */
+async function releaseSelectedMail(): Promise<void> {
+    const id = state.selectedId;
+    if (!id) return;
+    const relay = await call<Relay>('get_relay');
+    if (!relay.host) {
+        const setUp = await showDialog({
+            title: 'Set up a mail server first',
+            body: 'Vixen needs a mail server to send this mail through. Add one in Settings > Mail.',
+            actions: [
+                { label: 'Cancel', value: null },
+                { label: 'Open Settings', value: 'open' },
+            ],
+        });
+        if (setUp) openSettingsSection('mail');
+        return;
+    }
+    const result = await showDialog({
+        title: 'Send to a real inbox',
+        body: `Vixen sends this mail as it is through ${escapeHtml(relay.host)}. Separate several addresses with commas.`,
+        input: { value: relay.last_to, placeholder: 'you@example.com', spellcheck: false },
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Send', value: 'send' },
+        ],
+    });
+    const to = result?.value?.trim();
+    if (!to) return;
+    await call('release_mail', { id, to });
+    toast(`Sent to ${to}.`);
 }
 
 async function deleteSelectedMail() {
@@ -946,6 +981,7 @@ function bindEvents() {
         if (!target) return;
 
         if (target.id === 'delete-mail') void deleteSelectedMail();
+        if (target.id === 'release-mail') void releaseSelectedMail().catch(() => {});
         if (target.dataset.tab) {
             state.tab = target.dataset.tab;
             renderMailDetail();

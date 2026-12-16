@@ -5,6 +5,7 @@ import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
 import type { ModelChoice } from './rust/ModelChoice.ts';
 import type { Provider } from './rust/Provider.ts';
+import type { Relay } from './rust/Relay.ts';
 import type { Runtime } from './rust/Runtime.ts';
 import type { SearchService } from './rust/SearchService.ts';
 import type { Usage } from './rust/Usage.ts';
@@ -374,7 +375,26 @@ function choiceLabel(value: string, groups: ChoiceGroup[]): string | null {
     return null;
 }
 
+/** The usual port for each way of securing mail to a server. */
+const RELAY_PORTS: Record<string, number> = { starttls: 587, tls: 465, none: 25 };
+
+/** The port to show once `security` is picked: the usual one, unless the user typed their own. */
+function relayPort(security: string, current: number | null): number {
+    const usual = Object.values(RELAY_PORTS);
+    return current && !usual.includes(current) ? current : (RELAY_PORTS[security] ?? 587);
+}
+
+/** One sentence on where caught mail can be sent on to. */
+function relayHelp(relay: Relay, passwordSaved: boolean): string {
+    if (!relay.host) return 'Set up a mail server to send a caught mail on to a real inbox. Vixen only sends the mails you pick.';
+    const how = relay.security === 'none' ? 'without encryption' : `with ${relay.security === 'tls' ? 'TLS' : 'STARTTLS'}`;
+    const who = relay.username ? ` as ${relay.username}${passwordSaved ? '' : ', with no password saved'}` : '';
+    return `Sends through ${relay.host}:${relay.port} ${how}${who}.`;
+}
+
 export {
+    relayPort,
+    relayHelp,
     appearances,
     efforts,
     webSearchOptions,

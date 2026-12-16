@@ -297,3 +297,13 @@ test('a template shows as one short line of its prompt', () => {
     expect(logic.templatePreview('Upgrade the\n  dependencies.')).toBe('Upgrade the dependencies.');
     expect(logic.templatePreview('x'.repeat(200)).length).toBe(90);
 });
+
+test('the outgoing server picks the usual port unless one was typed and says how it sends', () => {
+    expect([logic.relayPort('tls', null), logic.relayPort('starttls', 465), logic.relayPort('tls', 2587)]).toStrictEqual([465, 587, 2587]);
+    const relay = { host: '', port: 0, security: '', username: '', from: '', last_to: '' };
+    expect(logic.relayHelp(relay, false)).toContain('Set up a mail server');
+    const gmail = { ...relay, host: 'smtp.gmail.com', port: 587, security: 'starttls', username: 'me@gmail.com' };
+    expect(logic.relayHelp(gmail, true)).toBe('Sends through smtp.gmail.com:587 with STARTTLS as me@gmail.com.');
+    expect(logic.relayHelp(gmail, false)).toBe('Sends through smtp.gmail.com:587 with STARTTLS as me@gmail.com, with no password saved.');
+    expect(logic.relayHelp({ ...gmail, security: 'none', username: '' }, false)).toBe('Sends through smtp.gmail.com:587 without encryption.');
+});

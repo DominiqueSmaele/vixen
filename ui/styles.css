@@ -815,6 +815,32 @@ h1 {
     max-width: 160px;
 }
 
+/* Settings > Mail: the server caught mail is sent on through. */
+.relay-form {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px 12px;
+}
+
+.relay-form label,
+.relay-security {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--muted);
+}
+
+.relay-form .input {
+    width: 100%;
+}
+
+.relay-actions {
+    grid-column: 1 / -1;
+    display: flex;
+    justify-content: flex-end;
+}
+
 /* The Links tab: each link, and how it fared when checked. */
 .links-view {
     padding: 16px 20px;

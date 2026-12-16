@@ -3695,12 +3695,14 @@ dependencies = [
  "jiff",
  "libc",
  "mail-parser",
+ "native-tls",
  "reqwest",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
+ "tokio-native-tls",
  "ts-rs",
 ]
 

@@ -17,6 +17,9 @@ mail-parser = "1.0"
 base64 = "0.22"
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json"] }
+# Already in the tree through reqwest: TLS for sending caught mail on to a real inbox.
+native-tls = "0.2"
+tokio-native-tls = "0.3"
 jiff = "1.1.1"
 # Types for the UI, written to ui/rust/ by the tests.
 ts-rs = { version = "12", features = ["serde-json-impl"] }

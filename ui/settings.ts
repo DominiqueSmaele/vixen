@@ -15,7 +15,7 @@ import type { SearchService } from './rust/SearchService.ts';
 import type { SettingsView } from './rust/SettingsView.ts';
 import type { Template } from './rust/Template.ts';
 import type { KindInfo } from './settings-logic.ts';
-import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, listen, relativeTime, renderSmtp, showDialog, stackEnvHtml, state, toast } from './app.ts';
+import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, listen, relativeTime, renderSmtp, setView, showDialog, stackEnvHtml, state, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
 
@@ -402,9 +402,75 @@ function mailSectionHtml(): string {
             `<div class="settings-row settings-row-stack">
                  <div class="settings-label">Your app's <code>.env</code></div>
                  ${stackEnvHtml('mail')}
-             </div>`,
+             </div>` +
+            relayRowHtml(),
         'settings-mail',
     );
+}
+
+/** The server a caught mail is sent on through, when the user asks. */
+function relayRowHtml(): string {
+    const view = settingsState.view;
+    if (!view) return '';
+    const relay = view.relay;
+    const security = relay.security || 'starttls';
+    const segment = (value: string, label: string) => `<button type="button" data-relay-security="${value}" class="${security === value ? 'active' : ''}">${label}</button>`;
+    return `
+        <div class="settings-row settings-row-stack">
+            <div class="settings-text">
+                <div class="settings-label">Send on to a real inbox</div>
+                <div class="settings-help" id="relay-help">${escapeHtml(Settings.relayHelp(relay, view.relay_password))}</div>
+            </div>
+            <form class="relay-form" id="relay-form">
+                <label>Server<input class="input" name="host" value="${escapeHtml(relay.host)}" placeholder="smtp.example.com" spellcheck="false" autocomplete="off"></label>
+                <label>Port<input class="input input-port" name="port" inputmode="numeric" value="${escapeHtml(relay.port || Settings.relayPort(security, null))}"></label>
+                <div class="relay-security"><span>Security</span><div class="segmented">${segment('starttls', 'STARTTLS')}${segment('tls', 'TLS')}${segment('none', 'None')}</div></div>
+                <input type="hidden" name="security" value="${escapeHtml(security)}">
+                <label>Username<input class="input" name="username" value="${escapeHtml(relay.username)}" spellcheck="false" autocomplete="off"></label>
+                <label>Password<input class="input" type="password" name="password" placeholder="${view.relay_password ? 'Saved in the Keychain' : ''}" autocomplete="off"></label>
+                <label>Sender<input class="input" name="from" value="${escapeHtml(relay.from)}" placeholder="The mail’s own" spellcheck="false" autocomplete="off"></label>
+                <div class="relay-actions"><button class="button" type="submit">Save</button></div>
+            </form>
+        </div>`;
+}
+
+function pickRelaySecurity(security: string): void {
+    const form = $<HTMLFormElement>('#relay-form');
+    if (!form) return;
+    const hidden = form.elements.namedItem('security');
+    const port = form.elements.namedItem('port');
+    if (hidden instanceof HTMLInputElement) hidden.value = security;
+    if (port instanceof HTMLInputElement) port.value = String(Settings.relayPort(security, Number(port.value) || null));
+    form.querySelectorAll<HTMLElement>('[data-relay-security]').forEach((button) => button.classList.toggle('active', button.dataset.relaySecurity === security));
+}
+
+async function saveRelay(form: HTMLFormElement): Promise<void> {
+    const field = (name: string) => {
+        const input = form.elements.namedItem(name);
+        return input instanceof HTMLInputElement ? input.value.trim() : '';
+    };
+    const view = loaded();
+    const relay = {
+        host: field('host'),
+        port: Number(field('port')) || 0,
+        security: field('security'),
+        username: field('username'),
+        from: field('from'),
+        last_to: view.relay.last_to,
+    };
+    // An empty password keeps the saved one, unless the server is cleared too.
+    const password = field('password') || (relay.host ? null : '');
+    await call('save_relay', { relay, password });
+    view.relay = relay;
+    if (password !== null) view.relay_password = password !== '';
+    const help = $('#relay-help');
+    if (help) help.textContent = Settings.relayHelp(relay, view.relay_password);
+    const input = form.elements.namedItem('password');
+    if (input instanceof HTMLInputElement) {
+        input.value = '';
+        input.placeholder = view.relay_password ? 'Saved in the Keychain' : '';
+    }
+    toast(relay.host ? 'Saved the outgoing server.' : 'Removed the outgoing server.');
 }
 
 function storageSectionHtml(view: SettingsView): string {
@@ -698,6 +764,12 @@ function renderSettings() {
 function renderSettingsMail() {
     const section = $('#settings-mail');
     if (section) section.outerHTML = mailSectionHtml();
+}
+
+/** Open Settings on one section, from another view. */
+function openSettingsSection(id: string): void {
+    setView('settings');
+    showSection(id);
 }
 
 function showSection(id: string): void {
@@ -998,6 +1070,7 @@ function bindSettingsEvents() {
             return;
         }
         if (data.reveal) void call('reveal_folder', { which: data.reveal });
+        if (data.relaySecurity) pickRelaySecurity(data.relaySecurity);
         if (data.action === 'preview-sound') void call('play_sound', { name: loaded().preferences.sound });
     });
 
@@ -1011,6 +1084,7 @@ function bindSettingsEvents() {
         };
         const key = field('key').trim();
         if (form.id === 'smtp-port-form') applySmtpPort().catch(() => {});
+        if (form.id === 'relay-form') saveRelay(form).catch(() => {});
         if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, field('key')).catch(() => {});
         if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
         if (form.dataset.linearKeyForm !== undefined && key) saveLinearKey(key).catch(() => {});
@@ -1118,4 +1192,4 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     ];
 });
 
-export { initSettings, renderSettingsMail };
+export { initSettings, openSettingsSection, renderSettingsMail };

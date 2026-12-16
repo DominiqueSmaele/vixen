@@ -26,6 +26,9 @@ pub struct Config {
     /// Prompts saved to start agents with.
     #[serde(default)]
     pub templates: Vec<Template>,
+    /// The server caught mail is sent on through, when the user asks.
+    #[serde(default)]
+    pub relay: crate::mail_relay::Relay,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -78,6 +81,7 @@ impl Config {
             preferences: Preferences::default(),
             providers: vec![Provider::claude_code()],
             templates: Vec::new(),
+            relay: crate::mail_relay::Relay::default(),
             path: PathBuf::new(),
         });
         config.path = path.to_path_buf();
@@ -304,6 +308,7 @@ mod tests {
         let config = Config::load(&path);
         assert_eq!(config.smtp_port, 2626);
         assert_eq!(config.preferences, Preferences::default());
+        assert!(!config.relay.is_set_up(), "no outgoing server until one is set up");
     }
 
     #[test]

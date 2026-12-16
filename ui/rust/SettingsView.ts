@@ -3,6 +3,7 @@ import type { BrowserStatus } from "./BrowserStatus.ts";
 import type { Kind } from "./Kind.ts";
 import type { Preferences } from "./Preferences.ts";
 import type { Provider } from "./Provider.ts";
+import type { Relay } from "./Relay.ts";
 import type { SearchService } from "./SearchService.ts";
 import type { SoundOption } from "./SoundOption.ts";
 import type { Template } from "./Template.ts";
@@ -23,4 +24,8 @@ browser: BrowserStatus,
 /**
  * Where test suites read caught mail; empty until the hub listens.
  */
-mail_api: string, };
+mail_api: string, 
+/**
+ * The server caught mail is sent on through, and whether its password is saved.
+ */
+relay: Relay, relay_password: boolean, };
