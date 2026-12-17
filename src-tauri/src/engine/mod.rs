@@ -276,9 +276,11 @@ impl Client {
 
             let response = match request.send().await {
                 Ok(response) => response,
-                Err(_) if failures < RETRIES => {
+                Err(error) if failures < RETRIES => {
                     failures += 1;
-                    tokio::time::sleep(backoff(failures, None)).await;
+                    let wait = backoff(failures, None);
+                    waiting(live, format!("Couldn't reach {}: {}.", endpoint.name, plain_error(&error)), wait);
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
                 Err(error) => return Err(Failure::Other(format!("Couldn't reach {}: {}", endpoint.name, plain_error(&error)))),
@@ -314,7 +316,9 @@ impl Client {
                     }
                     408 | 409 | 425 | 429 | 500..=599 if failures < RETRIES => {
                         failures += 1;
-                        tokio::time::sleep(backoff(failures, retry_after)).await;
+                        let wait = backoff(failures, retry_after);
+                        waiting(live, format!("{}: {}", endpoint.name, error_message(status, &text)), wait);
+                        tokio::time::sleep(wait).await;
                         continue;
                     }
                     401 | 403 => {
@@ -338,6 +342,8 @@ pub(crate) enum LiveText {
     More(String),
     /// Forget the text shown so far: the request is being made again.
     Restart,
+    /// The provider didn't answer and the request waits to be made again: why, and how long.
+    Waiting(String),
 }
 
 type Live = dyn Fn(LiveText) + Send + Sync;
@@ -586,6 +592,7 @@ impl Engine {
                 emit(match text {
                     LiveText::More(text) => Event::TextDelta(text),
                     LiveText::Restart => Event::TextRestart,
+                    LiveText::Waiting(text) => Event::Notice { text, is_error: false },
                 });
             });
         }
@@ -597,6 +604,7 @@ impl Engine {
                     *written = (String::new(), 0);
                     emit(Event::TextRestart);
                 }
+                LiveText::Waiting(text) => emit(Event::Notice { text, is_error: false }),
                 LiveText::More(text) => {
                     written.0.push_str(&text);
                     let showable = text_tools::showable(&written.0);
@@ -890,6 +898,14 @@ fn condense(history: &[Item]) -> String {
     }
     tail.reverse();
     format!("{first}[… earlier steps left out …]\n{}", tail.concat())
+}
+
+/// Say why the request waits and for how long: a busy provider can take minutes.
+fn waiting(live: Option<&Live>, why: String, wait: Duration) {
+    if let Some(live) = live {
+        let stop = if why.ends_with('.') { "" } else { "." };
+        live(LiveText::Waiting(format!("{why}{stop} Trying again in {}.", crate::hub::seconds(wait.as_secs()))));
+    }
 }
 
 fn backoff(failures: u32, retry_after: Option<u64>) -> Duration {

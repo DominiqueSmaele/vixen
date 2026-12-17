@@ -420,7 +420,7 @@ impl Extras for EngineTools {
 }
 
 /// A number of seconds, as a person would write it.
-fn seconds(count: u64) -> String {
+pub(crate) fn seconds(count: u64) -> String {
     if count == 1 { "1 second".into() } else { format!("{count} seconds") }
 }
 

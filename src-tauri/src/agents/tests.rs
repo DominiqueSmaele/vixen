@@ -764,6 +764,35 @@ async fn a_provider_error_ends_the_turn_with_its_reason() {
 }
 
 #[tokio::test]
+async fn a_busy_provider_is_tried_again_and_the_agent_says_why_it_waits() {
+    let busy = json!({ "error": { "message": "This model is currently experiencing high demand. Please try again later." } });
+    let api = MockApi::start(vec![(503, busy), (200, text_reply("Hello."))]).await;
+    let fixture = Fixture::new("engine-busy");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi", Some(on_test("m")), None).unwrap().agent.id;
+    let notices = || {
+        fixture
+            .manager
+            .transcript(&id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| if let Entry::Notice { text, is_error: false } = entry { Some(text) } else { None })
+            .collect::<Vec<_>>()
+    };
+    fixture.wait_until(|| notices().iter().any(|text| text.contains("Trying again"))).await;
+    let waiting = notices().into_iter().find(|text| text.contains("Trying again")).unwrap();
+    assert_eq!(waiting, "Test AI: The provider answered with an error (503): This model is currently experiencing high demand. Please try again later. Trying again in 4 seconds.");
+
+    for _ in 0..400 {
+        if entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Hello.") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the second try never answered: {:?}", fixture.manager.transcript(&id).unwrap());
+}
+
+#[tokio::test]
 async fn a_setting_the_model_refuses_is_dropped_and_the_request_retried() {
     let api = MockApi::start(vec![(400, json!({ "error": { "message": "reasoning_effort is not supported with this model" } })), (200, text_reply("Hello."))]).await;
     let fixture = Fixture::new("engine-retry");
