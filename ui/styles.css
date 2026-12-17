@@ -4668,6 +4668,49 @@ a.panel-row {
     text-decoration: underline;
 }
 
+/* A fork's way back to the task it came from: small, after its title. */
+.crumb-fork {
+    display: inline-flex;
+    flex-shrink: 1;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 220px;
+    margin-left: 4px;
+    padding: 0;
+    overflow: hidden;
+    border: 0;
+    background: none;
+    color: var(--faint);
+    font: inherit;
+    font-size: 11.5px;
+    white-space: nowrap;
+}
+
+.crumb-fork span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.crumb-fork svg {
+    flex-shrink: 0;
+    width: 12px;
+    height: 12px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+button.crumb-fork:hover {
+    color: var(--text);
+}
+
+button.crumb-fork:hover span {
+    text-decoration: underline;
+}
+
 .message-report {
     margin-top: 6px;
     padding: 10px 14px;

@@ -221,6 +221,7 @@ const agentIcons = {
     repeat: '<svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>',
     template: '<svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg>',
     undo: '<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
+    fork: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="12" cy="19" r="2"/><path d="M6 7v1a4 4 0 0 0 4 4h4a4 4 0 0 0 4-4V7M12 12v5"/></svg>',
     tokens: '<svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg>',
     globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3Z"/></svg>',
     database: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></svg>',
@@ -383,6 +384,7 @@ function renderAgentMain(): void {
                 <span class="crumb-separator">/</span>
                 ${parentCrumbHtml(agent)}
                 <span class="crumb-title" title="${escapeHtml(agent.title)}">${escapeHtml(agent.title)}</span>
+                ${forkedFromHtml(agent)}
             </div>
             <div class="toolbar">
                 <div class="segmented segmented-icons">
@@ -448,6 +450,16 @@ function parentCrumbHtml(agent: AgentView): string {
     return `<button class="crumb-link" data-agent="${escapeHtml(parent.id)}" title="Open ${escapeHtml(parent.title)}">${escapeHtml(parent.title)}</button><span class="crumb-separator">/</span>`;
 }
 
+/** A small link in a fork's header to the task it came from, or its name once that's gone. */
+function forkedFromHtml(agent: AgentView): string {
+    const source = Agents.forkSource(agent, agentState.agents);
+    if (!source) return '';
+    const label = `${agentIcons.fork}<span>Forked from “${escapeHtml(source.title)}”</span>`;
+    return source.id
+        ? `<button class="crumb-fork" data-open-agent="${escapeHtml(source.id)}" title="Open “${escapeHtml(source.title)}”">${label}</button>`
+        : `<span class="crumb-fork" title="“${escapeHtml(source.title)}” is gone">${label}</span>`;
+}
+
 function composerHtml(agent: AgentView): string {
     const placeholder = isBusy(agent) ? 'Add to this task. The agent reads it as soon as it can…' : 'Ask a follow-up…';
     return `
@@ -510,6 +522,7 @@ function sidePanelHtml(agent: AgentView): string {
             ${menuRowHtml('open-in', agentIcons.editor, 'Open in…', !ready)}
             <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
             <button class="panel-row" data-action="run-again" title="Start a new agent with this task's first message and choices, to change before it starts">${agentIcons.repeat}<span>Run again</span></button>
+            ${agent.role === 'reviewer' ? '' : `<button class="panel-row" data-action="fork" ${Agents.canFork(agent) ? '' : 'disabled'} title="Start a new task from this one's files and conversation as they are now. This task stays as it is.">${agentIcons.fork}<span>Fork</span></button>`}
             ${looking ? `<div class="panel-row static" title="The agent reads your project as it is. It gets its own worktree and branch the first time it changes something.">${agentIcons.branch}<span>No worktree yet</span></div>` : ''}
         </div>
         ${appSectionHtml(agent, ready)}
@@ -1399,7 +1412,8 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                         ${images.length ? `<div class="message-images">${images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>` : ''}
                         <div class="bubble">${escapeHtml(entry.text)}</div>
                     </div>
-                    ${Agents.canRestore(agent, index) ? `<button class="message-restore" data-restore="${index}" title="Put the files back to how they were before this message">${agentIcons.undo} Restore files</button>` : ''}
+                    ${Agents.canForkFrom(agent, index) ? `<button class="message-restore" data-fork-from="${index}" title="Start a new task from the files and conversation as they were before this message, with this message to change and send">${agentIcons.fork} Fork From Here</button>` : ''}
+                    ${Agents.canRestore(agent, index) ? `<button class="message-restore" data-restore="${index}" title="Put the files back to how they were before this message">${agentIcons.undo} Restore Files</button>` : ''}
                 </div>`;
         }
         case 'assistant':
@@ -2114,6 +2128,20 @@ async function saveTemplate(text: string): Promise<void> {
     toast('Template saved.');
 }
 
+/**
+ * Start a new task from this one: as it is now, or from before the user message at `entry`, with
+ * that message in its composer to change and send. This task stays as it is.
+ */
+async function forkAgent(agent: AgentView, entry: number | null): Promise<void> {
+    const created = await call<AgentView>('fork_agent', { id: agent.id, entry });
+    agentState.agents = Agents.upsertById(agentState.agents, created);
+    if (entry !== null) agentState.drafts[created.id] = Agents.forkDraft(agentState.transcripts[agent.id], entry);
+    await selectAgent(created.id);
+    const input = $<HTMLTextAreaElement>('#agent-input');
+    input?.focus();
+    input?.setSelectionRange(input.value.length, input.value.length);
+}
+
 /** Put the agent's files back to how they were before one of the user's messages. */
 async function restoreFiles(agent: AgentView, entry: number): Promise<void> {
     const result = await showDialog({
@@ -2229,6 +2257,9 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'run-again':
             if (agent) runAgain(agent);
+            break;
+        case 'fork':
+            if (agent) forkAgent(agent, null).catch(() => {});
             break;
         case 'composer-more':
             openComposerMore(document.querySelector('[data-action="composer-more"]'));
@@ -2447,6 +2478,7 @@ function bindAgentEvents(): void {
             return;
         }
         if (target.dataset.restore && agent) restoreFiles(agent, Number(target.dataset.restore)).catch(() => {});
+        if (target.dataset.forkFrom && agent) forkAgent(agent, Number(target.dataset.forkFrom)).catch(() => {});
         if (target.dataset.openIn && agent) void call('open_agent_in', { id: agent.id, target: target.dataset.openIn });
         if (target.dataset.action) handleAction(target.dataset.action, agent);
     });
@@ -2767,6 +2799,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
         { label: 'Copy Branch Name', run: () => copyText(agent.branch) },
         { label: 'Copy Worktree Path', disabled: !agent.base_commit, run: () => copyText(agent.worktree) },
         ContextMenu.SEPARATOR,
+        { label: 'Fork', hidden: agent.role === 'reviewer', disabled: !Agents.canFork(agent), run: () => forkAgent(agent, null).catch(() => {}) },
         { label: 'Stop', hidden: !busy, run: () => call('stop_agent', { id: agent.id }) },
         { label: 'Review Changes', hidden: agent.role === 'reviewer', disabled: !finish, run: () => reviewAgent(agent).catch(() => {}) },
         { label: 'Send Review to Agent', hidden: agent.role !== 'reviewer', disabled: !finish, run: () => call('send_review', { id: agent.id }).catch(() => {}) },
@@ -2817,9 +2850,12 @@ ContextMenu.register('.message-assistant[data-entry]', (block) => {
 
 ContextMenu.register('.message-user[data-entry]', (block) => {
     const entry = entryOf(block);
+    const agent = selectedAgent();
+    const index = Number(block.dataset.entry);
     if (entry?.kind !== 'user') return [];
     return [
         { label: 'Copy Message', run: () => copyText(entry.text) },
+        { label: 'Fork From Here', hidden: !Agents.canForkFrom(agent, index), run: () => agent && forkAgent(agent, index).catch(() => {}) },
         {
             label: 'Edit as New Message',
             hidden: !$<HTMLTextAreaElement>('#agent-input'),

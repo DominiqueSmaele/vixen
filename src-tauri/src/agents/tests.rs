@@ -26,8 +26,24 @@ case "$*" in *"--output-format json"*)
 esac
 echo "$@" >> "$FAKE_CLAUDE_LOG"
 echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset}" >> "$FAKE_CLAUDE_LOG"
-echo '{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-opus-5-5"}'
+# Like Claude Code, it keeps conversations by folder and resumes only those of its own folder;
+# a fork gets a session of its own.
+sid=sess-1
+case "$*" in *--fork-session*) sid=sess-fork ;; esac
+if [ -n "$CLAUDE_CONFIG_DIR" ]; then
+  sessions="$CLAUDE_CONFIG_DIR/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"
+  resumed=$(echo "$*" | sed -n 's/.*--resume \([^ ]*\).*/\1/p')
+  if [ -n "$resumed" ] && [ ! -f "$sessions/$resumed.jsonl" ]; then
+    echo "No conversation found with session ID: $resumed" >&2
+    exit 1
+  fi
+  mkdir -p "$sessions"
+  echo "{}" >> "$sessions/$sid.jsonl"
+fi
+echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"claude-opus-5-5"}'
+replies=0
 while IFS= read -r line; do
+  replies=$((replies + 1))
   printf '%s\n' "$line" >> "$FAKE_CLAUDE_LOG.stdin"
   case "$line" in
     *control_response*)
@@ -82,7 +98,7 @@ while IFS= read -r line; do
       ;;
     *please-write*)
       echo made > made.txt
-      echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Wrote made.txt"}]},"parent_tool_use_id":null}'
+      echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Wrote made.txt"}]},"parent_tool_use_id":null}'
       echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.02,"result":"done"}'
       ;;
     *please-use-vixen*)
@@ -111,7 +127,7 @@ while IFS= read -r line; do
       echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
       ;;
     *)
-      echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Got it"}]},"parent_tool_use_id":null}'
+      echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Got it"}]},"parent_tool_use_id":null}'
       echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
       ;;
   esac
@@ -181,6 +197,8 @@ impl Fixture {
             ("FAKE_CLAUDE_LOG".to_string(), test.root.join("claude.log").display().to_string()),
             // The terminal's shell: plain, so the tests don't run anyone's own shell setup.
             ("SHELL".to_string(), "/bin/sh".to_string()),
+            // Where the fake Claude Code keeps its conversations, as the real one does in ~/.claude.
+            ("CLAUDE_CONFIG_DIR".to_string(), test.root.join("claude-config").display().to_string()),
         ];
         let claude = test.root.join("fake-claude");
         AgentManager::new(host, test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env })
@@ -1838,6 +1856,9 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 pull_request_watch: pull_request::Watch::default(),
                 closes: None,
                 parent_id: None,
+                forked_from: None,
+                session_fork: None,
+                last_message: None,
                 role: Role::Solo,
                 reports: false,
                 unreported: false,
@@ -2280,6 +2301,36 @@ async fn carries_on_from_a_restored_checkpoint(runtime: Runtime) {
     let (entries, _) = real.turns(&id, 3).await;
     let reply = last_reply(&entries);
     assert!(reply.contains("a.txt") && !reply.contains("b.txt"), "it looked again rather than remember: {reply}");
+    real.manager.stop_all();
+}
+
+async fn forks_remember_what_was_said_before_them_and_keep_what_is_said_after_to_themselves(runtime: Runtime) {
+    let real = RealAgent::new("fork", runtime, AgentOptions::default());
+    let id = real.manager.create(&real.project.id, "Remember the code word PELICAN. Don't use any tools. Reply only with OK.").unwrap().agent.id;
+    real.turns(&id, 1).await;
+    real.manager.send(&id, "Remember a second code word: WALRUS. Don't use any tools. Reply only with OK.").unwrap();
+    let (entries, _) = real.turns(&id, 2).await;
+    let second = entries.iter().enumerate().filter(|(_, entry)| matches!(entry, Entry::User { .. })).nth(1).unwrap().0;
+    let list = "List every code word I asked you to remember in this conversation, in capitals. Don't use any tools. Reply with just the words.";
+
+    // From before the second message: the first code word only, and one of its own.
+    let early = real.manager.fork(&id, Some(second)).unwrap().agent.id;
+    real.turns(&early, 1).await;
+    real.manager.send(&early, &format!("Remember the code word OSPREY too. {list}")).unwrap();
+    let reply = last_reply(&real.turns(&early, 2).await.0);
+    assert!(reply.contains("PELICAN") && reply.contains("OSPREY") && !reply.contains("WALRUS"), "{reply}");
+
+    // From now: both.
+    let now = real.manager.fork(&id, None).unwrap().agent.id;
+    real.turns(&now, 2).await;
+    real.manager.send(&now, list).unwrap();
+    let reply = last_reply(&real.turns(&now, 3).await.0);
+    assert!(reply.contains("PELICAN") && reply.contains("WALRUS") && !reply.contains("OSPREY"), "{reply}");
+
+    // The source never heard what was said in its forks.
+    real.manager.send(&id, list).unwrap();
+    let reply = last_reply(&real.turns(&id, 3).await.0);
+    assert!(reply.contains("PELICAN") && reply.contains("WALRUS") && !reply.contains("OSPREY"), "{reply}");
     real.manager.stop_all();
 }
 
@@ -2809,6 +2860,7 @@ in_claude_code_and_over_the_api! {
     in_allow_all_asks_nothing_but_still_obeys_never_allow => real_claude_in_allow_all_asks_nothing_but_still_obeys_never_allow, real_api_in_allow_all_asks_nothing_but_still_obeys_never_allow;
     names_the_branch_after_the_follow_up_and_learns_its_port_at_once => real_claude_names_the_branch_after_the_follow_up_and_learns_its_port_at_once, real_api_names_the_branch_after_the_follow_up_and_learns_its_port_at_once;
     carries_on_from_a_restored_checkpoint => real_claude_carries_on_from_a_restored_checkpoint, real_api_carries_on_from_a_restored_checkpoint;
+    forks_remember_what_was_said_before_them_and_keep_what_is_said_after_to_themselves => real_claude_forks_remember_what_was_said_before_them_and_keep_what_is_said_after_to_themselves, real_api_forks_remember_what_was_said_before_them_and_keep_what_is_said_after_to_themselves;
     stops_at_its_spending_limit_until_allowed_more => real_claude_stops_at_its_spending_limit_until_allowed_more, real_api_stops_at_its_spending_limit_until_allowed_more;
     starts_a_queued_task_once_the_one_before_is_merged => real_claude_starts_a_queued_task_once_the_one_before_is_merged, real_api_starts_a_queued_task_once_the_one_before_is_merged;
     leads_a_worker_and_merges_its_work => real_claude_leads_a_worker_and_merges_its_work, real_api_leads_a_worker_and_merges_its_work;
@@ -3840,4 +3892,155 @@ async fn an_engine_agent_kept_planning_hears_what_to_change_and_hands_over_a_new
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     assert_eq!(view.agent.permission_mode, None, "the Settings page's Auto");
     assert!(api.request(2).to_string().contains("approved your plan"), "{}", api.request(2));
+}
+
+/// Where the user's messages are in an agent's conversation.
+fn user_entries(fixture: &Fixture, id: &str) -> Vec<usize> {
+    fixture.manager.transcript(id).unwrap().iter().enumerate().filter(|(_, entry)| matches!(entry, Entry::User { .. })).map(|(index, _)| index).collect()
+}
+
+#[tokio::test]
+async fn forking_a_task_now_copies_its_files_uncommitted_ones_too_and_continues_its_conversation_as_a_new_one() {
+    let fixture = Fixture::new("fork-now");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "please-write a file").unwrap();
+    let source = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    std::fs::write(source.worktree.join("committed.txt"), "kept\n").unwrap();
+    git::commit_all(&source.worktree, "Commit one").unwrap();
+    std::fs::write(source.worktree.join("readme.md"), "changed, not committed\n").unwrap();
+    std::fs::write(source.worktree.join("notes.txt"), "new, not committed\n").unwrap();
+    let source_entries = fixture.manager.transcript(&id).unwrap();
+
+    let created = fixture.manager.fork(&id, None).unwrap().agent;
+    assert_eq!(created.title, "Look around (fork)");
+    assert_eq!(created.forked_from, Some(ForkedFrom { agent_id: id.clone(), title: "Look around".into(), entry: None }));
+    let fork = fixture.wait_for(&created.id, AgentStatus::Idle).await.agent;
+
+    assert_eq!(fork.branch, "vixen/look-around-fork");
+    assert_eq!(git::run(&fork.worktree, &["rev-parse", "HEAD"]).unwrap(), git::run(&source.worktree, &["rev-parse", "HEAD"]).unwrap(), "on the source's commits");
+    assert_eq!(std::fs::read_to_string(fork.worktree.join("readme.md")).unwrap(), "changed, not committed\n");
+    let status = git::run(&fork.worktree, &["status", "--porcelain"]).unwrap();
+    assert!(status.contains(" M readme.md") && status.contains("?? notes.txt"), "uncommitted, as in the source: {status}");
+    assert!(fork.worktree.join("made.txt").exists() && fork.worktree.join("committed.txt").exists());
+    assert_eq!(fork.base_commit, source.base_commit, "its changes count from where the source's do");
+    assert!(fork.env.port.is_some() && fork.env.port != source.env.port, "an app of its own");
+    assert!(std::fs::read_to_string(fork.worktree.join(".env")).unwrap().contains(&format!("{}", fork.env.port.unwrap())));
+
+    let entries = fixture.manager.transcript(&fork.id).unwrap();
+    assert_eq!(entries[..source_entries.len()], source_entries[..], "the conversation so far");
+    assert!(entry_texts(&entries[source_entries.len()..]).contains("Forked from “Look around”"), "{entries:?}");
+    assert_eq!(fork.checkpoints.len(), source.checkpoints.len(), "its messages can be restored and forked from too");
+
+    fixture.manager.send(&fork.id, "Carry on").unwrap();
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--resume sess-1 --fork-session") && !start.contains("--resume-session-at"), "{start}");
+    assert_eq!(fork.session_id.as_deref(), Some("sess-fork"), "a conversation of its own from then on");
+    // Started again later, it resumes its own conversation.
+    fixture.manager.set_effort(&fork.id, Some("low".into())).unwrap();
+    fixture.manager.send(&fork.id, "And more").unwrap();
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--resume sess-fork") && !start.contains("--fork-session"), "{start}");
+
+    let after = fixture.agent(&id).agent;
+    assert_eq!(fixture.manager.transcript(&id).unwrap(), source_entries, "the source is left as it was");
+    assert_eq!((after.session_id, after.checkpoints), (source.session_id, source.checkpoints));
+    assert_eq!(git::run(&source.worktree, &["status", "--porcelain"]).unwrap(), status, "and so are its files");
+}
+
+#[tokio::test]
+async fn forking_from_a_message_starts_from_the_files_before_it_with_the_conversation_cut_there() {
+    let fixture = Fixture::new("fork-message");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "please-write a file").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "Tidy up").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let users = user_entries(&fixture, &id);
+
+    let fork = fixture.manager.fork(&id, Some(users[1])).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert!(!fork.worktree.join("made.txt").exists(), "the files from before “please-write a file”");
+    assert!(fixture.agent(&id).agent.worktree.join("made.txt").exists(), "the source keeps its own");
+    let entries = fixture.manager.transcript(&fork.id).unwrap();
+    assert_eq!(entries[..users[1]], fixture.manager.transcript(&id).unwrap()[..users[1]]);
+    assert!(!entry_texts(&entries).contains("please-write") || entry_texts(&entries).contains("before your message “please-write a file”"), "{entries:?}");
+    assert_eq!(user_entries(&fixture, &fork.id), vec![0], "the message itself is the user's to send again");
+    assert_eq!(fork.checkpoints.iter().map(|checkpoint| checkpoint.entry).collect::<Vec<_>>(), vec![0]);
+
+    fixture.manager.send(&fork.id, "please-write it differently").unwrap();
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--resume sess-1 --fork-session --resume-session-at sess-1-reply-1"), "cut after the reply to the first message: {start}");
+}
+
+#[tokio::test]
+async fn a_working_task_can_be_forked_from_one_of_its_messages_but_not_from_now() {
+    let fixture = Fixture::new("fork-busy");
+    let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    let error = fixture.manager.fork(&id, None).unwrap_err();
+    assert!(error.contains("still working") && error.contains("Fork From Here"), "{error}");
+
+    let fork = fixture.manager.fork(&id, Some(0)).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert_eq!(fork.session_id, None, "nothing was said before the first message");
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::NeedsYou, "the source carries on");
+    assert!(fixture.manager.fork(&id, Some(5)).unwrap_err().contains("no snapshot"));
+
+    let reviewer = fixture.manager.review(&fork.id).unwrap().agent.id;
+    assert!(fixture.manager.fork(&reviewer, None).unwrap_err().contains("Fork the task it reviews"));
+}
+
+#[tokio::test]
+async fn forking_an_engine_task_copies_its_history_up_to_the_message() {
+    let api = MockApi::start(vec![(200, text_reply("One done.")), (200, text_reply("Two done.")), (200, text_reply("Forked and done."))]).await;
+    let fixture = Fixture::new("fork-engine");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "First task", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "Second message").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let history = std::fs::read_to_string(fixture.test.root.join("data/agents").join(format!("{id}.engine.json"))).unwrap();
+
+    let fork = fixture.manager.fork(&id, Some(user_entries(&fixture, &id)[1])).unwrap().agent;
+    assert_eq!(fork.choice, Some(on_test("m")), "on the source's model");
+    assert_eq!(fixture.agent(&fork.id).runtime, Some(Runtime::Engine));
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+    fixture.manager.send(&fork.id, "Another way").unwrap();
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+
+    let sent = api.request(2)["messages"].to_string();
+    assert!(sent.contains("First task") && sent.contains("One done.") && sent.contains("Another way"), "{sent}");
+    assert!(!sent.contains("Second message") && !sent.contains("Two done."), "cut before the second message: {sent}");
+    assert_eq!(std::fs::read_to_string(fixture.test.root.join("data/agents").join(format!("{id}.engine.json"))).unwrap(), history, "the source's history is left as it was");
+}
+
+#[tokio::test]
+async fn a_fork_whose_claude_code_conversation_is_gone_gets_a_summary_of_it_with_its_first_message() {
+    let fixture = Fixture::new("fork-summary");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    std::fs::remove_dir_all(fixture.test.root.join("claude-config")).unwrap();
+
+    let fork = fixture.manager.fork(&id, None).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert!(entry_texts(&fixture.manager.transcript(&fork.id).unwrap()).contains("gets a summary of the conversation"));
+    fixture.manager.send(&fork.id, "Carry on").unwrap();
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+    assert!(!last_start(&fixture.log()).contains("--resume"), "a conversation of its own");
+    let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    let summary = sent.rfind("This task is a fork of the task “Look around”").expect(&sent);
+    assert!(summary < sent.rfind("Carry on").unwrap() && sent[summary..].contains("The user: Look around") && sent[summary..].contains("You: Got it"), "{sent}");
+}
+
+#[test]
+fn an_agent_saved_before_forks_loads_with_no_fork_and_its_checkpoints() {
+    let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":"s","status":"idle","error":null,"cost_usd":0.0,"unseen":false,"checkpoints":[{"entry":0,"commit":"c0"}],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[{"kind":"user","text":"Hi"}]}}"#;
+    let saved: Saved = serde_json::from_str(saved).unwrap();
+    assert_eq!((saved.agent.forked_from, saved.agent.session_fork, saved.agent.last_message), (None, None, None));
+    assert_eq!(saved.agent.checkpoints, vec![Checkpoint { entry: 0, commit: "c0".into(), after: None }]);
 }

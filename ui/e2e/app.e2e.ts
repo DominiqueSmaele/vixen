@@ -598,6 +598,67 @@ test('very long project and branch names are shortened without pushing anything 
     expect(cardHeight, 'the task card keeps to its usual few lines').toBeLessThan(110);
 });
 
+test('Fork starts a new task beside its source, and Fork From Here puts the message back in the composer', async () => {
+    const source = agent({
+        id: 'cart',
+        project_id: 'shop',
+        title: 'Build the cart',
+        branch: 'vixen/build-the-cart',
+        base_commit: 'abc123',
+        checkpoints: [
+            { entry: 0, commit: 'c0' },
+            { entry: 3, commit: 'c3' },
+        ],
+        updated_at: '2026-12-15T09:00:00+01:00',
+    });
+    const newer = agent({ id: 'footer', project_id: 'shop', title: 'Fix the footer', branch: 'vixen/fix-the-footer', updated_at: '2026-12-15T10:00:00+01:00' });
+    const ended: Entry = { kind: 'turn_ended', is_error: false, cost_usd: 0.1, tokens: { input: 1, cache_read: 0, cache_write: 0, output: 1 }, duration_ms: 1000 };
+    const conversation: Entry[] = [
+        { kind: 'user', text: 'Build the cart.' },
+        { kind: 'assistant', text: 'Built the cart.' },
+        ended,
+        { kind: 'user', text: 'Now add coupons.' },
+        { kind: 'assistant', text: 'Added coupons.' },
+        ended,
+    ];
+    const page = await open({ agents: [source, newer], transcripts: { cart: conversation, footer: [{ kind: 'user', text: 'Fix the footer.' }] } });
+    await openTask(page, 'cart');
+    const cards = () => page.eval<string[]>(`[...document.querySelectorAll('#task-pane .task-card[data-agent]')].map((card) => card.dataset.agent)`);
+
+    // From the task list's menu: the task as it is now.
+    await page.eval(`(() => {
+        const card = document.querySelector('.task-card[data-agent="cart"]');
+        const box = card.getBoundingClientRect();
+        card.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: box.x + 10, clientY: box.y + 10 }));
+    })()`);
+    await page.clickText('.context-item', 'Fork');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText === 'Build the cart (fork)'`, 'the fork to open');
+    expect((await page.calls('fork_agent'))[0]).toEqual({ id: 'cart', entry: null });
+    expect(await page.text('.crumb-fork')).toContain('Forked from “Build the cart”');
+    expect(await page.text('#agent-main')).toContain('Added coupons.');
+    const order = await cards();
+    expect(order.indexOf('fork-2'), `right after its source: ${order.join(', ')}`).toBe(order.indexOf('cart') + 1);
+
+    // Its header leads back; the side panel forks too.
+    await page.click('.crumb-fork');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText === 'Build the cart'`, 'the source to open');
+    await page.click('.side-panel [data-action="fork"]');
+    await page.waitFor(`window.vixenFake.callsOf('fork_agent').length === 2`, 'a second fork');
+    await page.click('.crumb-fork');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText === 'Build the cart'`, 'the source to open again');
+
+    // From before a message: the conversation up to it, and the message to change and send.
+    await page.hover('.message-user[data-entry="3"]');
+    await page.click('[data-fork-from="3"]');
+    await page.waitFor(`document.querySelector('#agent-input')?.value === 'Now add coupons.'`, 'the message in the composer');
+    expect((await page.calls('fork_agent'))[2]).toEqual({ id: 'cart', entry: 3 });
+    const main = await page.text('#agent-main');
+    expect(main).toContain('Built the cart.');
+    expect(main).not.toContain('Added coupons.');
+    expect(await page.eval<boolean>(`document.activeElement?.id === 'agent-input'`), 'ready to send').toBe(true);
+    expect(await page.clipped('#agent-main')).toEqual([]);
+});
+
 test('a task waiting on a permission question says so and takes the answer', async () => {
     const asking = agent({
         id: 'asking',

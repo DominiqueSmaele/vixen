@@ -1,0 +1,438 @@
+//! Forks: a new task that starts from another task's files and conversation, as they are now
+//! or as they were before one of the user's messages, so the user can try another direction
+//! without losing the first. The task it came from is left as it is.
+//!
+//! Each runtime carries its conversation over in its own way (`carry_over`): Claude Code copies
+//! its session, cut at a message; the engine copies its saved history. A runtime that can't,
+//! or a conversation Vixen can't cut where asked, gets a summary of it instead: the fork's
+//! first message starts with it.
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::checkpoint::excerpt;
+use super::{Agent, AgentManager, AgentStatus, AgentView, Entry, Role, Runtime, Saved, Transcript, git, new_id};
+use crate::clock::Stamp;
+use crate::engine::{self, Item};
+
+/// How much of each message a summary of the conversation quotes.
+const HANDOFF_MESSAGE_CHARS: usize = 1_500;
+/// How long a summary of the conversation gets: the latest messages are kept when it's longer.
+const HANDOFF_CHARS: usize = 12_000;
+/// The tools that change files, whose paths a summary of the conversation lists.
+const FILE_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
+/// The longest folder name Claude Code keeps conversations under as plainly as Vixen names it.
+const SESSION_FOLDER_CHARS: usize = 200;
+
+/// Where a fork came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+pub struct ForkedFrom {
+    /// The task it was forked from.
+    pub agent_id: String,
+    /// That task's title then, to name it by once it's gone.
+    pub title: String,
+    /// The user message of that task it was forked before; None for the task as it was then.
+    pub entry: Option<usize>,
+}
+
+/// A fork's Claude Code conversation, waiting to be copied the first time Claude Code starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFork {
+    /// Claude Code's id for the message the copy ends with; None copies all of it.
+    pub after: Option<String>,
+}
+
+/// Where a fork's worktree starts.
+pub(super) struct Start {
+    /// The snapshot of the source's files: the fork's branch starts on the commit it was taken
+    /// on, with its files changed as they were, uncommitted.
+    pub snapshot: String,
+    /// What the source's changes are measured from, so the fork's are too.
+    pub base_commit: String,
+}
+
+/// How a fork's conversation carries on from its source's.
+#[derive(Debug, PartialEq)]
+enum CarryOver {
+    /// Nothing was said before the fork: it starts a conversation of its own.
+    Fresh,
+    /// Claude Code resumes the session as a new one, cut after the message `after`.
+    ClaudeCode { session: String, after: Option<String> },
+    /// The engine's saved history, up to the fork.
+    Engine(Vec<Item>),
+    /// A summary of the conversation, for the fork's first message.
+    Handoff(String),
+}
+
+impl AgentManager {
+    /// Start a new task from task `id`: from its files and conversation as they are now, or,
+    /// with `entry`, as they were before that user message. It is set up in the background and
+    /// then waits for the user's next message.
+    pub fn fork(self: &Arc<Self>, id: &str, entry: Option<usize>) -> Result<AgentView, String> {
+        let (source, entries) = self.with_agent(id, |saved| (saved.agent.clone(), saved.transcript.entries.clone()))?;
+        let title = &source.title;
+        match source.status {
+            AgentStatus::Queued => return Err(format!("“{title}” hasn't started yet, so there's nothing to fork. Start it, or run it again instead.")),
+            AgentStatus::Preparing => return Err(format!("“{title}” is still being set up. Fork it once it's ready.")),
+            _ if source.role == Role::Reviewer => return Err("A review changes nothing, so there's nothing to fork. Fork the task it reviews instead.".into()),
+            _ => {}
+        }
+        let project = self.project(&source.project_id)?;
+        let (snapshot, cut) = if let Some(entry) = entry {
+            let checkpoint = source.checkpoints.iter().find(|checkpoint| checkpoint.entry == entry);
+            let checkpoint = checkpoint.ok_or("Vixen has no snapshot of the files from before that message, so the task can't be forked from there.")?;
+            (Some(checkpoint.commit.clone()), entry)
+        } else {
+            if matches!(source.status, AgentStatus::Working | AgentStatus::NeedsYou) {
+                return Err(format!("“{title}” is still working. Wait for its turn to end, or stop it, then fork it. Fork From Here on one of your messages works while it runs."));
+            }
+            // A task that only looked has changed nothing: the fork starts where it would have.
+            let snapshot = if source.looking || source.base_commit.is_empty() { None } else { Some(git::checkpoint(&source.worktree, id)?) };
+            (snapshot, entries.len())
+        };
+        let carry = self.carry_over(&source, &entries, cut);
+
+        let fork_title = format!("{title} (fork)");
+        let (branch, worktree) = self.free_branch(&project, &git::slugify(&fork_title), None);
+        let fork_id = new_id();
+        let now = Stamp::now();
+        let start = snapshot.map(|snapshot| Start { snapshot, base_commit: source.base_commit.clone() });
+        let (session_id, session_fork, last_message, note, history) = match carry {
+            CarryOver::Fresh => (None, None, None, None, None),
+            CarryOver::ClaudeCode { session, after } => {
+                let last = after.clone().or_else(|| source.last_message.clone());
+                (Some(session), Some(SessionFork { after }), last, None, None)
+            }
+            CarryOver::Engine(items) => (None, None, None, None, Some(items)),
+            CarryOver::Handoff(summary) => (None, None, None, Some(summary), None),
+        };
+
+        let mut transcript = Transcript::default();
+        for entry in &entries[..cut] {
+            transcript.push(self.adopt_images(entry.clone(), &source.id, &fork_id));
+        }
+        transcript.expire_permissions();
+        let since = match entry.and_then(|entry| entries.get(entry)) {
+            Some(Entry::User { text, .. }) => format!(" before your message “{}”", excerpt(text)),
+            _ => String::new(),
+        };
+        let told = if note.is_some() { " The agent gets a summary of that conversation with your next message." } else { "" };
+        transcript.push(Entry::Notice { text: format!("Forked from “{title}”{since}. The original task stays as it was.{told}"), is_error: false });
+
+        let agent = Agent {
+            id: fork_id.clone(),
+            forked_from: Some(ForkedFrom { agent_id: source.id.clone(), title: title.clone(), entry }),
+            session_fork,
+            last_message,
+            reports: false,
+            unreported: false,
+            after: None,
+            title: fork_title,
+            branch,
+            worktree,
+            base_commit: String::new(),
+            session_id,
+            status: AgentStatus::Preparing,
+            error: None,
+            cost_usd: 0.0,
+            tokens: super::Tokens::default(),
+            unseen: false,
+            pull_request: None,
+            env: super::AgentEnv::default(),
+            changed_files: Vec::new(),
+            behind: 0,
+            base_files: Vec::new(),
+            checkpoints: source.checkpoints.iter().filter(|checkpoint| checkpoint.entry < cut).cloned().collect(),
+            note,
+            interrupted: false,
+            looking: false,
+            budget_usd: self.options.lock().unwrap().budget_usd,
+            pull_request_watch: super::pull_request::Watch::default(),
+            created_at: now,
+            updated_at: now,
+            ..source.clone()
+        };
+        // Its snapshots are its own too, kept from git's clean-up when the source's go.
+        for checkpoint in &agent.checkpoints {
+            let _ = git::run(&project.path, &["update-ref", &format!("refs/vixen/checkpoints/{fork_id}/{}", checkpoint.commit), &checkpoint.commit]);
+        }
+        if let Some(items) = history {
+            let items: Vec<Item> = items.into_iter().map(|item| self.adopt_item_images(item, &source.id, &fork_id)).collect();
+            let json = serde_json::to_string(&items).map_err(|e| format!("Vixen couldn't copy the conversation: {e}"))?;
+            super::write_atomically(&self.history_file(&fork_id), &json);
+        }
+
+        let saved = Saved { agent, transcript };
+        self.persist(&saved);
+        let created = self.view(&saved, false);
+        self.agents.lock().unwrap().insert(fork_id.clone(), saved);
+        self.host.emit("agent-changed", json!(created));
+
+        let manager = self.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = manager.prepare_from(&fork_id, &project, start).await {
+                manager.fail(&fork_id, error);
+                return;
+            }
+            manager.copy_claude_session(&fork_id);
+            if manager.update(&fork_id, |saved| saved.agent.status = AgentStatus::Idle).is_ok() {
+                manager.emit_agent(&fork_id);
+                manager.refresh_standing(&fork_id);
+                manager.start_queued();
+            }
+        });
+        Ok(created)
+    }
+
+    /// How the conversation of `source` carries over to a fork made before the entry `cut`
+    /// (its whole conversation when that's past the end).
+    fn carry_over(&self, source: &Agent, entries: &[Entry], cut: usize) -> CarryOver {
+        let before = &entries[..cut.min(entries.len())];
+        if !before.iter().any(|entry| matches!(entry, Entry::User { .. })) {
+            return CarryOver::Fresh;
+        }
+        let summary = || CarryOver::Handoff(handoff(&source.title, before));
+        match self.runtime(source) {
+            Some(Runtime::ClaudeCode) => {
+                let Some(session) = source.session_id.clone() else { return summary() };
+                // A fork Claude Code hasn't started yet is still its source's conversation, cut.
+                let pending = source.session_fork.as_ref().and_then(|fork| fork.after.clone());
+                match entries.get(cut) {
+                    None => CarryOver::ClaudeCode { session, after: pending },
+                    Some(_) => match source.checkpoints.iter().find(|checkpoint| checkpoint.entry == cut).and_then(|checkpoint| checkpoint.after.clone()) {
+                        Some(after) => CarryOver::ClaudeCode { session, after: Some(after) },
+                        None => summary(),
+                    },
+                }
+            }
+            Some(Runtime::Engine) => {
+                let items: Vec<Item> = std::fs::read_to_string(self.history_file(&source.id)).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+                let next = match entries.get(cut) {
+                    Some(Entry::User { text, .. }) => Some(text.as_str()),
+                    _ => None,
+                };
+                engine_history(items, before, next).map_or_else(summary, CarryOver::Engine)
+            }
+            // A conversation that never got a reply, and any runtime that can't copy its own.
+            _ => summary(),
+        }
+    }
+
+    /// A copied entry's images, copied too, so they stay when the source is discarded.
+    fn adopt_images(&self, entry: Entry, from: &str, to: &str) -> Entry {
+        match entry {
+            Entry::User { text, images } => Entry::User { text, images: images.iter().map(|path| self.adopt_image(path, from, to)).collect() },
+            Entry::Tool { id, name, summary, input, output, is_error, image } => {
+                Entry::Tool { id, name, summary, input, output, is_error, image: image.map(|path| self.adopt_image(&path, from, to)) }
+            }
+            other => other,
+        }
+    }
+
+    fn adopt_item_images(&self, item: Item, from: &str, to: &str) -> Item {
+        match item {
+            Item::Image { attachment } => Item::Image { attachment: engine::Attachment { path: self.adopt_image(&attachment.path, from, to), ..attachment } },
+            other => other,
+        }
+    }
+
+    /// The image at `path`, copied from agent `from`'s attachments to `to`'s. Anything else,
+    /// or an image that can't be copied, stays where it is.
+    fn adopt_image(&self, path: &Path, from: &str, to: &str) -> PathBuf {
+        let attachments = self.data_dir.join("attachments");
+        let Ok(name) = path.strip_prefix(attachments.join(from)) else { return path.to_path_buf() };
+        let target = attachments.join(to).join(name);
+        let copied = std::fs::create_dir_all(target.parent().unwrap_or(&attachments)).and_then(|()| std::fs::copy(path, &target));
+        if copied.is_ok() { target } else { path.to_path_buf() }
+    }
+
+    /// Put the source's Claude Code conversation where Claude Code looks for it from the fork's
+    /// worktree: it keeps conversations by folder. Without it, the fork gets a summary instead.
+    fn copy_claude_session(&self, id: &str) {
+        let Ok((Some(session), true, worktree)) = self.with_agent(id, |saved| (saved.agent.session_id.clone(), saved.agent.session_fork.is_some(), saved.agent.worktree.clone()))
+        else {
+            return;
+        };
+        let env = self.launch.wait().env.clone();
+        if let Err(problem) = copy_session(&env, &session, &worktree) {
+            let notice = self.update(id, |saved| {
+                saved.agent.session_id = None;
+                saved.agent.session_fork = None;
+                saved.agent.last_message = None;
+                saved.agent.note = Some(handoff(saved.agent.forked_from.as_ref().map_or(&saved.agent.title, |from| &from.title), &saved.transcript.entries));
+                saved.transcript.push(Entry::Notice { text: format!("{problem} The agent gets a summary of the conversation with your next message instead."), is_error: false })
+            });
+            if let Ok(index) = notice {
+                self.emit_entry(id, index);
+            }
+        }
+    }
+}
+
+/// Copy Claude Code's conversation `session` to the folder Claude Code keeps the conversations
+/// it has in `worktree` in.
+fn copy_session(env: &[(String, String)], session: &str, worktree: &Path) -> Result<(), String> {
+    let lost = "Vixen couldn't find the Claude Code conversation to copy.";
+    let projects = claude_projects(env).ok_or(lost)?;
+    let worktree = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    let target = session_folder(&projects, &worktree).ok_or("The worktree's path is too long for Vixen to copy the Claude Code conversation into.")?;
+    let file = format!("{session}.jsonl");
+    if target.join(&file).is_file() {
+        return Ok(());
+    }
+    let found = std::fs::read_dir(&projects).into_iter().flatten().flatten().map(|folder| folder.path().join(&file)).find(|path| path.is_file()).ok_or(lost)?;
+    std::fs::create_dir_all(&target).and_then(|()| std::fs::copy(&found, target.join(&file))).map_err(|e| format!("Vixen couldn't copy the Claude Code conversation: {e}."))?;
+    Ok(())
+}
+
+/// Where Claude Code keeps its conversations, one folder per working folder.
+fn claude_projects(env: &[(String, String)]) -> Option<PathBuf> {
+    let get = |key: &str| env.iter().find(|(name, _)| name == key).map(|(_, value)| value.clone()).filter(|value| !value.is_empty());
+    let config = get("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| get("HOME").or_else(|| std::env::var("HOME").ok()).map(|home| PathBuf::from(home).join(".claude")))?;
+    Some(config.join("projects"))
+}
+
+/// The folder Claude Code keeps the conversations it has in `folder` in: the folder's path with
+/// every character but letters and digits made a dash. None for a path too long to name so.
+fn session_folder(projects: &Path, folder: &Path) -> Option<PathBuf> {
+    let name: String = folder.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    (name.chars().count() <= SESSION_FOLDER_CHARS).then(|| projects.join(name))
+}
+
+/// The engine's history up to the user message `next`, which follows the transcript's entries
+/// `before`; all of it without one. None when Vixen can't tell where that message is, as once
+/// the conversation was summarized to fit the model.
+fn engine_history(items: Vec<Item>, before: &[Entry], next: Option<&str>) -> Option<Vec<Item>> {
+    let Some(next) = next else { return Some(items) };
+    let asked = before.iter().filter(|entry| matches!(entry, Entry::User { .. })).count();
+    let at = items.iter().enumerate().filter(|(_, item)| matches!(item, Item::User { .. })).nth(asked).map(|(at, _)| at)?;
+    // What the model got may start with a note from Vixen; the user's words end it.
+    let Item::User { text } = &items[at] else { return None };
+    if !text.trim_end().ends_with(next.trim()) {
+        return None;
+    }
+    // The message's images come just before it.
+    let start = items[..at].iter().rposition(|item| !matches!(item, Item::Image { .. })).map_or(0, |last| last + 1);
+    let mut items = items;
+    items.truncate(start);
+    Some(items)
+}
+
+/// A summary of a conversation for an agent that can't have the conversation itself: what the
+/// user asked, what the agent answered and which files it changed, latest last.
+fn handoff(title: &str, entries: &[Entry]) -> String {
+    let quote = |text: &str| {
+        let text = text.trim();
+        if text.chars().count() > HANDOFF_MESSAGE_CHARS { format!("{}…", text.chars().take(HANDOFF_MESSAGE_CHARS).collect::<String>()) } else { text.to_string() }
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let flush = |lines: &mut Vec<String>, files: &mut Vec<String>| {
+        if !files.is_empty() {
+            lines.push(format!("(You changed {}.)", files.join(", ")));
+            files.clear();
+        }
+    };
+    for entry in entries {
+        match entry {
+            Entry::User { text, .. } => {
+                flush(&mut lines, &mut files);
+                lines.push(format!("The user: {}", quote(text)));
+            }
+            Entry::Assistant { text, .. } if !text.trim().is_empty() => lines.push(format!("You: {}", quote(text))),
+            Entry::Tool { name, summary, is_error: false, .. } if FILE_TOOLS.contains(&name.as_str()) && !files.contains(summary) => files.push(summary.clone()),
+            _ => {}
+        }
+    }
+    flush(&mut lines, &mut files);
+    // The latest part, when it's long.
+    let mut kept = Vec::new();
+    let mut length = 0;
+    for line in lines.iter().rev() {
+        length += line.chars().count();
+        if length > HANDOFF_CHARS && !kept.is_empty() {
+            kept.push("(Earlier messages left out.)".to_string());
+            break;
+        }
+        kept.push(line.clone());
+    }
+    kept.reverse();
+    format!(
+        "[Vixen] This task is a fork of the task “{title}”. You can't see that conversation, so here it is in short:\n\n{}\n\nYour worktree's files are as they were at that point. Carry on from there with the user's message below.",
+        kept.join("\n\n")
+    )
+}
+
+/// Create `worktree` on a new `branch` with the files of `snapshot`, uncommitted, on the commit
+/// it was taken on.
+pub(super) fn create_worktree(repo: &Path, worktree: &Path, branch: &str, snapshot: &str) -> Result<(), String> {
+    git::create_worktree(repo, worktree, branch, &format!("{snapshot}^"))?;
+    git::restore(worktree, snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(text: &str) -> Entry {
+        Entry::User { text: text.into(), images: Vec::new() }
+    }
+
+    fn reply(text: &str) -> Entry {
+        Entry::Assistant { text: text.into(), live: false }
+    }
+
+    fn edit(path: &str) -> Entry {
+        Entry::Tool { id: "t".into(), name: "Edit".into(), summary: path.into(), input: json!({}), output: Some("ok".into()), is_error: false, image: None }
+    }
+
+    #[test]
+    fn a_summary_of_the_conversation_names_what_was_asked_answered_and_changed() {
+        let summary = handoff("Fix the login", &[user("Fix the login loop"), edit("app/login.rs"), edit("app/login.rs"), reply("Fixed it."), user("Add a test")]);
+        assert!(summary.starts_with("[Vixen] This task is a fork of the task “Fix the login”"), "{summary}");
+        let asked = summary.find("The user: Fix the login loop").unwrap();
+        let changed = summary.find("(You changed app/login.rs.)").unwrap();
+        let answered = summary.find("You: Fixed it.").unwrap();
+        assert!(asked < answered && answered < changed && changed < summary.find("The user: Add a test").unwrap(), "{summary}");
+        assert_eq!(summary.matches("app/login.rs").count(), 1, "each file once");
+    }
+
+    #[test]
+    fn a_long_conversation_is_summarized_by_its_latest_part() {
+        let entries: Vec<Entry> = (0..40).flat_map(|n| [user(&format!("message {n} {}", "x".repeat(1000))), reply("ok")]).collect();
+        let summary = handoff("Long", &entries);
+        assert!(summary.contains("(Earlier messages left out.)") && summary.contains("message 39") && !summary.contains("message 1 "), "{}", summary.len());
+        assert!(summary.chars().count() < HANDOFF_CHARS + 2 * HANDOFF_MESSAGE_CHARS);
+    }
+
+    #[test]
+    fn the_engines_history_is_cut_just_before_the_message_with_its_images() {
+        let image = Item::Image { attachment: engine::Attachment { media_type: "image/png".into(), path: "/a.png".into() } };
+        let items = vec![Item::User { text: "First".into() }, image.clone(), Item::User { text: "[Vixen] A note.\n\nSecond".into() }];
+        let before = [user("First"), reply("ok")];
+        assert_eq!(engine_history(items.clone(), &before, Some("Second")), Some(vec![Item::User { text: "First".into() }]));
+        assert_eq!(engine_history(items.clone(), &before, None), Some(items.clone()), "a fork from now takes it all");
+        assert_eq!(engine_history(items.clone(), &before, Some("Something else")), None, "a message it can't find");
+        let summarized = vec![Item::User { text: "Summary of the session".into() }];
+        assert_eq!(engine_history(summarized, &before, Some("Second")), None, "a conversation summarized since");
+    }
+
+    #[test]
+    fn claude_code_keeps_a_folders_conversations_under_its_path_in_dashes() {
+        let projects = Path::new("/home/.claude/projects");
+        assert_eq!(session_folder(projects, Path::new("/Users/me/.vixen/worktrees/shop/fix-it")), Some(projects.join("-Users-me--vixen-worktrees-shop-fix-it")));
+        assert_eq!(session_folder(projects, &Path::new("/x").join("y".repeat(300))), None);
+        let env = [("HOME".to_string(), "/Users/me".to_string())];
+        assert_eq!(claude_projects(&env), Some(PathBuf::from("/Users/me/.claude/projects")));
+        let env = [("CLAUDE_CONFIG_DIR".to_string(), "/config".to_string())];
+        assert_eq!(claude_projects(&env), Some(PathBuf::from("/config/projects")));
+    }
+
+    #[test]
+    fn where_a_fork_came_from_is_saved_and_read_back() {
+        let from = ForkedFrom { agent_id: "a1".into(), title: "Fix it".into(), entry: Some(3) };
+        assert_eq!(serde_json::from_value::<ForkedFrom>(serde_json::to_value(&from).unwrap()).unwrap(), from);
+    }
+}

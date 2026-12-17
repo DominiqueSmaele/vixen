@@ -134,6 +134,9 @@ impl AgentManager {
         let agent = Agent {
             id: new_id(),
             parent_id: Some(author.id.clone()),
+            forked_from: None,
+            session_fork: None,
+            last_message: None,
             role: Role::Reviewer,
             reports,
             unreported: false,

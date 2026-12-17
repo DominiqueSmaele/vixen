@@ -496,6 +496,51 @@ function canRestore(agent: AgentView | null | undefined, index: number): boolean
     return !!agent && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
 }
 
+/** Whether a new task can start from this one: a review has nothing of its own, and a task still to start or being set up has nothing yet. */
+function canFork(agent: AgentView | null | undefined): boolean {
+    return !!agent && agent.role !== 'reviewer' && !['queued', 'preparing'].includes(agent.status);
+}
+
+/** Whether a new task can start from before the user message at `index`: Vixen took a snapshot then. It works while the agent does. */
+function canForkFrom(agent: AgentView | null | undefined, index: number): boolean {
+    return canFork(agent) && (agent?.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
+}
+
+/** What a fork from before the user message at `index` starts with in its composer: that message, to change and send. */
+function forkDraft(entries: Entry[] | undefined, index: number): string {
+    const entry = entries?.[index];
+    return entry?.kind === 'user' ? entry.text : '';
+}
+
+/** The task a fork came from, for its header: its id while it's still there, and its title. */
+function forkSource(agent: AgentView | null | undefined, agents: AgentView[]): { id: string | null; title: string } | null {
+    const from = agent?.forked_from;
+    if (!from) return null;
+    const source = agents.find((candidate) => candidate.id === from.agent_id);
+    return { id: source?.id ?? null, title: source?.title ?? from.title };
+}
+
+/** Forks listed right after the task they came from, when both are in the same list; the rest keep their order. */
+function besideSources(families: Family[]): Family[] {
+    const ids = new Set(families.map((family) => family.agent.id));
+    const sourceOf = (family: Family): string | null => {
+        const id = family.agent.forked_from?.agent_id;
+        return id && id !== family.agent.id && ids.has(id) ? id : null;
+    };
+    const placed: Family[] = [];
+    const seen = new Set<string>();
+    const place = (family: Family): void => {
+        if (seen.has(family.agent.id)) return;
+        seen.add(family.agent.id);
+        placed.push(family);
+        families.filter((fork) => sourceOf(fork) === family.agent.id).forEach(place);
+    };
+    families.filter((family) => !sourceOf(family)).forEach(place);
+    // Forks of each other in a loop can't happen, but would still be listed.
+    families.forEach(place);
+    return placed;
+}
+
 /** What the browser tools are called in the conversation. */
 const TOOL_LABELS: Record<string, string> = {
     browser_open: 'Open page',
@@ -569,6 +614,7 @@ function sectionFamilies(agents: AgentView[]): Sections {
     Object.values(sections).forEach((list) => list.sort((a, b) => latest(b).localeCompare(latest(a))));
     // Queued tasks start oldest first: list them in that order.
     sections.queued.sort((a, b) => a.agent.created_at.localeCompare(b.agent.created_at));
+    for (const key of ['attention', 'working', 'ready', 'settled'] as const) sections[key] = besideSources(sections[key]);
     return sections;
 }
 
@@ -809,6 +855,11 @@ export {
     templateMenu,
     rerunDraft,
     canRestore,
+    canFork,
+    canForkFrom,
+    forkDraft,
+    forkSource,
+    besideSources,
     escapeHtml,
     renderMarkdown,
     formatDuration,

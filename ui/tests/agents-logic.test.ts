@@ -452,6 +452,42 @@ test('files can be restored to before a message with a snapshot, between turns',
     expect(logic.canRestore(agent({ status: 'idle' }), 0), 'an agent saved before checkpoints has none').toBe(false);
 });
 
+test('a task can be forked once it has started, and from before any message with a snapshot, even while it works', () => {
+    const working = agent({ status: 'working', checkpoints: [{ entry: 0, commit: 'a' }] });
+    expect(logic.canFork(working), 'the backend explains why it waits').toBe(true);
+    expect(logic.canForkFrom(working, 0)).toBe(true);
+    expect(logic.canForkFrom(working, 2), 'no snapshot for that message').toBe(false);
+    expect(logic.canFork(agent({ status: 'queued' }))).toBe(false);
+    expect(logic.canFork(agent({ status: 'preparing' }))).toBe(false);
+    expect(logic.canForkFrom(agent({ role: 'reviewer', checkpoints: [{ entry: 0, commit: 'a' }] }), 0), 'a review has nothing of its own').toBe(false);
+});
+
+test('a fork from a message starts with that message in its composer', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Fix the login' },
+        { kind: 'assistant', text: 'Done.' },
+        { kind: 'user', text: 'Now the signup' },
+    ];
+    expect(logic.forkDraft(entries, 2)).toBe('Now the signup');
+    expect(logic.forkDraft(entries, 1), 'only a message of the user').toBe('');
+    expect(logic.forkDraft(undefined, 0)).toBe('');
+});
+
+test('a fork names the task it came from, by its title then once that task is gone', () => {
+    const source = agent({ id: 'src', title: 'Fix the login, renamed' });
+    const fork = agent({ id: 'f', forked_from: { agent_id: 'src', title: 'Fix the login', entry: 2 } });
+    expect(logic.forkSource(fork, [source, fork])).toStrictEqual({ id: 'src', title: 'Fix the login, renamed' });
+    expect(logic.forkSource(fork, [fork])).toStrictEqual({ id: null, title: 'Fix the login' });
+    expect(logic.forkSource(source, [source])).toBe(null);
+});
+
+test('a fork is listed right after the task it came from', () => {
+    const at = (id: string, updated: string, from?: string) =>
+        agent({ id, updated_at: `2026-12-15T09:0${updated}:00+01:00`, forked_from: from ? { agent_id: from, title: from, entry: null } : null });
+    const agents = [at('old', '1'), at('newest', '9'), at('fork', '8', 'old'), at('fork-of-fork', '7', 'fork'), at('orphan', '5', 'gone')];
+    expect(logic.sectionFamilies(agents).settled.map((family) => family.agent.id)).toStrictEqual(['newest', 'orphan', 'old', 'fork', 'fork-of-fork']);
+});
+
 test('an agent with a spending limit shows what it spent of it, and stops at it', () => {
     expect(logic.budgetState({ cost_usd: 3, budget_usd: null })).toBe(null);
     expect(logic.budgetState({ cost_usd: 1.5, budget_usd: 5 })).toStrictEqual({ spent: 1.5, budget: 5, reached: false, label: '$1.50 of $5.00' });

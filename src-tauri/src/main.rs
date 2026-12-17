@@ -534,6 +534,12 @@ fn restore_checkpoint(manager: State<Arc<AgentManager>>, id: String, entry: usiz
     manager.restore_checkpoint(&id, entry)
 }
 
+/// Start a new task from this one: as it is now, or from before the user message at `entry`.
+#[tauri::command]
+fn fork_agent(manager: State<Arc<AgentManager>>, id: String, entry: Option<usize>) -> Result<AgentView, String> {
+    manager.fork(&id, entry)
+}
+
 #[tauri::command]
 fn stop_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.stop(&id)
@@ -1277,6 +1283,7 @@ fn main() {
             approve_plan,
             revise_plan,
             restore_checkpoint,
+            fork_agent,
             continue_agent,
             raise_budget,
             attachment_data,

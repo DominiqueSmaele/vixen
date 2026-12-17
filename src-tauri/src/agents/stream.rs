@@ -62,6 +62,11 @@ pub enum Event {
     /// The model's finished thought. Empty when the provider keeps it hidden and sends only
     /// a signature, as Claude Code often does.
     Thinking(String),
+    /// Claude Code's id for a message it added to the conversation: a fork can cut the
+    /// conversation after it.
+    Message {
+        id: String,
+    },
 }
 
 /// The tokens a turn used, as the provider counted them.
@@ -145,8 +150,9 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             .map(|id| vec![Event::Init { session_id: id.to_string(), model: value["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string) }])
             .unwrap_or_default(),
         Some("stream_event") => partial_message(&value["event"]).into_iter().collect(),
-        Some("assistant") => content_blocks(&value)
-            .filter_map(|block| match block["type"].as_str() {
+        Some("assistant") => message_id(&value)
+            .into_iter()
+            .chain(content_blocks(&value).filter_map(|block| match block["type"].as_str() {
                 Some("text") => block["text"].as_str().filter(|text| !text.trim().is_empty()).map(|text| Event::Text(text.to_string())),
                 Some("thinking") => Some(Event::Thinking(block["thinking"].as_str().unwrap_or_default().trim().to_string())),
                 Some("redacted_thinking") => Some(Event::Thinking(String::new())),
@@ -156,15 +162,15 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                     input: block["input"].clone(),
                 }),
                 _ => None,
-            })
+            }))
             .collect(),
-        Some("user") => content_blocks(&value)
-            .filter(|block| block["type"] == "tool_result")
-            .map(|block| Event::ToolResult {
+        Some("user") => message_id(&value)
+            .into_iter()
+            .chain(content_blocks(&value).filter(|block| block["type"] == "tool_result").map(|block| Event::ToolResult {
                 tool_use_id: block["tool_use_id"].as_str().unwrap_or_default().to_string(),
                 output: truncate(&tool_result_text(&block["content"])),
                 is_error: block["is_error"].as_bool().unwrap_or(false),
-            })
+            }))
             .collect(),
         Some("rate_limit_event") => {
             let windows = &value["rate_limit_info"]["unifiedWindows"];
@@ -201,6 +207,11 @@ fn partial_message(event: &Value) -> Option<Event> {
         },
         _ => None,
     }
+}
+
+/// The id Claude Code gave a message of the conversation, first, so the events after it save it.
+fn message_id(value: &Value) -> Option<Event> {
+    value["uuid"].as_str().filter(|id| !id.is_empty()).map(|id| Event::Message { id: id.to_string() })
 }
 
 /// Vixen's own tools reach Claude Code as the MCP server `vixen`; they're shown by their own
@@ -409,7 +420,7 @@ impl Transcript {
             self.settle_thinking();
         }
         match event {
-            Event::Init { .. } | Event::Usage(_) => None,
+            Event::Init { .. } | Event::Usage(_) | Event::Message { .. } => None,
             Event::ThinkingDelta(piece) => {
                 if let Some(index) = self.live_thinking() {
                     if let Entry::Thinking { text, .. } = &mut self.entries[index] {
@@ -679,7 +690,7 @@ mod tests {
     #[test]
     fn a_hidden_thought_with_only_a_signature_gives_an_empty_thinking_event() {
         let signed = r#"{"type":"assistant","message":{"id":"msg_01","role":"assistant","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"","signature":"EpYCCkgIBxABGAIqQ"}]},"parent_tool_use_id":null,"session_id":"s","uuid":"u1"}"#;
-        assert_eq!(parse_line(signed), vec![Event::Thinking(String::new())]);
+        assert_eq!(parse_line(signed), vec![Event::Message { id: "u1".into() }, Event::Thinking(String::new())], "the message's id comes first, for forks");
         let redacted = r#"{"type":"assistant","message":{"content":[{"type":"redacted_thinking","data":"EmwKAhgBEgy3va3"}]},"parent_tool_use_id":null}"#;
         assert_eq!(parse_line(redacted), vec![Event::Thinking(String::new())]);
     }
@@ -774,6 +785,16 @@ mod tests {
         assert_eq!(thought, Entry::Thinking { text: "hmm".into(), duration_ms: 0, live: false });
         let saved = serde_json::to_value(Entry::Thinking { text: String::new(), duration_ms: 1200, live: false }).unwrap();
         assert_eq!(saved, json!({"kind": "thinking", "text": "", "duration_ms": 1200, "live": false}));
+    }
+
+    #[test]
+    fn notes_the_id_of_each_message_claude_code_adds_to_the_conversation() {
+        let reply = r#"{"type":"assistant","uuid":"m-1","message":{"content":[{"type":"text","text":"On it."}]},"parent_tool_use_id":null}"#;
+        assert_eq!(parse_line(reply), vec![Event::Message { id: "m-1".into() }, Event::Text("On it.".into())]);
+        let result = r#"{"type":"user","uuid":"m-2","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},"parent_tool_use_id":null}"#;
+        assert!(matches!(&parse_line(result)[..], [Event::Message { id }, Event::ToolResult { .. }] if id == "m-2"));
+        let sub_agent = r#"{"type":"assistant","uuid":"m-3","message":{"content":[]},"parent_tool_use_id":"t9"}"#;
+        assert!(parse_line(sub_agent).is_empty(), "a sub-agent's messages aren't the conversation's");
     }
 
     #[test]

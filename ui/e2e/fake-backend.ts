@@ -311,6 +311,28 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             state.agents = [...state.agents, created];
             return created;
         }
+        case 'fork_agent': {
+            // As Rust does: a new task after its source, with the conversation up to the message.
+            const source = state.agents.find((candidate) => candidate.id === id);
+            if (!source) throw 'That agent no longer exists.';
+            const entry = typeof args.entry === 'number' ? args.entry : null;
+            const now = new Date().toISOString();
+            const created = agent({
+                ...source,
+                id: `fork-${state.agents.length}`,
+                title: `${source.title} (fork)`,
+                branch: `${source.branch}-fork`,
+                status: 'idle',
+                forked_from: { agent_id: source.id, title: source.title, entry },
+                checkpoints: source.checkpoints.filter((checkpoint) => entry === null || checkpoint.entry < entry),
+                created_at: now,
+                updated_at: now,
+            });
+            const copied = (state.transcripts[id] ?? []).slice(0, entry ?? undefined);
+            state.transcripts = { ...state.transcripts, [created.id]: [...copied, { kind: 'notice', text: `Forked from “${source.title}”.`, is_error: false }] };
+            state.agents = [...state.agents, created];
+            return created;
+        }
         case 'agent_transcript':
             return state.transcripts[id] ?? [];
         case 'agent_diff':

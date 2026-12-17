@@ -2,6 +2,7 @@
 import type { AgentEnv } from "./AgentEnv.ts";
 import type { AgentStatus } from "./AgentStatus.ts";
 import type { Checkpoint } from "./Checkpoint.ts";
+import type { ForkedFrom } from "./ForkedFrom.ts";
 import type { ModelChoice } from "./ModelChoice.ts";
 import type { Role } from "./Role.ts";
 import type { Runtime } from "./Runtime.ts";
@@ -22,7 +23,11 @@ runtime: Runtime | null, id: string,
 /**
  * The agent that started this one: a worker's lead, a reviewer's author.
  */
-parent_id: string | null, role: Role, 
+parent_id: string | null, 
+/**
+ * The task it was forked from, and from which of its messages.
+ */
+forked_from: ForkedFrom | null, role: Role, 
 /**
  * Its finished turns are reported to its parent, which hears of them as a message.
  */
