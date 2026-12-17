@@ -188,7 +188,10 @@ test('the model button shows the provider’s mark and the version an alias last
     await page.click('#model-slot [data-agent-model-menu]');
     expect(await page.text('[data-agent-model="claude_code|opus"]')).toContain('Opus 5.5');
     expect(await page.eval<number>(`document.querySelectorAll('#model-slot .model-rail-item svg.provider-icon').length`), 'each provider has its mark down the side').toBe(2);
-    await page.waitFor(`!document.getAnimations().some((animation) => animation.effect?.getTiming().iterations !== Infinity)`, 'the menu to finish opening');
+    await page.waitFor(
+        `!document.getAnimations().some((animation) => animation.playState === 'running' && animation.effect?.getTiming().iterations !== Infinity)`,
+        'the menu to finish opening',
+    );
     const menu = await page.box('#model-slot .model-menu');
     await page.eval(`document.querySelector('#model-slot .model-menu').dataset.first = 'yes'`);
     await page.click('[data-model-rail="g"]');
@@ -710,6 +713,14 @@ test('the model menu finds a model as you type, picks one with ⌘ and a digit, 
     expect(await page.eval<string | null>(`document.querySelector('[data-model-rail].active')?.dataset.modelRail`), 'the menu opens on its provider').toBe('or');
     expect(await page.text('.model-col-head'), 'effort names the model it is for').toContain('Haiku');
     await page.eval(`document.querySelector('#model-slot .model-menu').dataset.first = 'yes'`);
+    await page.waitFor(
+        `!document.getAnimations().some((animation) => animation.playState === 'running' && animation.effect?.getTiming().iterations !== Infinity)`,
+        'the bars to finish filling',
+    );
+    const left = await page.eval<boolean>(
+        `[...document.querySelectorAll('.effort-line')].every((row) => row.querySelector('.effort-bar').getBoundingClientRect().right <= row.querySelector('.effort-name').getBoundingClientRect().left)`,
+    );
+    expect(left, 'each bar sits left of its name').toBe(true);
     const bars = await page.eval<number[]>(
         `[...document.querySelectorAll('.effort-line .effort-bar')].map((bar) => Math.round((bar.querySelector('i').getBoundingClientRect().width / bar.getBoundingClientRect().width) * 5))`,
     );

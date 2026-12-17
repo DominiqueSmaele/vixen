@@ -943,8 +943,8 @@ async function pickPermission(value: string): Promise<void> {
 }
 
 /**
- * Effort as a list that lines up with the models beside it: each level's name, and a short
- * bar that fills further, in purple, from Low to Max.
+ * Effort as a list that lines up with the models beside it: a short bar that fills further,
+ * in purple, from Low to Max, then the level's name.
  */
 function effortListHtml(effort: string): string {
     const last = Settings.efforts.length - 1;
@@ -952,7 +952,7 @@ function effortListHtml(effort: string): string {
     return Settings.efforts
         .map((choice, index) => {
             const picked = choice.value === effort;
-            return `<button type="button" class="effort-choice effort-line level-${index} ${picked ? 'selected' : ''}" data-agent-effort="${escapeHtml(choice.value)}" aria-pressed="${picked}" title="${escapeHtml(choice.help)}">${effortNameHtml(choice.value)}<span class="effort-bar" style="--level: ${index / last}"><i></i></span>${check}</button>`;
+            return `<button type="button" class="effort-choice effort-line level-${index} ${picked ? 'selected' : ''}" data-agent-effort="${escapeHtml(choice.value)}" aria-pressed="${picked}" title="${escapeHtml(choice.help)}"><span class="effort-bar" style="--level: ${index / last}; --order: ${index}"><i></i></span>${effortNameHtml(choice.value)}${check}</button>`;
         })
         .join('');
 }
