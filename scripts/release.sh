@@ -3,7 +3,8 @@
 #
 # VIXEN_SENTRY_DSN must be set: it is built into the app, and without it the app sends no
 # reports. With SENTRY_AUTH_TOKEN set and sentry-cli installed (brew install getsentry/tools/sentry-cli),
-# vixen.dSYM is uploaded too, so reports of panics show file names and line numbers.
+# vixen.dSYM is uploaded too, so reports of panics show file names and line numbers. Its
+# organization comes from the token or SENTRY_ORG, its project from SENTRY_PROJECT (default vixen).
 #
 # Usage: VIXEN_SENTRY_DSN=https://…@….ingest.sentry.io/… npm run release
 set -eu
@@ -28,7 +29,7 @@ fi
 
 dsym="$root/src-tauri/target/release/vixen.dSYM"
 if [ -n "${SENTRY_AUTH_TOKEN:-}" ] && command -v sentry-cli > /dev/null; then
-    sentry-cli debug-files upload --org vulpo --project vixen "$dsym"
+    sentry-cli debug-files upload --project "${SENTRY_PROJECT:-vixen}" "$dsym"
 else
     echo "Didn't upload vixen.dSYM: set SENTRY_AUTH_TOKEN and install sentry-cli to see line numbers in panic reports."
 fi

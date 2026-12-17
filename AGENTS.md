@@ -20,6 +20,7 @@ npm run test:browser # tests in a real headless Chrome (downloads it once, about
 npm run test:services # MySQL (two versions), PostgreSQL, Redis, Memcached, Typesense and MongoDB run for real (installs them with Homebrew)
 npm run test:ui      # the real UI in headless Chrome with a scripted backend (needs test:browser's Chrome)
 npm run test:terminal # the built-in terminal with your own login shell
+npm run test:sentry  # sends one test report to Sentry; needs VIXEN_SENTRY_DSN
 npm run test:app     # builds Vixen.app and opens it as Finder would, empty and on a copy of your data
 npm run watch:claude # runs test:claude once per new Claude Code version; `-- install` checks hourly
 cargo tauri dev      # run the app (starts the Vite dev server too)

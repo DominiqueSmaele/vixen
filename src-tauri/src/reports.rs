@@ -270,6 +270,18 @@ mod tests {
         assert_eq!(events[0].tags.get("part").map(String::as_str), Some("window"));
     }
 
+    /// Sends one report to the real project: `VIXEN_SENTRY_DSN=… npm run test:sentry`.
+    #[test]
+    #[ignore = "sends a report to Sentry, from a build made with VIXEN_SENTRY_DSN"]
+    fn real_sentry_receives_a_scrubbed_report() {
+        let _guard = start().expect("build with VIXEN_SENTRY_DSN set");
+        set_sending(true);
+        let home = std::env::var("HOME").unwrap();
+        error("Test report from real_sentry_receives_a_scrubbed_report", &format!("Couldn't read {home}/.vixen/x with sk-ant-api03-abcdefghijklmnopqrstuvwxyz."));
+        let client = sentry::Hub::main().client().unwrap();
+        assert!(client.flush(Some(Duration::from_secs(10))), "the report left within 10 seconds");
+    }
+
     #[test]
     fn a_panic_is_reported_with_its_message() {
         set_sending(true);
