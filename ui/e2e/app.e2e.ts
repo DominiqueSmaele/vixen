@@ -32,7 +32,7 @@ afterEach(async (context) => {
     expect(problems, `see ${shot}`).toEqual([]);
 });
 
-async function open(scenario: Scenario = {}, viewport?: Viewport): Promise<Page> {
+async function open(scenario: Scenario | null = {}, viewport?: Viewport): Promise<Page> {
     page = await chrome.open(server.resolvedUrls?.local[0] ?? '', scenario, viewport);
     return page;
 }
@@ -613,6 +613,13 @@ test('a task waiting on a permission question says so and takes the answer', asy
     await page.waitFor(`!document.querySelector('[data-permission="r1"]')`, 'the buttons to go');
     expect(await page.text('.block.permission')).toContain('Allowed');
     await page.waitFor(`document.querySelector('.task-card[data-agent="asking"]')?.innerText.includes('Working')`, 'the card to say it works again');
+});
+
+test('opened in a plain browser, as an agent previews its worktree, the UI shows sample data and says so', async () => {
+    const page = await open(null);
+    expect(await page.text('.preview-notice')).toContain('Sample data');
+    await page.click('[data-toggle-group="settled"]');
+    expect(await page.text('#task-pane')).toContain('Add a confirmation page after signing up');
 });
 
 test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {

@@ -2207,6 +2207,23 @@ svg.provider-icon.plain {
     }
 }
 
+/* The UI opened in a plain browser, on sample data: see ui/e2e/fake-backend.ts. */
+.preview-notice {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 40;
+    max-width: 280px;
+    padding: 8px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: var(--surface-3);
+    box-shadow: var(--shadow-lg);
+    color: var(--muted);
+    font-size: 12px;
+    pointer-events: none;
+}
+
 /* ---- Toasts -------------------------------------------------------------- */
 
 .toasts {

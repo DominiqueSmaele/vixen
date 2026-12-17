@@ -380,11 +380,25 @@ async function listen(event: string, handler: Handler): Promise<() => void> {
     return () => set.delete(handler);
 }
 
-(window as unknown as { __TAURI__: unknown }).__TAURI__ = { core: { invoke }, event: { listen } };
-(window as unknown as { vixenFake: unknown }).vixenFake = {
-    calls,
-    unhandled,
-    emit,
-    /** The calls of one command, oldest first. */
-    callsOf: (command: string) => calls.filter((call) => call.command === command),
-};
+// Inside Vixen's own window, the real backend is already there: the dev server loads this
+// file for previews in a plain browser too.
+const page = window as unknown as { __TAURI__?: unknown; vixenFake?: unknown; vixenScenario?: Scenario };
+if (!page.__TAURI__) {
+    page.__TAURI__ = { core: { invoke }, event: { listen } };
+    page.vixenFake = {
+        calls,
+        unhandled,
+        emit,
+        /** The calls of one command, oldest first. */
+        callsOf: (command: string) => calls.filter((call) => call.command === command),
+    };
+    if (!page.vixenScenario) showPreviewNotice();
+}
+
+/** Opened in a browser, not by a test: say the data is made up, and where the real app is. */
+function showPreviewNotice(): void {
+    const notice = document.createElement('div');
+    notice.className = 'preview-notice';
+    notice.textContent = 'Sample data: Vixen’s backend only runs in the app. Try it for real with cargo tauri dev.';
+    document.body.append(notice);
+}
