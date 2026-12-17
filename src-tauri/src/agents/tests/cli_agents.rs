@@ -816,3 +816,36 @@ async fn a_fork_of_a_gemini_task_hears_a_summary_of_the_conversation() {
     let prompt = sent_to(&fixture, "gemini").into_iter().rfind(|message| message["method"] == "session/prompt").unwrap().to_string();
     assert!(prompt.contains("Look around the readme") && prompt.contains("Try another way") && !prompt.contains("Then the tests"), "{prompt}");
 }
+
+/// An agent in `program` that is archived and restored: it comes back in the same worktree,
+/// and its next message goes on in the conversation it had, which the CLI keeps.
+async fn comes_back_from_the_archive_in(program: &str, choice: ModelChoice, resumed: &str) {
+    let fixture = Fixture::new(&format!("{program}-restore"));
+    install(&fixture, program, if program == "codex" { FAKE_CODEX } else { FAKE_GEMINI });
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(choice), None).unwrap().agent.id;
+    let before = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    fixture.manager.archive(&id).await.unwrap();
+    assert!(!fixture.manager.running.lock().unwrap().contains_key(&id), "archiving stopped it");
+
+    fixture.manager.restore(&id).unwrap();
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    assert_eq!(back.worktree, before.worktree, "the folder the CLI knows the conversation by");
+    assert_eq!((back.session_id.as_deref(), back.session_runtime), (before.session_id.as_deref(), before.session_runtime));
+
+    fixture.manager.send(&id, "Carry on").unwrap();
+    fixture.wait_until(|| kinds(&fixture.manager.transcript(&id).unwrap()).iter().filter(|kind| **kind == "turn_ended").count() == 2).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(log_of(&fixture, program).contains(resumed), "{}", log_of(&fixture, program));
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(!transcript.iter().any(|entry| matches!(entry, Entry::Notice { text, .. } if text.contains("starts a new one"))), "{transcript:?}");
+}
+
+#[tokio::test]
+async fn a_restored_codex_agent_resumes_its_thread() {
+    comes_back_from_the_archive_in("codex", codex(""), "resumed thread-1").await;
+}
+
+#[tokio::test]
+async fn a_restored_gemini_agent_loads_its_session() {
+    comes_back_from_the_archive_in("gemini", gemini(""), "loaded session-1").await;
+}
