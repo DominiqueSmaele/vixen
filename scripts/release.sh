@@ -18,7 +18,7 @@ if [ -z "${VIXEN_SENTRY_DSN:-}" ]; then
 fi
 
 version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' src-tauri/tauri.conf.json)
-echo "Building Vixen $version…"
+echo "Building Vixen ${version}…"
 npm run dmg
 
 binary="$root/src-tauri/target/release/vixen"
