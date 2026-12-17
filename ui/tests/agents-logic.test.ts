@@ -194,6 +194,13 @@ test('describes tool input: a command as is, anything else as json', () => {
     expect(logic.describeInput(null)).toBe('');
 });
 
+test('knows a command that asks to run outside the sandbox', () => {
+    expect(logic.leavesSandbox({ command: 'git push', outside_sandbox: true })).toBe(true);
+    expect(logic.leavesSandbox({ command: 'git push', outside_sandbox: false })).toBe(false);
+    expect(logic.leavesSandbox({ command: 'ls' })).toBe(false);
+    expect(logic.leavesSandbox(null)).toBe(false);
+});
+
 test('collapses consecutive tool calls into one block', () => {
     const entries: Entry[] = [
         { kind: 'user', text: 'Look around' },

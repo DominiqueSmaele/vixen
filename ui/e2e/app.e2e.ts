@@ -1274,3 +1274,20 @@ test('Fork From Here and Restore Files are small icons beside a message, named b
     expect(await page.eval<string>(`document.querySelector('[data-fork-from="0"]').getAttribute('aria-label')`)).toBe('Fork From Here');
     expect(await page.eval<string>(`document.querySelector('[data-restore="0"]').title`)).toContain('Restore Files');
 });
+
+test('a command that asks to leave the sandbox says so on its permission card', async () => {
+    const asking = agent({ id: 'asking', project_id: 'shop', title: 'Open the pull request', status: 'needs_you', pending_permissions: 1, permission_mode: 'auto' });
+    const question: Entry = {
+        kind: 'permission',
+        request_id: 'r1',
+        tool_name: 'Bash',
+        summary: 'git push',
+        input: { command: 'git push -u origin vixen/x', outside_sandbox: true },
+        decision: null,
+    };
+    const page = await open({ agents: [asking], transcripts: { asking: [{ kind: 'user', text: 'Push it.' }, question] } });
+    await openTask(page, 'asking');
+    await page.waitFor(`document.querySelector('.permission-warning')`, 'the warning');
+    expect(await page.text('.permission-warning')).toContain('Outside the sandbox');
+    expect(await page.text('.block.permission')).toContain('git push -u origin vixen/x');
+});

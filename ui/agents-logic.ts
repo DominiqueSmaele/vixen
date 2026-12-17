@@ -753,6 +753,11 @@ function describeInput(input: JsonValue | undefined): string {
     return JSON.stringify(input, null, 2);
 }
 
+/** Whether a permission card asks to run a command outside Vixen's sandbox. */
+function leavesSandbox(input: JsonValue | undefined): boolean {
+    return typeof input === 'object' && input !== null && !Array.isArray(input) && input.outside_sandbox === true;
+}
+
 /** A model the model menu lists, with the provider it's from. */
 export type MenuModel = { group: ChoiceGroup; option: ChoiceOption };
 
@@ -881,6 +886,7 @@ export {
     applyEntry,
     upsertById,
     describeInput,
+    leavesSandbox,
     groupEntries,
     activity,
     activityText,
