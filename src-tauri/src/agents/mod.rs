@@ -2056,6 +2056,7 @@ impl AgentManager {
             .current_dir(&worktree)
             .env_clear()
             .envs(launch.env.clone())
+            .env(MCP_TIMEOUT_VARIABLE, MCP_TIMEOUT_MS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2514,6 +2515,7 @@ impl AgentManager {
             .current_dir(&worktree)
             .env_clear()
             .envs(launch.env.clone())
+            .env(MCP_TIMEOUT_VARIABLE, MCP_TIMEOUT_MS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -2824,6 +2826,13 @@ fn default_base(branches: &[String], current: Option<&str>, project: &Project) -
         .or_else(|| current.map(str::to_string))
         .unwrap_or_else(|| project.base_branch.clone())
 }
+
+/// How long Claude Code lets one of Vixen's tools run, in milliseconds. Its own default is a
+/// minute, which cut off longer commands, `agent_wait` and `mail_wait` with "The operation timed
+/// out." while they carried on unseen. Vixen's tools keep their own limits (Bash 10 minutes
+/// at most); this is as long as Codex gets (`codex::TOOL_TIMEOUT_SECONDS`).
+const MCP_TIMEOUT_MS: &str = "86400000";
+const MCP_TIMEOUT_VARIABLE: &str = "MCP_TOOL_TIMEOUT";
 
 /// How long setup waits for a model to name the task, and how long the model may take at all.
 const NAMING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);

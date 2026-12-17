@@ -40,7 +40,7 @@ pub const DEFS: &[Def] = &[
     },
     Def {
         name: "agent_wait",
-        description: "Wait until the agents you name (by default all your busy ones) have finished their turns, then give their reports. Gives up after timeout_seconds; call it again to keep waiting.",
+        description: "Wait until the agents you name (by default all your busy ones) have finished their turns, then give their reports. Gives up after timeout_seconds. With nothing else to do meanwhile, end your turn instead of waiting again: each report reaches you as a message when its agent finishes.",
         schema: || {
             json!({"type": "object", "properties": {
                 "ids": {"type": "array", "items": {"type": "string"}, "description": "The agents to wait for."},
@@ -134,7 +134,14 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
                     let settled: Vec<String> = views.iter().filter(|view| !busy(view.status)).map(|view| view.id.clone()).collect();
                     agents.mark_reported(&settled);
                     let gone = ids.len() - views.len();
-                    let mut out = if done { String::new() } else { format!("Still working after {} seconds.\n\n", timeout.as_secs()) };
+                    let mut out = if done {
+                        String::new()
+                    } else {
+                        format!(
+                            "Still working after {} seconds. If you have nothing else to do, end your turn: their reports come to you as a message when they finish.\n\n",
+                            timeout.as_secs()
+                        )
+                    };
                     out.push_str(&views.iter().map(|view| line(view, if busy(view.status) { 200 } else { 4_000 })).collect::<Vec<_>>().join("\n\n"));
                     if gone > 0 {
                         out.push_str(&format!("\n\n{gone} of them no longer exist (merged or discarded)."));

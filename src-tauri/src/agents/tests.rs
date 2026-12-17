@@ -27,7 +27,7 @@ case "$*" in *"--output-format json"*)
   exit 0 ;;
 esac
 echo "$@" >> "$FAKE_CLAUDE_LOG"
-echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset}" >> "$FAKE_CLAUDE_LOG"
+echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset} MCP_TIMEOUT=${MCP_TOOL_TIMEOUT-unset}" >> "$FAKE_CLAUDE_LOG"
 # Like Claude Code, it keeps conversations by folder and resumes only those of its own folder;
 # a fork gets a session of its own.
 sid=sess-1
@@ -3657,6 +3657,7 @@ async fn a_claude_code_agent_on_vixens_tools_starts_without_its_own() {
     assert!(start.contains("--tools  --strict-mcp-config --mcp-config"), "{start}");
     assert!(!start.contains("--allowedTools"), "{start}");
     assert!(fixture.log().contains("Your tools for files, search, the web and commands are Vixen's"), "the prompt says so");
+    assert!(fixture.log().contains("MCP_TIMEOUT=86400000"), "a long command or agent_wait isn't cut off after Claude Code's default minute");
 
     let names = tool_names(port, &hub.token_for(&id)).await;
     for name in ["Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "Bash", "Task", "mail_list", "services"] {
