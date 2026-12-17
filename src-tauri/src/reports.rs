@@ -1,6 +1,6 @@
 //! Error reports: panics in Vixen and errors in its window go to Vixen's Sentry project, so
-//! the people making Vixen hear about problems on other people's Macs. Only builds made with
-//! `VIXEN_SENTRY_DSN` set send anything, and only while “Error reports” is on in Settings.
+//! the people making Vixen hear about problems on other people's Macs. Only release builds
+//! send anything, and only while “Error reports” is on in Settings.
 //! Every report is scrubbed before it leaves: no home folder, keys, computer name or user.
 
 use sentry::protocol::{Event, Exception, Frame, Level, Stacktrace};
@@ -11,8 +11,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Where reports go. Set when a release is built; development builds have none.
-const DSN: Option<&str> = option_env!("VIXEN_SENTRY_DSN");
+/// Vixen's Sentry project. Not a secret: every copy of the app carries it.
+const SENTRY_DSN: &str = "https://fefee478764924a9dd42982bf2955928@o4512616231272448.ingest.de.sentry.io/4512616286126160";
+
+/// Where this build sends reports: `VIXEN_SENTRY_DSN` when it was set for the build, otherwise
+/// Vixen's project in release builds and nowhere in development, so `cargo tauri dev` stays quiet.
+const DSN: Option<&str> = match option_env!("VIXEN_SENTRY_DSN") {
+    Some(dsn) => Some(dsn),
+    None if cfg!(debug_assertions) => None,
+    None => Some(SENTRY_DSN),
+};
 
 /// The most reports one run of Vixen sends, so an error in a loop can't flood the project.
 const MOST_REPORTS: usize = 50;
@@ -38,7 +46,10 @@ static SENT: AtomicUsize = AtomicUsize::new(0);
 /// Start reporting, if this build has somewhere to send reports. Nothing is sent until
 /// `set_sending(true)`. Keep the guard for the app's whole life: dropping it sends what's queued.
 pub fn start() -> Option<sentry::ClientInitGuard> {
-    let dsn = DSN.filter(|dsn| !dsn.trim().is_empty())?;
+    DSN.filter(|dsn| !dsn.trim().is_empty()).map(start_with)
+}
+
+fn start_with(dsn: &str) -> sentry::ClientInitGuard {
     let home = std::env::var("HOME").unwrap_or_default();
     let guard = sentry::init((dsn, options(home)));
     // A panic on the main thread can take the app down before the report leaves.
@@ -49,7 +60,7 @@ pub fn start() -> Option<sentry::ClientInitGuard> {
             client.flush(Some(PANIC_FLUSH));
         }
     }));
-    Some(guard)
+    guard
 }
 
 /// Turn sending on or off, as the Settings toggle says.
@@ -270,11 +281,18 @@ mod tests {
         assert_eq!(events[0].tags.get("part").map(String::as_str), Some("window"));
     }
 
-    /// Sends one report to the real project: `VIXEN_SENTRY_DSN=… npm run test:sentry`.
     #[test]
-    #[ignore = "sends a report to Sentry, from a build made with VIXEN_SENTRY_DSN"]
+    fn development_builds_send_no_reports() {
+        if option_env!("VIXEN_SENTRY_DSN").is_none() {
+            assert_eq!(DSN, None, "cargo tauri dev and the tests report nothing");
+        }
+    }
+
+    /// Sends one report to Vixen's project, as a release build would: `npm run test:sentry`.
+    #[test]
+    #[ignore = "sends a report to Sentry"]
     fn real_sentry_receives_a_scrubbed_report() {
-        let _guard = start().expect("VIXEN_SENTRY_DSN isn't set. Run VIXEN_SENTRY_DSN=… npm run test:sentry, with the DSN from the vixen project's Client Keys in Sentry.");
+        let _guard = start_with(DSN.unwrap_or(SENTRY_DSN));
         set_sending(true);
         let home = std::env::var("HOME").unwrap();
         error("Test report from real_sentry_receives_a_scrubbed_report", &format!("Couldn't read {home}/.vixen/x with sk-ant-api03-abcdefghijklmnopqrstuvwxyz."));
