@@ -773,7 +773,6 @@ function modelPickerHtml(agent: AgentView | null): string {
  * typed) in the middle with ⌘1–⌘9, effort on the right, and what the agent may do at the foot.
  */
 function modelMenuHtml(agent: AgentView | null, value: string, label: string, effort: string): string {
-    const runs = modelRuns();
     // An agent's conversation can only go on in the runtime it started in.
     const groups = agent ? Settings.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
     const query = agentState.modelQuery;
@@ -789,18 +788,7 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
                   )
                   .join('')}</div>`
             : '';
-    const list = models.length
-        ? models
-              .map(({ group, option }, index) => {
-                  const name = Settings.choiceName(option.value, groups, runs) ?? option.label;
-                  const picked = option.value === value;
-                  return `
-                    <button type="button" role="option" aria-selected="${picked}" class="dropdown-option ${picked ? 'selected' : ''}" data-agent-model="${escapeHtml(option.value)}" title="${escapeHtml(option.model || name)}">
-                        ${providerIcon(group.kind)}<span class="dropdown-option-label">${escapeHtml(name)}</span>${picked ? check : ''}${index < 9 ? `<kbd class="model-key">⌘${index + 1}</kbd>` : ''}
-                    </button>`;
-              })
-              .join('')
-        : `<div class="model-none">No model matches “${escapeHtml(query)}”.</div>`;
+    const list = modelListHtml(models, groups, value, query);
     const efforts = Settings.efforts
         .map(
             (choice) =>
@@ -811,7 +799,7 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
     const modes = Settings.permissionModes
         .map(
             (mode) =>
-                `<button type="button" class="effort-choice ${mode.value === permission ? 'selected' : ''} ${mode.value === 'allowAll' ? 'warn' : ''}" data-agent-permission="${escapeHtml(mode.value)}" aria-pressed="${mode.value === permission}" title="${escapeHtml(mode.help)}">${escapeHtml(mode.label)}</button>`,
+                `<button type="button" class="effort-choice ${mode.value === permission ? 'selected' : ''}" data-agent-permission="${escapeHtml(mode.value)}" aria-pressed="${mode.value === permission}" title="${escapeHtml(mode.help)}">${escapeHtml(mode.label)}</button>`,
         )
         .join('');
     return `
@@ -829,6 +817,47 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
             </div>
             <div class="model-menu-foot" role="group" aria-label="Permissions">${agentIcons.shield}<div class="effort-row">${modes}</div></div>
         </div>`;
+}
+
+/** The models the menu lists, each with ⌘ and its place for the first nine. */
+function modelListHtml(models: Agents.MenuModel[], groups: Settings.ChoiceGroup[], value: string, query: string): string {
+    if (!models.length) return `<div class="model-none">No model matches “${escapeHtml(query)}”.</div>`;
+    const runs = modelRuns();
+    const check = '<svg class="option-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
+    return models
+        .map(({ group, option }, index) => {
+            const name = Settings.choiceName(option.value, groups, runs) ?? option.label;
+            const picked = option.value === value;
+            return `
+                <button type="button" role="option" aria-selected="${picked}" class="dropdown-option ${picked ? 'selected' : ''}" data-agent-model="${escapeHtml(option.value)}" title="${escapeHtml(option.model || name)}">
+                    ${providerIcon(group.kind)}<span class="dropdown-option-label">${escapeHtml(name)}</span>${picked ? check : ''}${index < 9 ? `<kbd class="model-key">⌘${index + 1}</kbd>` : ''}
+                </button>`;
+        })
+        .join('');
+}
+
+/**
+ * Show another provider's models, or the matches for what's typed, in the open model menu:
+ * only its list and the provider marks change, so the menu doesn't flash or move.
+ */
+function refreshModelMenu(): void {
+    const menu = $('#model-slot .model-menu');
+    if (!menu) return renderPickers();
+    const agent = selectedAgent();
+    const value = agent ? (agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
+    const groups = agent ? Settings.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
+    const query = agentState.modelQuery;
+    const provider = agentState.modelProvider ?? Agents.modelMenuProvider(groups, value);
+    for (const item of menu.querySelectorAll<HTMLElement>('[data-model-rail]')) {
+        const active = item.dataset.modelRail === provider && !query;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-selected', String(active));
+    }
+    const list = menu.querySelector('.model-menu-list');
+    if (list) {
+        list.innerHTML = modelListHtml(Agents.modelMenuModels(groups, provider, query), groups, value, query);
+        list.scrollTop = 0;
+    }
 }
 
 /** The model ⌘1–⌘9 picks while the model menu is open. */
@@ -891,10 +920,10 @@ function newTaskHeadingHtml(project: Project | null): string {
 function permissionChipHtml(agent: AgentView | null): string {
     const value = permissionOf(agent);
     if (!agent) {
-        return `<button type="button" class="under-button access-button ${value === 'allowAll' ? 'warn' : ''}" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
+        return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
     }
     if (value === agentState.defaultPermission) return '';
-    return `<button type="button" class="composer-chip mode-chip ${value === 'allowAll' ? 'warn' : ''}" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
+    return `<button type="button" class="composer-chip mode-chip" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
 }
 
 async function pickPermission(value: string): Promise<void> {
@@ -2031,8 +2060,10 @@ function bindAgentEvents(): void {
         if (target.dataset.modelRail !== undefined) {
             agentState.modelProvider = target.dataset.modelRail;
             agentState.modelQuery = '';
-            renderPickers();
-            $<HTMLInputElement>('#model-search')?.focus();
+            const search = $<HTMLInputElement>('#model-search');
+            if (search) search.value = '';
+            refreshModelMenu();
+            search?.focus();
             return;
         }
         if (target.dataset.agentModel !== undefined) {
@@ -2187,7 +2218,7 @@ function bindAgentEvents(): void {
     document.addEventListener('input', (event) => {
         if (!(event.target instanceof HTMLInputElement) || event.target.id !== 'model-search') return;
         agentState.modelQuery = event.target.value;
-        renderPickers();
+        refreshModelMenu();
     });
     document.addEventListener('keydown', (event) => {
         // Enter in the model search picks the first model it lists.

@@ -3779,11 +3779,6 @@ button.panel-row:hover {
     opacity: 1;
 }
 
-.composer-chip.warn {
-    background: var(--amber-soft);
-    color: var(--amber);
-}
-
 .composer-chip-label {
     max-width: 200px;
     overflow: hidden;
@@ -3919,10 +3914,6 @@ button.panel-row:hover {
 .under-button svg {
     width: 13px;
     height: 13px;
-}
-
-.under-button.warn {
-    color: var(--amber);
 }
 
 .new-task-project {
@@ -5015,9 +5006,11 @@ a.panel-row {
     width: 520px;
 }
 
+/* One height whichever provider is shown, so switching doesn't resize the menu. */
 .model-menu-body {
     display: flex;
     flex: 1;
+    height: 248px;
     min-height: 0;
 }
 
@@ -5027,7 +5020,9 @@ a.panel-row {
     flex-direction: column;
     gap: 4px;
     padding: 8px 6px;
+    overflow-x: hidden;
     overflow-y: auto;
+    scrollbar-width: none;
     border-right: 1px solid var(--border);
 }
 
@@ -5209,10 +5204,4 @@ a.panel-row {
 
 .model-menu-foot .effort-row {
     padding: 0;
-}
-
-.effort-choice.warn.selected {
-    border-color: color-mix(in srgb, var(--amber) 55%, transparent);
-    background: var(--amber-soft);
-    color: var(--amber);
 }

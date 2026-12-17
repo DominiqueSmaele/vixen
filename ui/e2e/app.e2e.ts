@@ -188,7 +188,12 @@ test('the model button shows the provider’s mark and the version an alias last
     await page.click('#model-slot [data-agent-model-menu]');
     expect(await page.text('[data-agent-model="claude_code|opus"]')).toContain('Opus 5.5');
     expect(await page.eval<number>(`document.querySelectorAll('#model-slot .model-rail-item svg.provider-icon').length`), 'each provider has its mark down the side').toBe(2);
+    await page.waitFor(`!document.getAnimations().length`, 'the menu to finish opening');
+    const menu = await page.box('#model-slot .model-menu');
+    await page.eval(`document.querySelector('#model-slot .model-menu').dataset.first = 'yes'`);
     await page.click('[data-model-rail="g"]');
+    expect(await page.eval<string>(`document.querySelector('#model-slot .model-menu')?.dataset.first`), 'the menu stays, so it doesn’t flash').toBe('yes');
+    expect(await page.box('#model-slot .model-menu'), 'nor move or change size').toEqual(menu);
     await page.click('[data-agent-model="g|gemini-flash-latest"]');
     await page.waitFor(`document.querySelector('#model-slot .dropdown-button-label')?.innerText === 'Gemini Flash Latest'`, 'the other provider');
     expect(await page.clipped('#new-agent-composer')).toEqual([]);
@@ -352,7 +357,7 @@ test('Allow all can be picked for a new task and in Settings', async () => {
     expect(await page.text('.composer-under .access-button'), 'under the box, beside the project').toBe('Auto');
     await page.click('.composer-under .access-button');
     await page.click('[data-agent-permission="allowAll"]');
-    await page.waitFor(`document.querySelector('.access-button.warn')?.innerText === 'Allow all'`, 'the mode under the box, in a warning colour');
+    await page.waitFor(`document.querySelector('.access-button')?.innerText === 'Allow all'`, 'the mode under the box');
     await page.click('#new-agent-input');
     await page.type('Clean up the cart');
     await page.press('Enter');
