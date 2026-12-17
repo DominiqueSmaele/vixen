@@ -7,6 +7,7 @@ import { type Item, Palette, type Target } from './palette-logic.ts';
 import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
 import { openSetup } from './setup.ts';
+import { showShortcuts } from './shortcuts.ts';
 
 const paletteState = {
     mode: 'main' as 'main' | 'add',
@@ -157,6 +158,7 @@ async function choose(target: Target): Promise<void> {
             closePalette();
             if (target.action === 'new-task') showNewTask();
             else if (target.action === 'setup') void openSetup();
+            else if (target.action === 'shortcuts') showShortcuts();
             else setView(target.action);
             return;
         case 'project':

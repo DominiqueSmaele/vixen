@@ -1,0 +1,84 @@
+// Vixen's keyboard shortcuts: which key does what, and the list ⌘/ shows. No DOM here.
+
+export type Action =
+    | 'new-task'
+    | 'palette'
+    | 'terminal'
+    | 'agents'
+    | 'mail'
+    | 'services'
+    | 'settings'
+    | 'next-task'
+    | 'previous-task'
+    | 'stop'
+    | 'focus-message'
+    | 'find-task'
+    | 'shortcuts';
+
+/** The parts of a key press a shortcut depends on, as a KeyboardEvent has them. */
+export type Press = { key: string; code?: string; metaKey: boolean; shiftKey: boolean; altKey: boolean; ctrlKey: boolean };
+
+/** Every shortcut, in the order ⌘/ lists them. `keys` is how macOS writes it. */
+export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
+    { action: 'new-task', keys: '⌘N', label: 'New task' },
+    { action: 'palette', keys: '⌘K', label: 'Start, open or find anything' },
+    { action: 'focus-message', keys: '⌘L', label: 'Write a message' },
+    { action: 'find-task', keys: '⌘F', label: 'Search tasks (in Mail: search mail)' },
+    { action: 'previous-task', keys: '⌥⌘↑', label: 'Previous task' },
+    { action: 'next-task', keys: '⌥⌘↓', label: 'Next task' },
+    { action: 'stop', keys: '⌘.', label: 'Stop the agent' },
+    { action: 'terminal', keys: '⌘J', label: 'Show or hide the terminal' },
+    { action: 'agents', keys: '⌘1', label: 'Tasks' },
+    { action: 'mail', keys: '⌘2', label: 'Mail' },
+    { action: 'services', keys: '⌘3', label: 'Services' },
+    { action: 'settings', keys: '⌘,', label: 'Settings' },
+    { action: 'shortcuts', keys: '⌘/', label: 'Keyboard shortcuts' },
+];
+
+/** The keys of an action, as ⌘K and ⌘/ show them. */
+export function keysOf(action: Action): string {
+    return SHORTCUTS.find((shortcut) => shortcut.action === action)?.keys ?? '';
+}
+
+/**
+ * What a key press does, or null if it isn't a shortcut. Every shortcut holds ⌘ and never
+ * Control. ⌘⇧[ and ⌘⇧] also move between tasks, as they move between tabs in browsers;
+ * they are read by the key's place, since Shift turns [ into { on most keyboards.
+ */
+export function actionFor(press: Press): Action | null {
+    if (!press.metaKey || press.ctrlKey) return null;
+    const key = press.key.length === 1 ? press.key.toLowerCase() : press.key;
+    if (press.altKey) {
+        if (press.shiftKey) return null;
+        if (key === 'ArrowUp') return 'previous-task';
+        if (key === 'ArrowDown') return 'next-task';
+        return null;
+    }
+    if (press.shiftKey) {
+        if (press.code === 'BracketLeft') return 'previous-task';
+        if (press.code === 'BracketRight') return 'next-task';
+        return null;
+    }
+    const plain: Record<string, Action> = {
+        n: 'new-task',
+        k: 'palette',
+        j: 'terminal',
+        l: 'focus-message',
+        f: 'find-task',
+        '.': 'stop',
+        '1': 'agents',
+        '2': 'mail',
+        '3': 'services',
+        ',': 'settings',
+        '/': 'shortcuts',
+    };
+    return plain[key] ?? null;
+}
+
+/** The task a step away from the selected one, in the sidebar's order; the first when none is selected. */
+export function stepTask(ids: string[], selected: string | null | undefined, step: 1 | -1): string | null {
+    if (!ids.length) return null;
+    const at = selected ? ids.indexOf(selected) : -1;
+    if (at < 0) return step === 1 ? ids[0] : (ids.at(-1) ?? null);
+    return ids[Math.min(ids.length - 1, Math.max(0, at + step))];
+}

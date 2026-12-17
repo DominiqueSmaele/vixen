@@ -1,0 +1,50 @@
+import { expect, test } from 'vitest';
+import { SHORTCUTS, actionFor, keysOf, stepTask } from '../shortcuts-logic.ts';
+import type { Press } from '../shortcuts-logic.ts';
+
+const press = (key: string, more: Partial<Press> = {}): Press => ({ key, metaKey: true, shiftKey: false, altKey: false, ctrlKey: false, ...more });
+
+test('the common Mac shortcuts each do one thing', () => {
+    expect(actionFor(press('n'))).toBe('new-task');
+    expect(actionFor(press('k'))).toBe('palette');
+    expect(actionFor(press(','))).toBe('settings');
+    expect(actionFor(press('.'))).toBe('stop');
+    expect(actionFor(press('1'))).toBe('agents');
+    expect(actionFor(press('2'))).toBe('mail');
+    expect(actionFor(press('3'))).toBe('services');
+    expect(actionFor(press('/'))).toBe('shortcuts');
+    expect(actionFor(press('L', { key: 'L' })), 'with Caps Lock on too').toBe('focus-message');
+});
+
+test('tasks are stepped through with ⌥⌘ and the arrows, or ⌘⇧ and the brackets wherever they sit', () => {
+    expect(actionFor(press('ArrowDown', { altKey: true }))).toBe('next-task');
+    expect(actionFor(press('ArrowUp', { altKey: true }))).toBe('previous-task');
+    expect(actionFor(press('}', { shiftKey: true, code: 'BracketRight' }))).toBe('next-task');
+    expect(actionFor(press('{', { shiftKey: true, code: 'BracketLeft' }))).toBe('previous-task');
+});
+
+test('keys without ⌘, or with Control, or with other modifiers are left alone', () => {
+    expect(actionFor(press('n', { metaKey: false }))).toBe(null);
+    expect(actionFor(press('n', { ctrlKey: true }))).toBe(null);
+    expect(actionFor(press('n', { shiftKey: true }))).toBe(null);
+    expect(actionFor(press('k', { altKey: true }))).toBe(null);
+    expect(actionFor(press('c')), '⌘C copies as usual').toBe(null);
+    expect(actionFor(press('4'))).toBe(null);
+});
+
+test('every shortcut is listed once, with the keys that trigger it', () => {
+    const actions = SHORTCUTS.map((shortcut) => shortcut.action);
+    expect(new Set(actions).size).toBe(actions.length);
+    expect(keysOf('settings')).toBe('⌘,');
+    expect(keysOf('next-task')).toBe('⌥⌘↓');
+});
+
+test('stepping goes through the tasks in order and stops at either end', () => {
+    const ids = ['a', 'b', 'c'];
+    expect(stepTask(ids, 'a', 1)).toBe('b');
+    expect(stepTask(ids, 'c', 1)).toBe('c');
+    expect(stepTask(ids, 'a', -1)).toBe('a');
+    expect(stepTask(ids, null, 1), 'none selected starts at the top').toBe('a');
+    expect(stepTask(ids, 'gone', -1), 'or the bottom going up').toBe('c');
+    expect(stepTask([], 'a', 1)).toBe(null);
+});

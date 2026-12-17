@@ -131,6 +131,48 @@ test('the project menu also offers branches that are only on origin', async () =
     expect((await page.calls('create_agent'))[0]).toMatchObject({ projectId: 'shop', baseBranch: 'origin/release-2' });
 });
 
+test('common shortcuts switch views, step through tasks, stop an agent and list themselves', async () => {
+    const working = agent({ id: 'busy', project_id: 'shop', title: 'Speed up the cart', status: 'working', running: true, base_commit: 'abc' });
+    const page = await open({ agents: [working, agent({ id: 'other', project_id: 'shop', title: 'Fix the footer', base_commit: 'abc' })] });
+    await page.press(',', { meta: true });
+    await page.waitFor(`document.querySelector('#view-settings')?.classList.contains('active')`, '⌘, to open Settings');
+    await page.press('2', { meta: true });
+    await page.waitFor(`document.querySelector('#view-mail')?.classList.contains('active')`, '⌘2 to open Mail');
+    await page.press('3', { meta: true });
+    await page.waitFor(`document.querySelector('#view-services')?.classList.contains('active')`, '⌘3 to open Services');
+
+    if (!(await page.visible('.task-card[data-agent="other"]'))) await page.click('[data-toggle-group="settled"]');
+    const order = await page.eval<string[]>(`[...document.querySelectorAll('#task-list [data-agent], #task-groups [data-agent]')].map((card) => card.dataset.agent)`);
+    expect([...order].sort()).toEqual(['busy', 'other']);
+    await page.press('ArrowDown', { meta: true, alt: true });
+    await page.waitFor(`document.querySelector('.task-card.selected')?.dataset.agent === '${order[0]}'`, '⌥⌘↓ to open the first task');
+    expect(await page.eval<boolean>(`document.querySelector('#view-agents')?.classList.contains('active')`), 'back on the tasks').toBe(true);
+    await page.press('}', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('.task-card.selected')?.dataset.agent === '${order[1]}'`, '⌘⇧] to open the next');
+    await page.press('ArrowUp', { meta: true, alt: true });
+    await page.waitFor(`document.querySelector('.task-card.selected')?.dataset.agent === '${order[0]}'`, '⌥⌘↑ to go back');
+
+    if (order[0] !== 'busy') await page.press('ArrowDown', { meta: true, alt: true });
+    await page.waitFor(`document.querySelector('.task-card.selected')?.dataset.agent === 'busy'`, 'the working task');
+    await page.press('.', { meta: true });
+    await page.waitFor(`window.vixenFake.callsOf('stop_agent').length === 1`, '⌘. to stop it');
+    expect((await page.calls('stop_agent'))[0]).toEqual({ id: 'busy' });
+
+    await page.click('[data-toggle-group="settled"]');
+    await page.press('l', { meta: true });
+    await page.waitFor(`document.activeElement?.id === 'agent-input'`, '⌘L to put the keyboard in the message box');
+    await page.press('f', { meta: true });
+    await page.waitFor(`document.activeElement?.id === 'task-search'`, '⌘F to search tasks');
+
+    await page.press('/', { meta: true });
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, '⌘/ to list the shortcuts');
+    expect(await page.text('#dialog-body')).toContain('Next task');
+    expect(await page.text('#dialog-body')).toContain('⌥⌘↓');
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'Escape to close it');
+});
+
 test('the + menu turns on Lead and Start after as chips that turn them off again', async () => {
     const page = await open();
     await page.click('[data-action="composer-more"]');

@@ -2158,6 +2158,35 @@ svg.provider-icon.plain {
     margin-top: 12px;
 }
 
+.shortcut-list {
+    display: grid;
+    min-width: 320px;
+    margin: 4px 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.shortcut-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+    padding: 6px 0;
+    color: var(--text);
+    font-size: 13px;
+}
+
+.shortcut-row + .shortcut-row {
+    border-top: 1px solid var(--border);
+}
+
+.shortcut-keys {
+    color: var(--muted);
+    font-family: var(--font);
+    font-size: 12px;
+    letter-spacing: 0.04em;
+}
+
 .dialog-actions {
     display: flex;
     justify-content: flex-end;

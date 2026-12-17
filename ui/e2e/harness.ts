@@ -228,8 +228,8 @@ export class Page {
         await this.send('Input.insertText', { text });
     }
 
-    /** Press a key, such as Enter or Escape, or ⌘J as `{ key: 'j', meta: true }`. */
-    async press(key: string, { meta = false } = {}): Promise<void> {
+    /** Press a key, such as Enter or Escape, or ⌘J as `press('j', { meta: true })`. */
+    async press(key: string, { meta = false, alt = false, shift = false } = {}): Promise<void> {
         const special: Record<string, { code: string; keyCode: number; text?: string }> = {
             Enter: { code: 'Enter', keyCode: 13, text: '\r' },
             Escape: { code: 'Escape', keyCode: 27 },
@@ -239,13 +239,20 @@ export class Page {
             ArrowRight: { code: 'ArrowRight', keyCode: 39 },
             Tab: { code: 'Tab', keyCode: 9 },
             Backspace: { code: 'Backspace', keyCode: 8 },
+            ',': { code: 'Comma', keyCode: 188 },
+            '.': { code: 'Period', keyCode: 190 },
+            '/': { code: 'Slash', keyCode: 191 },
+            '{': { code: 'BracketLeft', keyCode: 219 },
+            '}': { code: 'BracketRight', keyCode: 221 },
         };
         const known = special[key] ?? {
             code: /^\d$/.test(key) ? `Digit${key}` : `Key${key.toUpperCase()}`,
             keyCode: key.toUpperCase().charCodeAt(0),
             text: meta ? undefined : key,
         };
-        const event = { key, code: known.code, windowsVirtualKeyCode: known.keyCode, modifiers: meta ? 4 : 0 };
+        // As Chrome counts them: Alt 1, Control 2, Meta 4, Shift 8.
+        const modifiers = (alt ? 1 : 0) | (meta ? 4 : 0) | (shift ? 8 : 0);
+        const event = { key, code: known.code, windowsVirtualKeyCode: known.keyCode, modifiers };
         await this.send('Input.dispatchKeyEvent', { type: known.text ? 'keyDown' : 'rawKeyDown', ...event, text: known.text });
         await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
     }

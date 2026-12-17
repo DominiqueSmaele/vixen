@@ -5,6 +5,8 @@ import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
+import * as Shortcuts from './shortcuts-logic.ts';
+import { showShortcuts } from './shortcuts.ts';
 import type { MenuEntry } from './context-menu.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { AgentEntry } from './rust/AgentEntry.ts';
@@ -2203,20 +2205,61 @@ function bindAgentEvents(): void {
 
     document.addEventListener('keydown', (event) => {
         // The sidebar is on every page, so these work from all of them.
-        if (!need('#dialog').hidden) return;
-        if (event.metaKey && event.key === 'n') {
-            event.preventDefault();
-            showNewTask(selectedAgent()?.project_id);
+        if (!need('#dialog').hidden || event.isComposing) return;
+        const action = Shortcuts.actionFor(event);
+        if (!action) return;
+        // The open model menu uses ⌘1–⌘9 for its models; the palette takes the keys while it's open.
+        if (agentState.openMenu === 'model' && /^[1-9]$/.test(event.key)) return;
+        if (!need('#palette').hidden && action !== 'palette') return;
+        const agent = state.view === 'agents' ? selectedAgent() : null;
+        switch (action) {
+            case 'new-task':
+                showNewTask(selectedAgent()?.project_id);
+                break;
+            case 'palette':
+                if (need('#palette').hidden) openPalette();
+                else closePalette();
+                break;
+            case 'terminal':
+                if (!agent) return;
+                handleAction('toggle-terminal', agent);
+                break;
+            case 'agents':
+            case 'mail':
+            case 'services':
+            case 'settings':
+                setView(action);
+                break;
+            case 'next-task':
+            case 'previous-task': {
+                const ids = [...document.querySelectorAll<HTMLElement>('#task-list [data-agent], #task-groups [data-agent]')].map((card) => card.dataset.agent ?? '');
+                const next = Shortcuts.stepTask(ids, state.view === 'agents' ? agentState.selectedAgentId : null, action === 'next-task' ? 1 : -1);
+                if (!next) return;
+                void selectAgent(next);
+                break;
+            }
+            case 'stop':
+                if (!agent?.running) return;
+                handleAction('stop', agent);
+                break;
+            case 'focus-message': {
+                setView('agents');
+                const input = $<HTMLTextAreaElement>('#agent-input, #new-agent-input');
+                if (!input) return;
+                input.focus();
+                input.setSelectionRange(input.value.length, input.value.length);
+                break;
+            }
+            case 'find-task':
+                // Mail has its own search on ⌘F.
+                if (state.view !== 'agents') return;
+                need<HTMLInputElement>('#task-search').select();
+                break;
+            case 'shortcuts':
+                showShortcuts();
+                break;
         }
-        if (event.metaKey && event.key === 'k') {
-            event.preventDefault();
-            if (need('#palette').hidden) openPalette();
-            else closePalette();
-        }
-        if (event.metaKey && event.key === 'j' && state.view === 'agents' && selectedAgent()) {
-            event.preventDefault();
-            handleAction('toggle-terminal', selectedAgent());
-        }
+        event.preventDefault();
     });
 
     // The Settings page announces which models agents can use.

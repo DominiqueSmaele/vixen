@@ -4,10 +4,11 @@ import type { AgentView } from './rust/AgentView.ts';
 import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
 import type { Project } from './rust/Project.ts';
+import { keysOf } from './shortcuts-logic.ts';
 
 /** What choosing an item does. */
 export type Target =
-    | { kind: 'action'; action: 'new-task' | 'add-project' | 'mail' | 'services' | 'settings' | 'setup' }
+    | { kind: 'action'; action: 'new-task' | 'add-project' | 'mail' | 'services' | 'settings' | 'setup' | 'shortcuts' }
     | { kind: 'project'; id: string }
     | { kind: 'task'; id: string }
     | { kind: 'found'; path: string }
@@ -22,7 +23,7 @@ const RECENT_TASKS = 6;
 const MOST = 50;
 
 const actions: Item[] = [
-    { key: 'new-task', group: 'Actions', label: 'New task', hint: '', shortcut: '⌘N', target: { kind: 'action', action: 'new-task' } },
+    { key: 'new-task', group: 'Actions', label: 'New task', hint: '', shortcut: keysOf('new-task'), target: { kind: 'action', action: 'new-task' } },
     {
         key: 'add-project',
         group: 'Actions',
@@ -31,10 +32,11 @@ const actions: Item[] = [
         shortcut: '',
         target: { kind: 'action', action: 'add-project' },
     },
-    { key: 'mail', group: 'Actions', label: 'Open Mail', hint: '', shortcut: '', target: { kind: 'action', action: 'mail' } },
-    { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: '', target: { kind: 'action', action: 'services' } },
-    { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: '', target: { kind: 'action', action: 'settings' } },
+    { key: 'mail', group: 'Actions', label: 'Open Mail', hint: '', shortcut: keysOf('mail'), target: { kind: 'action', action: 'mail' } },
+    { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: keysOf('services'), target: { kind: 'action', action: 'services' } },
+    { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: keysOf('settings'), target: { kind: 'action', action: 'settings' } },
     { key: 'setup', group: 'Actions', label: 'Open Setup', hint: 'Agents, projects and tools on this Mac', shortcut: '', target: { kind: 'action', action: 'setup' } },
+    { key: 'shortcuts', group: 'Actions', label: 'Keyboard shortcuts', hint: '', shortcut: keysOf('shortcuts'), target: { kind: 'action', action: 'shortcuts' } },
 ];
 
 /**
