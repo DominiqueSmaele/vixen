@@ -4299,6 +4299,50 @@ async fn a_working_task_can_be_forked_from_one_of_its_messages_but_not_from_now(
 }
 
 #[tokio::test]
+async fn a_fork_of_a_worker_is_a_task_of_its_own_that_stays_when_the_lead_is_discarded() {
+    let fixture = Fixture::new("fork-worker");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "please-write a file", false).unwrap().agent.id;
+    fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+
+    let fork = fixture.manager.fork(&worker, None).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert_eq!((fork.parent_id.as_deref(), fork.role, fork.reports), (None, Role::Solo, false), "out of the lead's team");
+    assert!(fixture.manager.children(&lead).iter().all(|child| child.id != fork.id));
+    assert!(fixture.manager.child(&lead, &fork.id).is_err(), "the lead's tools can't reach it");
+
+    fixture.manager.discard(&lead).await.unwrap();
+
+    assert!(fixture.manager.agent(&worker).is_err(), "the worker went with its lead");
+    assert_eq!(fixture.manager.agent(&fork.id).unwrap().status, AgentStatus::Idle, "the fork stays");
+    assert!(fork.worktree.join("made.txt").exists(), "with its files");
+    assert!(git::has_branch(&fixture.test.repo, &fork.branch), "and its branch");
+}
+
+#[tokio::test]
+async fn a_fork_of_a_lead_leads_without_its_sources_workers() {
+    let fixture = Fixture::new("fork-lead");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+
+    let fork = fixture.manager.fork(&lead, None).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+
+    assert_eq!((fork.parent_id.as_deref(), fork.role), (None, Role::Lead));
+    assert!(fixture.manager.children(&fork.id).is_empty(), "the workers stay with the lead they belong to");
+    assert!(fixture.manager.child(&fork.id, &worker).is_err());
+    fixture.manager.discard(&fork.id).await.unwrap();
+    assert_eq!(fixture.manager.agent(&worker).unwrap().parent_id.as_deref(), Some(lead.as_str()), "discarding the fork leaves them be");
+}
+
+#[tokio::test]
 async fn forking_an_engine_task_copies_its_history_up_to_the_message() {
     let api = MockApi::start(vec![(200, text_reply("One done.")), (200, text_reply("Two done.")), (200, text_reply("Forked and done."))]).await;
     let fixture = Fixture::new("fork-engine");
