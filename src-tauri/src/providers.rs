@@ -181,10 +181,12 @@ pub const KINDS: &[Kind] = &[
         chat_path: "",
         needs_base_url: false,
         builtin: false,
+        // Google's aliases for its newest models: a key made today can't use a model from
+        // last year (2.5 Flash answers "no longer available to new users"), and these follow.
         seeds: seeds![
-            "gemini-2.5-pro" => "Gemini 2.5 Pro",
-            "gemini-2.5-flash" => "Gemini 2.5 Flash",
-            "gemini-2.5-flash-lite" => "Gemini 2.5 Flash-Lite",
+            "gemini-pro-latest" => "Gemini Pro Latest",
+            "gemini-flash-latest" => "Gemini Flash Latest",
+            "gemini-flash-lite-latest" => "Gemini Flash-Lite Latest",
         ],
     },
     Kind {
@@ -692,6 +694,11 @@ mod tests {
                 validate_model_id(seed.id).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_new_gemini_provider_starts_on_models_that_follow_googles_newest() {
+        assert_eq!(provider("google").models, ["gemini-pro-latest", "gemini-flash-latest", "gemini-flash-lite-latest"]);
     }
 
     #[test]

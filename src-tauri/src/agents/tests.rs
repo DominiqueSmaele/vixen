@@ -1898,7 +1898,7 @@ fn real_api_options(mut options: AgentOptions) -> AgentOptions {
             "anthropic" => "claude-haiku-5-5",
             "openrouter" => "anthropic/claude-haiku-5.5",
             "openai" => "gpt-5-mini",
-            "google" => "gemini-2.5-flash",
+            "google" => "gemini-flash-lite-latest",
             _ => provider.models.first().map(String::as_str).expect("set VIXEN_TEST_MODEL to one of the provider's models"),
         }
         .to_string()
