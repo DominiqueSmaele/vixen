@@ -3,6 +3,7 @@
 // tests drive it from outside through `window.vixenFake`. Loaded before main.ts.
 
 import type { AgentView } from '../rust/AgentView.ts';
+import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
 import type { Entry } from '../rust/Entry.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
@@ -25,6 +26,8 @@ type Call = { command: string; args: Record<string, unknown> };
 /** What a test can change about the world the UI starts in. */
 export type Scenario = {
     agents?: AgentView[];
+    /** Tasks in the archive. */
+    archived?: ArchivedTask[];
     transcripts?: Record<string, Entry[]>;
     usage?: Usage | null;
     preferences?: Partial<Preferences>;
@@ -210,6 +213,7 @@ function settingsView(): SettingsView {
 const scenario: Scenario = (window as unknown as { vixenScenario?: Scenario }).vixenScenario ?? {};
 const state = {
     agents: scenario.agents ?? [ready, looking],
+    archived: scenario.archived ?? [],
     transcripts: scenario.transcripts ?? transcripts,
     usage:
         scenario.usage === undefined
@@ -258,6 +262,19 @@ function typeInShell(id: string, data: string): void {
     }
 }
 
+/** An agent as the archive lists it: what was said in its conversation, and its branch kept. */
+function toArchive(view: AgentView): ArchivedTask {
+    const { pending_permissions: _permissions, running: _running, dev_server: _devServer, runtime: _runtime, ...task } = view;
+    const text = (state.transcripts[view.id] ?? []).map((entry) => (entry.kind === 'user' || entry.kind === 'assistant' ? entry.text : '')).join('\n');
+    return {
+        ...task,
+        archived: { at: new Date().toISOString(), work: null },
+        env: { port: null, database: null, redis_db: null, mail_user: null, changed: [] },
+        text,
+        branch_exists: true,
+    };
+}
+
 /** Commands that change something and send nothing back. */
 const quiet = new Set([
     'answer_permission',
@@ -287,6 +304,32 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return state.projects;
         case 'list_agents':
             return state.agents;
+        case 'list_archived':
+            return state.archived;
+        case 'archive_agent': {
+            const view = state.agents.find((candidate) => candidate.id === id);
+            if (!view) throw 'That agent no longer exists.';
+            const task = toArchive(view);
+            state.agents = state.agents.filter((candidate) => candidate.id !== id);
+            state.archived = [...state.archived, task];
+            emit('agent-archived', task);
+            return null;
+        }
+        case 'restore_agent': {
+            const task = state.archived.find((candidate) => candidate.id === id);
+            if (!task) throw "This task isn't archived.";
+            const { text: _text, branch_exists: _branchExists, ...fields } = task;
+            const restored = agent({ ...fields, archived: null, status: 'preparing' });
+            state.archived = state.archived.filter((candidate) => candidate.id !== id);
+            state.agents = [...state.agents, restored];
+            emit('agent-changed', restored);
+            return restored;
+        }
+        case 'discard_agent':
+            state.agents = state.agents.filter((candidate) => candidate.id !== id);
+            state.archived = state.archived.filter((candidate) => candidate.id !== id);
+            emit('agent-removed', { id });
+            return null;
         case 'list_templates':
             return [];
         case 'list_mails':

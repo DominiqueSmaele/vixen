@@ -2,6 +2,7 @@
 //! Claude Code CLI (driven headless over stream-json) or in Vixen's own engine on any
 //! provider's API; both report the same events, so Vixen draws the conversation itself.
 
+mod archive;
 mod attachments;
 mod checkpoint;
 pub mod diff;
@@ -24,6 +25,7 @@ use crate::engine::rules::{Rules, Ruling};
 use crate::engine::tools::{BoxFuture, Decision, Extras, Toolbox};
 use crate::engine::{self, Input};
 use crate::providers::Endpoint;
+pub use archive::ArchivedTask;
 pub use attachments::Upload;
 pub use checkpoint::Checkpoint;
 use environment::{AgentEnv, Database};
@@ -204,6 +206,10 @@ pub struct Agent {
     pub tokens: Tokens,
     /// Finished or asking for something since the user last looked.
     pub unseen: bool,
+    /// Put away in the archive: its worktree, app and database are gone, its branch and
+    /// conversation stay. None while it is in the task list.
+    #[serde(default)]
+    pub archived: Option<archive::Archived>,
     /// The model picked for this agent. None follows the Settings page.
     #[serde(default)]
     pub choice: Option<ModelChoice>,
@@ -664,7 +670,7 @@ impl AgentManager {
 
     pub fn remove_project(&self, id: &str) -> Result<(), String> {
         if self.agents.lock().unwrap().values().any(|saved| saved.agent.project_id == id) {
-            return Err("Merge or discard this project's agents first.".into());
+            return Err("Merge or discard this project's agents first, and delete its archived tasks.".into());
         }
         let mut projects = self.projects.lock().unwrap();
         projects.retain(|project| project.id != id);
@@ -686,6 +692,11 @@ impl AgentManager {
     /// Whether the repository has its own setup script.
     pub fn has_repo_script(&self, id: &str) -> Result<bool, String> {
         Ok(self.project(id)?.path.join(setup::REPO_SCRIPT).is_file())
+    }
+
+    /// Whether the repository has its own teardown script.
+    pub fn has_repo_teardown(&self, id: &str) -> Result<bool, String> {
+        Ok(self.project(id)?.path.join(setup::REPO_TEARDOWN).is_file())
     }
 
     /// The branches a new agent in this project can start from.
@@ -713,7 +724,8 @@ impl AgentManager {
     pub fn views(&self) -> Vec<AgentView> {
         let agents = self.agents.lock().unwrap();
         let running = self.running.lock().unwrap();
-        let mut views: Vec<AgentView> = agents.values().map(|saved| self.view(saved, running.contains_key(&saved.agent.id))).collect();
+        let mut views: Vec<AgentView> =
+            agents.values().filter(|saved| saved.agent.archived.is_none()).map(|saved| self.view(saved, running.contains_key(&saved.agent.id))).collect();
         views.sort_by_key(|a| a.agent.created_at);
         views
     }
@@ -728,6 +740,7 @@ impl AgentManager {
             .lock()
             .unwrap()
             .values()
+            .filter(|saved| saved.agent.archived.is_none())
             .filter(|saved| saved.agent.status == AgentStatus::NeedsYou || (saved.agent.unseen && saved.agent.status != AgentStatus::Working))
             .count()
     }
@@ -813,6 +826,7 @@ impl AgentManager {
             cost_usd: 0.0,
             tokens: Tokens::default(),
             unseen: false,
+            archived: None,
             choice,
             model: None,
             effort,
@@ -993,6 +1007,9 @@ impl AgentManager {
             text => text,
         };
         let status = self.with_agent(id, |saved| saved.agent.status)?;
+        if self.is_archived(id) {
+            return Err(ARCHIVED.into());
+        }
         if status == AgentStatus::Preparing {
             return Err("The agent is still being set up. Try again in a moment.".into());
         }
@@ -1229,25 +1246,40 @@ impl AgentManager {
 
         let message = message.to_string();
         let repo = project.path.clone();
-        let outcome = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let merging = agent.clone();
+        let merged = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let agent = merging;
             git::commit_all(&agent.worktree, &message)?;
             git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch)?;
-            let pushed = if git::has_remote(&repo) {
+            Ok(if git::has_remote(&repo) {
                 match git::push(&repo, &agent.base_branch) {
                     Ok(()) => format!("Merged into {} and pushed.", agent.base_branch),
                     Err(error) => format!("Merged into {}, but the push failed: {error}", agent.base_branch),
                 }
             } else {
                 format!("Merged into {}. There's no remote to push to.", agent.base_branch)
-            };
-            {
-                git::drop_checkpoints(&repo, &agent.id);
-                git::remove_worktree(&repo, &agent.worktree, &agent.branch)
-            }?;
-            Ok(pushed)
+            })
         })
         .await
         .map_err(|e| e.to_string())?;
+        let outcome = match merged {
+            Ok(pushed) => {
+                // Only once the work is safely merged: teardown may throw away what's in the worktree.
+                let teardown = self.run_teardown_scripts(id).await;
+                let repo = project.path.clone();
+                tokio::task::spawn_blocking(move || {
+                    git::drop_checkpoints(&repo, &agent.id);
+                    git::remove_worktree(&repo, &agent.worktree, &agent.branch)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|()| match teardown {
+                    Some(warning) => format!("{pushed} {warning}"),
+                    None => pushed,
+                })
+            }
+            Err(error) => Err(error),
+        };
 
         match outcome {
             Ok(summary) => {
@@ -1265,23 +1297,26 @@ impl AgentManager {
         }
     }
 
-    /// Throw the agent's work away: process, worktree and branch.
-    pub async fn discard(&self, id: &str) -> Result<(), String> {
+    /// Throw the agent's work away: process, worktree and branch. Returns a sentence to show
+    /// when its teardown script failed; the rest is cleaned up all the same.
+    pub async fn discard(&self, id: &str) -> Result<Option<String>, String> {
         let agent = self.with_agent(id, |saved| saved.agent.clone())?;
+        let mut warnings = Vec::new();
         // Its workers and reviewers go with it.
         for child in self.children(id) {
-            Box::pin(self.discard(&child.id)).await?;
+            warnings.extend(Box::pin(self.discard(&child.id)).await?);
         }
         if agent.role == Role::Reviewer {
             // The worktree is its author's.
             self.kill(id);
             self.forget(id);
-            return Ok(());
+            return Ok(None);
         }
         let repo = self.project(&agent.project_id).map(|project| project.path).ok();
         self.kill(id);
         self.stop_dev_server(id);
         self.close_terminal(id);
+        warnings.extend(self.run_teardown_scripts(id).await);
         if let Some(repo) = repo {
             tokio::task::spawn_blocking(move || {
                 git::drop_checkpoints(&repo, &agent.id);
@@ -1293,7 +1328,7 @@ impl AgentManager {
         self.release(id).await;
         self.followers_held(id);
         self.forget(id);
-        Ok(())
+        Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
     }
 
     /// Give back what the agent's app was given: its database goes.
@@ -1341,6 +1376,9 @@ impl AgentManager {
     pub fn start_dev_server(self: &Arc<Self>, id: &str) -> Result<String, String> {
         let (worktree, env, project_id, base_commit) =
             self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.env.clone(), saved.agent.project_id.clone(), saved.agent.base_commit.clone()))?;
+        if self.is_archived(id) {
+            return Err(ARCHIVED.into());
+        }
         if base_commit.is_empty() {
             return Err("The agent's worktree isn't ready yet.".into());
         }
@@ -1494,6 +1532,9 @@ impl AgentManager {
 
     fn finishable(&self, id: &str) -> Result<(Agent, Project), String> {
         let agent = self.with_agent(id, |saved| saved.agent.clone())?;
+        if agent.archived.is_some() {
+            return Err(ARCHIVED.into());
+        }
         match agent.status {
             AgentStatus::Queued => Err("This task hasn't started yet.".into()),
             AgentStatus::Preparing => Err("The agent is still being set up.".into()),
@@ -1573,31 +1614,44 @@ impl AgentManager {
     }
 
     async fn prepare(&self, id: &str, project: &Project) -> Result<(), String> {
-        self.prepare_from(id, project, None).await
+        self.prepare_worktree(id, project, archive::Branch::New, None).await
     }
 
-    /// Make the agent's worktree, give its app what it needs and run the project's setup. A
-    /// fork's worktree starts with the files of its source's snapshot instead.
+    /// A fork's worktree: on a new branch, with the files of its source's snapshot.
     async fn prepare_from(&self, id: &str, project: &Project, fork: Option<fork::Start>) -> Result<(), String> {
+        self.prepare_worktree(id, project, archive::Branch::New, fork).await
+    }
+
+    /// Make the agent's worktree, on a new branch or on the branch it has already, and set it
+    /// up: files copied, its own environment, the setup scripts. A fork's new branch starts
+    /// with the files of its source's snapshot.
+    async fn prepare_worktree(&self, id: &str, project: &Project, branch_from: archive::Branch, fork: Option<fork::Start>) -> Result<(), String> {
+        let on_its_branch = branch_from != archive::Branch::New;
         let (worktree, branch, base) = self.with_agent(id, |saved| {
             (saved.agent.worktree.clone(), saved.agent.branch.clone(), saved.agent.start_from.clone().unwrap_or_else(|| saved.agent.base_branch.clone()))
         })?;
         let repo = project.path.clone();
         let settings = project.settings.clone();
         let target = worktree.clone();
-        let (commit, copied) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
-            let commit = match fork {
-                Some(fork) => {
+        let (commit, copied, put_back) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, Option<Entry>), String> {
+            let (commit, put_back) = match (branch_from, fork) {
+                (archive::Branch::Existing { work }, _) => (git::add_worktree(&repo, &target, &branch)?, work.map(|work| archive::put_back_work(&target, &work))),
+                (archive::Branch::New, Some(fork)) => {
                     fork::create_worktree(&repo, &target, &branch, &fork.snapshot)?;
-                    fork.base_commit
+                    (fork.base_commit, None)
                 }
-                None => git::create_worktree(&repo, &target, &branch, &base)?,
+                (archive::Branch::New, None) => (git::create_worktree(&repo, &target, &branch, &base)?, None),
             };
             let copied = setup::copy(&repo, &target, &settings)?;
-            Ok((commit, copied))
+            Ok((commit, copied, put_back))
         })
         .await
         .map_err(|e| e.to_string())??;
+        if let Some(notice) = put_back
+            && let Ok(index) = self.update(id, |saved| saved.transcript.push(notice))
+        {
+            self.emit_entry(id, index);
+        }
 
         let (env, problems) = self.give_environment(id, &worktree, &project.settings).await;
         let index = self.update(id, |saved| {
@@ -1605,7 +1659,10 @@ impl AgentManager {
             if let Ok(resolved) = std::fs::canonicalize(&saved.agent.worktree) {
                 saved.agent.worktree = resolved;
             }
-            saved.agent.base_commit = commit;
+            // On its own branch, its work still counts from where it branched off.
+            if !on_its_branch || saved.agent.base_commit.is_empty() {
+                saved.agent.base_commit = commit;
+            }
             saved.agent.env = env.clone();
             let copied = if copied.is_empty() { String::new() } else { format!(" Copied {} from the project.", copied.join(", ")) };
             let mut given = Vec::new();
@@ -1700,7 +1757,7 @@ impl AgentManager {
         for (n, (name, script)) in scripts.into_iter().enumerate() {
             let call = format!("setup-{n}");
             self.handle_event(id, Event::ToolUse { id: call.clone(), name: "Setup".into(), input: json!({ "name": name, "command": script }) });
-            let run = setup::run_script(&script, worktree, &variables).await;
+            let run = setup::run_script(&script, worktree, &variables, setup::SCRIPT_TIMEOUT).await;
             self.handle_event(id, Event::ToolResult { tool_use_id: call, output: run.output, is_error: !run.ok });
             if !run.ok {
                 let index = self
@@ -1709,6 +1766,66 @@ impl AgentManager {
             }
         }
         Ok(())
+    }
+
+    /// Run the project's teardown steps, then the repository's own `.vixen/teardown.sh`, in the
+    /// agent's worktree before it goes away, with the environment setup had. Their output shows
+    /// in the conversation. One that fails doesn't stop the cleanup: the sentence returned says so.
+    async fn run_teardown_scripts(&self, id: &str) -> Option<String> {
+        let (worktree, base_commit, looking, project_id) =
+            self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone(), saved.agent.looking, saved.agent.project_id.clone())).ok()?;
+        if base_commit.is_empty() || looking || !worktree.is_dir() {
+            return None;
+        }
+        let settings = self.project(&project_id).ok()?.settings;
+        let mut scripts = Vec::new();
+        if !settings.teardown_script.trim().is_empty() {
+            scripts.push(("Project teardown".to_string(), settings.teardown_script.clone()));
+        }
+        if worktree.join(setup::REPO_TEARDOWN).is_file() {
+            scripts.push((setup::REPO_TEARDOWN.to_string(), format!("bash {}", setup::REPO_TEARDOWN)));
+        }
+        if scripts.is_empty() {
+            return None;
+        }
+        let variables = match self.script_env(id) {
+            Ok(variables) => variables,
+            Err(error) => return Some(format!("The teardown didn't run: {error}")),
+        };
+        let mut failed = Vec::new();
+        for (n, (name, script)) in scripts.into_iter().enumerate() {
+            let call = format!("teardown-{n}-{}", new_token());
+            self.log_event(id, &Event::ToolUse { id: call.clone(), name: "Teardown".into(), input: json!({ "name": name, "command": script }) });
+            let run = setup::run_script(&script, &worktree, &variables, setup::TEARDOWN_TIMEOUT).await;
+            self.log_event(id, &Event::ToolResult { tool_use_id: call, output: run.output.clone(), is_error: !run.ok });
+            if !run.ok {
+                // What it said last says more than its exit code, which `run_script` adds at the end.
+                let said = run.output.lines().map(str::trim).rev().find(|line| !line.is_empty() && !line.starts_with("Exit code "));
+                failed.push(match said {
+                    Some(said) => format!("{name} failed: “{said}”."),
+                    None => format!("{name} failed."),
+                });
+            }
+        }
+        if failed.is_empty() {
+            return None;
+        }
+        let warning = format!("{} The worktree was cleaned up anyway.", failed.join(" "));
+        if let Ok(index) = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: warning.clone(), is_error: true })) {
+            self.emit_entry(id, index);
+        }
+        Some(warning)
+    }
+
+    /// Add what Vixen itself did to the agent's conversation, without changing its status.
+    fn log_event(&self, id: &str, event: &Event) {
+        let index = self.update(id, |saved| {
+            let worktree = saved.agent.worktree.to_string_lossy().into_owned();
+            saved.transcript.apply(event, &worktree)
+        });
+        if let Ok(Some(index)) = index {
+            self.emit_entry(id, index);
+        }
     }
 
     /// Start the agent on its model: in Claude Code, or in the engine for any other provider.
@@ -1969,6 +2086,10 @@ impl AgentManager {
             self.take_usage(usage);
             return;
         }
+        // What an agent still says while it's stopped for the archive is left out.
+        if self.is_archived(id) {
+            return;
+        }
         if let Event::PermissionRequest { request_id, tool_name, input } = &event {
             let ruling = self.rules_for(id).and_then(|(rules, worktree)| rules.decide(tool_name, input, &worktree));
             if let Some(Ruling::Deny(rule)) = ruling {
@@ -2069,7 +2190,7 @@ impl AgentManager {
         let busy = self
             .update(id, |saved| {
                 saved.transcript.expire_permissions();
-                matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou)
+                saved.agent.archived.is_none() && matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou)
             })
             .unwrap_or(false);
 
@@ -2434,13 +2555,17 @@ impl AgentManager {
         }
     }
 
+    /// Tell the screen how the agent is now. Archived agents are only in the archive list.
     fn emit_agent(&self, id: &str) {
         let running = self.running.lock().unwrap().contains_key(id);
-        if let Ok(view) = self.with_agent(id, |saved| self.view(saved, running)) {
+        if let Ok(Some(view)) = self.with_agent(id, |saved| saved.agent.archived.is_none().then(|| self.view(saved, running))) {
             self.host.emit("agent-changed", json!(view));
         }
     }
 }
+
+/// Why an archived task can't do what it's asked.
+const ARCHIVED: &str = "This task is archived. Restore it to carry on with it.";
 
 /// Told to Claude Code agents on Vixen's tools, whose tool names differ from Claude Code's own.
 const VIXEN_TOOLS_PROMPT: &str = "\n\nYour tools for files, search, the web and commands are Vixen's, in the `vixen` MCP server: \

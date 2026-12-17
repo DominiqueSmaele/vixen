@@ -5643,3 +5643,49 @@ button.crumb-fork:hover span {
         animation: none;
     }
 }
+
+/* The archive: tasks put away with their branch and conversation */
+
+.task-group-head > svg {
+    width: 13px;
+    height: 13px;
+}
+
+.task-snippet {
+    display: -webkit-box;
+    overflow: hidden;
+    color: var(--faint);
+    font-size: 11.5px;
+    line-height: 1.4;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+}
+
+.archived-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface-2);
+    color: var(--muted);
+    font-size: 12.5px;
+}
+
+.archived-bar > svg {
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+}
+
+.archived-note {
+    flex: 1;
+    min-width: 0;
+    line-height: 1.45;
+}
+
+.archived-bar .button svg {
+    width: 13px;
+    height: 13px;
+}

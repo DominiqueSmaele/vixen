@@ -415,12 +415,14 @@ struct ProjectSettingsView {
     settings: agents::setup::ProjectSettings,
     /// The repository has its own `.vixen/setup.sh`, which runs after the project's script.
     repo_script: bool,
+    /// The repository has its own `.vixen/teardown.sh`, which runs after the project's teardown.
+    repo_teardown: bool,
 }
 
 #[tauri::command]
 fn project_settings(manager: State<Arc<AgentManager>>, project_id: String) -> Result<ProjectSettingsView, String> {
     let project = manager.projects().into_iter().find(|project| project.id == project_id).ok_or("That project no longer exists.")?;
-    Ok(ProjectSettingsView { settings: project.settings, repo_script: manager.has_repo_script(&project_id)? })
+    Ok(ProjectSettingsView { settings: project.settings, repo_script: manager.has_repo_script(&project_id)?, repo_teardown: manager.has_repo_teardown(&project_id)? })
 }
 
 #[tauri::command]
@@ -586,8 +588,24 @@ async fn open_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, me
 }
 
 #[tauri::command]
-async fn discard_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
+async fn discard_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Option<String>, String> {
     manager.discard(&id).await
+}
+
+/// Archived tasks, for the archive list.
+#[tauri::command]
+fn list_archived(manager: State<Arc<AgentManager>>) -> Vec<agents::ArchivedTask> {
+    manager.archived()
+}
+
+#[tauri::command]
+async fn archive_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Option<String>, String> {
+    manager.archive(&id).await
+}
+
+#[tauri::command]
+fn restore_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<AgentView, String> {
+    manager.restore(&id)
 }
 
 /// Open the agent's worktree in the chosen editor, terminal or Finder.
@@ -1320,6 +1338,9 @@ fn main() {
             agent_diff,
             merge_agent,
             discard_agent,
+            list_archived,
+            archive_agent,
+            restore_agent,
             open_agent_in,
             get_settings,
             save_preferences,

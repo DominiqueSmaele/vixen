@@ -32,7 +32,7 @@ impl AgentManager {
 
     pub(super) async fn measure(&self, id: &str) -> Result<(), String> {
         let agent = self.agent(id)?;
-        if agent.base_commit.is_empty() || agent.role == Role::Reviewer {
+        if agent.base_commit.is_empty() || agent.role == Role::Reviewer || agent.archived.is_some() {
             return Ok(());
         }
         let (worktree, base_commit, base_branch) = (agent.worktree.clone(), agent.base_commit.clone(), agent.base_branch.clone());
@@ -71,6 +71,7 @@ impl AgentManager {
         let agent = self.agent(id)?;
         match agent.role {
             Role::Reviewer => return Err("A reviewer works in its author's worktree. Update the author instead.".into()),
+            _ if agent.archived.is_some() => return Err(super::ARCHIVED.into()),
             _ if agent.base_commit.is_empty() => return Err("The agent is still being set up.".into()),
             _ if matches!(agent.status, AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Preparing) => {
                 return Err("The agent is working. Update it once it's done, so its files don't change under it.".into());

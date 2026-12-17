@@ -992,6 +992,42 @@ test('⌘K finds a task as you type and opens it with Enter', async () => {
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Explain how checkout works')`, 'the task to open');
 });
 
+test('an archived task waits under Archived, a search finds it by what was said, and Restore brings it back', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Archive…');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the archive to be confirmed');
+    expect(await page.text('#dialog-body')).toContain('vixen/add-a-confirmation-page-after-signing-up');
+    await page.clickText('#dialog-actions button', 'Archive');
+    await page.waitFor(`window.vixenFake.callsOf('archive_agent').length === 1`, 'the task to be archived');
+
+    await page.waitFor(`!document.querySelector('.task-card[data-agent="ready"]')`, 'the task to leave the list');
+    await page.waitFor(`document.querySelector('#archived-bar')`, 'the open task to show as archived');
+    expect(await page.text('#archived-bar')).toContain('The branch vixen/add-a-confirmation-page-after-signing-up and its conversation are kept.');
+    expect(await page.text('#agent-body'), 'its conversation stays readable').toContain('confirmation page');
+    expect(await page.visible('#agent-input'), 'no composer while archived').toBe(false);
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    expect(await page.text('[data-toggle-group="archived"]')).toContain('Archived');
+
+    // Closed until opened, or until a search has hits in it.
+    await page.click('[data-action="new-task"]');
+    await page.waitFor(`!document.querySelector('.archived-card')`, 'the Archived group to be closed');
+    await page.click('#task-search');
+    await page.type('signup mail');
+    await page.waitFor(`document.querySelector('.archived-card[data-archived="ready"]')`, 'the search to find it by its conversation');
+    expect(await page.text('.archived-card[data-archived="ready"] .task-snippet')).toContain('linked it from the signup mail');
+    await page.click('.archived-card[data-archived="ready"]');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the archived task to open');
+
+    await page.click('#archived-bar [data-action="restore"]');
+    await page.waitFor(`window.vixenFake.callsOf('restore_agent').length === 1`, 'the task to be restored');
+    await page.waitFor(`document.querySelector('#agent-input')`, 'the composer to come back');
+    expect(await page.visible('#archived-bar')).toBe(false);
+    expect(await page.text('#status-line')).toContain('Setting up the worktree');
+    expect(await page.visible('.task-group-archive'), 'the archive is empty again').toBe(false);
+});
+
 test('Add project lists the projects Claude Code worked in and adds the one picked', async () => {
     const page = await open({ found: [{ path: '/Users/me/code/blog', name: 'blog', remote: 'github.com/me/blog', last_used: new Date().toISOString() }] });
     await page.click('[data-action="add-project"]');

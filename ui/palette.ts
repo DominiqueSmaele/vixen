@@ -36,7 +36,7 @@ function placeholder(): string {
 }
 
 function computeItems(): Item[] {
-    if (paletteState.mode === 'main') return Palette.mainItems(agentState.projects, agentState.agents, paletteState.query);
+    if (paletteState.mode === 'main') return Palette.mainItems(agentState.projects, agentState.agents, paletteState.query, agentState.archived);
     return Palette.addItems(paletteState.found ?? [], paletteState.query, paletteState.folders);
 }
 

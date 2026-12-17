@@ -3,6 +3,7 @@
 
 import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
+import { Archive } from './archive-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
@@ -12,6 +13,7 @@ import { ContextMenu } from './context-menu.ts';
 import type { AgentEntry } from './rust/AgentEntry.ts';
 import type { AgentRemoved } from './rust/AgentRemoved.ts';
 import type { AgentView } from './rust/AgentView.ts';
+import type { ArchivedTask } from './rust/ArchivedTask.ts';
 import type { Branches } from './rust/Branches.ts';
 import type { DevServerLog } from './rust/DevServerLog.ts';
 import type { DevServerView } from './rust/DevServerView.ts';
@@ -51,6 +53,8 @@ type ThinkingEntry = Extract<Entry, { kind: 'thinking' }>;
 type AgentState = {
     projects: Project[];
     agents: AgentView[];
+    /** Tasks put away in the archive, with their conversation's text to search. */
+    archived: ArchivedTask[];
     selectedAgentId: string | null;
     newTaskProjectId: string | null;
     transcripts: Record<string, Entry[]>;
@@ -71,7 +75,7 @@ type AgentState = {
     panelOpen: boolean;
     /** The built-in terminal shows beside the conversation. */
     terminalOpen: boolean;
-    groupsOpen: { working: boolean; settled: boolean };
+    groupsOpen: { working: boolean; settled: boolean; archived: boolean };
     modelGroups: ChoiceGroup[];
     defaultModel: string;
     modelChoice: string | null;
@@ -102,6 +106,7 @@ type AgentState = {
 const agentState: AgentState = {
     projects: [],
     agents: [],
+    archived: [],
     selectedAgentId: null,
     newTaskProjectId: null,
     transcripts: {},
@@ -125,8 +130,12 @@ const agentState: AgentState = {
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
     terminalOpen: localStorage.getItem('vixen.terminal') === 'open',
-    /** Which of the sidebar's pinned groups are open: Working is unless closed, Settled isn't unless opened. */
-    groupsOpen: { working: localStorage.getItem('vixen.working') !== 'closed', settled: localStorage.getItem('vixen.settled') === 'open' },
+    /** Which of the sidebar's pinned groups are open: Working is unless closed, Settled and Archived aren't unless opened. */
+    groupsOpen: {
+        working: localStorage.getItem('vixen.working') !== 'closed',
+        settled: localStorage.getItem('vixen.settled') === 'open',
+        archived: localStorage.getItem('vixen.archived') === 'open',
+    },
     /** What agents can run on, from the Settings page; Claude Code's sign-in until it has loaded. */
     modelGroups: Settings.modelChoices([], []),
     /** The Settings default, as a choice value. */
@@ -205,6 +214,7 @@ const agentIcons = {
     pullRequest:
         '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17V9a3 3 0 0 0-3-3h-4M13 3l-3 3 3 3"/></svg>',
     merge: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M6 7c0 4 4 5 10 5"/></svg>',
+    archive: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1.5"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4"/></svg>',
     trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
     editor: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4"/></svg>',
     terminal: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>',
@@ -244,7 +254,12 @@ function selectedAgent(): AgentView | null {
     return agentState.agents.find((agent) => agent.id === agentState.selectedAgentId) ?? null;
 }
 
-function projectOf(agent: AgentView | null): Project | null {
+/** The archived task that is open, if the one selected is in the archive. */
+function selectedArchived(): ArchivedTask | null {
+    return agentState.archived.find((task) => task.id === agentState.selectedAgentId) ?? null;
+}
+
+function projectOf(agent: Pick<AgentView, 'project_id'> | null): Project | null {
     return agentState.projects.find((project) => project.id === agent?.project_id) ?? null;
 }
 
@@ -327,12 +342,15 @@ function renderTaskList(): void {
         return;
     }
     const visible = Agents.filterAgents(agentState.agents, agentState.projects, agentState.search);
+    const archive = archiveGroupHtml();
     if (agentState.agents.length === 0) {
         list.innerHTML = '<div class="task-quiet">No agents yet.</div>';
+        groups.innerHTML = archive;
         return;
     }
     if (visible.length === 0) {
         list.innerHTML = '<div class="task-quiet">No agents match your search.</div>';
+        groups.innerHTML = archive;
         return;
     }
 
@@ -350,7 +368,42 @@ function renderTaskList(): void {
                 ${open ? `<div class="task-group-list">${families.map(familyHtml).join('')}</div>` : ''}
             </div>`;
     };
-    groups.innerHTML = group('working', 'Working', layout.working) + group('settled', 'Settled', layout.settled);
+    groups.innerHTML = group('working', 'Working', layout.working) + group('settled', 'Settled', layout.settled) + archive;
+}
+
+/** The Archived group: closed unless opened, and open on its own for a search it has hits for. */
+function archiveGroupHtml(): string {
+    const searching = agentState.search.trim();
+    const found = Archive.searchArchived(agentState.archived, agentState.projects, agentState.search);
+    if (found.length === 0) return '';
+    const open = agentState.groupsOpen.archived || !!searching || found.some((task) => task.id === agentState.selectedAgentId);
+    return `
+        <div class="task-group task-group-archive ${open ? 'open' : ''}">
+            <button class="task-group-head" data-toggle-group="archived" aria-expanded="${open}">
+                ${agentIcons.archive}<span>Archived</span><span class="task-group-count">${found.length}</span>
+                <span class="task-group-chevron">${agentIcons.chevron}</span>
+            </button>
+            ${open ? `<div class="task-group-list">${found.map(archivedCard).join('')}</div>` : ''}
+        </div>`;
+}
+
+/** An archived task in the sidebar: where it was, and where a search found it in its conversation. */
+function archivedCard(task: ArchivedTask): string {
+    const project = projectOf(task);
+    const snippet = Archive.matchSnippet(task, agentState.search);
+    const status = Archive.canRestore(task)
+        ? `<span class="card-status">${escapeHtml(relativeTime(task.archived?.at ?? task.updated_at))}</span>`
+        : `<span class="card-status error" title="Its branch is gone">${agentIcons.alert} No branch</span>`;
+    return `
+        <button class="task-card archived-card ${task.id === agentState.selectedAgentId ? 'selected' : ''}" data-archived="${escapeHtml(task.id)}">
+            <span class="task-line">
+                ${badgeHtml(project?.name ?? '?')}
+                <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
+                ${status}
+            </span>
+            <span class="task-title">${escapeHtml(task.title)}</span>
+            ${snippet ? `<span class="task-snippet">${escapeHtml(snippet)}</span>` : `<span class="task-line task-branch">${agentIcons.branch}<span>${escapeHtml(task.branch)}</span></span>`}
+        </button>`;
 }
 
 // ---- Main pane -------------------------------------------------------------------
@@ -368,6 +421,11 @@ function renderAgentMain(): void {
                 <div>Add a git project. Every task gets its own agent, worktree and branch.</div>
                 <button class="button button-primary empty-action" data-action="add-project">${agentIcons.folderPlus} Add a project</button>
             </div>`;
+        return;
+    }
+    const archived = selectedArchived();
+    if (archived) {
+        renderArchivedMain(main, archived);
         return;
     }
     if (!agent) {
@@ -415,6 +473,36 @@ function renderAgentMain(): void {
     } else {
         renderDiff();
     }
+}
+
+/** An archived task: its conversation to read, and Restore or Delete. */
+function renderArchivedMain(main: HTMLElement, task: ArchivedTask): void {
+    const project = projectOf(task);
+    const restorable = Archive.canRestore(task);
+    main.innerHTML = `
+        <header class="topbar" data-tauri-drag-region>
+            <div class="crumbs" data-tauri-drag-region>
+                ${badgeHtml(project?.name ?? '?')}
+                <span class="crumb-muted">${escapeHtml(project?.name ?? '')}</span>
+                <span class="crumb-separator">/</span>
+                <span class="crumb-title" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>
+                <span class="role-tag role-archived">Archived</span>
+            </div>
+        </header>
+        <div class="agent-split">
+            <div class="agent-column">
+                <div class="agent-stage"><div class="agent-body" id="agent-body"></div></div>
+                <div class="composer-dock">
+                    <div class="archived-bar" id="archived-bar">
+                        ${agentIcons.archive}
+                        <span class="archived-note">${escapeHtml(Archive.archivedNote(task))}</span>
+                        <button type="button" class="button" data-action="delete-archived">${agentIcons.trash} Delete…</button>
+                        <button type="button" class="button button-primary" data-action="restore" ${restorable ? '' : 'disabled'}>${agentIcons.undo} Restore</button>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+    renderTranscript(true);
 }
 
 /** The terminal column: the agent's shell, once its worktree exists. */
@@ -483,10 +571,13 @@ function statusLineHtml(agent: AgentView): string {
             return '<div class="status-line"><span class="spinner"></span> Setting up the worktree…</div>';
         case 'queued': {
             const first = agent.after ? agentState.agents.find((candidate) => candidate.id === agent.after) : null;
+            const archivedFirst = agent.after ? agentState.archived.find((candidate) => candidate.id === agent.after) : null;
             const why = agent.after
                 ? first
                     ? `Starts once “${escapeHtml(first.title)}” is merged`
-                    : 'The task it waited for was discarded'
+                    : archivedFirst
+                      ? `Waits for “${escapeHtml(archivedFirst.title)}”, which is archived`
+                      : 'The task it waited for was discarded'
                 : 'Starts when another agent finishes: you limit how many work at once';
             return `<div class="status-line">${agentIcons.clock} ${why}<button class="link-button" data-action="start-now">Start now</button></div>`;
         }
@@ -564,6 +655,7 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
     const parent = parentOf(agent);
     const run = (action: string) => () => handleAction(action, agent);
     const discard = (label: string) => ({ label, danger: true, run: run('discard') });
+    const archive = { label: 'Archive…', hidden: !!agent.parent_id, run: run('archive') };
     switch (menu) {
         case 'open-in':
             return openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit);
@@ -594,6 +686,7 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                 { label: agent.pull_request ? 'Commit and Push to Pull Request' : 'Commit, Push and Open Pull Request', disabled: !finish, run: run('pull-request') },
                 { label: 'Review Changes', disabled: !finish, run: run('review') },
                 ContextMenu.SEPARATOR,
+                archive,
                 discard('Discard'),
             ];
         default:
@@ -708,7 +801,7 @@ async function openDevLogs(agent: AgentView): Promise<void> {
 async function editProjectSettings(projectId: string | undefined): Promise<void> {
     const project = agentState.projects.find((candidate) => candidate.id === projectId);
     if (!project) return;
-    const { settings, repo_script: repoScript } = await call<ProjectSettingsView>('project_settings', { projectId });
+    const { settings, repo_script: repoScript, repo_teardown: repoTeardown } = await call<ProjectSettingsView>('project_settings', { projectId });
     const lines = (list: string[]) => escapeHtml(list.join('\n'));
     const result = await showDialog({
         title: `${project.name} settings`,
@@ -728,6 +821,11 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                     <span class="field-label">Setup script</span>
                     <textarea class="input mono" id="ps-script" rows="4" spellcheck="false" placeholder="composer install&#10;php artisan migrate --seed">${escapeHtml(settings.setup_script)}</textarea>
                     <span class="field-help">Runs with bash in each new worktree before the agent starts. <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> are set. ${repoScript ? "The repository's <code>.vixen/setup.sh</code> runs after it." : 'A <code>.vixen/setup.sh</code> in the repository runs too.'}</span>
+                </label>
+                <label class="field">
+                    <span class="field-label">Teardown script</span>
+                    <textarea class="input mono" id="ps-teardown" rows="2" spellcheck="false" placeholder="docker compose down">${escapeHtml(settings.teardown_script)}</textarea>
+                    <span class="field-help">Runs in the worktree, with the same variables, before it's archived, discarded or merged away. ${repoTeardown ? "The repository's <code>.vixen/teardown.sh</code> runs after it." : 'A <code>.vixen/teardown.sh</code> in the repository runs too.'}</span>
                 </label>
                 <label class="field">
                     <span class="field-label">Dev command</span>
@@ -767,6 +865,7 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             copy_files: list('#ps-files'),
             copy_folders: list('#ps-folders'),
             setup_script: $<HTMLTextAreaElement>('#ps-script')?.value ?? '',
+            teardown_script: $<HTMLTextAreaElement>('#ps-teardown')?.value ?? '',
             dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
             own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
             rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
@@ -1571,7 +1670,8 @@ function elementFrom(html: string): Element {
  */
 function renderTranscript(jumpToBottom = false): void {
     const body = $('#agent-body');
-    const agent = selectedAgent();
+    const archived = selectedArchived();
+    const agent = selectedAgent() ?? (archived ? Archive.asAgentView(archived) : null);
     if (!body || !agent || agentState.view !== 'chat') return;
 
     const entries = agentState.transcripts[agent.id] ?? [];
@@ -2205,8 +2305,52 @@ async function discardAgent(): Promise<void> {
         ],
     });
     if (!result) return;
-    await call('discard_agent', { id: agent.id });
-    toast('Agent discarded');
+    const warning = await call<string | null>('discard_agent', { id: agent.id });
+    toast(warning ? `Agent discarded. ${warning}` : 'Agent discarded');
+}
+
+async function archiveAgent(): Promise<void> {
+    const agent = selectedAgent();
+    if (!agent) return;
+    const result = await showDialog({
+        title: 'Archive this task?',
+        body: `<p class="dialog-text">Vixen stops the agent and its app, runs the teardown, drops its database and removes its worktree. The branch <code>${escapeHtml(agent.branch)}</code>, its uncommitted changes and the conversation are kept, and Restore brings the task back.</p>${childNote(agent)}`,
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Archive', value: 'archive', className: 'button-primary' },
+        ],
+    });
+    if (!result) return;
+    showRowBusy('finish', 'Archiving…');
+    try {
+        const warning = await call<string | null>('archive_agent', { id: agent.id });
+        toast(warning ? `Archived. ${warning}` : 'Archived');
+    } catch {
+        renderSidePanel();
+    }
+}
+
+async function restoreArchived(task: ArchivedTask | null): Promise<void> {
+    if (!task) return;
+    const restored = await call<AgentView>('restore_agent', { id: task.id });
+    agentState.archived = Archive.without(agentState.archived, task.id);
+    agentState.agents = Agents.upsertById(agentState.agents, restored);
+    await selectAgent(restored.id);
+}
+
+async function deleteArchived(task: ArchivedTask | null): Promise<void> {
+    if (!task) return;
+    const result = await showDialog({
+        title: 'Delete this task?',
+        body: `<p class="dialog-text">Its branch <code>${escapeHtml(task.branch)}</code>, every change on it and its conversation are deleted. This can't be undone.</p>`,
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Delete', value: 'delete', className: 'button-danger' },
+        ],
+    });
+    if (!result) return;
+    await call('discard_agent', { id: task.id });
+    toast('Task deleted');
 }
 
 async function reviewAgent(agent: AgentView): Promise<void> {
@@ -2236,6 +2380,15 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'discard':
             discardAgent().catch(() => {});
+            break;
+        case 'archive':
+            archiveAgent().catch(() => {});
+            break;
+        case 'restore':
+            restoreArchived(selectedArchived()).catch(() => {});
+            break;
+        case 'delete-archived':
+            deleteArchived(selectedArchived()).catch(() => {});
             break;
         case 'refresh-diff':
             agentState.diff = null;
@@ -2324,14 +2477,14 @@ function handleAction(action: string, agent: AgentView | null): void {
 
 function bindAgentEvents(): void {
     need('#task-pane').addEventListener('click', (event) => {
-        const card = closest(event, '[data-agent]');
+        const card = closest(event, '[data-agent], [data-archived]');
         if (card) {
-            void selectAgent(card.dataset.agent);
+            void selectAgent(card.dataset.agent ?? card.dataset.archived);
             return;
         }
         const toggle = closest(event, '[data-toggle-group]');
         const key = toggle?.dataset.toggleGroup;
-        if (key === 'working' || key === 'settled') {
+        if (key === 'working' || key === 'settled' || key === 'archived') {
             agentState.groupsOpen[key] = !agentState.groupsOpen[key];
             localStorage.setItem(`vixen.${key}`, agentState.groupsOpen[key] ? 'open' : 'closed');
             renderTaskList();
@@ -2682,6 +2835,11 @@ async function listenToAgents(): Promise<void> {
         const previous = agentState.agents.find((agent) => agent.id === payload.id);
         agentState.agents = Agents.upsertById(agentState.agents, payload);
         if (previous?.status !== payload.status) noteActivity(payload.id, null, false);
+        // Restored: it's back in the task list.
+        if (agentState.archived.some((task) => task.id === payload.id)) {
+            agentState.archived = Archive.without(agentState.archived, payload.id);
+            if (payload.id === agentState.selectedAgentId) renderAgentMain();
+        }
         renderTaskList();
 
         // What any agent changed can make or end an overlap with the one shown.
@@ -2742,9 +2900,18 @@ async function listenToAgents(): Promise<void> {
 
     await listen<DevServerLog>('dev-server-log', ({ payload }) => appendLog({ id: `agent:${payload.agent_id}`, line: payload.line }));
 
-    await listen<AgentRemoved>('agent-removed', ({ payload }) => {
-        const removed = agentState.agents.find((agent) => agent.id === payload.id);
+    await listen<ArchivedTask>('agent-archived', ({ payload }) => {
         agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
+        // Workers and reviewers come back with their lead, so only the lead is listed.
+        if (!payload.parent_id) agentState.archived = Agents.upsertById(agentState.archived, payload);
+        if (agentState.selectedAgentId === payload.id) renderAgentMain();
+        renderTaskList();
+    });
+
+    await listen<AgentRemoved>('agent-removed', ({ payload }) => {
+        const removed = agentState.agents.find((agent) => agent.id === payload.id) ?? agentState.archived.find((task) => task.id === payload.id);
+        agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
+        agentState.archived = Archive.without(agentState.archived, payload.id);
         delete agentState.transcripts[payload.id];
         if (agentState.selectedAgentId === payload.id) {
             agentState.selectedAgentId = null;
@@ -2758,8 +2925,14 @@ async function listenToAgents(): Promise<void> {
 async function initAgents(): Promise<void> {
     bindAgentEvents();
     await listenToAgents();
-    const [projects, agents, templates] = await Promise.all([invoke<Project[]>('list_projects'), invoke<AgentView[]>('list_agents'), invoke<Template[]>('list_templates')]);
+    const [projects, agents, templates, archived] = await Promise.all([
+        invoke<Project[]>('list_projects'),
+        invoke<AgentView[]>('list_agents'),
+        invoke<Template[]>('list_templates'),
+        invoke<ArchivedTask[]>('list_archived'),
+    ]);
     agentState.projects = projects;
+    agentState.archived = archived;
     agentState.templates = templates;
     agentState.agents = agents;
     renderAgentsAll();
@@ -2816,7 +2989,21 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
             run: () => withAgent(agent.id, openPullRequest),
         },
         ContextMenu.SEPARATOR,
+        { label: 'Archive…', hidden: !!agent.parent_id, run: () => withAgent(agent.id, archiveAgent) },
         { label: 'Discard…', danger: true, run: () => withAgent(agent.id, discardAgent) },
+    ];
+});
+
+ContextMenu.register('.archived-card[data-archived]', (card) => {
+    const task = agentState.archived.find((candidate) => candidate.id === card.dataset.archived);
+    if (!task) return [];
+    return [
+        { label: 'Open', hidden: task.id === agentState.selectedAgentId, run: () => selectAgent(task.id) },
+        { label: 'Restore', disabled: !Archive.canRestore(task), run: () => restoreArchived(task) },
+        ContextMenu.SEPARATOR,
+        { label: 'Copy Branch Name', run: () => copyText(task.branch) },
+        ContextMenu.SEPARATOR,
+        { label: 'Delete…', danger: true, run: () => deleteArchived(task) },
     ];
 });
 
