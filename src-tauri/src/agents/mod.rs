@@ -670,6 +670,11 @@ impl AgentManager {
         Ok(self.project(id)?.path.join(setup::REPO_SCRIPT).is_file())
     }
 
+    /// Whether the repository has its own teardown script.
+    pub fn has_repo_teardown(&self, id: &str) -> Result<bool, String> {
+        Ok(self.project(id)?.path.join(setup::REPO_TEARDOWN).is_file())
+    }
+
     /// The branches a new agent in this project can start from.
     pub fn branches(&self, project_id: &str) -> Result<Branches, String> {
         let project = self.project(project_id)?;
@@ -1182,25 +1187,40 @@ impl AgentManager {
 
         let message = message.to_string();
         let repo = project.path.clone();
-        let outcome = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let merging = agent.clone();
+        let merged = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let agent = merging;
             git::commit_all(&agent.worktree, &message)?;
             git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch)?;
-            let pushed = if git::has_remote(&repo) {
+            Ok(if git::has_remote(&repo) {
                 match git::push(&repo, &agent.base_branch) {
                     Ok(()) => format!("Merged into {} and pushed.", agent.base_branch),
                     Err(error) => format!("Merged into {}, but the push failed: {error}", agent.base_branch),
                 }
             } else {
                 format!("Merged into {}. There's no remote to push to.", agent.base_branch)
-            };
-            {
-                git::drop_checkpoints(&repo, &agent.id);
-                git::remove_worktree(&repo, &agent.worktree, &agent.branch)
-            }?;
-            Ok(pushed)
+            })
         })
         .await
         .map_err(|e| e.to_string())?;
+        let outcome = match merged {
+            Ok(pushed) => {
+                // Only once the work is safely merged: teardown may throw away what's in the worktree.
+                let teardown = self.run_teardown_scripts(id).await;
+                let repo = project.path.clone();
+                tokio::task::spawn_blocking(move || {
+                    git::drop_checkpoints(&repo, &agent.id);
+                    git::remove_worktree(&repo, &agent.worktree, &agent.branch)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|()| match teardown {
+                    Some(warning) => format!("{pushed} {warning}"),
+                    None => pushed,
+                })
+            }
+            Err(error) => Err(error),
+        };
 
         match outcome {
             Ok(summary) => {
@@ -1218,23 +1238,26 @@ impl AgentManager {
         }
     }
 
-    /// Throw the agent's work away: process, worktree and branch.
-    pub async fn discard(&self, id: &str) -> Result<(), String> {
+    /// Throw the agent's work away: process, worktree and branch. Returns a sentence to show
+    /// when its teardown script failed; the rest is cleaned up all the same.
+    pub async fn discard(&self, id: &str) -> Result<Option<String>, String> {
         let agent = self.with_agent(id, |saved| saved.agent.clone())?;
+        let mut warnings = Vec::new();
         // Its workers and reviewers go with it.
         for child in self.children(id) {
-            Box::pin(self.discard(&child.id)).await?;
+            warnings.extend(Box::pin(self.discard(&child.id)).await?);
         }
         if agent.role == Role::Reviewer {
             // The worktree is its author's.
             self.kill(id);
             self.forget(id);
-            return Ok(());
+            return Ok(None);
         }
         let repo = self.project(&agent.project_id).map(|project| project.path).ok();
         self.kill(id);
         self.stop_dev_server(id);
         self.close_terminal(id);
+        warnings.extend(self.run_teardown_scripts(id).await);
         if let Some(repo) = repo {
             tokio::task::spawn_blocking(move || {
                 git::drop_checkpoints(&repo, &agent.id);
@@ -1246,7 +1269,7 @@ impl AgentManager {
         self.release(id).await;
         self.followers_held(id);
         self.forget(id);
-        Ok(())
+        Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
     }
 
     /// Give back what the agent's app was given: its database goes.
@@ -1641,7 +1664,7 @@ impl AgentManager {
         for (n, (name, script)) in scripts.into_iter().enumerate() {
             let call = format!("setup-{n}");
             self.handle_event(id, Event::ToolUse { id: call.clone(), name: "Setup".into(), input: json!({ "name": name, "command": script }) });
-            let run = setup::run_script(&script, worktree, &variables).await;
+            let run = setup::run_script(&script, worktree, &variables, setup::SCRIPT_TIMEOUT).await;
             self.handle_event(id, Event::ToolResult { tool_use_id: call, output: run.output, is_error: !run.ok });
             if !run.ok {
                 let index = self
@@ -1650,6 +1673,66 @@ impl AgentManager {
             }
         }
         Ok(())
+    }
+
+    /// Run the project's teardown steps, then the repository's own `.vixen/teardown.sh`, in the
+    /// agent's worktree before it goes away, with the environment setup had. Their output shows
+    /// in the conversation. One that fails doesn't stop the cleanup: the sentence returned says so.
+    async fn run_teardown_scripts(&self, id: &str) -> Option<String> {
+        let (worktree, base_commit, looking, project_id) =
+            self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone(), saved.agent.looking, saved.agent.project_id.clone())).ok()?;
+        if base_commit.is_empty() || looking || !worktree.is_dir() {
+            return None;
+        }
+        let settings = self.project(&project_id).ok()?.settings;
+        let mut scripts = Vec::new();
+        if !settings.teardown_script.trim().is_empty() {
+            scripts.push(("Project teardown".to_string(), settings.teardown_script.clone()));
+        }
+        if worktree.join(setup::REPO_TEARDOWN).is_file() {
+            scripts.push((setup::REPO_TEARDOWN.to_string(), format!("bash {}", setup::REPO_TEARDOWN)));
+        }
+        if scripts.is_empty() {
+            return None;
+        }
+        let variables = match self.script_env(id) {
+            Ok(variables) => variables,
+            Err(error) => return Some(format!("The teardown didn't run: {error}")),
+        };
+        let mut failed = Vec::new();
+        for (n, (name, script)) in scripts.into_iter().enumerate() {
+            let call = format!("teardown-{n}-{}", new_token());
+            self.log_event(id, &Event::ToolUse { id: call.clone(), name: "Teardown".into(), input: json!({ "name": name, "command": script }) });
+            let run = setup::run_script(&script, &worktree, &variables, setup::TEARDOWN_TIMEOUT).await;
+            self.log_event(id, &Event::ToolResult { tool_use_id: call, output: run.output.clone(), is_error: !run.ok });
+            if !run.ok {
+                // What it said last says more than its exit code, which `run_script` adds at the end.
+                let said = run.output.lines().map(str::trim).rev().find(|line| !line.is_empty() && !line.starts_with("Exit code "));
+                failed.push(match said {
+                    Some(said) => format!("{name} failed: “{said}”."),
+                    None => format!("{name} failed."),
+                });
+            }
+        }
+        if failed.is_empty() {
+            return None;
+        }
+        let warning = format!("{} The worktree was cleaned up anyway.", failed.join(" "));
+        if let Ok(index) = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: warning.clone(), is_error: true })) {
+            self.emit_entry(id, index);
+        }
+        Some(warning)
+    }
+
+    /// Add what Vixen itself did to the agent's conversation, without changing its status.
+    fn log_event(&self, id: &str, event: &Event) {
+        let index = self.update(id, |saved| {
+            let worktree = saved.agent.worktree.to_string_lossy().into_owned();
+            saved.transcript.apply(event, &worktree)
+        });
+        if let Ok(Some(index)) = index {
+            self.emit_entry(id, index);
+        }
     }
 
     /// Start the agent on its model: in Claude Code, or in the engine for any other provider.

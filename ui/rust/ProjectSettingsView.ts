@@ -5,4 +5,8 @@ export type ProjectSettingsView = { settings: ProjectSettings,
 /**
  * The repository has its own `.vixen/setup.sh`, which runs after the project's script.
  */
-repo_script: boolean, };
+repo_script: boolean, 
+/**
+ * The repository has its own `.vixen/teardown.sh`, which runs after the project's teardown.
+ */
+repo_teardown: boolean, };

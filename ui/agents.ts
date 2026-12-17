@@ -664,7 +664,7 @@ async function openDevLogs(agent: AgentView): Promise<void> {
 async function editProjectSettings(projectId: string | undefined): Promise<void> {
     const project = agentState.projects.find((candidate) => candidate.id === projectId);
     if (!project) return;
-    const { settings, repo_script: repoScript } = await call<ProjectSettingsView>('project_settings', { projectId });
+    const { settings, repo_script: repoScript, repo_teardown: repoTeardown } = await call<ProjectSettingsView>('project_settings', { projectId });
     const lines = (list: string[]) => escapeHtml(list.join('\n'));
     const result = await showDialog({
         title: `${project.name} settings`,
@@ -684,6 +684,11 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                     <span class="field-label">Setup script</span>
                     <textarea class="input mono" id="ps-script" rows="4" spellcheck="false" placeholder="composer install&#10;php artisan migrate --seed">${escapeHtml(settings.setup_script)}</textarea>
                     <span class="field-help">Runs with bash in each new worktree before the agent starts. <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> are set. ${repoScript ? "The repository's <code>.vixen/setup.sh</code> runs after it." : 'A <code>.vixen/setup.sh</code> in the repository runs too.'}</span>
+                </label>
+                <label class="field">
+                    <span class="field-label">Teardown script</span>
+                    <textarea class="input mono" id="ps-teardown" rows="2" spellcheck="false" placeholder="docker compose down">${escapeHtml(settings.teardown_script)}</textarea>
+                    <span class="field-help">Runs in the worktree, with the same variables, before it's archived, discarded or merged away. ${repoTeardown ? "The repository's <code>.vixen/teardown.sh</code> runs after it." : 'A <code>.vixen/teardown.sh</code> in the repository runs too.'}</span>
                 </label>
                 <label class="field">
                     <span class="field-label">Dev command</span>
@@ -723,6 +728,7 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             copy_files: list('#ps-files'),
             copy_folders: list('#ps-folders'),
             setup_script: $<HTMLTextAreaElement>('#ps-script')?.value ?? '',
+            teardown_script: $<HTMLTextAreaElement>('#ps-teardown')?.value ?? '',
             dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
             own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
             rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
@@ -1898,8 +1904,8 @@ async function discardAgent(): Promise<void> {
         ],
     });
     if (!result) return;
-    await call('discard_agent', { id: agent.id });
-    toast('Agent discarded');
+    const warning = await call<string | null>('discard_agent', { id: agent.id });
+    toast(warning ? `Agent discarded. ${warning}` : 'Agent discarded');
 }
 
 async function reviewAgent(agent: AgentView): Promise<void> {

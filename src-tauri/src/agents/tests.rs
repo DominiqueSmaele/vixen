@@ -1505,6 +1505,68 @@ async fn gives_each_agent_its_own_app_database_and_setup() {
     assert!(reqwest::get(&url).await.is_err(), "its app stopped");
 }
 
+/// Give the fixture's project a teardown step and the repository a `.vixen/teardown.sh`,
+/// each noting into `teardown.log` where it ran and with what. Returns the log's path.
+fn with_teardown(fixture: &Fixture, project_step: &str) -> PathBuf {
+    let log = fixture.test.root.join("teardown.log");
+    std::fs::write(fixture.test.repo.join(".env"), "APP_KEY=x\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=shop\n").unwrap();
+    std::fs::create_dir_all(fixture.test.repo.join(".vixen")).unwrap();
+    std::fs::write(fixture.test.repo.join(setup::REPO_TEARDOWN), format!("echo \"repo $VIXEN_BRANCH\" >> '{}'\n", log.display())).unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Add a teardown script"]).unwrap();
+    let settings = setup::ProjectSettings { teardown_script: project_step.replace("LOG", &log.display().to_string()), ..setup::ProjectSettings::default() };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    log
+}
+
+#[tokio::test]
+async fn discarding_runs_the_teardown_steps_in_the_worktree_with_the_agents_environment_first() {
+    let fixture = Fixture::new("teardown-discard");
+    let log = with_teardown(&fixture, "echo \"project $PORT $VIXEN_DATABASE $(basename \"$PWD\") $(test -f .env && echo env-there)\" >> 'LOG'");
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let port = view.agent.env.port.unwrap();
+    let folder = view.agent.worktree.file_name().unwrap().to_string_lossy().into_owned();
+
+    assert_eq!(fixture.manager.discard(&id).await.unwrap(), None, "nothing failed");
+
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(ran, format!("project {port} shop_add_a_checkout_page {folder} env-there\nrepo {}\n", view.agent.branch), "the project's step, then the repository's");
+    assert!(!view.agent.worktree.exists());
+    assert_eq!(fixture.host.databases.lock().unwrap().last().map(String::as_str), Some("drop shop_add_a_checkout_page"));
+}
+
+#[tokio::test]
+async fn merging_runs_the_teardown_steps_once_the_work_is_merged() {
+    let fixture = Fixture::new("teardown-merge");
+    let log = with_teardown(&fixture, "echo \"project $(cat made.txt)\" >> 'LOG'");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(!log.exists(), "nothing tears down a worktree that stays");
+
+    let summary = fixture.manager.merge(&id, "Add the made file").await.unwrap();
+
+    assert_eq!(summary, "Merged into main. There's no remote to push to.");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("project made\nrepo {}\n", view.agent.branch));
+    assert!(!view.agent.worktree.exists());
+}
+
+#[tokio::test]
+async fn a_failing_teardown_still_cleans_up_and_says_so() {
+    let fixture = Fixture::new("teardown-fails");
+    with_teardown(&fixture, "echo 'the containers are gone already' >&2; exit 2");
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let warning = fixture.manager.discard(&id).await.unwrap().expect("a warning");
+
+    assert_eq!(warning, "Project teardown failed: “the containers are gone already”. The worktree was cleaned up anyway.");
+    assert!(!view.agent.worktree.exists());
+    assert!(git::run(&fixture.test.repo, &["rev-parse", "--verify", "--quiet", &view.agent.branch]).is_err());
+    assert_eq!(fixture.host.databases.lock().unwrap().last().map(String::as_str), Some("drop shop_add_a_checkout_page"));
+    assert!(fixture.manager.views().is_empty());
+}
+
 /// Everything the agent's terminal has printed, from its events.
 fn terminal_output(fixture: &Fixture, id: &str) -> String {
     let events = fixture.host.events.lock().unwrap();

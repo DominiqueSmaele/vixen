@@ -409,7 +409,7 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
     let name = name.strip_prefix("mcp__vixen__").unwrap_or(name);
     let summary = match name {
         "Bash" => field("command"),
-        "Setup" => field("name"),
+        "Setup" | "Teardown" => field("name"),
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => path("file_path"),
         "Grep" => {
             let pattern = field("pattern");

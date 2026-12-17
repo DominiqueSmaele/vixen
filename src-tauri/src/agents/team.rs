@@ -210,7 +210,8 @@ impl AgentManager {
         self.close_terminal(id);
         let message = message.to_string();
         let (repo, from, into, branch) = (project.path.clone(), worker.worktree.clone(), lead.worktree.clone(), worker.branch.clone());
-        let outcome = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let worktree = from.clone();
+        let merged = tokio::task::spawn_blocking(move || -> Result<(), String> {
             git::commit_all(&from, &message)?;
             if let Err(error) = git::run(&into, &["merge", "--no-edit", &branch]) {
                 let _ = git::run(&into, &["merge", "--abort"]);
@@ -218,14 +219,26 @@ impl AgentManager {
                     "Its branch conflicts with yours, so nothing was merged. Ask it to merge your branch into its own and resolve the conflicts, then try again.\n\n{error}"
                 ));
             }
-            git::remove_worktree(&repo, &from, &branch)
+            Ok(())
         })
         .await
         .map_err(|e| e.to_string())?;
+        let outcome = match merged {
+            Ok(()) => {
+                let teardown = self.run_teardown_scripts(id).await;
+                let branch = worker.branch.clone();
+                tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &worktree, &branch)).await.map_err(|e| e.to_string())?.map(|()| teardown)
+            }
+            Err(error) => Err(error),
+        };
 
         match outcome {
-            Ok(()) => {
-                let summary = format!("Merged “{}” into {}.", worker.title, lead.branch);
+            Ok(teardown) => {
+                let merged = format!("Merged “{}” into {}.", worker.title, lead.branch);
+                let summary = match teardown {
+                    Some(warning) => format!("{merged} {warning}"),
+                    None => merged,
+                };
                 let index = self.update(&lead.id, |saved| saved.transcript.push(Entry::Notice { text: summary.clone(), is_error: false }))?;
                 self.emit_entry(&lead.id, index);
                 self.release(id).await;
