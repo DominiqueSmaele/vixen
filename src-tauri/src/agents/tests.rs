@@ -2371,6 +2371,91 @@ fn claude_code_version(real: &RealAgent) -> String {
     std::process::Command::new(&launch.claude).arg("--version").output().map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string()).unwrap_or_default()
 }
 
+/// What `python3 -c` prints in `folder`.
+fn python(folder: &Path, code: &str) -> String {
+    let output = std::process::Command::new("python3").args(["-c", code]).current_dir(folder).output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)).trim().to_string()
+}
+
+async fn has_a_worker_resolve_its_clash_with_another_workers_merged_change(runtime: Runtime) {
+    let real = RealAgent::new("team-clash", runtime, AgentOptions { permission_mode: "allowAll".into(), ..AgentOptions::default() }).with_hub().await;
+    let prompt = "Lead this as a team, and don't change any files yourself. With agent_spawn, start two workers right away, before waiting for either: \
+                  one with the task \"In greet.py, make greet(name) say Hi instead of Hello.\" and one with the task \
+                  \"In greet.py, make greet(name) remove spaces from the start and end of name.\" Then wait for them with agent_wait and merge each with agent_merge. \
+                  If a merge conflicts, have that worker resolve it with agent_send, keeping both changes, wait for it, and merge it again. Reply in one short sentence.";
+    let lead = real.manager.create_picked(&real.project.id, prompt, Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+
+    // The lead hears of each worker as a message of its own, so it may take a few turns.
+    let workers = || real.manager.views().iter().filter(|view| view.agent.parent_id.as_deref() == Some(lead.as_str())).count();
+    let mut turns = 1;
+    let (entries, agent) = loop {
+        let (entries, agent) = real.turns(&lead, turns).await;
+        if workers() == 0 || turns == 6 {
+            break (entries, agent);
+        }
+        turns += 1;
+    };
+
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::Tool { name, is_error: true, output: Some(output), .. } if name.ends_with("agent_merge") && output.contains("conflicts"))),
+        "the second merge clashed with the first, as both changed the same line"
+    );
+    assert_eq!(workers(), 0, "both workers were merged in the end");
+    let greet = std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap();
+    assert!(!greet.contains("<<<<<<<") && !greet.contains(">>>>>>>"), "no conflict markers are left: {greet}");
+    assert_eq!(python(&agent.worktree, "import greet; print(repr(greet.greet('  Ada  ')))"), "'Hi Ada'", "both changes are kept: {greet}");
+    let log = git::run(&agent.worktree, &["log", "--format=%s"]).unwrap();
+    assert!(log.lines().count() >= 4, "both workers' commits reached the lead's branch: {log}");
+    real.manager.stop_all();
+}
+
+async fn merges_once_it_has_caught_up_with_a_main_that_moved_on(runtime: Runtime) {
+    let real = RealAgent::new("main-moved", runtime, AgentOptions { permission_mode: "allowAll".into(), ..AgentOptions::default() });
+    let id = real.manager.create(&real.project.id, "In greet.py, make greet(name) say Hi instead of Hello. Reply in one short sentence.").unwrap().agent.id;
+    let (_, agent) = real.turns(&id, 1).await;
+    assert!(std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap().contains("Hi "));
+
+    // Meanwhile someone changed the same line on main, and added a file.
+    let repo = &real.test.repo;
+    std::fs::write(repo.join("greet.py"), "def greet(name):\n    return \"Hello \" + name.title()\n").unwrap();
+    git::run(repo, &["commit", "--quiet", "-am", "Title-case names"]).unwrap();
+    std::fs::write(repo.join("notes.md"), "Names are title-cased.\n").unwrap();
+    git::run(repo, &["add", "."]).unwrap();
+    git::run(repo, &["commit", "--quiet", "-m", "Add notes"]).unwrap();
+    let main_before = git::run(repo, &["rev-parse", "main"]).unwrap();
+
+    let refused = real.manager.merge(&id, "Say Hi").await.unwrap_err();
+    assert!(refused.contains("conflicts"), "{refused}");
+    let refused = real.manager.update_from_base(&id).await.unwrap_err();
+    assert!(refused.contains("greet.py") && refused.contains("Nothing was changed"), "{refused}");
+    assert_eq!(git::run(repo, &["rev-parse", "main"]).unwrap(), main_before, "main is as it was");
+    assert!(std::fs::read_to_string(repo.join("greet.py")).unwrap().contains("title()"));
+    assert!(std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap().contains("Hi "), "the agent's work is as it was");
+    assert!(!git::run(&agent.worktree, &["status"]).unwrap().contains("rebase in progress"), "no rebase is left half-done");
+
+    // What Ask Agent to Update sends.
+    real.manager
+        .send(
+            &id,
+            "main has moved on since you started (2 new commits). Bring this branch up to date: commit your work, run `git rebase main`, \
+             resolve any conflicts keeping what both sides meant, and run the tests. It changed some of the files you did: greet.py.",
+        )
+        .unwrap();
+    let (_, agent) = real.turns(&id, 2).await;
+    assert_eq!(agent.status, AgentStatus::Idle);
+
+    let merged = real.manager.merge(&id, "Say Hi").await.unwrap();
+    assert!(merged.starts_with("Merged into main"), "{merged}");
+    assert_eq!(python(repo, "import greet; print(greet.greet('ada'))"), "Hi Ada", "main has both changes: {}", std::fs::read_to_string(repo.join("greet.py")).unwrap());
+    assert!(repo.join("notes.md").exists());
+    let log = git::run(repo, &["log", "--format=%s"]).unwrap();
+    assert!(log.contains("Title-case names") && log.contains("Add notes"), "the work went on top of main's commits: {log}");
+    real.manager.stop_all();
+}
+
 in_claude_code_and_over_the_api! {
     in_allow_all_asks_nothing_but_still_obeys_never_allow => real_claude_in_allow_all_asks_nothing_but_still_obeys_never_allow, real_api_in_allow_all_asks_nothing_but_still_obeys_never_allow;
     names_the_branch_after_the_follow_up_and_learns_its_port_at_once => real_claude_names_the_branch_after_the_follow_up_and_learns_its_port_at_once, real_api_names_the_branch_after_the_follow_up_and_learns_its_port_at_once;
@@ -2383,6 +2468,8 @@ in_claude_code_and_over_the_api! {
     reviews_a_change_without_editing_and_the_author_gets_the_review => real_claude_reviews_a_change_without_editing_and_the_author_gets_the_review, real_api_reviews_a_change_without_editing_and_the_author_gets_the_review;
     remembers_the_conversation_after_vixen_restarts => real_claude_remembers_the_conversation_after_vixen_restarts, real_api_remembers_the_conversation_after_vixen_restarts;
     on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox => real_claude_on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox, real_api_on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox;
+    has_a_worker_resolve_its_clash_with_another_workers_merged_change => real_claude_has_a_worker_resolve_its_clash_with_another_workers_merged_change, real_api_has_a_worker_resolve_its_clash_with_another_workers_merged_change;
+    merges_once_it_has_caught_up_with_a_main_that_moved_on => real_claude_merges_once_it_has_caught_up_with_a_main_that_moved_on, real_api_merges_once_it_has_caught_up_with_a_main_that_moved_on;
 }
 
 #[tokio::test]
