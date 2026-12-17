@@ -1245,6 +1245,27 @@ test('the model menu finds a model as you type, picks one with ⌘ and a digit, 
     expect((await page.calls('create_agent'))[0]).toMatchObject({ effort: 'max', choice: { provider: 'or', model: 'anthropic/claude-haiku' } });
 });
 
+test('an image in the conversation opens large on a click, and Escape or a click closes it', async () => {
+    const shared = agent({ id: 'shared', project_id: 'shop', title: 'Fix the header', status: 'idle' });
+    const transcript: Entry[] = [{ kind: 'user', text: 'The header overlaps here.', images: ['/attachments/shared/header.png'] }];
+    const page = await open({ agents: [shared], transcripts: { shared: transcript } });
+    await openTask(page, 'shared');
+    await page.waitFor(`document.querySelector('.message-image')?.naturalWidth > 0`, 'the image');
+
+    await page.click('.message-image');
+    await page.waitFor(`document.querySelector('.image-preview img')?.complete`, 'the preview');
+    const large = await page.box('.image-preview img');
+    const small = await page.box('.message-image');
+    expect(large.width, 'larger than in the message').toBeGreaterThan(small.width * 2);
+    await page.press('Escape');
+    await page.waitFor(`!document.querySelector('.image-preview')`, 'Escape to close it');
+    expect(await page.visible('.crumb-title'), 'and only the preview: the task stays open').toBe(true);
+
+    await page.click('.message-image');
+    await page.click('.image-preview');
+    await page.waitFor(`!document.querySelector('.image-preview')`, 'a click to close it');
+});
+
 test('Fork From Here and Restore Files are small icons beside a message, named by their tooltips', async () => {
     const done = agent({
         id: 'done',

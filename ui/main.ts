@@ -5,6 +5,7 @@ import { initAgents } from './agents.ts';
 import { initDatabases } from './databases.ts';
 import { installContextMenu } from './context-menu.ts';
 import { installErrorReports } from './error-reports.ts';
+import { installImagePreview } from './image-preview.ts';
 import { initPalette } from './palette.ts';
 import { initSettings } from './settings.ts';
 import { initSetup } from './setup.ts';
@@ -13,6 +14,7 @@ import { initUpdates } from './updates.ts';
 
 installErrorReports();
 installContextMenu();
+installImagePreview();
 void init();
 void initAgents();
 void initSettings();
