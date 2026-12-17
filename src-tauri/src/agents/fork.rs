@@ -3,7 +3,8 @@
 //! without losing the first. The task it came from is left as it is.
 //!
 //! Each runtime carries its conversation over in its own way (`carry_over`): Claude Code copies
-//! its session, cut at a message; the engine copies its saved history. A runtime that can't,
+//! its session, cut at a message; Codex forks its thread, cut after a turn; the engine copies
+//! its saved history. Gemini can't fork its sessions yet, so it gets the summary. A runtime that can't,
 //! or a conversation Vixen can't cut where asked, gets a summary of it instead: the fork's
 //! first message starts with it.
 
@@ -37,10 +38,12 @@ pub struct ForkedFrom {
     pub entry: Option<usize>,
 }
 
-/// A fork's Claude Code conversation, waiting to be copied the first time Claude Code starts.
+/// A fork's CLI conversation, waiting to be copied the first time the CLI starts: Claude Code's
+/// session, or Codex's thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionFork {
-    /// Claude Code's id for the message the copy ends with; None copies all of it.
+    /// Claude Code's id for the message the copy ends with, or Codex's for the turn; None
+    /// copies all of it.
     pub after: Option<String>,
 }
 
@@ -58,8 +61,9 @@ pub(super) struct Start {
 enum CarryOver {
     /// Nothing was said before the fork: it starts a conversation of its own.
     Fresh,
-    /// Claude Code resumes the session as a new one, cut after the message `after`.
-    ClaudeCode { session: String, after: Option<String> },
+    /// The CLI (Claude Code, Codex) resumes the conversation as a new one, cut after the
+    /// message or turn `after`.
+    Session { session: String, after: Option<String> },
     /// The engine's saved history, up to the fork.
     Engine(Vec<Item>),
     /// A summary of the conversation, for the fork's first message.
@@ -105,7 +109,7 @@ impl AgentManager {
         let start = snapshot.map(|snapshot| Start { snapshot, base_commit: source.base_commit.clone() });
         let (session_id, session_fork, last_message, note, history) = match carry {
             CarryOver::Fresh => (None, None, None, None, None),
-            CarryOver::ClaudeCode { session, after } => {
+            CarryOver::Session { session, after } => {
                 let last = after.clone().or_else(|| source.last_message.clone());
                 (Some(session), Some(SessionFork { after }), last, None, None)
             }
@@ -201,14 +205,14 @@ impl AgentManager {
         }
         let summary = || CarryOver::Handoff(handoff(&source.title, before));
         match self.runtime(source) {
-            Some(Runtime::ClaudeCode) => {
+            Some(Runtime::ClaudeCode | Runtime::Codex) => {
                 let Some(session) = source.session_id.clone() else { return summary() };
                 // A fork Claude Code hasn't started yet is still its source's conversation, cut.
                 let pending = source.session_fork.as_ref().and_then(|fork| fork.after.clone());
                 match entries.get(cut) {
-                    None => CarryOver::ClaudeCode { session, after: pending },
+                    None => CarryOver::Session { session, after: pending },
                     Some(_) => match source.checkpoints.iter().find(|checkpoint| checkpoint.entry == cut).and_then(|checkpoint| checkpoint.after.clone()) {
-                        Some(after) => CarryOver::ClaudeCode { session, after: Some(after) },
+                        Some(after) => CarryOver::Session { session, after: Some(after) },
                         None => summary(),
                     },
                 }
@@ -257,8 +261,10 @@ impl AgentManager {
     /// Put the source's Claude Code conversation where Claude Code looks for it from the fork's
     /// worktree: it keeps conversations by folder. Without it, the fork gets a summary instead.
     fn copy_claude_session(&self, id: &str) {
-        let Ok((Some(session), true, worktree)) = self.with_agent(id, |saved| (saved.agent.session_id.clone(), saved.agent.session_fork.is_some(), saved.agent.worktree.clone()))
-        else {
+        let Ok((Some(session), true, worktree)) = self.with_agent(id, |saved| {
+            let in_claude_code = saved.agent.session_runtime.unwrap_or(Runtime::ClaudeCode) == Runtime::ClaudeCode;
+            (saved.agent.session_id.clone(), in_claude_code && saved.agent.session_fork.is_some(), saved.agent.worktree.clone())
+        }) else {
             return;
         };
         let env = self.launch.wait().env.clone();

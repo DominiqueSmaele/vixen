@@ -60,7 +60,7 @@ pub fn request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>, V
     match ask.endpoint.api {
         Api::Anthropic => anthropic_request(ask, history),
         Api::Google => google_request(ask, history),
-        Api::OpenAi | Api::ClaudeCode => openai_request(ask, history),
+        Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => openai_request(ask, history),
     }
 }
 
@@ -68,7 +68,7 @@ pub fn parse(api: Api, body: &Value) -> Result<Reply, String> {
     match api {
         Api::Anthropic => anthropic_reply(body),
         Api::Google => Ok(google_reply(body)),
-        Api::OpenAi | Api::ClaudeCode => openai_reply(body),
+        Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => openai_reply(body),
     }
 }
 
@@ -422,7 +422,7 @@ pub fn thinking(api: Api, raw: &Value) -> Option<String> {
             .filter(|part| part["thought"].as_bool().unwrap_or(false))
             .map(|part| part["text"].as_str().unwrap_or_default().to_string())
             .collect(),
-        Api::OpenAi | Api::ClaudeCode => match raw["reasoning_content"].as_str().filter(|text| !text.trim().is_empty()) {
+        Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => match raw["reasoning_content"].as_str().filter(|text| !text.trim().is_empty()) {
             Some(text) => vec![text.to_string()],
             None => raw["reasoning_details"]
                 .as_array()

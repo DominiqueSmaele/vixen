@@ -24,6 +24,12 @@ pub(super) enum Planner {
     ClaudeCodeOnVixenTools,
     /// Vixen's engine: it refuses changes itself, and takes the new mode with the approval.
     Engine,
+    /// A coding CLI on its own tools (Codex, Gemini). It asks Vixen about every change, which
+    /// Vixen refuses while it plans, and hands its plan over with `ExitPlanMode` on Vixen's hub:
+    /// the call waits for the user, and tells the agent their answer. Neither CLI's own plan
+    /// mode fits: Gemini doesn't say what a plan holds when it asks, and Codex's collaboration
+    /// modes are behind its experimental API. Approved, Vixen answers in the new mode.
+    Cli,
 }
 
 impl Planner {
@@ -35,6 +41,11 @@ impl Planner {
     /// How an engine agent plans, if it starts in `mode`.
     pub(super) fn for_engine(mode: &str) -> Option<Self> {
         (mode == PLAN).then_some(Self::Engine)
+    }
+
+    /// How an agent in another coding CLI plans, if it starts in `mode`.
+    pub(super) fn for_cli(mode: &str) -> Option<Self> {
+        (mode == PLAN).then_some(Self::Cli)
     }
 }
 
@@ -175,16 +186,84 @@ impl AgentManager {
                 "default"
             }
             Planner::Engine => mode,
+            Planner::Cli => {
+                process.mode_by_vixen = Some(mode.to_string());
+                mode
+            }
         };
-        let _ = process.input.send(Input::ApprovePlan { request_id, input, mode: runtime_mode.to_string() });
+        let approval = Input::ApprovePlan { request_id, input, mode: runtime_mode.to_string() };
+        if planner == Planner::Cli {
+            drop(running);
+            let _ = self.answer_plan(id, approval);
+        } else {
+            let _ = process.input.send(approval);
+        }
+    }
+
+    /// Whether agent `id` is a coding CLI that plans: Vixen's hub offers it `ExitPlanMode`.
+    pub fn plans_on_hub(&self, id: &str) -> bool {
+        self.running.lock().unwrap().get(id).is_some_and(|process| process.planning == Some(Planner::Cli))
+    }
+
+    /// Hand the user the plan a coding CLI agent gave Vixen's `ExitPlanMode`, and wait for their
+    /// answer: what the agent hears, as a result if they approved it and an error if not.
+    pub async fn hand_over_plan(&self, id: &str, input: Value) -> Result<String, String> {
+        if !self.plans_on_hub(id) {
+            return Err(plan::NOT_PLANNING.into());
+        }
+        if plan::plan_of(&input).trim().is_empty() {
+            return Err("plan is required: write the whole plan in Markdown.".into());
+        }
+        let request_id = format!("plan-{}", super::new_token());
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        self.plans.lock().unwrap().insert(request_id.clone(), (id.to_string(), answer));
+        self.record_event(id, super::Event::PermissionRequest { request_id, tool_name: EXIT_PLAN.into(), input });
+        match answered.await {
+            Ok(Input::ApprovePlan { input, .. } | Input::Permission { allow: true, input, .. }) => Ok(plan::approved(&input)),
+            Ok(Input::Refuse { message, .. }) => Err(message),
+            Ok(_) => Err("The user didn't approve the plan. Ask them what they'd like instead.".into()),
+            Err(_) => Err("The plan wasn't answered: the user stopped the agent.".into()),
+        }
+    }
+
+    /// Give the answer to a plan agent `id` handed over on the hub to the call waiting for it,
+    /// or the input back if it isn't one. Stopping the agent lets go of what it waits for.
+    pub(super) fn answer_plan(&self, id: &str, input: Input) -> Result<(), Input> {
+        let request_id = match &input {
+            Input::ApprovePlan { request_id, .. } | Input::Refuse { request_id, .. } | Input::Permission { request_id, .. } => request_id.clone(),
+            Input::Interrupt => {
+                self.forget_plans(id);
+                return Err(input);
+            }
+            Input::User(_) => return Err(input),
+        };
+        let waiting = self.plans.lock().unwrap().remove(&request_id);
+        match waiting {
+            Some((_, answer)) => {
+                let _ = answer.send(input);
+                Ok(())
+            }
+            None => Err(input),
+        }
+    }
+
+    /// Let go of the plans agent `id` handed over on the hub: their calls end unanswered.
+    pub(super) fn forget_plans(&self, id: &str) {
+        self.plans.lock().unwrap().retain(|_, (agent, _)| agent != id);
     }
 
     /// Answer what a Claude Code agent asks while it plans, or asks about `ExitPlanMode` when
     /// it doesn't. True if answered; false leaves it to the usual answers, and a plan to the user.
     pub(super) fn answer_while_planning(&self, id: &str, request_id: &str, tool_name: &str, input: &Value) -> bool {
-        let planning = self.running.lock().unwrap().get(id).is_some_and(|process| process.planning.is_some());
+        let planner = self.running.lock().unwrap().get(id).and_then(|process| process.planning);
+        let planning = planner.is_some();
         let name = tool_name.strip_prefix("mcp__vixen__").unwrap_or(tool_name);
         let refuse = |message: String| self.write(id, Input::Refuse { request_id: request_id.to_string(), message });
+        if name == EXIT_PLAN && planner == Some(Planner::Cli) {
+            // The CLI asks to call the hub, whose call hands the plan to the user.
+            self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
+            return true;
+        }
         if name == EXIT_PLAN {
             if !planning {
                 refuse(plan::NOT_PLANNING.into());
@@ -229,5 +308,7 @@ mod tests {
         assert_eq!(Planner::for_claude_code(PLAN, true), Some(Planner::ClaudeCodeOnVixenTools));
         assert_eq!(Planner::for_claude_code("auto", false), None);
         assert_eq!(Planner::for_engine(PLAN), Some(Planner::Engine));
+        assert_eq!(Planner::for_cli(PLAN), Some(Planner::Cli));
+        assert_eq!(Planner::for_cli("acceptEdits"), None);
     }
 }

@@ -1,0 +1,260 @@
+//! Agents in a coding CLI other than Claude Code: OpenAI's Codex or Google's Gemini CLI. The
+//! CLI speaks JSON-RPC over its stdin and stdout; its own module (`codex.rs`, `gemini.rs`)
+//! turns what Vixen tells the agent into requests, and what the CLI says into the same events Claude Code's stream gives,
+//! so the conversation, permission cards and turns work as they do for every agent. This
+//! module finds the CLI, runs it in its own process group and carries the messages.
+
+use super::{AgentManager, Running, STDERR_LINES, forget_process, new_token, remember_process, shell_env};
+use crate::agents::stream::Event;
+use crate::engine::Input;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+/// One CLI's protocol. Everything else about running a CLI is the same for each.
+pub(super) trait Protocol: Send + 'static {
+    /// What to send once the program runs: its handshake.
+    fn open(&mut self) -> Vec<Value>;
+    /// What to send for something Vixen tells the agent: a message, an answer, a stop.
+    fn input(&mut self, input: Input) -> Vec<Value>;
+    /// Take a message the program sent: what to send back, and what happened.
+    fn read(&mut self, message: &Value) -> Reply;
+}
+
+/// What a message from the CLI leads to.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Reply {
+    /// Messages to send the CLI, such as the next request of the handshake.
+    pub send: Vec<Value>,
+    /// What happened, for the conversation.
+    pub events: Vec<Event>,
+}
+
+impl Reply {
+    pub fn send(message: Value) -> Self {
+        Self { send: vec![message], events: Vec::new() }
+    }
+
+    pub fn events(events: Vec<Event>) -> Self {
+        Self { send: Vec::new(), events }
+    }
+}
+
+/// How an agent reaches Vixen's own tools over MCP: the hub's address, the agent's token, and
+/// the tools that may run without asking under its permission mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpAccess {
+    pub url: String,
+    pub token: String,
+    pub allowed: Vec<String>,
+}
+
+/// A coding CLI Vixen can run agents in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cli {
+    /// What the user calls it.
+    pub name: &'static str,
+    /// The program on the login shell's PATH.
+    pub program: &'static str,
+    /// How to install it, as a command for a terminal.
+    pub install: &'static str,
+}
+
+impl Cli {
+    /// What an agent says when the CLI isn't on the login shell's PATH.
+    pub fn missing(self) -> String {
+        format!(
+            "{name} isn't installed. Install it with `{install}`, then run `{program}` once in a terminal to sign in.",
+            name = self.name,
+            install = self.install,
+            program = self.program
+        )
+    }
+}
+
+/// OpenAI's Codex CLI.
+pub const CODEX: Cli = Cli { name: "Codex", program: "codex", install: "npm install -g @openai/codex" };
+
+/// Google's Gemini CLI.
+pub const GEMINI: Cli = Cli { name: "Gemini", program: "gemini", install: "npm install -g @google/gemini-cli" };
+
+/// What an agent in a coding CLI starts with.
+pub(super) struct Setup {
+    /// The CLI's own id for the conversation to go on with (a thread, a session).
+    pub session: Option<String>,
+    pub cwd: PathBuf,
+    /// None is the CLI's own default.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Vixen's instructions for the agent.
+    pub instructions: String,
+    pub permission_mode: String,
+    /// A reviewer: it looks and runs things, but changes no file.
+    pub read_only: bool,
+    /// Folders outside the worktree its commands may write: the repository's git folder.
+    pub writable: Vec<PathBuf>,
+    pub mcp: Option<McpAccess>,
+    /// A fork's first start: `session` is its source's conversation, to copy as a new one cut
+    /// where the fork was made.
+    pub fork: Option<super::fork::SessionFork>,
+}
+
+/// The CLI to start, and what it starts with.
+pub(super) struct Launching {
+    pub cli: Cli,
+    pub path: PathBuf,
+    pub args: Vec<String>,
+    /// Added to the login shell's environment.
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    /// The agent's permission mode: Vixen answers what the CLI asks by it.
+    pub permission_mode: String,
+}
+
+impl AgentManager {
+    /// Where the login shell finds `program`, once it has been read; None if it isn't there.
+    pub fn cli_path(&self, program: &str) -> Option<PathBuf> {
+        let launch = self.launch.get()?;
+        shell_env::find_executable(program, &launch.env, &[])
+    }
+
+    /// Run the agent in a coding CLI that speaks `protocol`.
+    pub(super) fn start_cli(self: &Arc<Self>, id: &str, launching: Launching, protocol: Box<dyn Protocol>) -> Result<(), String> {
+        let launch = self.launch.wait();
+        let mut child = Command::new(&launching.path)
+            .args(&launching.args)
+            .current_dir(&launching.cwd)
+            .env_clear()
+            .envs(launch.env.clone())
+            .envs(launching.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("Couldn't start {} ({}): {e}", launching.cli.name, launching.path.display()))?;
+
+        let pid = child.id().unwrap_or_default();
+        remember_process(&self.data_dir, id, pid);
+        let stdin = child.stdin.take().ok_or("No stdin")?;
+        let stdout = child.stdout.take().ok_or("No stdout")?;
+        let stderr = child.stderr.take().ok_or("No stderr")?;
+
+        let outbox = write_lines(stdin);
+        let protocol = Arc::new(Mutex::new(protocol));
+        for message in protocol.lock().unwrap().open() {
+            let _ = outbox.send(message);
+        }
+
+        let (input, mut queue) = mpsc::unbounded_channel::<Input>();
+        let (speaker, sender) = (protocol.clone(), outbox.clone());
+        tauri::async_runtime::spawn(async move {
+            while let Some(input) = queue.recv().await {
+                let messages = speaker.lock().unwrap().input(input);
+                for message in messages {
+                    let _ = sender.send(message);
+                }
+            }
+        });
+
+        let stderr_tail = keep_tail(stderr);
+        let token = new_token();
+        // Vixen answers what the CLI asks by the agent's own permission mode, as it does for
+        // Claude Code agents that ask it about everything.
+        let planning = super::plan::Planner::for_cli(&launching.permission_mode);
+        let running = Running { input, pid, token, abort: None, stale: false, vixen: None, mode_by_vixen: Some(launching.permission_mode), planning };
+        self.running.lock().unwrap().insert(id.to_string(), running);
+
+        let manager = self.clone();
+        let id = id.to_string();
+        tauri::async_runtime::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+                let reply = protocol.lock().unwrap().read(&message);
+                for message in reply.send {
+                    let _ = outbox.send(message);
+                }
+                for event in reply.events {
+                    manager.handle_event(&id, event);
+                }
+            }
+            let status = child.wait().await.ok();
+            forget_process(&manager.data_dir, &id, pid);
+            // The stderr reader may still be draining.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let tail: Vec<String> = stderr_tail.lock().unwrap().iter().cloned().collect();
+            manager.on_exit(&id, token, status.is_some_and(|status| status.success()), tail);
+        });
+        Ok(())
+    }
+}
+
+/// Write each message as a line of JSON to the program, in order, until it stops reading.
+fn write_lines(mut stdin: tokio::process::ChildStdin) -> mpsc::UnboundedSender<Value> {
+    let (outbox, mut messages) = mpsc::unbounded_channel::<Value>();
+    tauri::async_runtime::spawn(async move {
+        while let Some(message) = messages.recv().await {
+            if stdin.write_all(format!("{message}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    outbox
+}
+
+/// The last lines the program wrote to stderr, to say why it stopped.
+fn keep_tail(stderr: tokio::process::ChildStderr) -> Arc<Mutex<VecDeque<String>>> {
+    let tail = Arc::new(Mutex::new(VecDeque::new()));
+    let kept = tail.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut tail = kept.lock().unwrap();
+            tail.push_back(line);
+            if tail.len() > STDERR_LINES {
+                tail.pop_front();
+            }
+        }
+    });
+    tail
+}
+
+/// The git folder a worktree's commits and index live in: the repository's own `.git`, which
+/// a sandbox that keeps writes inside the worktree must let it write too.
+pub(super) fn git_folder(worktree: &Path) -> Option<PathBuf> {
+    super::git::run(worktree, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok().map(|path| PathBuf::from(path.trim())).filter(|path| path.is_absolute())
+}
+
+/// A JSON-RPC id as the text Vixen keys a permission request by.
+pub(super) fn id_text(id: &Value) -> String {
+    id.as_str().map_or_else(|| id.to_string(), str::to_string)
+}
+
+/// The answer to a request Vixen can't handle, so the CLI isn't left waiting.
+pub(super) fn not_handled(id: &Value, method: &str) -> Value {
+    serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("Vixen doesn't handle {method}.") } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_cli_says_how_to_install_it_and_sign_in() {
+        assert_eq!(CODEX.missing(), "Codex isn't installed. Install it with `npm install -g @openai/codex`, then run `codex` once in a terminal to sign in.");
+        assert_eq!(GEMINI.missing(), "Gemini isn't installed. Install it with `npm install -g @google/gemini-cli`, then run `gemini` once in a terminal to sign in.");
+    }
+
+    #[test]
+    fn request_ids_are_kept_as_text_whatever_their_type() {
+        assert_eq!(id_text(&serde_json::json!(7)), "7");
+        assert_eq!(id_text(&serde_json::json!("abc")), "abc");
+    }
+}

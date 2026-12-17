@@ -6,6 +6,7 @@ import type { Checkpoint } from "./Checkpoint.ts";
 import type { ForkedFrom } from "./ForkedFrom.ts";
 import type { ModelChoice } from "./ModelChoice.ts";
 import type { Role } from "./Role.ts";
+import type { Runtime } from "./Runtime.ts";
 import type { Stamp } from "./Stamp.ts";
 import type { Tokens } from "./Tokens.ts";
 import type { Watch } from "./Watch.ts";
@@ -72,6 +73,11 @@ choice: ModelChoice | null,
  * The model the agent last ran on, as Claude Code named it: what an alias like opus meant then.
  */
 model: string | null, 
+/**
+ * The program `session_id` is a conversation of. None in agents saved before Vixen ran
+ * Codex, whose conversations are all Claude Code's.
+ */
+session_runtime: Runtime | null, 
 /**
  * The effort picked for this agent: None follows the Settings page, empty is Claude Code's default.
  */

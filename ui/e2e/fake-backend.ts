@@ -5,6 +5,7 @@
 import type { AgentView } from '../rust/AgentView.ts';
 import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
+import type { CliView } from '../rust/CliView.ts';
 import type { Entry } from '../rust/Entry.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
 import type { FoundProject } from '../rust/FoundProject.ts';
@@ -37,6 +38,8 @@ export type Scenario = {
     /** The providers set up in Settings, and what Vixen knows of their kinds. */
     providers?: Provider[];
     kinds?: Kind[];
+    /** The coding CLIs besides Claude Code that the login shell found, or didn't. */
+    clis?: CliView[];
     /** A new Vixen: the setup page opens on its own. */
     needsSetup?: boolean;
     /** What the setup page finds on this pretend Mac. */
@@ -204,6 +207,7 @@ function settingsView(): SettingsView {
         provider_kinds: scenario.kinds ?? [],
         search_services: [],
         claude_path: '/usr/local/bin/claude',
+        clis: scenario.clis ?? [],
         worktree_root: '/Users/me/.vixen/worktrees',
         data_dir: '/Users/me/Library/Application Support/be.vulpo.vixen',
         version: '0.0.0-test',

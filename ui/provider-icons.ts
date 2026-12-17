@@ -15,8 +15,9 @@ const providerMarks: Record<string, string> = {
     xai: 'M14.234 10.162 22.977 0h-2.072l-7.591 8.824L7.251 0H.258l9.168 13.343L.258 24H2.33l8.016-9.318L16.749 24h6.993zm-2.837 3.299-.929-1.329L3.076 1.56h3.182l5.965 8.532.929 1.329 7.754 11.09h-3.182z',
 };
 
-// Anthropic's own API and one that speaks its format run Claude.
+// Anthropic's own API and one that speaks its format run Claude; the Gemini CLI runs Google's models.
 providerMarks.custom_anthropic = providerMarks.anthropic;
+providerMarks.gemini_cli = providerMarks.google;
 
 /** A small mark for a provider kind, or a plain spark for one without its own. */
 function providerIcon(kind: string | null | undefined): string {

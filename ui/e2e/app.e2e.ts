@@ -300,6 +300,63 @@ test('the model button shows the provider’s mark and the version an alias last
     expect(await page.clipped('#new-agent-composer')).toEqual([]);
 });
 
+test('the model menu offers Codex and Gemini once the login shell finds them, and Settings says where they are', async () => {
+    const page = await open({
+        kinds: [
+            kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true }),
+            kind({ id: 'codex', name: 'Codex', auth: 'none', api: 'codex', builtin: true }),
+            kind({ id: 'gemini_cli', name: 'Gemini', auth: 'none', api: 'gemini_cli', builtin: true }),
+        ],
+        providers: [
+            provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '', models: ['opus'], available: [model('opus', 'Opus')] }),
+            provider({ id: 'codex', kind: 'codex', name: 'Codex', key_hint: '', models: ['gpt-6.3-astra'], available: [model('gpt-6.3-astra', 'GPT-6.3-Astra')] }),
+            provider({ id: 'gemini_cli', kind: 'gemini_cli', name: 'Gemini', key_hint: '', models: ['gemini-2.5-pro'], available: [model('gemini-2.5-pro', 'Gemini 2.5 Pro')] }),
+        ],
+        clis: [
+            { provider: 'codex', name: 'Codex', path: '/opt/homebrew/bin/codex', help: 'Found through your login shell. Run `codex` once in a terminal to sign in.' },
+            { provider: 'gemini_cli', name: 'Gemini', path: '/opt/homebrew/bin/gemini', help: 'Found through your login shell. Run `gemini` once in a terminal to sign in.' },
+        ],
+    });
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.click('[data-model-rail="gemini_cli"]');
+    await page.waitFor(`document.querySelector('[data-agent-model="gemini_cli|gemini-2.5-pro"]')`, 'Gemini’s models');
+    expect(await page.text('[data-agent-model="gemini_cli|"]'), 'Gemini’s own default').toContain('Default');
+    await page.click('[data-model-rail="codex"]');
+    await page.waitFor(`document.querySelector('[data-agent-model="codex|gpt-6.3-astra"]')`, 'Codex’s models');
+    expect(await page.text('[data-agent-model="codex|"]'), 'Codex’s own default').toContain('Default');
+    await page.click('[data-agent-model="codex|gpt-6.3-astra"]');
+    await page.waitFor(`document.querySelector('#model-slot .dropdown-button-label')?.innerText === 'GPT-6.3-Astra'`, 'the pick on the button');
+
+    await page.click('.nav-item[data-view="settings"]');
+    await page.waitFor(`document.querySelector('[data-cli-path="codex"]')`, 'the Codex row');
+    expect(await page.text('[data-cli-path="codex"]')).toBe('/opt/homebrew/bin/codex');
+    expect(await page.text('[data-cli-path="gemini_cli"]')).toBe('/opt/homebrew/bin/gemini');
+});
+
+test('Codex isn’t offered when it isn’t installed, and Settings says how to install it', async () => {
+    const install = 'Codex isn’t installed. Install it with `npm install -g @openai/codex`, then run `codex` once in a terminal to sign in.';
+    const page = await open({
+        kinds: [
+            kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true }),
+            kind({ id: 'codex', name: 'Codex', auth: 'none', api: 'codex', builtin: true }),
+        ],
+        providers: [
+            provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '', models: ['opus'], available: [model('opus', 'Opus')] }),
+            provider({ id: 'codex', kind: 'codex', name: 'Codex', key_hint: '', models: ['gpt-6.3-astra'], available: [model('gpt-6.3-astra', 'GPT-6.3-Astra')] }),
+        ],
+        clis: [{ provider: 'codex', name: 'Codex', path: null, help: install }],
+    });
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.waitFor(`document.querySelector('[data-model-rail="claude_code"]')`, 'the model menu');
+    expect(await page.visible('[data-model-rail="codex"]')).toBe(false);
+    await page.press('Escape');
+
+    await page.click('.nav-item[data-view="settings"]');
+    await page.waitFor(`document.querySelector('[data-cli-path="codex"]')`, 'the Codex row');
+    expect(await page.text('[data-cli-path="codex"]')).toBe('Not installed');
+    expect(await page.eval<string>(`document.querySelector('[data-cli-path="codex"]').closest('.settings-row').innerText`)).toContain(install);
+});
+
 test('the model and project menus stay inside a short window', async () => {
     const claude = provider({
         id: 'claude_code',

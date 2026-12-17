@@ -160,6 +160,7 @@ impl AgentManager {
             archived: None,
             choice,
             model: None,
+            session_runtime: None,
             effort,
             permission_mode: author.permission_mode.clone(),
             pull_request: None,

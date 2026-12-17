@@ -41,6 +41,10 @@ pub enum Listing {
 pub enum Api {
     /// Not an API: agents run in the Claude Code CLI with its own sign-in.
     ClaudeCode,
+    /// Not an API: agents run in OpenAI's Codex CLI with its own sign-in.
+    Codex,
+    /// Not an API: agents run in Google's Gemini CLI with its own sign-in.
+    GeminiCli,
     /// Anthropic's Messages API.
     Anthropic,
     /// OpenAI's Chat Completions, which most providers copy.
@@ -74,7 +78,8 @@ pub struct Kind {
     pub chat_path: &'static str,
     /// The base URL has to be filled in.
     pub needs_base_url: bool,
-    /// Always there, always first, and can't be removed: Claude Code itself.
+    /// Always there, always first, and can't be removed: a coding CLI that runs agents with
+    /// its own sign-in, such as Claude Code itself.
     pub builtin: bool,
     pub seeds: &'static [Seed],
 }
@@ -104,6 +109,19 @@ pub fn is_claude_code(id: &str) -> bool {
     id.is_empty() || id == CLAUDE_CODE
 }
 
+/// The id of the built-in Codex provider: agents run in OpenAI's Codex CLI, signed in as it is.
+pub const CODEX: &str = "codex";
+
+/// The id of the built-in Gemini provider: agents run in Google's Gemini CLI, signed in as it
+/// is. Not `google`, which is Gemini's API with a key.
+pub const GEMINI_CLI: &str = "gemini_cli";
+
+/// Whether a provider id means a coding CLI's own sign-in rather than an API: Claude Code's,
+/// or another built-in CLI's. Their ids are their kinds' ids.
+pub fn is_builtin(id: &str) -> bool {
+    is_claude_code(id) || kind(id).is_some_and(|kind| kind.builtin)
+}
+
 macro_rules! seeds {
     ($($id:literal => $name:literal),* $(,)?) => { &[$(Seed { id: $id, name: $name }),*] };
 }
@@ -123,6 +141,41 @@ pub const KINDS: &[Kind] = &[
         builtin: true,
         // Claude Code's own aliases; full model ids can be added on the Settings page.
         seeds: seeds!["fable" => "Fable", "opus" => "Opus", "sonnet" => "Sonnet", "haiku" => "Haiku"],
+    },
+    Kind {
+        id: CODEX,
+        name: "Codex",
+        default_base_url: "",
+        models_path: "",
+        auth: Auth::None,
+        listing: Listing::Data,
+        key_url: "",
+        api: Api::Codex,
+        chat_path: "",
+        needs_base_url: false,
+        builtin: true,
+        // The models `codex app-server` lists (model/list) for a ChatGPT plan, newest first.
+        seeds: seeds!["gpt-6.3-astra" => "GPT-6.3-Astra", "gpt-6.2-sol" => "GPT-6.2-Sol", "gpt-6.1-terra" => "GPT-6.1 Terra", "gpt-6-luna" => "GPT-6-Luna"],
+    },
+    Kind {
+        id: GEMINI_CLI,
+        name: "Gemini",
+        default_base_url: "",
+        models_path: "",
+        auth: Auth::None,
+        listing: Listing::Data,
+        key_url: "",
+        api: Api::GeminiCli,
+        chat_path: "",
+        needs_base_url: false,
+        builtin: true,
+        // The models `gemini --acp` offers a new session; its own default picks among them.
+        seeds: seeds![
+            "gemini-3.1-pro-preview" => "Gemini 3.1 Pro Preview",
+            "gemini-3.8-flash" => "Gemini 3.8 Flash",
+            "gemini-3.5-flash-lite" => "Gemini 3.5 Flash-Lite",
+            "gemini-2.5-pro" => "Gemini 2.5 Pro",
+        ],
     },
     Kind {
         id: "anthropic",
@@ -388,10 +441,14 @@ impl Provider {
     }
 
     /// The built-in Claude Code provider, as a fresh config gets it.
+    #[cfg(test)]
     pub fn claude_code() -> Self {
-        let mut provider = Self::new(CLAUDE_CODE.into(), kind(CLAUDE_CODE).expect("Claude Code kind"), &[]);
-        provider.name = "Claude Code".into();
-        provider
+        Self::builtin(kind(CLAUDE_CODE).expect("Claude Code kind"))
+    }
+
+    /// A built-in provider, as a fresh config gets it: its id is its kind's.
+    pub fn builtin(kind: &Kind) -> Self {
+        Self::new(kind.id.into(), kind, &[])
     }
 
     /// A fresh provider of `kind` with its built-in models switched on.
@@ -451,7 +508,7 @@ impl Provider {
             return Err("The key and the model list are changed by their own buttons.".into());
         }
         if self.kind().builtin && (!self.enabled || !self.base_url.trim().is_empty()) {
-            return Err("Claude Code is always on and uses its own sign-in.".into());
+            return Err(format!("{} is always on and uses its own sign-in.", self.kind().name));
         }
         Ok(())
     }
@@ -660,10 +717,10 @@ impl std::fmt::Debug for Endpoint {
     }
 }
 
-/// How the engine reaches a provider. None for Claude Code, which runs as its own program.
+/// How the engine reaches a provider. None for the coding CLIs, which run as their own programs.
 pub fn endpoint(provider: &Provider, key: Option<&str>) -> Option<Endpoint> {
     let kind = provider.kind();
-    if kind.api == Api::ClaudeCode {
+    if kind.builtin {
         return None;
     }
     Some(Endpoint { api: kind.api, kind: kind.id, name: provider.name.clone(), url: format!("{}{}", provider.base_url(), kind.chat_path), headers: auth_headers(kind, key) })
@@ -683,7 +740,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), KINDS.len(), "kind ids are unique");
-        assert_eq!(KINDS.iter().filter(|kind| kind.builtin).map(|kind| kind.id).collect::<Vec<_>>(), [CLAUDE_CODE]);
+        assert_eq!(KINDS.iter().filter(|kind| kind.builtin).map(|kind| kind.id).collect::<Vec<_>>(), [CLAUDE_CODE, CODEX, GEMINI_CLI]);
         for kind in KINDS.iter().filter(|kind| !kind.builtin) {
             assert_eq!(kind.needs_base_url, kind.default_base_url.is_empty(), "{}", kind.id);
             assert!(kind.refreshable(), "{}", kind.id);
@@ -788,6 +845,27 @@ mod tests {
     }
 
     #[test]
+    fn codex_is_built_in_always_on_and_runs_without_an_endpoint() {
+        let codex = Provider::builtin(kind(CODEX).unwrap());
+        assert_eq!((codex.id.as_str(), codex.name.as_str()), (CODEX, "Codex"));
+        assert_eq!(codex.models[0], "gpt-6.3-astra");
+        assert!(endpoint(&codex, None).is_none());
+        assert!(is_builtin(CODEX) && is_builtin(CLAUDE_CODE) && is_builtin("") && !is_builtin("openai") && !is_builtin("p1"));
+        let mut off = codex.clone();
+        off.enabled = false;
+        assert_eq!(off.validate(&codex).unwrap_err(), "Codex is always on and uses its own sign-in.");
+    }
+
+    #[test]
+    fn the_gemini_cli_is_built_in_apart_from_geminis_api() {
+        let gemini = Provider::builtin(kind(GEMINI_CLI).unwrap());
+        assert_eq!((gemini.id.as_str(), gemini.name.as_str()), (GEMINI_CLI, "Gemini"));
+        assert!(gemini.models.contains(&"gemini-3.1-pro-preview".to_string()));
+        assert!(endpoint(&gemini, None).is_none(), "it runs as its own program");
+        assert!(is_builtin(GEMINI_CLI) && !is_builtin("google"), "Google's API still takes a key");
+    }
+
+    #[test]
     fn a_refresh_keeps_custom_models_and_drops_vanished_ones() {
         let mut provider = provider("openai");
         provider.available.push(Model { id: "my-finetune".into(), name: String::new(), custom: true });
@@ -876,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn every_provider_but_claude_code_gets_an_engine_endpoint() {
+    fn every_provider_but_the_coding_clis_gets_an_engine_endpoint() {
         assert!(endpoint(&Provider::claude_code(), None).is_none());
 
         let anthropic = endpoint(&provider("anthropic"), Some("sk-ant")).unwrap();

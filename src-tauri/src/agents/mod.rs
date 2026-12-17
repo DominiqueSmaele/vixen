@@ -1,13 +1,17 @@
-//! Agents: one per task, each in its own git worktree and branch. They run either in the
-//! Claude Code CLI (driven headless over stream-json) or in Vixen's own engine on any
-//! provider's API; both report the same events, so Vixen draws the conversation itself.
+//! Agents: one per task, each in its own git worktree and branch. They run in the Claude Code
+//! CLI (driven headless over stream-json), in another coding CLI such as Codex (`cli.rs`), or
+//! in Vixen's own engine on any provider's API; all report the same events, so Vixen draws the
+//! conversation itself.
 
 mod archive;
 mod attachments;
 mod checkpoint;
+pub mod cli;
+mod codex;
 pub mod diff;
 pub mod environment;
 mod fork;
+mod gemini;
 pub mod git;
 mod plan;
 pub mod pull_request;
@@ -77,6 +81,11 @@ pub trait AgentTools: Send + Sync + 'static {
     /// For a Claude Code agent: the `--mcp-config` JSON that reaches the tools, and those
     /// that may run without asking under this permission mode.
     fn claude_code(&self, agent_id: &str, permission_mode: &str) -> Option<(String, Vec<String>)>;
+    /// For an agent in another coding CLI, such as Codex: how it reaches the tools over MCP,
+    /// and those that may run without asking under this permission mode.
+    fn mcp(&self, _agent_id: &str, _permission_mode: &str) -> Option<cli::McpAccess> {
+        None
+    }
     /// What the agent should know about the tools, for its system prompt.
     fn instructions(&self, agent_id: &str) -> String;
     /// Whether a call of a tool Vixen serves may run straight away, for a Claude Code agent
@@ -216,6 +225,10 @@ pub struct Agent {
     /// The model the agent last ran on, as Claude Code named it: what an alias like opus meant then.
     #[serde(default)]
     pub model: Option<String>,
+    /// The program `session_id` is a conversation of. None in agents saved before Vixen ran
+    /// Codex, whose conversations are all Claude Code's.
+    #[serde(default)]
+    pub session_runtime: Option<Runtime>,
     /// The effort picked for this agent: None follows the Settings page, empty is Claude Code's default.
     #[serde(default)]
     pub effort: Option<String>,
@@ -276,12 +289,40 @@ pub struct AgentView {
     pub runtime: Option<Runtime>,
 }
 
-/// What runs an agent: Claude Code itself, or Vixen's engine on a provider's API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+/// What runs an agent: a coding CLI signed in on its own (Claude Code, Codex, Gemini), or Vixen's
+/// engine on a provider's API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Runtime {
     ClaudeCode,
     Engine,
+    Codex,
+    Gemini,
+}
+
+impl Runtime {
+    /// What the user calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Engine => "Vixen's engine",
+            Self::Codex => "Codex",
+            Self::Gemini => "Gemini",
+        }
+    }
+
+    /// The runtime a built-in provider's id runs on; None for an API provider.
+    fn of_provider(id: &str) -> Option<Self> {
+        if crate::providers::is_claude_code(id) {
+            Some(Self::ClaudeCode)
+        } else if id == crate::providers::CODEX {
+            Some(Self::Codex)
+        } else if id == crate::providers::GEMINI_CLI {
+            Some(Self::Gemini)
+        } else {
+            None
+        }
+    }
 }
 
 /// What the composer picked for a new agent. None follows the Settings page.
@@ -394,6 +435,9 @@ pub struct AgentManager {
     projects: Mutex<Vec<Project>>,
     agents: Mutex<HashMap<String, Saved>>,
     running: Mutex<HashMap<String, Running>>,
+    /// Plans coding CLI agents handed over on Vixen's hub, waiting for the user: the agent
+    /// and where its answer goes, by request id.
+    plans: Mutex<HashMap<String, (String, tokio::sync::oneshot::Sender<Input>)>>,
     options: Mutex<AgentOptions>,
     /// The Claude plan's session and weekly usage, as last reported by any agent.
     usage: Mutex<Option<Usage>>,
@@ -477,8 +521,8 @@ impl Default for AgentOptions {
 
 impl AgentOptions {
     /// The provider and model an agent starts with: its own pick if it made one and that
-    /// provider is still there, else the Settings default. No endpoint means Claude Code.
-    /// The bool says it fell back.
+    /// provider is still there, else the Settings default. No endpoint means a coding CLI
+    /// (`cli` says which). The bool says it fell back.
     fn resolve(&self, choice: Option<&ModelChoice>) -> (Option<&Endpoint>, Option<String>, bool) {
         let default = || (self.provider.as_ref().and_then(|id| self.endpoints.get(id)), self.model.clone());
         match choice {
@@ -486,7 +530,7 @@ impl AgentOptions {
                 let (route, model) = default();
                 (route, model, false)
             }
-            Some(choice) if crate::providers::is_claude_code(&choice.provider) => (None, (!choice.model.is_empty()).then(|| choice.model.clone()), false),
+            Some(choice) if crate::providers::is_builtin(&choice.provider) => (None, (!choice.model.is_empty()).then(|| choice.model.clone()), false),
             Some(choice) => {
                 if let Some(endpoint) = self.endpoints.get(&choice.provider) {
                     (Some(endpoint), (!choice.model.is_empty()).then(|| choice.model.clone()), false)
@@ -500,13 +544,23 @@ impl AgentOptions {
 
     /// Which runtime a pick runs on.
     fn runtime(&self, choice: Option<&ModelChoice>) -> Runtime {
-        if self.resolve(choice).0.is_some() { Runtime::Engine } else { Runtime::ClaudeCode }
+        if self.resolve(choice).0.is_some() { Runtime::Engine } else { self.cli(choice) }
+    }
+
+    /// The coding CLI a pick without an endpoint runs in: its own provider's, or the Settings
+    /// default's. Claude Code when neither names another.
+    fn cli(&self, choice: Option<&ModelChoice>) -> Runtime {
+        let provider = match choice {
+            Some(choice) if crate::providers::is_builtin(&choice.provider) => Some(choice.provider.as_str()),
+            _ => self.provider.as_deref(),
+        };
+        provider.and_then(Runtime::of_provider).unwrap_or(Runtime::ClaudeCode)
     }
 
     /// Refuse a pick the composer couldn't have offered.
     pub fn check(&self, choice: &ModelChoice) -> Result<(), String> {
-        if crate::providers::is_claude_code(&choice.provider) {
-            // Empty is Claude Code's own default.
+        if crate::providers::is_builtin(&choice.provider) {
+            // Empty is the CLI's own default.
             return if choice.model.is_empty() { Ok(()) } else { crate::providers::validate_model_id(&choice.model) };
         }
         if !self.endpoints.contains_key(&choice.provider) {
@@ -574,6 +628,7 @@ impl AgentManager {
             projects: Mutex::new(projects),
             agents: Mutex::new(agents),
             running: Mutex::new(HashMap::new()),
+            plans: Mutex::new(HashMap::new()),
             options: Mutex::new(AgentOptions::default()),
             usage: Mutex::new(usage),
             dev: Mutex::new(HashMap::new()),
@@ -829,6 +884,7 @@ impl AgentManager {
             archived: None,
             choice,
             model: None,
+            session_runtime: None,
             effort,
             permission_mode,
             pull_request: None,
@@ -913,14 +969,19 @@ impl AgentManager {
 
     /// Whether a new agent starts by only looking: a task on its own, when the user wants
     /// worktrees only when needed or it starts by planning, which changes nothing until the
-    /// plan is approved. A lead's work, and its workers', start in worktrees.
+    /// plan is approved. A lead's work, and its workers', start in worktrees, and so do agents
+    /// in Codex and Gemini, which keep their conversation by the folder they start in.
     fn can_wait_for_worktree(&self, id: &str) -> bool {
-        let (when_needed, settings_mode) = {
+        let (when_needed, settings_mode, options) = {
             let options = self.options.lock().unwrap();
-            (options.worktree_when_needed, options.permission_mode.clone())
+            (options.worktree_when_needed, options.permission_mode.clone(), options.clone())
         };
-        self.with_agent(id, |saved| saved.agent.role == Role::Solo && (when_needed || saved.agent.permission_mode.as_deref().unwrap_or(&settings_mode) == engine::plan::PLAN))
-            .unwrap_or(false)
+        self.with_agent(id, |saved| {
+            let agent = &saved.agent;
+            let planning = agent.permission_mode.as_deref().unwrap_or(&settings_mode) == engine::plan::PLAN;
+            agent.role == Role::Solo && (when_needed || planning) && matches!(options.runtime(agent.choice.as_ref()), Runtime::ClaudeCode | Runtime::Engine)
+        })
+        .unwrap_or(false)
     }
 
     /// Name the task when the naming model answers. Its branch takes the name when its
@@ -1170,12 +1231,12 @@ impl AgentManager {
             options.runtime(choice.as_ref())
         };
         let current = self.with_agent(id, |saved| self.runtime(&saved.agent))?;
-        if current.is_some_and(|current| current != target) {
-            return Err(match target {
-                Runtime::ClaudeCode => "This conversation runs on another provider, so Claude Code can't continue it. Start a new agent for Claude Code.",
-                Runtime::Engine => "This conversation runs in Claude Code, so another provider can't continue it. Start a new agent for that provider.",
-            }
-            .into());
+        if let Some(current) = current.filter(|current| *current != target) {
+            return Err(match (current, target) {
+                (Runtime::Engine, _) => format!("This conversation runs on another provider, so {} can't continue it. Start a new agent for {}.", target.name(), target.name()),
+                (_, Runtime::Engine) => format!("This conversation runs in {}, so another provider can't continue it. Start a new agent for that provider.", current.name()),
+                _ => format!("This conversation runs in {}, so {} can't continue it. Start a new agent for {}.", current.name(), target.name(), target.name()),
+            });
         }
         self.reconfigure(id, |agent| agent.choice = choice)
     }
@@ -1836,11 +1897,12 @@ impl AgentManager {
         let _inside = tokio::runtime::Handle::try_current().is_err().then(|| runtime.inner().enter());
         let agent_now = self.agent(id)?;
         let role = agent_now.role;
-        let (worktree, session_id, branch, base, choice, own_effort, own_mode, env) = self.with_agent(id, |saved| {
+        let (worktree, session_id, session_runtime, branch, base, choice, own_effort, own_mode, env) = self.with_agent(id, |saved| {
             let agent = &saved.agent;
             (
                 agent.worktree.clone(),
                 agent.session_id.clone(),
+                agent.session_runtime,
                 agent.branch.clone(),
                 agent.base_branch.clone(),
                 agent.choice.clone(),
@@ -1882,6 +1944,23 @@ impl AgentManager {
             instructions.push_str(&tools.instructions(id));
         }
         let launch = self.launch.wait();
+        let runtime = if endpoint.is_some() { Runtime::Engine } else { options.cli(choice.as_ref()) };
+        // A conversation another CLI kept can't go on in this one: it starts afresh.
+        let session_id = session_id.filter(|_| session_runtime.unwrap_or(Runtime::ClaudeCode) == runtime);
+        if matches!(runtime, Runtime::Codex | Runtime::Gemini) {
+            if permission_mode == engine::plan::PLAN {
+                instructions.push_str(engine::plan::PLAN_PROMPT);
+            }
+            let read_only = role == Role::Reviewer;
+            let writable = cli::git_folder(&worktree).into_iter().collect();
+            let mcp = tools.as_ref().and_then(|tools| tools.mcp(id, &permission_mode));
+            let fork = agent_now.session_fork.clone().filter(|_| session_id.is_some());
+            let setup = cli::Setup { session: session_id, cwd: worktree, model, effort, instructions, permission_mode, read_only, writable, mcp, fork };
+            return if runtime == Runtime::Codex { self.start_codex(id, setup) } else { self.start_gemini(id, setup) };
+        }
+        if runtime == Runtime::ClaudeCode {
+            self.update(id, |saved| saved.agent.session_runtime = Some(Runtime::ClaudeCode))?;
+        }
         // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
         let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
             Arc::new(VixenTools {
@@ -2108,74 +2187,78 @@ impl AgentManager {
                 return;
             }
         }
-        {
-            let mut notification = None;
-            // Text still being written changes many times a second; only the finished text is saved.
-            // So is a message's id: the events that come with it save it.
-            let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Message { .. });
-            let outcome = self.change(id, save, |saved| {
-                let before = saved.agent.status;
-                let worktree = saved.agent.worktree.to_string_lossy().into_owned();
-                let index = saved.transcript.apply(&event, &worktree);
-                let settled = saved.transcript.take_settled().filter(|settled| Some(*settled) != index);
-                match &event {
-                    Event::Init { session_id, model } => {
-                        saved.agent.session_id = Some(session_id.clone());
-                        // A fork's conversation is its own from now on.
-                        saved.agent.session_fork = None;
-                        if model.is_some() {
-                            saved.agent.model.clone_from(model);
-                        }
-                    }
-                    Event::PermissionRequest { tool_name, .. } => {
-                        saved.agent.status = AgentStatus::NeedsYou;
-                        saved.agent.unseen = true;
-                        notification = Some(if tool_name == engine::plan::EXIT_PLAN {
-                            (format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
-                        } else {
-                            (format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
-                        });
-                    }
-                    Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
-                        saved.agent.unreported = saved.agent.reports;
-                        saved.agent.cost_usd += cost_usd;
-                        saved.agent.tokens += *tokens;
-                        saved.agent.unseen = true;
-                        saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
-                        let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
-                        notification = Some((saved.agent.title.clone(), body.to_string()));
-                    }
-                    Event::Message { id } => saved.agent.last_message = Some(id.clone()),
-                    Event::Usage(_) | Event::Notice { .. } => {}
-                    Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
-                        if saved.agent.status == AgentStatus::Idle {
-                            saved.agent.status = AgentStatus::Working;
-                        }
+        self.record_event(id, event);
+    }
+
+    /// Show what happened in the agent's conversation and status, without answering it: a
+    /// permission request recorded here waits for the user.
+    fn record_event(&self, id: &str, event: Event) {
+        let mut notification = None;
+        // Text still being written changes many times a second; only the finished text is saved.
+        // So is a message's id: the events that come with it save it.
+        let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Message { .. });
+        let outcome = self.change(id, save, |saved| {
+            let before = saved.agent.status;
+            let worktree = saved.agent.worktree.to_string_lossy().into_owned();
+            let index = saved.transcript.apply(&event, &worktree);
+            let settled = saved.transcript.take_settled().filter(|settled| Some(*settled) != index);
+            match &event {
+                Event::Init { session_id, model } => {
+                    saved.agent.session_id = Some(session_id.clone());
+                    // A fork's conversation is its own from now on.
+                    saved.agent.session_fork = None;
+                    if model.is_some() {
+                        saved.agent.model.clone_from(model);
                     }
                 }
-                (index, settled, before != saved.agent.status)
-            });
+                Event::PermissionRequest { tool_name, .. } => {
+                    saved.agent.status = AgentStatus::NeedsYou;
+                    saved.agent.unseen = true;
+                    notification = Some(if tool_name == engine::plan::EXIT_PLAN {
+                        (format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
+                    } else {
+                        (format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
+                    });
+                }
+                Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
+                    saved.agent.unreported = saved.agent.reports;
+                    saved.agent.cost_usd += cost_usd;
+                    saved.agent.tokens += *tokens;
+                    saved.agent.unseen = true;
+                    saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
+                    let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
+                    notification = Some((saved.agent.title.clone(), body.to_string()));
+                }
+                Event::Message { id } => saved.agent.last_message = Some(id.clone()),
+                Event::Usage(_) | Event::Notice { .. } => {}
+                Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
+                    if saved.agent.status == AgentStatus::Idle {
+                        saved.agent.status = AgentStatus::Working;
+                    }
+                }
+            }
+            (index, settled, before != saved.agent.status)
+        });
 
-            let Ok((index, settled, status_changed)) = outcome else { return };
-            // A thought that something else ended shows as finished.
-            if let Some(settled) = settled {
-                self.emit_entry(id, settled);
-            }
-            if let Some(index) = index {
-                self.emit_entry(id, index);
-            }
-            if status_changed || notification.is_some() {
-                self.emit_agent(id);
-                self.host.attention_changed();
-            }
-            if let Some((title, body)) = notification {
-                self.host.notify(&title, &body);
-            }
-            if matches!(event, Event::TurnEnded { .. }) {
-                self.report_after_turn(id);
-                self.refresh_standing(id);
-                self.start_queued();
-            }
+        let Ok((index, settled, status_changed)) = outcome else { return };
+        // A thought that something else ended shows as finished.
+        if let Some(settled) = settled {
+            self.emit_entry(id, settled);
+        }
+        if let Some(index) = index {
+            self.emit_entry(id, index);
+        }
+        if status_changed || notification.is_some() {
+            self.emit_agent(id);
+            self.host.attention_changed();
+        }
+        if let Some((title, body)) = notification {
+            self.host.notify(&title, &body);
+        }
+        if matches!(event, Event::TurnEnded { .. }) {
+            self.report_after_turn(id);
+            self.refresh_standing(id);
+            self.start_queued();
         }
     }
 
@@ -2245,7 +2328,8 @@ impl AgentManager {
     }
 
     /// Answer what Claude Code asks about an agent that is only looking, or that started so
-    /// on Claude Code's own tools. True if answered; false leaves it to the usual answers.
+    /// on Claude Code's own tools, and what another coding CLI asks: Vixen answers by the
+    /// agent's permission mode. True if answered; false leaves it to the usual answers.
     fn answer_while_looking(&self, id: &str, request_id: &str, tool_name: &str, input: &Value) -> bool {
         let Ok((looking, worktree, project_id)) = self.with_agent(id, |saved| (saved.agent.looking, saved.agent.worktree.clone(), saved.agent.project_id.clone())) else {
             return false;
@@ -2278,7 +2362,9 @@ impl AgentManager {
         }
         // Outside the project and the worktree, the user decides, unless they allowed all.
         let reachable = mode == engine::tools::ALLOW_ALL || paths.iter().all(|path| inside(path, &[&worktree, &project.path]));
-        if reachable && engine::tools::decide(&mode, tool_name, input) == Decision::Allow {
+        // Vixen's own tools are decided as Vixen decides them for every agent.
+        let decision = self.tools.get().map_or_else(|| engine::tools::decide(&mode, tool_name, input), |tools| tools.decide(id, &mode, tool_name, input));
+        if reachable && decision == Decision::Allow {
             self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
             return true;
         }
@@ -2462,12 +2548,15 @@ impl AgentManager {
     }
 
     fn write(&self, id: &str, input: Input) {
+        // A plan handed over on the hub hears its answer there.
+        let Err(input) = self.answer_plan(id, input) else { return };
         if let Some(process) = self.running.lock().unwrap().get(id) {
             let _ = process.input.send(input);
         }
     }
 
     fn kill(&self, id: &str) {
+        self.forget_plans(id);
         let process = self.running.lock().unwrap().remove(id);
         if let Some(process) = process {
             if let Some(abort) = process.abort {
@@ -2494,17 +2583,17 @@ impl AgentManager {
         self.data_dir.join("agents").join(format!("{id}.engine.json"))
     }
 
-    /// Where the agent's conversation lives. Should both exist (the Settings default moved
-    /// it once), the one it runs on now wins.
+    /// Where the agent's conversation lives. Should both a CLI's session and the engine's
+    /// history exist (the Settings default moved it once), the one it runs on now wins.
     fn runtime(&self, agent: &Agent) -> Option<Runtime> {
-        let claude_code = agent.session_id.is_some();
+        let session = agent.session_id.as_ref().map(|_| agent.session_runtime.unwrap_or(Runtime::ClaudeCode));
         let engine = self.history_file(&agent.id).exists();
         let current = self.options.lock().unwrap().runtime(agent.choice.as_ref());
-        match (claude_code, engine) {
-            (true, true) => Some(current),
-            (true, false) => Some(Runtime::ClaudeCode),
-            (false, true) => Some(Runtime::Engine),
-            (false, false) => None,
+        match (session, engine) {
+            (Some(_), true) => Some(current),
+            (Some(session), false) => Some(session),
+            (None, true) => Some(Runtime::Engine),
+            (None, false) => None,
         }
     }
 

@@ -660,6 +660,8 @@ struct SettingsView {
     /// Web search services and the last four characters of their saved keys.
     search_services: Vec<SearchService>,
     claude_path: Option<String>,
+    /// The other coding CLIs agents can run in, and where the login shell finds them.
+    clis: Vec<CliView>,
     worktree_root: String,
     data_dir: String,
     version: String,
@@ -673,6 +675,34 @@ struct SettingsView {
     /// The server caught mail is sent on through, and whether its password is saved.
     relay: mail_relay::Relay,
     relay_password: bool,
+}
+
+/// A coding CLI agents can run in, for the Settings page and the model picker.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct CliView {
+    /// Its built-in provider's id.
+    provider: &'static str,
+    name: &'static str,
+    /// Where the login shell finds it; None when it isn't installed.
+    path: Option<String>,
+    /// What to do when it isn't there, or to sign in when it is.
+    help: String,
+}
+
+/// The coding CLIs besides Claude Code; empty until the login shell has been read.
+fn cli_views(manager: &AgentManager) -> Vec<CliView> {
+    if manager.claude_path().is_none() {
+        return Vec::new();
+    }
+    [(providers::CODEX, agents::cli::CODEX), (providers::GEMINI_CLI, agents::cli::GEMINI)]
+        .into_iter()
+        .map(|(provider, cli)| {
+            let path = manager.cli_path(cli.program);
+            let help = if path.is_some() { format!("Found through your login shell. Run `{}` once in a terminal to sign in.", cli.program) } else { cli.missing() };
+            CliView { provider, name: cli.name, path: path.map(|path| path.display().to_string()), help }
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -705,6 +735,7 @@ fn get_settings(
         provider_kinds: providers::KINDS,
         search_services: search_services(&state),
         claude_path: manager.claude_path().map(|path| path.display().to_string()),
+        clis: cli_views(&manager),
         worktree_root: manager.worktree_root().display().to_string(),
         data_dir: state.data_dir.display().to_string(),
         version: app.package_info().version.to_string(),
@@ -879,8 +910,8 @@ fn save_provider(app: AppHandle, provider: Provider) -> Result<ProvidersView, St
 
 #[tauri::command]
 fn remove_provider(app: AppHandle, id: String) -> Result<ProvidersView, String> {
-    if id == providers::CLAUDE_CODE {
-        return Err("Claude Code runs every agent, so it can't be removed.".into());
+    if let Some(kind) = providers::kind(&id).filter(|kind| kind.builtin) {
+        return Err(format!("{} is built in, so it can't be removed.", kind.name));
     }
     let view = change_providers(&app, |providers| {
         let before = providers.len();

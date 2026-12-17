@@ -5,6 +5,7 @@
 
 import { agentState } from './agents.ts';
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
+import type { CliView } from './rust/CliView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
@@ -97,6 +98,8 @@ const providerColors: Record<string, string> = {
     claude_code: '#c96442',
     anthropic: '#d97757',
     openai: '#10a37f',
+    codex: '#10a37f',
+    gemini_cli: '#4285f4',
     google: '#4285f4',
     mistral: '#fa520f',
     xai: '#6b6b76',
@@ -215,7 +218,7 @@ function generalSectionHtml(view: SettingsView): string {
 }
 
 function defaultModelHtml(view: SettingsView): string {
-    const groups = Settings.modelChoices(view.providers, view.provider_kinds);
+    const groups = Settings.modelChoices(view.providers, view.provider_kinds, view.clis);
     const value = Settings.choiceValue({ provider: view.preferences.provider, model: view.preferences.model });
     return choiceMenuHtml({
         toggle: 'dropdown-model',
@@ -324,8 +327,20 @@ function agentsSectionHtml(view: SettingsView): string {
                     'Claude Code',
                     'Found through your login shell.',
                     `<span class="mono settings-path" id="claude-path" title="${escapeHtml(view.claude_path ?? '')}">${escapeHtml(view.claude_path ?? 'Looking…')}</span>`,
-                ),
+                ) +
+                (view.clis ?? []).map(cliRowHtml).join(''),
         )
+    );
+}
+
+/** Another coding CLI agents can run in: where it is, or how to install it. */
+function cliRowHtml(cli: CliView): string {
+    return rowHtml(
+        escapeHtml(cli.name),
+        escapeHtml(cli.help),
+        cli.path
+            ? `<span class="mono settings-path" data-cli-path="${escapeHtml(cli.provider)}" title="${escapeHtml(cli.path)}">${escapeHtml(cli.path)}</span>`
+            : `<span class="status-text off" data-cli-path="${escapeHtml(cli.provider)}"><span class="dot"></span>Not installed</span>`,
     );
 }
 
@@ -586,7 +601,7 @@ function providerCardHtml(provider: Provider, kind: KindInfo): string {
                 ${providerBadgeHtml(kind)}
                 <div class="provider-title">
                     <div class="settings-label">${escapeHtml(provider.name)}</div>
-                    <div class="settings-help">${kind.builtin ? 'Built in · Uses Claude Code’s own sign-in' : `${escapeHtml(kind.name)} · ${agents ? 'Runs agents in Vixen' : 'Models only'}`}</div>
+                    <div class="settings-help">${kind.builtin ? `Built in · Uses ${escapeHtml(kind.name)}’s own sign-in` : `${escapeHtml(kind.name)} · ${agents ? 'Runs agents in Vixen' : 'Models only'}`}</div>
                 </div>
                 <span class="status-text ${status.tone}"><span class="dot"></span>${escapeHtml(status.label)}</span>
                 ${
@@ -616,7 +631,7 @@ function providerBodyHtml(provider: Provider, kind: KindInfo): string {
                </form>`,
           )
         : '';
-    const agentsHelp = kind.builtin ? 'Agents run in Claude Code, signed in as it is.' : 'Agents run on these models in Vixen’s engine. Models need tool calling.';
+    const agentsHelp = kind.builtin ? `Agents run in ${kind.name}, signed in as it is.` : 'Agents run on these models in Vixen’s engine. Models need tool calling.';
 
     return `
         <div class="provider-body ${settingsState.entering.provider === provider.id ? 'entering' : ''}">
@@ -655,7 +670,9 @@ function modelsHeaderHtml(provider: Provider, kind: KindInfo): string {
     const filter = settingsState.modelFilter[provider.id] ?? 'all';
     const refreshing = settingsState.refreshing === provider.id;
     const source = kind.builtin
-        ? 'Claude Code’s model aliases, which always point at the latest models. Add a full model id to pin a version.'
+        ? kind.id === 'claude_code'
+            ? 'Claude Code’s model aliases, which always point at the latest models. Add a full model id to pin a version.'
+            : `${escapeHtml(kind.name)}’s common models. Add any other model id it knows.`
         : provider.refreshed_at
           ? `Listed by the provider. Last refreshed: ${escapeHtml(relativeTime(provider.refreshed_at))}.`
           : Settings.needsKey(kind)
@@ -823,7 +840,7 @@ function showSection(id: string): void {
 function announceProviders() {
     window.dispatchEvent(
         new CustomEvent('vixen:providers-changed', {
-            detail: { providers: loaded().providers, kinds: loaded().provider_kinds, preferences: loaded().preferences },
+            detail: { providers: loaded().providers, kinds: loaded().provider_kinds, preferences: loaded().preferences, clis: loaded().clis ?? [] },
         }),
     );
 }
@@ -1198,15 +1215,22 @@ function bindSettingsEvents() {
     );
 }
 
-/** Claude Code is found in the background at launch; fill its path in once it's known. */
+/**
+ * The coding CLIs are found in the background at launch; fill their paths in once they're
+ * known, and tell the model picker which ones it can offer.
+ */
 async function waitForClaudePath(attempt = 0): Promise<void> {
     if (loaded().claude_path || attempt > 20) return;
     await new Promise((resolve) => setTimeout(resolve, 1000));
-    const { claude_path } = await invoke<SettingsView>('get_settings');
+    const { claude_path, clis } = await invoke<SettingsView>('get_settings');
     if (!claude_path) return waitForClaudePath(attempt + 1);
     loaded().claude_path = claude_path;
+    loaded().clis = clis;
     const path = $('#claude-path');
     if (path) path.textContent = claude_path;
+    const typing = document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea');
+    if (clis.length && !typing) renderSettings();
+    announceProviders();
 }
 
 /** Check Now: look for a newer Vixen at once. A failure shows its own toast. */

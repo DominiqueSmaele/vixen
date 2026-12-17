@@ -602,6 +602,7 @@ test('the model menu lists one provider’s models, or every provider’s that m
         {
             provider: 'claude_code',
             kind: 'claude_code',
+            builtin: true,
             label: 'Claude Code',
             options: [
                 { value: 'claude_code|opus', label: 'Opus 5.5', model: 'opus' },
@@ -611,6 +612,7 @@ test('the model menu lists one provider’s models, or every provider’s that m
         {
             provider: 'or',
             kind: 'openrouter',
+            builtin: false,
             label: 'OpenRouter',
             options: [
                 { value: 'or|anthropic/claude-haiku', label: 'Claude Haiku', model: 'anthropic/claude-haiku' },

@@ -72,6 +72,11 @@ choice: ModelChoice | null,
  */
 model: string | null, 
 /**
+ * The program `session_id` is a conversation of. None in agents saved before Vixen ran
+ * Codex, whose conversations are all Claude Code's.
+ */
+session_runtime: Runtime | null, 
+/**
  * The effort picked for this agent: None follows the Settings page, empty is Claude Code's default.
  */
 effort: string | null, 
