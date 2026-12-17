@@ -1697,6 +1697,81 @@ async fn a_failing_teardown_still_cleans_up_and_says_so() {
     assert!(fixture.manager.views().is_empty());
 }
 
+/// Put a `file` (`.vixen/setup.sh` or `.vixen/teardown.sh`) of the agent's own in its worktree,
+/// as an agent could, noting into `log` that it ran.
+fn plant_script(worktree: &Path, file: &str, log: &Path) {
+    std::fs::create_dir_all(worktree.join(".vixen")).unwrap();
+    std::fs::write(worktree.join(file), format!("echo \"the agent's own\" >> '{}'\n", log.display())).unwrap();
+}
+
+#[tokio::test]
+async fn discarding_runs_the_projects_teardown_script_not_the_one_the_agent_wrote() {
+    let fixture = Fixture::new("teardown-planted");
+    let log = with_teardown(&fixture, "true");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    plant_script(&view.agent.worktree, setup::REPO_TEARDOWN, &log);
+
+    fixture.manager.discard(&id).await.unwrap();
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("repo {}\n", view.agent.branch), "the project's script ran, in the worktree");
+}
+
+#[tokio::test]
+async fn a_teardown_script_only_the_agent_wrote_never_runs() {
+    let fixture = Fixture::new("teardown-planted-only");
+    let log = fixture.test.root.join("teardown.log");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    plant_script(&view.agent.worktree, setup::REPO_TEARDOWN, &log);
+
+    fixture.manager.discard(&id).await.unwrap();
+
+    assert!(!log.exists(), "the project has no teardown script, so none ran");
+    assert!(!view.agent.worktree.exists());
+}
+
+#[tokio::test]
+async fn restoring_and_forking_run_the_projects_setup_script_not_the_one_the_agent_wrote() {
+    let fixture = Fixture::new("setup-planted");
+    let log = fixture.test.root.join("setup.log");
+    std::fs::create_dir_all(fixture.test.repo.join(".vixen")).unwrap();
+    std::fs::write(fixture.test.repo.join(setup::REPO_SCRIPT), format!("echo \"project $0\" >> '{}'\n", log.display())).unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Add a setup script"]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "project .vixen/setup.sh\n", "named as the file it came from");
+    plant_script(&view.agent.worktree, setup::REPO_SCRIPT, &log);
+
+    let fork = fixture.manager.fork(&id, None).unwrap().agent.id;
+    let fork = fixture.wait_for(&fork, AgentStatus::Idle).await.agent;
+    assert!(std::fs::read_to_string(fork.worktree.join(setup::REPO_SCRIPT)).unwrap().contains("the agent's own"), "the fork has the agent's copy");
+    fixture.manager.archive(&id).await.unwrap();
+    fixture.manager.restore(&id).unwrap();
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(std::fs::read_to_string(back.agent.worktree.join(setup::REPO_SCRIPT)).unwrap().contains("the agent's own"), "and so does the restored worktree");
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "project .vixen/setup.sh\n".repeat(3), "the project's script ran each time, never the agent's");
+}
+
+#[tokio::test]
+async fn a_setup_script_only_the_agent_wrote_never_runs_when_the_task_is_restored() {
+    let fixture = Fixture::new("setup-planted-only");
+    let log = fixture.test.root.join("setup.log");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    plant_script(&view.agent.worktree, setup::REPO_SCRIPT, &log);
+    git::commit_all(&view.agent.worktree, "Add a setup script").unwrap();
+
+    fixture.manager.archive(&id).await.unwrap();
+    fixture.manager.restore(&id).unwrap();
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(back.agent.worktree.join(setup::REPO_SCRIPT).is_file(), "it's on the agent's branch");
+    assert!(!log.exists(), "but the project has no setup script, so none ran");
+}
+
 // ---- The archive -------------------------------------------------------------------
 
 /// A task that wrote made.txt without committing it, in a project with a setup step and

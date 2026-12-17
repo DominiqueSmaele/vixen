@@ -414,9 +414,9 @@ fn send_review(manager: State<Arc<AgentManager>>, id: String) -> Result<(), Stri
 #[ts(export)]
 struct ProjectSettingsView {
     settings: agents::setup::ProjectSettings,
-    /// The repository has its own `.vixen/setup.sh`, which runs after the project's script.
+    /// The project's folder has its own `.vixen/setup.sh`, which runs after the project's script.
     repo_script: bool,
-    /// The repository has its own `.vixen/teardown.sh`, which runs after the project's teardown.
+    /// The project's folder has its own `.vixen/teardown.sh`, which runs after the project's teardown.
     repo_teardown: bool,
 }
 
