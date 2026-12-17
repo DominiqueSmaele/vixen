@@ -210,6 +210,7 @@ fn kinds(entries: &[Entry]) -> Vec<&'static str> {
             Entry::Permission { .. } => "permission",
             Entry::TurnEnded { .. } => "turn_ended",
             Entry::Notice { .. } => "notice",
+            Entry::Thinking { .. } => "thinking",
         })
         .collect()
 }
@@ -654,6 +655,88 @@ async fn streamed_text_shows_while_it_is_written_and_is_saved_once_done() {
     // Saved as finished text.
     let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
     assert!(entry_texts(&reopened.transcript(&id).unwrap()).contains("Looking at the code now."));
+}
+
+/// The `agent-entry` events Vixen sent for entries of `kind`.
+fn entry_events(fixture: &Fixture, kind: &str) -> Vec<Value> {
+    fixture
+        .host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, payload)| name == "agent-entry" && payload["entry"]["kind"] == kind)
+        .map(|(_, payload)| payload["entry"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_engine_agent_shows_what_an_openai_style_model_reasons_before_it_answers() {
+    let delta = |delta: Value| format!("data: {}\n\n", json!({ "choices": [{ "delta": delta }] }));
+    let mut stream = [
+        delta(json!({ "role": "assistant", "reasoning_content": "The readme " })),
+        delta(json!({ "reasoning_content": "says hello." })),
+        delta(json!({ "content": "It says " })),
+        delta(json!({ "content": "hello." })),
+    ]
+    .concat();
+    stream.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+    let api = MockApi::start(vec![(200, Value::String(stream))]).await;
+    let fixture = Fixture::new("engine-reasoning");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "What does the readme say?", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(kinds(&transcript), ["user", "notice", "thinking", "assistant", "turn_ended"], "{transcript:?}");
+    assert!(matches!(&transcript[2], Entry::Thinking { text, live: false, duration_ms } if text == "The readme says hello." && *duration_ms > 0), "{transcript:?}");
+    let thoughts = entry_events(&fixture, "thinking");
+    assert_eq!(thoughts.first().map(|entry| entry["live"].clone()), Some(json!(true)), "shown while it's written: {thoughts:?}");
+    assert_eq!(thoughts.last().map(|entry| entry["live"].clone()), Some(json!(false)), "{thoughts:?}");
+    assert_eq!(fixture.manager.last_message(&id).as_deref(), Some("It says hello."), "the thought isn't the agent's answer");
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn an_engine_agent_shows_claudes_thinking_and_a_hidden_thought_as_its_time_only() {
+    let hidden = json!({ "model": "claude-test", "stop_reason": "tool_use", "content": [
+        { "type": "thinking", "thinking": "", "signature": "EpYCCkgIBxAB" },
+        { "type": "tool_use", "id": "toolu_1", "name": "Read", "input": { "file_path": "README.md" } }
+    ] });
+    let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+    let streamed = [
+        event(
+            "message_start",
+            json!({ "type": "message_start", "message": { "model": "claude-test", "role": "assistant", "content": [], "usage": { "input_tokens": 10, "output_tokens": 1 } } }),
+        ),
+        event("content_block_start", json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "", "signature": "" } })),
+        event("content_block_delta", json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "It greets " } })),
+        event("content_block_delta", json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "the reader." } })),
+        event("content_block_delta", json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "sig" } })),
+        event("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })),
+        event("content_block_start", json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "text", "text": "" } })),
+        event("content_block_delta", json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "It greets you." } })),
+        event("content_block_stop", json!({ "type": "content_block_stop", "index": 1 })),
+        event("message_delta", json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 30 } })),
+        event("message_stop", json!({ "type": "message_stop" })),
+    ]
+    .concat();
+    let api = MockApi::start(vec![(200, hidden), (200, Value::String(streamed))]).await;
+    let fixture = Fixture::new("engine-thinking");
+    let endpoint =
+        Endpoint { api: crate::providers::Api::Anthropic, kind: "custom_anthropic", name: "Test Claude".into(), url: format!("{}/v1/messages", api.url), headers: Vec::new() };
+    fixture.manager.set_options(AgentOptions { endpoints: HashMap::from([("test".to_string(), endpoint)]), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Read the readme", Some(on_test("claude-test")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(kinds(&transcript), ["user", "notice", "thinking", "tool", "thinking", "assistant", "turn_ended"], "{transcript:?}");
+    assert!(matches!(&transcript[2], Entry::Thinking { text, live: false, .. } if text.is_empty()), "{transcript:?}");
+    assert!(matches!(&transcript[4], Entry::Thinking { text, live: false, .. } if text == "It greets the reader."), "{transcript:?}");
+    assert!(matches!(&transcript[5], Entry::Assistant { text, .. } if text == "It greets you."), "{transcript:?}");
+    let replayed = &api.request(1)["messages"][1]["content"][0];
+    assert_eq!(replayed["signature"], "EpYCCkgIBxAB", "the hidden thought goes back to the model unchanged");
+    fixture.manager.stop_all();
 }
 
 #[tokio::test]
@@ -2614,6 +2697,25 @@ fn a_claude_model_name_with_its_version_is_told_from_others() {
 
 /// Vixen shows the version an agent runs on from what Claude Code says when it starts, so a
 /// Claude Code that stops saying it would leave the model button on the alias.
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_shows_its_thinking_apart_from_its_answer() {
+    let options = AgentOptions { model: Some("sonnet".into()), effort: Some("high".into()), ..AgentOptions::default() };
+    let real = RealAgent::new("thinking", Runtime::ClaudeCode, options);
+    let id = real.manager.create(&real.project.id, "Is 391 a prime number? Think it through carefully, then answer in one short sentence.").unwrap().agent.id;
+    let (entries, _) = real.turns(&id, 1).await;
+    let thought = entries.iter().position(|entry| matches!(entry, Entry::Thinking { .. })).unwrap_or_else(|| panic!("a thought: {entries:#?}"));
+    let answer = entries.iter().rposition(|entry| matches!(entry, Entry::Assistant { .. })).expect("an answer");
+    assert!(thought < answer, "the thought comes before the answer");
+    assert!(entries.iter().all(|entry| !matches!(entry, Entry::Thinking { live: true, .. })), "every thought is finished once the turn is: {entries:#?}");
+    assert!(matches!(&entries[thought], Entry::Thinking { duration_ms, .. } if *duration_ms > 0), "it was timed: {:?}", entries[thought]);
+    let reply = real.manager.last_message(&id).unwrap_or_default();
+    assert!(reply.contains("17") || reply.to_lowercase().contains("not"), "the report is the answer, not the thought: {reply}");
+    let thoughts = real.host.events.lock().unwrap().iter().filter(|(name, payload)| name == "agent-entry" && payload["entry"]["kind"] == "thinking").count();
+    println!("{thoughts} updates of the thinking were sent to the screen");
+    real.manager.stop_all();
+}
+
 #[tokio::test]
 #[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
 async fn real_claude_reports_the_model_it_runs_on() {

@@ -654,6 +654,58 @@ test('a pasted wide screenshot shows in the composer at its own shape, without a
     expect(await page.eval(`getComputedStyle(document.querySelector('.composer-image')).padding`), 'no mail attachment frame').toBe('0px');
 });
 
+test('a working agent says what it is doing now, and its thoughts open to their text', async () => {
+    const busy = agent({
+        id: 'busy',
+        project_id: 'shop',
+        title: 'Make the tests pass',
+        branch: 'vixen/make-the-tests-pass',
+        base_commit: 'abc123',
+        status: 'working',
+        running: true,
+    });
+    const command: Entry = { kind: 'tool', id: 't1', name: 'Bash', summary: 'npm test', input: { command: 'npm test' }, output: null, is_error: false };
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Make the tests pass.' },
+        { kind: 'thinking', text: 'The failing test is in **cart.test.js**.', duration_ms: 12_000, live: false },
+        { kind: 'assistant', text: 'Running the tests first.' },
+        command,
+    ];
+    const page = await open({ agents: [busy], transcripts: { busy: transcript } }, { width: 1000, height: 700 });
+    await openTask(page, 'busy');
+
+    // The status line and the task list say what it does; the running call shows without opening its group.
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Running npm test…'`, 'the status line to name the command');
+    expect(await page.text('#status-line')).toContain('1 tool call');
+    expect(await page.visible('#status-line [data-action="stop"]')).toBe(true);
+    await page.waitFor(`document.querySelector('.task-card[data-agent="busy"] .task-activity')?.innerText === 'Running npm test…'`, 'the card to say it too');
+    expect(await page.text('.tool-group .tool-list-live')).toContain('npm test');
+    expect(await page.visible('.tool-group .tool-list-live .spinner')).toBe(true);
+    await page.waitFor(`/^[1-9]\\d*s$/.test(document.querySelector('#status-elapsed')?.textContent ?? '')`, 'the step’s time to count up');
+
+    // A thought is one quiet row that opens to its text.
+    expect(await page.text('.block.thought')).toBe('Thought for 12s');
+    await page.click('.block.thought .thought-row');
+    await page.waitFor(`document.querySelector('.thought-text')?.innerText.includes('cart.test.js')`, 'the thought to open');
+
+    // Updates change only what changed: the user's message stays the same element.
+    await page.eval(`document.querySelector('.message-user').dataset.marker = 'kept'`);
+    await page.emit('agent-entry', { agent_id: 'busy', index: 3, entry: { ...command, output: '1 failing' } });
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Thinking…'`, 'it to think again');
+    await page.emit('agent-entry', { agent_id: 'busy', index: 4, entry: { kind: 'thinking', text: '', duration_ms: 0, live: true } });
+    await page.waitFor(`document.querySelector('.tool-group .tool-list-live .thought.live')?.innerText === 'Thinking…'`, 'the thought being written to show');
+    await page.emit('agent-entry', { agent_id: 'busy', index: 4, entry: { kind: 'thinking', text: '', duration_ms: 3_000, live: false } });
+    await page.emit('agent-entry', { agent_id: 'busy', index: 5, entry: { kind: 'assistant', text: 'Fixed the' } });
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Writing…'`, 'it to be writing');
+    expect(await page.eval<string>(`document.querySelector('.message-user').dataset.marker`)).toBe('kept');
+    await page.waitFor(`document.querySelector('.task-card[data-agent="busy"] .task-activity')?.innerText === 'Writing…'`, 'the card to follow');
+
+    // Done: no activity, and the timer stops.
+    await page.emit('agent-changed', { ...busy, status: 'idle', running: false });
+    await page.waitFor(`!document.querySelector('.status-activity')`, 'the activity to go');
+    expect(await page.visible('.task-card[data-agent="busy"] .task-activity')).toBe(false);
+});
+
 test('a lead and each of its workers show their own mode on the bar', async () => {
     const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', branch: 'vixen/build-the-loyalty-programme', base_commit: 'abc123' });
     const worker = (id: string, title: string, permission_mode: string | null) =>

@@ -10,4 +10,16 @@ images?: Array<string>, } | { "kind": "assistant", text: string, } | { "kind": "
 /**
  * A screenshot the tool took, saved in Vixen's data folder.
  */
-image?: string, } | { "kind": "permission", request_id: string, tool_name: string, summary: string, input: JsonValue, decision: boolean | null, } | { "kind": "turn_ended", is_error: boolean, cost_usd: number, tokens: Tokens, duration_ms: number, } | { "kind": "notice", text: string, is_error: boolean, };
+image?: string, } | { "kind": "permission", request_id: string, tool_name: string, summary: string, input: JsonValue, decision: boolean | null, } | { "kind": "turn_ended", is_error: boolean, cost_usd: number, tokens: Tokens, duration_ms: number, } | { "kind": "notice", text: string, is_error: boolean, } | { "kind": "thinking", 
+/**
+ * Empty when the provider kept the thought hidden.
+ */
+text: string, 
+/**
+ * How long it thought; 0 when Vixen couldn't tell.
+ */
+duration_ms: number, 
+/**
+ * Still being thought.
+ */
+live: boolean, };

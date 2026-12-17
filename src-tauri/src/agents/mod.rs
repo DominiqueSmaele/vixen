@@ -1764,7 +1764,8 @@ impl AgentManager {
         // than leave the project's Never allow rules to Claude Code's bypass mode.
         let mode_by_vixen = ((looking || permission_mode == engine::tools::ALLOW_ALL) && vixen.is_none()).then(|| permission_mode.clone());
         let claude_mode = if vixen.is_some() || mode_by_vixen.is_some() { "default" } else { permission_mode.as_str() };
-        command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]).args([
+        // Partial messages show the text and thinking as they're written.
+        command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]).args([
             "--permission-mode",
             claude_mode,
             "--permission-prompt-tool",
@@ -1919,11 +1920,12 @@ impl AgentManager {
         {
             let mut notification = None;
             // Text still being written changes many times a second; only the finished text is saved.
-            let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart);
+            let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_));
             let outcome = self.change(id, save, |saved| {
                 let before = saved.agent.status;
                 let worktree = saved.agent.worktree.to_string_lossy().into_owned();
                 let index = saved.transcript.apply(&event, &worktree);
+                let settled = saved.transcript.take_settled().filter(|settled| Some(*settled) != index);
                 match &event {
                     Event::Init { session_id, model } => {
                         saved.agent.session_id = Some(session_id.clone());
@@ -1946,16 +1948,20 @@ impl AgentManager {
                         notification = Some((saved.agent.title.clone(), body.to_string()));
                     }
                     Event::Usage(_) | Event::Notice { .. } => {}
-                    Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } => {
+                    Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
                         if saved.agent.status == AgentStatus::Idle {
                             saved.agent.status = AgentStatus::Working;
                         }
                     }
                 }
-                (index, before != saved.agent.status)
+                (index, settled, before != saved.agent.status)
             });
 
-            let Ok((index, status_changed)) = outcome else { return };
+            let Ok((index, settled, status_changed)) = outcome else { return };
+            // A thought that something else ended shows as finished.
+            if let Some(settled) = settled {
+                self.emit_entry(id, settled);
+            }
             if let Some(index) = index {
                 self.emit_entry(id, index);
             }
