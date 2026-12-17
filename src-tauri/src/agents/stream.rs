@@ -55,6 +55,11 @@ pub enum Event {
         text: String,
         is_error: bool,
     },
+    /// Claude Code's id for a message it added to the conversation: a fork can cut the
+    /// conversation after it.
+    Message {
+        id: String,
+    },
 }
 
 /// The tokens a turn used, as the provider counted them.
@@ -137,8 +142,9 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             .as_str()
             .map(|id| vec![Event::Init { session_id: id.to_string(), model: value["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string) }])
             .unwrap_or_default(),
-        Some("assistant") => content_blocks(&value)
-            .filter_map(|block| match block["type"].as_str() {
+        Some("assistant") => message_id(&value)
+            .into_iter()
+            .chain(content_blocks(&value).filter_map(|block| match block["type"].as_str() {
                 Some("text") => block["text"].as_str().filter(|text| !text.trim().is_empty()).map(|text| Event::Text(text.to_string())),
                 Some("tool_use") => Some(Event::ToolUse {
                     id: block["id"].as_str().unwrap_or_default().to_string(),
@@ -146,15 +152,15 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                     input: block["input"].clone(),
                 }),
                 _ => None,
-            })
+            }))
             .collect(),
-        Some("user") => content_blocks(&value)
-            .filter(|block| block["type"] == "tool_result")
-            .map(|block| Event::ToolResult {
+        Some("user") => message_id(&value)
+            .into_iter()
+            .chain(content_blocks(&value).filter(|block| block["type"] == "tool_result").map(|block| Event::ToolResult {
                 tool_use_id: block["tool_use_id"].as_str().unwrap_or_default().to_string(),
                 output: truncate(&tool_result_text(&block["content"])),
                 is_error: block["is_error"].as_bool().unwrap_or(false),
-            })
+            }))
             .collect(),
         Some("rate_limit_event") => {
             let windows = &value["rate_limit_info"]["unifiedWindows"];
@@ -175,6 +181,11 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         }],
         _ => Vec::new(),
     }
+}
+
+/// The id Claude Code gave a message of the conversation, first, so the events after it save it.
+fn message_id(value: &Value) -> Option<Event> {
+    value["uuid"].as_str().filter(|id| !id.is_empty()).map(|id| Event::Message { id: id.to_string() })
 }
 
 /// Vixen's own tools reach Claude Code as the MCP server `vixen`; they're shown by their own
@@ -307,7 +318,7 @@ impl Transcript {
     /// added or changed. Tool results land on the tool call they belong to.
     pub fn apply(&mut self, event: &Event, worktree: &str) -> Option<usize> {
         match event {
-            Event::Init { .. } | Event::Usage(_) => None,
+            Event::Init { .. } | Event::Usage(_) | Event::Message { .. } => None,
             Event::Text(text) => match self.live_text() {
                 Some(index) => {
                     self.entries[index] = Entry::Assistant { text: text.clone(), live: false };
@@ -498,6 +509,16 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0], Event::Text("On it.".into()));
         assert!(matches!(&events[1], Event::ToolUse { name, .. } if name == "Read"));
+    }
+
+    #[test]
+    fn notes_the_id_of_each_message_claude_code_adds_to_the_conversation() {
+        let reply = r#"{"type":"assistant","uuid":"m-1","message":{"content":[{"type":"text","text":"On it."}]},"parent_tool_use_id":null}"#;
+        assert_eq!(parse_line(reply), vec![Event::Message { id: "m-1".into() }, Event::Text("On it.".into())]);
+        let result = r#"{"type":"user","uuid":"m-2","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},"parent_tool_use_id":null}"#;
+        assert!(matches!(&parse_line(result)[..], [Event::Message { id }, Event::ToolResult { .. }] if id == "m-2"));
+        let sub_agent = r#"{"type":"assistant","uuid":"m-3","message":{"content":[]},"parent_tool_use_id":"t9"}"#;
+        assert!(parse_line(sub_agent).is_empty(), "a sub-agent's messages aren't the conversation's");
     }
 
     #[test]

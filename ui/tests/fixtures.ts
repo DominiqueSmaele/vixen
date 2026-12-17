@@ -17,6 +17,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         runtime: null,
         id: 'agent',
         parent_id: null,
+        forked_from: null,
         role: 'solo',
         reports: false,
         unreported: false,

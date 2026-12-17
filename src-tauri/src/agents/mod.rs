@@ -6,6 +6,7 @@ mod attachments;
 mod checkpoint;
 pub mod diff;
 pub mod environment;
+mod fork;
 pub mod git;
 pub mod pull_request;
 mod queue;
@@ -25,6 +26,7 @@ use crate::providers::Endpoint;
 pub use attachments::Upload;
 pub use checkpoint::Checkpoint;
 use environment::{AgentEnv, Database};
+pub use fork::{ForkedFrom, SessionFork};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setup::ProjectSettings;
@@ -157,6 +159,19 @@ pub struct Agent {
     /// The agent that started this one: a worker's lead, a reviewer's author.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// The task it was forked from, and from which of its messages.
+    #[serde(default)]
+    pub forked_from: Option<ForkedFrom>,
+    /// A fork's Claude Code conversation, until Claude Code first starts it: `session_id` is
+    /// still its source's, to be copied as a session of its own.
+    #[serde(default)]
+    #[ts(skip)]
+    pub session_fork: Option<SessionFork>,
+    /// Claude Code's id for the conversation's latest message: where a fork from the user's
+    /// next message cuts the conversation.
+    #[serde(default)]
+    #[ts(skip)]
+    pub last_message: Option<String>,
     #[serde(default)]
     pub role: Role,
     /// Its finished turns are reported to its parent, which hears of them as a message.
@@ -775,6 +790,9 @@ impl AgentManager {
         let agent = Agent {
             id: new_id(),
             parent_id: parent.map(|parent| parent.id.clone()),
+            forked_from: None,
+            session_fork: None,
+            last_message: None,
             role,
             reports,
             unreported: false,
@@ -935,7 +953,8 @@ impl AgentManager {
         // The files as they were before the first turn, to go back to.
         let first = self.with_agent(id, |saved| saved.transcript.entries.iter().position(|entry| matches!(entry, Entry::User { .. }))).ok().flatten();
         if let Some(first) = first {
-            self.keep_checkpoint(id, first, self.snapshot(id));
+            // The conversation's first message: nothing comes before it.
+            self.keep_checkpoint(id, first, self.snapshot(id), None);
         }
         // Set up and running: the screen still shows "Setting up" until it hears so.
         self.emit_agent(id);
@@ -984,14 +1003,14 @@ impl AgentManager {
         // while the agent works joins that turn.
         let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
         let images = self.store_images(id, uploads)?;
-        let index = self.update(id, |saved| {
+        let (index, after) = self.update(id, |saved| {
             saved.agent.status = AgentStatus::Working;
             saved.agent.error = None;
             saved.agent.unseen = false;
             saved.agent.interrupted = false;
-            saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() })
+            (saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone())
         })?;
-        self.keep_checkpoint(id, index, snapshot);
+        self.keep_checkpoint(id, index, snapshot, after);
         self.emit_entry(id, index);
 
         if !self.running.lock().unwrap().contains_key(id)
@@ -1526,6 +1545,12 @@ impl AgentManager {
     }
 
     async fn prepare(&self, id: &str, project: &Project) -> Result<(), String> {
+        self.prepare_from(id, project, None).await
+    }
+
+    /// Make the agent's worktree, give its app what it needs and run the project's setup. A
+    /// fork's worktree starts with the files of its source's snapshot instead.
+    async fn prepare_from(&self, id: &str, project: &Project, fork: Option<fork::Start>) -> Result<(), String> {
         let (worktree, branch, base) = self.with_agent(id, |saved| {
             (saved.agent.worktree.clone(), saved.agent.branch.clone(), saved.agent.start_from.clone().unwrap_or_else(|| saved.agent.base_branch.clone()))
         })?;
@@ -1533,7 +1558,13 @@ impl AgentManager {
         let settings = project.settings.clone();
         let target = worktree.clone();
         let (commit, copied) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
-            let commit = git::create_worktree(&repo, &target, &branch, &base)?;
+            let commit = match fork {
+                Some(fork) => {
+                    fork::create_worktree(&repo, &target, &branch, &fork.snapshot)?;
+                    fork.base_commit
+                }
+                None => git::create_worktree(&repo, &target, &branch, &base)?,
+            };
             let copied = setup::copy(&repo, &target, &settings)?;
             Ok((commit, copied))
         })
@@ -1766,6 +1797,13 @@ impl AgentManager {
         }
         if let Some(session_id) = &session_id {
             command.args(["--resume", session_id]);
+            // A fork resumes its source's conversation as a new one, cut where it was forked.
+            if let Some(fork) = &agent_now.session_fork {
+                command.arg("--fork-session");
+                if let Some(message) = &fork.after {
+                    command.args(["--resume-session-at", message]);
+                }
+            }
         }
         if let Some(left) = (self.budget_source(id))() {
             command.args(["--max-budget-usd", &format!("{:.2}", left.max(0.01))]);
@@ -1907,7 +1945,8 @@ impl AgentManager {
         {
             let mut notification = None;
             // Text still being written changes many times a second; only the finished text is saved.
-            let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart);
+            // So is a message's id: the events that come with it save it.
+            let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::Message { .. });
             let outcome = self.change(id, save, |saved| {
                 let before = saved.agent.status;
                 let worktree = saved.agent.worktree.to_string_lossy().into_owned();
@@ -1915,6 +1954,8 @@ impl AgentManager {
                 match &event {
                     Event::Init { session_id, model } => {
                         saved.agent.session_id = Some(session_id.clone());
+                        // A fork's conversation is its own from now on.
+                        saved.agent.session_fork = None;
                         if model.is_some() {
                             saved.agent.model.clone_from(model);
                         }
@@ -1933,6 +1974,7 @@ impl AgentManager {
                         let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
                         notification = Some((saved.agent.title.clone(), body.to_string()));
                     }
+                    Event::Message { id } => saved.agent.last_message = Some(id.clone()),
                     Event::Usage(_) | Event::Notice { .. } => {}
                     Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } => {
                         if saved.agent.status == AgentStatus::Idle {
@@ -2129,7 +2171,8 @@ impl AgentManager {
                 saved.transcript.entries.iter().rposition(|entry| matches!(entry, Entry::User { .. }))
             })?;
             if let Some(entry) = entry {
-                self.keep_checkpoint(id, entry, self.snapshot(id));
+                // Taken in the middle of the message's turn: where the conversation stood before it is gone.
+                self.keep_checkpoint(id, entry, self.snapshot(id), None);
             }
             let worktree = self.worktree_of(id)?;
             if let Some(process) = self.running.lock().unwrap().get_mut(id) {
