@@ -17,6 +17,7 @@ import type { Provider } from '../rust/Provider.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { SetupView } from '../rust/SetupView.ts';
+import type { UpdateStatus } from '../rust/UpdateStatus.ts';
 import type { Usage } from '../rust/Usage.ts';
 import { agent, fileDiff, project, provider } from '../tests/fixtures.ts';
 
@@ -42,6 +43,10 @@ export type Scenario = {
     setup?: Partial<SetupView>;
     /** The projects Claude Code has worked in. */
     found?: FoundProject[];
+    /** What Vixen knows of its own updates when it opens. */
+    update?: Partial<UpdateStatus>;
+    /** The newer version Check Now finds; none by default. */
+    updateFound?: string;
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -185,6 +190,7 @@ const preferences: Preferences = {
     banners: true,
     mail_notifications: true,
     error_reports: true,
+    check_for_updates: true,
 };
 
 function settingsView(): SettingsView {
@@ -294,6 +300,7 @@ const quiet = new Set([
     'open_url',
     'stop_agent',
     'mark_all_read',
+    'install_update',
 ]);
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -431,6 +438,10 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             state.providers = [...state.providers, provider({ id: `from-shell-${kind}`, kind, name, key_hint: 'w0rd' })];
             return { providers: state.providers, preferences: state.preferences };
         }
+        case 'update_status':
+            return { supported: true, current: '0.0.0-test', ready: null, ...scenario.update } satisfies UpdateStatus;
+        case 'check_for_updates':
+            return scenario.updateFound ?? null;
         case 'refresh_provider_models':
             return { providers: state.providers, preferences: state.preferences };
         default:

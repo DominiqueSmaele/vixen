@@ -25,7 +25,7 @@ npm run test:app     # builds Vixen.app and opens it as Finder would, empty and 
 npm run watch:claude # runs test:claude once per new Claude Code version; `-- install` checks hourly
 cargo tauri dev      # run the app (starts the Vite dev server too)
 npm run dmg          # build the installer: src-tauri/target/release/bundle/dmg/, signed ad hoc, not notarized
-npm run release      # the DMG people download, checked to send error reports; uploads vixen.dSYM to Sentry when it can
+npm run release      # the DMG people download and the signed update (needs ~/.tauri/vixen-updater.key), checked to send error reports; writes updates/latest.json; uploads vixen.dSYM to Sentry when it can
 ```
 
 Run commands from the repo root. Cargo commands run in `src-tauri/`.
@@ -44,6 +44,7 @@ Debug builds (`cargo tauri dev`, `npm run test:app`) keep their data in `~/Libra
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
 | `src-tauri/src/services.rs` | Homebrew services |
+| `src-tauri/src/updates.rs` | Vixen updating itself from `updates/latest.json`, which `scripts/release.sh` writes |
 | `ui/*-logic.ts` | Pure, DOM-free logic, tested in `ui/tests/` |
 | `ui/app.ts`, `agents.ts`, `settings.ts` | Views; `main.ts` starts them |
 

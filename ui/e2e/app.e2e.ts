@@ -503,6 +503,56 @@ test('error reports can be turned off in Settings', async () => {
     expect(saved.preferences.error_reports).toBe(false);
 });
 
+test('a downloaded update shows a notice in the sidebar that restarts at once while no agent works', async () => {
+    const page = await open();
+    expect(await page.visible('#update-notice'), 'no notice before an update').toBe(false);
+    await page.emit('update-ready', { version: '0.0.3', notes: 'Faster agents.' });
+    await page.waitFor(`!document.querySelector('#update-notice').hidden`, 'the update notice');
+    expect(await page.text('#update-notice')).toContain('Vixen 0.0.3 is ready');
+    expect(await page.eval(`document.querySelector('#update-notice').title`)).toBe('Faster agents.');
+    expect(await page.clipped('#task-pane')).toEqual([]);
+
+    await page.clickText('#update-notice button', 'Restart to Update');
+    await page.waitFor(`window.vixenFake.callsOf('install_update').length === 1`, 'the update to install');
+    expect(await page.visible('#dialog'), 'nothing to warn about').toBe(false);
+    expect(await page.text('#update-notice')).toContain('Restarting…');
+});
+
+test('restarting to update while agents work asks first, and Cancel keeps them working', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Speed up the cart', status: 'working', running: true, base_commit: 'abc' });
+    const asking = agent({ id: 'asking', project_id: 'shop', title: 'Add a sitemap', status: 'needs_you', running: true, base_commit: 'abc' });
+    const page = await open({ agents: [busy, asking], update: { ready: { version: '0.0.3', notes: '' } } });
+    await page.waitFor(`!document.querySelector('#update-notice').hidden`, 'the update notice');
+
+    await page.clickText('#update-notice button', 'Restart to Update');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the warning');
+    expect(await page.text('#dialog-body')).toBe('2 agents are working; restarting stops their turns. They pick up where they left off when you click Continue.');
+    await page.clickText('#dialog button', 'Cancel');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the warning to close');
+    expect(await page.calls('install_update'), 'Cancel restarts nothing').toEqual([]);
+
+    await page.clickText('#update-notice button', 'Restart to Update');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the warning again');
+    await page.clickText('#dialog button', 'Restart to Update');
+    await page.waitFor(`window.vixenFake.callsOf('install_update').length === 1`, 'the update to install');
+});
+
+test('Settings checks for updates now and can stop checking automatically', async () => {
+    const page = await open({ updateFound: '0.0.3' });
+    await page.click('.nav-item[data-view="settings"]');
+    expect(await page.text('#settings-content')).toContain('Vixen 0.0.0-test');
+    await page.clickText('#settings-content button', 'Check Now');
+    await page.waitFor(`document.querySelector('#settings-content').textContent.includes('Vixen 0.0.3 is available.')`, 'the result of the check');
+
+    await page.emit('update-ready', { version: '0.0.3', notes: '' });
+    await page.waitFor(`document.querySelector('[data-settings-restart]')`, 'Restart to Update in Settings');
+
+    await page.click('[data-toggle-pref="check_for_updates"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the setting to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { check_for_updates: boolean } };
+    expect(saved.preferences.check_for_updates).toBe(false);
+});
+
 test('a caught mail opens with its message and its links', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');
