@@ -3,15 +3,21 @@
 //! edited or as written, and picks the mode the agent carries it out in, in the same turn, or
 //! keeps it planning with what to change. Each runtime plans its own way and goes on from an
 //! approved plan its own way: `Planner` says which, and `go_on_from_plan` is the one place
-//! where that differs. A new runtime that plans adds itself there.
+//! where that differs. A new runtime that plans adds itself there. A coding CLI's call on the
+//! hub can end before the user answers, when they stop the agent or the CLI stops waiting: the
+//! answer then reaches the agent as a new message, and it goes on in a new turn.
 
 use super::stream::PlanReview;
-use super::{AgentManager, AgentStatus, Arc, Input, Value, VixenTools, json};
+use super::{AgentManager, AgentStatus, Arc, Entry, Input, Runtime, Saved, Value, VixenTools, json};
 use crate::engine::plan::{self, EXIT_PLAN, PLAN};
 use crate::engine::tools::{ALLOW_ALL, only_looks};
 
 /// The mode an approved plan is carried out in when the Settings page's own mode is Plan.
 const AFTER_PLAN: &str = "auto";
+
+/// What a coding CLI agent hears before the user's answer to a plan, when the call that handed
+/// it over had already ended.
+const GONE_CALL: &str = "[Vixen] Your ExitPlanMode call ended before the user answered it. Here is their answer to that plan.";
 
 /// How a running agent plans, and how it goes on once its plan is approved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +75,23 @@ pub fn mode_after_plan(settings_mode: &str) -> &str {
     if settings_mode == PLAN { AFTER_PLAN } else { settings_mode }
 }
 
+/// Whether the agent is in a coding CLI, which hands its plans over on Vixen's hub.
+fn hands_plans_over_on_hub(saved: &Saved) -> bool {
+    matches!(saved.agent.session_runtime, Some(Runtime::Codex | Runtime::Gemini))
+}
+
+/// The agent's status once the user answered the plan at `index`: back to work, unless
+/// something else waits for them. With `gone`, the call that handed the plan over has ended and
+/// the answer goes as a new message: from Idle once that turn is over, so the run makes way for
+/// one in the new mode, or into the turn still going.
+fn settle_after_review(saved: &mut Saved, index: usize, gone: bool) {
+    if saved.transcript.pending_permissions() > 0 {
+        return;
+    }
+    let turn_over = saved.transcript.entries[index..].iter().any(|entry| matches!(entry, Entry::TurnEnded { .. }));
+    saved.agent.status = if gone && turn_over { AgentStatus::Idle } else { AgentStatus::Working };
+}
+
 impl VixenTools {
     /// The same tools, for an agent that goes on in another permission mode.
     fn in_mode(&self, mode: &str) -> Self {
@@ -84,8 +107,9 @@ impl VixenTools {
 
 impl AgentManager {
     /// Approve the plan agent `id` handed over as request `request_id`, as the user left it
-    /// (`edited`, or as written), and let it carry the plan out in `mode`, in the same turn.
-    pub fn approve_plan(&self, id: &str, request_id: &str, mode: &str, edited: Option<String>) -> Result<(), String> {
+    /// (`edited`, or as written), and let it carry the plan out in `mode`, in the same turn. A
+    /// coding CLI whose call on the hub is gone hears it in a new turn instead.
+    pub fn approve_plan(self: &Arc<Self>, id: &str, request_id: &str, mode: &str, edited: Option<String>) -> Result<(), String> {
         if mode == PLAN || !crate::config::PERMISSION_MODES.contains(&mode) {
             return Err("Pick the mode the agent carries out the plan in. It can't stay in Plan.".into());
         }
@@ -93,7 +117,8 @@ impl AgentManager {
             return Err("Write the plan the agent should follow, or approve it as it is.".into());
         }
         let settings_mode = self.options.lock().unwrap().permission_mode.clone();
-        let (index, input) = self
+        let waiting = self.is_waiting_on_hub(request_id);
+        let (index, input, on_hub) = self
             .update(id, |saved| {
                 let (_, written) = saved.transcript.pending_plan(request_id)?;
                 let mut input = written.clone();
@@ -108,14 +133,16 @@ impl AgentManager {
                 let index = saved.transcript.review_plan(request_id, answer, input.clone())?;
                 // The Settings page's mode, when that's the one picked; never Plan, which would plan again.
                 saved.agent.permission_mode = (mode != settings_mode).then(|| mode.to_string());
-                if saved.transcript.pending_permissions() == 0 {
-                    saved.agent.status = AgentStatus::Working;
-                }
-                Some((index, input))
+                let on_hub = hands_plans_over_on_hub(saved);
+                settle_after_review(saved, index, on_hub && !waiting);
+                Some((index, input, on_hub))
             })?
             .ok_or("That plan was already answered.")?;
         self.emit_entry(id, index);
-        self.go_on_from_plan(id, request_id, input, mode);
+        let heard = self.go_on_from_plan(id, request_id, input.clone(), mode);
+        if on_hub && !heard {
+            self.carry_on_after_plan(id, &plan::approved(&input))?;
+        }
         self.emit_agent(id);
         self.host.attention_changed();
         Ok(())
@@ -123,27 +150,44 @@ impl AgentManager {
 
     /// Keep agent `id` planning: it hears what the user wants changed in the plan it handed
     /// over as request `request_id`, and hands over a new one.
-    pub fn revise_plan(&self, id: &str, request_id: &str, feedback: &str) -> Result<(), String> {
+    pub fn revise_plan(self: &Arc<Self>, id: &str, request_id: &str, feedback: &str) -> Result<(), String> {
         let feedback = feedback.trim();
         if feedback.is_empty() {
             return Err("Say what should change in the plan.".into());
         }
-        let index = self
+        let waiting = self.is_waiting_on_hub(request_id);
+        let (index, on_hub) = self
             .update(id, |saved| {
                 let (_, input) = saved.transcript.pending_plan(request_id)?;
                 let input = input.clone();
                 let index = saved.transcript.review_plan(request_id, PlanReview::Revised { feedback: feedback.to_string() }, input)?;
-                if saved.transcript.pending_permissions() == 0 {
-                    saved.agent.status = AgentStatus::Working;
-                }
-                Some(index)
+                let on_hub = hands_plans_over_on_hub(saved);
+                settle_after_review(saved, index, on_hub && !waiting);
+                Some((index, on_hub))
             })?
             .ok_or("That plan was already answered.")?;
         self.emit_entry(id, index);
-        self.write(id, Input::Refuse { request_id: request_id.to_string(), message: plan::revise(feedback) });
+        let refusal = Input::Refuse { request_id: request_id.to_string(), message: plan::revise(feedback) };
+        if !on_hub {
+            self.write(id, refusal);
+        } else if self.answer_plan(id, refusal).is_err() {
+            self.carry_on_after_plan(id, &plan::revise(feedback))?;
+        }
         self.emit_agent(id);
         self.host.attention_changed();
         Ok(())
+    }
+
+    /// Tell agent `id` the user's answer to a plan it handed over on the hub, as a new message,
+    /// once the call that waited for it is gone: the user stopped the agent, or its CLI gave up
+    /// waiting. It goes on in a new turn, started again in its new mode if the old one is over.
+    fn carry_on_after_plan(self: &Arc<Self>, id: &str, answer: &str) -> Result<(), String> {
+        self.send(id, &format!("{GONE_CALL}\n\n{answer}"))
+    }
+
+    /// Whether the call that handed over plan `request_id` on the hub still waits for its answer.
+    fn is_waiting_on_hub(&self, request_id: &str) -> bool {
+        self.plans.lock().unwrap().contains_key(request_id)
     }
 
     /// Whether `request_id` is a plan agent `id` is waiting on.
@@ -158,14 +202,14 @@ impl AgentManager {
 
     /// Tell the running agent its plan is approved, and let it go on in `mode` without starting
     /// again: the one step each runtime takes its own way. It starts again before its next
-    /// message, so that one runs with every setting of the new mode.
-    fn go_on_from_plan(&self, id: &str, request_id: &str, input: Value, mode: &str) {
+    /// message, so that one runs with every setting of the new mode. False if a coding CLI's
+    /// call on the hub was gone, so the agent didn't hear it.
+    fn go_on_from_plan(&self, id: &str, request_id: &str, input: Value, mode: &str) -> bool {
         let mut running = self.running.lock().unwrap();
-        let Some(process) = running.get_mut(id) else { return };
+        let Some(process) = running.get_mut(id) else { return false };
         let request_id = request_id.to_string();
         let Some(planner) = process.planning.take() else {
-            let _ = process.input.send(Input::Permission { request_id, allow: true, input });
-            return;
+            return process.input.send(Input::Permission { request_id, allow: true, input }).is_ok();
         };
         process.stale = true;
         let runtime_mode = match planner {
@@ -194,9 +238,9 @@ impl AgentManager {
         let approval = Input::ApprovePlan { request_id, input, mode: runtime_mode.to_string() };
         if planner == Planner::Cli {
             drop(running);
-            let _ = self.answer_plan(id, approval);
+            self.answer_plan(id, approval).is_ok()
         } else {
-            let _ = process.input.send(approval);
+            process.input.send(approval).is_ok()
         }
     }
 
@@ -239,15 +283,14 @@ impl AgentManager {
         };
         let waiting = self.plans.lock().unwrap().remove(&request_id);
         match waiting {
-            Some((_, answer)) => {
-                let _ = answer.send(input);
-                Ok(())
-            }
+            Some((_, answer)) => answer.send(input),
             None => Err(input),
         }
     }
 
-    /// Let go of the plans agent `id` handed over on the hub: their calls end unanswered.
+    /// Let go of the plans agent `id` handed over on the hub: their calls end unanswered, and
+    /// the user's answer reaches the agent as a new message. On stop, and once the CLI no
+    /// longer waits on them: its turn ended, or the call did.
     pub(super) fn forget_plans(&self, id: &str) {
         self.plans.lock().unwrap().retain(|_, (agent, _)| agent != id);
     }

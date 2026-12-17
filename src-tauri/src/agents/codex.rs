@@ -31,6 +31,9 @@ const APPROVAL_POLICY: &str = "untrusted";
 /// The variable Codex reads the agent's token for Vixen's hub from. Its name has TOKEN in it,
 /// so Codex keeps it out of the commands it runs.
 const TOKEN_VARIABLE: &str = "VIXEN_MCP_TOKEN";
+/// How long Codex waits on a call to Vixen's tools, in seconds, instead of its own minute: a
+/// plan handed over with `ExitPlanMode` waits there until the user has read and answered it.
+const TOOL_TIMEOUT_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
 impl AgentManager {
     /// Run the agent in Codex's app server.
@@ -449,6 +452,7 @@ fn mcp_config(mcp: &McpAccess) -> Value {
     config.insert(format!("{server}.url"), json!(mcp.url));
     config.insert(format!("{server}.bearer_token_env_var"), json!(TOKEN_VARIABLE));
     config.insert(format!("{server}.default_tools_approval_mode"), json!("prompt"));
+    config.insert(format!("{server}.tool_timeout_sec"), json!(TOOL_TIMEOUT_SECONDS));
     for tool in &mcp.allowed {
         config.insert(format!("{server}.tools.{tool}.approval_mode"), json!("approve"));
     }
@@ -622,6 +626,7 @@ mod tests {
         assert_eq!(config["mcp_servers.vixen.bearer_token_env_var"], TOKEN_VARIABLE);
         assert_eq!(config["mcp_servers.vixen.default_tools_approval_mode"], "prompt");
         assert_eq!(config["mcp_servers.vixen.tools.mail_list.approval_mode"], "approve");
+        assert_eq!(config["mcp_servers.vixen.tool_timeout_sec"], 86_400.0, "a plan may wait a long while for the user");
         assert!(!start.to_string().contains("secret"), "the token goes in the environment, not the request");
 
         let reply = codex.read(&line(r#"{"id":2,"result":{"thread":{"id":"t1"},"model":"gpt-6.2-sol"}}"#));

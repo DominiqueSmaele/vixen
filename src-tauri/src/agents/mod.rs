@@ -1127,7 +1127,7 @@ impl AgentManager {
         self.send(id, text)
     }
 
-    pub fn answer_permission(&self, id: &str, request_id: &str, allow: bool) -> Result<(), String> {
+    pub fn answer_permission(self: &Arc<Self>, id: &str, request_id: &str, allow: bool) -> Result<(), String> {
         // A plan has answers of its own; allowing it approves it as written.
         if self.is_pending_plan(id, request_id) {
             if !allow {

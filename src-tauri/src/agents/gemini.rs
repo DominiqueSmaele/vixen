@@ -120,7 +120,9 @@ impl Gemini {
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
     }
 
-    /// Vixen's MCP server, with the agent's token, for each session.
+    /// Vixen's MCP server, with the agent's token, for each session. ACP has no field for how
+    /// long Gemini waits on a call, so a plan handed over with `ExitPlanMode` waits Gemini's
+    /// ten minutes; an answer after that reaches the agent as a new message.
     fn mcp_servers(&self) -> Value {
         let servers: Vec<Value> = self
             .setup

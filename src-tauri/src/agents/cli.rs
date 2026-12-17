@@ -5,8 +5,9 @@
 //! module finds the CLI, runs it in its own process group and carries the messages.
 
 use super::{AgentManager, Running, STDERR_LINES, forget_process, new_token, remember_process, shell_env};
-use crate::agents::stream::Event;
+use crate::agents::stream::{Entry, Event};
 use crate::engine::Input;
+use crate::engine::plan::EXIT_PLAN;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -182,7 +183,7 @@ impl AgentManager {
                     let _ = outbox.send(message);
                 }
                 for event in reply.events {
-                    manager.handle_event(&id, event);
+                    manager.take_cli_event(&id, event);
                 }
             }
             let status = child.wait().await.ok();
@@ -193,6 +194,32 @@ impl AgentManager {
             manager.on_exit(&id, token, status.is_some_and(|status| status.success()), tail);
         });
         Ok(())
+    }
+}
+
+impl AgentManager {
+    /// Take what happened in a coding CLI. A plan handed over on the hub no longer reaches the
+    /// agent once its turn has ended or the call has, as when the CLI stops waiting on it:
+    /// the user's answer then goes as a new message.
+    fn take_cli_event(&self, id: &str, event: Event) {
+        let ends_plan_call = match &event {
+            Event::TurnEnded { .. } => true,
+            Event::ToolResult { tool_use_id, .. } => self.is_plan_call(id, tool_use_id),
+            _ => false,
+        };
+        if ends_plan_call {
+            self.forget_plans(id);
+        }
+        self.handle_event(id, event);
+    }
+
+    /// Whether the agent's tool call `tool_use_id` is its `ExitPlanMode` on the hub.
+    fn is_plan_call(&self, id: &str, tool_use_id: &str) -> bool {
+        self.with_agent(id, |saved| {
+            let call = saved.transcript.entries.iter().rfind(|entry| matches!(entry, Entry::Tool { id, .. } if id == tool_use_id));
+            call.is_some_and(|entry| matches!(entry, Entry::Tool { name, .. } if name == EXIT_PLAN))
+        })
+        .unwrap_or(false)
     }
 }
 
