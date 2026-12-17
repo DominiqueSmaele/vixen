@@ -116,6 +116,21 @@ test('the project menu also picks the branch to start from', async () => {
     expect((await page.calls('create_agent'))[0]).toMatchObject({ projectId: 'shop', baseBranch: 'develop' });
 });
 
+test('the project menu also offers branches that are only on origin', async () => {
+    const page = await open();
+    await page.click('[data-agent-project-menu]');
+    await page.waitFor(`document.querySelector('[data-agent-base="origin/release-2"]')`, 'the branch on origin, after the local ones');
+    const order = await page.eval<string[]>(`[...document.querySelectorAll('[data-agent-base]')].map((row) => row.dataset.agentBase)`);
+    expect(order).toEqual(['main', 'develop', 'origin/release-2']);
+    await page.click('[data-agent-base="origin/release-2"]');
+    await page.waitFor(`document.querySelector('#project-slot')?.innerText.includes('shop · origin/release-2')`, 'origin/release-2 to be chosen');
+    await page.click('#new-agent-input');
+    await page.type('Fix the release');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ projectId: 'shop', baseBranch: 'origin/release-2' });
+});
+
 test('the + menu turns on Lead and Start after as chips that turn them off again', async () => {
     const page = await open();
     await page.click('[data-action="composer-more"]');

@@ -15,4 +15,9 @@ current: string | null,
 /**
  * Local branches, most recent first; agents' own branches are left out.
  */
-branches: Array<string>, };
+branches: Array<string>, 
+/**
+ * The remotes' branches without a local one, such as origin/feature, most recent first.
+ * Starting from one makes the local branch.
+ */
+remote: Array<string>, };

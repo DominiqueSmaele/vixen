@@ -83,6 +83,64 @@ pub fn local_branches(repo: &Path) -> Result<Vec<String>, String> {
     Ok(out.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect())
 }
 
+/// The remotes' branches that have no local branch of the same name, such as origin/feature,
+/// most recently committed to first. A remote's HEAD, which only points at another, is left out.
+pub fn remote_branches(repo: &Path) -> Result<Vec<String>, String> {
+    let local = local_branches(repo)?;
+    let out = run(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(symref)", "refs/remotes"])?;
+    Ok(out
+        .lines()
+        .filter_map(|line| match line.split_once('\t') {
+            Some((name, "")) => Some(name.trim()),
+            Some(_) => None,
+            None => Some(line.trim()),
+        })
+        .filter(|name| local_name(name).is_some_and(|short| !short.is_empty() && !local.iter().any(|branch| branch == short)))
+        .map(str::to_string)
+        .collect())
+}
+
+/// The name a remote branch gets locally: feature for origin/feature.
+pub fn local_name(remote_branch: &str) -> Option<&str> {
+    remote_branch.split_once('/').map(|(_, name)| name)
+}
+
+/// Make a local branch that follows a remote one, so agents can start from it, merge into it
+/// and open pull requests against it. Returns the local branch's name.
+pub fn track(repo: &Path, remote_branch: &str) -> Result<String, String> {
+    let name = local_name(remote_branch).ok_or_else(|| format!("{remote_branch} isn't a branch on a remote."))?;
+    run(repo, &["branch", "--quiet", "--track", name, remote_branch]).map_err(|error| format!("Couldn't make a local {name} from {remote_branch}: {error}"))?;
+    Ok(name.to_string())
+}
+
+/// How often a project's remotes are fetched for new branches, at most.
+const FETCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Fetch the project's remotes in the background, at most once a minute, so branches pushed
+/// elsewhere show up the next time the branches are listed. Failures, such as being offline,
+/// are left quiet: the branches already fetched are still there.
+pub fn fetch_in_background(repo: &Path) {
+    static LAST: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.get(repo).is_some_and(|at| at.elapsed() < FETCH_EVERY) {
+            return;
+        }
+        last.insert(repo.to_path_buf(), std::time::Instant::now());
+    }
+    let repo = repo.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = Command::new("git")
+            .args(["fetch", "--all", "--prune", "--quiet"])
+            .current_dir(&repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            // Never wait on a passphrase or a new host's fingerprint: there's no one to answer.
+            .env("GIT_SSH_COMMAND", std::env::var("GIT_SSH_COMMAND").unwrap_or_else(|_| "ssh -o BatchMode=yes".into()))
+            .stdin(std::process::Stdio::null())
+            .output();
+    });
+}
+
 /// The branch the main checkout is on; agents branch off it and merge back into it.
 pub fn current_branch(repo: &Path) -> Result<String, String> {
     run(repo, &["symbolic-ref", "--short", "HEAD"]).map(|branch| branch.trim().to_string()).map_err(|_| "The project isn't on a branch (detached HEAD).".to_string())

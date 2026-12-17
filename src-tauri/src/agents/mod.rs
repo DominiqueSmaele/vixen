@@ -285,6 +285,9 @@ pub struct Branches {
     /// Local branches, most recent first; agents' own branches are left out.
     #[expect(clippy::struct_field_names, reason = "the screen reads it by this name")]
     pub branches: Vec<String>,
+    /// The remotes' branches without a local one, such as origin/feature, most recent first.
+    /// Starting from one makes the local branch.
+    pub remote: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -666,9 +669,11 @@ impl AgentManager {
     /// The branches a new agent in this project can start from.
     pub fn branches(&self, project_id: &str) -> Result<Branches, String> {
         let project = self.project(project_id)?;
+        git::fetch_in_background(&project.path);
         let branches: Vec<String> = git::local_branches(&project.path)?.into_iter().filter(|branch| !branch.starts_with(BRANCH_PREFIX)).collect();
+        let remote = remote_bases(&project.path);
         let current = git::current_branch(&project.path).ok();
-        Ok(Branches { default: Some(default_base(&branches, current.as_deref(), &project)), current, branches })
+        Ok(Branches { default: Some(default_base(&branches, current.as_deref(), &project)), current, branches, remote })
     }
 
     fn project(&self, id: &str) -> Result<Project, String> {
@@ -746,10 +751,12 @@ impl AgentManager {
         if role == Role::Reviewer {
             return self.create_reviewer(&project, prompt, parent.ok_or("A reviewer needs an agent to review.")?, choice, effort, reports);
         }
+        let local = git::local_branches(&project.path)?;
         let base_branch = match base_branch.filter(|branch| !branch.is_empty()) {
-            Some(branch) if git::local_branches(&project.path)?.contains(&branch) => branch,
+            Some(branch) if local.contains(&branch) => branch,
+            Some(branch) if remote_bases(&project.path).contains(&branch) => git::track(&project.path, &branch)?,
             Some(branch) => return Err(format!("There's no branch '{branch}' in {}.", project.name)),
-            None => default_base(&git::local_branches(&project.path)?, git::current_branch(&project.path).ok().as_deref(), &project),
+            None => default_base(&local, git::current_branch(&project.path).ok().as_deref(), &project),
         };
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None);
@@ -2476,6 +2483,11 @@ fn create_pull_request(launch: &Launch, agent: &Agent, message: &str) -> Result<
 
 /// Where new agents start unless another branch is picked: main, or master in older
 /// repositories, else the branch that's checked out.
+/// The remotes' branches a new agent can start from: agents' own branches are left out.
+fn remote_bases(repo: &Path) -> Vec<String> {
+    git::remote_branches(repo).unwrap_or_default().into_iter().filter(|branch| git::local_name(branch).is_some_and(|name| !name.starts_with(BRANCH_PREFIX))).collect()
+}
+
 fn default_base(branches: &[String], current: Option<&str>, project: &Project) -> String {
     ["main", "master"]
         .into_iter()

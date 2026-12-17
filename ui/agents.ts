@@ -1002,11 +1002,14 @@ async function pickEffort(value: string): Promise<void> {
 /** Where the next agent's worktree starts: main unless another of the project's branches is picked. */
 
 /** Fetch the project's branches; the list changes as you work, so it's fetched each time. */
-/** The branch the next agent starts from, and the branches it could: the default first, then the most recent. */
+/**
+ * The branch the next agent starts from, and the branches it could: the default first, then
+ * the most recent, then the remotes' branches that aren't local yet, such as origin/feature.
+ */
 function baseBranches(project: Project | null): { value: string; current: string | null | undefined; branches: string[] } {
     const known = project ? agentState.branches[project.id] : undefined;
     const fallback = known?.default ?? project?.base_branch ?? '';
-    const branches = known?.branches?.length ? [fallback, ...known.branches.filter((branch) => branch !== fallback)].filter(Boolean) : [fallback].filter(Boolean);
+    const branches = [fallback, ...(known?.branches ?? []).filter((branch) => branch !== fallback), ...(known?.remote ?? [])].filter(Boolean);
     return { value: agentState.baseChoice ?? fallback, current: known?.current, branches };
 }
 
@@ -1133,7 +1136,7 @@ async function loadBranches(projectId: string | undefined): Promise<void> {
         return;
     }
     agentState.branches[projectId] = known;
-    if (agentState.baseChoice && !known.branches.includes(agentState.baseChoice)) agentState.baseChoice = null;
+    if (agentState.baseChoice && ![...known.branches, ...(known.remote ?? [])].includes(agentState.baseChoice)) agentState.baseChoice = null;
     if (agentState.baseChoice === known.default) agentState.baseChoice = null;
     if (!selectedAgent() && newTaskProject()?.id === projectId) renderPickers();
 }

@@ -328,6 +328,40 @@ async fn an_agent_can_start_from_another_branch() {
 }
 
 #[tokio::test]
+async fn an_agent_can_start_from_a_branch_that_is_only_on_origin() {
+    let fixture = Fixture::new("remote-base");
+    let repo = fixture.project.path.clone();
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    // A colleague pushed 'shared'; this checkout has fetched it but never checked it out.
+    git::run(&repo, &["checkout", "-q", "-b", "shared"]).unwrap();
+    std::fs::write(repo.join("shared.txt"), "from a colleague\n").unwrap();
+    git::run(&repo, &["add", "shared.txt"]).unwrap();
+    git::run(&repo, &["commit", "-q", "-m", "Shared work"]).unwrap();
+    git::run(&repo, &["push", "-q", "origin", "main", "shared"]).unwrap();
+    git::run(&repo, &["push", "-q", "origin", "shared:vixen/an-agents-branch"]).unwrap();
+    git::run(&repo, &["remote", "set-head", "origin", "main"]).unwrap();
+    git::run(&repo, &["checkout", "-q", "main"]).unwrap();
+    git::run(&repo, &["branch", "-q", "-D", "shared"]).unwrap();
+
+    let branches = fixture.manager.branches(&fixture.project.id).unwrap();
+    assert_eq!(branches.remote, ["origin/shared"], "main is already local, and agents' branches and origin's HEAD are left out");
+    assert!(!branches.branches.contains(&"shared".to_string()));
+
+    let picks = Picks { base_branch: Some("origin/shared".into()), ..Picks::default() };
+    let view = fixture.manager.create_picked(&fixture.project.id, "Build on the shared work", picks).unwrap();
+    assert_eq!(view.agent.base_branch, "shared", "it starts from a local branch, so merging and pull requests work as usual");
+    assert_eq!(git::run(&repo, &["rev-parse", "--abbrev-ref", "shared@{upstream}"]).unwrap().trim(), "origin/shared", "which follows origin's");
+    let view = fixture.wait_for(&view.agent.id, AgentStatus::Idle).await;
+    assert!(view.agent.worktree.join("shared.txt").is_file());
+
+    let branches = fixture.manager.branches(&fixture.project.id).unwrap();
+    assert!(branches.remote.is_empty(), "now it's a local branch: {branches:?}");
+    assert!(branches.branches.contains(&"shared".to_string()));
+}
+
+#[tokio::test]
 async fn a_model_names_the_task_and_its_branch() {
     let fixture = Fixture::new("naming");
     let created = fixture.manager.create(&fixture.project.id, "Please name-this: the mail filter treats Foo@x.com and foo@x.com as different people").unwrap();
