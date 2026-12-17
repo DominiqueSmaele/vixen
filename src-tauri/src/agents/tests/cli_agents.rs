@@ -81,8 +81,15 @@ while IFS= read -r line; do
       printf '%s\n' '{"id":8,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"'$turn'","serverName":"vixen","mode":"form","message":"Allow ExitPlanMode?","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"ExitPlanMode","tool_params":{"plan":"1. Make x"}}}}' ;;
     *'"id":8,'*)
       url=$(sed -n 's/.*"mcp_servers.vixen.url":"\([^"]*\)".*/\1/p' "$log.stdin" | head -n 1)
-      said=$(curl -s -X POST "$url" -H "Authorization: Bearer $VIXEN_MCP_TOKEN" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ExitPlanMode","arguments":{"plan":"1. Make x"}}}')
+      # With a `gives-up` file, the call times out as Codex's do; "and waits" keeps the turn going.
+      limit=""
+      [ -e "$log.gives-up" ] && limit="--max-time 1"
+      said=$(curl -s $limit -X POST "$url" -H "Authorization: Bearer $VIXEN_MCP_TOKEN" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ExitPlanMode","arguments":{"plan":"1. Make x"}}}')
       echo "hub said $said" >> "$log"
+      if [ -z "$said" ]; then
+        printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"plan-call-'$turns'","server":"vixen","tool":"ExitPlanMode","status":"failed","arguments":{"plan":"1. Make x"},"result":null,"error":{"message":"timed out awaiting tools/call after 1s"}},"threadId":"thread-1","turnId":"'$turn'"}}'
+        grep -q "and waits" "$log.gives-up" && continue
+      fi
       finish "Planned." ;;
     *'"id":9,'*)
       echo "patch answered $line" >> "$log"
@@ -740,6 +747,42 @@ async fn real_gemini_asks_before_editing_in_ask_first() {
     real.manager.stop_all();
 }
 
+/// An agent in `program` that asks before a command, and is stopped while the card waits:
+/// the card can't be answered any more, and the agent is Idle, not waiting on the user.
+async fn stopping_while_it_asks_in(program: &str, choice: ModelChoice) {
+    let fixture = Fixture::new(&format!("{program}-stop-asking"));
+    install(&fixture, program, if program == "codex" { FAKE_CODEX } else { FAKE_GEMINI });
+    fixture.manager.set_options(AgentOptions { permission_mode: "default".into(), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "please-ask to make x", Some(choice), None).unwrap().agent.id;
+    assert_eq!(fixture.wait_for(&id, AgentStatus::NeedsYou).await.pending_permissions, 1);
+
+    let before = fixture.host.events.lock().unwrap().len();
+    fixture.manager.stop(&id).unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0, "{:?}", fixture.manager.transcript(&id));
+    assert!(view.running, "only the turn stopped");
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(transcript.iter().any(|entry| matches!(entry, Entry::Permission { decision: Some(false), .. })), "{transcript:?}");
+    let told = fixture.host.events.lock().unwrap()[before..].to_vec();
+    assert!(
+        told.iter().any(|(event, payload)| event == "agent-entry" && payload["entry"]["kind"] == "permission" && payload["entry"]["decision"] == false),
+        "the screen hears the card expired"
+    );
+    assert!(told.iter().any(|(event, payload)| event == "agent-changed" && payload["status"] == "idle" && payload["pending_permissions"] == 0), "and that the agent is idle");
+    assert_eq!(fixture.manager.answer_permission(&id, "0", true).unwrap_err(), "That request was already answered.");
+    assert!(!view.agent.worktree.join("x").exists());
+}
+
+#[tokio::test]
+async fn stopping_a_codex_agent_while_it_asks_expires_the_card_and_leaves_it_idle() {
+    stopping_while_it_asks_in("codex", codex("")).await;
+}
+
+#[tokio::test]
+async fn stopping_a_gemini_agent_while_it_asks_expires_the_card_and_leaves_it_idle() {
+    stopping_while_it_asks_in("gemini", gemini("")).await;
+}
+
 /// The plan agent `id` handed over and waits on: its request id and plan.
 fn pending_plan(fixture: &Fixture, id: &str) -> (String, String) {
     fixture
@@ -759,8 +802,17 @@ fn pending_plan(fixture: &Fixture, id: &str) -> (String, String) {
 /// An agent in `program` that starts in Plan: it proposes an edit, which Vixen refuses, then
 /// hands its plan over on Vixen's hub and waits there for the user's answer.
 async fn plans_in(program: &str, choice: ModelChoice) -> (Fixture, String, Arc<crate::hub::Hub>, u16) {
+    plans_in_giving_up(program, choice, None).await
+}
+
+/// The same, in a fake CLI that stops waiting on the hub after a second when `gives_up` says
+/// so, as Codex does after its own timeout; "and waits" keeps its turn going after that.
+async fn plans_in_giving_up(program: &str, choice: ModelChoice, gives_up: Option<&str>) -> (Fixture, String, Arc<crate::hub::Hub>, u16) {
     let fixture = Fixture::new(&format!("{program}-plan"));
     install(&fixture, program, if program == "codex" { FAKE_CODEX } else { FAKE_GEMINI });
+    if let Some(gives_up) = gives_up {
+        std::fs::write(fixture.test.root.join(format!("claude.log.{program}.gives-up")), gives_up).unwrap();
+    }
     let (hub, port) = with_hub(&fixture, false).await;
     fixture.manager.set_options(AgentOptions { permission_mode: "plan".into(), ..AgentOptions::default() });
     let id = fixture.manager.create_with(&fixture.project.id, "please-plan the x file", Some(choice), None).unwrap().agent.id;
@@ -822,12 +874,86 @@ async fn a_gemini_agent_in_plan_hands_its_plan_over_and_carries_it_out_once_appr
     assert!(log_of(&fixture, "gemini").contains("The user approved your plan"), "{}", log_of(&fixture, "gemini"));
 }
 
+/// How many turns of agent `id` have ended.
+fn turns_ended(fixture: &Fixture, id: &str) -> usize {
+    kinds(&fixture.manager.transcript(id).unwrap()).iter().filter(|kind| **kind == "turn_ended").count()
+}
+
+/// The text of the last message Vixen sent a fake CLI: a Codex turn or a Gemini prompt.
+fn last_message_to(fixture: &Fixture, program: &str) -> String {
+    let method = if program == "codex" { "turn/start" } else { "session/prompt" };
+    sent_to(fixture, program).into_iter().rfind(|message| message["method"] == method).map(|message| message["params"].to_string()).unwrap_or_default()
+}
+
 #[tokio::test]
-async fn stopping_an_agent_that_waits_on_its_plan_ends_the_hubs_call() {
+async fn stopping_an_agent_that_waits_on_its_plan_ends_the_hubs_call_and_approving_it_later_carries_it_out_in_a_new_turn() {
     let (fixture, id, _hub, _port) = plans_in("gemini", gemini("")).await;
+    let (request, _) = pending_plan(&fixture, &id);
     fixture.manager.stop(&id).unwrap();
     fixture.wait_until(|| log_of(&fixture, "gemini").contains("hub said")).await;
     assert!(log_of(&fixture, "gemini").contains("stopped the agent"), "{}", log_of(&fixture, "gemini"));
+    fixture.wait_until(|| turns_ended(&fixture, &id) == 1).await;
+    assert_eq!(fixture.agent(&id).pending_permissions, 1, "the plan can still be answered");
+
+    fixture.manager.approve_plan(&id, &request, "acceptEdits", None).unwrap();
+    fixture.wait_until(|| turns_ended(&fixture, &id) == 2).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let message = last_message_to(&fixture, "gemini");
+    assert!(message.contains("The user approved your plan") && message.contains("1. Make x"), "the agent heard the plan in a new turn: {message}");
+    assert_eq!(view.pending_permissions, 0);
+    assert_eq!(view.agent.permission_mode.as_deref(), Some("acceptEdits"));
+    assert_eq!(log_of(&fixture, "gemini").matches("args --acp").count(), 2, "it started again in the new mode");
+    assert!(!fixture.manager.plans_on_hub(&id), "it plans no more");
+}
+
+#[tokio::test]
+async fn keep_planning_after_the_hubs_call_ended_tells_the_agent_what_to_change_in_a_new_turn() {
+    let (fixture, id, _hub, _port) = plans_in("gemini", gemini("")).await;
+    let (request, _) = pending_plan(&fixture, &id);
+    fixture.manager.stop(&id).unwrap();
+    fixture.wait_until(|| turns_ended(&fixture, &id) == 1).await;
+
+    fixture.manager.revise_plan(&id, &request, "Use a table.").unwrap();
+    fixture.wait_until(|| turns_ended(&fixture, &id) == 2).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let message = last_message_to(&fixture, "gemini");
+    assert!(message.contains("Use a table.") && message.contains("Revise the plan"), "{message}");
+    assert!(fixture.manager.plans_on_hub(&id), "it goes on planning");
+}
+
+#[tokio::test]
+async fn approving_a_plan_after_codex_gave_up_waiting_on_the_hub_carries_it_out_in_a_new_turn() {
+    let (fixture, id, _hub, _port) = plans_in_giving_up("codex", codex(""), Some("")).await;
+    let (request, _) = pending_plan(&fixture, &id);
+    fixture.wait_until(|| turns_ended(&fixture, &id) == 1).await;
+    assert!(log_of(&fixture, "codex").contains("hub said \n"), "the call timed out: {}", log_of(&fixture, "codex"));
+
+    fixture.manager.approve_plan(&id, &request, "acceptEdits", Some("1. Make x\n2. Test it".into())).unwrap();
+    fixture.wait_until(|| turns_ended(&fixture, &id) == 2).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let message = last_message_to(&fixture, "codex");
+    assert!(message.contains("The user approved your plan") && message.contains("2. Test it"), "the agent heard the plan as edited: {message}");
+    assert!(log_of(&fixture, "codex").contains("resumed thread-1"), "in the same thread, started again in the new mode");
+    assert_eq!(view.agent.permission_mode.as_deref(), Some("acceptEdits"));
+}
+
+#[tokio::test]
+async fn approving_a_plan_codex_gave_up_on_while_its_turn_goes_on_reaches_it_once_that_turn_ends() {
+    let (fixture, id, _hub, _port) = plans_in_giving_up("codex", codex(""), Some("and waits")).await;
+    let (request, _) = pending_plan(&fixture, &id);
+    let call_ended = || fixture.manager.transcript(&id).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { name, output: Some(_), .. } if name == "ExitPlanMode"));
+    fixture.wait_until(call_ended).await;
+
+    fixture.manager.approve_plan(&id, &request, "acceptEdits", None).unwrap();
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(matches!(transcript.last(), Some(Entry::User { text, .. }) if text.contains("The user approved your plan")), "{transcript:?}");
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::Working, "its turn still runs");
+    assert!(!log_of(&fixture, "codex").contains("The user approved your plan"), "the call that gave up didn't get it");
+
+    fixture.manager.stop(&id).unwrap();
+    fixture.wait_until(|| turns_ended(&fixture, &id) == 2).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(last_message_to(&fixture, "codex").contains("The user approved your plan"), "the next turn carries it out");
 }
 
 /// An agent in `program` that thinks before it answers: its thought shows as it comes, then
