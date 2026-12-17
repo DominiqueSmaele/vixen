@@ -5297,17 +5297,6 @@ a.panel-row {
     }
 }
 
-/* Picking a level makes its bar pulse once. */
-.effort-line.selected .effort-bar {
-    animation: effort-pick 0.35s var(--ease);
-}
-
-@keyframes effort-pick {
-    50% {
-        transform: scaleY(1.8);
-    }
-}
-
 .effort-line.selected .effort-bar i {
     background: linear-gradient(90deg, var(--accent), #a78bfa);
 }
@@ -5358,7 +5347,6 @@ a.panel-row {
 
 @media (prefers-reduced-motion: reduce) {
     .effort-bar i,
-    .effort-line.selected .effort-bar,
     .effort-line.level-5.selected .effort-bar i::after,
     .dropdown-button-detail.effort-name.level-5 {
         animation: none;
