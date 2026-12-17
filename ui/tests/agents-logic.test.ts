@@ -438,3 +438,26 @@ test('comments on the diff go to the agent with their file, line and code', () =
     expect(first && logic.commentOn(first, 'src/app.rs', { number: 12, side: 'new' })).toBe(true);
     expect(first && logic.commentOn(first, 'src/app.rs', { number: 12, side: 'old' })).toBe(false);
 });
+
+test('the project menu lists projects with the latest tasks first, then the rest by name', () => {
+    const projects = ['zebra', 'apple', 'shop', 'blog'].map((name) => project({ id: name, name, path: `/Users/me/${name}` }));
+    const agents = [
+        agent({ project_id: 'blog', updated_at: '2026-12-10T10:00:00Z' }),
+        agent({ project_id: 'shop', updated_at: '2026-12-16T10:00:00Z' }),
+        agent({ project_id: 'blog', updated_at: '2026-12-01T10:00:00Z' }),
+    ];
+    expect(logic.projectMenu(projects, agents, '').map((found) => found.name)).toEqual(['shop', 'blog', 'apple', 'zebra']);
+});
+
+test('the project menu finds projects by every word typed, in their name or folder', () => {
+    const projects = [project({ id: 'a', name: 'shop', path: '/Users/me/work/shop' }), project({ id: 'b', name: 'blog', path: '/Users/me/home/blog' })];
+    expect(logic.projectMenu(projects, [], 'SHO').map((found) => found.id)).toEqual(['a']);
+    expect(logic.projectMenu(projects, [], 'work shop').map((found) => found.id)).toEqual(['a']);
+    expect(logic.projectMenu(projects, [], 'work blog')).toEqual([]);
+    expect(logic.matchesWords('main', '  ')).toBe(true);
+});
+
+test('the model picker names the effort only when one is chosen', () => {
+    expect(logic.modelEffortLabel('Sonnet 5.5', '', 'Default')).toBe('Sonnet 5.5');
+    expect(logic.modelEffortLabel('Sonnet 5.5', 'high', 'High')).toBe('Sonnet 5.5 · High');
+});

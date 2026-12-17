@@ -557,6 +557,35 @@ function filterAgents(agents: AgentView[], projects: Project[], query: string | 
     });
 }
 
+/**
+ * The projects the project menu lists: those with the latest tasks first, then the rest by
+ * name. With a query, only those whose name or folder contains every word of it.
+ */
+function projectMenu(projects: Project[], agents: Pick<AgentView, 'project_id' | 'updated_at'>[], query: string | null | undefined): Project[] {
+    const latest = new Map<string, string>();
+    for (const agent of agents) {
+        if ((latest.get(agent.project_id) ?? '') < agent.updated_at) latest.set(agent.project_id, agent.updated_at);
+    }
+    return projects
+        .filter((project) => matchesWords(`${project.name} ${project.path}`, query))
+        .sort((a, b) => (latest.get(b.id) ?? '').localeCompare(latest.get(a.id) ?? '') || a.name.localeCompare(b.name));
+}
+
+/** Whether `text` contains every word of `query`, ignoring case. An empty query matches. */
+function matchesWords(text: string, query: string | null | undefined): boolean {
+    const haystack = text.toLowerCase();
+    return String(query ?? '')
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean)
+        .every((word) => haystack.includes(word));
+}
+
+/** The model picker's label: the model, then the effort when it isn't the default. */
+function modelEffortLabel(model: string, effort: string | null | undefined, effortName: string): string {
+    return effort ? `${model} · ${effortName}` : model;
+}
+
 const badgeColors = ['#e2387f', '#7c6cff', '#0ea5e9', '#16a34a', '#d97706', '#9333ea', '#0d9488', '#dc2626'];
 
 /** A small coloured square with two letters, stable per project name. */
@@ -624,4 +653,7 @@ export {
     fileList,
     filterAgents,
     projectBadge,
+    projectMenu,
+    matchesWords,
+    modelEffortLabel,
 };

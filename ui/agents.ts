@@ -33,7 +33,7 @@ type Upload = { media_type: string; data: string; url: string };
 type CommentDraft = { agentId: string; path: string; line: number; side: 'old' | 'new'; code: string };
 
 /** The composer's menus. */
-type Menu = 'model' | 'effort' | 'permission' | 'base' | 'after';
+type Menu = 'model' | 'permission' | 'project';
 
 /** What the Settings page announces when the models agents can use change. */
 type ProvidersChanged = { providers: Provider[]; kinds: Kind[]; preferences: Preferences };
@@ -73,6 +73,8 @@ type AgentState = {
     leadChoice: boolean;
     afterChoice: string | null;
     openMenu: Menu | null;
+    /** What's typed in the project menu's search. */
+    projectQuery: string;
     branches: Record<string, Branches | undefined>;
     baseChoice: string | null;
     /** How much more an agent that reached its spending limit may spend, from the Settings page. */
@@ -124,6 +126,7 @@ const agentState: AgentState = {
     afterChoice: null,
     /** The composer menu that is open: 'model', 'effort', 'permission' or null. */
     openMenu: null,
+    projectQuery: '',
     /** Branches a new agent can start from, per project, and the one picked (null: the checked-out one). */
     branches: {},
     baseChoice: null,
@@ -416,7 +419,6 @@ function composerHtml(agent: AgentView): string {
             <div class="composer-bar">
                 <span id="permission-slot">${permissionPickerHtml(agent)}</span>
                 <div class="composer-actions">
-                    <span id="effort-slot">${effortPickerHtml(agent)}</span>
                     <span id="model-slot">${modelPickerHtml(agent)}</span>
                     <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
                 </div>
@@ -738,19 +740,32 @@ function agentModelLabel(agent: AgentView): string {
 /** The model for the next agent, or for the open agent from its next message. */
 function modelPickerHtml(agent: AgentView | null): string {
     const value = agent ? (agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
-    const label = agent ? agentModelLabel(agent) : (Settings.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default');
+    const model = agent ? agentModelLabel(agent) : (Settings.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default');
+    const effort = agent ? (agent.effort ?? agentState.defaultEffort) : (agentState.effortChoice ?? agentState.defaultEffort);
     // An agent's conversation can only go on in the runtime it started in.
     const groups = agent ? Settings.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
     return choiceMenuHtml({
         toggle: 'agent-model-menu',
         option: 'agent-model',
         value,
-        label,
+        label: Agents.modelEffortLabel(model, effort, effortLabel(effort)),
+        header: effortRowHtml(effort),
         groups,
         open: agentState.openMenu === 'model',
         className: 'model-picker',
         align: 'right',
     });
+}
+
+/** How hard the model thinks, as a row of choices at the top of the model menu. */
+function effortRowHtml(value: string): string {
+    const choices = Settings.efforts
+        .map(
+            (effort) =>
+                `<button type="button" class="effort-choice ${effort.value === value ? 'selected' : ''}" data-agent-effort="${escapeHtml(effort.value)}" aria-pressed="${effort.value === value}" title="${escapeHtml(effort.help)}">${escapeHtml(effort.value === 'xhigh' ? 'Extra' : effort.label)}</button>`,
+        )
+        .join('');
+    return `<div class="dropdown-group">Effort</div><div class="effort-row" role="group" aria-label="Effort">${choices}</div>`;
 }
 
 async function pickModel(value: string): Promise<void> {
@@ -826,20 +841,6 @@ function effortLabel(value: string): string {
     return Settings.efforts.find((effort) => effort.value === value)?.label ?? 'Default';
 }
 
-/** Effort for the next agent, or for the open agent from its next message. */
-function effortPickerHtml(agent: AgentView | null): string {
-    const value = agent ? (agent.effort ?? agentState.defaultEffort) : (agentState.effortChoice ?? agentState.defaultEffort);
-    return choiceMenuHtml({
-        toggle: 'agent-effort-menu',
-        option: 'agent-effort',
-        value,
-        label: `Effort: ${effortLabel(value)}`,
-        groups: [{ label: 'Effort', options: Settings.efforts.map((effort) => ({ value: effort.value, label: effort.label, model: effort.help })) }],
-        open: agentState.openMenu === 'effort',
-        className: 'model-picker effort-picker',
-    });
-}
-
 async function pickEffort(value: string): Promise<void> {
     agentState.openMenu = null;
     const agent = selectedAgent();
@@ -862,43 +863,124 @@ async function pickEffort(value: string): Promise<void> {
 }
 
 /** Where the next agent's worktree starts: main unless another of the project's branches is picked. */
-function basePickerHtml(project: Project | null): string {
-    const known = project ? agentState.branches[project.id] : undefined;
-    const fallback = known?.default ?? project?.base_branch ?? '';
-    const current = known?.current;
-    const value = agentState.baseChoice ?? fallback;
-    // main first, then the rest, most recent first.
-    const branches = known?.branches?.length ? [fallback, ...known.branches.filter((branch) => branch !== fallback)].filter(Boolean) : [fallback].filter(Boolean);
-    return choiceMenuHtml({
-        toggle: 'agent-base-menu',
-        option: 'agent-base',
-        value,
-        label: `From ${value}`,
-        groups: [{ label: 'Start from', options: branches.map((branch) => ({ value: branch, label: branch === current ? `${branch} (checked out)` : branch })) }],
-        open: agentState.openMenu === 'base',
-        className: 'model-picker base-picker',
-        align: 'left',
-    });
-}
-
-function afterPickerHtml(project: Project | null): string {
-    const open = Agents.followable(agentState.agents, project?.id ?? '');
-    if (!open.length) return '';
-    const chosen = open.find((agent) => agent.id === agentState.afterChoice);
-    const value = chosen?.id ?? '';
-    return choiceMenuHtml({
-        toggle: 'agent-after-menu',
-        option: 'agent-after',
-        value,
-        label: chosen ? `After ${chosen.title}` : 'Start now',
-        groups: [{ label: 'When', options: [{ value: '', label: 'Start now' }, ...open.map((agent) => ({ value: agent.id, label: `After “${agent.title}” is merged` }))] }],
-        open: agentState.openMenu === 'after',
-        className: 'model-picker base-picker',
-        align: 'left',
-    });
-}
 
 /** Fetch the project's branches; the list changes as you work, so it's fetched each time. */
+/** The branch the next agent starts from, and the branches it could: the default first, then the most recent. */
+function baseBranches(project: Project | null): { value: string; current: string | null | undefined; branches: string[] } {
+    const known = project ? agentState.branches[project.id] : undefined;
+    const fallback = known?.default ?? project?.base_branch ?? '';
+    const branches = known?.branches?.length ? [fallback, ...known.branches.filter((branch) => branch !== fallback)].filter(Boolean) : [fallback].filter(Boolean);
+    return { value: agentState.baseChoice ?? fallback, current: known?.current, branches };
+}
+
+const pickerChevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>';
+
+/** The new agent's project and the branch it starts from, in one menu that finds either as you type. */
+function projectPickerHtml(project: Project | null): string {
+    const open = agentState.openMenu === 'project';
+    const { value } = baseBranches(project);
+    const label = project ? [project.name, value].filter(Boolean).join(' · ') : 'Choose a project';
+    return `
+        <div class="dropdown model-picker project-picker ${open ? 'open' : ''}">
+            <button type="button" class="dropdown-button" data-agent-project-menu="1" aria-haspopup="listbox" aria-expanded="${open}" title="The project, and the branch the agent starts from">
+                ${project ? badgeHtml(project.name) : ''}<span class="dropdown-button-label">${escapeHtml(label)}</span>${pickerChevron}
+            </button>
+            ${
+                open
+                    ? `<div class="dropdown-menu dropdown-menu-left project-menu" role="listbox">
+                           <input class="project-search" id="project-search" type="text" placeholder="Find a project or branch" value="${escapeHtml(agentState.projectQuery)}" autocomplete="off" spellcheck="false">
+                           <div class="project-menu-list" id="project-menu-list">${projectMenuListHtml(project)}</div>
+                           <button type="button" class="dropdown-option add-project-option" data-action="add-project">${agentIcons.plus}<span class="dropdown-option-label">Add project…</span></button>
+                       </div>`
+                    : ''
+            }
+        </div>`;
+}
+
+/** The projects and branches that match what's typed in the project menu. */
+function projectMenuListHtml(project: Project | null): string {
+    const query = agentState.projectQuery;
+    const projects = Agents.projectMenu(agentState.projects, agentState.agents, query)
+        .map((candidate) => {
+            const selected = candidate.id === project?.id;
+            const hasAgents = agentState.agents.some((agent) => agent.project_id === candidate.id);
+            return `
+                <div class="dropdown-option project-option ${selected ? 'selected' : ''}" role="option" aria-selected="${selected}" data-choose-project="${escapeHtml(candidate.id)}" title="${escapeHtml(candidate.path)}">
+                    ${badgeHtml(candidate.name)}<span class="dropdown-option-label">${escapeHtml(candidate.name)}</span>
+                    ${hasAgents ? '' : `<button type="button" class="chip-remove" data-remove-project="${escapeHtml(candidate.id)}" title="Remove ${escapeHtml(candidate.name)} from Vixen">${agentIcons.cross}</button>`}
+                    ${selected ? agentIcons.check : ''}
+                </div>`;
+        })
+        .join('');
+    const { value, current, branches } = baseBranches(project);
+    const matching = branches.filter((branch) => Agents.matchesWords(branch, query));
+    const branchRows = matching
+        .map(
+            (branch) => `
+                <button type="button" role="option" aria-selected="${branch === value}" class="dropdown-option ${branch === value ? 'selected' : ''}" data-agent-base="${escapeHtml(branch)}" title="${escapeHtml(branch)}">
+                    <span class="dropdown-option-label">${escapeHtml(branch === current ? `${branch} (checked out)` : branch)}</span>${branch === value ? agentIcons.check : ''}
+                </button>`,
+        )
+        .join('');
+    const sections = [
+        projects && `<div class="dropdown-group">Projects</div>${projects}`,
+        branchRows && project && `<div class="dropdown-group">Start ${escapeHtml(project.name)} from</div>${branchRows}`,
+    ];
+    return sections.filter(Boolean).join('') || `<p class="dropdown-empty">No project or branch matches “${escapeHtml(query)}”.</p>`;
+}
+
+/** What's switched on in the + menu, each with a way to switch it off. */
+function composerChipsHtml(project: Project | null): string {
+    const after = Agents.followable(agentState.agents, project?.id ?? '').find((agent) => agent.id === agentState.afterChoice);
+    return [
+        agentState.leadChoice
+            ? `<button type="button" class="composer-chip" data-action="toggle-lead" title="Don't lead a team">${agentIcons.team}<span>Lead</span>${agentIcons.cross}</button>`
+            : '',
+        after
+            ? `<button type="button" class="composer-chip" data-action="start-right-away" title="Start right away instead">${agentIcons.clock}<span class="composer-chip-label">After ${escapeHtml(after.title)}</span>${agentIcons.cross}</button>`
+            : '',
+    ].join('');
+}
+
+/** The + menu: images, templates, leading a team, and waiting for another task. */
+function openComposerMore(button: HTMLElement | null): void {
+    const form = $<HTMLFormElement>('#new-agent-composer');
+    if (!button || !form) return;
+    const box = button.getBoundingClientRect();
+    const followable = Agents.followable(agentState.agents, newTaskProject()?.id ?? '');
+    ContextMenu.open(box.left, box.bottom + 4, [
+        { label: 'Attach images…', run: () => pickImages(form) },
+        { label: 'Templates…', run: () => openTemplates(button) },
+        ContextMenu.SEPARATOR,
+        { label: 'Lead a team', checked: agentState.leadChoice, run: () => handleAction('toggle-lead', null) },
+        { label: 'Start after another task…', hidden: followable.length === 0, run: () => openStartAfter(button, followable) },
+    ]);
+}
+
+function openStartAfter(button: HTMLElement, followable: AgentView[]): void {
+    const box = button.getBoundingClientRect();
+    const choose = (id: string | null) => {
+        agentState.afterChoice = id;
+        renderPickers();
+        $<HTMLTextAreaElement>('#new-agent-input')?.focus();
+    };
+    ContextMenu.open(box.left, box.bottom + 4, [
+        { label: 'Start now', checked: !agentState.afterChoice, run: () => choose(null) },
+        ContextMenu.SEPARATOR,
+        ...followable.map((agent) => ({ label: `After “${agent.title}” is merged`, checked: agent.id === agentState.afterChoice, run: () => choose(agent.id) })),
+    ]);
+}
+
+/** Let the user pick images from disk, as if dropped on the composer. */
+function pickImages(form: HTMLElement): void {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.multiple = true;
+    input.addEventListener('change', () => void attachFiles(form, [...(input.files ?? [])]).catch(() => {}));
+    input.click();
+}
+
 async function loadBranches(projectId: string | undefined): Promise<void> {
     if (!projectId) return;
     let known: Branches;
@@ -913,22 +995,23 @@ async function loadBranches(projectId: string | undefined): Promise<void> {
     if (!selectedAgent() && newTaskProject()?.id === projectId) renderPickers();
 }
 
-/** Redraw the composer's menus: base branch, when to start, permissions, effort and model. */
+/** Redraw the composer's menus: project and branch, what the + menu switched on, permissions, and model with effort. */
 function renderPickers(): void {
     const agent = selectedAgent();
     const slots: [string, (agent: AgentView | null) => string][] = [
-        ['#base-slot', () => basePickerHtml(newTaskProject())],
-        ['#after-slot', () => afterPickerHtml(newTaskProject())],
+        ['#project-slot', () => projectPickerHtml(newTaskProject())],
+        ['#chips-slot', () => composerChipsHtml(newTaskProject())],
         ['#permission-slot', permissionPickerHtml],
-        ['#effort-slot', effortPickerHtml],
         ['#model-slot', modelPickerHtml],
     ];
+    const searching = document.activeElement?.id === 'project-search';
     for (const [selector, html] of slots) {
         const slot = $(selector);
         if (!slot) continue;
         slot.innerHTML = html(agent);
         slot.querySelector('.dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
     }
+    if (searching || agentState.openMenu === 'project') $<HTMLInputElement>('#project-search')?.focus();
 }
 
 function toggleMenu(menu: Menu): void {
@@ -952,40 +1035,23 @@ function takeModelChoices({ providers, kinds, preferences }: ProvidersChanged): 
 
 function renderNewTask(main: HTMLElement): void {
     const project = newTaskProject();
-    const chips = agentState.projects
-        .map((candidate) => {
-            const hasAgents = agentState.agents.some((agent) => agent.project_id === candidate.id);
-            return `
-                <span class="project-chip ${candidate.id === project?.id ? 'selected' : ''}" data-choose-project="${escapeHtml(candidate.id)}">
-                    ${badgeHtml(candidate.name)}${escapeHtml(candidate.name)}
-                    ${hasAgents ? '' : `<button class="chip-remove" data-remove-project="${escapeHtml(candidate.id)}" title="Remove ${escapeHtml(candidate.name)} from Vixen">${agentIcons.cross}</button>`}
-                </span>`;
-        })
-        .join('');
-
     main.innerHTML = `
         <header class="topbar" data-tauri-drag-region>
             <div class="crumbs" data-tauri-drag-region><span class="crumb-title">New agent</span></div>
         </header>
         <div class="new-task">
             <h2>What should we work on?</h2>
-            <div class="project-chips">
-                ${chips}
-                <button class="project-chip add" data-action="add-project">${agentIcons.plus} Add project</button>
-            </div>
             <form class="composer composer-large" id="new-agent-composer" data-project="${escapeHtml(project?.id ?? '')}">
                 ${attachmentsHtml(`new:${project?.id}`)}
                 <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a GitHub or Linear issue link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
                     <div class="composer-options">
-                        <span id="base-slot">${basePickerHtml(project)}</span>
-                        <span id="permission-slot">${permissionPickerHtml(null)}</span>
-                        <span id="after-slot">${afterPickerHtml(project)}</span>
-                        <button type="button" class="picker-button pill-toggle" data-action="templates" aria-haspopup="menu" title="Start from a saved prompt, or save this one">${agentIcons.template}<span>Templates</span></button>
-                        <button type="button" class="picker-button pill-toggle ${agentState.leadChoice ? 'on' : ''}" data-action="toggle-lead" aria-pressed="${agentState.leadChoice}" title="Lead a team: the agent splits the task among worker agents, each in its own worktree, and merges their work">${agentIcons.team}<span>Lead</span></button>
+                        <span id="project-slot">${projectPickerHtml(project)}</span>
+                        <button type="button" class="plus-button" data-action="composer-more" aria-haspopup="menu" title="Attach images, use a template, lead a team, or start after another task">${agentIcons.plus}</button>
+                        <span id="chips-slot" class="composer-chips">${composerChipsHtml(project)}</span>
                     </div>
                     <div class="composer-actions">
-                        <span id="effort-slot">${effortPickerHtml(null)}</span>
+                        <span id="permission-slot">${permissionPickerHtml(null)}</span>
                         <span id="model-slot">${modelPickerHtml(null)}</span>
                         <button class="send-button" type="submit" title="Start agent (Enter)">${agentIcons.send}</button>
                     </div>
@@ -1697,8 +1763,12 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'run-again':
             if (agent) runAgain(agent);
             break;
-        case 'templates':
-            openTemplates(document.querySelector('[data-action="templates"]'));
+        case 'composer-more':
+            openComposerMore(document.querySelector('[data-action="composer-more"]'));
+            break;
+        case 'start-right-away':
+            agentState.afterChoice = null;
+            renderPickers();
             break;
         case 'add-comment':
             if (agent) addDiffComment(agent);
@@ -1727,12 +1797,7 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'toggle-lead':
             agentState.leadChoice = !agentState.leadChoice;
-            {
-                // Templates looks the same, so find Lead by what it does.
-                const lead = document.querySelector('[data-action="toggle-lead"]');
-                lead?.classList.toggle('on', agentState.leadChoice);
-                lead?.setAttribute('aria-pressed', String(agentState.leadChoice));
-            }
+            renderPickers();
             $('#lead-note')?.toggleAttribute('hidden', !agentState.leadChoice);
             break;
         case 'review':
@@ -1807,6 +1872,8 @@ function bindAgentEvents(): void {
         }
         const chip = closest(event, '[data-choose-project]');
         if (chip) {
+            agentState.openMenu = null;
+            agentState.projectQuery = '';
             showNewTask(chip.dataset.chooseProject);
             return;
         }
@@ -1815,26 +1882,17 @@ function bindAgentEvents(): void {
         if (!target || target.disabled) return;
         const agent = selectedAgent();
 
-        if (target.dataset.agentBaseMenu) {
-            toggleMenu('base');
+        if (target.dataset.agentProjectMenu) {
+            agentState.projectQuery = '';
+            toggleMenu('project');
             return;
         }
         if (target.dataset.agentBase !== undefined) {
             agentState.openMenu = null;
+            agentState.projectQuery = '';
             const projectId = newTaskProject()?.id;
             const fallback = projectId ? agentState.branches[projectId]?.default : undefined;
             agentState.baseChoice = target.dataset.agentBase === fallback ? null : target.dataset.agentBase;
-            renderPickers();
-            $<HTMLTextAreaElement>('#new-agent-input')?.focus();
-            return;
-        }
-        if (target.dataset.agentAfterMenu) {
-            toggleMenu('after');
-            return;
-        }
-        if (target.dataset.agentAfter !== undefined) {
-            agentState.openMenu = null;
-            agentState.afterChoice = target.dataset.agentAfter || null;
             renderPickers();
             $<HTMLTextAreaElement>('#new-agent-input')?.focus();
             return;
@@ -1845,10 +1903,6 @@ function bindAgentEvents(): void {
         }
         if (target.dataset.agentPermission !== undefined) {
             pickPermission(target.dataset.agentPermission).catch(() => {});
-            return;
-        }
-        if (target.dataset.agentEffortMenu) {
-            toggleMenu('effort');
             return;
         }
         if (target.dataset.agentEffort !== undefined) {
@@ -1923,6 +1977,12 @@ function bindAgentEvents(): void {
             handleAction('cancel-comment', selectedAgent());
             return;
         }
+        // Enter picks the first match; in the composer's form it would start the agent.
+        if (target.id === 'project-search' && event.key === 'Enter') {
+            event.preventDefault();
+            $<HTMLElement>('#project-menu-list :is([data-choose-project], [data-agent-base])')?.click();
+            return;
+        }
         if (target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
         event.preventDefault();
         if (target.id === 'comment-input') handleAction('add-comment', selectedAgent());
@@ -1947,6 +2007,12 @@ function bindAgentEvents(): void {
     });
 
     main.addEventListener('input', (event) => {
+        if (event.target instanceof HTMLInputElement && event.target.id === 'project-search') {
+            agentState.projectQuery = event.target.value;
+            const list = $('#project-menu-list');
+            if (list) list.innerHTML = projectMenuListHtml(newTaskProject());
+            return;
+        }
         const target = event.target;
         if (!(target instanceof HTMLTextAreaElement) || target.closest('.terminal-panel')) return;
         autosize(target);
@@ -2130,7 +2196,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
     ];
 });
 
-ContextMenu.register('.project-chip[data-choose-project]', (chip) => {
+ContextMenu.register('[data-choose-project]', (chip) => {
     const project = agentState.projects.find((candidate) => candidate.id === chip.dataset.chooseProject);
     if (!project) return [];
     const hasAgents = agentState.agents.some((agent) => agent.project_id === project.id);

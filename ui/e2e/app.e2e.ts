@@ -5,6 +5,7 @@
 import type { ViteDevServer } from 'vite-plus';
 import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import type { Scenario } from './fake-backend.ts';
+import { project } from '../tests/fixtures.ts';
 import { Chrome, type Page, startUi } from './harness.ts';
 
 let server: ViteDevServer;
@@ -69,9 +70,89 @@ for (const size of [
 test('in a wide window the new task’s controls fit on one row', async () => {
     const page = await open({}, { width: 1400, height: 800 });
     const tops = await page.eval<number[]>(
-        `[...document.querySelectorAll('#new-agent-composer .composer-bar :is(.dropdown-button, .picker-button, .send-button)')].map((control) => control.getBoundingClientRect().top)`,
+        `[...document.querySelectorAll('#new-agent-composer .composer-bar :is(.dropdown-button, .plus-button, .composer-chip, .send-button)')].map((control) => control.getBoundingClientRect().top)`,
     );
     expect(Math.max(...tops) - Math.min(...tops), 'all on one row').toBeLessThan(12);
+});
+
+const fiftyProjects = Array.from({ length: 49 }, (_, index) => {
+    const name = `project-${String(index + 1).padStart(2, '0')}`;
+    return project({ id: name, name, path: `/Users/me/code/${name}` });
+});
+
+test('with fifty projects the composer shows one project menu that finds them as you type', async () => {
+    const page = await open({ projects: fiftyProjects }, { width: 1000, height: 700 });
+    expect(await page.eval<number>(`document.querySelectorAll('#agent-main [data-choose-project]').length`), 'no project pills').toBe(0);
+    expect(await page.text('#project-slot')).toContain('shop · main');
+
+    await page.click('[data-agent-project-menu]');
+    await page.waitFor(`document.activeElement?.id === 'project-search'`, 'the search to take the keyboard');
+    const listed = await page.eval<string[]>(`[...document.querySelectorAll('#project-menu-list [data-choose-project]')].map((row) => row.dataset.chooseProject)`);
+    expect(listed).toHaveLength(50);
+    expect(listed[0], 'the project with tasks comes first').toBe('shop');
+    expect(await page.clipped('.project-menu')).toEqual([]);
+
+    await page.type('ject-42');
+    await page.waitFor(`document.querySelectorAll('#project-menu-list [data-choose-project]').length === 1`, 'one project to match');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#project-slot')?.innerText.includes('project-42 · main')`, 'project-42 to be chosen');
+    expect(await page.visible('.project-menu'), 'the menu closes').toBe(false);
+    expect(await page.calls('create_agent'), 'Enter in the search starts nothing').toEqual([]);
+    expect(await page.clipped('#agent-main')).toEqual([]);
+});
+
+test('the project menu also picks the branch to start from', async () => {
+    const page = await open();
+    await page.click('[data-agent-project-menu]');
+    await page.type('dev');
+    await page.waitFor(`!document.querySelector('#project-menu-list [data-choose-project]')`, 'only branches to match');
+    await page.click('[data-agent-base="develop"]');
+    await page.waitFor(`document.querySelector('#project-slot')?.innerText.includes('shop · develop')`, 'develop to be chosen');
+    await page.click('#new-agent-input');
+    await page.type('Fix the cart');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ projectId: 'shop', baseBranch: 'develop' });
+});
+
+test('the + menu turns on Lead and Start after as chips that turn them off again', async () => {
+    const page = await open();
+    await page.click('[data-action="composer-more"]');
+    await page.clickText('.context-item', 'Lead a team');
+    await page.waitFor(`document.querySelector('.composer-chip')?.innerText.includes('Lead')`, 'the Lead chip');
+    expect(await page.visible('#lead-note')).toBe(true);
+    await page.click('[data-action="composer-more"]');
+    expect(
+        await page.eval<string | null>(`[...document.querySelectorAll('.context-item')].find((item) => item.innerText.includes('Lead a team'))?.getAttribute('aria-checked')`),
+    ).toBe('true');
+    await page.press('Escape');
+    await page.click('.composer-chip[data-action="toggle-lead"]');
+    await page.waitFor(`!document.querySelector('.composer-chip')`, 'the chip to go');
+    expect(await page.visible('#lead-note')).toBe(false);
+
+    await page.click('[data-action="composer-more"]');
+    await page.clickText('.context-item', 'Start after another task');
+    await page.clickText('.context-item', 'Add a confirmation page after signing up');
+    await page.waitFor(`document.querySelector('.composer-chip')?.innerText.includes('After Add a confirmation page')`, 'the Start after chip');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    await page.click('#new-agent-input');
+    await page.type('Then add a receipt mail');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to be queued');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ lead: false, after: 'ready' });
+});
+
+test('effort is picked in the model menu and named next to the model', async () => {
+    const page = await open();
+    expect(await page.eval<number>(`document.querySelectorAll('.effort-picker').length`), 'no separate effort picker').toBe(0);
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.clickText('.effort-choice', 'High');
+    await page.waitFor(`document.querySelector('#model-slot')?.innerText.includes('· High')`, 'the label to name the effort');
+    await page.click('#new-agent-input');
+    await page.type('Refactor checkout');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ effort: 'high' });
 });
 
 test('opening the usage card keeps the window’s content', async () => {
@@ -187,11 +268,9 @@ test('Allow all can be picked for a new task and in Settings', async () => {
     await page.click('#new-agent-input');
     await page.type('Clean up the cart');
     await page.press('Enter');
-    await page.waitFor(`window.vixenFake.unhandled.includes('create_agent')`, 'the task to be asked for');
-    // The fake has no answer for create_agent; what the UI asked is what counts.
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the task to be asked for');
     const [created] = await page.calls('create_agent');
     expect(created.permissionMode).toBe('allowAll');
-    await page.eval(`window.vixenFake.unhandled.length = 0; document.querySelectorAll('.toast').forEach((toast) => toast.remove())`);
 
     await page.click('.nav-item[data-view="settings"]');
     await page.click('[data-section="agents"]');

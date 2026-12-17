@@ -24,6 +24,8 @@ export type Scenario = {
     transcripts?: Record<string, Entry[]>;
     usage?: Usage | null;
     preferences?: Partial<Preferences>;
+    /** Projects besides the shop, which the scenario's tasks are in. */
+    projects?: Project[];
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -245,7 +247,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
     const id = typeof args.id === 'string' ? args.id : '';
     switch (command) {
         case 'list_projects':
-            return [shop];
+            return [shop, ...(scenario.projects ?? [])];
         case 'list_agents':
             return state.agents;
         case 'list_templates':
@@ -262,6 +264,16 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return state.usage;
         case 'get_settings':
             return settingsView();
+        case 'create_agent': {
+            const created = agent({
+                id: `new-${state.agents.length}`,
+                project_id: String(args.projectId),
+                title: String(args.prompt),
+                status: args.after ? 'queued' : 'preparing',
+            });
+            state.agents = [...state.agents, created];
+            return created;
+        }
         case 'agent_transcript':
             return state.transcripts[id] ?? [];
         case 'agent_diff':

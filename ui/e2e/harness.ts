@@ -109,7 +109,8 @@ export class Chrome {
 
     close(): void {
         this.process.kill();
-        rmSync(this.profile, { recursive: true, force: true });
+        // Chrome may still be writing its profile as it quits.
+        rmSync(this.profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
 }
 
@@ -193,6 +194,15 @@ export class Page {
         await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
         await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', clickCount: 1 });
         await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', clickCount: 1 });
+    }
+
+    /** Click the first element matching `selector` whose text contains `text`, such as a menu item. */
+    async clickText(selector: string, text: string): Promise<void> {
+        const found = `[...document.querySelectorAll(${JSON.stringify(selector)})].find((element) => element.innerText.includes(${JSON.stringify(text)}))`;
+        await this.waitFor(found, `${selector} saying “${text}”`);
+        await this.eval(`${found}.setAttribute('data-click-target', '')`);
+        await this.click('[data-click-target]');
+        await this.eval(`document.querySelector('[data-click-target]')?.removeAttribute('data-click-target')`);
     }
 
     /** Type text into whatever has the keyboard. */

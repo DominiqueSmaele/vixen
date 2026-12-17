@@ -2,9 +2,10 @@
 // everywhere; each view registers what its elements offer with ContextMenu.register.
 // `as const` keeps it the literal '-' rather than any string inside ContextMenu.
 const SEPARATOR = '-' as const;
+const CHECK = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
 
 /** Something a menu offers. */
-export type MenuItem = { label: string; run: () => unknown; shortcut?: string; danger?: boolean; disabled?: boolean; hidden?: boolean };
+export type MenuItem = { label: string; run: () => unknown; shortcut?: string; danger?: boolean; disabled?: boolean; hidden?: boolean; checked?: boolean };
 
 /** A few words of explanation, wrapped over as many lines as they need. */
 export type MenuNote = { label: string; note: true; hidden?: boolean };
@@ -104,8 +105,8 @@ function open(x: number, y: number, items: MenuEntry[]): void {
                 ? '<div class="context-separator" role="separator"></div>'
                 : 'note' in item
                   ? `<p class="context-note">${escapeHtml(item.label)}</p>`
-                  : `<button class="context-item ${item.danger ? 'danger' : ''}" role="menuitem" data-index="${index}" ${item.disabled ? 'disabled' : ''}>
-                       <span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="context-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}
+                  : `<button class="context-item ${item.danger ? 'danger' : ''}" role="${item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}" ${item.checked === undefined ? '' : `aria-checked="${item.checked}"`} data-index="${index}" ${item.disabled ? 'disabled' : ''}>
+                       <span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="context-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}${item.checked ? `<span class="context-check">${CHECK}</span>` : ''}
                    </button>`,
         )
         .join('');

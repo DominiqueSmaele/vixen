@@ -3589,49 +3589,200 @@ button.panel-row:hover {
     letter-spacing: -0.02em;
 }
 
-.project-chips {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
+/* ---- The new agent's project menu and + menu --------------------------------- */
+
+.project-picker .dropdown-button {
     gap: 6px;
-    max-width: 640px;
-    margin-bottom: 16px;
+    padding-left: 6px;
 }
 
-.project-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    height: 28px;
-    padding: 0 10px 0 6px;
+.composer-bar .dropdown.project-picker {
+    max-width: 280px;
+}
+
+.project-menu {
+    display: flex;
+    flex-direction: column;
+    min-width: 300px;
+    max-height: 380px;
+    overflow: hidden;
+}
+
+.project-search {
+    flex-shrink: 0;
+    height: 30px;
+    margin: 0 0 4px;
+    padding: 0 9px;
     border: 1px solid var(--border);
-    border-radius: 14px;
-    background: transparent;
-    color: var(--muted);
+    border-radius: 7px;
+    outline: none;
+    background: var(--surface);
+    color: var(--text);
     font: inherit;
     font-size: 12.5px;
+}
+
+.project-search:focus {
+    border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+}
+
+.project-menu-list {
+    min-height: 0;
+    overflow-y: auto;
+}
+
+.project-option {
+    justify-content: flex-start;
+    gap: 8px;
+}
+
+.project-option .dropdown-option-label {
+    flex: 1;
+}
+
+.project-option:hover .chip-remove {
+    display: inline-flex;
+}
+
+.project-option .chip-remove:hover {
+    color: #fff;
+}
+
+.dropdown-empty {
+    margin: 0;
+    padding: 10px 8px;
+    color: var(--faint);
+    font-size: 12px;
+    white-space: normal;
+}
+
+.dropdown-option.add-project-option {
+    flex-shrink: 0;
+    justify-content: flex-start;
+    gap: 8px;
+    margin-top: 4px;
+    border-top: 1px solid var(--border);
+    border-radius: 0 0 6px 6px;
+    color: var(--muted);
+}
+
+.plus-button {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 13px;
+    background: transparent;
+    color: var(--muted);
     cursor: default;
 }
 
-.project-chip:hover {
+.plus-button svg {
+    width: 15px;
+    height: 15px;
+}
+
+.plus-button:hover {
+    background: var(--surface-3);
+    color: var(--text);
+}
+
+.composer-chips {
+    gap: 4px;
+}
+
+.composer-chips:empty {
+    display: none;
+}
+
+.composer-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    height: 26px;
+    padding: 0 9px 0 10px;
+    border: 0;
+    border-radius: 13px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: default;
+}
+
+.composer-chip svg {
+    flex-shrink: 0;
+    width: 13px;
+    height: 13px;
+}
+
+.composer-chip svg:last-child {
+    width: 11px;
+    height: 11px;
+    opacity: 0.7;
+}
+
+.composer-chip:hover svg:last-child {
+    opacity: 1;
+}
+
+.composer-chip-label {
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.effort-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 2px 6px 6px;
+}
+
+.effort-choice {
+    height: 24px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: default;
+}
+
+.effort-choice:hover {
     border-color: var(--border-strong);
     color: var(--text);
 }
 
-.project-chip.selected {
+.effort-choice.selected {
     border-color: color-mix(in srgb, var(--accent) 55%, transparent);
     background: var(--accent-soft);
-    color: var(--text);
+    color: var(--accent-text);
+    font-weight: 600;
 }
 
-.project-chip.add {
-    padding-left: 10px;
-    border-style: dashed;
+.context-check {
+    display: inline-flex;
+    margin-left: auto;
+    color: var(--accent-text);
 }
 
-.project-chip svg {
+.context-check svg {
     width: 13px;
     height: 13px;
+}
+
+.context-item:not(:disabled):hover .context-check {
+    color: #fff;
 }
 
 .chip-remove {
@@ -3642,10 +3793,6 @@ button.panel-row:hover {
     border: 0;
     background: none;
     color: var(--faint);
-}
-
-.project-chip:hover .chip-remove {
-    display: inline-flex;
 }
 
 .chip-remove:hover {
@@ -3877,13 +4024,8 @@ button.panel-row:hover {
     max-width: 240px;
 }
 
-.composer-bar .dropdown.base-picker {
-    max-width: 210px;
-}
-
-/* Mode and effort are short: they keep their size, and the branch and model names give way. */
-#permission-slot,
-#effort-slot {
+/* The mode is short: it keeps its size, and the project and model names give way. */
+#permission-slot {
     flex-shrink: 0;
 }
 
@@ -3902,12 +4044,6 @@ button.panel-row:hover {
 
 .composer-bar .dropdown-button svg {
     flex-shrink: 0;
-}
-
-.base-picker .dropdown-menu {
-    min-width: 220px;
-    max-height: 280px;
-    overflow-y: auto;
 }
 
 .model-picker .dropdown-button {
@@ -4175,38 +4311,6 @@ a.panel-row {
 .role-tag.role-lead {
     background: var(--accent-soft);
     color: var(--accent-text);
-}
-
-.pill-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 26px;
-    padding: 0 11px;
-    border: 1px solid transparent;
-    border-radius: 13px;
-    background: transparent;
-    color: var(--muted);
-    font: inherit;
-    font-size: 11.5px;
-    cursor: default;
-}
-
-.pill-toggle svg {
-    width: 14px;
-    height: 14px;
-}
-
-.pill-toggle:hover {
-    background: var(--surface-3);
-    color: var(--text);
-}
-
-.pill-toggle.on {
-    border-color: transparent;
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    font-weight: 600;
 }
 
 .crumb-link {

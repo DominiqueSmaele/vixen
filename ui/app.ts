@@ -217,6 +217,7 @@ function choiceMenuHtml({
     open,
     className = '',
     align = 'right',
+    header = '',
 }: {
     toggle: string;
     option: string;
@@ -227,6 +228,8 @@ function choiceMenuHtml({
     open: boolean;
     className?: string;
     align?: 'left' | 'right';
+    /** Shown above the options, such as other choices that belong with them. */
+    header?: string;
 }): string {
     const chevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>';
     const check = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
@@ -249,7 +252,7 @@ function choiceMenuHtml({
             <button type="button" class="dropdown-button" data-${toggle}="1" aria-haspopup="listbox" aria-expanded="${open}">
                 <span class="dropdown-button-label">${escapeHtml(label)}</span>${chevron}
             </button>
-            ${open ? `<div class="dropdown-menu dropdown-menu-${align}" role="listbox">${menu}</div>` : ''}
+            ${open ? `<div class="dropdown-menu dropdown-menu-${align}" role="listbox">${header}${header && groups.length === 1 ? `<div class="dropdown-group">${escapeHtml(groups[0].label)}</div>` : ''}${menu}</div>` : ''}
         </div>`;
 }
 
