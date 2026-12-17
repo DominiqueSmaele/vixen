@@ -24,6 +24,7 @@ npm run test:app     # builds Vixen.app and opens it as Finder would, empty and 
 npm run watch:claude # runs test:claude once per new Claude Code version; `-- install` checks hourly
 cargo tauri dev      # run the app (starts the Vite dev server too)
 npm run dmg          # build the installer: src-tauri/target/release/bundle/dmg/, signed ad hoc, not notarized
+npm run release      # the DMG people download: needs VIXEN_SENTRY_DSN, so it sends error reports
 ```
 
 Run commands from the repo root. Cargo commands run in `src-tauri/`.

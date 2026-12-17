@@ -1,6 +1,6 @@
 [package]
 name = "vixen"
-version = "0.1.0"
+version = "0.0.1"
 description = "Local mail catcher and service manager"
 edition = "2024"
 publish = false
@@ -32,8 +32,13 @@ sentry = { version = "0.49", default-features = false, features = ["backtrace", 
 sentry = { version = "0.49", default-features = false, features = ["test"] }
 
 [profile.release]
-strip = true
 lto = true
+# Crash reports name functions from the symbols kept in the app. Line numbers come from
+# vixen.dSYM beside the binary, which `scripts/release.sh` uploads to Sentry; the app
+# itself ships without debug info.
+debug = "line-tables-only"
+split-debuginfo = "packed"
+strip = "debuginfo"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
