@@ -121,6 +121,8 @@ test('the + menu turns on Lead and Start after as chips that turn them off again
     await page.clickText('.context-item', 'Lead a team');
     await page.waitFor(`document.querySelector('.composer-chip')?.innerText.includes('Lead')`, 'the Lead chip');
     expect(await page.visible('#lead-note')).toBe(true);
+    const [note, composer] = await Promise.all([page.box('#lead-note'), page.box('#new-agent-composer')]);
+    expect({ x: note.x, width: note.width }, 'the note lines up with the box above it').toEqual({ x: composer.x, width: composer.width });
     await page.click('[data-action="composer-more"]');
     expect(
         await page.eval<string | null>(`[...document.querySelectorAll('.context-item')].find((item) => item.innerText.includes('Lead a team'))?.getAttribute('aria-checked')`),

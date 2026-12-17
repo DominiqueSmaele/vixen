@@ -3812,10 +3812,11 @@ button.panel-row:hover {
     min-height: 66px;
 }
 
+/* As wide as the large composer it explains. */
 .composer-note {
     display: flex;
     gap: 8px;
-    width: min(760px, 100%);
+    width: min(860px, 100%);
     margin-top: 10px;
     padding: 9px 12px;
     border-radius: 9px;
