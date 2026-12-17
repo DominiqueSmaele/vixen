@@ -2,6 +2,7 @@
 //! permission rules and transcript as Claude Code. It reports what happens as the same
 //! events Claude Code's stream gives, so the rest of Vixen treats both alike.
 
+pub mod plan;
 mod prices;
 pub mod rules;
 pub mod sandbox;
@@ -137,7 +138,25 @@ pub enum Input {
         request_id: String,
         message: String,
     },
+    /// Approve the plan the agent handed over with `ExitPlanMode`, as the user left it
+    /// (`input`), and let it go on in permission mode `mode`. Each runtime takes it its own
+    /// way; `agents::plan` picks the mode it is given.
+    ApprovePlan {
+        request_id: String,
+        input: Value,
+        mode: String,
+    },
     Interrupt,
+}
+
+impl Input {
+    /// Whether this is the user's answer to the request `request_id`.
+    fn answers(&self, request_id: &str) -> bool {
+        match self {
+            Self::Permission { request_id: id, .. } | Self::Refuse { request_id: id, .. } | Self::ApprovePlan { request_id: id, .. } => id == request_id,
+            Self::User(_) | Self::Interrupt => false,
+        }
+    }
 }
 
 /// Everything one agent's engine needs.
@@ -534,11 +553,15 @@ impl Engine {
             let text_tools = self.text_tools;
             let native = !text_tools && self.client.searches();
             let mut tools = self.toolbox.tools(native);
-            if self.setup.read_only {
+            // Asked again each step, so an approved plan brings the edits back at once.
+            if self.setup.read_only || self.planning() {
                 tools.retain(|tool| !matches!(tool.name.as_str(), "Write" | "Edit"));
             }
             if !text_tools {
                 tools.push(tools::task_spec());
+            }
+            if self.planning() {
+                tools.push(plan::exit_plan_spec());
             }
             let live = self.live_text(text_tools);
             let sent = if text_tools {
@@ -754,6 +777,15 @@ impl Engine {
         if self.setup.read_only && matches!(call.name.as_str(), "Write" | "Edit") {
             return Some(tools::fail("This agent reviews only: it can't change files. Describe the change in your review instead."));
         }
+        if call.name == plan::EXIT_PLAN {
+            return self.hand_over_plan(call, inbox, queued).await;
+        }
+        // Before the worktree is set up for a change: a planning agent changes nothing, so it needs none.
+        if self.planning()
+            && let Some(refusal) = plan::planning_refusal(&call.name, &call.input, self.setup.set_up.is_some())
+        {
+            return Some(tools::fail(refusal));
+        }
         if let Some(set_up) = self.setup.set_up.clone()
             && tools::needs_worktree(&call.name, &call.input)
         {
@@ -786,18 +818,46 @@ impl Engine {
             None => None,
         };
         if decision.unwrap_or_else(|| tools::decide(&self.setup.permission_mode, &call.name, &call.input)) == Decision::Ask {
-            self.next_request += 1;
-            let request_id = format!("vixen-{}-{}", std::process::id(), self.next_request);
+            let request_id = self.new_request_id();
             (self.emit)(Event::PermissionRequest { request_id: request_id.clone(), tool_name: call.name.clone(), input: call.input.clone() });
-            if !permission(&request_id, inbox, queued).await? {
-                return Some(tools::Outcome {
-                    output: "The user denied this in Vixen. Don't try it another way; ask what they'd like instead.".into(),
-                    is_error: true,
-                    image: None,
-                });
+            match answer(&request_id, inbox, queued).await? {
+                Input::Permission { allow: true, .. } => {}
+                Input::Refuse { message, .. } => return Some(tools::fail(message)),
+                _ => return Some(tools::fail("The user denied this in Vixen. Don't try it another way; ask what they'd like instead.")),
             }
         }
         until_interrupted(tools::run(&call.name, &call.input, &self.toolbox), inbox, queued).await
+    }
+
+    /// Whether the agent is planning: it changes nothing until the user approves its plan.
+    fn planning(&self) -> bool {
+        self.setup.permission_mode == plan::PLAN
+    }
+
+    fn new_request_id(&mut self) -> String {
+        self.next_request += 1;
+        format!("vixen-{}-{}", std::process::id(), self.next_request)
+    }
+
+    /// Hand the user the plan of an `ExitPlanMode` call and wait for their answer. Approved,
+    /// the agent goes on in the mode they picked, from its next call on.
+    async fn hand_over_plan(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<tools::Outcome> {
+        if !self.planning() {
+            return Some(tools::fail(plan::NOT_PLANNING));
+        }
+        if plan::plan_of(&call.input).trim().is_empty() {
+            return Some(tools::fail("plan is required: the whole plan, in Markdown."));
+        }
+        let request_id = self.new_request_id();
+        (self.emit)(Event::PermissionRequest { request_id: request_id.clone(), tool_name: call.name.clone(), input: call.input.clone() });
+        Some(match answer(&request_id, inbox, queued).await? {
+            Input::ApprovePlan { input, mode, .. } => {
+                self.setup.permission_mode = mode;
+                tools::ok(plan::approved(&input))
+            }
+            Input::Refuse { message, .. } => tools::fail(message),
+            _ => tools::fail("The user didn't approve the plan. Ask them what they'd like instead."),
+        })
     }
 
     fn stopped(&self, started: Instant) {
@@ -959,22 +1019,22 @@ async fn until_interrupted<T>(work: impl Future<Output = T>, inbox: &mut Unbound
             out = &mut work => return Some(out),
             input = inbox.recv() => match input {
                 Some(Input::User(text)) => queued.push_back(text),
-                Some(Input::Permission { .. } | Input::Refuse { .. }) => {}
+                Some(Input::Permission { .. } | Input::Refuse { .. } | Input::ApprovePlan { .. }) => {}
                 Some(Input::Interrupt) | None => return None,
             },
         }
     }
 }
 
-/// Wait for the user's answer to one permission request. None if they stop the agent instead.
-async fn permission(request_id: &str, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<bool> {
+/// Wait for the user's answer to one request: the input that answers it. None if they stop
+/// the agent instead.
+async fn answer(request_id: &str, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<Input> {
     loop {
         match inbox.recv().await? {
-            Input::Permission { request_id: id, allow, .. } if id == request_id => return Some(allow),
-            Input::Refuse { request_id: id, .. } if id == request_id => return Some(false),
-            Input::Permission { .. } | Input::Refuse { .. } => {}
-            Input::User(text) => queued.push_back(text),
             Input::Interrupt => return None,
+            Input::User(text) => queued.push_back(text),
+            answer if answer.answers(request_id) => return Some(answer),
+            _ => {}
         }
     }
 }

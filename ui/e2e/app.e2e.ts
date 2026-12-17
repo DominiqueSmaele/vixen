@@ -615,6 +615,92 @@ test('a task waiting on a permission question says so and takes the answer', asy
     await page.waitFor(`document.querySelector('.task-card[data-agent="asking"]')?.innerText.includes('Working')`, 'the card to say it works again');
 });
 
+test('a plan reads as Markdown and is approved in the mode picked, edited, or sent back with what should change', async () => {
+    const planning = agent({
+        id: 'planning',
+        project_id: 'shop',
+        title: 'Add a newsletter signup',
+        branch: 'vixen/add-a-newsletter-signup',
+        base_commit: '',
+        looking: true,
+        status: 'needs_you',
+        pending_permissions: 1,
+        permission_mode: 'plan',
+    });
+    const plan: Entry = {
+        kind: 'permission',
+        request_id: 'p1',
+        tool_name: 'ExitPlanMode',
+        summary: 'Handed you its plan',
+        input: { plan: '## Newsletter\n\n1. Add a **signup form** to the footer.\n2. Store addresses in `subscribers`.' },
+        decision: null,
+    };
+    const page = await open({ agents: [planning], transcripts: { planning: [{ kind: 'user', text: 'Add a newsletter signup.' }, plan] } }, { width: 1000, height: 700 });
+    await openTask(page, 'planning');
+    await page.waitFor(`document.querySelector('[data-plan-approve="p1"]')`, 'the plan');
+    expect(await page.text('.plan-card .plan-text h4'), 'the plan is Markdown').toBe('Newsletter');
+    expect(await page.text('.plan-card .plan-text strong')).toBe('signup form');
+    expect(await page.text('.plan-modes'), 'it never stays in Plan').not.toContain('Plan');
+    expect(await page.text('.plan-modes button.active'), 'the Settings page’s mode comes first').toBe('Auto');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    expect(await page.hardToRead('.plan-card')).toEqual([]);
+    expect(await page.overflowsSideways()).toBe(false);
+    const [card, approve] = [await page.box('.plan-card'), await page.box('[data-plan-approve="p1"]')];
+    expect(approve.x + approve.width, 'Approve sits inside the card').toBeLessThanOrEqual(card.x + card.width);
+
+    // Keep Planning needs a word on what should change; Enter in the box sends it.
+    await page.click('[data-plan-revise="p1"]');
+    expect(await page.calls('revise_plan')).toEqual([]);
+    await page.click('[data-plan-feedback="p1"]');
+    await page.type('Also send a welcome mail.');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('revise_plan').length === 1`, 'the plan to be sent back');
+    expect((await page.calls('revise_plan'))[0]).toEqual({ id: 'planning', requestId: 'p1', feedback: 'Also send a welcome mail.' });
+    expect(await page.calls('send_message'), 'it is no message to the agent').toEqual([]);
+
+    await page.emit('agent-entry', { agent_id: 'planning', index: 1, entry: { ...plan, decision: false, review: { answer: 'revised', feedback: 'Also send a welcome mail.' } } });
+    await page.waitFor(`!document.querySelector('[data-plan-approve="p1"]')`, 'the first plan to be answered');
+    expect(await page.text('.plan-card')).toContain('Sent back');
+    expect(await page.text('.plan-card')).toContain('Also send a welcome mail.');
+
+    // The new plan: pick a mode, edit it, approve.
+    const second: Entry = { ...plan, request_id: 'p2', input: { plan: '1. Add the form.\n2. Send a welcome mail.' } };
+    await page.emit('agent-entry', { agent_id: 'planning', index: 2, entry: second });
+    await page.waitFor(`document.querySelector('[data-plan-approve="p2"]')`, 'the new plan');
+    await page.click('[data-plan-mode="acceptEdits"][data-plan-request="p2"]');
+    await page.waitFor(`document.querySelector('[data-plan-mode="acceptEdits"]')?.classList.contains('active')`, 'the mode to be picked');
+    await page.click('[data-plan-toggle-edit="p2"]');
+    await page.waitFor(`document.activeElement?.matches('[data-plan-edit="p2"]')`, 'the plan to open for editing');
+    await page.press('Enter');
+    await page.type('3. Thank them on the page.');
+    expect(await page.calls('revise_plan'), 'Enter in the plan is a new line').toHaveLength(1);
+    await page.click('[data-plan-approve="p2"]');
+    await page.waitFor(`window.vixenFake.callsOf('approve_plan').length === 1`, 'the approval to be sent');
+    const [approval] = await page.calls('approve_plan');
+    expect(approval).toMatchObject({ id: 'planning', requestId: 'p2', mode: 'acceptEdits' });
+    expect(String(approval.plan)).toContain('3. Thank them on the page.');
+
+    await page.emit('agent-entry', { agent_id: 'planning', index: 2, entry: { ...second, decision: true, review: { answer: 'approved', mode: 'acceptEdits', edited: true } } });
+    await page.emit('agent-changed', { ...planning, status: 'working', pending_permissions: 0, permission_mode: 'acceptEdits' });
+    await page.waitFor(`!document.querySelector('[data-plan-approve="p2"]')`, 'the buttons to go');
+    expect(await page.text('#agent-main')).toContain('Approved as you edited it · Accept edits');
+});
+
+test('shift tab in the message box starts the next task in Plan, and again turns it off', async () => {
+    const page = await open();
+    await page.click('#new-agent-input');
+    await page.press('Tab', { shift: true });
+    await page.waitFor(`document.querySelector('.access-button')?.innerText === 'Plan'`, 'Plan under the box');
+    expect(await page.text('.access-button')).toBe('Plan');
+    await page.press('Tab', { shift: true });
+    await page.waitFor(`document.querySelector('.access-button')?.innerText === 'Auto'`, 'the mode back to Auto');
+    await page.press('Tab', { shift: true });
+    await page.type('Add a newsletter signup');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the task to be asked for');
+    expect((await page.calls('create_agent'))[0].permissionMode).toBe('plan');
+});
+
 test('a lead and each of its workers show their own mode on the bar', async () => {
     const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', branch: 'vixen/build-the-loyalty-programme', base_commit: 'abc123' });
     const worker = (id: string, title: string, permission_mode: string | null) =>

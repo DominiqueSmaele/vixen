@@ -1,0 +1,233 @@
+//! Plan mode: an agent started in it works out a plan and changes nothing. It hands the plan
+//! over with `ExitPlanMode`, which shows as a card in the conversation; the user approves it,
+//! edited or as written, and picks the mode the agent carries it out in, in the same turn, or
+//! keeps it planning with what to change. Each runtime plans its own way and goes on from an
+//! approved plan its own way: `Planner` says which, and `go_on_from_plan` is the one place
+//! where that differs. A new runtime that plans adds itself there.
+
+use super::stream::PlanReview;
+use super::{AgentManager, AgentStatus, Arc, Input, Value, VixenTools, json};
+use crate::engine::plan::{self, EXIT_PLAN, PLAN};
+use crate::engine::tools::{ALLOW_ALL, only_looks};
+
+/// The mode an approved plan is carried out in when the Settings page's own mode is Plan.
+const AFTER_PLAN: &str = "auto";
+
+/// How a running agent plans, and how it goes on once its plan is approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Planner {
+    /// Claude Code on its own tools, in its own plan mode. Approved, it takes the new mode
+    /// over its control protocol.
+    ClaudeCode,
+    /// Claude Code on Vixen's tools. Claude Code stays in its default mode and asks Vixen
+    /// about every call; Vixen decides by the mode its tools carry, which approval changes.
+    ClaudeCodeOnVixenTools,
+    /// Vixen's engine: it refuses changes itself, and takes the new mode with the approval.
+    Engine,
+}
+
+impl Planner {
+    /// How a Claude Code agent plans, if it starts in `mode`.
+    pub(super) fn for_claude_code(mode: &str, on_vixen_tools: bool) -> Option<Self> {
+        (mode == PLAN).then_some(if on_vixen_tools { Self::ClaudeCodeOnVixenTools } else { Self::ClaudeCode })
+    }
+
+    /// How an engine agent plans, if it starts in `mode`.
+    pub(super) fn for_engine(mode: &str) -> Option<Self> {
+        (mode == PLAN).then_some(Self::Engine)
+    }
+}
+
+/// The `--permission-mode` Claude Code starts in: its own plan mode for an agent that plans on
+/// its own tools; default when Vixen answers what it asks; else the agent's own mode.
+pub(super) fn claude_code_mode(mode: &str, on_vixen_tools: bool, answered_by_vixen: bool) -> &str {
+    if on_vixen_tools {
+        "default"
+    } else if mode == PLAN {
+        PLAN
+    } else if answered_by_vixen {
+        "default"
+    } else {
+        mode
+    }
+}
+
+/// The mode an approved plan is carried out in, unless the user picks another: the Settings
+/// page's own, as the agent would have run in without planning.
+pub fn mode_after_plan(settings_mode: &str) -> &str {
+    if settings_mode == PLAN { AFTER_PLAN } else { settings_mode }
+}
+
+impl VixenTools {
+    /// The same tools, for an agent that goes on in another permission mode.
+    fn in_mode(&self, mode: &str) -> Self {
+        Self {
+            toolbox: self.toolbox.moved_to(self.toolbox.root.clone()),
+            permission_mode: mode.to_string(),
+            read_only: self.read_only,
+            model: self.model.clone(),
+            looking: self.looking,
+        }
+    }
+}
+
+impl AgentManager {
+    /// Approve the plan agent `id` handed over as request `request_id`, as the user left it
+    /// (`edited`, or as written), and let it carry the plan out in `mode`, in the same turn.
+    pub fn approve_plan(&self, id: &str, request_id: &str, mode: &str, edited: Option<String>) -> Result<(), String> {
+        if mode == PLAN || !crate::config::PERMISSION_MODES.contains(&mode) {
+            return Err("Pick the mode the agent carries out the plan in. It can't stay in Plan.".into());
+        }
+        if edited.as_deref().is_some_and(|plan| plan.trim().is_empty()) {
+            return Err("Write the plan the agent should follow, or approve it as it is.".into());
+        }
+        let settings_mode = self.options.lock().unwrap().permission_mode.clone();
+        let (index, input) = self
+            .update(id, |saved| {
+                let (_, written) = saved.transcript.pending_plan(request_id)?;
+                let mut input = written.clone();
+                let edited = edited.filter(|plan| plan.trim() != plan::plan_of(written).trim());
+                if let Some(plan) = &edited {
+                    match input.as_object_mut() {
+                        Some(fields) => _ = fields.insert("plan".into(), json!(plan)),
+                        None => input = json!({ "plan": plan }),
+                    }
+                }
+                let answer = PlanReview::Approved { mode: mode.to_string(), edited: edited.is_some() };
+                let index = saved.transcript.review_plan(request_id, answer, input.clone())?;
+                // The Settings page's mode, when that's the one picked; never Plan, which would plan again.
+                saved.agent.permission_mode = (mode != settings_mode).then(|| mode.to_string());
+                if saved.transcript.pending_permissions() == 0 {
+                    saved.agent.status = AgentStatus::Working;
+                }
+                Some((index, input))
+            })?
+            .ok_or("That plan was already answered.")?;
+        self.emit_entry(id, index);
+        self.go_on_from_plan(id, request_id, input, mode);
+        self.emit_agent(id);
+        self.host.attention_changed();
+        Ok(())
+    }
+
+    /// Keep agent `id` planning: it hears what the user wants changed in the plan it handed
+    /// over as request `request_id`, and hands over a new one.
+    pub fn revise_plan(&self, id: &str, request_id: &str, feedback: &str) -> Result<(), String> {
+        let feedback = feedback.trim();
+        if feedback.is_empty() {
+            return Err("Say what should change in the plan.".into());
+        }
+        let index = self
+            .update(id, |saved| {
+                let (_, input) = saved.transcript.pending_plan(request_id)?;
+                let input = input.clone();
+                let index = saved.transcript.review_plan(request_id, PlanReview::Revised { feedback: feedback.to_string() }, input)?;
+                if saved.transcript.pending_permissions() == 0 {
+                    saved.agent.status = AgentStatus::Working;
+                }
+                Some(index)
+            })?
+            .ok_or("That plan was already answered.")?;
+        self.emit_entry(id, index);
+        self.write(id, Input::Refuse { request_id: request_id.to_string(), message: plan::revise(feedback) });
+        self.emit_agent(id);
+        self.host.attention_changed();
+        Ok(())
+    }
+
+    /// Whether `request_id` is a plan agent `id` is waiting on.
+    pub(super) fn is_pending_plan(&self, id: &str, request_id: &str) -> bool {
+        self.with_agent(id, |saved| saved.transcript.pending_plan(request_id).is_some()).unwrap_or(false)
+    }
+
+    /// The mode a plan is carried out in when the user doesn't pick one.
+    pub(super) fn default_mode_after_plan(&self) -> String {
+        mode_after_plan(&self.options.lock().unwrap().permission_mode).to_string()
+    }
+
+    /// Tell the running agent its plan is approved, and let it go on in `mode` without starting
+    /// again: the one step each runtime takes its own way. It starts again before its next
+    /// message, so that one runs with every setting of the new mode.
+    fn go_on_from_plan(&self, id: &str, request_id: &str, input: Value, mode: &str) {
+        let mut running = self.running.lock().unwrap();
+        let Some(process) = running.get_mut(id) else { return };
+        let request_id = request_id.to_string();
+        let Some(planner) = process.planning.take() else {
+            let _ = process.input.send(Input::Permission { request_id, allow: true, input });
+            return;
+        };
+        process.stale = true;
+        let runtime_mode = match planner {
+            Planner::ClaudeCode => {
+                // Vixen answers what Claude Code asks while the agent only looks, and in Allow
+                // all (see `start`): then Claude Code goes on asking it about everything.
+                if process.mode_by_vixen.is_some() || mode == ALLOW_ALL {
+                    process.mode_by_vixen = Some(mode.to_string());
+                    "default"
+                } else {
+                    mode
+                }
+            }
+            Planner::ClaudeCodeOnVixenTools => {
+                if let Some(vixen) = &process.vixen {
+                    process.vixen = Some(Arc::new(vixen.in_mode(mode)));
+                }
+                "default"
+            }
+            Planner::Engine => mode,
+        };
+        let _ = process.input.send(Input::ApprovePlan { request_id, input, mode: runtime_mode.to_string() });
+    }
+
+    /// Answer what a Claude Code agent asks while it plans, or asks about `ExitPlanMode` when
+    /// it doesn't. True if answered; false leaves it to the usual answers, and a plan to the user.
+    pub(super) fn answer_while_planning(&self, id: &str, request_id: &str, tool_name: &str, input: &Value) -> bool {
+        let planning = self.running.lock().unwrap().get(id).is_some_and(|process| process.planning.is_some());
+        let name = tool_name.strip_prefix("mcp__vixen__").unwrap_or(tool_name);
+        let refuse = |message: String| self.write(id, Input::Refuse { request_id: request_id.to_string(), message });
+        if name == EXIT_PLAN {
+            if !planning {
+                refuse(plan::NOT_PLANNING.into());
+            }
+            return !planning;
+        }
+        if !planning {
+            return false;
+        }
+        let looking = self.with_agent(id, |saved| saved.agent.looking).unwrap_or(false);
+        if let Some(refusal) = plan::planning_refusal(name, input, looking) {
+            refuse(refusal);
+            return true;
+        }
+        // What's left of the edits is Claude Code's own plan file; a command that only looks
+        // runs where it is, without setting up a worktree.
+        if plan::is_edit(name) || (name == "Bash" && only_looks(input["command"].as_str().unwrap_or_default())) {
+            self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_code_plans_in_its_own_plan_mode_only_on_its_own_tools() {
+        assert_eq!(claude_code_mode(PLAN, false, false), PLAN);
+        assert_eq!(claude_code_mode(PLAN, false, true), PLAN, "also while it only looks");
+        assert_eq!(claude_code_mode(PLAN, true, false), "default", "on Vixen's tools Vixen refuses its changes");
+        assert_eq!(claude_code_mode("acceptEdits", false, false), "acceptEdits");
+        assert_eq!(claude_code_mode("allowAll", false, true), "default");
+    }
+
+    #[test]
+    fn an_approved_plan_goes_on_in_the_settings_mode_but_never_in_plan() {
+        assert_eq!(mode_after_plan("acceptEdits"), "acceptEdits");
+        assert_eq!(mode_after_plan(PLAN), AFTER_PLAN);
+        assert_eq!(Planner::for_claude_code(PLAN, true), Some(Planner::ClaudeCodeOnVixenTools));
+        assert_eq!(Planner::for_claude_code("auto", false), None);
+        assert_eq!(Planner::for_engine(PLAN), Some(Planner::Engine));
+    }
+}

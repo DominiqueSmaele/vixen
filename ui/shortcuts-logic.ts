@@ -13,6 +13,7 @@ export type Action =
     | 'stop'
     | 'focus-message'
     | 'find-task'
+    | 'plan-mode'
     | 'shortcuts';
 
 /** The parts of a key press a shortcut depends on, as a KeyboardEvent has them. */
@@ -27,6 +28,7 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'previous-task', keys: '⌥⌘↑', label: 'Previous task' },
     { action: 'next-task', keys: '⌥⌘↓', label: 'Next task' },
     { action: 'stop', keys: '⌘.', label: 'Stop the agent' },
+    { action: 'plan-mode', keys: '⇧Tab', label: 'Plan first, or not (in the message box)' },
     { action: 'terminal', keys: '⌘J', label: 'Show or hide the terminal' },
     { action: 'agents', keys: '⌘1', label: 'Tasks' },
     { action: 'mail', keys: '⌘2', label: 'Mail' },
@@ -81,4 +83,9 @@ export function stepTask(ids: string[], selected: string | null | undefined, ste
     const at = selected ? ids.indexOf(selected) : -1;
     if (at < 0) return step === 1 ? ids[0] : (ids.at(-1) ?? null);
     return ids[Math.min(ids.length - 1, Math.max(0, at + step))];
+}
+
+/** Whether a key press in the message box switches Plan on or off: ⇧Tab, as in Claude Code. */
+export function togglesPlan(press: Press): boolean {
+    return press.key === 'Tab' && press.shiftKey && !press.metaKey && !press.altKey && !press.ctrlKey;
 }

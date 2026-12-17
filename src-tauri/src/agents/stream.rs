@@ -242,6 +242,18 @@ pub fn interrupt_request(request_id: &str) -> String {
     json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "interrupt" } }).to_string()
 }
 
+/// Approve the plan Claude Code handed over with `ExitPlanMode`, with the plan as the user left
+/// it: Claude Code leaves plan mode only when the approval carries the plan. It takes `mode`
+/// with the approval, as its own plan dialog sets it.
+pub fn plan_approval(request_id: &str, input: &Value, mode: &str) -> String {
+    control_response(request_id, &json!({ "behavior": "allow", "updatedInput": input, "updatedPermissions": [{ "type": "setMode", "mode": mode, "destination": "session" }] }))
+}
+
+/// Switch Claude Code's permission mode for the rest of the session.
+pub fn permission_mode_request(request_id: &str, mode: &str) -> String {
+    json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "set_permission_mode", "mode": mode } }).to_string()
+}
+
 // ---- Transcript ---------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -272,12 +284,17 @@ pub enum Entry {
         #[ts(optional)]
         image: Option<std::path::PathBuf>,
     },
+    /// A call waiting for the user's say-so; for `ExitPlanMode`, the agent's plan.
     Permission {
         request_id: String,
         tool_name: String,
         summary: String,
         input: Value,
         decision: Option<bool>,
+        /// How the user answered a plan. Its `input` holds the plan as they left it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        review: Option<PlanReview>,
     },
     TurnEnded {
         is_error: bool,
@@ -290,6 +307,21 @@ pub enum Entry {
         text: String,
         is_error: bool,
     },
+}
+
+/// The user's answer to a plan an agent handed over.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum PlanReview {
+    /// The agent went on in `mode`, with the plan as the user left it.
+    Approved {
+        mode: String,
+        /// The user changed the plan before approving it.
+        #[serde(default)]
+        edited: bool,
+    },
+    /// The user kept it planning, and asked for this to change.
+    Revised { feedback: String },
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -357,6 +389,7 @@ impl Transcript {
                 summary: tool_summary(tool_name, input, worktree),
                 input: input.clone(),
                 decision: None,
+                review: None,
             })),
             Event::Notice { text, is_error } => Some(self.push(Entry::Notice { text: text.clone(), is_error: *is_error })),
             Event::TurnEnded { is_error, cost_usd, tokens, duration_ms, .. } => {
@@ -382,6 +415,25 @@ impl Transcript {
             }
             _ => None,
         })
+    }
+
+    /// The plan waiting for an answer as request `request_id`: its index and the call's input.
+    pub fn pending_plan(&self, request_id: &str) -> Option<(usize, &Value)> {
+        self.entries.iter().enumerate().find_map(|(index, entry)| match entry {
+            Entry::Permission { request_id: id, tool_name, input, decision: None, .. } if id == request_id && tool_name == crate::engine::plan::EXIT_PLAN => Some((index, input)),
+            _ => None,
+        })
+    }
+
+    /// Record the user's answer to a plan, with the plan as they left it; returns its index.
+    pub fn review_plan(&mut self, request_id: &str, answer: PlanReview, plan: Value) -> Option<usize> {
+        let (index, _) = self.pending_plan(request_id)?;
+        if let Entry::Permission { decision, review, input, .. } = &mut self.entries[index] {
+            *decision = Some(matches!(answer, PlanReview::Approved { .. }));
+            *review = Some(answer);
+            *input = plan;
+        }
+        Some(index)
     }
 
     pub fn pending_permissions(&self) -> usize {
@@ -423,6 +475,7 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
         "WebSearch" => field("query"),
         "Task" | "Agent" => field("description"),
         "TodoWrite" => "Updated the task list".to_string(),
+        "ExitPlanMode" => "Handed you its plan".to_string(),
         "browser_click" => element(input),
         "browser_type" => {
             let typed = if field("text").is_empty() { format!("Cleared {}", element(input)) } else { format!("“{}” into {}", field("text"), element(input)) };
@@ -452,6 +505,7 @@ fn relative_path(path: &str, worktree: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::plan::plan_of;
 
     const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/w","session_id":"f04eb1eb-fbf2","tools":["Bash"],"model":"claude-haiku-5-5"}"#;
     const TOOL_USE: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"git status --short","description":"Show status"}}]},"parent_tool_use_id":null}"#;
@@ -647,5 +701,54 @@ mod tests {
 
         let interrupt: Value = serde_json::from_str(&interrupt_request("int-1")).unwrap();
         assert_eq!(interrupt["request"]["subtype"], "interrupt");
+    }
+
+    #[test]
+    fn approving_a_plan_gives_claude_code_the_plan_back_and_its_new_mode() {
+        let approval: Value = serde_json::from_str(&plan_approval("req-1", &json!({ "plan": "1. Edited" }), "acceptEdits")).unwrap();
+        assert_eq!(approval["response"]["request_id"], "req-1");
+        assert_eq!(approval["response"]["response"]["behavior"], "allow");
+        assert_eq!(approval["response"]["response"]["updatedInput"]["plan"], "1. Edited", "Claude Code stays in plan mode without it");
+        assert_eq!(approval["response"]["response"]["updatedPermissions"][0], json!({ "type": "setMode", "mode": "acceptEdits", "destination": "session" }));
+        let switch: Value = serde_json::from_str(&permission_mode_request("mode-1", "acceptEdits")).unwrap();
+        assert_eq!(switch["type"], "control_request");
+        assert_eq!(switch["request"], json!({ "subtype": "set_permission_mode", "mode": "acceptEdits" }));
+    }
+
+    const PLAN: &str = r#"{"type":"control_request","request_id":"req-7","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"1. Add shout()"}}}"#;
+
+    #[test]
+    fn a_plan_is_answered_once_and_keeps_the_answer_and_the_plan_as_approved() {
+        let mut transcript = Transcript::default();
+        transcript.apply(&parse_line(PLAN)[0], "/w");
+        assert!(transcript.pending_plan("req-7").is_some());
+        assert_eq!(transcript.pending_permissions(), 1, "it waits for the user like any request");
+
+        let approved = PlanReview::Approved { mode: "acceptEdits".into(), edited: true };
+        assert_eq!(transcript.review_plan("req-7", approved.clone(), json!({ "plan": "1. Add shout() and test it" })), Some(0));
+        assert!(transcript.review_plan("req-7", PlanReview::Revised { feedback: "x".into() }, json!({})).is_none(), "an answer is final");
+        let Entry::Permission { decision, review, input, .. } = &transcript.entries[0] else { panic!() };
+        assert_eq!((*decision, review.as_ref(), plan_of(input)), (Some(true), Some(&approved), "1. Add shout() and test it"));
+
+        let mut ordinary = Transcript::default();
+        ordinary.apply(&parse_line(PERMISSION)[0], "/w");
+        assert!(ordinary.pending_plan("req-1").is_none(), "only a plan is reviewed as one");
+    }
+
+    #[test]
+    fn a_reviewed_plan_survives_a_restart_and_older_permission_cards_still_load() {
+        let mut transcript = Transcript::default();
+        transcript.apply(&parse_line(PLAN)[0], "/w");
+        transcript.review_plan("req-7", PlanReview::Revised { feedback: "Use a table.".into() }, json!({ "plan": "1. Add shout()" }));
+        let saved = serde_json::to_string(&transcript).unwrap();
+        assert!(saved.contains(r#""review":{"answer":"revised","feedback":"Use a table."}"#), "{saved}");
+        let loaded: Transcript = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.entries, transcript.entries);
+
+        // Written by Vixen 0.0.2, before plans.
+        let older = r#"{"entries":[{"kind":"permission","request_id":"req-1","tool_name":"Bash","summary":"ls","input":{"command":"ls"},"decision":true}]}"#;
+        let loaded: Transcript = serde_json::from_str(older).unwrap();
+        assert!(matches!(&loaded.entries[0], Entry::Permission { review: None, decision: Some(true), .. }));
+        assert!(!serde_json::to_string(&loaded).unwrap().contains("review"), "a card that isn't a plan saves as before");
     }
 }

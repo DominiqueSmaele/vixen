@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { SHORTCUTS, actionFor, keysOf, stepTask } from '../shortcuts-logic.ts';
+import { SHORTCUTS, actionFor, keysOf, stepTask, togglesPlan } from '../shortcuts-logic.ts';
 import type { Press } from '../shortcuts-logic.ts';
 
 const press = (key: string, more: Partial<Press> = {}): Press => ({ key, metaKey: true, shiftKey: false, altKey: false, ctrlKey: false, ...more });
@@ -47,4 +47,12 @@ test('stepping goes through the tasks in order and stops at either end', () => {
     expect(stepTask(ids, null, 1), 'none selected starts at the top').toBe('a');
     expect(stepTask(ids, 'gone', -1), 'or the bottom going up').toBe('c');
     expect(stepTask([], 'a', 1)).toBe(null);
+});
+
+test('shift tab in the message box switches plan on or off, and tab alone moves on as usual', () => {
+    expect(togglesPlan(press('Tab', { metaKey: false, shiftKey: true }))).toBe(true);
+    expect(togglesPlan(press('Tab', { metaKey: false }))).toBe(false);
+    expect(togglesPlan(press('Tab', { shiftKey: true }))).toBe(false);
+    expect(actionFor(press('Tab', { metaKey: false, shiftKey: true })), 'it is no app-wide shortcut').toBe(null);
+    expect(keysOf('plan-mode')).toBe('⇧Tab');
 });
