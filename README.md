@@ -1,0 +1,98 @@
+<p align="center">
+  <img src="src-tauri/icons/128x128@2x.png" width="112" height="112" alt="Vixen's icon">
+</p>
+
+<h1 align="center">Vixen</h1>
+
+<p align="center">
+  <strong>Coding agents, a mail catcher and local services, in one Mac app.</strong>
+</p>
+
+<p align="center">
+  Hand a task to an agent and keep working. Each agent gets its own git worktree, database,<br>
+  inbox and app port, so it never trips over you or the other agents.
+</p>
+
+<p align="center">
+  <a href="https://github.com/DominiqueSmaele/vixen/releases"><img src="https://img.shields.io/github/v/release/DominiqueSmaele/vixen?include_prereleases&label=download&color=7c5cff" alt="Download"></a>
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-111?logo=apple&logoColor=white" alt="macOS on Apple Silicon">
+  <img src="https://img.shields.io/badge/status-alpha-f59e0b" alt="Alpha">
+  <img src="https://img.shields.io/badge/built%20with-Tauri%20%2B%20Rust-24c8db" alt="Built with Tauri and Rust">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/task-dark.png">
+    <img src="docs/screenshots/task-light.png" width="880" alt="An agent's finished task in Vixen, with its worktree, app, database, branch and changes beside it">
+  </picture>
+</p>
+
+> [!NOTE]
+> Vixen is in **alpha**. Expect rough edges, and please [open an issue](https://github.com/DominiqueSmaele/vixen/issues) when something breaks or feels wrong.
+
+## What's inside
+
+### 🦊 Agents that work beside you
+
+- **Start a task** from a prompt, a pasted GitHub issue or a Linear ticket, with images if you like.
+- **Pick your agent:** Claude Code, or Vixen's own engine on Anthropic, OpenAI, Google Gemini, Mistral, xAI, DeepSeek, Moonshot, Groq, OpenRouter, Ollama or any compatible API.
+- **Each task gets its own worktree and branch,** set up the first time the agent changes something, so a quick question costs nothing.
+- **Each task gets its own app, too:** a database, a port with a preview, and an inbox for the mail it sends.
+- **Teams:** a lead agent splits work between workers, and a reviewer checks it before it's merged. Vixen warns you when two agents touch the same files, and tasks can wait in a queue to start after another one merges.
+- **Safe by default:** commands run in a sandbox that keeps writes inside the worktree. You set per-project allow and never rules, every turn is a checkpoint you can restore, and each agent has a spending limit.
+- **Review the change** with inline comments that go back to the agent, then commit, merge or open a pull request. Vixen tells the agent about failed checks and review comments on its pull request.
+- **Built in:** a terminal in the agent's worktree (<kbd>⌘</kbd> <kbd>J</kbd>), a headless browser for agents to try their app, and a palette to find any task (<kbd>⌘</kbd> <kbd>K</kbd>).
+
+### ✉️ A mail catcher
+
+<img src="docs/screenshots/mail.png" width="880" alt="A caught mail in Vixen, with HTML, Text, Source, Headers, Links and Mail apps tabs">
+
+Point your app's SMTP at `127.0.0.1:2525` and every mail lands in Vixen instead of a real inbox.
+
+- See the HTML at desktop, tablet and phone widths, or the text, source and headers.
+- Check every link in a mail, and see which parts common mail apps won't show.
+- Get an inbox per project, and send a mail on to a real address when you want to see it there.
+- Read caught mail from your tests at `http://127.0.0.1:2580/api/mails`.
+
+### 🗄️ Local services
+
+<img src="docs/screenshots/services.png" width="880" alt="Vixen's Services view with MySQL running and Redis ready to install">
+
+MySQL, PostgreSQL, Redis, Memcached, Meilisearch, Typesense and MongoDB. Vixen installs them with Homebrew and runs them on 127.0.0.1.
+
+- Start and stop each one, or have it start with Vixen. Run several versions side by side.
+- Copy the `.env` lines for your project and read the logs.
+- Browse databases, open them in TablePlus, Sequel Ace or Postico, and take snapshots you can restore.
+
+Close the window and Vixen keeps running in the menu bar, with your services and agents still going.
+
+## Install
+
+1. Download **`Vixen_0.0.1_aarch64.dmg`** from [Releases](https://github.com/DominiqueSmaele/vixen/releases) and drag Vixen to Applications.
+2. Open it. Vixen isn't notarized by Apple yet, so macOS stops it the first time. Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Vixen.<br>
+   Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Vixen.app`
+3. The setup page shows which agents, projects and tools Vixen found on your Mac.
+
+**You need** a Mac with Apple Silicon and `git`. For agents, use [Claude Code](https://claude.com/claude-code) signed in, or an API key for one of the providers above. For services, you need [Homebrew](https://brew.sh). Pull requests use the [GitHub CLI](https://cli.github.com).
+
+## Privacy
+
+Your code, prompts and keys stay on your Mac. Keys live in the macOS Keychain, and Vixen's servers only listen on 127.0.0.1.
+
+To help fix bugs, Vixen sends **error reports** to its makers through [Sentry](https://sentry.io) when it crashes or its window hits an error. Before a report leaves, Vixen strips your computer's name, your home folder and anything that looks like a key. Turn reports off in **Settings → General → Error reports**.
+
+## Build from source
+
+You need Rust (the version in `rust-toolchain.toml` installs itself), Node and the Tauri CLI.
+
+```sh
+brew install cargo-deny typos-cli cargo-nextest
+cargo install tauri-cli --version "^2"
+npm install
+
+cargo tauri dev    # run Vixen with the UI reloading as you edit
+npm run check      # lint and every test
+npm run dmg        # build the installer
+```
+
+The backend is Rust in `src-tauri/src`; the UI is plain TypeScript in `ui/`, with no framework. Before you change code, read [AGENTS.md](AGENTS.md) for the layout and commands, and [STYLE.md](STYLE.md) for the rules.
