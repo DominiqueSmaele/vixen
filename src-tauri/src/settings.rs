@@ -5,7 +5,8 @@ use crate::config::{self, Preferences};
 use crate::providers::{self, Provider};
 use std::path::{Path, PathBuf};
 
-pub const LOGIN_ITEM_LABEL: &str = "be.vulpo.vixen";
+/// A debug build has its own, so turning it on there doesn't replace the installed app's.
+pub const LOGIN_ITEM_LABEL: &str = if cfg!(debug_assertions) { "be.vulpo.vixen.dev" } else { "be.vulpo.vixen" };
 
 /// The agent launch settings these preferences ask for. `key_of` reads a provider's key.
 pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl Fn(&str) -> Option<String>) -> AgentOptions {
@@ -310,7 +311,7 @@ mod tests {
         set_login_item(&home, executable, true).unwrap();
 
         let plist = std::fs::read_to_string(login_item_path(&home)).unwrap();
-        assert!(plist.contains("<string>be.vulpo.vixen</string>"));
+        assert!(plist.contains("<string>be.vulpo.vixen.dev</string>"), "a debug build's own: {plist}");
         assert!(plist.contains("Vixen &amp; Co.app"), "escaped: {plist}");
         assert!(plist.contains("<key>RunAtLoad</key>"));
 

@@ -30,6 +30,8 @@ npm run release      # the DMG people download, checked to send error reports; u
 
 Run commands from the repo root. Cargo commands run in `src-tauri/`.
 
+Debug builds (`cargo tauri dev`, `npm run test:app`) keep their data in `~/Library/Application Support/be.vulpo.vixen.dev`, apart from the installed Vixen's `be.vulpo.vixen`.
+
 ## Layout
 
 | Path | What's there |

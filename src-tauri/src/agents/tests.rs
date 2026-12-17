@@ -1955,7 +1955,8 @@ async fn real_claude_sets_up_its_worktree_only_once_it_changes_something() {
 /// `VIXEN_TEST_MODEL`, or else a small one: these tests check Vixen, not the model.
 fn real_api_options(mut options: AgentOptions) -> AgentOptions {
     let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
-    let config = crate::config::Config::load(&home.join("Library/Application Support/be.vulpo.vixen/config.json"));
+    // Tests are a debug build: the providers are those of the Vixen built from this repository.
+    let config = crate::config::Config::load(&crate::config::data_folder(&home.join("Library/Application Support/be.vulpo.vixen")).join("config.json"));
     let wanted = std::env::var("VIXEN_TEST_PROVIDER").ok().map(|wanted| wanted.to_lowercase());
     let provider = config
         .providers

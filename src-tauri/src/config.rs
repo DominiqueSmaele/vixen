@@ -5,6 +5,22 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SMTP_PORT: u16 = 2525;
 
+/// What a build adds to the name of its data folder. Debug builds keep their own, so a build
+/// being worked on never reads or changes the data of the Vixen in Applications, nor stops
+/// its agents.
+const BUILD_SUFFIX: &str = if cfg!(debug_assertions) { ".dev" } else { "" };
+
+/// The folder this build keeps its data in, from the one macOS gives the app.
+pub fn data_folder(standard: &Path) -> PathBuf {
+    with_suffix(standard, BUILD_SUFFIX)
+}
+
+fn with_suffix(folder: &Path, suffix: &str) -> PathBuf {
+    let mut name = folder.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    folder.with_file_name(name)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceConfig {
     pub port: u16,
@@ -290,6 +306,14 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_builds_keep_their_data_beside_the_installed_apps() {
+        let standard = Path::new("/Users/me/Library/Application Support/be.vulpo.vixen");
+        assert_eq!(with_suffix(standard, ""), standard, "the installed app keeps the folder macOS gives it");
+        assert_eq!(with_suffix(standard, ".dev"), Path::new("/Users/me/Library/Application Support/be.vulpo.vixen.dev"));
+        assert_eq!(data_folder(standard), Path::new("/Users/me/Library/Application Support/be.vulpo.vixen.dev"), "tests are a debug build");
+    }
 
     #[test]
     fn templates_are_kept_by_name_in_order_and_replaced_when_saved_again() {

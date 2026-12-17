@@ -1140,7 +1140,7 @@ fn main() {
         .setup(|app| {
             let data_dir: PathBuf = match std::env::var_os("VIXEN_DATA_DIR") {
                 Some(dir) => PathBuf::from(dir),
-                None => app.path().app_data_dir()?,
+                None => config::data_folder(&app.path().app_data_dir()?),
             };
             std::fs::create_dir_all(&data_dir)?;
 
