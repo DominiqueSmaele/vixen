@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-111?logo=apple&logoColor=white" alt="macOS on Apple Silicon">
   <img src="https://img.shields.io/badge/status-alpha-f59e0b" alt="Alpha">
   <img src="https://img.shields.io/badge/built%20with-Tauri%20%2B%20Rust-24c8db" alt="Built with Tauri and Rust">
-  <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-PolyForm%20Internal%20Use-6b7280" alt="License: PolyForm Internal Use 1.0.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6b7280" alt="License: MIT"></a>
 </p>
 
 <p align="center">
@@ -100,4 +100,4 @@ The backend is Rust in `src-tauri/src`; the UI is plain TypeScript in `ui/`, wit
 
 ## License
 
-Vixen is source-available under the [PolyForm Internal Use License 1.0.0](LICENSE.md). Use it and change it for your own work, at your company too, but don't distribute Vixen or a changed version of it. Copyright © 2026 Dominique Smaele.
+Vixen is open source under the [MIT License](LICENSE). Copyright © 2026 Dominique Smaele.

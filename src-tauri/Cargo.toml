@@ -2,6 +2,7 @@
 name = "vixen"
 version = "0.0.1"
 description = "Local mail catcher and service manager"
+license = "MIT"
 edition = "2024"
 publish = false
 
