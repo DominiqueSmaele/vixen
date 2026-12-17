@@ -486,6 +486,18 @@ fn answer_permission(manager: State<Arc<AgentManager>>, id: String, request_id: 
     manager.answer_permission(&id, &request_id, allow)
 }
 
+/// Approve an agent's plan, as edited (`plan`) or as written, and let it go on in `mode`.
+#[tauri::command]
+fn approve_plan(manager: State<Arc<AgentManager>>, id: String, request_id: String, mode: String, plan: Option<String>) -> Result<(), String> {
+    manager.approve_plan(&id, &request_id, &mode, plan)
+}
+
+/// Keep an agent planning, telling it what should change in its plan.
+#[tauri::command]
+fn revise_plan(manager: State<Arc<AgentManager>>, id: String, request_id: String, feedback: String) -> Result<(), String> {
+    manager.revise_plan(&id, &request_id, &feedback)
+}
+
 #[tauri::command]
 fn continue_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.continue_agent(&id)
@@ -1262,6 +1274,8 @@ fn main() {
             create_agent,
             send_to_agent,
             answer_permission,
+            approve_plan,
+            revise_plan,
             restore_checkpoint,
             continue_agent,
             raise_budget,

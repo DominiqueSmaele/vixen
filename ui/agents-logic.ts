@@ -735,7 +735,67 @@ function modelMenuProvider(groups: ChoiceGroup[], value: string): string | null 
     return (groups.find((group) => group.options.some((option) => option.value === value)) ?? groups[0])?.provider ?? null;
 }
 
+// ---- Plans ---------------------------------------------------------------------------------
+
+/** The permission mode in which an agent plans first, and the tool it hands its plan over with. */
+const PLAN_MODE = 'plan';
+const PLAN_TOOL = 'ExitPlanMode' as const;
+/** The mode a plan is carried out in when the Settings page's own is Plan; Rust picks the same. */
+const AFTER_PLAN = 'auto';
+
+/** A permission card, which for `ExitPlanMode` is a plan. */
+export type PermissionEntry = Extract<Entry, { kind: 'permission' }>;
+
+/** A mode the user can pick, as the Settings page lists them. */
+export type ModeOption = { value: string; label: string };
+
+/** Whether a conversation entry is a plan an agent handed over. */
+function isPlan(entry: Entry | undefined): entry is PermissionEntry & { tool_name: typeof PLAN_TOOL } {
+    return entry?.kind === 'permission' && entry.tool_name === PLAN_TOOL;
+}
+
+/** A plan's text: as the agent wrote it, or, once approved, as the user left it. */
+function planText(input: JsonValue | undefined): string {
+    if (input == null || typeof input !== 'object' || Array.isArray(input)) return '';
+    return typeof input.plan === 'string' ? input.plan : '';
+}
+
+/**
+ * The modes an approved plan can be carried out in: every mode but Plan. The one offered first
+ * is the Settings page's, the mode the agent would have run in without planning.
+ */
+function modesAfterPlan(modes: ModeOption[], settingsMode: string): { modes: ModeOption[]; picked: string } {
+    const offered = modes.filter((mode) => mode.value !== PLAN_MODE);
+    const wanted = settingsMode === PLAN_MODE ? AFTER_PLAN : settingsMode;
+    return { modes: offered, picked: offered.some((mode) => mode.value === wanted) ? wanted : (offered[0]?.value ?? AFTER_PLAN) };
+}
+
+/** How a plan was answered, for its card; null while it waits for the user. */
+function planOutcome(entry: PermissionEntry, modes: ModeOption[]): { label: string; tone: 'approved' | 'revised' | 'closed'; feedback?: string } | null {
+    const review = entry.review;
+    if (review?.answer === 'approved') {
+        const mode = modes.find((option) => option.value === review.mode)?.label ?? review.mode;
+        return { label: `Approved${review.edited ? ' as you edited it' : ''} · ${mode}`, tone: 'approved' };
+    }
+    if (review?.answer === 'revised') return { label: 'Sent back', tone: 'revised', feedback: review.feedback };
+    if (entry.decision != null) return { label: 'Not answered: the agent stopped', tone: 'closed' };
+    return null;
+}
+
+/** The plan mode toggled: Plan, or back to the mode it would otherwise run in. */
+function togglePlan(current: string, settingsMode: string): string {
+    if (current !== PLAN_MODE) return PLAN_MODE;
+    return settingsMode === PLAN_MODE ? AFTER_PLAN : settingsMode;
+}
+
 export {
+    PLAN_MODE,
+    PLAN_TOOL,
+    isPlan,
+    planText,
+    modesAfterPlan,
+    planOutcome,
+    togglePlan,
     modelMenuModels,
     modelMenuProvider,
     attachable,

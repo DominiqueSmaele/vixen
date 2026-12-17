@@ -36,6 +36,9 @@ type Upload = { media_type: string; data: string; url: string };
 /** The diff line a comment is being written on. */
 type CommentDraft = { agentId: string; path: string; line: number; side: 'old' | 'new'; code: string };
 
+/** The answer to a plan, while it's written: the mode picked (null: the one offered first), what to change, and the plan as edited (null: as written). */
+type PlanDraft = { mode: string | null; feedback: string; edit: string | null };
+
 /** The composer's menus. */
 type Menu = 'model' | 'project';
 
@@ -53,6 +56,7 @@ type AgentState = {
     transcripts: Record<string, Entry[]>;
     diffComments: Record<string, DiffComment[]>;
     commentDraft: CommentDraft | null;
+    planDrafts: Record<string, PlanDraft>;
     attachments: Record<string, Upload[]>;
     imageUrls: Record<string, string>;
     view: 'chat' | 'changes';
@@ -105,6 +109,8 @@ const agentState: AgentState = {
     diffComments: {},
     /** The diff line a comment is being written on: {agentId, path, line, side, code}. */
     commentDraft: null,
+    /** The answers being written on plan cards, by their requests, until sent. */
+    planDrafts: {},
     /** Images pasted or dropped into a composer, by the drafts' keys, until sent. */
     attachments: {},
     /** Attached images in the conversation, as data URLs, by their paths. */
@@ -942,7 +948,7 @@ function newTaskHeadingHtml(project: Project | null): string {
 function permissionChipHtml(agent: AgentView | null): string {
     const value = permissionOf(agent);
     if (!agent) {
-        return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
+        return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu, or press ⇧Tab for Plan.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
     }
     if (value === agentState.defaultPermission) return '';
     return `<button type="button" class="composer-chip mode-chip" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
@@ -1405,6 +1411,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
             return thoughtHtml(entry, index, agent, isLiveThought(entries, index, agent), true);
         }
         case 'permission': {
+            if (Agents.isPlan(entry)) return planCardHtml(entry, agent);
             const decided = entry.decision != null;
             return `
                 <div class="block permission ${decided ? 'decided' : ''}">
@@ -1433,6 +1440,98 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
         default:
             return '';
     }
+}
+
+/** Where a plan's unsent choices are kept: per agent and plan, so a re-render keeps them. */
+function planDraftKey(agentId: string, requestId: string): string {
+    return `${agentId}:${requestId}`;
+}
+
+function planDraft(agentId: string, requestId: string): PlanDraft {
+    const key = planDraftKey(agentId, requestId);
+    agentState.planDrafts[key] ??= { mode: null, feedback: '', edit: null };
+    return agentState.planDrafts[key];
+}
+
+/**
+ * A plan the agent handed over: the plan itself, read as Markdown, and while it waits the
+ * user's two answers. Approve carries it out in the mode picked, never Plan; Keep Planning
+ * sends what should change back to the agent. The plan can be edited before it's approved.
+ */
+function planCardHtml(entry: Agents.PermissionEntry, agent: AgentView): string {
+    const outcome = Agents.planOutcome(entry, Settings.permissionModes);
+    const text = Agents.planText(entry.input);
+    const request = escapeHtml(entry.request_id);
+    const head = `
+        <div class="permission-head">
+            <span class="permission-icon">${agentIcons.template}</span>
+            <span><strong>Plan</strong></span>
+            ${outcome ? `<span class="plan-outcome ${outcome.tone}">${escapeHtml(outcome.label)}</span>` : ''}
+        </div>`;
+    if (outcome) {
+        return `
+            <div class="block permission plan-card decided">
+                ${head}
+                <div class="plan-text markdown">${Agents.renderMarkdown(text || 'The agent handed over an empty plan.')}</div>
+                ${outcome.feedback ? `<blockquote class="plan-feedback-sent">${escapeHtml(outcome.feedback)}</blockquote>` : ''}
+            </div>`;
+    }
+    const draft = planDraft(agent.id, entry.request_id);
+    const choice = Agents.modesAfterPlan(Settings.permissionModes, agentState.defaultPermission);
+    const picked = draft.mode && choice.modes.some((mode) => mode.value === draft.mode) ? draft.mode : choice.picked;
+    const modes = choice.modes
+        .map(
+            (mode) =>
+                `<button type="button" class="${mode.value === picked ? 'active' : ''}" data-plan-mode="${escapeHtml(mode.value)}" data-plan-request="${request}" aria-pressed="${mode.value === picked}">${escapeHtml(mode.label)}</button>`,
+        )
+        .join('');
+    const body =
+        draft.edit === null
+            ? `<div class="plan-text markdown">${Agents.renderMarkdown(text || 'The agent handed over an empty plan.')}</div>`
+            : `<textarea class="input plan-edit" data-plan-edit="${request}" rows="6" aria-label="The plan">${escapeHtml(draft.edit)}</textarea>`;
+    return `
+        <div class="block permission plan-card">
+            ${head}
+            ${body}
+            <div class="plan-answer">
+                <textarea class="input plan-feedback" data-plan-feedback="${request}" rows="1" placeholder="What should change? Enter sends it back." aria-label="What should change in the plan">${escapeHtml(draft.feedback)}</textarea>
+                <div class="plan-actions">
+                    <button type="button" class="button" data-plan-toggle-edit="${request}">${draft.edit === null ? 'Edit Plan' : 'Undo Edits'}</button>
+                    <span class="plan-spacer"></span>
+                    <span class="plan-mode-label">Then</span>
+                    <div class="segmented plan-modes" role="group" aria-label="Mode to carry out the plan in">${modes}</div>
+                    <button type="button" class="button" data-plan-revise="${request}">Keep Planning</button>
+                    <button type="button" class="button button-primary" data-plan-approve="${request}">Approve</button>
+                </div>
+            </div>
+        </div>`;
+}
+
+/** Approve a plan in the mode picked on its card, as the user may have edited it. */
+async function approvePlan(agent: AgentView, requestId: string): Promise<void> {
+    const draft = planDraft(agent.id, requestId);
+    const mode = draft.mode ?? Agents.modesAfterPlan(Settings.permissionModes, agentState.defaultPermission).picked;
+    await call('approve_plan', { id: agent.id, requestId, mode, plan: draft.edit });
+    delete agentState.planDrafts[planDraftKey(agent.id, requestId)];
+}
+
+/** Send a plan back with what should change; an empty note asks for one first. */
+async function revisePlan(agent: AgentView, requestId: string): Promise<void> {
+    const draft = planDraft(agent.id, requestId);
+    if (!draft.feedback.trim()) {
+        $<HTMLTextAreaElement>(`[data-plan-feedback="${CSS.escape(requestId)}"]`)?.focus();
+        return;
+    }
+    await call('revise_plan', { id: agent.id, requestId, feedback: draft.feedback });
+    delete agentState.planDrafts[planDraftKey(agent.id, requestId)];
+}
+
+/** How to find a plan's text box again after a re-render, or null for any other box. */
+function planBoxSelector(box: HTMLTextAreaElement): string | null {
+    const { planEdit, planFeedback } = box.dataset;
+    if (planEdit !== undefined) return `[data-plan-edit="${CSS.escape(planEdit)}"]`;
+    if (planFeedback !== undefined) return `[data-plan-feedback="${CSS.escape(planFeedback)}"]`;
+    return null;
 }
 
 function markdownOf(entry: Extract<Entry, { kind: 'assistant' }>): string {
@@ -1469,6 +1568,10 @@ function renderTranscript(jumpToBottom = false): void {
         // Every block is one element, an empty one hidden, so blocks and elements line up.
         return html.trim() || '<div hidden></div>';
     });
+    // A plan's text box being typed in keeps its focus and caret through the re-render.
+    const typing = document.activeElement instanceof HTMLTextAreaElement && body.contains(document.activeElement) ? document.activeElement : null;
+    const planBox = typing ? planBoxSelector(typing) : null;
+    const caret = typing ? [typing.selectionStart, typing.selectionEnd] : [0, 0];
 
     const list = body.firstElementChild;
     if (!list || list !== shownTranscript.list || !list.classList.contains('transcript')) {
@@ -1485,6 +1588,12 @@ function renderTranscript(jumpToBottom = false): void {
     shownTranscript.blocks = blocks;
     body.scrollTop = stick ? body.scrollHeight : previousScroll;
     loadImages(body);
+    if (planBox) {
+        const again = body.querySelector<HTMLTextAreaElement>(planBox);
+        autosize(again);
+        again?.focus();
+        again?.setSelectionRange(caret[0], caret[1]);
+    }
 }
 
 /** What the selected agent is doing, noting when that step began. */
@@ -2285,6 +2394,29 @@ function bindAgentEvents(): void {
             else agentState.expanded.add(target.dataset.toggle);
             renderTranscript();
         }
+        if (target.dataset.planMode && target.dataset.planRequest && agent) {
+            planDraft(agent.id, target.dataset.planRequest).mode = target.dataset.planMode;
+            renderTranscript();
+            return;
+        }
+        if (target.dataset.planToggleEdit && agent) {
+            const draft = planDraft(agent.id, target.dataset.planToggleEdit);
+            const entry = (agentState.transcripts[agent.id] ?? []).find((item) => Agents.isPlan(item) && item.request_id === target.dataset.planToggleEdit);
+            draft.edit = draft.edit === null ? Agents.planText(entry?.kind === 'permission' ? entry.input : undefined) : null;
+            renderTranscript();
+            const editor = $<HTMLTextAreaElement>(`[data-plan-edit="${CSS.escape(target.dataset.planToggleEdit)}"]`);
+            autosize(editor);
+            editor?.focus();
+            return;
+        }
+        if (target.dataset.planApprove && agent) {
+            approvePlan(agent, target.dataset.planApprove).catch(() => {});
+            return;
+        }
+        if (target.dataset.planRevise && agent) {
+            revisePlan(agent, target.dataset.planRevise).catch(() => {});
+            return;
+        }
         if (target.dataset.permission && agent) {
             void call('answer_permission', { id: agent.id, requestId: target.dataset.permission, allow: target.dataset.allow === 'true' });
         }
@@ -2345,6 +2477,21 @@ function bindAgentEvents(): void {
             $<HTMLElement>('#project-menu-list :is([data-choose-project], [data-agent-base])')?.click();
             return;
         }
+        // ⇧Tab in the message box switches Plan on or off.
+        if ((target.id === 'new-agent-input' || target.id === 'agent-input') && Shortcuts.togglesPlan(event)) {
+            event.preventDefault();
+            const agent = selectedAgent();
+            pickPermission(Agents.togglePlan(permissionOf(agent), agentState.defaultPermission)).catch(() => {});
+            return;
+        }
+        // A plan being edited takes Enter as a new line; Enter in what should change sends it back.
+        if (target.dataset.planEdit !== undefined) return;
+        if (target.dataset.planFeedback !== undefined && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+            event.preventDefault();
+            const agent = selectedAgent();
+            if (agent) revisePlan(agent, target.dataset.planFeedback).catch(() => {});
+            return;
+        }
         if (target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
         event.preventDefault();
         if (target.id === 'comment-input') handleAction('add-comment', selectedAgent());
@@ -2378,6 +2525,16 @@ function bindAgentEvents(): void {
         const target = event.target;
         if (!(target instanceof HTMLTextAreaElement) || target.closest('.terminal-panel')) return;
         autosize(target);
+        // A plan's own boxes keep their text with the plan, not as the message draft.
+        const { planEdit, planFeedback } = target.dataset;
+        if (planEdit !== undefined || planFeedback !== undefined) {
+            const agent = selectedAgent();
+            if (!agent) return;
+            const draft = planDraft(agent.id, planEdit ?? planFeedback ?? '');
+            if (planEdit !== undefined) draft.edit = target.value;
+            else draft.feedback = target.value;
+            return;
+        }
         const key = target.id === 'new-agent-input' ? `new:${closest(event, 'form')?.dataset.project}` : selectedAgent()?.id;
         if (key) agentState.drafts[key] = target.value;
     });

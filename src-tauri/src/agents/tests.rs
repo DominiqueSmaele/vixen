@@ -35,6 +35,19 @@ while IFS= read -r line; do
         *'"allow"'*) answer=allowed ;;
         *) answer=denied ;;
       esac
+      # A plan sent back comes again, revised; an approved one is carried out with a change.
+      if [ -n "$planning" ]; then
+        if [ "$answer" = denied ]; then
+          echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"revise","is_error":true}]},"parent_tool_use_id":null}'
+          echo '{"type":"control_request","request_id":"req-2","request":{"subtype":"can_use_tool","tool_name":"'"$planning"'","input":{"plan":"1. Add shout() with a docstring."}}}'
+          continue
+        fi
+        planning=
+        echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"approved"}]},"parent_tool_use_id":null}'
+        changing=1
+        echo '{"type":"control_request","request_id":"req-3","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"'"$PWD"'/made.txt","content":"made"}}}'
+        continue
+      fi
       # Refused the first time, a change is tried again, the way Claude does when told to.
       if [ "$changing" = 1 ] && [ "$answer" = denied ]; then
         changing=2
@@ -83,6 +96,15 @@ while IFS= read -r line; do
     *please-crash*)
       echo "something broke" >&2
       exit 3
+      ;;
+    *set_permission_mode*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"mode"}}'
+      ;;
+    *please-plan*)
+      # On Vixen's tools, its plan tool is Vixen's.
+      case "$line" in *please-plan-vixen*) planning=mcp__vixen__ExitPlanMode ;; *) planning=ExitPlanMode ;; esac
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"'"$planning"'","input":{"plan":"1. Add shout()."}}]},"parent_tool_use_id":null}'
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"'"$planning"'","input":{"plan":"1. Add shout()."}}}'
       ;;
     *usage-report*)
       echo '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.4,"resetsAt":1797339600,"status":"allowed"}}},"session_id":"sess-1"}'
@@ -1802,7 +1824,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
     let saved = |id: &str, status: AgentStatus| {
         let now = Stamp::now();
         let mut transcript = Transcript::default();
-        transcript.push(Entry::Permission { request_id: "r".into(), tool_name: "Bash".into(), summary: "ls".into(), input: json!({}), decision: None });
+        transcript.push(Entry::Permission { request_id: "r".into(), tool_name: "Bash".into(), summary: "ls".into(), input: json!({}), decision: None, review: None });
         let saved = Saved {
             agent: Agent {
                 changed_files: Vec::new(),
@@ -2734,7 +2756,56 @@ fn claude_code_version(real: &RealAgent) -> String {
     std::process::Command::new(&launch.claude).arg("--version").output().map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string()).unwrap_or_default()
 }
 
+/// Started in plan mode, the agent hands over a plan before it changes anything, and carries
+/// it out in the same turn once approved, in the mode picked.
+async fn plans_first_and_carries_out_the_approved_plan(runtime: Runtime) {
+    let real = RealAgent::new("plan", runtime, AgentOptions::default());
+    let prompt = "Add a function shout(name) to greet.py that returns greet(name) in upper case. Keep the plan to three short lines.";
+    let id = real.manager.create_picked(&real.project.id, prompt, Picks { permission_mode: Some("plan".into()), ..Picks::default() }).unwrap().agent.id;
+
+    // Nothing is answered for it until the plan comes.
+    let mut shown = 0;
+    let (request_id, plan) = 'plan: {
+        for _ in 0..1200 {
+            let entries = real.manager.transcript(&id).unwrap();
+            for entry in entries.iter().skip(shown) {
+                println!("{entry:?}");
+            }
+            shown = entries.len();
+            if let Some(found) = entries.iter().find_map(|entry| match entry {
+                Entry::Permission { request_id, tool_name, input, decision: None, .. } if tool_name == "ExitPlanMode" => {
+                    Some((request_id.clone(), input["plan"].as_str().unwrap_or_default().to_string()))
+                }
+                _ => None,
+            }) {
+                break 'plan found;
+            }
+            assert!(!entries.iter().any(|entry| matches!(entry, Entry::TurnEnded { .. })), "the turn ended without a plan: {entries:#?}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("no plan came in time: {:#?}", real.manager.transcript(&id));
+    };
+    println!("plan: {plan}");
+    assert!(plan.to_lowercase().contains("shout"), "{plan}");
+    let agent = real.manager.agent(&id).unwrap();
+    assert_eq!(agent.status, AgentStatus::NeedsYou);
+    assert!(agent.looking && agent.base_commit.is_empty(), "a plan needs no worktree: {agent:?}");
+    assert!(!std::fs::read_to_string(real.test.repo.join("greet.py")).unwrap().contains("shout"), "nothing changed while it planned");
+    assert!(real.host.notifications.lock().unwrap().iter().any(|(title, _)| title.ends_with("has a plan")));
+
+    real.manager.approve_plan(&id, &request_id, "acceptEdits", None).unwrap();
+    let (entries, agent) = real.turns(&id, 1).await;
+    assert_eq!(agent.status, AgentStatus::Idle, "{entries:#?}");
+    assert_eq!(agent.permission_mode.as_deref(), Some("acceptEdits"));
+    assert!(std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap().contains("def shout"), "it carried out the plan in its worktree");
+    assert!(!std::fs::read_to_string(real.test.repo.join("greet.py")).unwrap().contains("shout"), "the user's checkout stays as it was");
+    assert_eq!(entries.iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count(), 1, "in the same turn");
+    println!("asked the user about: {:?}", real.asked());
+    real.manager.stop_all();
+}
+
 in_claude_code_and_over_the_api! {
+    plans_first_and_carries_out_the_approved_plan => real_claude_plans_first_and_carries_out_the_approved_plan, real_api_plans_first_and_carries_out_the_approved_plan;
     in_allow_all_asks_nothing_but_still_obeys_never_allow => real_claude_in_allow_all_asks_nothing_but_still_obeys_never_allow, real_api_in_allow_all_asks_nothing_but_still_obeys_never_allow;
     names_the_branch_after_the_follow_up_and_learns_its_port_at_once => real_claude_names_the_branch_after_the_follow_up_and_learns_its_port_at_once, real_api_names_the_branch_after_the_follow_up_and_learns_its_port_at_once;
     carries_on_from_a_restored_checkpoint => real_claude_carries_on_from_a_restored_checkpoint, real_api_carries_on_from_a_restored_checkpoint;
@@ -3560,4 +3631,213 @@ async fn a_linear_issue_without_a_key_starts_the_agent_with_the_message_and_says
     fixture.wait_for(&id, AgentStatus::Idle).await;
     let texts = entry_texts(&fixture.manager.transcript(&id).unwrap());
     assert!(texts.contains("add a Linear API key on the Settings page"), "{texts}");
+}
+
+// ---- Plan mode ------------------------------------------------------------------------
+
+/// What the fixture's fake Claude Code was told on its stdin.
+fn told(fixture: &Fixture) -> String {
+    std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap_or_default()
+}
+
+/// The plan agent `id` waits on: its request and the plan.
+fn pending_plan(fixture: &Fixture, id: &str) -> Option<(String, String)> {
+    fixture.manager.transcript(id).unwrap().into_iter().find_map(|entry| match entry {
+        Entry::Permission { request_id, tool_name, input, decision: None, .. } if tool_name == "ExitPlanMode" => {
+            Some((request_id, input["plan"].as_str().unwrap_or_default().to_string()))
+        }
+        _ => None,
+    })
+}
+
+/// How the user answered agent `id`'s plans, in order.
+fn plan_reviews(fixture: &Fixture, id: &str) -> Vec<Option<stream::PlanReview>> {
+    fixture
+        .manager
+        .transcript(id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| if let Entry::Permission { tool_name, review, .. } = entry { (tool_name == "ExitPlanMode").then_some(review) } else { None })
+        .collect()
+}
+
+fn planning() -> Picks {
+    Picks { permission_mode: Some("plan".into()), ..Picks::default() }
+}
+
+#[tokio::test]
+async fn claude_code_plans_first_and_carries_out_the_approved_plan_in_the_mode_picked() {
+    let fixture = Fixture::new("plan-claude");
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-plan the shout function", planning()).unwrap().agent.id;
+
+    let view = fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    assert!(last_start(&fixture.log()).contains("--permission-mode plan"), "{}", fixture.log());
+    assert!(view.agent.looking && view.agent.base_commit.is_empty(), "a plan needs no worktree, even with worktrees made up front: {:?}", view.agent);
+    let (request_id, plan) = pending_plan(&fixture, &id).expect("the plan waits for the user");
+    assert_eq!(plan, "1. Add shout().");
+    fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(title, _)| title.ends_with("has a plan"))).await;
+    assert_eq!(fixture.manager.attention_count(), 1);
+
+    assert!(fixture.manager.approve_plan(&id, &request_id, "plan", None).unwrap_err().contains("can't stay in Plan"));
+    fixture.manager.approve_plan(&id, &request_id, "acceptEdits", None).unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    // The approval carried the plan and the new mode; Vixen answers while it only looks, so
+    // Claude Code keeps asking in its default mode, and Vixen allows edits as Accept edits does.
+    let told = told(&fixture);
+    assert!(told.contains(r#""behavior":"allow","updatedInput":{"plan":"1. Add shout()."}"#) && told.contains(r#""mode":"default""#), "{told}");
+    assert!(told.contains(r#""subtype":"set_permission_mode""#), "{told}");
+    assert_eq!(view.agent.permission_mode.as_deref(), Some("acceptEdits"), "it goes on in the mode picked");
+    assert!(matches!(&plan_reviews(&fixture, &id)[..], [Some(stream::PlanReview::Approved { mode, edited: false })] if mode == "acceptEdits"));
+    // In the same turn it made its change, in the worktree set up only now.
+    assert!(!view.agent.looking && !view.agent.base_commit.is_empty(), "{:?}", view.agent);
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("made.txt")).unwrap().trim(), "made");
+    assert!(fixture.manager.approve_plan(&id, &request_id, "auto", None).unwrap_err().contains("already answered"));
+
+    // Its next message starts it again in its new mode, out of plan mode.
+    fixture.manager.send(&id, "Thanks").unwrap();
+    fixture.wait_until(|| last_start(&fixture.log()).contains("--resume sess-1")).await;
+    assert!(!last_start(&fixture.log()).contains("--permission-mode plan"), "{}", fixture.log());
+}
+
+#[tokio::test]
+async fn keep_planning_tells_claude_code_what_to_change_and_an_edited_plan_is_the_one_it_follows() {
+    let fixture = Fixture::new("plan-revise");
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-plan the shout function", planning()).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    let (first, _) = pending_plan(&fixture, &id).unwrap();
+
+    assert!(fixture.manager.revise_plan(&id, &first, "  ").is_err(), "it needs to know what to change");
+    fixture.manager.revise_plan(&id, &first, "Give it a docstring.").unwrap();
+    fixture.wait_until(|| pending_plan(&fixture, &id).is_some_and(|(request, _)| request != first)).await;
+    let told_now = told(&fixture);
+    assert!(told_now.contains(r#""behavior":"deny""#) && told_now.contains("Give it a docstring.") && told_now.contains("again with ExitPlanMode"), "{told_now}");
+    assert!(matches!(&plan_reviews(&fixture, &id)[0], Some(stream::PlanReview::Revised { feedback }) if feedback == "Give it a docstring."));
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::NeedsYou, "the revised plan waits for the user");
+
+    let (second, plan) = pending_plan(&fixture, &id).unwrap();
+    assert_eq!(plan, "1. Add shout() with a docstring.");
+    fixture.manager.approve_plan(&id, &second, "auto", Some("1. Add shout() with a docstring.\n2. Test it.".into())).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(told(&fixture).contains(r#""updatedInput":{"plan":"1. Add shout() with a docstring.\n2. Test it."}"#), "{}", told(&fixture));
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    let kept =
+        transcript.iter().rev().find_map(|entry| if let Entry::Permission { input, review: Some(review), .. } = entry { Some((input.clone(), review.clone())) } else { None });
+    assert_eq!(kept, Some((json!({ "plan": "1. Add shout() with a docstring.\n2. Test it." }), stream::PlanReview::Approved { mode: "auto".into(), edited: true })));
+    assert_eq!(fixture.agent(&id).agent.permission_mode, None, "Auto is the Settings page's mode, which it follows again");
+}
+
+#[tokio::test]
+async fn while_planning_changes_are_refused_and_no_worktree_is_set_up() {
+    let fixture = Fixture::new("plan-refuses");
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-change a file", planning()).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let refusals = told(&fixture).lines().filter(|line| line.contains(r#""behavior":"deny""#) && line.contains("You're planning")).count();
+    assert_eq!(refusals, 2, "both tries refused: {}", told(&fixture));
+
+    fixture.manager.send(&id, "please-ask to touch a file").unwrap();
+    fixture.wait_until(|| told(&fixture).contains("only commands that look run")).await;
+    fixture.manager.send(&id, "please-list the files").unwrap();
+    fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count() == 3).await;
+    assert!(told(&fixture).lines().last().unwrap_or_default().contains(r#""behavior":"allow""#), "a command that only looks runs: {}", told(&fixture));
+
+    let view = fixture.agent(&id);
+    assert_eq!(view.pending_permissions, 0, "nothing was put to the user");
+    assert!(view.agent.looking && view.agent.base_commit.is_empty(), "{:?}", view.agent);
+    assert_eq!(branches(&fixture), "", "no branch either");
+    assert!(!fixture.test.repo.join("made.txt").exists() && !view.agent.worktree.join("made.txt").exists());
+}
+
+#[tokio::test]
+async fn claude_code_on_vixens_tools_plans_with_vixens_plan_tool_and_goes_on_in_the_mode_picked() {
+    let fixture = Fixture::new("plan-vixen-tools");
+    let (hub, port) = with_hub(&fixture, true).await;
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-plan-vixen the shout function", planning()).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--permission-mode default"), "Vixen refuses its changes, not Claude Code: {start}");
+    assert!(fixture.log().contains("You are planning"), "the prompt says so");
+
+    let token = hub.token_for(&id);
+    assert!(tool_names(port, &token).await.iter().any(|name| name == "ExitPlanMode"));
+    let written = mcp(port, &token, "tools/call", json!({"name": "Write", "arguments": {"file_path": "notes.md", "content": "hi\n"}})).await;
+    assert_eq!(written["result"]["isError"], true, "{written}");
+    assert!(written["result"]["content"][0]["text"].as_str().unwrap().contains("You're planning"), "{written}");
+
+    let (request_id, _) = pending_plan(&fixture, &id).unwrap();
+    fixture.manager.approve_plan(&id, &request_id, "acceptEdits", None).unwrap();
+    assert_eq!(fixture.manager.vixen_tools(&id).unwrap().permission_mode, "acceptEdits", "Vixen decides by the new mode at once");
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(told(&fixture).contains(r#""mode":"default""#), "Claude Code itself keeps asking Vixen: {}", told(&fixture));
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("made.txt")).unwrap().trim(), "made", "Accept edits let it write");
+
+    let approved = mcp(port, &token, "tools/call", json!({"name": "ExitPlanMode", "arguments": {"plan": "1. Add shout()."}})).await;
+    assert!(approved["result"]["content"][0]["text"].as_str().unwrap().contains("approved your plan"), "{approved}");
+}
+
+#[tokio::test]
+async fn an_engine_agent_plans_without_edits_and_carries_out_the_plan_as_the_user_edited_it() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "Write", json!({ "file_path": "made.txt", "content": "hello\n" }))),
+        (200, tool_reply("Here's the plan.", "ExitPlanMode", json!({ "plan": "1. Write made.txt" }))),
+        (200, tool_reply("", "Write", json!({ "file_path": "made.txt", "content": "hello\n" }))),
+        (200, tool_reply("", "Write", json!({ "file_path": "made.txt", "content": "hello\n" }))),
+        (200, text_reply("Done.")),
+    ])
+    .await;
+    let fixture = Fixture::new("plan-engine");
+    fixture.manager.set_options(api.options());
+    let picks = Picks { choice: Some(on_test("gpt-test")), ..planning() };
+    let id = fixture.manager.create_picked(&fixture.project.id, "Make a file", picks).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+
+    let offered =
+        |index: usize| -> Vec<String> { api.request(index)["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_string()).collect() };
+    let first = offered(0);
+    assert!(first.contains(&"ExitPlanMode".to_string()) && !first.contains(&"Write".to_string()) && !first.contains(&"Edit".to_string()), "{first:?}");
+    assert!(api.request(0)["messages"][0]["content"].as_str().unwrap().contains("You are planning"));
+    assert!(api.request(1).to_string().contains("You're planning, so nothing changes yet"), "the write was refused");
+    let view = fixture.agent(&id);
+    assert!(view.agent.looking && view.agent.base_commit.is_empty(), "{:?}", view.agent);
+
+    let (request_id, plan) = pending_plan(&fixture, &id).unwrap();
+    assert_eq!(plan, "1. Write made.txt");
+    fixture.manager.approve_plan(&id, &request_id, "acceptEdits", Some("1. Write made.txt saying hello".into())).unwrap();
+    fixture.wait_until(|| api.count() >= 5).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(api.request(2).to_string().contains("1. Write made.txt saying hello"), "the agent follows the plan as edited");
+    assert!(offered(2).contains(&"Write".to_string()), "edits come back once the plan is approved");
+    assert!(api.request(3).to_string().contains("Vixen has now set up"), "the worktree is set up only now");
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("made.txt")).unwrap(), "hello\n", "Accept edits let it write without asking");
+    assert_eq!(view.agent.permission_mode.as_deref(), Some("acceptEdits"));
+    assert!(matches!(&plan_reviews(&fixture, &id)[..], [Some(stream::PlanReview::Approved { edited: true, .. })]));
+}
+
+#[tokio::test]
+async fn an_engine_agent_kept_planning_hears_what_to_change_and_hands_over_a_new_plan() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "ExitPlanMode", json!({ "plan": "1. Write made.txt" }))),
+        (200, tool_reply("", "ExitPlanMode", json!({ "plan": "1. Write made.txt as a table" }))),
+        (200, text_reply("Done.")),
+    ])
+    .await;
+    let fixture = Fixture::new("plan-engine-revise");
+    fixture.manager.set_options(api.options());
+    let picks = Picks { choice: Some(on_test("gpt-test")), ..planning() };
+    let id = fixture.manager.create_picked(&fixture.project.id, "Make a file", picks).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    let (first, _) = pending_plan(&fixture, &id).unwrap();
+
+    fixture.manager.revise_plan(&id, &first, "Make it a table.").unwrap();
+    fixture.wait_until(|| pending_plan(&fixture, &id).is_some_and(|(request, _)| request != first)).await;
+    assert!(api.request(1).to_string().contains("Make it a table."), "{}", api.request(1));
+
+    // Allowing it as any request is approving it, in the mode it would have run in.
+    let (second, _) = pending_plan(&fixture, &id).unwrap();
+    assert!(fixture.manager.answer_permission(&id, &second, false).is_err(), "sending it back needs a say in what to change");
+    fixture.manager.answer_permission(&id, &second, true).unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.agent.permission_mode, None, "the Settings page's Auto");
+    assert!(api.request(2).to_string().contains("approved your plan"), "{}", api.request(2));
 }

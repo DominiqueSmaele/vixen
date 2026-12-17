@@ -7,6 +7,7 @@ mod checkpoint;
 pub mod diff;
 pub mod environment;
 pub mod git;
+mod plan;
 pub mod pull_request;
 mod queue;
 pub mod setup;
@@ -359,6 +360,8 @@ struct Running {
     /// A Claude Code agent on its own tools that started while only looking: Claude Code asks
     /// about everything, and Vixen answers by the agent's own permission mode, this one.
     mode_by_vixen: Option<String>,
+    /// It plans until the user approves its plan, and goes on from it as its runtime does.
+    planning: Option<plan::Planner>,
 }
 
 pub struct AgentManager {
@@ -877,9 +880,15 @@ impl AgentManager {
     }
 
     /// Whether a new agent starts by only looking: a task on its own, when the user wants
-    /// worktrees only when needed. A lead's work, and its workers', start in worktrees.
+    /// worktrees only when needed or it starts by planning, which changes nothing until the
+    /// plan is approved. A lead's work, and its workers', start in worktrees.
     fn can_wait_for_worktree(&self, id: &str) -> bool {
-        self.options.lock().unwrap().worktree_when_needed && self.with_agent(id, |saved| saved.agent.role == Role::Solo).unwrap_or(false)
+        let (when_needed, settings_mode) = {
+            let options = self.options.lock().unwrap();
+            (options.worktree_when_needed, options.permission_mode.clone())
+        };
+        self.with_agent(id, |saved| saved.agent.role == Role::Solo && (when_needed || saved.agent.permission_mode.as_deref().unwrap_or(&settings_mode) == engine::plan::PLAN))
+            .unwrap_or(false)
     }
 
     /// Name the task when the naming model answers. Its branch takes the name when its
@@ -1022,6 +1031,13 @@ impl AgentManager {
     }
 
     pub fn answer_permission(&self, id: &str, request_id: &str, allow: bool) -> Result<(), String> {
+        // A plan has answers of its own; allowing it approves it as written.
+        if self.is_pending_plan(id, request_id) {
+            if !allow {
+                return Err("Approve the plan, or say what should change in it.".into());
+            }
+            return self.approve_plan(id, request_id, &self.default_mode_after_plan(), None);
+        }
         let ((index, input), back_to_work) = self
             .update(id, |saved| {
                 let decided = saved.transcript.decide(request_id, allow);
@@ -1733,6 +1749,9 @@ impl AgentManager {
         if vixen.is_some() {
             instructions.push_str(VIXEN_TOOLS_PROMPT);
         }
+        if permission_mode == engine::plan::PLAN {
+            instructions.push_str(engine::plan::PLAN_PROMPT);
+        }
 
         if let Some(endpoint) = endpoint {
             let setup = engine::Setup {
@@ -1763,7 +1782,8 @@ impl AgentManager {
         // Vixen hears of its first change, and in Allow all, which Vixen answers itself rather
         // than leave the project's Never allow rules to Claude Code's bypass mode.
         let mode_by_vixen = ((looking || permission_mode == engine::tools::ALLOW_ALL) && vixen.is_none()).then(|| permission_mode.clone());
-        let claude_mode = if vixen.is_some() || mode_by_vixen.is_some() { "default" } else { permission_mode.as_str() };
+        let claude_mode = plan::claude_code_mode(&permission_mode, vixen.is_some(), mode_by_vixen.is_some());
+        let planning = plan::Planner::for_claude_code(&permission_mode, vixen.is_some());
         // Partial messages show the text and thinking as they're written.
         command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]).args([
             "--permission-mode",
@@ -1784,9 +1804,10 @@ impl AgentManager {
             command.args(["--max-budget-usd", &format!("{:.2}", left.max(0.01))]);
         }
         // On its own tools, Claude Code applies the project's rules itself, as well as Vixen
-        // applying them to what it asks about. While the agent is only looking, it asks first.
+        // applying them to what it asks about. While the agent is only looking, it asks first;
+        // so it does while planning, for Vixen to refuse its changes before the rules allow them.
         let rules = if vixen.is_none() { self.rules_for(id).map(|(rules, _)| rules).unwrap_or_default() } else { Rules::default() };
-        let mut allowed_tools = if mode_by_vixen.is_some() { Vec::new() } else { Rules::for_claude_code(&rules.allow) };
+        let mut allowed_tools = if mode_by_vixen.is_some() || planning.is_some() { Vec::new() } else { Rules::for_claude_code(&rules.allow) };
         let mut denied_tools = Rules::for_claude_code(&rules.deny);
         if let Some((config, allowed)) = tools.as_ref().and_then(|tools| tools.claude_code(id, &permission_mode)) {
             if vixen.is_some() {
@@ -1834,6 +1855,11 @@ impl AgentManager {
                     Input::User(message) => stream::user_message(&message),
                     Input::Permission { request_id, allow, input } => stream::permission_response(&request_id, allow, &input),
                     Input::Refuse { request_id, message } => stream::refusal_response(&request_id, &message),
+                    // Also switched over the control protocol, for versions that go back to the
+                    // mode from before planning when a plan is approved.
+                    Input::ApprovePlan { request_id, input, mode } => {
+                        format!("{}\n{}", stream::plan_approval(&request_id, &input, &mode), stream::permission_mode_request(&new_id(), &mode))
+                    }
                     Input::Interrupt => stream::interrupt_request(&new_id()),
                 };
                 if stdin.write_all(format!("{line}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
@@ -1856,7 +1882,7 @@ impl AgentManager {
         });
 
         let token = new_token();
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen, mode_by_vixen });
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen, mode_by_vixen, planning });
 
         let manager = self.clone();
         let id = id.to_string();
@@ -1880,6 +1906,7 @@ impl AgentManager {
 
     /// Run the agent in Vixen's engine, on a provider's API.
     fn start_engine(self: &Arc<Self>, id: &str, setup: engine::Setup) {
+        let mode = setup.permission_mode.clone();
         let (input, inbox) = mpsc::unbounded_channel::<Input>();
         let token = new_token();
         let manager = self.clone();
@@ -1887,7 +1914,8 @@ impl AgentManager {
         let emit: engine::Emit = Arc::new(move |event| manager.handle_event(&agent, event));
         let task = tauri::async_runtime::spawn(engine::run(setup, inbox, emit));
         let abort = Some(task.inner().abort_handle());
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None, mode_by_vixen: None });
+        let planning = plan::Planner::for_engine(&mode);
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None, mode_by_vixen: None, planning });
 
         // Watch the task, so a crash marks the agent failed instead of leaving it "working".
         let manager = self.clone();
@@ -1907,6 +1935,10 @@ impl AgentManager {
             let ruling = self.rules_for(id).and_then(|(rules, worktree)| rules.decide(tool_name, input, &worktree));
             if let Some(Ruling::Deny(rule)) = ruling {
                 self.write(id, Input::Refuse { request_id: request_id.clone(), message: Rules::refusal(&rule) });
+                return;
+            }
+            // Before looking: an agent that plans changes nothing, so it sets up no worktree.
+            if self.answer_while_planning(id, request_id, tool_name, input) {
                 return;
             }
             if self.answer_while_looking(id, request_id, tool_name, input) {
@@ -1936,7 +1968,11 @@ impl AgentManager {
                     Event::PermissionRequest { tool_name, .. } => {
                         saved.agent.status = AgentStatus::NeedsYou;
                         saved.agent.unseen = true;
-                        notification = Some((format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?")));
+                        notification = Some(if tool_name == engine::plan::EXIT_PLAN {
+                            (format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
+                        } else {
+                            (format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
+                        });
                     }
                     Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
                         saved.agent.unreported = saved.agent.reports;

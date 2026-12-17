@@ -596,3 +596,52 @@ test('the model menu lists one provider’s models, or every provider’s that m
 test('a project reads with a capital letter in a sentence, whatever its folder is called', () => {
     expect(['vixen', 'Shop', 'my-app', 'été', ''].map(logic.projectTitle)).toEqual(['Vixen', 'Shop', 'My-app', 'Été', '']);
 });
+
+// ---- Plans ---------------------------------------------------------------------------------
+
+const modes = [
+    { value: 'plan', label: 'Plan' },
+    { value: 'auto', label: 'Auto' },
+    { value: 'acceptEdits', label: 'Accept edits' },
+];
+
+function plan(fields: Partial<logic.PermissionEntry> = {}): logic.PermissionEntry {
+    return { kind: 'permission', request_id: 'plan-1', tool_name: 'ExitPlanMode', summary: '', input: { plan: '1. Add shout()' }, decision: null, ...fields };
+}
+
+test('a plan is a permission card for ExitPlanMode, and its text is the plan', () => {
+    expect(logic.isPlan(plan())).toBe(true);
+    expect(logic.isPlan(permission())).toBe(false);
+    expect(logic.isPlan(undefined)).toBe(false);
+    expect(logic.planText(plan().input)).toBe('1. Add shout()');
+    expect(logic.planText(null)).toBe('');
+    expect(logic.planText({ plan: 3 })).toBe('');
+});
+
+test('an approved plan goes on in the Settings mode by default, and never stays in Plan', () => {
+    const after = logic.modesAfterPlan(modes, 'acceptEdits');
+    expect(after.modes.map((mode) => mode.value)).toStrictEqual(['auto', 'acceptEdits']);
+    expect(after.picked).toBe('acceptEdits');
+    expect(logic.modesAfterPlan(modes, 'plan').picked).toBe('auto');
+});
+
+test('a plan card says how it was answered', () => {
+    expect(logic.planOutcome(plan(), modes)).toBeNull();
+    expect(logic.planOutcome(plan({ decision: true, review: { answer: 'approved', mode: 'acceptEdits', edited: false } }), modes)).toStrictEqual({
+        label: 'Approved · Accept edits',
+        tone: 'approved',
+    });
+    expect(logic.planOutcome(plan({ decision: true, review: { answer: 'approved', mode: 'auto', edited: true } }), modes)?.label).toBe('Approved as you edited it · Auto');
+    expect(logic.planOutcome(plan({ decision: false, review: { answer: 'revised', feedback: 'Use a table.' } }), modes)).toStrictEqual({
+        label: 'Sent back',
+        tone: 'revised',
+        feedback: 'Use a table.',
+    });
+    expect(logic.planOutcome(plan({ decision: false }), modes)?.tone).toBe('closed');
+});
+
+test('toggling plan mode goes into Plan, and back to the mode the agent would otherwise run in', () => {
+    expect(logic.togglePlan('auto', 'auto')).toBe('plan');
+    expect(logic.togglePlan('plan', 'acceptEdits')).toBe('acceptEdits');
+    expect(logic.togglePlan('plan', 'plan')).toBe('auto');
+});

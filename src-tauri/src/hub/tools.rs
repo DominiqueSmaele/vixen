@@ -120,13 +120,13 @@ pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
         || (team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent))
 }
 
-/// Looking runs straight away; changing things asks first in the ask-first mode.
+/// Looking runs straight away; changing things asks first in the ask-first mode, and while planning.
 pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
     let read_only = DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || team::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || browser::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")));
-    if read_only || mode != "default" { Decision::Allow } else { Decision::Ask }
+    if read_only || !matches!(mode, "default" | crate::engine::plan::PLAN) { Decision::Allow } else { Decision::Ask }
 }
 
 /// For the agent's system prompt.
