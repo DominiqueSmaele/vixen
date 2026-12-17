@@ -167,6 +167,7 @@ impl Gemini {
     fn give_up(&mut self, text: String) -> Vec<Event> {
         self.prompting = None;
         self.waiting.clear();
+        self.approvals.clear();
         vec![Event::Notice { text, is_error: true }, Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: Tokens::default(), duration_ms: 0, summary: String::new() }]
     }
 
@@ -241,6 +242,8 @@ impl Gemini {
             events.insert(0, Event::Init { session_id: session, model: Some(model.to_string()) });
         }
         let duration = self.prompting.take().map(|start| u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)).unwrap_or(0);
+        // What the prompt asked can't be answered once it ended.
+        self.approvals.clear();
         events.push(Event::TurnEnded {
             is_error: stop != "end_turn",
             cost_usd: 0.0,
@@ -669,6 +672,15 @@ mod tests {
         assert_eq!(sent[1], json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "s1" } }));
         let ended = gemini.read(&line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#));
         assert!(matches!(ended.events.last(), Some(Event::TurnEnded { is_error: true, .. })));
+    }
+
+    #[test]
+    fn what_a_prompt_asked_goes_unanswered_once_it_ended() {
+        let mut gemini = ready(setup());
+        gemini.input(Input::User("Go".to_string().into()));
+        assert_eq!(gemini.read(&line(SHELL_ASKS)).events.len(), 1);
+        gemini.read(&line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#));
+        assert!(gemini.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) }).is_empty(), "Gemini no longer waits for it");
     }
 
     #[test]

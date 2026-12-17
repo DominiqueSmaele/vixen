@@ -665,6 +665,42 @@ async fn real_gemini_asks_before_editing_in_ask_first() {
     real.manager.stop_all();
 }
 
+/// An agent in `program` that asks before a command, and is stopped while the card waits:
+/// the card can't be answered any more, and the agent is Idle, not waiting on the user.
+async fn stopping_while_it_asks_in(program: &str, choice: ModelChoice) {
+    let fixture = Fixture::new(&format!("{program}-stop-asking"));
+    install(&fixture, program, if program == "codex" { FAKE_CODEX } else { FAKE_GEMINI });
+    fixture.manager.set_options(AgentOptions { permission_mode: "default".into(), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "please-ask to make x", Some(choice), None).unwrap().agent.id;
+    assert_eq!(fixture.wait_for(&id, AgentStatus::NeedsYou).await.pending_permissions, 1);
+
+    let before = fixture.host.events.lock().unwrap().len();
+    fixture.manager.stop(&id).unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0, "{:?}", fixture.manager.transcript(&id));
+    assert!(view.running, "only the turn stopped");
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(transcript.iter().any(|entry| matches!(entry, Entry::Permission { decision: Some(false), .. })), "{transcript:?}");
+    let told = fixture.host.events.lock().unwrap()[before..].to_vec();
+    assert!(
+        told.iter().any(|(event, payload)| event == "agent-entry" && payload["entry"]["kind"] == "permission" && payload["entry"]["decision"] == false),
+        "the screen hears the card expired"
+    );
+    assert!(told.iter().any(|(event, payload)| event == "agent-changed" && payload["status"] == "idle" && payload["pending_permissions"] == 0), "and that the agent is idle");
+    assert_eq!(fixture.manager.answer_permission(&id, "0", true).unwrap_err(), "That request was already answered.");
+    assert!(!view.agent.worktree.join("x").exists());
+}
+
+#[tokio::test]
+async fn stopping_a_codex_agent_while_it_asks_expires_the_card_and_leaves_it_idle() {
+    stopping_while_it_asks_in("codex", codex("")).await;
+}
+
+#[tokio::test]
+async fn stopping_a_gemini_agent_while_it_asks_expires_the_card_and_leaves_it_idle() {
+    stopping_while_it_asks_in("gemini", gemini("")).await;
+}
+
 /// The plan agent `id` handed over and waits on: its request id and plan.
 fn pending_plan(fixture: &Fixture, id: &str) -> (String, String) {
     fixture

@@ -200,10 +200,14 @@ impl AgentManager {
 impl AgentManager {
     /// Take what happened in a coding CLI. A plan handed over on the hub no longer reaches the
     /// agent once its turn has ended or the call has, as when the CLI stops waiting on it:
-    /// the user's answer then goes as a new message.
+    /// the user's answer then goes as a new message. What else the turn asked can't be answered
+    /// once it ended, stopped or not, so the agent ends Idle rather than waiting on the user.
     fn take_cli_event(&self, id: &str, event: Event) {
         let ends_plan_call = match &event {
-            Event::TurnEnded { .. } => true,
+            Event::TurnEnded { .. } => {
+                self.expire_turns_permissions(id);
+                true
+            }
             Event::ToolResult { tool_use_id, .. } => self.is_plan_call(id, tool_use_id),
             _ => false,
         };
@@ -211,6 +215,13 @@ impl AgentManager {
             self.forget_plans(id);
         }
         self.handle_event(id, event);
+    }
+
+    /// Expire the permission cards agent `id`'s turn left unanswered, and show them so.
+    fn expire_turns_permissions(&self, id: &str) {
+        for index in self.update(id, |saved| saved.transcript.expire_permissions_but_plans()).unwrap_or_default() {
+            self.emit_entry(id, index);
+        }
     }
 
     /// Whether the agent's tool call `tool_use_id` is its `ExitPlanMode` on the hub.

@@ -568,6 +568,23 @@ impl Transcript {
         self.entries.iter().filter(|entry| matches!(entry, Entry::Permission { decision: None, .. })).count()
     }
 
+    /// Expire the permission cards a coding CLI's turn left unanswered, once it ended or was
+    /// stopped: the CLI no longer waits for them. Plans stay, since their answer reaches the
+    /// agent as a new message. Returns the expired cards' indices.
+    pub fn expire_permissions_but_plans(&mut self) -> Vec<usize> {
+        let mut expired = Vec::new();
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if let Entry::Permission { decision, tool_name, .. } = entry
+                && decision.is_none()
+                && tool_name != crate::engine::plan::EXIT_PLAN
+            {
+                *decision = Some(false);
+                expired.push(index);
+            }
+        }
+        expired
+    }
+
     /// Permission cards can't be answered once the process that asked is gone.
     pub fn expire_permissions(&mut self) {
         for entry in &mut self.entries {

@@ -197,6 +197,7 @@ impl Codex {
     fn give_up(&mut self, text: String) -> Vec<Event> {
         self.turn = Turn::Free;
         self.waiting.clear();
+        self.approvals.clear();
         vec![
             Event::Notice { text, is_error: true },
             Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: std::mem::take(&mut self.turn_tokens), duration_ms: 0, summary: String::new() },
@@ -403,6 +404,8 @@ impl Codex {
         });
         self.turn = Turn::Free;
         self.told_error = false;
+        // Codex drops what the turn asked once it ends, as when it's interrupted.
+        self.approvals.clear();
         // Messages sent during the turn start the next one.
         Reply { send: self.start_turn(), events }
     }
@@ -776,6 +779,16 @@ mod tests {
         assert_eq!(reply.send[0]["params"], json!({ "threadId": "t1", "turnId": "u7" }));
         let ended = codex.read(&line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u7","items":[],"status":"interrupted","error":null,"durationMs":5}}}"#));
         assert!(matches!(ended.events.last(), Some(Event::TurnEnded { is_error: true, .. })));
+    }
+
+    #[test]
+    fn what_a_turn_asked_goes_unanswered_once_it_ended() {
+        let mut codex = ready(setup());
+        codex.input(Input::User("Go".to_string().into()));
+        codex.read(&line(COMMAND_STARTED));
+        assert_eq!(codex.read(&line(COMMAND_APPROVAL)).events.len(), 1);
+        codex.read(&line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","items":[],"status":"interrupted","error":null,"durationMs":5}}}"#));
+        assert!(codex.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) }).is_empty(), "Codex no longer waits for it");
     }
 
     #[test]
