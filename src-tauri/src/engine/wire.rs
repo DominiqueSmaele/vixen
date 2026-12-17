@@ -401,6 +401,40 @@ fn google_reply(body: &Value) -> Reply {
     Reply { raw, text: join(texts), calls, stop, usage: tokens, cost: None, model: body["modelVersion"].as_str().map(str::to_string) }
 }
 
+/// What the model thought before it answered, from a reply's `raw` message in `api`'s format.
+/// Empty when it thought but the provider kept the thought hidden; None when it didn't think.
+pub fn thinking(api: Api, raw: &Value) -> Option<String> {
+    let thoughts: Vec<String> = match api {
+        Api::Anthropic => raw
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| match block["type"].as_str() {
+                Some("thinking") => Some(block["thinking"].as_str().unwrap_or_default().to_string()),
+                Some("redacted_thinking") => Some(String::new()),
+                _ => None,
+            })
+            .collect(),
+        Api::Google => raw["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["thought"].as_bool().unwrap_or(false))
+            .map(|part| part["text"].as_str().unwrap_or_default().to_string())
+            .collect(),
+        Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => match raw["reasoning_content"].as_str().filter(|text| !text.trim().is_empty()) {
+            Some(text) => vec![text.to_string()],
+            None => raw["reasoning_details"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|detail| detail["text"].as_str().or_else(|| detail["summary"].as_str()).unwrap_or_default().to_string())
+                .collect(),
+        },
+    };
+    (!thoughts.is_empty()).then(|| join(thoughts))
+}
+
 fn join(texts: Vec<String>) -> String {
     texts.into_iter().map(|text| text.trim().to_string()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
@@ -502,6 +536,18 @@ mod tests {
         assert!(parts[0].get("functionResponse").is_some() || parts[0].get("function_response").is_some(), "{parts:?}");
         assert_eq!(parts[1]["inline_data"]["data"], "anBnIQ==");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn finds_what_the_model_thought_or_that_it_kept_it_hidden() {
+        let signed = json!([{"type": "thinking", "thinking": "", "signature": "sig"}, {"type": "text", "text": "Hi"}]);
+        assert_eq!(thinking(Api::Anthropic, &signed).as_deref(), Some(""), "a hidden thought still counts");
+        assert_eq!(thinking(Api::Anthropic, &json!([{"type": "redacted_thinking", "data": "x"}])).as_deref(), Some(""));
+        assert_eq!(thinking(Api::Anthropic, &json!([{"type": "text", "text": "Hi"}])), None);
+        assert_eq!(thinking(Api::OpenAi, &json!({"role": "assistant", "content": "Hi", "reasoning_content": ""})), None, "an empty field isn't a thought");
+        assert_eq!(thinking(Api::OpenAi, &json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": "x"}]})).as_deref(), Some(""));
+        assert_eq!(thinking(Api::OpenAi, &json!({"reasoning_details": [{"type": "reasoning.summary", "summary": "Plan"}]})).as_deref(), Some("Plan"));
+        assert_eq!(thinking(Api::Google, &json!({"role": "model", "parts": [{"text": "Hi"}]})), None);
     }
 
     #[test]

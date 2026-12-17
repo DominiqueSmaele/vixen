@@ -18,7 +18,14 @@ const FOLDERS: &[&str] = &["vendor", "node_modules", "public/build"];
 
 /// A setup script in the repository itself, run in every new worktree.
 pub const REPO_SCRIPT: &str = ".vixen/setup.sh";
-const SCRIPT_TIMEOUT: Duration = Duration::from_mins(15);
+/// A teardown script in the repository itself, run in a worktree before it goes away.
+pub const REPO_TEARDOWN: &str = ".vixen/teardown.sh";
+/// How long a setup script may run.
+pub const SCRIPT_TIMEOUT: Duration = Duration::from_mins(15);
+/// How long a teardown script may run: the worktree waits for it before it goes away.
+pub const TEARDOWN_TIMEOUT: Duration = Duration::from_mins(2);
+/// The longest script a project's settings keep.
+const MAX_SCRIPT_LENGTH: usize = 20_000;
 const MAX_SCRIPT_OUTPUT: usize = 20_000;
 
 /// How a project's worktrees are set up and its app run. Kept per project in Vixen.
@@ -31,6 +38,9 @@ pub struct ProjectSettings {
     pub copy_folders: Vec<String>,
     /// Shell commands run in each new worktree, after copying and before the agent starts.
     pub setup_script: String,
+    /// Shell commands run in a worktree before it goes away: when its task is archived,
+    /// discarded or merged. Stops what setup started, such as containers.
+    pub teardown_script: String,
     /// Give each agent's app a database of its own.
     pub own_database: bool,
     /// How to run the app for a preview; empty guesses from the project's files.
@@ -45,6 +55,7 @@ impl Default for ProjectSettings {
             copy_files: FILES.iter().map(std::string::ToString::to_string).collect(),
             copy_folders: FOLDERS.iter().map(std::string::ToString::to_string).collect(),
             setup_script: String::new(),
+            teardown_script: String::new(),
             own_database: true,
             dev_command: String::new(),
             rules: Rules::default(),
@@ -60,7 +71,7 @@ impl ProjectSettings {
                 return Err(format!("“{path}” must be a path inside the project."));
             }
         }
-        if self.setup_script.len() > 20_000 || self.dev_command.len() > 5_000 {
+        if self.setup_script.len() > MAX_SCRIPT_LENGTH || self.teardown_script.len() > MAX_SCRIPT_LENGTH || self.dev_command.len() > 5_000 {
             return Err("That script is too long.".into());
         }
         self.rules.validate()
@@ -135,8 +146,9 @@ pub fn put_back(aside: &Path, folder: &Path) {
     let _ = std::fs::remove_dir_all(aside);
 }
 
-/// Run one setup script with bash in the worktree, with the agent's environment variables.
-pub async fn run_script(script: &str, worktree: &Path, env: &[(String, String)]) -> ScriptRun {
+/// Run one setup or teardown script with bash in the worktree, with the agent's environment
+/// variables, for at most `timeout`.
+pub async fn run_script(script: &str, worktree: &Path, env: &[(String, String)], timeout: Duration) -> ScriptRun {
     let child = tokio::process::Command::new("/bin/bash")
         .args(["-c", script])
         .current_dir(worktree)
@@ -153,7 +165,7 @@ pub async fn run_script(script: &str, worktree: &Path, env: &[(String, String)])
         Err(error) => return ScriptRun { ok: false, output: format!("Couldn't start bash: {error}") },
     };
     let pid = child.id();
-    match tokio::time::timeout(SCRIPT_TIMEOUT, child.wait_with_output()).await {
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => {
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -172,7 +184,7 @@ pub async fn run_script(script: &str, worktree: &Path, env: &[(String, String)])
             if let Some(pid) = pid {
                 crate::process::signal_group(pid, libc::SIGKILL);
             }
-            ScriptRun { ok: false, output: format!("The setup script was stopped after {} minutes.", SCRIPT_TIMEOUT.as_secs() / 60) }
+            ScriptRun { ok: false, output: format!("The script was stopped after {} minutes.", timeout.as_secs() / 60) }
         }
     }
 }
@@ -230,6 +242,23 @@ mod tests {
         let settings: ProjectSettings = serde_json::from_str(saved).unwrap();
         assert_eq!(settings.rules, Rules::default());
         assert!(!settings.own_database);
+        assert_eq!(settings.teardown_script, "", "and without a teardown script");
+    }
+
+    #[tokio::test]
+    async fn a_script_that_runs_too_long_is_stopped_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("vixen-setup-timeout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let run = run_script("sleep 30", &dir, &env, Duration::from_millis(200)).await;
+        assert!(!run.ok && run.output.starts_with("The script was stopped after"), "{}", run.output);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_teardown_script_too_long_to_keep_is_refused() {
+        let settings = ProjectSettings { teardown_script: "x".repeat(MAX_SCRIPT_LENGTH + 1), ..ProjectSettings::default() };
+        assert_eq!(settings.validate().unwrap_err(), "That script is too long.");
     }
 
     #[test]
@@ -299,10 +328,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vixen-setup-script-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string()), ("PORT".to_string(), "8123".to_string())];
-        let run = run_script("echo on $PORT && touch ready", &dir, &env).await;
+        let run = run_script("echo on $PORT && touch ready", &dir, &env, SCRIPT_TIMEOUT).await;
         assert_eq!(run, ScriptRun { ok: true, output: "on 8123".into() });
         assert!(dir.join("ready").exists());
-        let failed = run_script("echo nope >&2; exit 4", &dir, &env).await;
+        let failed = run_script("echo nope >&2; exit 4", &dir, &env, SCRIPT_TIMEOUT).await;
         assert!(!failed.ok && failed.output.contains("nope") && failed.output.contains("Exit code 4"), "{}", failed.output);
         let _ = std::fs::remove_dir_all(dir);
     }

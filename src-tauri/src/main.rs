@@ -4,6 +4,7 @@ mod clock;
 mod config;
 mod engine;
 mod hub;
+mod instance;
 mod mail;
 mod mail_check;
 mod mail_relay;
@@ -16,6 +17,7 @@ mod services;
 mod settings;
 mod setup;
 mod smtp;
+mod updates;
 
 use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
 use config::{Config, Preferences};
@@ -414,12 +416,14 @@ struct ProjectSettingsView {
     settings: agents::setup::ProjectSettings,
     /// The repository has its own `.vixen/setup.sh`, which runs after the project's script.
     repo_script: bool,
+    /// The repository has its own `.vixen/teardown.sh`, which runs after the project's teardown.
+    repo_teardown: bool,
 }
 
 #[tauri::command]
 fn project_settings(manager: State<Arc<AgentManager>>, project_id: String) -> Result<ProjectSettingsView, String> {
     let project = manager.projects().into_iter().find(|project| project.id == project_id).ok_or("That project no longer exists.")?;
-    Ok(ProjectSettingsView { settings: project.settings, repo_script: manager.has_repo_script(&project_id)? })
+    Ok(ProjectSettingsView { settings: project.settings, repo_script: manager.has_repo_script(&project_id)?, repo_teardown: manager.has_repo_teardown(&project_id)? })
 }
 
 #[tauri::command]
@@ -485,6 +489,18 @@ fn answer_permission(manager: State<Arc<AgentManager>>, id: String, request_id: 
     manager.answer_permission(&id, &request_id, allow)
 }
 
+/// Approve an agent's plan, as edited (`plan`) or as written, and let it go on in `mode`.
+#[tauri::command]
+fn approve_plan(manager: State<Arc<AgentManager>>, id: String, request_id: String, mode: String, plan: Option<String>) -> Result<(), String> {
+    manager.approve_plan(&id, &request_id, &mode, plan)
+}
+
+/// Keep an agent planning, telling it what should change in its plan.
+#[tauri::command]
+fn revise_plan(manager: State<Arc<AgentManager>>, id: String, request_id: String, feedback: String) -> Result<(), String> {
+    manager.revise_plan(&id, &request_id, &feedback)
+}
+
 #[tauri::command]
 fn continue_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.continue_agent(&id)
@@ -519,6 +535,12 @@ fn raise_budget(manager: State<Arc<AgentManager>>, id: String, more: f64) -> Res
 #[tauri::command]
 fn restore_checkpoint(manager: State<Arc<AgentManager>>, id: String, entry: usize) -> Result<(), String> {
     manager.restore_checkpoint(&id, entry)
+}
+
+/// Start a new task from this one: as it is now, or from before the user message at `entry`.
+#[tauri::command]
+fn fork_agent(manager: State<Arc<AgentManager>>, id: String, entry: Option<usize>) -> Result<AgentView, String> {
+    manager.fork(&id, entry)
 }
 
 #[tauri::command]
@@ -567,8 +589,24 @@ async fn open_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, me
 }
 
 #[tauri::command]
-async fn discard_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
+async fn discard_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Option<String>, String> {
     manager.discard(&id).await
+}
+
+/// Archived tasks, for the archive list.
+#[tauri::command]
+fn list_archived(manager: State<Arc<AgentManager>>) -> Vec<agents::ArchivedTask> {
+    manager.archived()
+}
+
+#[tauri::command]
+async fn archive_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Option<String>, String> {
+    manager.archive(&id).await
+}
+
+#[tauri::command]
+fn restore_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<AgentView, String> {
+    manager.restore(&id)
 }
 
 /// Open the agent's worktree in the chosen editor, terminal or Finder.
@@ -1157,6 +1195,30 @@ fn enter_async_runtime() -> tokio::runtime::EnterGuard<'static> {
     handle.enter()
 }
 
+// ---- Updates ----------------------------------------------------------------
+
+#[tauri::command]
+fn update_status(app: AppHandle, updates: State<Arc<updates::Updates>>) -> updates::UpdateStatus {
+    updates.status(&app)
+}
+
+/// Check Now on the Settings page: the newer version, if there is one. It downloads in the
+/// background and arrives as an `update-ready` event.
+#[tauri::command]
+async fn check_for_updates(app: AppHandle, updates: State<'_, Arc<updates::Updates>>) -> Result<Option<String>, String> {
+    updates::check_now(&app, &updates).await
+}
+
+/// Put the downloaded update in place and restart into it. Quitting stops agents' turns the
+/// way any quit does; they pick up where they left off with Continue.
+#[tauri::command]
+async fn install_update(app: AppHandle, updates: State<'_, Arc<updates::Updates>>) -> Result<(), String> {
+    let installing = updates.inner().clone();
+    tokio::task::spawn_blocking(move || installing.install()).await.map_err(|e| format!("Vixen couldn't install the update ({e}). Try again."))??;
+    app.request_restart();
+    Ok(())
+}
+
 /// Report an error thrown in Vixen's window. It never fails, so reporting can't cause a report.
 #[tauri::command]
 fn report_window_error(error: reports::WindowError) {
@@ -1168,12 +1230,16 @@ fn main() {
     let _reports = reports::start();
     let _inside = enter_async_runtime();
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let data_dir: PathBuf = match std::env::var_os("VIXEN_DATA_DIR") {
                 Some(dir) => PathBuf::from(dir),
                 None => config::data_folder(&app.path().app_data_dir()?),
             };
             std::fs::create_dir_all(&data_dir)?;
+            // Before anything reads the folder or stops an agent process noted in it.
+            let data_lock = instance::lock_data_folder(&data_dir).unwrap_or_else(|message| instance::explain_and_quit(&message));
+            app.manage(data_lock);
 
             let config = Arc::new(Mutex::new(Config::load(&data_dir.join("config.json"))));
             let smtp_port = config.lock().unwrap().smtp_port;
@@ -1230,6 +1296,11 @@ fn main() {
                 start_mail_server(&handle, smtp_port).await;
             });
             manager.autostart_all();
+
+            let updates = Arc::new(updates::Updates::default());
+            app.manage(updates.clone());
+            let saved = config.clone();
+            updates::watch(app.handle().clone(), updates, move || saved.lock().unwrap().preferences.check_for_updates);
 
             Ok(())
         })
@@ -1289,7 +1360,10 @@ fn main() {
             create_agent,
             send_to_agent,
             answer_permission,
+            approve_plan,
+            revise_plan,
             restore_checkpoint,
+            fork_agent,
             continue_agent,
             raise_budget,
             attachment_data,
@@ -1326,6 +1400,9 @@ fn main() {
             agent_diff,
             merge_agent,
             discard_agent,
+            list_archived,
+            archive_agent,
+            restore_agent,
             open_agent_in,
             get_settings,
             save_preferences,
@@ -1338,6 +1415,9 @@ fn main() {
             play_sound,
             reveal_folder,
             report_window_error,
+            update_status,
+            check_for_updates,
+            install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Vixen");

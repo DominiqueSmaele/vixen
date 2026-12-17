@@ -20,6 +20,8 @@ import { openSetup } from './setup.ts';
 import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, listen, relativeTime, renderSmtp, setView, showDialog, stackEnvHtml, state, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
+import { checkResult } from './updates-logic.ts';
+import { restartToUpdate, updateState } from './updates.ts';
 
 type SettingsState = {
     view: SettingsView | null;
@@ -33,6 +35,7 @@ type SettingsState = {
     refreshing: string | null;
     saving: Promise<void>;
     entering: { section: boolean; provider: string | null };
+    updateCheck: { checking: boolean; result: string };
 };
 
 /** A choice in a dropdown or segmented control. */
@@ -56,6 +59,8 @@ const settingsState: SettingsState = {
     saving: Promise.resolve(),
     /** Fade in on the next draw only: a section was switched to, or a provider card opened. */
     entering: { section: true, provider: null },
+    /** Check Now: running, and what it found last. */
+    updateCheck: { checking: false, result: '' },
 };
 
 const MAX_MODEL_GROUPS = 150;
@@ -172,11 +177,37 @@ function sectionHtml(title: string, rows: string, id = '', intro = ''): string {
 
 // ---- Sections ---------------------------------------------------------------------
 
+/** The running version, with Check Now, or Restart to Update once a newer one has downloaded. */
+function versionRowHtml(view: SettingsView): string {
+    const label = `Vixen ${escapeHtml(view.version)}`;
+    const status = updateState.status;
+    if (status && !status.supported) return rowHtml(label, 'This development build doesn’t update itself.', '');
+    if (status?.ready) {
+        return rowHtml(
+            label,
+            `Vixen ${escapeHtml(status.ready.version)} is ready.`,
+            `<button class="button button-primary" type="button" data-settings-restart ${updateState.restarting ? 'disabled' : ''}>Restart to Update</button>`,
+        );
+    }
+    const { checking, result } = settingsState.updateCheck;
+    return rowHtml(
+        label,
+        escapeHtml(result),
+        `<button class="button" type="button" data-check-updates ${checking ? 'disabled' : ''}>${checking ? 'Checking…' : 'Check Now'}</button>`,
+    );
+}
+
 function generalSectionHtml(view: SettingsView): string {
     return sectionHtml(
         'General',
         rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
             rowHtml('Open at login', 'Start Vixen in the menu bar when you log in.', toggleHtml('open_at_login', view.open_at_login)) +
+            rowHtml(
+                'Check for updates automatically',
+                'Look for a new Vixen every few hours and download it in the background.',
+                toggleHtml('check_for_updates', view.preferences.check_for_updates ?? true),
+            ) +
+            versionRowHtml(view) +
             rowHtml(
                 'Error reports',
                 'Send crashes and errors to Vixen’s makers, without code, prompts or keys.',
@@ -1008,6 +1039,14 @@ function bindSettingsEvents() {
             void openSetup();
             return;
         }
+        if (button?.hasAttribute('data-check-updates')) {
+            void checkForUpdates();
+            return;
+        }
+        if (button?.hasAttribute('data-settings-restart')) {
+            void restartToUpdate();
+            return;
+        }
         if (!button) {
             // A click on a provider card's header, away from its switch, opens or closes it.
             const head = closest(event, '[data-provider-open]');
@@ -1194,8 +1233,23 @@ async function waitForClaudePath(attempt = 0): Promise<void> {
     announceProviders();
 }
 
+/** Check Now: look for a newer Vixen at once. A failure shows its own toast. */
+async function checkForUpdates(): Promise<void> {
+    settingsState.updateCheck = { checking: true, result: '' };
+    renderSettings();
+    try {
+        settingsState.updateCheck = { checking: false, result: checkResult(await call<string | null>('check_for_updates')) };
+    } catch {
+        settingsState.updateCheck = { checking: false, result: '' };
+    }
+    renderSettings();
+}
+
 async function initSettings(): Promise<void> {
     bindSettingsEvents();
+    window.addEventListener('vixen:update-changed', () => {
+        if (settingsState.section === 'general') renderSettings();
+    });
     await listen<BrowserStatus>('browser-changed', ({ payload }) => showBrowserStatus(payload));
     settingsState.view = await invoke<SettingsView>('get_settings');
     renderSettings();

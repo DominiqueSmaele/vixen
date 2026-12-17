@@ -285,21 +285,113 @@ function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
 
 /**
  * Collapse runs of consecutive tool calls into one block, so the chat reads as
- * messages with "used 4 tools" in between rather than a wall of commands.
+ * messages with "used 4 tools" in between rather than a wall of commands. Thoughts
+ * between and around those calls go in the same block; a thought among messages
+ * stands on its own.
  */
 function groupEntries(entries: Entry[]): Block[] {
     const blocks: Block[] = [];
+    let run: number[] = [];
+    const flush = () => {
+        if (run.some((index) => entries[index]?.kind === 'tool')) blocks.push({ kind: 'tools', indices: run });
+        else blocks.push(...run.map((index): Block => ({ kind: 'entry', index })));
+        run = [];
+    };
     entries.forEach((entry, index) => {
-        const last = blocks.at(-1);
-        if (entry.kind === 'tool' && last?.kind === 'tools') {
-            last.indices.push(index);
-        } else if (entry.kind === 'tool') {
-            blocks.push({ kind: 'tools', indices: [index] });
+        if (entry.kind === 'tool' || entry.kind === 'thinking') {
+            run.push(index);
         } else {
+            flush();
             blocks.push({ kind: 'entry', index });
         }
     });
+    flush();
     return blocks;
+}
+
+// ---- What an agent is doing -------------------------------------------------
+
+/**
+ * What a working agent is doing right now, for the status line and the task list. `key`
+ * names the step, so its time can be counted from when it began: a thought keeps its key
+ * from before its first word to its end.
+ */
+export type Activity = { key: string; kind: 'thinking' | 'writing' | 'tool' | 'waiting'; verb: string; detail: string };
+
+/** How long the part of a tool call an activity line quotes may be. */
+const ACTIVITY_DETAIL = 60;
+
+/** What a tool call in progress is doing, in words: "Running", "Reading". */
+const TOOL_VERBS: Record<string, string> = {
+    Bash: 'Running',
+    Setup: 'Running',
+    Read: 'Reading',
+    Write: 'Writing',
+    Edit: 'Editing',
+    MultiEdit: 'Editing',
+    NotebookEdit: 'Editing',
+    Grep: 'Searching for',
+    Glob: 'Searching for',
+    WebFetch: 'Fetching',
+    WebSearch: 'Searching the web for',
+    Task: 'Delegating',
+    Agent: 'Delegating',
+    TodoWrite: 'Updating the task list',
+    browser_open: 'Browsing',
+    browser_snapshot: 'Reading the page',
+    browser_click: 'Clicking',
+    browser_type: 'Typing',
+    browser_select: 'Choosing',
+    browser_press: 'Pressing',
+    browser_screenshot: 'Taking a screenshot',
+    browser_console: 'Reading the console',
+    browser_close: 'Closing the tab',
+};
+
+/** Shorten to `limit` characters, ending in an ellipsis when cut. */
+function truncate(text: string, limit: number): string {
+    return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
+}
+
+/** What a running agent is doing, judged from its conversation; null when it isn't running. */
+function activity(entries: Entry[], status: AgentView['status']): Activity | null {
+    if (status === 'needs_you') return { key: 'waiting', kind: 'waiting', verb: 'Waiting for your approval above', detail: '' };
+    if (status !== 'working') return null;
+    // The newest call without an answer, among the calls since the last message.
+    for (let index = entries.length - 1; index >= 0; index--) {
+        const entry = entries[index];
+        if (entry.kind === 'thinking') continue;
+        if (entry.kind !== 'tool') break;
+        if (entry.output != null) continue;
+        const name = entry.name.replace(/^mcp__vixen__/, '');
+        const verb = TOOL_VERBS[name];
+        const detail = name === 'TodoWrite' || entry.summary === entry.name ? '' : truncate(entry.summary.split('\n')[0].trim(), ACTIVITY_DETAIL);
+        return { key: `tool:${index}`, kind: 'tool', verb: verb ?? `Using ${toolLabel(name)}`, detail };
+    }
+    const lastIndex = entries.length - 1;
+    const last = entries[lastIndex];
+    if (last?.kind === 'thinking') return { key: `thinking:${lastIndex}`, kind: 'thinking', verb: 'Thinking', detail: '' };
+    if (last?.kind === 'assistant' && last.text.trim()) return { key: `writing:${lastIndex}`, kind: 'writing', verb: 'Writing', detail: '' };
+    // Before its first word, the model is thinking about what comes next, where the next entry will go.
+    return { key: `thinking:${entries.length}`, kind: 'thinking', verb: 'Thinking', detail: '' };
+}
+
+/** An activity as one line of plain text: "Running npm test…". */
+function activityText(activity: Activity): string {
+    if (activity.kind === 'waiting') return activity.verb;
+    if (!activity.detail) return `${activity.verb}…`;
+    return activity.detail.endsWith('…') ? `${activity.verb} ${activity.detail}` : `${activity.verb} ${activity.detail}…`;
+}
+
+/** When the current step began: kept while the step goes on, `now` once another begins. */
+function stepStart(previous: { key: string; since: number } | undefined, key: string, now: number): { key: string; since: number } {
+    return previous?.key === key ? previous : { key, since: now };
+}
+
+/** What a thought's row says: "Thinking…" while it goes on, then how long it took. */
+function thoughtLabel(entry: Extract<Entry, { kind: 'thinking' }>, live: boolean): string {
+    if (live) return 'Thinking…';
+    return entry.duration_ms > 0 ? `Thought for ${formatDuration(Math.max(entry.duration_ms, 1000))}` : 'Thought';
 }
 
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
@@ -404,6 +496,51 @@ function canRestore(agent: AgentView | null | undefined, index: number): boolean
     return !!agent && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
 }
 
+/** Whether a new task can start from this one: a review has nothing of its own, and a task still to start or being set up has nothing yet. */
+function canFork(agent: AgentView | null | undefined): boolean {
+    return !!agent && agent.role !== 'reviewer' && !['queued', 'preparing'].includes(agent.status);
+}
+
+/** Whether a new task can start from before the user message at `index`: Vixen took a snapshot then. It works while the agent does. */
+function canForkFrom(agent: AgentView | null | undefined, index: number): boolean {
+    return canFork(agent) && (agent?.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
+}
+
+/** What a fork from before the user message at `index` starts with in its composer: that message, to change and send. */
+function forkDraft(entries: Entry[] | undefined, index: number): string {
+    const entry = entries?.[index];
+    return entry?.kind === 'user' ? entry.text : '';
+}
+
+/** The task a fork came from, for its header: its id while it's still there, and its title. */
+function forkSource(agent: AgentView | null | undefined, agents: AgentView[]): { id: string | null; title: string } | null {
+    const from = agent?.forked_from;
+    if (!from) return null;
+    const source = agents.find((candidate) => candidate.id === from.agent_id);
+    return { id: source?.id ?? null, title: source?.title ?? from.title };
+}
+
+/** Forks listed right after the task they came from, when both are in the same list; the rest keep their order. */
+function besideSources(families: Family[]): Family[] {
+    const ids = new Set(families.map((family) => family.agent.id));
+    const sourceOf = (family: Family): string | null => {
+        const id = family.agent.forked_from?.agent_id;
+        return id && id !== family.agent.id && ids.has(id) ? id : null;
+    };
+    const placed: Family[] = [];
+    const seen = new Set<string>();
+    const place = (family: Family): void => {
+        if (seen.has(family.agent.id)) return;
+        seen.add(family.agent.id);
+        placed.push(family);
+        families.filter((fork) => sourceOf(fork) === family.agent.id).forEach(place);
+    };
+    families.filter((family) => !sourceOf(family)).forEach(place);
+    // Forks of each other in a loop can't happen, but would still be listed.
+    families.forEach(place);
+    return placed;
+}
+
 /** What the browser tools are called in the conversation. */
 const TOOL_LABELS: Record<string, string> = {
     browser_open: 'Open page',
@@ -477,6 +614,7 @@ function sectionFamilies(agents: AgentView[]): Sections {
     Object.values(sections).forEach((list) => list.sort((a, b) => latest(b).localeCompare(latest(a))));
     // Queued tasks start oldest first: list them in that order.
     sections.queued.sort((a, b) => a.agent.created_at.localeCompare(b.agent.created_at));
+    for (const key of ['attention', 'working', 'ready', 'settled'] as const) sections[key] = besideSources(sections[key]);
     return sections;
 }
 
@@ -643,7 +781,67 @@ function modelMenuProvider(groups: ChoiceGroup[], value: string): string | null 
     return (groups.find((group) => group.options.some((option) => option.value === value)) ?? groups[0])?.provider ?? null;
 }
 
+// ---- Plans ---------------------------------------------------------------------------------
+
+/** The permission mode in which an agent plans first, and the tool it hands its plan over with. */
+const PLAN_MODE = 'plan';
+const PLAN_TOOL = 'ExitPlanMode' as const;
+/** The mode a plan is carried out in when the Settings page's own is Plan; Rust picks the same. */
+const AFTER_PLAN = 'auto';
+
+/** A permission card, which for `ExitPlanMode` is a plan. */
+export type PermissionEntry = Extract<Entry, { kind: 'permission' }>;
+
+/** A mode the user can pick, as the Settings page lists them. */
+export type ModeOption = { value: string; label: string };
+
+/** Whether a conversation entry is a plan an agent handed over. */
+function isPlan(entry: Entry | undefined): entry is PermissionEntry & { tool_name: typeof PLAN_TOOL } {
+    return entry?.kind === 'permission' && entry.tool_name === PLAN_TOOL;
+}
+
+/** A plan's text: as the agent wrote it, or, once approved, as the user left it. */
+function planText(input: JsonValue | undefined): string {
+    if (input == null || typeof input !== 'object' || Array.isArray(input)) return '';
+    return typeof input.plan === 'string' ? input.plan : '';
+}
+
+/**
+ * The modes an approved plan can be carried out in: every mode but Plan. The one offered first
+ * is the Settings page's, the mode the agent would have run in without planning.
+ */
+function modesAfterPlan(modes: ModeOption[], settingsMode: string): { modes: ModeOption[]; picked: string } {
+    const offered = modes.filter((mode) => mode.value !== PLAN_MODE);
+    const wanted = settingsMode === PLAN_MODE ? AFTER_PLAN : settingsMode;
+    return { modes: offered, picked: offered.some((mode) => mode.value === wanted) ? wanted : (offered[0]?.value ?? AFTER_PLAN) };
+}
+
+/** How a plan was answered, for its card; null while it waits for the user. */
+function planOutcome(entry: PermissionEntry, modes: ModeOption[]): { label: string; tone: 'approved' | 'revised' | 'closed'; feedback?: string } | null {
+    const review = entry.review;
+    if (review?.answer === 'approved') {
+        const mode = modes.find((option) => option.value === review.mode)?.label ?? review.mode;
+        return { label: `Approved${review.edited ? ' as you edited it' : ''} · ${mode}`, tone: 'approved' };
+    }
+    if (review?.answer === 'revised') return { label: 'Sent back', tone: 'revised', feedback: review.feedback };
+    if (entry.decision != null) return { label: 'Not answered: the agent stopped', tone: 'closed' };
+    return null;
+}
+
+/** The plan mode toggled: Plan, or back to the mode it would otherwise run in. */
+function togglePlan(current: string, settingsMode: string): string {
+    if (current !== PLAN_MODE) return PLAN_MODE;
+    return settingsMode === PLAN_MODE ? AFTER_PLAN : settingsMode;
+}
+
 export {
+    PLAN_MODE,
+    PLAN_TOOL,
+    isPlan,
+    planText,
+    modesAfterPlan,
+    planOutcome,
+    togglePlan,
     modelMenuModels,
     modelMenuProvider,
     attachable,
@@ -657,6 +855,11 @@ export {
     templateMenu,
     rerunDraft,
     canRestore,
+    canFork,
+    canForkFrom,
+    forkDraft,
+    forkSource,
+    besideSources,
     escapeHtml,
     renderMarkdown,
     formatDuration,
@@ -679,6 +882,10 @@ export {
     upsertById,
     describeInput,
     groupEntries,
+    activity,
+    activityText,
+    stepStart,
+    thoughtLabel,
     toolNames,
     toolLabel,
     toolImages,

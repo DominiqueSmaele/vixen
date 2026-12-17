@@ -3,7 +3,7 @@ import type { DiffComment, Family, Sections } from '../agents-logic.ts';
 import * as logic from '../agents-logic.ts';
 import type { AgentStatus } from '../rust/AgentStatus.ts';
 import type { Entry } from '../rust/Entry.ts';
-import { agent, fileDiff, permission, project, tool } from './fixtures.ts';
+import { agent, call, fileDiff, permission, project, thought, tool } from './fixtures.ts';
 
 test('markdown escapes html before adding any tags', () => {
     const html = logic.renderMarkdown('<script>alert(1)</script> and **bold**');
@@ -216,6 +216,103 @@ test('collapses consecutive tool calls into one block', () => {
     expect(logic.toolNames(entries, [1, 2, 3])).toBe('Read, Edit');
 });
 
+test('thoughts among tool calls join their block, and a thought among messages stands alone', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Fix it' },
+        thought('Where is it?'),
+        tool('Read'),
+        thought(),
+        tool('Edit'),
+        thought('Done.'),
+        { kind: 'assistant', text: 'Fixed.' },
+        thought('Anything else?'),
+        { kind: 'assistant', text: 'No.' },
+    ];
+    expect(logic.groupEntries(entries)).toStrictEqual([
+        { kind: 'entry', index: 0 },
+        { kind: 'tools', indices: [1, 2, 3, 4, 5] },
+        { kind: 'entry', index: 6 },
+        { kind: 'entry', index: 7 },
+        { kind: 'entry', index: 8 },
+    ]);
+    expect(logic.toolNames(entries, [1, 2, 3, 4, 5])).toBe('Read, Edit');
+});
+
+test('a working agent is thinking before its first word and after each tool result', () => {
+    const asked: Entry[] = [{ kind: 'user', text: 'Fix it' }];
+    expect(logic.activity(asked, 'working')).toStrictEqual({ key: 'thinking:1', kind: 'thinking', verb: 'Thinking', detail: '' });
+    // The thought that then appears keeps the step, so its time goes on.
+    expect(logic.activity([...asked, thought('', { live: true })], 'working')?.key).toBe('thinking:1');
+    expect(logic.activity([...asked, thought('Hmm', { duration_ms: 4000 })], 'working')?.kind).toBe('thinking');
+    expect(logic.activityText(logic.activity([...asked, call('Bash', 'ls', 'a.txt')], 'working')!)).toBe('Thinking…');
+});
+
+test('a working agent is writing while its reply grows', () => {
+    const entries: Entry[] = [{ kind: 'user', text: 'Hi' }, thought('', { duration_ms: 2000 }), { kind: 'assistant', text: 'Hello th' }];
+    expect(logic.activity(entries, 'working')).toStrictEqual({ key: 'writing:2', kind: 'writing', verb: 'Writing', detail: '' });
+    expect(logic.activityText(logic.activity(entries, 'working')!)).toBe('Writing…');
+    // A reply emptied by a retried request isn't written yet.
+    expect(
+        logic.activity(
+            [
+                { kind: 'user', text: 'Hi' },
+                { kind: 'assistant', text: '' },
+            ],
+            'working',
+        )?.kind,
+    ).toBe('thinking');
+});
+
+test('a tool call without a result says what it is doing with its summary', () => {
+    const doing = (name: string, summary: string) => logic.activityText(logic.activity([{ kind: 'user', text: 'Go' }, call(name, summary)], 'working')!);
+    expect(doing('Bash', 'npm test')).toBe('Running npm test…');
+    expect(doing('Read', 'src/app.ts')).toBe('Reading src/app.ts…');
+    expect(doing('Edit', 'ui/agents.ts')).toBe('Editing ui/agents.ts…');
+    expect(doing('mcp__vixen__Write', 'notes.md')).toBe('Writing notes.md…');
+    expect(doing('Grep', 'Outbox in app')).toBe('Searching for Outbox in app…');
+    expect(doing('WebSearch', 'tauri events')).toBe('Searching the web for tauri events…');
+    expect(doing('browser_open', 'http://127.0.0.1:8001/register')).toBe('Browsing http://127.0.0.1:8001/register…');
+    expect(doing('browser_click', 'Sign up button')).toBe('Clicking Sign up button…');
+    expect(doing('browser_snapshot', 'browser_snapshot')).toBe('Reading the page…');
+    expect(doing('TodoWrite', 'Updated the task list')).toBe('Updating the task list…');
+    expect(doing('mail_wait', 'mail_wait')).toBe('Using mail_wait…');
+    expect(logic.activity([call('Bash', 'npm test')], 'working')?.key).toBe('tool:0');
+});
+
+test('of calls made together, the newest one still running is shown, past the thoughts after it', () => {
+    const entries: Entry[] = [{ kind: 'user', text: 'Go' }, call('Read', 'a.ts'), call('Read', 'b.ts', 'done'), thought('', { live: true })];
+    expect(logic.activityText(logic.activity(entries, 'working')!)).toBe('Reading a.ts…');
+});
+
+test('a long command is cut to one short line ending in one ellipsis', () => {
+    const command = `npm run build && ${'x'.repeat(100)}`;
+    const text = logic.activityText(logic.activity([call('Bash', command)], 'working')!);
+    expect(text.startsWith('Running npm run build && xxx')).toBeTruthy();
+    expect(text.endsWith('x…')).toBeTruthy();
+    expect(text.length).toBeLessThanOrEqual('Running '.length + 60);
+    expect(text.match(/…/g)?.length).toBe(1);
+});
+
+test('an agent waiting for approval says so, and one that is not running does nothing', () => {
+    expect(logic.activityText(logic.activity([permission()], 'needs_you')!)).toBe('Waiting for your approval above');
+    expect(logic.activity([call('Bash', 'ls')], 'idle')).toBeNull();
+    expect(logic.activity([], 'failed')).toBeNull();
+});
+
+test('a step keeps the time it began until another step begins', () => {
+    const first = logic.stepStart(undefined, 'thinking:1', 1000);
+    expect(first).toStrictEqual({ key: 'thinking:1', since: 1000 });
+    expect(logic.stepStart(first, 'thinking:1', 5000)).toBe(first);
+    expect(logic.stepStart(first, 'tool:1', 5000)).toStrictEqual({ key: 'tool:1', since: 5000 });
+});
+
+test('a thought reads as thinking while it goes on, then as the time it took', () => {
+    expect(logic.thoughtLabel({ kind: 'thinking', text: 'Hmm', duration_ms: 0, live: true }, true)).toBe('Thinking…');
+    expect(logic.thoughtLabel({ kind: 'thinking', text: '', duration_ms: 12_400, live: false }, false)).toBe('Thought for 12s');
+    expect(logic.thoughtLabel({ kind: 'thinking', text: '', duration_ms: 200, live: false }, false)).toBe('Thought for 1s');
+    expect(logic.thoughtLabel({ kind: 'thinking', text: 'Hmm', duration_ms: 0, live: false }, false)).toBe('Thought');
+});
+
 test('browser tools read as actions and their screenshots are collected', () => {
     const entries: Entry[] = [tool('browser_open'), tool('browser_click'), tool('browser_screenshot', '/data/attachments/a1/screenshot-1.jpg'), tool('Bash')];
     expect(logic.toolNames(entries, [0, 1, 2, 3])).toBe('Open page, Click, Screenshot, Bash');
@@ -353,6 +450,42 @@ test('files can be restored to before a message with a snapshot, between turns',
     expect(logic.canRestore(idle, 2), 'no snapshot for that message').toBe(false);
     expect(logic.canRestore({ ...idle, status: 'working' }, 4), 'not while it works').toBe(false);
     expect(logic.canRestore(agent({ status: 'idle' }), 0), 'an agent saved before checkpoints has none').toBe(false);
+});
+
+test('a task can be forked once it has started, and from before any message with a snapshot, even while it works', () => {
+    const working = agent({ status: 'working', checkpoints: [{ entry: 0, commit: 'a' }] });
+    expect(logic.canFork(working), 'the backend explains why it waits').toBe(true);
+    expect(logic.canForkFrom(working, 0)).toBe(true);
+    expect(logic.canForkFrom(working, 2), 'no snapshot for that message').toBe(false);
+    expect(logic.canFork(agent({ status: 'queued' }))).toBe(false);
+    expect(logic.canFork(agent({ status: 'preparing' }))).toBe(false);
+    expect(logic.canForkFrom(agent({ role: 'reviewer', checkpoints: [{ entry: 0, commit: 'a' }] }), 0), 'a review has nothing of its own').toBe(false);
+});
+
+test('a fork from a message starts with that message in its composer', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Fix the login' },
+        { kind: 'assistant', text: 'Done.' },
+        { kind: 'user', text: 'Now the signup' },
+    ];
+    expect(logic.forkDraft(entries, 2)).toBe('Now the signup');
+    expect(logic.forkDraft(entries, 1), 'only a message of the user').toBe('');
+    expect(logic.forkDraft(undefined, 0)).toBe('');
+});
+
+test('a fork names the task it came from, by its title then once that task is gone', () => {
+    const source = agent({ id: 'src', title: 'Fix the login, renamed' });
+    const fork = agent({ id: 'f', forked_from: { agent_id: 'src', title: 'Fix the login', entry: 2 } });
+    expect(logic.forkSource(fork, [source, fork])).toStrictEqual({ id: 'src', title: 'Fix the login, renamed' });
+    expect(logic.forkSource(fork, [fork])).toStrictEqual({ id: null, title: 'Fix the login' });
+    expect(logic.forkSource(source, [source])).toBe(null);
+});
+
+test('a fork is listed right after the task it came from', () => {
+    const at = (id: string, updated: string, from?: string) =>
+        agent({ id, updated_at: `2026-12-15T09:0${updated}:00+01:00`, forked_from: from ? { agent_id: from, title: from, entry: null } : null });
+    const agents = [at('old', '1'), at('newest', '9'), at('fork', '8', 'old'), at('fork-of-fork', '7', 'fork'), at('orphan', '5', 'gone')];
+    expect(logic.sectionFamilies(agents).settled.map((family) => family.agent.id)).toStrictEqual(['newest', 'orphan', 'old', 'fork', 'fork-of-fork']);
 });
 
 test('an agent with a spending limit shows what it spent of it, and stops at it', () => {
@@ -500,4 +633,53 @@ test('the model menu lists one provider’s models, or every provider’s that m
 
 test('a project reads with a capital letter in a sentence, whatever its folder is called', () => {
     expect(['vixen', 'Shop', 'my-app', 'été', ''].map(logic.projectTitle)).toEqual(['Vixen', 'Shop', 'My-app', 'Été', '']);
+});
+
+// ---- Plans ---------------------------------------------------------------------------------
+
+const modes = [
+    { value: 'plan', label: 'Plan' },
+    { value: 'auto', label: 'Auto' },
+    { value: 'acceptEdits', label: 'Accept edits' },
+];
+
+function plan(fields: Partial<logic.PermissionEntry> = {}): logic.PermissionEntry {
+    return { kind: 'permission', request_id: 'plan-1', tool_name: 'ExitPlanMode', summary: '', input: { plan: '1. Add shout()' }, decision: null, ...fields };
+}
+
+test('a plan is a permission card for ExitPlanMode, and its text is the plan', () => {
+    expect(logic.isPlan(plan())).toBe(true);
+    expect(logic.isPlan(permission())).toBe(false);
+    expect(logic.isPlan(undefined)).toBe(false);
+    expect(logic.planText(plan().input)).toBe('1. Add shout()');
+    expect(logic.planText(null)).toBe('');
+    expect(logic.planText({ plan: 3 })).toBe('');
+});
+
+test('an approved plan goes on in the Settings mode by default, and never stays in Plan', () => {
+    const after = logic.modesAfterPlan(modes, 'acceptEdits');
+    expect(after.modes.map((mode) => mode.value)).toStrictEqual(['auto', 'acceptEdits']);
+    expect(after.picked).toBe('acceptEdits');
+    expect(logic.modesAfterPlan(modes, 'plan').picked).toBe('auto');
+});
+
+test('a plan card says how it was answered', () => {
+    expect(logic.planOutcome(plan(), modes)).toBeNull();
+    expect(logic.planOutcome(plan({ decision: true, review: { answer: 'approved', mode: 'acceptEdits', edited: false } }), modes)).toStrictEqual({
+        label: 'Approved · Accept edits',
+        tone: 'approved',
+    });
+    expect(logic.planOutcome(plan({ decision: true, review: { answer: 'approved', mode: 'auto', edited: true } }), modes)?.label).toBe('Approved as you edited it · Auto');
+    expect(logic.planOutcome(plan({ decision: false, review: { answer: 'revised', feedback: 'Use a table.' } }), modes)).toStrictEqual({
+        label: 'Sent back',
+        tone: 'revised',
+        feedback: 'Use a table.',
+    });
+    expect(logic.planOutcome(plan({ decision: false }), modes)?.tone).toBe('closed');
+});
+
+test('toggling plan mode goes into Plan, and back to the mode the agent would otherwise run in', () => {
+    expect(logic.togglePlan('auto', 'auto')).toBe('plan');
+    expect(logic.togglePlan('plan', 'acceptEdits')).toBe('acceptEdits');
+    expect(logic.togglePlan('plan', 'plan')).toBe('auto');
 });

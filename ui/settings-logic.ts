@@ -43,6 +43,7 @@ const appearances = [
 const CLAUDE_CODE = 'claude_code';
 
 const permissionModes = [
+    { value: 'plan', label: 'Plan', help: 'Proposes a plan first; nothing changes until you approve it.' },
     { value: 'auto', label: 'Auto', help: 'Only risky actions ask first.' },
     { value: 'acceptEdits', label: 'Accept edits', help: 'Edits go through; commands ask first.' },
     { value: 'default', label: 'Ask first', help: 'Every edit and command asks first.' },

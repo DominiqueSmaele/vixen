@@ -1,10 +1,11 @@
 //! The engine's worktree tools (Read, Write, Edit, Glob, Grep, WebFetch, WebSearch, Bash and
 //! Task), served over MCP to Claude Code agents that run on Vixen's tools instead of their own.
 //! Task starts a research session: a one-off Claude Code run whose only tools are the ones
-//! here that look.
+//! here that look. An agent that plans also gets `ExitPlanMode`, to hand the user its plan.
 
 use super::Hub;
 use crate::agents::VixenTools;
+use crate::engine::plan;
 use crate::engine::tools::{self as engine_tools, Outcome, Spec, fail, ok};
 use serde_json::Value;
 
@@ -13,13 +14,18 @@ const RESEARCH_TOOLS: &[&str] = &["Read", "Glob", "Grep", "WebFetch", "WebSearch
 
 /// Whether `name` is one of the worktree tools.
 pub fn is_worktree_tool(name: &str) -> bool {
-    name == "Task" || engine_tools::TOOLS.iter().any(|tool| tool.name == name)
+    name == "Task" || name == plan::EXIT_PLAN || engine_tools::TOOLS.iter().any(|tool| tool.name == name)
 }
 
 /// The tools an agent on Vixen's tools gets: all of them, but no Write or Edit for a reviewer.
+/// One that plans keeps them, refused until its plan is approved: Claude Code reads the list
+/// once, when it starts, and an approved plan goes on in the same run.
 pub fn specs(vixen: &VixenTools) -> Vec<Spec> {
     let mut specs: Vec<Spec> = vixen.toolbox.tools(false).into_iter().filter(|spec| !(vixen.read_only && changes_files(&spec.name))).collect();
     specs.push(engine_tools::task_spec());
+    if vixen.permission_mode == plan::PLAN {
+        specs.push(plan::exit_plan_spec());
+    }
     specs
 }
 
@@ -40,6 +46,16 @@ pub async fn call(hub: &Hub, agent: &str, vixen: &VixenTools, name: &str, input:
     }
     if name == "Task" {
         return research(hub, agent, vixen, input).await;
+    }
+    // Claude Code asks Vixen before each call, and Vixen hands the plan to the user: a call
+    // that gets here was approved.
+    if name == plan::EXIT_PLAN {
+        return ok(plan::approved(input));
+    }
+    if vixen.permission_mode == plan::PLAN
+        && let Some(refusal) = plan::planning_refusal(name, input, vixen.looking)
+    {
+        return fail(refusal);
     }
     // Vixen sets the worktree up when it's asked about the first change; this covers a change
     // that wasn't asked about.

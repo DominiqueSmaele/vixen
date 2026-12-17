@@ -3,6 +3,7 @@
 // tests drive it from outside through `window.vixenFake`. Loaded before main.ts.
 
 import type { AgentView } from '../rust/AgentView.ts';
+import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
 import type { CliView } from '../rust/CliView.ts';
 import type { Entry } from '../rust/Entry.ts';
@@ -17,6 +18,7 @@ import type { Provider } from '../rust/Provider.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { SetupView } from '../rust/SetupView.ts';
+import type { UpdateStatus } from '../rust/UpdateStatus.ts';
 import type { Usage } from '../rust/Usage.ts';
 import { agent, fileDiff, project, provider } from '../tests/fixtures.ts';
 
@@ -26,6 +28,8 @@ type Call = { command: string; args: Record<string, unknown> };
 /** What a test can change about the world the UI starts in. */
 export type Scenario = {
     agents?: AgentView[];
+    /** Tasks in the archive. */
+    archived?: ArchivedTask[];
     transcripts?: Record<string, Entry[]>;
     usage?: Usage | null;
     preferences?: Partial<Preferences>;
@@ -42,6 +46,10 @@ export type Scenario = {
     setup?: Partial<SetupView>;
     /** The projects Claude Code has worked in. */
     found?: FoundProject[];
+    /** What Vixen knows of its own updates when it opens. */
+    update?: Partial<UpdateStatus>;
+    /** The newer version Check Now finds; none by default. */
+    updateFound?: string;
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -185,6 +193,7 @@ const preferences: Preferences = {
     banners: true,
     mail_notifications: true,
     error_reports: true,
+    check_for_updates: true,
 };
 
 function settingsView(): SettingsView {
@@ -214,6 +223,7 @@ function settingsView(): SettingsView {
 const scenario: Scenario = (window as unknown as { vixenScenario?: Scenario }).vixenScenario ?? {};
 const state = {
     agents: scenario.agents ?? [ready, looking],
+    archived: scenario.archived ?? [],
     transcripts: scenario.transcripts ?? transcripts,
     usage:
         scenario.usage === undefined
@@ -262,9 +272,24 @@ function typeInShell(id: string, data: string): void {
     }
 }
 
+/** An agent as the archive lists it: what was said in its conversation, and its branch kept. */
+function toArchive(view: AgentView): ArchivedTask {
+    const { pending_permissions: _permissions, running: _running, dev_server: _devServer, runtime: _runtime, ...task } = view;
+    const text = (state.transcripts[view.id] ?? []).map((entry) => (entry.kind === 'user' || entry.kind === 'assistant' ? entry.text : '')).join('\n');
+    return {
+        ...task,
+        archived: { at: new Date().toISOString(), work: null },
+        env: { port: null, database: null, redis_db: null, mail_user: null, changed: [] },
+        text,
+        branch_exists: true,
+    };
+}
+
 /** Commands that change something and send nothing back. */
 const quiet = new Set([
     'answer_permission',
+    'approve_plan',
+    'revise_plan',
     'report_window_error',
     'finish_setup',
     'sign_in_to_claude',
@@ -279,6 +304,7 @@ const quiet = new Set([
     'open_url',
     'stop_agent',
     'mark_all_read',
+    'install_update',
 ]);
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -289,6 +315,32 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return state.projects;
         case 'list_agents':
             return state.agents;
+        case 'list_archived':
+            return state.archived;
+        case 'archive_agent': {
+            const view = state.agents.find((candidate) => candidate.id === id);
+            if (!view) throw 'That agent no longer exists.';
+            const task = toArchive(view);
+            state.agents = state.agents.filter((candidate) => candidate.id !== id);
+            state.archived = [...state.archived, task];
+            emit('agent-archived', task);
+            return null;
+        }
+        case 'restore_agent': {
+            const task = state.archived.find((candidate) => candidate.id === id);
+            if (!task) throw "This task isn't archived.";
+            const { text: _text, branch_exists: _branchExists, ...fields } = task;
+            const restored = agent({ ...fields, archived: null, status: 'preparing' });
+            state.archived = state.archived.filter((candidate) => candidate.id !== id);
+            state.agents = [...state.agents, restored];
+            emit('agent-changed', restored);
+            return restored;
+        }
+        case 'discard_agent':
+            state.agents = state.agents.filter((candidate) => candidate.id !== id);
+            state.archived = state.archived.filter((candidate) => candidate.id !== id);
+            emit('agent-removed', { id });
+            return null;
         case 'list_templates':
             return [];
         case 'list_mails':
@@ -310,6 +362,28 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                 title: String(args.prompt),
                 status: args.after ? 'queued' : 'preparing',
             });
+            state.agents = [...state.agents, created];
+            return created;
+        }
+        case 'fork_agent': {
+            // As Rust does: a new task after its source, with the conversation up to the message.
+            const source = state.agents.find((candidate) => candidate.id === id);
+            if (!source) throw 'That agent no longer exists.';
+            const entry = typeof args.entry === 'number' ? args.entry : null;
+            const now = new Date().toISOString();
+            const created = agent({
+                ...source,
+                id: `fork-${state.agents.length}`,
+                title: `${source.title} (fork)`,
+                branch: `${source.branch}-fork`,
+                status: 'idle',
+                forked_from: { agent_id: source.id, title: source.title, entry },
+                checkpoints: source.checkpoints.filter((checkpoint) => entry === null || checkpoint.entry < entry),
+                created_at: now,
+                updated_at: now,
+            });
+            const copied = (state.transcripts[id] ?? []).slice(0, entry ?? undefined);
+            state.transcripts = { ...state.transcripts, [created.id]: [...copied, { kind: 'notice', text: `Forked from “${source.title}”.`, is_error: false }] };
             state.agents = [...state.agents, created];
             return created;
         }
@@ -368,6 +442,10 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             state.providers = [...state.providers, provider({ id: `from-shell-${kind}`, kind, name, key_hint: 'w0rd' })];
             return { providers: state.providers, preferences: state.preferences };
         }
+        case 'update_status':
+            return { supported: true, current: '0.0.0-test', ready: null, ...scenario.update } satisfies UpdateStatus;
+        case 'check_for_updates':
+            return scenario.updateFound ?? null;
         case 'refresh_provider_models':
             return { providers: state.providers, preferences: state.preferences };
         default:
@@ -384,11 +462,25 @@ async function listen(event: string, handler: Handler): Promise<() => void> {
     return () => set.delete(handler);
 }
 
-(window as unknown as { __TAURI__: unknown }).__TAURI__ = { core: { invoke }, event: { listen } };
-(window as unknown as { vixenFake: unknown }).vixenFake = {
-    calls,
-    unhandled,
-    emit,
-    /** The calls of one command, oldest first. */
-    callsOf: (command: string) => calls.filter((call) => call.command === command),
-};
+// Inside Vixen's own window, the real backend is already there: the dev server loads this
+// file for previews in a plain browser too.
+const page = window as unknown as { __TAURI__?: unknown; vixenFake?: unknown; vixenScenario?: Scenario };
+if (!page.__TAURI__) {
+    page.__TAURI__ = { core: { invoke }, event: { listen } };
+    page.vixenFake = {
+        calls,
+        unhandled,
+        emit,
+        /** The calls of one command, oldest first. */
+        callsOf: (command: string) => calls.filter((call) => call.command === command),
+    };
+    if (!page.vixenScenario) showPreviewNotice();
+}
+
+/** Opened in a browser, not by a test: say the data is made up, and where the real app is. */
+function showPreviewNotice(): void {
+    const notice = document.createElement('div');
+    notice.className = 'preview-notice';
+    notice.textContent = 'Sample data: Vixen’s backend only runs in the app. Try it for real with cargo tauri dev.';
+    document.body.append(notice);
+}

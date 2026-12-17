@@ -167,8 +167,10 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
         }
         "agent_discard" => {
             let view = own(&id()?)?;
-            agents.discard(&view.id).await?;
-            Ok(format!("Discarded “{}”.", view.title))
+            Ok(match agents.discard(&view.id).await? {
+                Some(warning) => format!("Discarded “{}”. {warning}", view.title),
+                None => format!("Discarded “{}”.", view.title),
+            })
         }
         _ => Err(format!("There is no Vixen tool called {name}.")),
     }

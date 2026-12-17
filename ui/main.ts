@@ -9,6 +9,7 @@ import { initPalette } from './palette.ts';
 import { initSettings } from './settings.ts';
 import { initSetup } from './setup.ts';
 import { initTerminals } from './terminal.ts';
+import { initUpdates } from './updates.ts';
 
 installErrorReports();
 installContextMenu();
@@ -18,4 +19,5 @@ void initSettings();
 void initSetup();
 initPalette();
 void initTerminals();
+void initUpdates();
 initDatabases();

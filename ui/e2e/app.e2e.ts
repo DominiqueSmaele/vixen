@@ -32,7 +32,7 @@ afterEach(async (context) => {
     expect(problems, `see ${shot}`).toEqual([]);
 });
 
-async function open(scenario: Scenario = {}, viewport?: Viewport): Promise<Page> {
+async function open(scenario: Scenario | null = {}, viewport?: Viewport): Promise<Page> {
     page = await chrome.open(server.resolvedUrls?.local[0] ?? '', scenario, viewport);
     return page;
 }
@@ -560,6 +560,56 @@ test('error reports can be turned off in Settings', async () => {
     expect(saved.preferences.error_reports).toBe(false);
 });
 
+test('a downloaded update shows a notice in the sidebar that restarts at once while no agent works', async () => {
+    const page = await open();
+    expect(await page.visible('#update-notice'), 'no notice before an update').toBe(false);
+    await page.emit('update-ready', { version: '0.0.3', notes: 'Faster agents.' });
+    await page.waitFor(`!document.querySelector('#update-notice').hidden`, 'the update notice');
+    expect(await page.text('#update-notice')).toContain('Vixen 0.0.3 is ready');
+    expect(await page.eval(`document.querySelector('#update-notice').title`)).toBe('Faster agents.');
+    expect(await page.clipped('#task-pane')).toEqual([]);
+
+    await page.clickText('#update-notice button', 'Restart to Update');
+    await page.waitFor(`window.vixenFake.callsOf('install_update').length === 1`, 'the update to install');
+    expect(await page.visible('#dialog'), 'nothing to warn about').toBe(false);
+    expect(await page.text('#update-notice')).toContain('Restarting…');
+});
+
+test('restarting to update while agents work asks first, and Cancel keeps them working', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Speed up the cart', status: 'working', running: true, base_commit: 'abc' });
+    const asking = agent({ id: 'asking', project_id: 'shop', title: 'Add a sitemap', status: 'needs_you', running: true, base_commit: 'abc' });
+    const page = await open({ agents: [busy, asking], update: { ready: { version: '0.0.3', notes: '' } } });
+    await page.waitFor(`!document.querySelector('#update-notice').hidden`, 'the update notice');
+
+    await page.clickText('#update-notice button', 'Restart to Update');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the warning');
+    expect(await page.text('#dialog-body')).toBe('2 agents are working; restarting stops their turns. They pick up where they left off when you click Continue.');
+    await page.clickText('#dialog button', 'Cancel');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the warning to close');
+    expect(await page.calls('install_update'), 'Cancel restarts nothing').toEqual([]);
+
+    await page.clickText('#update-notice button', 'Restart to Update');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the warning again');
+    await page.clickText('#dialog button', 'Restart to Update');
+    await page.waitFor(`window.vixenFake.callsOf('install_update').length === 1`, 'the update to install');
+});
+
+test('Settings checks for updates now and can stop checking automatically', async () => {
+    const page = await open({ updateFound: '0.0.3' });
+    await page.click('.nav-item[data-view="settings"]');
+    expect(await page.text('#settings-content')).toContain('Vixen 0.0.0-test');
+    await page.clickText('#settings-content button', 'Check Now');
+    await page.waitFor(`document.querySelector('#settings-content').textContent.includes('Vixen 0.0.3 is available.')`, 'the result of the check');
+
+    await page.emit('update-ready', { version: '0.0.3', notes: '' });
+    await page.waitFor(`document.querySelector('[data-settings-restart]')`, 'Restart to Update in Settings');
+
+    await page.click('[data-toggle-pref="check_for_updates"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the setting to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { check_for_updates: boolean } };
+    expect(saved.preferences.check_for_updates).toBe(false);
+});
+
 test('a caught mail opens with its message and its links', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');
@@ -614,7 +664,18 @@ const longTask = agent({
 });
 
 test('very long project and branch names are shortened without pushing anything out of the window', async () => {
-    const page = await open({ projects: [longProject], agents: [longTask], transcripts: { 'long-task': [{ kind: 'user', text: longTask.title }] } }, { width: 1000, height: 700 });
+    // Another long-named task changed the same file, so the panel warns with its name.
+    const alsoChanging = agent({
+        ...longTask,
+        id: 'also-changing',
+        title: `Live agent activity and thinking display, ${longTask.title}`,
+        branch: `${longTask.branch}-2`,
+        worktree: `${longTask.worktree}-2`,
+    });
+    const page = await open(
+        { projects: [longProject], agents: [longTask, alsoChanging], transcripts: { 'long-task': [{ kind: 'user', text: longTask.title }] } },
+        { width: 1000, height: 700 },
+    );
     await page.click('[data-agent-project-menu]');
     await page.click('[data-choose-project="long"]');
     await page.waitFor(`document.querySelector('#project-slot')?.innerText.includes('customer-loyalty')`, 'the long project to be chosen');
@@ -631,12 +692,78 @@ test('very long project and branch names are shortened without pushing anything 
     expect(await page.clipped('#agent-main'), 'open task').toEqual([]);
     expect(await page.clipped('#task-pane'), 'sidebar').toEqual([]);
     expect(await page.overflowsSideways()).toBe(false);
+    expect(await page.text('.side-panel .warning-row'), 'the warning names the other task').toContain('Also changed by');
+    expect(
+        await page.eval<boolean>(`(() => { const panel = document.querySelector('.side-panel'); return panel.scrollWidth <= panel.clientWidth; })()`),
+        'the panel fits its rows',
+    ).toBe(true);
     for (const selector of ['.side-panel', '#agent-composer', `.task-card[data-agent="long-task"]`]) {
         const box = await page.box(selector);
         expect(box.x + box.width, `${selector} stays in the window`).toBeLessThanOrEqual(1000);
     }
     const cardHeight = (await page.box(`.task-card[data-agent="long-task"]`)).height;
     expect(cardHeight, 'the task card keeps to its usual few lines').toBeLessThan(110);
+});
+
+test('Fork starts a new task beside its source, and Fork From Here puts the message back in the composer', async () => {
+    const source = agent({
+        id: 'cart',
+        project_id: 'shop',
+        title: 'Build the cart',
+        branch: 'vixen/build-the-cart',
+        base_commit: 'abc123',
+        checkpoints: [
+            { entry: 0, commit: 'c0' },
+            { entry: 3, commit: 'c3' },
+        ],
+        updated_at: '2026-12-15T09:00:00+01:00',
+    });
+    const newer = agent({ id: 'footer', project_id: 'shop', title: 'Fix the footer', branch: 'vixen/fix-the-footer', updated_at: '2026-12-15T10:00:00+01:00' });
+    const ended: Entry = { kind: 'turn_ended', is_error: false, cost_usd: 0.1, tokens: { input: 1, cache_read: 0, cache_write: 0, output: 1 }, duration_ms: 1000 };
+    const conversation: Entry[] = [
+        { kind: 'user', text: 'Build the cart.' },
+        { kind: 'assistant', text: 'Built the cart.' },
+        ended,
+        { kind: 'user', text: 'Now add coupons.' },
+        { kind: 'assistant', text: 'Added coupons.' },
+        ended,
+    ];
+    const page = await open({ agents: [source, newer], transcripts: { cart: conversation, footer: [{ kind: 'user', text: 'Fix the footer.' }] } });
+    await openTask(page, 'cart');
+    const cards = () => page.eval<string[]>(`[...document.querySelectorAll('#task-pane .task-card[data-agent]')].map((card) => card.dataset.agent)`);
+
+    // From the task list's menu: the task as it is now.
+    await page.eval(`(() => {
+        const card = document.querySelector('.task-card[data-agent="cart"]');
+        const box = card.getBoundingClientRect();
+        card.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: box.x + 10, clientY: box.y + 10 }));
+    })()`);
+    await page.clickText('.context-item', 'Fork');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText === 'Build the cart (fork)'`, 'the fork to open');
+    expect((await page.calls('fork_agent'))[0]).toEqual({ id: 'cart', entry: null });
+    expect(await page.text('.crumb-fork')).toContain('Forked from “Build the cart”');
+    expect(await page.text('#agent-main')).toContain('Added coupons.');
+    const order = await cards();
+    expect(order.indexOf('fork-2'), `right after its source: ${order.join(', ')}`).toBe(order.indexOf('cart') + 1);
+
+    // Its header leads back; the side panel forks too.
+    await page.click('.crumb-fork');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText === 'Build the cart'`, 'the source to open');
+    await page.click('.side-panel [data-action="fork"]');
+    await page.waitFor(`window.vixenFake.callsOf('fork_agent').length === 2`, 'a second fork');
+    await page.click('.crumb-fork');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText === 'Build the cart'`, 'the source to open again');
+
+    // From before a message: the conversation up to it, and the message to change and send.
+    await page.hover('.message-user[data-entry="3"]');
+    await page.click('[data-fork-from="3"]');
+    await page.waitFor(`document.querySelector('#agent-input')?.value === 'Now add coupons.'`, 'the message in the composer');
+    expect((await page.calls('fork_agent'))[2]).toEqual({ id: 'cart', entry: 3 });
+    const main = await page.text('#agent-main');
+    expect(main).toContain('Built the cart.');
+    expect(main).not.toContain('Added coupons.');
+    expect(await page.eval<boolean>(`document.activeElement?.id === 'agent-input'`), 'ready to send').toBe(true);
+    expect(await page.clipped('#agent-main')).toEqual([]);
 });
 
 test('a task waiting on a permission question says so and takes the answer', async () => {
@@ -670,6 +797,167 @@ test('a task waiting on a permission question says so and takes the answer', asy
     await page.waitFor(`!document.querySelector('[data-permission="r1"]')`, 'the buttons to go');
     expect(await page.text('.block.permission')).toContain('Allowed');
     await page.waitFor(`document.querySelector('.task-card[data-agent="asking"]')?.innerText.includes('Working')`, 'the card to say it works again');
+});
+
+test('opened in a plain browser, as an agent previews its worktree, the UI shows sample data and says so', async () => {
+    const page = await open(null);
+    expect(await page.text('.preview-notice')).toContain('Sample data');
+    await page.click('[data-toggle-group="settled"]');
+    expect(await page.text('#task-pane')).toContain('Add a confirmation page after signing up');
+});
+
+test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
+    const page = await open();
+    await page.eval(`(async () => {
+        const canvas = Object.assign(document.createElement('canvas'), { width: 1600, height: 800 });
+        canvas.getContext('2d').fillRect(0, 0, 1600, 800);
+        const blob = await new Promise((done) => canvas.toBlob(done, 'image/png'));
+        const data = new DataTransfer();
+        data.items.add(new File([blob], 'screenshot.png', { type: 'image/png' }));
+        document.querySelector('#new-agent-composer textarea').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true }));
+    })()`);
+    await page.waitFor(`document.querySelector('.composer-image img')?.complete && document.querySelector('.composer-image img').naturalWidth > 0`, 'the thumbnail');
+    const image = await page.box('.composer-image img');
+    expect(image.width / image.height, 'wide, as the screenshot is').toBeGreaterThan(1.8);
+    expect(await page.eval(`getComputedStyle(document.querySelector('.composer-image')).padding`), 'no mail attachment frame').toBe('0px');
+});
+
+test('a working agent says what it is doing now, and its thoughts open to their text', async () => {
+    const busy = agent({
+        id: 'busy',
+        project_id: 'shop',
+        title: 'Make the tests pass',
+        branch: 'vixen/make-the-tests-pass',
+        base_commit: 'abc123',
+        status: 'working',
+        running: true,
+    });
+    const command: Entry = { kind: 'tool', id: 't1', name: 'Bash', summary: 'npm test', input: { command: 'npm test' }, output: null, is_error: false };
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Make the tests pass.' },
+        { kind: 'thinking', text: 'The failing test is in **cart.test.js**.', duration_ms: 12_000, live: false },
+        { kind: 'assistant', text: 'Running the tests first.' },
+        command,
+    ];
+    const page = await open({ agents: [busy], transcripts: { busy: transcript } }, { width: 1000, height: 700 });
+    await openTask(page, 'busy');
+
+    // The status line and the task list say what it does; the running call shows without opening its group.
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Running npm test…'`, 'the status line to name the command');
+    expect(await page.text('#status-line')).toContain('1 tool call');
+    expect(await page.visible('#status-line [data-action="stop"]')).toBe(true);
+    await page.waitFor(`document.querySelector('.task-card[data-agent="busy"] .task-activity')?.innerText === 'Running npm test…'`, 'the card to say it too');
+    expect(await page.text('.tool-group .tool-list-live')).toContain('npm test');
+    expect(await page.visible('.tool-group .tool-list-live .spinner')).toBe(true);
+    await page.waitFor(`/^[1-9]\\d*s$/.test(document.querySelector('#status-elapsed')?.textContent ?? '')`, 'the step’s time to count up');
+
+    // A thought is one quiet row that opens to its text.
+    expect(await page.text('.block.thought')).toBe('Thought for 12s');
+    await page.click('.block.thought .thought-row');
+    await page.waitFor(`document.querySelector('.thought-text')?.innerText.includes('cart.test.js')`, 'the thought to open');
+
+    // Updates change only what changed: the user's message stays the same element.
+    await page.eval(`document.querySelector('.message-user').dataset.marker = 'kept'`);
+    await page.emit('agent-entry', { agent_id: 'busy', index: 3, entry: { ...command, output: '1 failing' } });
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Thinking…'`, 'it to think again');
+    await page.emit('agent-entry', { agent_id: 'busy', index: 4, entry: { kind: 'thinking', text: '', duration_ms: 0, live: true } });
+    await page.waitFor(`document.querySelector('.tool-group .tool-list-live .thought.live')?.innerText === 'Thinking…'`, 'the thought being written to show');
+    await page.emit('agent-entry', { agent_id: 'busy', index: 4, entry: { kind: 'thinking', text: '', duration_ms: 3_000, live: false } });
+    await page.emit('agent-entry', { agent_id: 'busy', index: 5, entry: { kind: 'assistant', text: 'Fixed the' } });
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Writing…'`, 'it to be writing');
+    expect(await page.eval<string>(`document.querySelector('.message-user').dataset.marker`)).toBe('kept');
+    await page.waitFor(`document.querySelector('.task-card[data-agent="busy"] .task-activity')?.innerText === 'Writing…'`, 'the card to follow');
+
+    // Done: no activity, and the timer stops.
+    await page.emit('agent-changed', { ...busy, status: 'idle', running: false });
+    await page.waitFor(`!document.querySelector('.status-activity')`, 'the activity to go');
+    expect(await page.visible('.task-card[data-agent="busy"] .task-activity')).toBe(false);
+});
+
+test('a plan reads as Markdown and is approved in the mode picked, edited, or sent back with what should change', async () => {
+    const planning = agent({
+        id: 'planning',
+        project_id: 'shop',
+        title: 'Add a newsletter signup',
+        branch: 'vixen/add-a-newsletter-signup',
+        base_commit: '',
+        looking: true,
+        status: 'needs_you',
+        pending_permissions: 1,
+        permission_mode: 'plan',
+    });
+    const plan: Entry = {
+        kind: 'permission',
+        request_id: 'p1',
+        tool_name: 'ExitPlanMode',
+        summary: 'Handed you its plan',
+        input: { plan: '## Newsletter\n\n1. Add a **signup form** to the footer.\n2. Store addresses in `subscribers`.' },
+        decision: null,
+    };
+    const page = await open({ agents: [planning], transcripts: { planning: [{ kind: 'user', text: 'Add a newsletter signup.' }, plan] } }, { width: 1000, height: 700 });
+    await openTask(page, 'planning');
+    await page.waitFor(`document.querySelector('[data-plan-approve="p1"]')`, 'the plan');
+    expect(await page.text('.plan-card .plan-text h4'), 'the plan is Markdown').toBe('Newsletter');
+    expect(await page.text('.plan-card .plan-text strong')).toBe('signup form');
+    expect(await page.text('.plan-modes'), 'it never stays in Plan').not.toContain('Plan');
+    expect(await page.text('.plan-modes button.active'), 'the Settings page’s mode comes first').toBe('Auto');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    expect(await page.hardToRead('.plan-card')).toEqual([]);
+    expect(await page.overflowsSideways()).toBe(false);
+    const [card, approve] = [await page.box('.plan-card'), await page.box('[data-plan-approve="p1"]')];
+    expect(approve.x + approve.width, 'Approve sits inside the card').toBeLessThanOrEqual(card.x + card.width);
+
+    // Keep Planning needs a word on what should change; Enter in the box sends it.
+    await page.click('[data-plan-revise="p1"]');
+    expect(await page.calls('revise_plan')).toEqual([]);
+    await page.click('[data-plan-feedback="p1"]');
+    await page.type('Also send a welcome mail.');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('revise_plan').length === 1`, 'the plan to be sent back');
+    expect((await page.calls('revise_plan'))[0]).toEqual({ id: 'planning', requestId: 'p1', feedback: 'Also send a welcome mail.' });
+    expect(await page.calls('send_message'), 'it is no message to the agent').toEqual([]);
+
+    await page.emit('agent-entry', { agent_id: 'planning', index: 1, entry: { ...plan, decision: false, review: { answer: 'revised', feedback: 'Also send a welcome mail.' } } });
+    await page.waitFor(`!document.querySelector('[data-plan-approve="p1"]')`, 'the first plan to be answered');
+    expect(await page.text('.plan-card')).toContain('Sent back');
+    expect(await page.text('.plan-card')).toContain('Also send a welcome mail.');
+
+    // The new plan: pick a mode, edit it, approve.
+    const second: Entry = { ...plan, request_id: 'p2', input: { plan: '1. Add the form.\n2. Send a welcome mail.' } };
+    await page.emit('agent-entry', { agent_id: 'planning', index: 2, entry: second });
+    await page.waitFor(`document.querySelector('[data-plan-approve="p2"]')`, 'the new plan');
+    await page.click('[data-plan-mode="acceptEdits"][data-plan-request="p2"]');
+    await page.waitFor(`document.querySelector('[data-plan-mode="acceptEdits"]')?.classList.contains('active')`, 'the mode to be picked');
+    await page.click('[data-plan-toggle-edit="p2"]');
+    await page.waitFor(`document.activeElement?.matches('[data-plan-edit="p2"]')`, 'the plan to open for editing');
+    await page.press('Enter');
+    await page.type('3. Thank them on the page.');
+    expect(await page.calls('revise_plan'), 'Enter in the plan is a new line').toHaveLength(1);
+    await page.click('[data-plan-approve="p2"]');
+    await page.waitFor(`window.vixenFake.callsOf('approve_plan').length === 1`, 'the approval to be sent');
+    const [approval] = await page.calls('approve_plan');
+    expect(approval).toMatchObject({ id: 'planning', requestId: 'p2', mode: 'acceptEdits' });
+    expect(String(approval.plan)).toContain('3. Thank them on the page.');
+
+    await page.emit('agent-entry', { agent_id: 'planning', index: 2, entry: { ...second, decision: true, review: { answer: 'approved', mode: 'acceptEdits', edited: true } } });
+    await page.emit('agent-changed', { ...planning, status: 'working', pending_permissions: 0, permission_mode: 'acceptEdits' });
+    await page.waitFor(`!document.querySelector('[data-plan-approve="p2"]')`, 'the buttons to go');
+    expect(await page.text('#agent-main')).toContain('Approved as you edited it · Accept edits');
+});
+
+test('shift tab in the message box starts the next task in Plan, and again turns it off', async () => {
+    const page = await open();
+    await page.click('#new-agent-input');
+    await page.press('Tab', { shift: true });
+    await page.waitFor(`document.querySelector('.access-button')?.innerText === 'Plan'`, 'Plan under the box');
+    expect(await page.text('.access-button')).toBe('Plan');
+    await page.press('Tab', { shift: true });
+    await page.waitFor(`document.querySelector('.access-button')?.innerText === 'Auto'`, 'the mode back to Auto');
+    await page.press('Tab', { shift: true });
+    await page.type('Add a newsletter signup');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the task to be asked for');
+    expect((await page.calls('create_agent'))[0].permissionMode).toBe('plan');
 });
 
 test('a lead and each of its workers show their own mode on the bar', async () => {
@@ -809,6 +1097,42 @@ test('⌘K finds a task as you type and opens it with Enter', async () => {
     await page.press('Enter');
     await page.waitFor(`document.querySelector('#palette').hidden`, 'the palette to close');
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Explain how checkout works')`, 'the task to open');
+});
+
+test('an archived task waits under Archived, a search finds it by what was said, and Restore brings it back', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Archive…');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the archive to be confirmed');
+    expect(await page.text('#dialog-body')).toContain('vixen/add-a-confirmation-page-after-signing-up');
+    await page.clickText('#dialog-actions button', 'Archive');
+    await page.waitFor(`window.vixenFake.callsOf('archive_agent').length === 1`, 'the task to be archived');
+
+    await page.waitFor(`!document.querySelector('.task-card[data-agent="ready"]')`, 'the task to leave the list');
+    await page.waitFor(`document.querySelector('#archived-bar')`, 'the open task to show as archived');
+    expect(await page.text('#archived-bar')).toContain('The branch vixen/add-a-confirmation-page-after-signing-up and its conversation are kept.');
+    expect(await page.text('#agent-body'), 'its conversation stays readable').toContain('confirmation page');
+    expect(await page.visible('#agent-input'), 'no composer while archived').toBe(false);
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    expect(await page.text('[data-toggle-group="archived"]')).toContain('Archived');
+
+    // Closed until opened, or until a search has hits in it.
+    await page.click('[data-action="new-task"]');
+    await page.waitFor(`!document.querySelector('.archived-card')`, 'the Archived group to be closed');
+    await page.click('#task-search');
+    await page.type('signup mail');
+    await page.waitFor(`document.querySelector('.archived-card[data-archived="ready"]')`, 'the search to find it by its conversation');
+    expect(await page.text('.archived-card[data-archived="ready"] .task-snippet')).toContain('linked it from the signup mail');
+    await page.click('.archived-card[data-archived="ready"]');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the archived task to open');
+
+    await page.click('#archived-bar [data-action="restore"]');
+    await page.waitFor(`window.vixenFake.callsOf('restore_agent').length === 1`, 'the task to be restored');
+    await page.waitFor(`document.querySelector('#agent-input')`, 'the composer to come back');
+    expect(await page.visible('#archived-bar')).toBe(false);
+    expect(await page.text('#status-line')).toContain('Setting up the worktree');
+    expect(await page.visible('.task-group-archive'), 'the archive is empty again').toBe(false);
 });
 
 test('Add project lists the projects Claude Code worked in and adds the one picked', async () => {

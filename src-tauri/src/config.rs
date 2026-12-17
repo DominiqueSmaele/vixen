@@ -136,7 +136,8 @@ impl Config {
 }
 
 pub const APPEARANCES: &[&str] = &["system", "light", "dark"];
-pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default", "allowAll"];
+/// What agents may do without asking. Plan: they only plan until the user approves the plan.
+pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default", "allowAll", crate::engine::plan::PLAN];
 /// Whose tools Claude Code agents use: their own, or Vixen's (served over MCP, as engine agents use them).
 pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 /// How many agents may work at once; empty is no limit.
@@ -225,6 +226,9 @@ pub struct Preferences {
     /// Send reports of crashes and errors, without code, prompts or keys, to the people making Vixen.
     #[serde(default = "yes")]
     pub error_reports: bool,
+    /// Look for a newer Vixen now and then, and download it to install on the next restart.
+    #[serde(default = "yes")]
+    pub check_for_updates: bool,
 }
 
 impl Default for Preferences {
@@ -249,6 +253,7 @@ impl Default for Preferences {
             banners: true,
             mail_notifications: false,
             error_reports: true,
+            check_for_updates: true,
         }
     }
 }
@@ -376,6 +381,7 @@ mod tests {
         assert_eq!(preferences.agent_budget, "", "and no spending limit");
         assert!(preferences.watch_pull_requests, "and pull requests watched");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
+        assert!(preferences.check_for_updates, "and Vixen looking for updates");
         assert_eq!(preferences.sound, "Glass");
     }
 
