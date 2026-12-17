@@ -833,8 +833,20 @@ function permissionOf(agent: AgentView | null): string {
 }
 
 /** The permission mode, on the bar only while it isn't the one set in Settings. It's chosen in the model menu. */
+/** "What should we build in shop?", naming the project the new task is for. */
+function newTaskHeadingHtml(project: Project | null): string {
+    return project ? `What should we build in <span class="new-task-project">${escapeHtml(project.name)}</span>?` : 'What should we work on?';
+}
+
+/**
+ * What the agent may do without asking. Under a new task's box it always shows, as the
+ * project does; on an open agent's bar only once it isn't the default.
+ */
 function permissionChipHtml(agent: AgentView | null): string {
     const value = permissionOf(agent);
+    if (!agent) {
+        return `<button type="button" class="under-button access-button ${value === 'allowAll' ? 'warn' : ''}" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
+    }
     if (value === agentState.defaultPermission) return '';
     return `<button type="button" class="composer-chip mode-chip ${value === 'allowAll' ? 'warn' : ''}" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
 }
@@ -1040,6 +1052,8 @@ function renderPickers(): void {
         slot.innerHTML = html(agent);
         slot.querySelector('.dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
     }
+    const heading = $('#new-task-heading');
+    if (heading && !agent) heading.innerHTML = newTaskHeadingHtml(newTaskProject());
     if (searching || agentState.openMenu === 'project') $<HTMLInputElement>('#project-search')?.focus();
     for (const menu of document.querySelectorAll<HTMLElement>('.model-picker.open > .dropdown-menu')) fitMenu(menu);
 }
@@ -1083,25 +1097,26 @@ function renderNewTask(main: HTMLElement): void {
             <div class="crumbs" data-tauri-drag-region><span class="crumb-title">New agent</span></div>
         </header>
         <div class="new-task">
-            <h2>What should we work on?</h2>
+            <h2 id="new-task-heading">${newTaskHeadingHtml(project)}</h2>
             <form class="composer composer-large" id="new-agent-composer" data-project="${escapeHtml(project?.id ?? '')}">
                 ${attachmentsHtml(`new:${project?.id}`)}
                 <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a GitHub or Linear issue link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
                     <div class="composer-options">
-                        <span id="project-slot">${projectPickerHtml(project)}</span>
                         <button type="button" class="plus-button" data-action="composer-more" aria-haspopup="menu" title="Attach images, use a template, lead a team, or start after another task">${agentIcons.plus}</button>
                         <span id="chips-slot" class="composer-chips">${composerChipsHtml(project)}</span>
                     </div>
                     <div class="composer-actions">
-                        <span id="permission-slot">${permissionChipHtml(null)}</span>
                         <span id="model-slot">${modelPickerHtml(null)}</span>
-                        <button class="send-button" type="submit" title="Start agent (Enter)">${agentIcons.send}</button>
+                        <button class="send-button" type="submit" title="Start (Enter). Shift+Enter starts a new line; ⌘N opens another new task.">${agentIcons.send}</button>
                     </div>
                 </div>
             </form>
+            <div class="composer-under">
+                <span id="project-slot">${projectPickerHtml(project)}</span>
+                <span id="permission-slot">${permissionChipHtml(null)}</span>
+            </div>
             <div class="composer-note" id="lead-note" ${agentState.leadChoice ? '' : 'hidden'}>${agentIcons.team}<span>${escapeHtml(Agents.LEAD_NOTE)}</span></div>
-            <div class="composer-hint">Enter to start · Shift+Enter for a new line · Paste or drop images · ⌘N for another agent</div>
         </div>`;
     autosize($<HTMLTextAreaElement>('#new-agent-input'));
     void loadBranches(project?.id);

@@ -3626,10 +3626,14 @@ button.panel-row:hover {
 }
 
 .new-task h2 {
-    margin: 0 0 16px;
-    font-size: 22px;
-    font-weight: 650;
+    max-width: 100%;
+    margin: 0 0 18px;
+    overflow: hidden;
+    font-size: 24px;
+    font-weight: 450;
     letter-spacing: -0.02em;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 /* ---- The new agent's project menu and + menu --------------------------------- */
@@ -3880,10 +3884,49 @@ button.panel-row:hover {
     margin-top: 1px;
 }
 
-.composer-hint {
-    margin-top: 10px;
-    color: var(--faint);
-    font-size: 11.5px;
+/* Under a new task's box: the project and branch on the left, what the agent may do on the right. */
+.composer-under {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: min(860px, 100%);
+    margin-top: 6px;
+    padding: 0 4px;
+}
+
+.composer-under .project-picker .dropdown-button,
+.under-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    box-shadow: none;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.composer-under .project-picker .dropdown-button:hover,
+.under-button:hover {
+    background: var(--surface-3);
+    color: var(--text);
+}
+
+.under-button svg {
+    width: 13px;
+    height: 13px;
+}
+
+.under-button.warn {
+    color: var(--amber);
+}
+
+.new-task-project {
+    font-weight: 700;
 }
 
 .empty-action {

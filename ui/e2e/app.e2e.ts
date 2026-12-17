@@ -48,7 +48,7 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 test('the app starts on a new task with its finished tasks under Settled', async () => {
     const page = await open();
-    expect(await page.text('#agent-main')).toContain('What should we work on?');
+    expect(await page.text('#new-task-heading')).toBe('What should we build in shop?');
     await page.click('[data-toggle-group="settled"]');
     expect(await page.text('#task-pane')).toContain('Add a confirmation page after signing up');
     expect(await page.text('#task-pane')).toContain('Explain how checkout works');
@@ -264,7 +264,7 @@ test('each button in the sidebar footer shows its view', async () => {
     }
     await page.click('[data-action="new-task"]');
     await page.waitFor(`document.querySelector('#view-agents.active')`, 'the agents view');
-    expect(await page.text('#agent-main')).toContain('What should we work on?');
+    expect(await page.text('#agent-main')).toContain('What should we build in shop?');
 });
 
 test('a task that only reads shows no branch and no worktree rows', async () => {
@@ -348,10 +348,10 @@ test('the terminal of a task that only reads waits for its worktree, then opens'
 
 test('Allow all can be picked for a new task and in Settings', async () => {
     const page = await open();
-    expect(await page.visible('.mode-chip'), 'the default mode needs no room on the bar').toBe(false);
-    await page.click('#model-slot [data-agent-model-menu]');
+    expect(await page.text('.composer-under .access-button'), 'under the box, beside the project').toBe('Auto');
+    await page.click('.composer-under .access-button');
     await page.click('[data-agent-permission="allowAll"]');
-    await page.waitFor(`document.querySelector('.mode-chip')?.innerText.includes('Allow all')`, 'the bar to say the mode is no longer the default');
+    await page.waitFor(`document.querySelector('.access-button.warn')?.innerText === 'Allow all'`, 'the mode under the box, in a warning colour');
     await page.click('#new-agent-input');
     await page.type('Clean up the cart');
     await page.press('Enter');
