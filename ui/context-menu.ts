@@ -45,6 +45,8 @@ function place(x: number, y: number, width: number, height: number, viewWidth: n
 // ---- In the app -------------------------------------------------------------------------
 
 const providers: Provider[] = [];
+/** Items every menu ends with, wherever it opens, such as Take Screenshot. */
+const everywhere: (() => MenuEntry[])[] = [];
 let menu: HTMLDivElement | null = null;
 let restoreFocus: HTMLElement | null = null;
 /** The button whose click is being handled, so a menu opened from it knows its button. */
@@ -63,6 +65,11 @@ const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (c) => h
  */
 function register<T extends HTMLElement = HTMLElement>(selector: string, build: (element: T, event: MouseEvent) => MenuEntry[] | null | undefined): void {
     providers.push({ selector, build: build as Provider['build'] });
+}
+
+/** End every right-click menu with these items, whatever was clicked. */
+function offerEverywhere(build: () => MenuEntry[]): void {
+    everywhere.push(build);
 }
 
 function close(): void {
@@ -259,6 +266,7 @@ export function installContextMenu() {
             }
         }
 
+        sections.push(...everywhere.map((build) => build()));
         open(event.clientX, event.clientY, join(sections));
     });
 
@@ -289,4 +297,4 @@ export function installContextMenu() {
     document.addEventListener('scroll', close, true);
 }
 
-export const ContextMenu = { SEPARATOR, tidy, join, place, register, open, close, copyQuietly, linkAndSelectionItems };
+export const ContextMenu = { SEPARATOR, tidy, join, place, register, offerEverywhere, open, close, copyQuietly, linkAndSelectionItems };

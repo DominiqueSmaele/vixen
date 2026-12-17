@@ -206,6 +206,16 @@ export class Page {
         await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', clickCount: 1 });
     }
 
+    /** Right-click the middle of `selector`, as a person would to open its menu. */
+    async rightClick(selector: string): Promise<void> {
+        await this.waitFor(`document.querySelector(${JSON.stringify(selector)})`, selector);
+        const box = await this.box(selector);
+        const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
+        await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'right', clickCount: 1 });
+        await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'right', clickCount: 1 });
+    }
+
     /** Rest the pointer on the middle of `selector`, as a person would to read its tooltip. */
     async hover(selector: string): Promise<void> {
         await this.waitFor(`document.querySelector(${JSON.stringify(selector)})`, selector);

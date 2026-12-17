@@ -1266,6 +1266,21 @@ test('an image in the conversation opens large on a click, and Escape or a click
     await page.waitFor(`!document.querySelector('.image-preview')`, 'a click to close it');
 });
 
+test('Take Screenshot ends every right-click menu and says the picture is on the clipboard', async () => {
+    const page = await open();
+    for (const where of ['#new-task-heading', '.sidebar']) {
+        await page.rightClick(where);
+        await page.waitFor(`document.querySelector('.context-menu')?.innerText.includes('Take Screenshot')`, `the menu on ${where}`);
+        await page.press('Escape');
+        await page.waitFor(`!document.querySelector('.context-menu')`, 'the menu to close');
+    }
+    await page.rightClick('#new-task-heading');
+    await page.clickText('.context-menu button', 'Take Screenshot');
+    await page.waitFor(`window.vixenFake.callsOf('take_screenshot').length === 1`, 'the screenshot to be taken');
+    await page.waitFor(`document.querySelector('#toasts')?.innerText.includes('on the clipboard')`, 'the toast');
+    expect(await page.eval<boolean>(`!document.querySelector('.context-menu')`), 'the menu is gone, out of the picture').toBe(true);
+});
+
 test('Fork From Here and Restore Files are small icons beside a message, named by their tooltips', async () => {
     const done = agent({
         id: 'done',

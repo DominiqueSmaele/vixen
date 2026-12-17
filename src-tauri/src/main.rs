@@ -12,6 +12,7 @@ mod process;
 mod providers;
 mod pty;
 mod reports;
+mod screenshot;
 mod secrets;
 mod services;
 mod settings;
@@ -1059,6 +1060,13 @@ fn finish_setup(state: State<AppState>) {
     config.save();
 }
 
+/// Take Screenshot, from the right-click menu: the user drags out an area of the screen, which
+/// goes to the clipboard. False if they pressed Escape.
+#[tauri::command]
+async fn take_screenshot() -> Result<bool, String> {
+    screenshot::take().await
+}
+
 /// Links in a mail preview open in the default browser, never inside the app.
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
@@ -1351,6 +1359,7 @@ fn main() {
             open_database,
             open_data_folder,
             open_url,
+            take_screenshot,
             list_projects,
             choose_project_folder,
             add_project,
