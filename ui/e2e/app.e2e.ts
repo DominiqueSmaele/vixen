@@ -121,9 +121,11 @@ test('the + menu turns on Lead and Start after as chips that turn them off again
     await page.click('[data-action="composer-more"]');
     await page.clickText('.context-item', 'Lead a team');
     await page.waitFor(`document.querySelector('.composer-chip')?.innerText.includes('Lead')`, 'the Lead chip');
-    expect(await page.visible('#lead-note')).toBe(true);
-    const [note, composer] = await Promise.all([page.box('#lead-note'), page.box('#new-agent-composer')]);
-    expect({ x: note.x, width: note.width }, 'the note lines up with the box above it').toEqual({ x: composer.x, width: composer.width });
+    expect(await page.visible('#lead-hint'), 'what Lead does stays hidden until the chip is hovered').toBe(false);
+    await page.hover('.composer-chip[data-action="toggle-lead"]');
+    await page.waitFor(`getComputedStyle(document.querySelector('#lead-hint')).opacity === '1'`, 'the explanation on hover');
+    expect(await page.text('#lead-hint')).toContain('leads a team');
+    expect(await page.clipped('#agent-main'), 'the explanation fits on the page').toEqual([]);
     await page.click('[data-action="composer-more"]');
     expect(
         await page.eval<string | null>(`[...document.querySelectorAll('.context-item')].find((item) => item.innerText.includes('Lead a team'))?.getAttribute('aria-checked')`),
@@ -131,7 +133,7 @@ test('the + menu turns on Lead and Start after as chips that turn them off again
     await page.press('Escape');
     await page.click('.composer-chip[data-action="toggle-lead"]');
     await page.waitFor(`!document.querySelector('.composer-chip')`, 'the chip to go');
-    expect(await page.visible('#lead-note')).toBe(false);
+    expect(await page.eval<boolean>(`!document.querySelector('#lead-hint')`), 'and its explanation with it').toBe(true);
 
     await page.click('[data-action="composer-more"]');
     await page.clickText('.context-item', 'Start after another task');

@@ -1077,7 +1077,7 @@ function composerChipsHtml(project: Project | null): string {
     const after = Agents.followable(agentState.agents, project?.id ?? '').find((agent) => agent.id === agentState.afterChoice);
     return [
         agentState.leadChoice
-            ? `<button type="button" class="composer-chip" data-action="toggle-lead" title="Don't lead a team">${agentIcons.team}<span>Lead</span>${agentIcons.cross}</button>`
+            ? `<span class="hint-anchor"><button type="button" class="composer-chip" data-action="toggle-lead" aria-describedby="lead-hint" aria-label="Lead a team (click to turn off)">${agentIcons.team}<span>Lead</span>${agentIcons.cross}</button><span class="hover-card" id="lead-hint" role="tooltip">${agentIcons.team}<span>${escapeHtml(Agents.LEAD_NOTE)}</span></span></span>`
             : '',
         after
             ? `<button type="button" class="composer-chip" data-action="start-right-away" title="Start right away instead">${agentIcons.clock}<span class="composer-chip-label">After ${escapeHtml(after.title)}</span>${agentIcons.cross}</button>`
@@ -1227,7 +1227,6 @@ function renderNewTask(main: HTMLElement): void {
                 <span id="project-slot">${projectPickerHtml(project)}</span>
                 <span id="permission-slot">${permissionChipHtml(null)}</span>
             </div>
-            <div class="composer-note" id="lead-note" ${agentState.leadChoice ? '' : 'hidden'}>${agentIcons.team}<span>${escapeHtml(Agents.LEAD_NOTE)}</span></div>
         </div>`;
     autosize($<HTMLTextAreaElement>('#new-agent-input'));
     void loadBranches(project?.id);
@@ -1973,7 +1972,6 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'toggle-lead':
             agentState.leadChoice = !agentState.leadChoice;
             renderPickers();
-            $('#lead-note')?.toggleAttribute('hidden', !agentState.leadChoice);
             break;
         case 'review':
             if (agent) reviewAgent(agent).catch(() => {});

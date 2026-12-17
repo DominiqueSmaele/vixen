@@ -207,6 +207,13 @@ export class Page {
         await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', clickCount: 1 });
     }
 
+    /** Rest the pointer on the middle of `selector`, as a person would to read its tooltip. */
+    async hover(selector: string): Promise<void> {
+        await this.waitFor(`document.querySelector(${JSON.stringify(selector)})`, selector);
+        const box = await this.box(selector);
+        await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x + box.width / 2, y: box.y + box.height / 2 });
+    }
+
     /** Click the first element matching `selector` whose text contains `text`, such as a menu item. */
     async clickText(selector: string, text: string): Promise<void> {
         const found = `[...document.querySelectorAll(${JSON.stringify(selector)})].find((element) => element.innerText.includes(${JSON.stringify(text)}))`;
