@@ -3407,6 +3407,8 @@ svg.provider-icon.plain {
     right: 14px;
     width: 252px;
     max-height: calc(100% - 20px);
+    /* Rows shorten their text to fit; the panel never scrolls sideways. */
+    overflow-x: hidden;
     overflow-y: auto;
     border: 1px solid var(--border-strong);
     border-radius: 12px;
@@ -4543,7 +4545,17 @@ a.panel-row {
 }
 
 .warning-row .panel-value {
+    display: block;
+    flex-shrink: 0;
+    max-width: 45%;
+    overflow: hidden;
     color: var(--amber);
+    text-overflow: ellipsis;
+}
+
+/* "Also changed by …" names another task, however long its title: the name gives way. */
+.warning-row > span:not(.panel-value):has(+ .panel-value) {
+    flex-shrink: 1;
 }
 
 .overlap-hint {

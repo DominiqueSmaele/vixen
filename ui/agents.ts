@@ -582,7 +582,7 @@ function standingHtml(agent: AgentView): string {
     const rows = overlaps.map(
         (overlap) => `
             <button class="panel-row warning-row" data-open-agent="${escapeHtml(overlap.agent.id)}" title="Also changed by ${escapeHtml(overlap.agent.title)}: ${escapeHtml(overlap.files.join(', '))}">
-                ${agentIcons.alert}<span>Also changed by ${escapeHtml(overlap.agent.title)}</span><span class="panel-value mono">${escapeHtml(Agents.fileList(overlap.files, 2))}</span>
+                ${agentIcons.alert}<span class="panel-name">Also changed by ${escapeHtml(overlap.agent.title)}</span><span class="panel-value mono">${escapeHtml(Agents.fileList(overlap.files, 2))}</span>
             </button>`,
     );
     if (agent.behind) {

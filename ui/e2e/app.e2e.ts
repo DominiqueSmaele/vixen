@@ -557,7 +557,18 @@ const longTask = agent({
 });
 
 test('very long project and branch names are shortened without pushing anything out of the window', async () => {
-    const page = await open({ projects: [longProject], agents: [longTask], transcripts: { 'long-task': [{ kind: 'user', text: longTask.title }] } }, { width: 1000, height: 700 });
+    // Another long-named task changed the same file, so the panel warns with its name.
+    const alsoChanging = agent({
+        ...longTask,
+        id: 'also-changing',
+        title: `Live agent activity and thinking display, ${longTask.title}`,
+        branch: `${longTask.branch}-2`,
+        worktree: `${longTask.worktree}-2`,
+    });
+    const page = await open(
+        { projects: [longProject], agents: [longTask, alsoChanging], transcripts: { 'long-task': [{ kind: 'user', text: longTask.title }] } },
+        { width: 1000, height: 700 },
+    );
     await page.click('[data-agent-project-menu]');
     await page.click('[data-choose-project="long"]');
     await page.waitFor(`document.querySelector('#project-slot')?.innerText.includes('customer-loyalty')`, 'the long project to be chosen');
@@ -574,6 +585,11 @@ test('very long project and branch names are shortened without pushing anything 
     expect(await page.clipped('#agent-main'), 'open task').toEqual([]);
     expect(await page.clipped('#task-pane'), 'sidebar').toEqual([]);
     expect(await page.overflowsSideways()).toBe(false);
+    expect(await page.text('.side-panel .warning-row'), 'the warning names the other task').toContain('Also changed by');
+    expect(
+        await page.eval<boolean>(`(() => { const panel = document.querySelector('.side-panel'); return panel.scrollWidth <= panel.clientWidth; })()`),
+        'the panel fits its rows',
+    ).toBe(true);
     for (const selector of ['.side-panel', '#agent-composer', `.task-card[data-agent="long-task"]`]) {
         const box = await page.box(selector);
         expect(box.x + box.width, `${selector} stays in the window`).toBeLessThanOrEqual(1000);
