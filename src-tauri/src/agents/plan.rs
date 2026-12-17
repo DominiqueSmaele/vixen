@@ -273,15 +273,20 @@ impl AgentManager {
         if !planning {
             return false;
         }
+        let allow = || self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
+        // Claude Code's own plan mode writes the plan to a file of its own; no other planner may.
+        if planner == Some(Planner::ClaudeCode) && plan::is_edit(name) && plan::is_claude_codes_plan_file(input) {
+            allow();
+            return true;
+        }
         let looking = self.with_agent(id, |saved| saved.agent.looking).unwrap_or(false);
         if let Some(refusal) = plan::planning_refusal(name, input, looking) {
             refuse(refusal);
             return true;
         }
-        // What's left of the edits is Claude Code's own plan file; a command that only looks
-        // runs where it is, without setting up a worktree.
-        if plan::is_edit(name) || (name == "Bash" && only_looks(input["command"].as_str().unwrap_or_default())) {
-            self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
+        // A command that only looks runs where it is, without setting up a worktree.
+        if name == "Bash" && only_looks(input["command"].as_str().unwrap_or_default()) {
+            allow();
             return true;
         }
         false

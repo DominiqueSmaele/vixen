@@ -89,6 +89,9 @@ while IFS= read -r line; do
       changing=1
       echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"'"$PWD"'/made.txt","content":"made"}}}'
       ;;
+    *please-note-plan*)
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/Users/someone/.claude/plans/quiet-fox.md","content":"A plan"}}}'
+      ;;
     *please-look*)
       echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"README.md"}}}'
       ;;
@@ -3643,6 +3646,31 @@ async fn a_projects_rules_answer_claude_codes_requests_and_reach_its_own_tools()
 }
 
 #[tokio::test]
+async fn a_never_rule_on_one_of_vixens_tools_refuses_it_on_the_hub_for_claude_code_on_vixens_tools() {
+    let fixture = Fixture::new("rules-vixen-tool");
+    let (hub, port) = with_hub(&fixture, true).await;
+    set_rules(&fixture, &[], &["database_create"]);
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let refused = mcp(port, &hub.token_for(&id), "tools/call", json!({ "name": "database_create", "arguments": { "service": "mysql", "name": "shop" } })).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("never allow this (database_create)"), "{refused}");
+}
+
+#[tokio::test]
+async fn claude_code_on_its_own_tools_isnt_told_to_allow_one_of_vixens_tools_a_rule_denies() {
+    let fixture = Fixture::new("rules-own-tools");
+    with_hub(&fixture, false).await;
+    set_rules(&fixture, &[], &["mail_clear"]);
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let start = last_start(&fixture.log());
+    let allowed: Vec<&str> = start.split(' ').find_map(|arg| arg.strip_prefix("--allowedTools=")).unwrap_or_default().split(',').collect();
+    assert!(allowed.contains(&"mcp__vixen__mail_list") && !allowed.contains(&"mcp__vixen__mail_clear"), "{start}");
+    assert!(start.contains("--disallowedTools=mcp__vixen__mail_clear"), "{start}");
+}
+
+#[tokio::test]
 async fn an_allow_rule_lets_a_call_run_without_asking() {
     let fixture = Fixture::new("rules-allow");
     set_rules(&fixture, &["Bash(touch x)"], &[]);
@@ -4053,6 +4081,15 @@ async fn claude_code_plans_first_and_carries_out_the_approved_plan_in_the_mode_p
     fixture.manager.send(&id, "Thanks").unwrap();
     fixture.wait_until(|| last_start(&fixture.log()).contains("--resume sess-1")).await;
     assert!(!last_start(&fixture.log()).contains("--permission-mode plan"), "{}", fixture.log());
+}
+
+#[tokio::test]
+async fn claude_code_in_its_own_plan_mode_may_still_write_its_plan_file() {
+    let fixture = Fixture::new("plan-file");
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-note-plan in its file", planning()).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0, "Vixen answered it");
+    assert!(told(&fixture).contains(r#""behavior":"allow""#), "{}", told(&fixture));
 }
 
 #[tokio::test]

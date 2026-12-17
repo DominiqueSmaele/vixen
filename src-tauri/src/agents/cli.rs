@@ -46,7 +46,8 @@ impl Reply {
 }
 
 /// How an agent reaches Vixen's own tools over MCP: the hub's address, the agent's token, and
-/// the tools that may run without asking under its permission mode.
+/// the tools that may run without asking: those its permission mode allows and its project's
+/// rules don't deny.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpAccess {
     pub url: String,

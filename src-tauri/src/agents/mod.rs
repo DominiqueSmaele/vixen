@@ -2182,7 +2182,8 @@ impl AgentManager {
             if self.answer_while_looking(id, request_id, tool_name, input) {
                 return;
             }
-            if ruling == Some(Ruling::Allow) || self.decide_for_vixen_tools(id, tool_name, input) == Some(Decision::Allow) {
+            let unknown = changes_unknown_files(tool_name, input);
+            if !unknown && (ruling == Some(Ruling::Allow) || self.decide_for_vixen_tools(id, tool_name, input) == Some(Decision::Allow)) {
                 self.write(id, Input::Permission { request_id: request_id.clone(), allow: true, input: input.clone() });
                 return;
             }
@@ -2364,7 +2365,7 @@ impl AgentManager {
         let reachable = mode == engine::tools::ALLOW_ALL || paths.iter().all(|path| inside(path, &[&worktree, &project.path]));
         // Vixen's own tools are decided as Vixen decides them for every agent.
         let decision = self.tools.get().map_or_else(|| engine::tools::decide(&mode, tool_name, input), |tools| tools.decide(id, &mode, tool_name, input));
-        if reachable && decision == Decision::Allow {
+        if reachable && decision == Decision::Allow && !changes_unknown_files(tool_name, input) {
             self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
             return true;
         }
@@ -2728,9 +2729,17 @@ fn set_up_note(worktree: &Path, branch: &str, base: &str, project: &Path, env: &
     )
 }
 
-/// The paths a tool call names: Claude Code's and Vixen's file tools use these keys.
+/// The paths a tool call names: Claude Code's and Vixen's file tools use these keys, and a
+/// change to several files (Codex's) lists them all in `paths`.
 fn paths_in(input: &Value) -> Vec<&str> {
-    ["file_path", "notebook_path", "path"].iter().filter_map(|key| input[*key].as_str()).collect()
+    let named = ["file_path", "notebook_path", "path"].iter().filter_map(|key| input[*key].as_str());
+    named.chain(input["paths"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect()
+}
+
+/// Whether a call changes files without saying which, so neither the rules nor the worktree
+/// check can judge it: Codex can ask about a change it didn't announce. The user decides.
+fn changes_unknown_files(tool_name: &str, input: &Value) -> bool {
+    engine::plan::is_edit(tool_name) && paths_in(input).iter().all(|path| path.trim().is_empty())
 }
 
 /// Whether `path` is inside one of `folders`. A relative path is, unless it climbs out.

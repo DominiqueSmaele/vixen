@@ -9,6 +9,7 @@ mod tools;
 mod worktree;
 
 use crate::agents::{AgentManager, AgentTools};
+use crate::engine::rules::Ruling;
 use crate::engine::tools::{BoxFuture, Decision, Extras, Outcome, Spec, fail};
 use crate::mail::{MailStore, MailSummary};
 use crate::services::ServiceView;
@@ -359,6 +360,21 @@ impl Hub {
 /// The hub as the agent manager sees it: tools for both runtimes.
 pub struct HubTools(pub Arc<Hub>);
 
+impl HubTools {
+    /// Vixen's tools a coding CLI may run for agent `agent_id` without asking: those its
+    /// permission mode allows, less those the project's rules never allow. The hub refuses a
+    /// denied call in any case (see `call_for`); left out here, the CLI asks Vixen first too.
+    fn pre_approved(&self, agent_id: &str, permission_mode: &str) -> Vec<String> {
+        let rules = self.0.agents().and_then(|agents| agents.rules_for(agent_id));
+        let denied = |name: &str| rules.as_ref().is_some_and(|(rules, root)| matches!(rules.decide(name, &json!({}), root), Some(Ruling::Deny(_))));
+        tools::specs(&self.0, agent_id)
+            .into_iter()
+            .filter(|spec| tools::decide(permission_mode, &spec.name, &json!({})) == Decision::Allow && !denied(&spec.name))
+            .map(|spec| spec.name)
+            .collect()
+    }
+}
+
 impl AgentTools for HubTools {
     fn extras(&self, agent_id: &str) -> Option<Arc<dyn Extras>> {
         Some(Arc::new(EngineTools { hub: self.0.clone(), agent: agent_id.to_string() }))
@@ -370,11 +386,7 @@ impl AgentTools for HubTools {
             return None;
         }
         let config = self.0.mcp_config(&self.0.token_for(agent_id));
-        let allowed = tools::specs(&self.0, agent_id)
-            .into_iter()
-            .filter(|spec| tools::decide(permission_mode, &spec.name, &json!({})) == Decision::Allow)
-            .map(|spec| format!("mcp__{SERVER_NAME}__{}", spec.name))
-            .collect();
+        let allowed = self.pre_approved(agent_id, permission_mode).into_iter().map(|name| format!("mcp__{SERVER_NAME}__{name}")).collect();
         Some((config, allowed))
     }
 
@@ -383,8 +395,7 @@ impl AgentTools for HubTools {
         if port == 0 {
             return None;
         }
-        let allowed =
-            tools::specs(&self.0, agent_id).into_iter().filter(|spec| tools::decide(permission_mode, &spec.name, &json!({})) == Decision::Allow).map(|spec| spec.name).collect();
+        let allowed = self.pre_approved(agent_id, permission_mode);
         Some(crate::agents::cli::McpAccess { url: format!("http://127.0.0.1:{port}/mcp"), token: self.0.token_for(agent_id), allowed })
     }
 
