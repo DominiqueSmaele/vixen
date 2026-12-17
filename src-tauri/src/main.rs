@@ -115,19 +115,10 @@ fn get_relay(state: State<AppState>) -> mail_relay::Relay {
 #[tauri::command]
 async fn release_mail(state: State<'_, AppState>, store: State<'_, Arc<MailStore>>, id: String, to: String) -> Result<(), String> {
     let relay = state.config.lock().unwrap().relay.clone();
-    if !relay.is_set_up() {
-        return Err("Set up an outgoing server in Settings > Mail to send mail on to a real inbox.".into());
-    }
-    let addresses = mail_relay::recipients(&to)?;
-    let detail = store.peek(&id)?;
-    let sender = if relay.from.is_empty() { mail_relay::bare_address(&detail.summary.from).to_string() } else { relay.from.clone() };
-    if sender.is_empty() {
-        return Err("This mail has no sender. Enter one under Sender in Settings > Mail.".into());
-    }
-    let password = state.key_of(mail_relay::PASSWORD_ACCOUNT);
-    mail_relay::send(&relay, password.as_deref(), detail.source.as_bytes(), &sender, &addresses).await?;
+    let password = if relay.is_set_up() { state.key_of(mail_relay::PASSWORD_ACCOUNT) } else { None };
+    let sent_to = mail_relay::release(&store, &relay, password.as_deref(), &id, &to).await?;
     let mut config = state.config.lock().unwrap();
-    config.relay.last_to = addresses.join(", ");
+    config.relay.last_to = sent_to;
     config.save();
     Ok(())
 }

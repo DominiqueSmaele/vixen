@@ -135,14 +135,59 @@ impl Session {
     }
 }
 
-async fn tls(host: &str, stream: Box<dyn Stream>) -> Result<Box<dyn Stream>, String> {
-    let connector = native_tls::TlsConnector::new().map_err(|error| error.to_string())?;
-    let stream = tokio_native_tls::TlsConnector::from(connector).connect(host, stream).await.map_err(|error| format!("A secure connection to {host} failed: {error}."))?;
+/// Secure the connection, trusting the certificates macOS trusts and, in tests, `trusted` too.
+async fn tls(host: &str, stream: Box<dyn Stream>, trusted: &[native_tls::Certificate]) -> Result<Box<dyn Stream>, String> {
+    let mut builder = native_tls::TlsConnector::builder();
+    for certificate in trusted {
+        builder.add_root_certificate(certificate.clone());
+    }
+    let connector = builder.build().map_err(|error| error.to_string())?;
+    let stream = tokio_native_tls::TlsConnector::from(connector).connect(host, stream).await.map_err(|error| {
+        let error = error.to_string();
+        let error = error.trim_end_matches('.');
+        if error.to_lowercase().contains("trust") || error.to_lowercase().contains("certificate") {
+            format!("A secure connection to {host} failed: {error}. If the server uses a certificate it made itself, mark that certificate as trusted in Keychain Access, then try again.")
+        } else {
+            format!("A secure connection to {host} failed: {error}.")
+        }
+    })?;
     Ok(Box::new(stream))
 }
 
+/// Send the caught mail `id` on to the addresses in `to`, through `relay`. Gives back the
+/// addresses it went to, to offer the next time.
+pub async fn release(store: &crate::mail::MailStore, relay: &Relay, password: Option<&str>, id: &str, to: &str) -> Result<String, String> {
+    release_trusting(store, relay, password, id, to, &[]).await
+}
+
+async fn release_trusting(
+    store: &crate::mail::MailStore,
+    relay: &Relay,
+    password: Option<&str>,
+    id: &str,
+    to: &str,
+    trusted: &[native_tls::Certificate],
+) -> Result<String, String> {
+    if !relay.is_set_up() {
+        return Err("Set up an outgoing server in Settings > Mail to send mail on to a real inbox.".into());
+    }
+    let addresses = recipients(to)?;
+    let detail = store.peek(id)?;
+    let sender = if relay.from.is_empty() { bare_address(&detail.summary.from).to_string() } else { relay.from.clone() };
+    if sender.is_empty() {
+        return Err("This mail has no sender. Enter one under Sender in Settings > Mail.".into());
+    }
+    deliver(relay, password, detail.source.as_bytes(), &sender, &addresses, trusted).await?;
+    Ok(addresses.join(", "))
+}
+
 /// Send the message `raw` to `to`, from `sender`, through `relay`.
-pub async fn send(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str, to: &[String]) -> Result<(), String> {
+#[cfg(test)]
+async fn send(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str, to: &[String]) -> Result<(), String> {
+    deliver(relay, password, raw, sender, to, &[]).await
+}
+
+async fn deliver(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str, to: &[String], trusted: &[native_tls::Certificate]) -> Result<(), String> {
     let host = relay.host.trim().to_string();
     let connect = TcpStream::connect((host.as_str(), relay.port));
     let tcp = tokio::time::timeout(STEP_TIMEOUT, connect)
@@ -151,7 +196,7 @@ pub async fn send(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &st
         .map_err(|error| format!("Vixen couldn't reach {host} on port {}: {error}. Check the server and port in Settings > Mail.", relay.port))?;
     let mut stream: Box<dyn Stream> = Box::new(tcp);
     if relay.security == "tls" {
-        stream = tls(&host, stream).await?;
+        stream = tls(&host, stream, trusted).await?;
     }
     let mut session = Session { stream: BufReader::new(stream), host: host.clone() };
     let (code, text) = session.reply().await?;
@@ -165,7 +210,7 @@ pub async fn send(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &st
         }
         session.step("STARTTLS", 220, "to secure the connection").await?;
         let plain = session.stream.into_inner();
-        session = Session { stream: BufReader::new(tls(&host, plain).await?), host: host.clone() };
+        session = Session { stream: BufReader::new(tls(&host, plain, trusted).await?), host: host.clone() };
         extensions = session.hello().await?;
     }
     if !relay.username.is_empty() {
@@ -273,6 +318,174 @@ mod tests {
         let error = send(&relay, None, b"x", "a@b.example", &["c@d.example".into()]).await.unwrap_err();
 
         assert_eq!(error, "127.0.0.1 refused the address c@d.example: 550 5.7.1 Relaying denied");
+    }
+
+    /// What the test mail server below was told, and whether the connection was secure by then.
+    #[derive(Debug, Default)]
+    struct Heard {
+        /// The username and password, and whether they came over TLS.
+        sign_in: Option<(String, String, bool)>,
+        envelope: Vec<String>,
+        /// The message, and whether it came over TLS.
+        message: Option<(String, bool)>,
+    }
+
+    /// A certificate for localhost and 127.0.0.1 that a test server made itself, as a local or
+    /// company mail server does. Made with the `openssl` every Mac has, in `dir`.
+    fn own_certificate(dir: &std::path::Path) -> (native_tls::Certificate, native_tls::Identity) {
+        std::fs::create_dir_all(dir).unwrap();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let made = std::process::Command::new("/usr/bin/openssl")
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-subj", "/CN=localhost"])
+            .args(["-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-addext", "extendedKeyUsage=serverAuth", "-keyout"])
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let (cert, key) = (std::fs::read(cert).unwrap(), std::fs::read(key).unwrap());
+        (native_tls::Certificate::from_pem(&cert).unwrap(), native_tls::Identity::from_pkcs8(&cert, &key).unwrap())
+    }
+
+    /// A mail server on this Mac with a certificate of its own. With `implicit` it speaks TLS
+    /// from the start; otherwise it offers STARTTLS, and signing in only once it's secure, as
+    /// real servers do. It serves one connection.
+    async fn secure_server(name: &str, implicit: bool) -> (u16, native_tls::Certificate, Arc<std::sync::Mutex<Heard>>) {
+        let dir = std::env::temp_dir().join(format!("vixen-relay-tls-{name}-{}", std::process::id()));
+        let (certificate, identity) = own_certificate(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let acceptor = tokio_native_tls::TlsAcceptor::from(native_tls::TlsAcceptor::new(identity).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heard = Arc::new(std::sync::Mutex::new(Heard::default()));
+        let told = heard.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut secure = implicit;
+            let stream: Box<dyn Stream> = if implicit {
+                match acceptor.accept(socket).await {
+                    Ok(tls) => Box::new(tls),
+                    Err(_) => return,
+                }
+            } else {
+                Box::new(socket)
+            };
+            let mut stream = BufReader::new(stream);
+            stream.write_all(b"220 own-cert.test ready\r\n").await.unwrap();
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let line = line.trim_end().to_string();
+                let answer = if line.starts_with("EHLO") {
+                    if secure { "250-own-cert.test\r\n250 AUTH PLAIN LOGIN\r\n" } else { "250-own-cert.test\r\n250 STARTTLS\r\n" }.to_string()
+                } else if line == "STARTTLS" {
+                    stream.write_all(b"220 Go ahead\r\n").await.unwrap();
+                    // A client that doesn't trust the certificate hangs up here.
+                    let Ok(tls) = acceptor.accept(stream.into_inner()).await else { return };
+                    stream = BufReader::new(Box::new(tls));
+                    secure = true;
+                    continue;
+                } else if let Some(credentials) = line.strip_prefix("AUTH PLAIN ") {
+                    let decoded = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(credentials).unwrap()).unwrap();
+                    let mut parts = decoded.split('\0').skip(1);
+                    told.lock().unwrap().sign_in = Some((parts.next().unwrap_or_default().into(), parts.next().unwrap_or_default().into(), secure));
+                    "235 Signed in\r\n".into()
+                } else if line.starts_with("MAIL FROM:") || line.starts_with("RCPT TO:") {
+                    told.lock().unwrap().envelope.push(line.clone());
+                    "250 OK\r\n".into()
+                } else if line == "DATA" {
+                    stream.write_all(b"354 Go on\r\n").await.unwrap();
+                    let mut message = String::new();
+                    loop {
+                        let mut line = String::new();
+                        stream.read_line(&mut line).await.unwrap();
+                        if line == ".\r\n" {
+                            break;
+                        }
+                        message.push_str(&line);
+                    }
+                    told.lock().unwrap().message = Some((message, secure));
+                    "250 Queued\r\n".into()
+                } else if line == "QUIT" {
+                    let _ = stream.write_all(b"221 Bye\r\n").await;
+                    return;
+                } else {
+                    "502 Not here\r\n".into()
+                };
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (port, certificate, heard)
+    }
+
+    /// A mail an app sent to Vixen's catcher, caught the usual way, over SMTP.
+    async fn caught_mail(name: &str) -> (Arc<MailStore>, String) {
+        let (store, port) = catcher(name).await;
+        let relay = Relay { host: "127.0.0.1".into(), port, security: "none".into(), ..Relay::default() };
+        let raw = b"From: Shop <shop@example.com>\nTo: ann@example.com\nSubject: Your receipt\n\nThanks for your order.\n";
+        send(&relay, None, raw, "shop@example.com", &["ann@example.com".into()]).await.unwrap();
+        let id = store.list()[0].id.clone();
+        (store, id)
+    }
+
+    fn own_cert_relay(port: u16, security: &str) -> Relay {
+        Relay { host: "localhost".into(), port, security: security.into(), username: "me@company.example".into(), ..Relay::default() }
+    }
+
+    #[tokio::test]
+    async fn a_caught_mail_goes_on_over_starttls_signed_in_to_a_server_with_its_own_trusted_certificate() {
+        let (store, id) = caught_mail("starttls-own").await;
+        let (port, certificate, heard) = secure_server("starttls", false).await;
+
+        let sent_to = release_trusting(&store, &own_cert_relay(port, "starttls"), Some("hunter2"), &id, "me@real.example, qa@real.example", &[certificate]).await.unwrap();
+
+        assert_eq!(sent_to, "me@real.example, qa@real.example");
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.sign_in, Some(("me@company.example".into(), "hunter2".into(), true)), "signed in, only once the connection was secure");
+        assert_eq!(heard.envelope, ["MAIL FROM:<shop@example.com>", "RCPT TO:<me@real.example>", "RCPT TO:<qa@real.example>"], "from the mail's own sender");
+        let (message, secure) = heard.message.clone().unwrap();
+        assert!(secure);
+        assert!(message.contains("Subject: Your receipt\r\n") && message.contains("Thanks for your order."), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_caught_mail_goes_on_over_tls_from_the_start() {
+        let (store, id) = caught_mail("tls-own").await;
+        let (port, certificate, heard) = secure_server("tls", true).await;
+        let relay = Relay { from: "qa@company.example".into(), ..own_cert_relay(port, "tls") };
+
+        release_trusting(&store, &relay, Some("hunter2"), &id, "me@real.example", &[certificate]).await.unwrap();
+
+        let heard = heard.lock().unwrap();
+        assert!(heard.sign_in.as_ref().is_some_and(|(_, _, secure)| *secure));
+        assert_eq!(heard.envelope[0], "MAIL FROM:<qa@company.example>", "the sender set in Settings");
+        assert!(heard.message.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_server_whose_own_certificate_isnt_trusted_gets_no_password_and_no_mail() {
+        for (name, security, implicit) in [("untrusted-starttls", "starttls", false), ("untrusted-tls", "tls", true)] {
+            let (store, id) = caught_mail(name).await;
+            let (port, _certificate, heard) = secure_server(name, implicit).await;
+
+            let error = release(&store, &own_cert_relay(port, security), Some("hunter2"), &id, "me@real.example").await.unwrap_err();
+
+            assert!(error.starts_with("A secure connection to localhost failed") && error.contains("Keychain Access"), "{security}: {error}");
+            let heard = heard.lock().unwrap();
+            assert!(heard.sign_in.is_none() && heard.message.is_none(), "{security}: {heard:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn releasing_says_what_to_set_up_before_anything_is_sent() {
+        let (store, id) = caught_mail("unset").await;
+        let error = release(&store, &Relay::default(), None, &id, "me@real.example").await.unwrap_err();
+        assert!(error.contains("Settings > Mail"), "{error}");
+        let error = release(&store, &own_cert_relay(1025, "none"), None, &id, "").await.unwrap_err();
+        assert!(error.contains("Enter an email address"), "{error}");
     }
 
     #[test]
