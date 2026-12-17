@@ -778,7 +778,6 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
     const query = agentState.modelQuery;
     const provider = agentState.modelProvider ?? Agents.modelMenuProvider(groups, value);
     const models = Agents.modelMenuModels(groups, provider, query);
-    const check = '<svg class="option-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
     const rail =
         groups.length > 1
             ? `<div class="model-rail" role="tablist" aria-label="Providers">${groups
@@ -789,12 +788,6 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
                   .join('')}</div>`
             : '';
     const list = modelListHtml(models, groups, value, query);
-    const efforts = Settings.efforts
-        .map(
-            (choice) =>
-                `<button type="button" class="effort-choice effort-line ${choice.value === effort ? 'selected' : ''}" data-agent-effort="${escapeHtml(choice.value)}" aria-pressed="${choice.value === effort}" title="${escapeHtml(choice.help)}">${effortMeterHtml(choice.value)}${effortNameHtml(choice.value)}${choice.value === effort ? check : ''}</button>`,
-        )
-        .join('');
     const permission = permissionOf(agent);
     const modes = Settings.permissionModes
         .map(
@@ -812,7 +805,7 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
                 </div>
                 <div class="model-effort-col" role="group" aria-label="Effort">
                     <div class="model-col-head"><span>Effort</span><span class="model-col-model">${escapeHtml(label)}</span></div>
-                    ${efforts}
+                    ${effortListHtml(effort)}
                 </div>
             </div>
             <div class="model-menu-foot" role="group" aria-label="Permissions">${agentIcons.shield}<div class="effort-row">${modes}</div></div>
@@ -949,11 +942,33 @@ async function pickPermission(value: string): Promise<void> {
     }
 }
 
-/** Five bars that fill, and warm, as effort goes up. */
-function effortMeterHtml(value: string): string {
-    const level = Settings.effortLevel(value);
-    const bars = [1, 2, 3, 4, 5].map((bar) => `<i class="${bar <= level ? 'on' : ''}"></i>`).join('');
-    return `<span class="effort-meter level-${level}" aria-hidden="true">${bars}</span>`;
+/**
+ * Effort as a list that lines up with the models beside it: each level's name, and a short
+ * bar that fills further, in purple, from Low to Max.
+ */
+function effortListHtml(effort: string): string {
+    const last = Settings.efforts.length - 1;
+    const check = '<svg class="option-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
+    return Settings.efforts
+        .map((choice, index) => {
+            const picked = choice.value === effort;
+            return `<button type="button" class="effort-choice effort-line level-${index} ${picked ? 'selected' : ''}" data-agent-effort="${escapeHtml(choice.value)}" aria-pressed="${picked}" title="${escapeHtml(choice.help)}">${effortNameHtml(choice.value)}<span class="effort-bar" style="--level: ${index / last}"><i></i></span>${check}</button>`;
+        })
+        .join('');
+}
+
+/** Show `effort` in the open model menu and on its button without drawing the menu again. */
+function showEffort(effort: string): void {
+    const list = $('#model-slot .model-effort-col');
+    if (!list) return renderPickers();
+    list.querySelectorAll<HTMLElement>('[data-agent-effort]').forEach((row) => {
+        const picked = row.dataset.agentEffort === effort;
+        row.classList.toggle('selected', picked);
+        row.setAttribute('aria-pressed', String(picked));
+    });
+    const button = $('#model-slot .dropdown-button');
+    button?.querySelector('.dropdown-button-detail')?.remove();
+    if (button && effort) button.querySelector('svg:last-child')?.insertAdjacentHTML('beforebegin', effortNameHtml(effort, 'dropdown-button-detail'));
 }
 
 /** An effort's name, dressed for how hard it thinks: a gradient at Extra high, a shimmer at Max. */
@@ -965,24 +980,22 @@ function effortLabel(value: string): string {
     return Settings.efforts.find((effort) => effort.value === value)?.label ?? 'Default';
 }
 
+/** Pick an effort. The menu stays open, so a model can be picked to go with it. */
 async function pickEffort(value: string): Promise<void> {
-    agentState.openMenu = null;
     const agent = selectedAgent();
     if (!agent) {
         agentState.effortChoice = value === agentState.defaultEffort ? null : value;
-        renderPickers();
-        $<HTMLTextAreaElement>('#new-agent-input')?.focus();
+        showEffort(value);
         return;
     }
     const previous = agent.effort;
     agent.effort = value;
-    renderPickers();
+    showEffort(value);
     try {
         await call('set_agent_effort', { id: agent.id, effort: value });
-        $<HTMLTextAreaElement>('#agent-input')?.focus();
     } catch {
         agent.effort = previous;
-        renderPickers();
+        showEffort(previous ?? agentState.defaultEffort);
     }
 }
 

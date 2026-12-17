@@ -242,8 +242,9 @@ test('effort is picked in the model menu and named next to the model', async () 
     await page.press('Escape');
     expect(await page.eval<number>(`document.querySelectorAll('.effort-picker').length`), 'no separate effort picker').toBe(0);
     await page.click('#model-slot [data-agent-model-menu]');
-    await page.clickText('.effort-choice', 'High');
+    await page.click('[data-agent-effort="high"]');
     await page.waitFor(`document.querySelector('#model-slot .dropdown-button-detail')?.innerText === 'High'`, 'the label to name the effort');
+    await page.press('Escape');
     await page.click('#new-agent-input');
     await page.type('Refactor checkout');
     await page.press('Enter');
@@ -708,13 +709,20 @@ test('the model menu finds a model as you type, picks one with ⌘ and a digit, 
     await page.waitFor(`document.querySelector('[data-agent-model="or|anthropic/claude-haiku"].selected')`, 'the second match to be the one picked');
     expect(await page.eval<string | null>(`document.querySelector('[data-model-rail].active')?.dataset.modelRail`), 'the menu opens on its provider').toBe('or');
     expect(await page.text('.model-col-head'), 'effort names the model it is for').toContain('Haiku');
-    expect(
-        await page.eval<number[]>(`[...document.querySelectorAll('[data-agent-effort] .effort-meter')].map((meter) => meter.querySelectorAll('i.on').length)`),
-        'each effort fills one more bar',
-    ).toEqual([0, 1, 2, 3, 4, 5]);
+    await page.eval(`document.querySelector('#model-slot .model-menu').dataset.first = 'yes'`);
+    const bars = await page.eval<number[]>(
+        `[...document.querySelectorAll('.effort-line .effort-bar')].map((bar) => Math.round((bar.querySelector('i').getBoundingClientRect().width / bar.getBoundingClientRect().width) * 5))`,
+    );
+    expect(bars, 'each level’s bar fills one fifth more').toEqual([0, 1, 2, 3, 4, 5]);
     await page.click('[data-agent-effort="max"]');
     await page.waitFor(`document.querySelector('#model-slot .dropdown-button-detail')?.innerText === 'Max'`, 'the effort beside the model');
-    expect(await page.eval<string>(`getComputedStyle(document.querySelector('#model-slot .dropdown-button-detail')).animationName`), 'Max shimmers').toBe('effort-shimmer');
+    expect(await page.eval<string>(`document.querySelector('.effort-line.selected')?.dataset.agentEffort`)).toBe('max');
+    expect(await page.eval<string>(`document.querySelector('#model-slot .model-menu')?.dataset.first`), 'the menu stays open, not drawn again').toBe('yes');
+    const rows = await page.eval<number[]>(
+        `[...document.querySelectorAll('.model-menu-list [data-agent-model], .effort-line')].map((row) => Math.round(row.getBoundingClientRect().height))`,
+    );
+    expect(new Set(rows).size, 'effort rows are as tall as model rows').toBe(1);
+    await page.press('Escape');
     await page.click('#new-agent-input');
     await page.type('Speed up search');
     await page.press('Enter');

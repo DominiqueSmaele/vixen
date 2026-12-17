@@ -2030,7 +2030,7 @@ svg.provider-icon.plain {
 
 .dropdown-button-detail {
     flex-shrink: 0;
-    margin-left: -4px;
+    margin-left: 1px;
     color: var(--faint);
 }
 
@@ -4315,7 +4315,7 @@ a.panel-row {
 /* ---- Forms in dialogs --------------------------------------------------------- */
 
 .dialog:has(.form-stack) {
-    width: 520px;
+    width: 560px;
 }
 
 .form-stack {
@@ -5039,11 +5039,11 @@ a.panel-row {
 .model-picker .dropdown-menu.model-menu {
     display: flex;
     flex-direction: column;
-    width: 460px;
+    width: 500px;
     max-width: calc(100vw - 48px);
     max-height: 380px;
     padding: 0;
-    overflow: hidden;
+    overflow: clip;
 }
 
 .model-menu.with-rail {
@@ -5053,8 +5053,8 @@ a.panel-row {
 /* One height whichever provider is shown, so switching doesn't resize the menu. */
 .model-menu-body {
     display: flex;
-    flex: 1;
-    height: 248px;
+    flex: 1 1 236px;
+    height: 236px;
     min-height: 0;
 }
 
@@ -5177,7 +5177,7 @@ a.panel-row {
     flex: none;
     flex-direction: column;
     gap: 1px;
-    width: 150px;
+    width: 172px;
     padding: 8px 6px;
     overflow-y: auto;
     border-left: 1px solid var(--border);
@@ -5196,39 +5196,6 @@ a.panel-row {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-}
-
-.effort-choice.effort-line {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    height: 28px;
-    padding: 0 8px;
-    border: 0;
-    border-radius: 6px;
-    color: var(--text);
-    font-size: 12.5px;
-    font-weight: 400;
-    text-align: left;
-}
-
-.effort-choice.effort-line:hover {
-    background: var(--surface-3);
-}
-
-.effort-choice.effort-line.selected {
-    background: transparent;
-    color: var(--text);
-    font-weight: 500;
-}
-
-.effort-line .option-check {
-    margin-left: auto;
-    width: 13px;
-    height: 13px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2;
 }
 
 .model-menu-foot {
@@ -5251,103 +5218,116 @@ a.panel-row {
     padding: 0;
 }
 
-/* ---- Effort that grows: bars fill and warm from Low to Max, whose name shimmers ---- */
+/* ---- Effort: a short bar per level that fills, in purple, from Low to Max ----------- */
 
-.effort-meter {
-    display: inline-flex;
+.effort-choice.effort-line {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    height: 28px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 400;
+    text-align: left;
+}
+
+.effort-choice.effort-line:hover {
+    background: var(--surface-3);
+}
+
+.effort-choice.effort-line.selected {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: 500;
+}
+
+.effort-line .option-check {
     flex: none;
-    align-items: flex-end;
-    gap: 2px;
+    width: 12px;
     height: 12px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    visibility: hidden;
 }
 
-.effort-meter i {
-    width: 3px;
-    border-radius: 1px;
-    background: var(--border-strong);
-    transition:
-        background 0.2s var(--ease),
-        box-shadow 0.2s var(--ease);
+.effort-line.selected .option-check {
+    visibility: visible;
 }
 
-.effort-meter i:nth-child(1) {
+.effort-bar {
+    position: relative;
+    flex: none;
+    width: 40px;
     height: 4px;
+    margin-left: auto;
+    overflow: hidden;
+    border-radius: 2px;
+    background: var(--surface-3);
 }
 
-.effort-meter i:nth-child(2) {
-    height: 6px;
+.effort-line:hover .effort-bar,
+.effort-line.selected .effort-bar {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
-.effort-meter i:nth-child(3) {
-    height: 8px;
+.effort-bar i {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: calc(var(--level) * 100%);
+    border-radius: inherit;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 45%, transparent), color-mix(in srgb, var(--accent) 80%, transparent));
 }
 
-.effort-meter i:nth-child(4) {
-    height: 10px;
+.effort-line.selected .effort-bar i {
+    background: linear-gradient(90deg, var(--accent), #a78bfa);
 }
 
-.effort-meter i:nth-child(5) {
-    height: 12px;
-}
-
-/* The model decides: an outline rather than a level. */
-.effort-meter.level-0 i {
+/* The model decides: no level to fill. */
+.effort-line.level-0 .effort-bar {
     background: transparent;
     box-shadow: inset 0 0 0 1px var(--border-strong);
 }
 
-.effort-meter i.on {
-    background: var(--accent);
+/* Max, when picked: a faint sheen passes over its bar now and then. */
+.effort-line.level-5.selected .effort-bar i::after {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+    content: '';
+    transform: translateX(-100%);
+    animation: effort-sheen 2.8s ease-in-out infinite;
 }
 
-.effort-meter.level-3 i.on {
-    background: linear-gradient(to top, var(--accent), #8b5cf6);
+@keyframes effort-sheen {
+    60%,
+    100% {
+        transform: translateX(100%);
+    }
 }
 
-.effort-meter.level-4 i.on {
-    background: linear-gradient(to top, #7c3aed, #c026d3);
+/* Beside the model on its button: Extra high and Max in the app's purple, Max softly shimmering. */
+.dropdown-button-detail.effort-name.level-4,
+.dropdown-button-detail.effort-name.level-5 {
+    color: var(--accent-text);
 }
 
-.effort-meter.level-5 i.on {
-    background: linear-gradient(to top, #7c3aed, #db2777);
-    box-shadow: 0 0 6px color-mix(in srgb, #db2777 55%, transparent);
-    animation: effort-glow 2.4s ease-in-out infinite;
-}
-
-.effort-meter.level-5 i.on:nth-child(2) {
-    animation-delay: 0.12s;
-}
-
-.effort-meter.level-5 i.on:nth-child(3) {
-    animation-delay: 0.24s;
-}
-
-.effort-meter.level-5 i.on:nth-child(4) {
-    animation-delay: 0.36s;
-}
-
-.effort-meter.level-5 i.on:nth-child(5) {
-    animation-delay: 0.48s;
-}
-
-.effort-name.level-4,
-.effort-name.level-5 {
+.dropdown-button-detail.effort-name.level-5 {
+    background-image: linear-gradient(90deg, var(--accent-text) 0%, #a78bfa 50%, var(--accent-text) 100%);
+    background-size: 200% 100%;
     background-clip: text;
     -webkit-background-clip: text;
-    color: transparent;
     -webkit-text-fill-color: transparent;
-}
-
-.effort-name.level-4 {
-    background-image: linear-gradient(90deg, #8b5cf6, #c026d3);
-    font-weight: 500;
-}
-
-.effort-name.level-5 {
-    background-image: linear-gradient(90deg, #8b5cf6 0%, #db2777 25%, #f59e0b 50%, #db2777 75%, #8b5cf6 100%);
-    background-size: 200% 100%;
-    font-weight: 600;
-    animation: effort-shimmer 3s linear infinite;
+    animation: effort-shimmer 4s linear infinite;
 }
 
 @keyframes effort-shimmer {
@@ -5356,16 +5336,9 @@ a.panel-row {
     }
 }
 
-@keyframes effort-glow {
-    50% {
-        box-shadow: 0 0 10px color-mix(in srgb, #db2777 80%, transparent);
-        filter: brightness(1.25);
-    }
-}
-
 @media (prefers-reduced-motion: reduce) {
-    .effort-meter.level-5 i.on,
-    .effort-name.level-5 {
+    .effort-line.level-5.selected .effort-bar i::after,
+    .dropdown-button-detail.effort-name.level-5 {
         animation: none;
     }
 }

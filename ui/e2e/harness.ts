@@ -228,6 +228,8 @@ export class Page {
             Escape: { code: 'Escape', keyCode: 27 },
             ArrowDown: { code: 'ArrowDown', keyCode: 40 },
             ArrowUp: { code: 'ArrowUp', keyCode: 38 },
+            ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
+            ArrowRight: { code: 'ArrowRight', keyCode: 39 },
             Tab: { code: 'Tab', keyCode: 9 },
             Backspace: { code: 'Backspace', keyCode: 8 },
         };
