@@ -195,7 +195,7 @@ fn tool_result_text(content: &Value) -> String {
     }
 }
 
-fn truncate(text: &str) -> String {
+pub(super) fn truncate(text: &str) -> String {
     if text.chars().count() <= MAX_OUTPUT_CHARS {
         return text.to_string();
     }

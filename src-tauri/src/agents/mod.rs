@@ -1,9 +1,12 @@
-//! Agents: one per task, each in its own git worktree and branch. They run either in the
-//! Claude Code CLI (driven headless over stream-json) or in Vixen's own engine on any
-//! provider's API; both report the same events, so Vixen draws the conversation itself.
+//! Agents: one per task, each in its own git worktree and branch. They run in the Claude Code
+//! CLI (driven headless over stream-json), in another coding CLI such as Codex (`cli.rs`), or
+//! in Vixen's own engine on any provider's API; all report the same events, so Vixen draws the
+//! conversation itself.
 
 mod attachments;
 mod checkpoint;
+pub mod cli;
+mod codex;
 pub mod diff;
 pub mod environment;
 pub mod git;
@@ -72,6 +75,11 @@ pub trait AgentTools: Send + Sync + 'static {
     /// For a Claude Code agent: the `--mcp-config` JSON that reaches the tools, and those
     /// that may run without asking under this permission mode.
     fn claude_code(&self, agent_id: &str, permission_mode: &str) -> Option<(String, Vec<String>)>;
+    /// For an agent in another coding CLI, such as Codex: how it reaches the tools over MCP,
+    /// and those that may run without asking under this permission mode.
+    fn mcp(&self, _agent_id: &str, _permission_mode: &str) -> Option<cli::McpAccess> {
+        None
+    }
     /// What the agent should know about the tools, for its system prompt.
     fn instructions(&self, agent_id: &str) -> String;
     /// Whether a call of a tool Vixen serves may run straight away, for a Claude Code agent
@@ -194,6 +202,10 @@ pub struct Agent {
     /// The model the agent last ran on, as Claude Code named it: what an alias like opus meant then.
     #[serde(default)]
     pub model: Option<String>,
+    /// The program `session_id` is a conversation of. None in agents saved before Vixen ran
+    /// Codex, whose conversations are all Claude Code's.
+    #[serde(default)]
+    pub session_runtime: Option<Runtime>,
     /// The effort picked for this agent: None follows the Settings page, empty is Claude Code's default.
     #[serde(default)]
     pub effort: Option<String>,
@@ -254,12 +266,36 @@ pub struct AgentView {
     pub runtime: Option<Runtime>,
 }
 
-/// What runs an agent: Claude Code itself, or Vixen's engine on a provider's API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+/// What runs an agent: a coding CLI signed in on its own (Claude Code, Codex), or Vixen's
+/// engine on a provider's API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Runtime {
     ClaudeCode,
     Engine,
+    Codex,
+}
+
+impl Runtime {
+    /// What the user calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Engine => "Vixen's engine",
+            Self::Codex => "Codex",
+        }
+    }
+
+    /// The runtime a built-in provider's id runs on; None for an API provider.
+    fn of_provider(id: &str) -> Option<Self> {
+        if crate::providers::is_claude_code(id) {
+            Some(Self::ClaudeCode)
+        } else if id == crate::providers::CODEX {
+            Some(Self::Codex)
+        } else {
+            None
+        }
+    }
 }
 
 /// What the composer picked for a new agent. None follows the Settings page.
@@ -453,8 +489,8 @@ impl Default for AgentOptions {
 
 impl AgentOptions {
     /// The provider and model an agent starts with: its own pick if it made one and that
-    /// provider is still there, else the Settings default. No endpoint means Claude Code.
-    /// The bool says it fell back.
+    /// provider is still there, else the Settings default. No endpoint means a coding CLI
+    /// (`cli` says which). The bool says it fell back.
     fn resolve(&self, choice: Option<&ModelChoice>) -> (Option<&Endpoint>, Option<String>, bool) {
         let default = || (self.provider.as_ref().and_then(|id| self.endpoints.get(id)), self.model.clone());
         match choice {
@@ -462,7 +498,7 @@ impl AgentOptions {
                 let (route, model) = default();
                 (route, model, false)
             }
-            Some(choice) if crate::providers::is_claude_code(&choice.provider) => (None, (!choice.model.is_empty()).then(|| choice.model.clone()), false),
+            Some(choice) if crate::providers::is_builtin(&choice.provider) => (None, (!choice.model.is_empty()).then(|| choice.model.clone()), false),
             Some(choice) => {
                 if let Some(endpoint) = self.endpoints.get(&choice.provider) {
                     (Some(endpoint), (!choice.model.is_empty()).then(|| choice.model.clone()), false)
@@ -476,13 +512,23 @@ impl AgentOptions {
 
     /// Which runtime a pick runs on.
     fn runtime(&self, choice: Option<&ModelChoice>) -> Runtime {
-        if self.resolve(choice).0.is_some() { Runtime::Engine } else { Runtime::ClaudeCode }
+        if self.resolve(choice).0.is_some() { Runtime::Engine } else { self.cli(choice) }
+    }
+
+    /// The coding CLI a pick without an endpoint runs in: its own provider's, or the Settings
+    /// default's. Claude Code when neither names another.
+    fn cli(&self, choice: Option<&ModelChoice>) -> Runtime {
+        let provider = match choice {
+            Some(choice) if crate::providers::is_builtin(&choice.provider) => Some(choice.provider.as_str()),
+            _ => self.provider.as_deref(),
+        };
+        provider.and_then(Runtime::of_provider).unwrap_or(Runtime::ClaudeCode)
     }
 
     /// Refuse a pick the composer couldn't have offered.
     pub fn check(&self, choice: &ModelChoice) -> Result<(), String> {
-        if crate::providers::is_claude_code(&choice.provider) {
-            // Empty is Claude Code's own default.
+        if crate::providers::is_builtin(&choice.provider) {
+            // Empty is the CLI's own default.
             return if choice.model.is_empty() { Ok(()) } else { crate::providers::validate_model_id(&choice.model) };
         }
         if !self.endpoints.contains_key(&choice.provider) {
@@ -794,6 +840,7 @@ impl AgentManager {
             unseen: false,
             choice,
             model: None,
+            session_runtime: None,
             effort,
             permission_mode,
             pull_request: None,
@@ -877,9 +924,12 @@ impl AgentManager {
     }
 
     /// Whether a new agent starts by only looking: a task on its own, when the user wants
-    /// worktrees only when needed. A lead's work, and its workers', start in worktrees.
+    /// worktrees only when needed. A lead's work, and its workers', start in worktrees, and so
+    /// do agents in Codex, whose own sandbox works in the folder it starts in.
     fn can_wait_for_worktree(&self, id: &str) -> bool {
-        self.options.lock().unwrap().worktree_when_needed && self.with_agent(id, |saved| saved.agent.role == Role::Solo).unwrap_or(false)
+        let Ok((solo, choice)) = self.with_agent(id, |saved| (saved.agent.role == Role::Solo, saved.agent.choice.clone())) else { return false };
+        let options = self.options.lock().unwrap();
+        options.worktree_when_needed && solo && matches!(options.runtime(choice.as_ref()), Runtime::ClaudeCode | Runtime::Engine)
     }
 
     /// Name the task when the naming model answers. Its branch takes the name when its
@@ -1106,12 +1156,12 @@ impl AgentManager {
             options.runtime(choice.as_ref())
         };
         let current = self.with_agent(id, |saved| self.runtime(&saved.agent))?;
-        if current.is_some_and(|current| current != target) {
-            return Err(match target {
-                Runtime::ClaudeCode => "This conversation runs on another provider, so Claude Code can't continue it. Start a new agent for Claude Code.",
-                Runtime::Engine => "This conversation runs in Claude Code, so another provider can't continue it. Start a new agent for that provider.",
-            }
-            .into());
+        if let Some(current) = current.filter(|current| *current != target) {
+            return Err(match (current, target) {
+                (Runtime::Engine, _) => format!("This conversation runs on another provider, so {} can't continue it. Start a new agent for {}.", target.name(), target.name()),
+                (_, Runtime::Engine) => format!("This conversation runs in {}, so another provider can't continue it. Start a new agent for that provider.", current.name()),
+                _ => format!("This conversation runs in {}, so {} can't continue it. Start a new agent for {}.", current.name(), target.name(), target.name()),
+            });
         }
         self.reconfigure(id, |agent| agent.choice = choice)
     }
@@ -1660,11 +1710,12 @@ impl AgentManager {
         let _inside = tokio::runtime::Handle::try_current().is_err().then(|| runtime.inner().enter());
         let agent_now = self.agent(id)?;
         let role = agent_now.role;
-        let (worktree, session_id, branch, base, choice, own_effort, own_mode, env) = self.with_agent(id, |saved| {
+        let (worktree, session_id, session_runtime, branch, base, choice, own_effort, own_mode, env) = self.with_agent(id, |saved| {
             let agent = &saved.agent;
             (
                 agent.worktree.clone(),
                 agent.session_id.clone(),
+                agent.session_runtime,
                 agent.branch.clone(),
                 agent.base_branch.clone(),
                 agent.choice.clone(),
@@ -1706,6 +1757,19 @@ impl AgentManager {
             instructions.push_str(&tools.instructions(id));
         }
         let launch = self.launch.wait();
+        let runtime = if endpoint.is_some() { Runtime::Engine } else { options.cli(choice.as_ref()) };
+        // A conversation another CLI kept can't go on in this one: it starts afresh.
+        let session_id = session_id.filter(|_| session_runtime.unwrap_or(Runtime::ClaudeCode) == runtime);
+        if runtime == Runtime::Codex {
+            let read_only = role == Role::Reviewer;
+            let writable = cli::git_folder(&worktree).into_iter().collect();
+            let mcp = tools.as_ref().and_then(|tools| tools.mcp(id, &permission_mode));
+            let setup = codex::Setup { thread: session_id, cwd: worktree, model, effort, instructions, permission_mode, read_only, writable, mcp };
+            return self.start_codex(id, setup);
+        }
+        if runtime == Runtime::ClaudeCode {
+            self.update(id, |saved| saved.agent.session_runtime = Some(Runtime::ClaudeCode))?;
+        }
         // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
         let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
             Arc::new(VixenTools {
@@ -2028,7 +2092,8 @@ impl AgentManager {
     }
 
     /// Answer what Claude Code asks about an agent that is only looking, or that started so
-    /// on Claude Code's own tools. True if answered; false leaves it to the usual answers.
+    /// on Claude Code's own tools, and what another coding CLI asks: Vixen answers by the
+    /// agent's permission mode. True if answered; false leaves it to the usual answers.
     fn answer_while_looking(&self, id: &str, request_id: &str, tool_name: &str, input: &Value) -> bool {
         let Ok((looking, worktree, project_id)) = self.with_agent(id, |saved| (saved.agent.looking, saved.agent.worktree.clone(), saved.agent.project_id.clone())) else {
             return false;
@@ -2061,7 +2126,9 @@ impl AgentManager {
         }
         // Outside the project and the worktree, the user decides, unless they allowed all.
         let reachable = mode == engine::tools::ALLOW_ALL || paths.iter().all(|path| inside(path, &[&worktree, &project.path]));
-        if reachable && engine::tools::decide(&mode, tool_name, input) == Decision::Allow {
+        // Vixen's own tools are decided as Vixen decides them for every agent.
+        let decision = self.tools.get().map_or_else(|| engine::tools::decide(&mode, tool_name, input), |tools| tools.decide(id, &mode, tool_name, input));
+        if reachable && decision == Decision::Allow {
             self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
             return true;
         }
@@ -2276,17 +2343,17 @@ impl AgentManager {
         self.data_dir.join("agents").join(format!("{id}.engine.json"))
     }
 
-    /// Where the agent's conversation lives. Should both exist (the Settings default moved
-    /// it once), the one it runs on now wins.
+    /// Where the agent's conversation lives. Should both a CLI's session and the engine's
+    /// history exist (the Settings default moved it once), the one it runs on now wins.
     fn runtime(&self, agent: &Agent) -> Option<Runtime> {
-        let claude_code = agent.session_id.is_some();
+        let session = agent.session_id.as_ref().map(|_| agent.session_runtime.unwrap_or(Runtime::ClaudeCode));
         let engine = self.history_file(&agent.id).exists();
         let current = self.options.lock().unwrap().runtime(agent.choice.as_ref());
-        match (claude_code, engine) {
-            (true, true) => Some(current),
-            (true, false) => Some(Runtime::ClaudeCode),
-            (false, true) => Some(Runtime::Engine),
-            (false, false) => None,
+        match (session, engine) {
+            (Some(_), true) => Some(current),
+            (Some(session), false) => Some(session),
+            (None, true) => Some(Runtime::Engine),
+            (None, false) => None,
         }
     }
 

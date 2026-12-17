@@ -37,6 +37,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         unseen: false,
         choice: null,
         model: null,
+        session_runtime: null,
         effort: null,
         permission_mode: null,
         pull_request: null,

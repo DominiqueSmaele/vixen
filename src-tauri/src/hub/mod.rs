@@ -378,6 +378,16 @@ impl AgentTools for HubTools {
         Some((config, allowed))
     }
 
+    fn mcp(&self, agent_id: &str, permission_mode: &str) -> Option<crate::agents::cli::McpAccess> {
+        let port = self.0.port();
+        if port == 0 {
+            return None;
+        }
+        let allowed =
+            tools::specs(&self.0, agent_id).into_iter().filter(|spec| tools::decide(permission_mode, &spec.name, &json!({})) == Decision::Allow).map(|spec| spec.name).collect();
+        Some(crate::agents::cli::McpAccess { url: format!("http://127.0.0.1:{port}/mcp"), token: self.0.token_for(agent_id), allowed })
+    }
+
     fn instructions(&self, agent_id: &str) -> String {
         tools::instructions(&self.0, agent_id)
     }

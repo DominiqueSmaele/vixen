@@ -1,5 +1,6 @@
 // Pure helpers for the sidebar's footer and the Settings page: no DOM, no Tauri, so they can be tested without a browser.
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
+import type { CliView } from './rust/CliView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
@@ -26,9 +27,11 @@ export type KindInfo = Partial<Omit<Kind, 'api'>> & Pick<Kind, 'id' | 'name' | '
 /** A model an agent can run on, in a choice menu. */
 export type ChoiceOption = { value: string; label: string; model: string };
 
-/** A provider's models in a choice menu. */
-/** A provider's models in a model menu; `kind` says which mark it gets. */
-export type ChoiceGroup = { provider: string; kind: string; label: string; options: ChoiceOption[] };
+/**
+ * A provider's models in a model menu: `kind` says which mark it gets, `builtin` that it's a
+ * coding CLI signed in on its own, such as Claude Code.
+ */
+export type ChoiceGroup = { provider: string; kind: string; label: string; builtin: boolean; options: ChoiceOption[] };
 
 const appearances = [
     { value: 'system', label: 'System' },
@@ -346,41 +349,46 @@ function parseChoice(value: string | null | undefined): ModelChoice {
 
 /**
  * Everything an agent can run on, grouped by provider in the order of the Settings page
- * (Claude Code first): every switched-on provider that has its key.
- * Claude Code also offers "Default": whatever Claude Code itself is set to.
+ * (the coding CLIs first): every switched-on provider that has its key. Claude Code is always
+ * there; another coding CLI, such as Codex, only once the login shell finds it (`clis`).
+ * Each coding CLI also offers "Default": whatever the CLI itself is set to.
  */
-function modelChoices(providers: Provider[] | null | undefined, kinds: Kind[]): ChoiceGroup[] {
+function modelChoices(providers: Provider[] | null | undefined, kinds: Kind[], clis: CliView[] = []): ChoiceGroup[] {
     const groups: ChoiceGroup[] = [];
     for (const provider of providers ?? []) {
         const kind = kindOf(provider, kinds);
-        const builtin = provider.id === CLAUDE_CODE;
+        const builtin = Boolean(kind.builtin);
         if (!provider.enabled || !agentsCanUse(kind) || (needsKey(kind) && !provider.key_hint) || (!builtin && !provider.models.length)) continue;
+        if (builtin && provider.id !== CLAUDE_CODE && !clis.some((cli) => cli.provider === provider.id && cli.path)) continue;
         const names = new Map(provider.available.map((model) => [model.id, model.name]));
-        // Claude Code keeps its Settings order (Opus, Sonnet, Haiku); long lists read better sorted.
+        // A coding CLI keeps its Settings order (Opus, Sonnet, Haiku); long lists read better sorted.
         const ids = builtin ? provider.models : [...provider.models].sort((a, b) => a.localeCompare(b));
         const options = ids.map((id) => ({ value: choiceValue({ provider: provider.id, model: id }), label: names.get(id) || id, model: id }));
-        if (builtin) options.unshift({ value: choiceValue({ provider: CLAUDE_CODE, model: '' }), label: 'Default', model: '' });
-        groups.push({ provider: provider.id, kind: kind.id, label: provider.name, options });
+        if (builtin) options.unshift({ value: choiceValue({ provider: provider.id, model: '' }), label: 'Default', model: '' });
+        groups.push({ provider: provider.id, kind: kind.id, label: provider.name, builtin, options });
     }
     return groups;
 }
 
+/** The built-in provider whose CLI runs a conversation of each runtime but the engine's. */
+const runtimeProviders: Partial<Record<Runtime, string>> = { claude_code: CLAUDE_CODE, codex: 'codex' };
+
 /**
- * The choices that can continue a conversation: Claude Code's models for one in
- * Claude Code ('claude_code'), every other provider's for one in Vixen's engine
+ * The choices that can continue a conversation: a coding CLI's own models for one in that
+ * CLI (such as 'claude_code' or 'codex'), every API provider's for one in Vixen's engine
  * ('engine'), and everything before the agent's first reply (null).
  */
 function choicesForRuntime(groups: ChoiceGroup[], runtime: Runtime | null | undefined): ChoiceGroup[] {
-    if (runtime === 'claude_code') return groups.filter((group) => group.provider === CLAUDE_CODE);
-    if (runtime === 'engine') return groups.filter((group) => group.provider !== CLAUDE_CODE);
-    return groups;
+    if (!runtime) return groups;
+    if (runtime === 'engine') return groups.filter((group) => !group.builtin);
+    return groups.filter((group) => group.provider === runtimeProviders[runtime]);
 }
 
 /** The label for a choice, such as "GPT-5 · OpenRouter", or null if it isn't offered. */
 function choiceLabel(value: string, groups: ChoiceGroup[]): string | null {
     for (const group of groups) {
         const option = group.options.find((candidate) => candidate.value === value);
-        if (option) return group.provider === CLAUDE_CODE && !option.model ? `${group.label} default` : `${option.label} · ${group.label}`;
+        if (option) return group.builtin && !option.model ? `${group.label} default` : `${option.label} · ${group.label}`;
     }
     return null;
 }
@@ -410,7 +418,7 @@ function choiceName(value: string, groups: ChoiceGroup[], runs: { value: string;
         const option = group.options.find((candidate) => candidate.value === value);
         if (!option) continue;
         if (latest?.model) return shortModelName(latest.model);
-        return group.provider === CLAUDE_CODE && !option.model ? 'Default' : shortModelName(option.label);
+        return group.builtin && !option.model ? 'Default' : shortModelName(option.label);
     }
     return null;
 }

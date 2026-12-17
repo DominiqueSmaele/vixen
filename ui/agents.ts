@@ -13,6 +13,7 @@ import type { AgentEntry } from './rust/AgentEntry.ts';
 import type { AgentRemoved } from './rust/AgentRemoved.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { Branches } from './rust/Branches.ts';
+import type { CliView } from './rust/CliView.ts';
 import type { DevServerLog } from './rust/DevServerLog.ts';
 import type { DevServerView } from './rust/DevServerView.ts';
 import type { Entry } from './rust/Entry.ts';
@@ -40,7 +41,7 @@ type CommentDraft = { agentId: string; path: string; line: number; side: 'old' |
 type Menu = 'model' | 'project';
 
 /** What the Settings page announces when the models agents can use change. */
-type ProvidersChanged = { providers: Provider[]; kinds: Kind[]; preferences: Preferences };
+type ProvidersChanged = { providers: Provider[]; kinds: Kind[]; preferences: Preferences; clis: CliView[] };
 
 type ToolEntry = Extract<Entry, { kind: 'tool' }>;
 
@@ -1201,13 +1202,13 @@ function toggleMenu(menu: Menu): void {
     if (agentState.openMenu === 'model') $<HTMLInputElement>('#model-search')?.focus();
 }
 
-function takeModelChoices({ providers, kinds, preferences }: ProvidersChanged): void {
+function takeModelChoices({ providers, kinds, preferences, clis }: ProvidersChanged): void {
     agentState.defaultEffort = preferences.effort ?? '';
     agentState.budgetStep = Number(preferences.agent_budget) || 5;
     if (agentState.effortChoice === agentState.defaultEffort) agentState.effortChoice = null;
     agentState.defaultPermission = preferences.permission_mode ?? 'auto';
     if (agentState.permissionChoice === agentState.defaultPermission) agentState.permissionChoice = null;
-    agentState.modelGroups = Settings.modelChoices(providers, kinds);
+    agentState.modelGroups = Settings.modelChoices(providers, kinds, clis);
     agentState.defaultModel = Settings.choiceValue({ provider: preferences.provider, model: preferences.model });
     const offered = (value: string) => Settings.choiceLabel(value, agentState.modelGroups) !== null;
     if (agentState.modelChoice && (!offered(agentState.modelChoice) || agentState.modelChoice === agentState.defaultModel)) agentState.modelChoice = null;

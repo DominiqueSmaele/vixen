@@ -83,7 +83,7 @@ impl Assembler {
         let body = match api {
             Api::Anthropic => json!({ "content": [] }),
             Api::Google => json!({}),
-            Api::OpenAi | Api::ClaudeCode => json!({ "message": { "role": "assistant", "content": null } }),
+            Api::OpenAi | Api::ClaudeCode | Api::Codex => json!({ "message": { "role": "assistant", "content": null } }),
         };
         Self { api, body, pieces: Vec::new(), shown: false, finished: false }
     }
@@ -100,7 +100,7 @@ impl Assembler {
         let text = match self.api {
             Api::Anthropic => self.anthropic(&event.name, &data)?,
             Api::Google => self.google(&data)?,
-            Api::OpenAi | Api::ClaudeCode => self.openai(&data)?,
+            Api::OpenAi | Api::ClaudeCode | Api::Codex => self.openai(&data)?,
         };
         Ok(text.filter(|text| !text.is_empty()))
     }
@@ -116,7 +116,7 @@ impl Assembler {
                 }
                 Ok(self.body)
             }
-            Api::OpenAi | Api::ClaudeCode => {
+            Api::OpenAi | Api::ClaudeCode | Api::Codex => {
                 if !self.finished && self.body.get("finish_reason").is_none() {
                     return Err(Broken::new("The reply broke off before it finished.", true));
                 }

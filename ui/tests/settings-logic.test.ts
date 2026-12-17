@@ -185,6 +185,31 @@ test('agents can choose Claude Code first, then every usable provider', () => {
     expect(logic.agentsCanUse(logic.kindOf(provider({ kind: 'gone' }), kinds)), 'an unknown kind can’t run agents').toBe(false);
 });
 
+test('Codex is offered with its own default once the login shell finds it', () => {
+    const withCodex = [...kinds, kind({ id: 'codex', name: 'Codex', auth: 'none', api: 'codex', builtin: true })];
+    const providers = [
+        provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '', models: ['opus'], available: [model('opus', 'Opus')] }),
+        provider({ id: 'codex', kind: 'codex', name: 'Codex', key_hint: '', models: ['gpt-6.3-astra'], available: [model('gpt-6.3-astra', 'GPT-6.3-Astra')] }),
+    ];
+    const found = (path: string | null) => [{ provider: 'codex', name: 'Codex', path, help: '' }];
+
+    expect(
+        logic.modelChoices(providers, withCodex).map((group) => group.provider),
+        'not until Vixen knows it is installed',
+    ).toStrictEqual(['claude_code']);
+    expect(
+        logic.modelChoices(providers, withCodex, found(null)).map((group) => group.provider),
+        'not when it isn’t installed',
+    ).toStrictEqual(['claude_code']);
+    const groups = logic.modelChoices(providers, withCodex, found('/opt/homebrew/bin/codex'));
+    expect(groups.map((group) => group.provider)).toStrictEqual(['claude_code', 'codex']);
+    expect(groups[1]?.options.map((option) => option.value)).toStrictEqual(['codex|', 'codex|gpt-6.3-astra']);
+    expect(logic.choiceLabel('codex|', groups)).toBe('Codex default');
+    expect(logic.choiceLabel('codex|gpt-6.3-astra', groups)).toBe('GPT-6.3-Astra · Codex');
+    expect(logic.choiceName('codex|', groups, [])).toBe('Default');
+    expect(logic.choiceKind('codex|', groups)).toBe('codex');
+});
+
 test('the model picker shortens Claude names and says which version an alias last ran on', () => {
     expect(logic.shortModelName('claude-opus-5-5')).toBe('Opus 5.5');
     expect(logic.shortModelName('claude-opus-4-5-20251101')).toBe('Opus 4.5');
@@ -201,12 +226,19 @@ test('the model picker shortens Claude names and says which version an alias las
             provider: 'claude_code',
             kind: 'claude_code',
             label: 'Claude Code',
+            builtin: true,
             options: [
                 { value: 'claude_code|', label: 'Default', model: '' },
                 { value: 'claude_code|opus', label: 'Opus', model: 'opus' },
             ],
         },
-        { provider: 'g', kind: 'google', label: 'Google', options: [{ value: 'g|gemini-flash-latest', label: 'Gemini Flash Latest', model: 'gemini-flash-latest' }] },
+        {
+            provider: 'g',
+            kind: 'google',
+            label: 'Google',
+            builtin: false,
+            options: [{ value: 'g|gemini-flash-latest', label: 'Gemini Flash Latest', model: 'gemini-flash-latest' }],
+        },
     ];
     const runs = [
         { value: 'claude_code|opus', model: 'claude-opus-4-5', at: '2026-11-01T10:00:00Z' },
@@ -223,14 +255,16 @@ test('the model picker shortens Claude names and says which version an alias las
 
 test('an agent only offers the models that can continue its conversation', () => {
     const groups: ChoiceGroup[] = [
-        { provider: 'claude_code', kind: 'claude_code', label: 'Claude Code', options: [] },
-        { provider: 'or', kind: 'openrouter', label: 'OpenRouter', options: [] },
-        { provider: 'local', kind: 'ollama', label: 'Ollama', options: [] },
+        { provider: 'claude_code', kind: 'claude_code', label: 'Claude Code', builtin: true, options: [] },
+        { provider: 'codex', kind: 'codex', label: 'Codex', builtin: true, options: [] },
+        { provider: 'or', kind: 'openrouter', label: 'OpenRouter', builtin: false, options: [] },
+        { provider: 'local', kind: 'ollama', label: 'Ollama', builtin: false, options: [] },
     ];
     const providers = (runtime: Runtime | null) => logic.choicesForRuntime(groups, runtime).map((group) => group.provider);
     expect(providers('claude_code')).toStrictEqual(['claude_code']);
+    expect(providers('codex')).toStrictEqual(['codex']);
     expect(providers('engine')).toStrictEqual(['or', 'local']);
-    expect(providers(null), 'before the first reply, anything goes').toStrictEqual(['claude_code', 'or', 'local']);
+    expect(providers(null), 'before the first reply, anything goes').toStrictEqual(['claude_code', 'codex', 'or', 'local']);
 });
 
 test('choices survive a round trip, including model ids with separators of their own', () => {

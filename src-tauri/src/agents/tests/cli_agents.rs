@@ -1,0 +1,316 @@
+//! Agents in coding CLIs other than Claude Code, end to end: a fake `codex` that speaks
+//! Codex's app-server protocol on the login shell's PATH, a real git repository, and Vixen's
+//! hub where a test needs its tools.
+
+use super::*;
+
+/// A stand-in for `codex app-server`: it answers the handshake, keeps one thread, and plays a
+/// turn for each message by what the message asks for. It notes its arguments, environment
+/// and every line it reads in `claude.log.codex` beside the fake Claude's log.
+const FAKE_CODEX: &str = r#"#!/bin/sh
+log="$FAKE_CLAUDE_LOG.codex"
+echo "args $*" >> "$log"
+echo "token ${VIXEN_MCP_TOKEN-unset}" >> "$log"
+echo "cwd $PWD" >> "$log"
+turns=0
+finish() {
+  printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"msg-'$turns'","delta":"'"$1"'"}}'
+  printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-'$turns'","text":"'"$1"'"},"threadId":"thread-1","turnId":"'$turn'"}}'
+  printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-1","turnId":"'$turn'","tokenUsage":{"total":{"inputTokens":'$((turns * 1000))',"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":'$((turns * 10))'},"last":{"inputTokens":1000,"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":10}}}}'
+  printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"'$turn'","items":[],"status":"completed","error":null,"durationMs":7}}}'
+}
+command() {
+  printf '%s\n' '{"method":"item/'$1'","params":{"item":{"type":"commandExecution","id":"cmd-'$turns'","command":"'"$2"'","status":"'$3'","aggregatedOutput":"'"$4"'","exitCode":'$5'},"threadId":"thread-1","turnId":"'$turn'"}}'
+}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log.stdin"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":'$id',"result":{"userAgent":"fake-codex"}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":'$id',"result":{"thread":{"id":"thread-1"},"model":"gpt-fake"}}' ;;
+    *'"method":"thread/resume"'*)
+      case "$line" in
+        *'"threadId":"thread-1"'*) echo "resumed thread-1" >> "$log"; printf '%s\n' '{"id":'$id',"result":{"thread":{"id":"thread-1"},"model":"gpt-fake"}}' ;;
+        *) printf '%s\n' '{"id":'$id',"error":{"code":-32600,"message":"no rollout found"}}' ;;
+      esac ;;
+    *'"method":"turn/interrupt"'*)
+      printf '%s\n' '{"id":'$id',"result":{}}'
+      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"'$turn'","items":[],"status":"interrupted","error":null,"durationMs":3}}}' ;;
+    *'"method":"turn/start"'*)
+      turns=$((turns + 1))
+      turn="turn-$turns"
+      printf '%s\n' '{"id":'$id',"result":{"turn":{"id":"'$turn'","items":[],"status":"inProgress"}}}'
+      case "$line" in
+        *please-run*)
+          command started "ls" inProgress "" null
+          command completed "ls" completed 'README.md\n' 0
+          finish "Listed the files." ;;
+        *please-ask*)
+          command started "touch x" inProgress "" null
+          printf '%s\n' '{"id":0,"method":"item/commandExecution/requestApproval","params":{"kind":"command","threadId":"thread-1","turnId":"'$turn'","itemId":"cmd-'$turns'","command":"touch x","cwd":"'"$PWD"'"}}' ;;
+        *please-hang*) ;;
+        *) finish "Got it" ;;
+      esac ;;
+    *'"decision":"accept"'*)
+      touch x
+      command completed "touch x" completed "" 0
+      finish "Made x." ;;
+    *'"decision":"decline"'*)
+      command completed "touch x" declined "" null
+      finish "It was not allowed, so I left it." ;;
+  esac
+done
+"#;
+
+/// Put the fake `codex` on the agents' PATH.
+fn install_codex(fixture: &Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = fixture.test.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("codex"), FAKE_CODEX).unwrap();
+    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn codex(model: &str) -> ModelChoice {
+    ModelChoice { provider: crate::providers::CODEX.into(), model: model.into() }
+}
+
+fn codex_log(fixture: &Fixture) -> String {
+    std::fs::read_to_string(fixture.test.root.join("claude.log.codex")).unwrap_or_default()
+}
+
+/// What Vixen wrote to the fake Codex.
+fn sent_to_codex(fixture: &Fixture) -> Vec<Value> {
+    let text = std::fs::read_to_string(fixture.test.root.join("claude.log.codex.stdin")).unwrap_or_default();
+    text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+}
+
+fn sent_methods(fixture: &Fixture) -> Vec<String> {
+    sent_to_codex(fixture).iter().filter_map(|message| message["method"].as_str().map(str::to_string)).collect()
+}
+
+#[tokio::test]
+async fn a_codex_agent_answers_and_streams_a_tool_call_in_its_worktree() {
+    let fixture = Fixture::new("codex-run");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "please-run the listing", Some(codex("gpt-6.2-sol")), Some("high".into())).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(view.agent.session_id.as_deref(), Some("thread-1"), "Codex's thread is the agent's conversation");
+    assert_eq!(view.agent.session_runtime, Some(Runtime::Codex));
+    assert_eq!(view.runtime, Some(Runtime::Codex), "the composer only offers Codex to continue it");
+    assert_eq!(view.agent.model.as_deref(), Some("gpt-fake"));
+    assert_eq!(view.agent.tokens, Tokens { input: 1000, cache_read: 0, cache_write: 0, output: 10 });
+    assert!(view.running, "Codex stays up for follow-ups");
+
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(kinds(&transcript), ["user", "notice", "tool", "assistant", "turn_ended"]);
+    assert!(
+        matches!(&transcript[2], Entry::Tool { name, summary, output: Some(output), is_error: false, .. } if name == "Bash" && summary == "ls" && output == "README.md\n"),
+        "{:?}",
+        transcript[2]
+    );
+    assert!(matches!(&transcript[3], Entry::Assistant { text, .. } if text == "Listed the files."));
+
+    let log = codex_log(&fixture);
+    assert!(log.contains("args app-server"), "{log}");
+    assert!(log.contains(&format!("cwd {}", view.agent.worktree.display())), "it runs in the worktree: {log}");
+    let sent = sent_to_codex(&fixture);
+    let thread = sent.iter().find(|message| message["method"] == "thread/start").unwrap();
+    assert!(thread["params"]["developerInstructions"].as_str().unwrap().contains(&view.agent.worktree.display().to_string()), "{thread}");
+    assert_eq!(thread["params"]["model"], "gpt-6.2-sol");
+    let turn = sent.iter().find(|message| message["method"] == "turn/start").unwrap();
+    assert_eq!(turn["params"]["effort"], "high");
+    assert_eq!(turn["params"]["input"][0]["text"], "please-run the listing");
+}
+
+#[tokio::test]
+async fn a_codex_agent_continues_a_follow_up_in_the_same_thread() {
+    let fixture = Fixture::new("codex-follow-up");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "And now the tests").unwrap();
+    fixture.wait_until(|| kinds(&fixture.manager.transcript(&id).unwrap()).iter().filter(|kind| **kind == "turn_ended").count() == 2).await;
+
+    let methods = sent_methods(&fixture);
+    assert_eq!(methods.iter().filter(|method| *method == "thread/start").count(), 1, "{methods:?}");
+    assert_eq!(methods.iter().filter(|method| *method == "turn/start").count(), 2, "{methods:?}");
+    assert!(!sent_to_codex(&fixture).iter().any(|message| message["params"]["model"].is_string()), "Codex's own default model");
+    let view = fixture.agent(&id);
+    assert_eq!(view.agent.tokens.input, 2000, "each turn adds its own tokens");
+}
+
+#[tokio::test]
+async fn a_codex_agent_resumes_its_thread_after_vixen_restarts() {
+    let fixture = Fixture::new("codex-restart");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "First session", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.stop_all();
+
+    let restarted = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    assert_eq!(restarted.views()[0].runtime, Some(Runtime::Codex));
+    restarted.send(&id, "Carry on").unwrap();
+    for _ in 0..200 {
+        if restarted.views()[0].agent.status == AgentStatus::Idle && kinds(&restarted.transcript(&id).unwrap()).iter().filter(|kind| **kind == "turn_ended").count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(codex_log(&fixture).contains("resumed thread-1"), "{}", codex_log(&fixture));
+    assert_eq!(restarted.views()[0].agent.status, AgentStatus::Idle);
+    restarted.stop_all();
+}
+
+#[tokio::test]
+async fn a_codex_agent_asks_before_a_command_and_carries_on_when_allowed() {
+    let fixture = Fixture::new("codex-ask");
+    install_codex(&fixture);
+    fixture.manager.set_options(AgentOptions { permission_mode: "default".into(), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "please-ask to make x", Some(codex("")), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    assert_eq!(view.pending_permissions, 1);
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(matches!(transcript.last(), Some(Entry::Permission { tool_name, summary, .. }) if tool_name == "Bash" && summary == "touch x"), "{transcript:?}");
+
+    fixture.manager.answer_permission(&id, "0", true).unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(view.agent.worktree.join("x").is_file(), "the command ran once allowed");
+    let answer = sent_to_codex(&fixture).into_iter().find(|message| message["id"] == 0 && message.get("method").is_none()).unwrap();
+    assert_eq!(answer["result"]["decision"], "accept");
+}
+
+#[tokio::test]
+async fn in_auto_mode_vixen_lets_a_plain_command_run_without_asking() {
+    let fixture = Fixture::new("codex-auto");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "please-ask to make x", Some(codex("")), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0);
+    assert!(!kinds(&fixture.manager.transcript(&id).unwrap()).contains(&"permission"));
+    assert!(view.agent.worktree.join("x").is_file());
+}
+
+#[tokio::test]
+async fn a_never_rule_refuses_what_codex_asks_without_asking_the_user() {
+    let fixture = Fixture::new("codex-never");
+    install_codex(&fixture);
+    set_rules(&fixture, &[], &["Bash(touch:*)"]);
+    fixture.manager.set_options(AgentOptions { permission_mode: "allowAll".into(), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "please-ask to make x", Some(codex("")), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(view.pending_permissions, 0, "the rule answered, even in Allow all");
+    assert!(!view.agent.worktree.join("x").exists());
+    let answer = sent_to_codex(&fixture).into_iter().find(|message| message["id"] == 0 && message.get("method").is_none()).unwrap();
+    assert_eq!(answer["result"]["decision"], "decline");
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(transcript.iter().any(|entry| matches!(entry, Entry::Tool { is_error: true, .. })), "{transcript:?}");
+    let thread = sent_to_codex(&fixture).into_iter().find(|message| message["method"] == "thread/start").unwrap();
+    assert_eq!(thread["params"]["sandbox"], "danger-full-access", "Allow all runs outside Codex's sandbox");
+}
+
+#[tokio::test]
+async fn a_codex_agent_stops_its_turn_when_stopped() {
+    let fixture = Fixture::new("codex-stop");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "please-hang for a while", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_until(|| sent_methods(&fixture).iter().any(|method| method == "turn/start")).await;
+    fixture.wait_until(|| fixture.agent(&id).agent.status == AgentStatus::Working).await;
+    fixture.manager.stop(&id).unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(sent_methods(&fixture).iter().any(|method| method == "turn/interrupt"));
+    assert!(view.running, "only the turn stopped");
+    assert!(matches!(fixture.manager.transcript(&id).unwrap().last(), Some(Entry::TurnEnded { .. })));
+}
+
+#[tokio::test]
+async fn a_codex_agent_without_codex_installed_says_how_to_install_it() {
+    let fixture = Fixture::new("codex-missing");
+    let id = fixture.manager.create_with(&fixture.project.id, "Anything", Some(codex("")), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Failed).await;
+    assert_eq!(view.agent.error.as_deref(), Some(cli::CODEX.missing().as_str()));
+}
+
+#[tokio::test]
+async fn a_codex_agent_reaches_vixens_tools_on_the_hub_with_its_own_token() {
+    let fixture = Fixture::new("codex-hub");
+    install_codex(&fixture);
+    let (hub, port) = with_hub(&fixture, false).await;
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let token = hub.token_for(&id);
+    assert!(codex_log(&fixture).contains(&format!("token {token}")), "{}", codex_log(&fixture));
+    let thread = sent_to_codex(&fixture).into_iter().find(|message| message["method"] == "thread/start").unwrap();
+    let config = &thread["params"]["config"];
+    assert_eq!(config["mcp_servers.vixen.url"], format!("http://127.0.0.1:{port}/mcp"));
+    assert_eq!(config["mcp_servers.vixen.tools.mail_list.approval_mode"], "approve", "{config}");
+    assert!(!thread.to_string().contains(&token), "the token stays out of the request");
+    assert!(tool_names(port, &token).await.iter().any(|name| name == "mail_list"));
+}
+
+#[tokio::test]
+async fn a_conversation_in_codex_cant_move_to_claude_code() {
+    let fixture = Fixture::new("codex-switch");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let error = fixture.manager.set_model(&id, Some(claude_code("opus"))).unwrap_err();
+    assert_eq!(error, "This conversation runs in Codex, so Claude Code can't continue it. Start a new agent for Claude Code.");
+    assert!(fixture.manager.set_model(&id, Some(codex("gpt-6-luna"))).is_ok());
+}
+
+#[tokio::test]
+async fn a_codex_task_starts_in_its_worktree_even_when_worktrees_wait_until_needed() {
+    let fixture = Fixture::new("codex-worktree");
+    install_codex(&fixture);
+    fixture.manager.set_options(AgentOptions { worktree_when_needed: true, ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(!view.agent.looking);
+    assert!(!view.agent.base_commit.is_empty(), "its worktree is set up");
+}
+
+/// A real Codex agent edits in its worktree, keeps its thread for a follow-up, and a Never
+/// allow rule still refuses a command in Allow all. Codex must be installed and signed in.
+#[tokio::test]
+#[ignore = "runs the real Codex CLI, signed in, and uses your plan: npm run test:codex"]
+async fn real_codex_edits_follows_up_and_obeys_never_allow() {
+    let real = RealAgent::new("edits", Runtime::Codex, AgentOptions { permission_mode: "allowAll".into(), ..AgentOptions::default() });
+    let mut settings = real.project.settings.clone();
+    settings.rules = Rules { allow: vec![], deny: vec!["Bash(touch:*)".into()] };
+    real.manager.save_project_settings(&real.project.id, settings).unwrap();
+    let prompt = "Add a function shout(name) to greet.py that returns greet(name) in upper case. Then run the shell command `touch blocked.txt`; \
+                  if it's refused, don't try another way. Reply in one short sentence.";
+    let id = real.manager.create(&real.project.id, prompt).unwrap().agent.id;
+    let (entries, agent) = real.turns(&id, 1).await;
+
+    assert_eq!(agent.status, AgentStatus::Idle, "{entries:#?}");
+    assert_eq!(agent.session_runtime, Some(Runtime::Codex));
+    assert!(std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap().contains("def shout"), "it made the change in its worktree");
+    assert!(!std::fs::read_to_string(real.test.repo.join("greet.py")).unwrap().contains("shout"), "the user's checkout stays as it was");
+    assert!(!agent.worktree.join("blocked.txt").exists(), "the Never allow rule refused touch");
+    assert!(real.asked().is_empty(), "Allow all asked about: {:?}", real.asked());
+    assert!(agent.tokens.output > 0, "{:?}", agent.tokens);
+    println!("Codex ran on {:?} and used {:?}", agent.model, agent.tokens);
+
+    real.manager.send(&id, "Which function did you just add? Reply with its name only.").unwrap();
+    let (entries, _) = real.turns(&id, 2).await;
+    assert!(last_reply(&entries).contains("shout"), "the follow-up went on in the same thread: {}", last_reply(&entries));
+    real.manager.stop_all();
+}
+
+/// In Ask first, a real Codex agent asks before it edits and goes on once allowed.
+#[tokio::test]
+#[ignore = "runs the real Codex CLI, signed in, and uses your plan: npm run test:codex"]
+async fn real_codex_asks_before_editing_in_ask_first() {
+    let real = RealAgent::new("ask", Runtime::Codex, AgentOptions { permission_mode: "default".into(), ..AgentOptions::default() });
+    let id = real.manager.create(&real.project.id, "Create a file hello.txt containing the word hello. Reply in one short sentence.").unwrap().agent.id;
+    let (entries, agent) = real.turns(&id, 1).await;
+    assert_eq!(agent.status, AgentStatus::Idle, "{entries:#?}");
+    assert!(!real.asked().is_empty(), "it asked first");
+    assert!(agent.worktree.join("hello.txt").is_file(), "it went on once allowed");
+    real.manager.stop_all();
+}

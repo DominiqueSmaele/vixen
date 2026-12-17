@@ -1,0 +1,772 @@
+//! OpenAI's Codex CLI as an agent runtime. Vixen runs `codex app-server`, Codex's long-lived
+//! JSON-RPC protocol over stdio (codex-rs/app-server/README.md in github.com/openai/codex;
+//! `codex app-server generate-json-schema` prints its schema): an `initialize` handshake, a
+//! thread per agent (`thread/start`, or `thread/resume` by the thread id saved as the agent's
+//! session), a turn per message (`turn/start`, `turn/interrupt`), and `item/*` notifications
+//! for the text, commands, file changes and MCP calls of each turn. Codex asks before it runs
+//! something with a request of its own, which becomes Vixen's permission card.
+//!
+//! Vixen's permission modes reach Codex like this. Codex's approval policy is always
+//! `untrusted`, so it asks about everything but the commands it knows only read; Vixen then
+//! answers by the agent's mode and the project's rules (`answer_while_looking`), so Never
+//! allow rules hold in every mode:
+//! - Auto: edits run, commands run unless they look risky. Sandbox: `workspace-write`, which
+//!   writes only to the worktree and the repository's git folder, with the network on.
+//! - Accept edits: edits run, commands ask the user. Same sandbox.
+//! - Ask first: every edit and command asks the user. Same sandbox.
+//! - Allow all: everything runs, without Codex's sandbox (`danger-full-access`).
+//!
+//! A reviewer's sandbox is `read-only`, and its file changes are refused.
+
+use super::cli::{self, CODEX, Launching, McpAccess, Protocol, Reply};
+use super::stream::{Event, Tokens, truncate};
+use super::{AgentManager, Runtime};
+use crate::engine::{Input, Message};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Codex asks Vixen about everything but what it knows only reads; Vixen decides the rest.
+const APPROVAL_POLICY: &str = "untrusted";
+/// The variable Codex reads the agent's token for Vixen's hub from. Its name has TOKEN in it,
+/// so Codex keeps it out of the commands it runs.
+const TOKEN_VARIABLE: &str = "VIXEN_MCP_TOKEN";
+
+/// What a Codex agent starts with.
+pub(super) struct Setup {
+    /// The thread to go on with: the agent's conversation so far.
+    pub thread: Option<String>,
+    pub cwd: PathBuf,
+    /// None is Codex's own default.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Vixen's instructions, given to Codex as developer instructions.
+    pub instructions: String,
+    pub permission_mode: String,
+    /// A reviewer: it looks and runs things, but changes no file.
+    pub read_only: bool,
+    /// Folders outside the worktree its commands may write: the repository's git folder.
+    pub writable: Vec<PathBuf>,
+    pub mcp: Option<McpAccess>,
+}
+
+impl AgentManager {
+    /// Run the agent in Codex's app server.
+    pub(super) fn start_codex(self: &Arc<Self>, id: &str, setup: Setup) -> Result<(), String> {
+        let path = self.cli_path(CODEX.program).ok_or_else(|| CODEX.missing())?;
+        let env = setup.mcp.as_ref().map(|mcp| vec![(TOKEN_VARIABLE.to_string(), mcp.token.clone())]).unwrap_or_default();
+        let launching = Launching { cli: CODEX, path, args: vec!["app-server".into()], env, cwd: setup.cwd.clone(), permission_mode: setup.permission_mode.clone() };
+        self.update(id, |saved| saved.agent.session_runtime = Some(Runtime::Codex))?;
+        self.start_cli(id, launching, Box::new(Codex::new(setup)))
+    }
+}
+
+/// What a request Vixen sent was for, to know what its answer means.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Asked {
+    Initialize,
+    Thread { resuming: bool },
+    Turn,
+    Other,
+}
+
+/// How to answer one of Codex's requests for permission.
+#[derive(Debug, Clone, PartialEq)]
+enum Approval {
+    /// A command or a file change: accept or decline.
+    Decision(Value),
+    /// More room for the sandbox: what was asked for is granted, or nothing.
+    Permissions { id: Value, asked: Value },
+    /// An MCP tool call, asked about as an elicitation.
+    ToolCall(Value),
+}
+
+/// Where the agent's turn stands.
+#[derive(Debug, PartialEq)]
+enum Turn {
+    /// None runs: the next message starts one.
+    Free,
+    /// One was started and hasn't ended. `id` once Codex says which; `stop` while the user's
+    /// stop waits for that id.
+    Running { id: Option<String>, stop: bool },
+}
+
+/// One Codex agent's side of the conversation with its app server.
+pub(super) struct Codex {
+    setup: Setup,
+    next_id: u64,
+    asked: HashMap<u64, Asked>,
+    thread: Option<String>,
+    /// Codex has answered for the thread: turns can start in it.
+    opened: bool,
+    turn: Turn,
+    /// Messages that wait for the thread, or for the turn before them to end.
+    waiting: Vec<Message>,
+    /// Requests for permission waiting on Vixen or the user, by Vixen's request id.
+    approvals: HashMap<String, Approval>,
+    /// Tool calls by item id, as shown: the name and input their approvals are asked by.
+    calls: HashMap<String, (String, Value)>,
+    /// The thread's token count Codex last reported, so each turn adds only its own.
+    counted: Option<Tokens>,
+    turn_tokens: Tokens,
+    /// The turn's last message, its summary.
+    last_text: String,
+    /// The turn's error was already shown.
+    told_error: bool,
+}
+
+impl Codex {
+    pub fn new(setup: Setup) -> Self {
+        Self {
+            thread: setup.thread.clone(),
+            setup,
+            opened: false,
+            next_id: 1,
+            asked: HashMap::new(),
+            turn: Turn::Free,
+            waiting: Vec::new(),
+            approvals: HashMap::new(),
+            calls: HashMap::new(),
+            counted: None,
+            turn_tokens: Tokens::default(),
+            last_text: String::new(),
+            told_error: false,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value, asked: Asked) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.asked.insert(id, asked);
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    /// Start the agent's thread: the saved one again, or a new one.
+    fn open_thread(&mut self) -> Value {
+        let mut params = json!({
+            "cwd": self.setup.cwd,
+            "approvalPolicy": APPROVAL_POLICY,
+            "sandbox": self.sandbox_mode(),
+            "developerInstructions": self.setup.instructions,
+        });
+        if let Some(model) = &self.setup.model {
+            params["model"] = json!(model);
+        }
+        if let Some(mcp) = &self.setup.mcp {
+            params["config"] = mcp_config(mcp);
+        }
+        match self.thread.clone() {
+            Some(thread) => {
+                params["threadId"] = json!(thread);
+                params["excludeTurns"] = json!(true);
+                self.request("thread/resume", params, Asked::Thread { resuming: true })
+            }
+            None => self.request("thread/start", params, Asked::Thread { resuming: false }),
+        }
+    }
+
+    fn sandbox_mode(&self) -> &'static str {
+        if self.setup.read_only {
+            "read-only"
+        } else if self.setup.permission_mode == crate::engine::tools::ALLOW_ALL {
+            "danger-full-access"
+        } else {
+            "workspace-write"
+        }
+    }
+
+    /// The sandbox each turn runs in: the mode's, with the network on and the git folder writable.
+    fn sandbox_policy(&self) -> Value {
+        match self.sandbox_mode() {
+            "read-only" => json!({ "type": "readOnly", "networkAccess": true }),
+            "danger-full-access" => json!({ "type": "dangerFullAccess" }),
+            _ => json!({ "type": "workspaceWrite", "writableRoots": self.setup.writable, "networkAccess": true, "excludeTmpdirEnvVar": false, "excludeSlashTmp": false }),
+        }
+    }
+
+    /// Start a turn on the messages that wait, if the thread is free for one.
+    fn start_turn(&mut self) -> Vec<Value> {
+        if self.turn != Turn::Free || self.waiting.is_empty() || !self.opened {
+            return Vec::new();
+        }
+        let Some(thread) = self.thread.clone() else { return Vec::new() };
+        let input: Vec<Value> = std::mem::take(&mut self.waiting).iter().flat_map(user_input).collect();
+        let mut params = json!({ "threadId": thread, "input": input, "approvalPolicy": APPROVAL_POLICY, "sandboxPolicy": self.sandbox_policy() });
+        if let Some(model) = &self.setup.model {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = &self.setup.effort {
+            params["effort"] = json!(effort);
+        }
+        self.turn = Turn::Running { id: None, stop: false };
+        self.last_text.clear();
+        vec![self.request("turn/start", params, Asked::Turn)]
+    }
+
+    /// End a turn that can't go on: say why, and leave the agent ready for the next message.
+    fn give_up(&mut self, text: String) -> Vec<Event> {
+        self.turn = Turn::Free;
+        self.waiting.clear();
+        vec![
+            Event::Notice { text, is_error: true },
+            Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: std::mem::take(&mut self.turn_tokens), duration_ms: 0, summary: String::new() },
+        ]
+    }
+
+    fn answer(&mut self, id: &Value, message: &Value) -> Reply {
+        let Some(asked) = id.as_u64().and_then(|id| self.asked.remove(&id)) else { return Reply::default() };
+        let error = message.get("error").filter(|error| !error.is_null()).map(|error| error["message"].as_str().unwrap_or("Codex refused it.").to_string());
+        let result = &message["result"];
+        match (asked, error) {
+            (Asked::Initialize, Some(error)) => Reply::events(self.give_up(format!("Codex didn't start: {error}"))),
+            (Asked::Initialize, None) => {
+                let thread = self.open_thread();
+                Reply { send: vec![json!({ "jsonrpc": "2.0", "method": "initialized" }), thread], events: Vec::new() }
+            }
+            (Asked::Thread { resuming: true }, Some(_)) => {
+                // Codex no longer has it (its sessions folder was cleared): start afresh.
+                self.thread = None;
+                let thread = self.open_thread();
+                let notice = Event::Notice { text: "Codex no longer has this agent's earlier conversation, so it starts a new one.".into(), is_error: false };
+                Reply { send: vec![thread], events: vec![notice] }
+            }
+            (Asked::Thread { .. }, Some(error)) => Reply::events(self.give_up(format!("Codex couldn't start a conversation: {error}"))),
+            (Asked::Thread { .. }, None) => {
+                let Some(thread) = result["thread"]["id"].as_str().map(str::to_string) else {
+                    return Reply::events(self.give_up("Codex didn't say which conversation it started.".into()));
+                };
+                self.thread = Some(thread.clone());
+                self.opened = true;
+                let model = result["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string);
+                Reply { send: self.start_turn(), events: vec![Event::Init { session_id: thread, model }] }
+            }
+            (Asked::Turn, Some(error)) => Reply::events(self.give_up(format!("Codex couldn't start the turn: {error}"))),
+            (Asked::Turn, None) => {
+                self.name_turn(result["turn"]["id"].as_str());
+                Reply { send: self.interrupt_if_stopping(), events: Vec::new() }
+            }
+            (Asked::Other, _) => Reply::default(),
+        }
+    }
+
+    /// Codex said which turn runs.
+    fn name_turn(&mut self, named: Option<&str>) {
+        if let (Turn::Running { id, .. }, Some(named)) = (&mut self.turn, named) {
+            *id = Some(named.to_string());
+        }
+    }
+
+    /// Interrupt the running turn if the user asked to stop it and Codex has said which it is.
+    fn interrupt_if_stopping(&mut self) -> Vec<Value> {
+        let Turn::Running { id: Some(turn), stop } = &mut self.turn else { return Vec::new() };
+        let Some(thread) = self.thread.clone().filter(|_| *stop) else { return Vec::new() };
+        *stop = false;
+        let turn = turn.clone();
+        vec![self.request("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Asked::Other)]
+    }
+
+    /// One of Codex's own requests: for permission, mostly.
+    fn asked_by_codex(&mut self, id: &Value, method: &str, params: &Value) -> Reply {
+        let request_id = cli::id_text(id);
+        let item = params["itemId"].as_str().and_then(|item| self.calls.get(item)).cloned();
+        let (tool_name, input, approval) = match method {
+            "item/commandExecution/requestApproval" => {
+                let mut input = item.map(|(_, input)| input).unwrap_or_else(|| json!({}));
+                if let Some(command) = params["command"].as_str() {
+                    input["command"] = json!(command);
+                }
+                if let Some(reason) = params["reason"].as_str() {
+                    input["reason"] = json!(reason);
+                }
+                ("Bash".to_string(), input, Approval::Decision(id.clone()))
+            }
+            "item/fileChange/requestApproval" => {
+                if self.setup.read_only {
+                    return Reply::send(json!({ "jsonrpc": "2.0", "id": id, "result": { "decision": "decline" } }));
+                }
+                let (name, input) = item.unwrap_or_else(|| ("Edit".into(), json!({})));
+                (name, input, Approval::Decision(id.clone()))
+            }
+            "item/permissions/requestApproval" => {
+                let input = json!({ "reason": params["reason"], "permissions": params["permissions"] });
+                ("Permissions".to_string(), input, Approval::Permissions { id: id.clone(), asked: params["permissions"].clone() })
+            }
+            "mcpServer/elicitation/request" if params["_meta"]["codex_approval_kind"] == "mcp_tool_call" => {
+                let tool = params["_meta"]["tool_name"].as_str().unwrap_or_default();
+                let tool = tool.strip_prefix(&format!("mcp__{}__", crate::hub::SERVER_NAME)).unwrap_or(tool);
+                let input = if params["_meta"]["tool_params"].is_object() { params["_meta"]["tool_params"].clone() } else { json!({}) };
+                (tool_name(params["serverName"].as_str().unwrap_or_default(), tool), input, Approval::ToolCall(id.clone()))
+            }
+            // Forms and links from MCP servers have no place in Vixen yet.
+            "mcpServer/elicitation/request" => return Reply::send(json!({ "jsonrpc": "2.0", "id": id, "result": { "action": "decline", "content": null, "_meta": null } })),
+            _ => return Reply::send(cli::not_handled(id, method)),
+        };
+        self.approvals.insert(request_id.clone(), approval);
+        Reply::events(vec![Event::PermissionRequest { request_id, tool_name, input }])
+    }
+
+    /// The answer to a permission request, allowed or not.
+    fn decide(&mut self, request_id: &str, allow: bool) -> Vec<Value> {
+        let Some(approval) = self.approvals.remove(request_id) else { return Vec::new() };
+        let (id, result) = match approval {
+            Approval::Decision(id) => (id, json!({ "decision": if allow { "accept" } else { "decline" } })),
+            Approval::Permissions { id, asked } => {
+                let granted: Map<String, Value> = if allow {
+                    asked.as_object().into_iter().flatten().filter(|(_, value)| !value.is_null()).map(|(key, value)| (key.clone(), value.clone())).collect()
+                } else {
+                    Map::new()
+                };
+                (id, json!({ "permissions": granted, "scope": "turn" }))
+            }
+            Approval::ToolCall(id) => {
+                (id, if allow { json!({ "action": "accept", "content": {}, "_meta": null }) } else { json!({ "action": "decline", "content": null, "_meta": null }) })
+            }
+        };
+        vec![json!({ "jsonrpc": "2.0", "id": id, "result": result })]
+    }
+
+    fn notified(&mut self, method: &str, params: &Value) -> Reply {
+        match method {
+            "turn/started" => {
+                self.name_turn(params["turn"]["id"].as_str());
+                Reply { send: self.interrupt_if_stopping(), events: Vec::new() }
+            }
+            "item/started" => Reply::events(self.item_started(&params["item"])),
+            "item/agentMessage/delta" => {
+                Reply::events(params["delta"].as_str().filter(|delta| !delta.is_empty()).map(|delta| vec![Event::TextDelta(delta.to_string())]).unwrap_or_default())
+            }
+            "item/completed" => Reply::events(self.item_completed(&params["item"])),
+            "thread/tokenUsage/updated" => {
+                self.count(&params["tokenUsage"]);
+                Reply::default()
+            }
+            "error" if params["willRetry"] != true => {
+                self.told_error = true;
+                Reply::events(vec![Event::Notice { text: error_text(&params["error"]), is_error: true }])
+            }
+            "turn/completed" => self.turn_completed(&params["turn"]),
+            _ => Reply::default(),
+        }
+    }
+
+    fn item_started(&mut self, item: &Value) -> Vec<Event> {
+        let (Some(id), Some((name, input))) = (item["id"].as_str(), tool_call(item)) else { return Vec::new() };
+        self.calls.insert(id.to_string(), (name.clone(), input.clone()));
+        vec![Event::ToolUse { id: id.to_string(), name, input }]
+    }
+
+    fn item_completed(&mut self, item: &Value) -> Vec<Event> {
+        if item["type"] == "agentMessage" {
+            let text = item["text"].as_str().unwrap_or_default();
+            if text.trim().is_empty() {
+                return Vec::new();
+            }
+            self.last_text = text.to_string();
+            return vec![Event::Text(text.to_string())];
+        }
+        let Some((output, is_error)) = tool_result(item) else { return Vec::new() };
+        let id = item["id"].as_str().unwrap_or_default().to_string();
+        // A call Codex didn't announce still shows, with its result.
+        let mut events = if self.calls.contains_key(&id) { Vec::new() } else { self.item_started(item) };
+        events.push(Event::ToolResult { tool_use_id: id, output: truncate(&output), is_error });
+        events
+    }
+
+    /// Add what the latest requests used to the turn's count. Codex reports the thread's
+    /// totals; the first report after a resume counts only its own request.
+    fn count(&mut self, usage: &Value) {
+        let total = tokens(&usage["total"]);
+        let before = self.counted.unwrap_or_else(|| minus(total, tokens(&usage["last"])));
+        self.turn_tokens += minus(total, before);
+        self.counted = Some(total);
+    }
+
+    fn turn_completed(&mut self, turn: &Value) -> Reply {
+        let status = turn["status"].as_str().unwrap_or("completed");
+        let mut events = Vec::new();
+        if status == "failed"
+            && !self.told_error
+            && let Some(error) = turn.get("error").filter(|error| !error.is_null())
+        {
+            events.push(Event::Notice { text: error_text(error), is_error: true });
+        }
+        events.push(Event::TurnEnded {
+            is_error: status != "completed",
+            cost_usd: 0.0,
+            tokens: std::mem::take(&mut self.turn_tokens),
+            duration_ms: turn["durationMs"].as_u64().unwrap_or(0),
+            summary: std::mem::take(&mut self.last_text),
+        });
+        self.turn = Turn::Free;
+        self.told_error = false;
+        // Messages sent during the turn start the next one.
+        Reply { send: self.start_turn(), events }
+    }
+}
+
+impl Protocol for Codex {
+    fn open(&mut self) -> Vec<Value> {
+        let client = json!({ "name": "vixen", "title": "Vixen", "version": env!("CARGO_PKG_VERSION") });
+        vec![self.request("initialize", json!({ "clientInfo": client, "capabilities": { "experimentalApi": false, "requestAttestation": false } }), Asked::Initialize)]
+    }
+
+    fn input(&mut self, input: Input) -> Vec<Value> {
+        match input {
+            Input::User(message) => {
+                self.waiting.push(message);
+                self.start_turn()
+            }
+            Input::Permission { request_id, allow, .. } => self.decide(&request_id, allow),
+            // Codex can't be told why; it hears that the call was declined.
+            Input::Refuse { request_id, .. } => self.decide(&request_id, false),
+            Input::Interrupt => {
+                if let Turn::Running { stop, .. } = &mut self.turn {
+                    *stop = true;
+                }
+                self.interrupt_if_stopping()
+            }
+        }
+    }
+
+    fn read(&mut self, message: &Value) -> Reply {
+        match (message.get("id").filter(|id| !id.is_null()), message["method"].as_str()) {
+            (Some(id), Some(method)) => self.asked_by_codex(&id.clone(), method, &message["params"]),
+            (Some(id), None) => self.answer(&id.clone(), message),
+            (None, Some(method)) => self.notified(method, &message["params"]),
+            (None, None) => Reply::default(),
+        }
+    }
+}
+
+/// The MCP server `vixen` for one thread, as config overrides: the user's own config.toml is
+/// left as it is. Tools the agent's mode allows run without asking; the others ask Vixen.
+fn mcp_config(mcp: &McpAccess) -> Value {
+    let server = format!("mcp_servers.{}", crate::hub::SERVER_NAME);
+    let mut config = Map::new();
+    config.insert(format!("{server}.url"), json!(mcp.url));
+    config.insert(format!("{server}.bearer_token_env_var"), json!(TOKEN_VARIABLE));
+    config.insert(format!("{server}.default_tools_approval_mode"), json!("prompt"));
+    for tool in &mcp.allowed {
+        config.insert(format!("{server}.tools.{tool}.approval_mode"), json!("approve"));
+    }
+    Value::Object(config)
+}
+
+/// A message as Codex's turn input: its text, then its images from where Vixen saved them.
+fn user_input(message: &Message) -> Vec<Value> {
+    let mut input = vec![json!({ "type": "text", "text": message.text, "text_elements": [] })];
+    input.extend(message.images.iter().map(|image| json!({ "type": "localImage", "path": image.path })));
+    input
+}
+
+/// A tool of an MCP server, by the name Vixen shows: Vixen's own by their own names.
+fn tool_name(server: &str, tool: &str) -> String {
+    if server == crate::hub::SERVER_NAME { tool.to_string() } else { format!("mcp__{server}__{tool}") }
+}
+
+/// A Codex item that is a tool call, as Vixen names it (as Claude Code's tools are named, so
+/// summaries, rules and permission modes apply), and its input. None for other items.
+fn tool_call(item: &Value) -> Option<(String, Value)> {
+    match item["type"].as_str()? {
+        "commandExecution" => Some(("Bash".into(), json!({ "command": item["command"].as_str().unwrap_or_default() }))),
+        "fileChange" => {
+            let changes = item["changes"].as_array().cloned().unwrap_or_default();
+            let paths: Vec<&str> = changes.iter().filter_map(|change| change["path"].as_str()).collect();
+            let new_file = changes.len() == 1 && changes[0]["kind"]["type"] == "add";
+            let input = json!({ "file_path": paths.first().copied().unwrap_or_default(), "paths": paths, "diff": changes.iter().filter_map(|change| change["diff"].as_str()).collect::<Vec<_>>().join("\n") });
+            Some((if new_file { "Write" } else { "Edit" }.into(), input))
+        }
+        "mcpToolCall" => Some((tool_name(item["server"].as_str().unwrap_or_default(), item["tool"].as_str().unwrap_or_default()), item["arguments"].clone())),
+        "webSearch" => Some(("WebSearch".into(), json!({ "query": item["query"].as_str().unwrap_or_default() }))),
+        _ => None,
+    }
+}
+
+/// What a finished tool call gave, and whether it failed. None for items that aren't calls.
+fn tool_result(item: &Value) -> Option<(String, bool)> {
+    let status = item["status"].as_str().unwrap_or("completed");
+    let declined = status == "declined";
+    match item["type"].as_str()? {
+        "commandExecution" => {
+            let output = item["aggregatedOutput"].as_str().unwrap_or_default().to_string();
+            let failed = status != "completed" || item["exitCode"].as_i64().is_some_and(|code| code != 0);
+            Some((if declined && output.is_empty() { "It didn't run: it wasn't allowed.".into() } else { output }, failed))
+        }
+        "fileChange" => {
+            let paths: Vec<&str> = item["changes"].as_array().into_iter().flatten().filter_map(|change| change["path"].as_str()).collect();
+            let output = match status {
+                "completed" => format!("Changed {}.", paths.join(", ")),
+                "declined" => "Nothing changed: it wasn't allowed.".into(),
+                _ => "The change couldn't be made.".into(),
+            };
+            Some((output, status != "completed"))
+        }
+        "mcpToolCall" => {
+            let error = item["error"]["message"].as_str();
+            let text: Vec<&str> = item["result"]["content"].as_array().into_iter().flatten().filter_map(|block| block["text"].as_str()).collect();
+            Some((error.map_or_else(|| text.join("\n"), str::to_string), status == "failed" || error.is_some()))
+        }
+        "webSearch" => Some(("Searched the web.".into(), false)),
+        _ => None,
+    }
+}
+
+/// An error Codex reported, for the user: why, and what to do when Codex isn't signed in.
+fn error_text(error: &Value) -> String {
+    if error["codexErrorInfo"] == "unauthorized" {
+        return "Codex isn't signed in. Run `codex` once in a terminal to sign in, then try again.".into();
+    }
+    let message = error["message"].as_str().unwrap_or("Codex stopped with an error.").trim();
+    match error["additionalDetails"].as_str().filter(|details| !details.trim().is_empty()) {
+        Some(details) => format!("{message} {}", details.trim()),
+        None => message.to_string(),
+    }
+}
+
+/// Codex's token counts in Vixen's terms: its input includes what was read from the cache.
+fn tokens(usage: &Value) -> Tokens {
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    Tokens {
+        input: count("inputTokens").saturating_sub(count("cachedInputTokens")),
+        cache_read: count("cachedInputTokens"),
+        cache_write: count("cacheWriteInputTokens"),
+        output: count("outputTokens"),
+    }
+}
+
+fn minus(total: Tokens, before: Tokens) -> Tokens {
+    Tokens {
+        input: total.input.saturating_sub(before.input),
+        cache_read: total.cache_read.saturating_sub(before.cache_read),
+        cache_write: total.cache_write.saturating_sub(before.cache_write),
+        output: total.output.saturating_sub(before.output),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> Setup {
+        Setup {
+            thread: None,
+            cwd: PathBuf::from("/w"),
+            model: Some("gpt-6.2-sol".into()),
+            effort: Some("high".into()),
+            instructions: "You are running inside Vixen.".into(),
+            permission_mode: "auto".into(),
+            read_only: false,
+            writable: vec![PathBuf::from("/repo/.git")],
+            mcp: Some(McpAccess { url: "http://127.0.0.1:2580/mcp".into(), token: "secret".into(), allowed: vec!["mail_list".into()] }),
+        }
+    }
+
+    fn line(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// A Codex that has said hello and started the thread `t1`.
+    fn ready(setup: Setup) -> Codex {
+        let mut codex = Codex::new(setup);
+        codex.open();
+        codex.read(&line(r#"{"id":1,"result":{"userAgent":"vixen/0.178.0","codexHome":"/h/.codex","platformFamily":"unix","platformOs":"macos"}}"#));
+        codex.read(&line(r#"{"id":2,"result":{"thread":{"id":"t1","turns":[]},"model":"gpt-6.2-sol","cwd":"/w"}}"#));
+        codex
+    }
+
+    // Recorded from `codex app-server` 0.178.0 and shaped by its schema.
+    const COMMAND_STARTED: &str = r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"call_1","command":"npm test","cwd":"/w","processId":null,"source":"agent","status":"inProgress","commandActions":[],"aggregatedOutput":null,"exitCode":null,"durationMs":null},"threadId":"t1","turnId":"u1","startedAtMs":1},"emittedAtMs":1}"#;
+    const COMMAND_APPROVAL: &str = r#"{"id":0,"method":"item/commandExecution/requestApproval","params":{"kind":"command","threadId":"t1","turnId":"u1","itemId":"call_1","startedAtMs":1,"environmentId":null,"command":"npm test","cwd":"/w"}}"#;
+    const COMMAND_DONE: &str = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"call_1","command":"npm test","cwd":"/w","processId":null,"source":"agent","status":"completed","commandActions":[],"aggregatedOutput":"1 passed\n","exitCode":0,"durationMs":40},"threadId":"t1","turnId":"u1","completedAtMs":2}}"#;
+    const PATCH_STARTED: &str = r#"{"method":"item/started","params":{"item":{"type":"fileChange","id":"call_2","changes":[{"path":"/w/a.txt","kind":{"type":"update","move_path":null},"diff":"-a\n+b"}],"status":"inProgress"},"threadId":"t1","turnId":"u1","startedAtMs":1}}"#;
+    const PATCH_APPROVAL: &str = r#"{"id":1,"method":"item/fileChange/requestApproval","params":{"threadId":"t1","turnId":"u1","itemId":"call_2","startedAtMs":1}}"#;
+    const MESSAGE_DELTA: &str = r#"{"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":"u1","itemId":"msg_1","delta":"All "}}"#;
+    const MESSAGE_DONE: &str = r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_1","text":"All tests pass.","phase":null,"moderation":null,"memoryCitation":null,"delivery":null,"questions":null},"threadId":"t1","turnId":"u1","completedAtMs":3}}"#;
+    const USAGE: &str = r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t1","turnId":"u1","tokenUsage":{"total":{"totalTokens":1600,"inputTokens":1500,"cachedInputTokens":1000,"cacheWriteInputTokens":0,"outputTokens":100,"reasoningOutputTokens":20},"last":{"totalTokens":1600,"inputTokens":1500,"cachedInputTokens":1000,"cacheWriteInputTokens":0,"outputTokens":100,"reasoningOutputTokens":20},"modelContextWindow":272000}}}"#;
+    const TURN_DONE: &str =
+        r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","items":[],"status":"completed","error":null,"startedAt":1,"completedAt":2,"durationMs":1234}}}"#;
+
+    #[test]
+    fn says_hello_then_starts_a_thread_with_vixens_instructions_tools_and_sandbox() {
+        let mut codex = Codex::new(setup());
+        let hello = codex.open();
+        assert_eq!(hello[0]["method"], "initialize");
+        assert_eq!(hello[0]["params"]["clientInfo"]["name"], "vixen");
+
+        let reply = codex.read(&line(r#"{"id":1,"result":{"userAgent":"vixen/0.178.0"}}"#));
+        assert_eq!(reply.send[0]["method"], "initialized");
+        let start = &reply.send[1];
+        assert_eq!(start["method"], "thread/start");
+        assert_eq!(start["params"]["cwd"], "/w");
+        assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(start["params"]["sandbox"], "workspace-write");
+        assert_eq!(start["params"]["model"], "gpt-6.2-sol");
+        assert_eq!(start["params"]["developerInstructions"], "You are running inside Vixen.");
+        let config = &start["params"]["config"];
+        assert_eq!(config["mcp_servers.vixen.url"], "http://127.0.0.1:2580/mcp");
+        assert_eq!(config["mcp_servers.vixen.bearer_token_env_var"], TOKEN_VARIABLE);
+        assert_eq!(config["mcp_servers.vixen.default_tools_approval_mode"], "prompt");
+        assert_eq!(config["mcp_servers.vixen.tools.mail_list.approval_mode"], "approve");
+        assert!(!start.to_string().contains("secret"), "the token goes in the environment, not the request");
+
+        let reply = codex.read(&line(r#"{"id":2,"result":{"thread":{"id":"t1"},"model":"gpt-6.2-sol"}}"#));
+        assert_eq!(reply.events, [Event::Init { session_id: "t1".into(), model: Some("gpt-6.2-sol".into()) }]);
+    }
+
+    #[test]
+    fn a_message_sent_before_the_thread_is_ready_waits_for_it_then_starts_a_turn() {
+        let mut codex = Codex::new(setup());
+        codex.open();
+        assert!(codex.input(Input::User("Fix the tests".to_string().into())).is_empty(), "nothing to start a turn in yet");
+        codex.read(&line(r#"{"id":1,"result":{}}"#));
+        let reply = codex.read(&line(r#"{"id":2,"result":{"thread":{"id":"t1"},"model":"m"}}"#));
+        let turn = &reply.send[0];
+        assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["threadId"], "t1");
+        assert_eq!(turn["params"]["input"][0], json!({ "type": "text", "text": "Fix the tests", "text_elements": [] }));
+        assert_eq!(turn["params"]["effort"], "high");
+        assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+        assert_eq!(turn["params"]["sandboxPolicy"]["writableRoots"], json!(["/repo/.git"]));
+        assert_eq!(turn["params"]["sandboxPolicy"]["networkAccess"], true);
+    }
+
+    #[test]
+    fn resumes_the_saved_thread_and_starts_afresh_if_codex_lost_it() {
+        let mut codex = Codex::new(Setup { thread: Some("t0".into()), ..setup() });
+        codex.open();
+        let reply = codex.read(&line(r#"{"id":1,"result":{}}"#));
+        assert_eq!(reply.send[1]["method"], "thread/resume");
+        assert_eq!(reply.send[1]["params"]["threadId"], "t0");
+        let reply = codex.read(&line(r#"{"id":2,"error":{"code":-32600,"message":"no rollout found for thread id t0"}}"#));
+        assert_eq!(reply.send[0]["method"], "thread/start");
+        assert!(matches!(&reply.events[0], Event::Notice { is_error: false, .. }));
+    }
+
+    #[test]
+    fn streams_a_turns_text_commands_and_tokens_into_events() {
+        let mut codex = ready(setup());
+        codex.input(Input::User("Run the tests".to_string().into()));
+        let events: Vec<Event> = [COMMAND_STARTED, COMMAND_DONE, MESSAGE_DELTA, MESSAGE_DONE, USAGE, TURN_DONE].iter().flat_map(|text| codex.read(&line(text)).events).collect();
+        assert_eq!(
+            events,
+            [
+                Event::ToolUse { id: "call_1".into(), name: "Bash".into(), input: json!({ "command": "npm test" }) },
+                Event::ToolResult { tool_use_id: "call_1".into(), output: "1 passed\n".into(), is_error: false },
+                Event::TextDelta("All ".into()),
+                Event::Text("All tests pass.".into()),
+                Event::TurnEnded {
+                    is_error: false,
+                    cost_usd: 0.0,
+                    tokens: Tokens { input: 500, cache_read: 1000, cache_write: 0, output: 100 },
+                    duration_ms: 1234,
+                    summary: "All tests pass.".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turn_counts_only_its_own_tokens_after_a_resume() {
+        let mut codex = ready(setup());
+        // The thread used 10,000 tokens before; the first report adds only the latest request.
+        codex.count(&json!({ "total": { "inputTokens": 10_000, "outputTokens": 900 }, "last": { "inputTokens": 1000, "outputTokens": 100 } }));
+        codex.count(&json!({ "total": { "inputTokens": 12_000, "outputTokens": 1000 }, "last": { "inputTokens": 2000, "outputTokens": 100 } }));
+        assert_eq!(codex.turn_tokens, Tokens { input: 3000, cache_read: 0, cache_write: 0, output: 200 });
+    }
+
+    #[test]
+    fn asks_vixen_about_commands_and_file_changes_and_answers_as_decided() {
+        let mut codex = ready(setup());
+        codex.input(Input::User("Go".to_string().into()));
+        codex.read(&line(COMMAND_STARTED));
+        let reply = codex.read(&line(COMMAND_APPROVAL));
+        assert_eq!(reply.events, [Event::PermissionRequest { request_id: "0".into(), tool_name: "Bash".into(), input: json!({ "command": "npm test" }) }]);
+        let answer = codex.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) });
+        assert_eq!(answer, [json!({ "jsonrpc": "2.0", "id": 0, "result": { "decision": "accept" } })]);
+
+        codex.read(&line(PATCH_STARTED));
+        let reply = codex.read(&line(PATCH_APPROVAL));
+        let Event::PermissionRequest { tool_name, input, .. } = &reply.events[0] else { panic!("{reply:?}") };
+        assert_eq!((tool_name.as_str(), input["file_path"].as_str()), ("Edit", Some("/w/a.txt")), "the change's file, so rules and the worktree check apply");
+        let answer = codex.input(Input::Refuse { request_id: "1".into(), message: "Never".into() });
+        assert_eq!(answer[0]["result"]["decision"], "decline");
+        assert!(codex.input(Input::Permission { request_id: "1".into(), allow: true, input: json!({}) }).is_empty(), "a request is answered once");
+    }
+
+    #[test]
+    fn a_reviewers_file_changes_are_declined_and_its_sandbox_is_read_only() {
+        let mut codex = ready(Setup { read_only: true, ..setup() });
+        assert_eq!(codex.open_thread()["params"]["sandbox"], "read-only");
+        codex.read(&line(PATCH_STARTED));
+        let reply = codex.read(&line(PATCH_APPROVAL));
+        assert!(reply.events.is_empty(), "the user isn't asked");
+        assert_eq!(reply.send[0]["result"]["decision"], "decline");
+    }
+
+    #[test]
+    fn allow_all_runs_outside_codexs_sandbox_but_still_asks_vixen() {
+        let codex = Codex::new(Setup { permission_mode: "allowAll".into(), ..setup() });
+        assert_eq!(codex.sandbox_mode(), "danger-full-access");
+        assert_eq!(codex.sandbox_policy(), json!({ "type": "dangerFullAccess" }));
+    }
+
+    #[test]
+    fn mcp_tool_calls_show_by_vixens_names_and_their_approvals_come_as_elicitations() {
+        let mut codex = ready(setup());
+        let started = r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"call_3","server":"vixen","tool":"mail_clear","status":"inProgress","arguments":{"inbox":"shop"},"result":null,"error":null},"threadId":"t1","turnId":"u1","startedAtMs":1}}"#;
+        assert_eq!(codex.read(&line(started)).events, [Event::ToolUse { id: "call_3".into(), name: "mail_clear".into(), input: json!({ "inbox": "shop" }) }]);
+        let asked = r#"{"id":"e1","method":"mcpServer/elicitation/request","params":{"threadId":"t1","turnId":"u1","serverName":"vixen","environmentId":null,"mode":"form","message":"Allow mail_clear?","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"mail_clear","tool_params":{"inbox":"shop"}}}}"#;
+        assert_eq!(codex.read(&line(asked)).events, [Event::PermissionRequest { request_id: "e1".into(), tool_name: "mail_clear".into(), input: json!({ "inbox": "shop" }) }]);
+        let answer = codex.input(Input::Permission { request_id: "e1".into(), allow: true, input: json!({}) });
+        assert_eq!(answer[0]["result"]["action"], "accept");
+
+        let done = r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"call_3","server":"vixen","tool":"mail_clear","status":"completed","arguments":{},"result":{"content":[{"type":"text","text":"Cleared 3 mails."}],"structuredContent":null,"_meta":null},"error":null},"threadId":"t1","turnId":"u1","completedAtMs":2}}"#;
+        assert_eq!(codex.read(&line(done)).events, [Event::ToolResult { tool_use_id: "call_3".into(), output: "Cleared 3 mails.".into(), is_error: false }]);
+
+        let form = r#"{"id":"e2","method":"mcpServer/elicitation/request","params":{"threadId":"t1","turnId":null,"serverName":"github","mode":"url","message":"Sign in","url":"https://example.com","elicitationId":"x","_meta":null}}"#;
+        assert_eq!(codex.read(&line(form)).send[0]["result"]["action"], "decline", "a form Vixen can't show is declined");
+    }
+
+    #[test]
+    fn stopping_interrupts_the_running_turn_even_before_codex_named_it() {
+        let mut codex = ready(setup());
+        assert!(codex.input(Input::Interrupt).is_empty(), "nothing runs");
+        let start = codex.input(Input::User("Go".to_string().into()));
+        assert!(codex.input(Input::Interrupt).is_empty(), "the turn has no id yet");
+        let started = json!({ "id": start[0]["id"], "result": { "turn": { "id": "u7", "status": "inProgress", "items": [] } } });
+        let reply = codex.read(&started);
+        assert_eq!(reply.send[0]["method"], "turn/interrupt");
+        assert_eq!(reply.send[0]["params"], json!({ "threadId": "t1", "turnId": "u7" }));
+        let ended = codex.read(&line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u7","items":[],"status":"interrupted","error":null,"durationMs":5}}}"#));
+        assert!(matches!(ended.events[0], Event::TurnEnded { is_error: true, .. }));
+    }
+
+    #[test]
+    fn a_message_sent_during_a_turn_starts_the_next_one() {
+        let mut codex = ready(setup());
+        assert_eq!(codex.input(Input::User("First".to_string().into())).len(), 1);
+        assert!(codex.input(Input::User("Second".to_string().into())).is_empty(), "it waits for the turn to end");
+        let reply = codex.read(&line(TURN_DONE));
+        assert_eq!(reply.send[0]["method"], "turn/start");
+        assert_eq!(reply.send[0]["params"]["input"][0]["text"], "Second");
+    }
+
+    #[test]
+    fn a_failed_turn_says_why_once_and_a_missing_sign_in_says_what_to_do() {
+        let mut codex = ready(setup());
+        codex.input(Input::User("Go".to_string().into()));
+        let error = codex.read(&line(r#"{"method":"error","params":{"error":{"message":"401 Unauthorized","codexErrorInfo":"unauthorized","additionalDetails":null},"willRetry":false,"threadId":"t1","turnId":"u1"}}"#));
+        assert_eq!(error.events, [Event::Notice { text: "Codex isn't signed in. Run `codex` once in a terminal to sign in, then try again.".into(), is_error: true }]);
+        let ended = codex.read(&line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","items":[],"status":"failed","error":{"message":"401 Unauthorized","codexErrorInfo":"unauthorized"},"durationMs":5}}}"#));
+        assert_eq!(ended.events.len(), 1, "not told twice: {:?}", ended.events);
+        assert!(codex.read(&line(r#"{"method":"error","params":{"error":{"message":"Reconnecting"},"willRetry":true}}"#)).events.is_empty());
+    }
+
+    #[test]
+    fn requests_vixen_cant_handle_are_answered_with_an_error() {
+        let mut codex = ready(setup());
+        let reply = codex.read(&line(r#"{"id":9,"method":"item/tool/requestUserInput","params":{}}"#));
+        assert_eq!(reply.send[0]["error"]["code"], -32601);
+    }
+}

@@ -6,6 +6,8 @@ use super::*;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod cli_agents;
+
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 # Naming a task: a one-off question, answered only for prompts that ask for it.
 case "$*" in *"--output-format json"*)
@@ -1748,6 +1750,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 unseen: false,
                 choice: None,
                 model: None,
+                session_runtime: None,
                 effort: None,
                 permission_mode: None,
                 pull_request: None,
@@ -2033,8 +2036,17 @@ impl RealAgent {
             Runtime::ClaudeCode => shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).expect("claude is installed"),
             // Never started: the engine talks to the API itself.
             Runtime::Engine => fallback,
+            // Only names tasks, when it's there.
+            Runtime::Codex => shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback),
         };
-        let options = if runtime == Runtime::Engine { real_api_options(options) } else { options };
+        let options = match runtime {
+            Runtime::Engine => real_api_options(options),
+            Runtime::Codex => {
+                assert!(shell_env::find_executable("codex", &env, &[]).is_some(), "{}", cli::CODEX.missing());
+                AgentOptions { provider: Some(crate::providers::CODEX.into()), ..options }
+            }
+            Runtime::ClaudeCode => options,
+        };
         let host = Arc::new(RecordingHost::default());
         let manager = AgentManager::new(host.clone(), test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env });
         manager.set_options(options);
