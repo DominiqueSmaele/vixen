@@ -20,6 +20,8 @@ use tokio::process::Command;
 const MAX_LOG_LINES: usize = 1000;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How many formulae from a service's own tap Vixen trusts, one by one, while installing it.
+const MAX_TRUST_ROUNDS: usize = 5;
 
 #[derive(Debug)]
 pub struct ServiceDef {
@@ -502,7 +504,20 @@ impl ServiceManager {
         let install = instance.install();
         self.log(&instance, format!("$ brew install {install}"));
 
-        let result = self.run_logged(&instance, Command::new(brew).args(["install", &install])).await;
+        let mut result = self.run_logged(&instance, Command::new(&brew).args(["install", &install])).await;
+        // Homebrew trusts the formula named on the command line, but not what it needs from the
+        // same tap, such as MongoDB's database tools: trust each it refuses, then try again.
+        for _ in 0..MAX_TRUST_ROUNDS {
+            let Some(formula) = result.is_err().then(|| self.logs(id).ok().and_then(|lines| refused_from_tap(&lines, &install))).flatten() else {
+                break;
+            };
+            self.log(&instance, format!("$ brew trust --formula {formula}"));
+            if self.run_logged(&instance, Command::new(&brew).args(["trust", "--formula", &formula])).await.is_err() {
+                break;
+            }
+            self.log(&instance, format!("$ brew install {install}"));
+            result = self.run_logged(&instance, Command::new(&brew).args(["install", &install])).await;
+        }
 
         if self.is_installed(&instance) {
             self.log(&instance, format!("✓ Installed {}", instance.name()));
@@ -882,6 +897,17 @@ fn signal(pid: u32, signal: i32) {
     crate::process::signal(pid, signal);
 }
 
+/// The formula from the tap of `install` that Homebrew last refused to load because the tap
+/// isn't trusted, as `mongodb/brew/mongodb-database-tools`. Formulae from other taps are left
+/// for the user to decide on.
+fn refused_from_tap(log: &[String], install: &str) -> Option<String> {
+    let (tap, _) = install.rsplit_once('/')?;
+    log.iter().rev().take_while(|line| !line.starts_with("$ brew install")).find_map(|line| {
+        let formula = line.split("Refusing to load formula ").nth(1)?.split(" from untrusted tap ").next()?.trim();
+        (formula.rsplit_once('/').map(|(from, _)| from) == Some(tap)).then(|| formula.to_string())
+    })
+}
+
 /// The port Typesense talks to other Typesense servers on: 10000 away from its API port.
 fn typesense_peering_port(api_port: u16) -> u16 {
     api_port.checked_add(10_000).unwrap_or_else(|| api_port - 10_000)
@@ -986,6 +1012,26 @@ mod tests {
             assert!(!ports.contains(&typesense_peering_port(instance.default_port())), "{} peers on a free port", instance.id);
         }
         assert_eq!(typesense_peering_port(60_000), 50_000);
+    }
+
+    #[test]
+    fn a_formula_homebrew_refuses_from_the_services_own_tap_is_found_in_the_log() {
+        let log = |lines: &[&str]| lines.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let refused = log(&[
+            "$ brew install mongodb/brew/mongodb-community",
+            "==> Trusted formula mongodb/brew/mongodb-community",
+            "Error: Refusing to load formula mongodb/brew/mongodb-database-tools from untrusted tap mongodb/brew.",
+        ]);
+        assert_eq!(refused_from_tap(&refused, "mongodb/brew/mongodb-community").as_deref(), Some("mongodb/brew/mongodb-database-tools"));
+        let other_tap = log(&["$ brew install mongodb/brew/mongodb-community", "Error: Refusing to load formula twilio/brew/twilio from untrusted tap twilio/brew."]);
+        assert_eq!(refused_from_tap(&other_tap, "mongodb/brew/mongodb-community"), None, "another tap is the user's to trust");
+        let earlier = log(&[
+            "Error: Refusing to load formula mongodb/brew/mongodb-database-tools from untrusted tap mongodb/brew.",
+            "$ brew install mongodb/brew/mongodb-community",
+            "Error: no space left",
+        ]);
+        assert_eq!(refused_from_tap(&earlier, "mongodb/brew/mongodb-community"), None, "only the last attempt counts");
+        assert_eq!(refused_from_tap(&refused, "redis"), None, "Homebrew's own formulae need no trust");
     }
 
     #[test]
