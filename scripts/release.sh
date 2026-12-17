@@ -19,6 +19,9 @@
 # vixen.dSYM is uploaded too, so reports of panics show file names and line numbers. Its
 # organization comes from the token or SENTRY_ORG, its project from SENTRY_PROJECT (default vixen).
 #
+# The app is signed with the "Vixen Self-Signed" certificate (or VIXEN_SIGNING_IDENTITY's) in
+# the login keychain: see scripts/signing-certificate.sh.
+#
 # Usage: npm run release
 set -eu
 
@@ -47,6 +50,16 @@ if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
 fi
 export TAURI_SIGNING_PRIVATE_KEY
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+
+# Signed with the same certificate each time, macOS keeps the permissions people gave Vixen
+# across updates; signed ad hoc, it asks for each again. scripts/signing-certificate.sh makes it.
+identity=$(sh scripts/signing-identity.sh)
+if [ -z "$identity" ]; then
+    echo "There's no \"${VIXEN_SIGNING_IDENTITY:-Vixen Self-Signed}\" certificate to sign Vixen with, so every update would ask people for their permissions again."
+    echo "Make it once with: sh scripts/signing-certificate.sh (restore it from your backup instead if you made it before)."
+    exit 1
+fi
+export APPLE_SIGNING_IDENTITY="$identity"
 
 echo "Building Vixen ${version}…"
 # tauri.release.conf.json adds the signed updater archive. Only releases make it, so

@@ -4,7 +4,7 @@
     "scripts": {
         "dev": "vp dev",
         "build": "vp build",
-        "dmg": "cd src-tauri && cargo tauri build --bundles dmg",
+        "dmg": "sh scripts/dmg.sh",
         "release": "sh scripts/release.sh",
         "types": "sh scripts/rust-types.sh",
         "test": "vp test run && cd src-tauri && cargo nextest run",

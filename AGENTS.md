@@ -26,8 +26,8 @@ npm run test:sentry  # sends one test report to Vixen's Sentry project
 npm run test:app     # builds Vixen.app and opens it as Finder would, empty and on a copy of your data
 npm run watch:claude # runs test:claude once per new Claude Code version; `-- install` checks hourly
 cargo tauri dev      # run the app (starts the Vite dev server too)
-npm run dmg          # build the installer: src-tauri/target/release/bundle/dmg/, signed ad hoc, not notarized
-npm run release      # the DMG people download and the signed update (needs ~/.tauri/vixen-updater.key), checked to send error reports; writes updates/latest.json; uploads vixen.dSYM to Sentry when it can
+npm run dmg          # build the installer: src-tauri/target/release/bundle/dmg/, signed with the "Vixen Self-Signed" certificate when this Mac has it (ad hoc otherwise), not notarized
+npm run release      # the DMG people download and the signed update (needs ~/.tauri/vixen-updater.key, and the certificate scripts/signing-certificate.sh makes), checked to send error reports; writes updates/latest.json; uploads vixen.dSYM to Sentry when it can
 ```
 
 Run commands from the repo root. Cargo commands run in `src-tauri/`.
