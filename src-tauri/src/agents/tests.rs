@@ -1164,7 +1164,12 @@ async fn waits_for_permission_and_continues_after_allowing() {
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Allow Bash?")).await;
     assert!(fixture.manager.merge(&id, "Too early").await.unwrap_err().contains("still working"));
 
+    let before = fixture.host.events.lock().unwrap().len();
     fixture.manager.answer_permission(&id, "req-1", true).unwrap();
+    let told_working = fixture.host.events.lock().unwrap()[before..]
+        .iter()
+        .any(|(event, payload)| event == "agent-changed" && payload["id"] == json!(id) && payload["status"] == json!("working"));
+    assert!(told_working, "the screen hears straight away that the agent works again");
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
     let transcript = fixture.manager.transcript(&id).unwrap();

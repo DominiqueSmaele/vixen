@@ -1016,17 +1016,23 @@ impl AgentManager {
     }
 
     pub fn answer_permission(&self, id: &str, request_id: &str, allow: bool) -> Result<(), String> {
-        let (index, input) = self
+        let ((index, input), back_to_work) = self
             .update(id, |saved| {
                 let decided = saved.transcript.decide(request_id, allow);
-                if decided.is_some() && saved.transcript.pending_permissions() == 0 {
+                let back_to_work = decided.is_some() && saved.transcript.pending_permissions() == 0;
+                if back_to_work {
                     saved.agent.status = AgentStatus::Working;
                 }
-                decided
+                decided.map(|decided| (decided, back_to_work))
             })?
             .ok_or("That request was already answered.")?;
 
         self.emit_entry(id, index);
+        // The screen still shows "Waiting for your approval" until it hears the agent works again.
+        if back_to_work {
+            self.emit_agent(id);
+            self.host.attention_changed();
+        }
         self.write(id, Input::Permission { request_id: request_id.to_string(), allow, input });
         Ok(())
     }
