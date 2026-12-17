@@ -555,14 +555,16 @@ fn shell_parts(command: &str) -> Option<Vec<Vec<String>>> {
 /// a shell run on quoted text (sh -c '…') is judged by that text. Deleting plain paths inside
 /// the folder and fetching from the app's own local address don't count either. Outside a
 /// sandbox, a command that reaches outside the folder (~/…, $HOME/…, /etc/…) counts unless
-/// it only looks, and one that names keys always counts.
+/// it only looks. One that names keys or a login's token always counts.
 #[cfg(test)]
 pub fn is_risky(command: &str) -> bool {
     is_risky_in(command, false)
 }
 
 /// `is_risky` for a command run in Vixen's sandbox when `sandboxed`: there, where it reaches
-/// doesn't count, since it can't write outside the worktree or read keys.
+/// doesn't count, since it can't write outside the worktree. Keys and tokens still count: the
+/// sandbox hides only SSH, GPG and cloud keys and the Keychain, and what a command reads goes
+/// to the model's provider.
 pub fn is_risky_in(command: &str, sandboxed: bool) -> bool {
     let lower = command.to_lowercase();
     match wrapped_scripts(command) {
@@ -570,7 +572,7 @@ pub fn is_risky_in(command: &str, sandboxed: bool) -> bool {
         Some(_) => {}
         None => return true,
     }
-    if !sandboxed && (names_secrets(&lower) || (reaches_outside(&lower) && !only_looks(command))) {
+    if names_secrets(&lower) || (!sandboxed && reaches_outside(&lower) && !only_looks(command)) {
         return true;
     }
     risky_wherever(&lower)
@@ -584,8 +586,32 @@ fn reaches_outside(lower: &str) -> bool {
 
 /// Whether a command names a folder or file with the user's keys, quoted or not.
 fn names_secrets(lower: &str) -> bool {
-    [".ssh/", "/.ssh", ".gnupg", ".aws/", "/.aws", "library/keychains", ".netrc"].iter().any(|secret| lower.contains(secret))
+    SECRETS.iter().any(|secret| lower.contains(secret))
 }
+
+/// Where the user's keys and the tokens of their logins live: SSH, GPG and cloud keys, the
+/// Keychain, and what git, gh, package registries, containers and coding CLIs sign in with.
+/// A project's own `.npmrc` only counts with a folder before it.
+const SECRETS: &[&str] = &[
+    ".ssh/",
+    "/.ssh",
+    ".gnupg",
+    ".aws/",
+    "/.aws",
+    "library/keychains",
+    ".netrc",
+    ".git-credentials",
+    ".config/gh",
+    "/.npmrc",
+    "/.pypirc",
+    ".docker/config.json",
+    ".kube/config",
+    ".config/gcloud",
+    ".azure/",
+    ".codex/auth.json",
+    ".gemini/oauth_creds",
+    ".claude/.credentials",
+];
 
 /// The scripts a command hands a shell to run (sh -c '…', bash -lc "…", find -exec sh -c …),
 /// to be judged like any command. None when a shell gets a script that can't be read: one
@@ -1706,6 +1732,28 @@ mod tests {
             "nohup sh -c 'VIXEN_UI_TESTS=1 npx vp test run > /tmp/ui.log 2>&1; echo EXIT $? >> /tmp/ui.log' > /dev/null 2>&1 &\nsleep 60; cat /tmp/ui.log | tail -20",
         ] {
             assert!(!is_risky(safe), "{safe}");
+        }
+    }
+
+    #[test]
+    fn auto_mode_asks_before_a_command_reads_a_logins_token_in_the_sandbox_or_out() {
+        for token in [
+            "cat ~/.config/gh/hosts.yml",
+            "cat ~/.codex/auth.json",
+            "cat $HOME/.npmrc",
+            "jq . ~/.gemini/oauth_creds.json",
+            "cat ~/.docker/config.json",
+            "head ~/.git-credentials",
+            "cat ~/.claude/.credentials.json",
+            "sh -c 'cat ~/.kube/config'",
+        ] {
+            for sandboxed in [true, false] {
+                assert!(is_risky_in(token, sandboxed), "{token}, sandboxed: {sandboxed}");
+                assert_eq!(decide_in("auto", "Bash", &json!({ "command": token }), sandboxed), Decision::Ask, "{token}");
+            }
+        }
+        for own in ["cat .npmrc", "cat ~/.codex/config.toml", "ls ~/.codex ~/.gemini"] {
+            assert!(!is_risky_in(own, true), "{own}");
         }
     }
 
