@@ -1567,6 +1567,213 @@ async fn a_failing_teardown_still_cleans_up_and_says_so() {
     assert!(fixture.manager.views().is_empty());
 }
 
+// ---- The archive -------------------------------------------------------------------
+
+/// A task that wrote made.txt without committing it, in a project with a setup step and
+/// teardown steps, its own database, and a preview running. Returns its view and the teardown log.
+async fn archivable(fixture: &Fixture) -> (AgentView, PathBuf) {
+    let log = with_teardown(fixture, "echo \"project $VIXEN_DATABASE $(cat made.txt)\" >> 'LOG'");
+    let mut settings = fixture.manager.projects()[0].settings.clone();
+    settings.setup_script = format!("echo \"set up $(basename \"$PWD\")\" >> '{}'", fixture.test.root.join("setup.log").display());
+    settings.dev_command = "exec python3 -m http.server $PORT --bind 127.0.0.1".into();
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "please-write the checkout page").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.start_dev_server(&id).unwrap();
+    fixture.manager.open_terminal(&id, 80, 24).ok();
+    (fixture.agent(&id), log)
+}
+
+#[tokio::test]
+async fn archiving_tears_down_drops_the_database_removes_the_worktree_and_keeps_the_branch_and_conversation() {
+    let fixture = Fixture::new("archive");
+    let (view, log) = archivable(&fixture).await;
+    let (id, database) = (view.agent.id.clone(), view.agent.env.database.clone().unwrap().name);
+    let transcript = fixture.manager.transcript(&id).unwrap();
+
+    assert_eq!(fixture.manager.archive(&id).await.unwrap(), None);
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("project {database} made\nrepo {}\n", view.agent.branch), "teardown ran in the worktree");
+    assert_eq!(fixture.host.databases.lock().unwrap().last(), Some(&format!("drop {database}")));
+    assert!(!view.agent.worktree.exists(), "the worktree folder is gone");
+    assert!(git::has_branch(&fixture.test.repo, &view.agent.branch), "the branch stays");
+    assert!(fixture.manager.views().is_empty(), "it leaves the task list");
+    assert!(!fixture.manager.dev_server(&id).unwrap().running, "its app stopped");
+    let after = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(&after[..transcript.len()], &transcript[..], "the conversation stays");
+    assert!(entry_texts(&after).contains("Archived. The branch"), "{}", entry_texts(&after));
+
+    let archived = fixture.manager.archived();
+    assert_eq!(archived.len(), 1);
+    assert!(archived[0].branch_exists);
+    assert!(archived[0].text.contains("please-write the checkout page") && archived[0].text.contains("Wrote made.txt"), "{}", archived[0].text);
+    assert_eq!(archived[0].agent.env, AgentEnv::default(), "its port and database are free again");
+    assert!(fixture.host.events.lock().unwrap().iter().any(|(event, payload)| event == "agent-archived" && payload["id"] == id.as_str()));
+    assert_eq!(fixture.manager.attention_count(), 0, "it no longer asks for attention");
+    assert!(fixture.manager.send(&id, "More").unwrap_err().contains("archived"));
+    assert!(fixture.manager.archive(&id).await.is_err(), "once is enough");
+}
+
+#[tokio::test]
+async fn restoring_makes_the_worktree_again_on_its_branch_and_the_agent_carries_on_its_conversation() {
+    let fixture = Fixture::new("archive-restore");
+    let (view, _) = archivable(&fixture).await;
+    let id = view.agent.id.clone();
+    fixture.manager.archive(&id).await.unwrap();
+
+    let restored = fixture.manager.restore(&id).unwrap();
+    assert_eq!(restored.agent.status, AgentStatus::Preparing);
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(fixture.manager.archived().is_empty());
+    assert_eq!(back.agent.worktree, view.agent.worktree, "where Claude Code keeps its conversation");
+    assert_eq!(git::current_branch(&back.agent.worktree).unwrap(), view.agent.branch);
+    assert_eq!(back.agent.base_commit, view.agent.base_commit, "its changes still count from where it branched off");
+    assert_eq!(std::fs::read_to_string(back.agent.worktree.join("made.txt")).unwrap(), "made\n", "what it hadn't committed is back");
+    assert!(git::has_uncommitted_changes(&back.agent.worktree), "and still uncommitted");
+    let folder = back.agent.worktree.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(std::fs::read_to_string(fixture.test.root.join("setup.log")).unwrap(), format!("set up {folder}\n").repeat(2), "setup ran again, as for a new task");
+    let database = back.agent.env.database.clone().expect("a fresh database").name;
+    assert_eq!(fixture.host.databases.lock().unwrap().iter().filter(|line| **line == format!("create {database}")).count(), 2);
+    assert!(back.agent.env.port.is_some());
+
+    fixture.manager.send(&id, "Carry on").unwrap();
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&id).unwrap()).len() == 2 && fixture.agent(&id).agent.status == AgentStatus::Idle).await;
+    assert!(fixture.log().contains("--resume sess-1"), "the same conversation: {}", fixture.log());
+    assert_eq!(fixture.manager.diff(&id).await.unwrap().iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["made.txt"]);
+}
+
+#[tokio::test]
+async fn deleting_an_archived_task_removes_its_branch_and_conversation() {
+    let fixture = Fixture::new("archive-delete");
+    let (view, _) = archivable(&fixture).await;
+    let id = view.agent.id.clone();
+    fixture.manager.archive(&id).await.unwrap();
+
+    fixture.manager.discard(&id).await.unwrap();
+
+    assert!(!git::has_branch(&fixture.test.repo, &view.agent.branch));
+    assert!(fixture.manager.archived().is_empty() && fixture.manager.agent(&id).is_err());
+    assert!(git::run(&fixture.test.repo, &["for-each-ref", "refs/vixen/"]).unwrap().trim().is_empty(), "nor the snapshot of its uncommitted work");
+    assert!(fixture.manager.remove_project(&fixture.project.id).is_ok());
+}
+
+#[tokio::test]
+async fn an_archived_task_stays_archived_after_a_restart() {
+    let fixture = Fixture::new("archive-restart");
+    let (view, _) = archivable(&fixture).await;
+    let id = view.agent.id.clone();
+    fixture.manager.archive(&id).await.unwrap();
+    fixture.manager.stop_all();
+
+    let restarted = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    assert!(restarted.views().is_empty());
+    assert_eq!(restarted.archived().iter().map(|task| task.agent.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+    assert_eq!(restarted.attention_count(), 0);
+    assert!(restarted.remove_project(&fixture.project.id).unwrap_err().contains("archived"), "its project stays while it's there");
+    restarted.stop_all();
+}
+
+#[test]
+fn an_agent_saved_before_the_archive_loads_as_not_archived() {
+    let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
+    let saved: Saved = serde_json::from_str(saved).unwrap();
+    assert_eq!(saved.agent.archived, None);
+}
+
+#[tokio::test]
+async fn a_task_whose_branch_is_gone_cant_be_restored_and_says_so() {
+    let fixture = Fixture::new("archive-branch-gone");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.archive(&id).await.unwrap();
+    git::run(&fixture.test.repo, &["branch", "-D", &view.agent.branch]).unwrap();
+
+    assert!(!fixture.manager.archived()[0].branch_exists);
+    let error = fixture.manager.restore(&id).unwrap_err();
+    assert_eq!(
+        error,
+        format!(
+            "The branch {} of “Something small” is gone, so it can't have a worktree again. Its conversation is still here: delete the task once you no longer need it.",
+            view.agent.branch
+        )
+    );
+    assert_eq!(fixture.manager.archived().len(), 1, "it stays in the archive");
+}
+
+#[tokio::test]
+async fn archiving_a_working_agent_stops_it_and_makes_room_for_a_waiting_task() {
+    let fixture = Fixture::new("archive-room");
+    fixture.manager.set_options(AgentOptions { max_agents: Some(1), ..AgentOptions::default() });
+    let busy = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    fixture.wait_for(&busy, AgentStatus::NeedsYou).await;
+    let waiting = fixture.manager.create(&fixture.project.id, "Second task").unwrap().agent.id;
+    let queued = fixture.manager.create(&fixture.project.id, "Third task").unwrap().agent.id;
+    // A waiting task put in the archive doesn't start from there.
+    fixture.manager.archive(&queued).await.unwrap();
+    assert_eq!(fixture.manager.attention_count(), 1);
+
+    fixture.manager.archive(&busy).await.unwrap();
+
+    assert!(!fixture.manager.running.lock().unwrap().contains_key(&busy), "its agent stopped");
+    assert_eq!(fixture.manager.attention_count(), 0, "it doesn't wait for you from the archive");
+    fixture.wait_for(&waiting, AgentStatus::Idle).await;
+    assert_eq!(fixture.manager.agent(&queued).unwrap().status, AgentStatus::Queued);
+    assert_eq!(fixture.manager.agent(&busy).unwrap().status, AgentStatus::Idle);
+
+    // Restored, the waiting task waits in the queue again; it had no worktree to make.
+    fixture.manager.restore(&queued).unwrap();
+    fixture.wait_for(&queued, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
+async fn a_lead_takes_its_workers_and_reviewers_into_the_archive_and_back() {
+    let fixture = Fixture::new("archive-team");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    let worker_view = fixture.wait_for(&worker, AgentStatus::Idle).await;
+    // The lead hears of its worker's turn, and answers.
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let reviewer = fixture.manager.review(&lead).unwrap().agent.id;
+    fixture.wait_for(&reviewer, AgentStatus::Idle).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+
+    assert!(fixture.manager.archive(&worker).await.unwrap_err().contains("with its lead"));
+    assert!(fixture.manager.archive(&reviewer).await.unwrap_err().contains("with the task it reviews"));
+    fixture.manager.archive(&lead).await.unwrap();
+
+    assert!(fixture.manager.views().is_empty(), "all three left the task list");
+    assert_eq!(fixture.manager.archived().iter().map(|task| task.agent.id.as_str()).collect::<Vec<_>>(), [lead.as_str()], "listed as one task");
+    assert!(!worker_view.agent.worktree.exists());
+    assert!(git::has_branch(&fixture.test.repo, &worker_view.agent.branch));
+    assert!(fixture.manager.restore(&worker).unwrap_err().contains("Restore that one instead"));
+
+    fixture.manager.restore(&lead).unwrap();
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker_back = fixture.wait_for(&worker, AgentStatus::Idle).await;
+    assert_eq!(git::current_branch(&worker_back.agent.worktree).unwrap(), worker_view.agent.branch);
+    assert_eq!(fixture.agent(&reviewer).agent.status, AgentStatus::Idle);
+    assert_eq!(fixture.manager.children(&lead).len(), 2);
+}
+
+#[tokio::test]
+async fn a_failing_teardown_still_archives_the_task_and_says_so() {
+    let fixture = Fixture::new("archive-teardown-fails");
+    with_teardown(&fixture, "echo 'nothing to stop' >&2; exit 1");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let warning = fixture.manager.archive(&id).await.unwrap().expect("a warning");
+
+    assert!(warning.starts_with("Project teardown failed: “nothing to stop”."), "{warning}");
+    assert!(!view.agent.worktree.exists());
+    assert_eq!(fixture.manager.archived().len(), 1);
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(transcript.iter().any(|entry| matches!(entry, Entry::Tool { name, is_error: true, .. } if name == "Teardown")), "its output shows: {transcript:?}");
+}
+
 /// Everything the agent's terminal has printed, from its events.
 fn terminal_output(fixture: &Fixture, id: &str) -> String {
     let events = fixture.host.events.lock().unwrap();
@@ -1808,6 +2015,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 cost_usd: 0.0,
                 tokens: Tokens::default(),
                 unseen: false,
+                archived: None,
                 choice: None,
                 model: None,
                 effort: None,

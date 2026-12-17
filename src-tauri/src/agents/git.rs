@@ -260,15 +260,41 @@ pub fn push(repo: &Path, branch: &str) -> Result<(), String> {
 
 /// Remove the worktree folder and its branch, ignoring parts that are already gone.
 pub fn remove_worktree(repo: &Path, worktree: &Path, branch: &str) -> Result<(), String> {
+    remove_worktree_folder(repo, worktree)?;
+    let _ = run(repo, &["branch", "-D", branch]);
+    Ok(())
+}
+
+/// Remove the worktree folder but keep its branch, so a worktree can be made on it again.
+pub fn remove_worktree_folder(repo: &Path, worktree: &Path) -> Result<(), String> {
     if worktree.exists() {
         let worktree_arg = worktree.to_string_lossy();
         if run(repo, &["worktree", "remove", "--force", &worktree_arg]).is_err() {
-            std::fs::remove_dir_all(worktree).map_err(|e| e.to_string())?;
+            std::fs::remove_dir_all(worktree).map_err(|e| format!("Couldn't remove the worktree {}: {e}", worktree.display()))?;
         }
     }
     let _ = run(repo, &["worktree", "prune"]);
-    let _ = run(repo, &["branch", "-D", branch]);
     Ok(())
+}
+
+/// Make `worktree` again on an existing `branch`, returning the commit it is at.
+pub fn add_worktree(repo: &Path, worktree: &Path, branch: &str) -> Result<String, String> {
+    if let Some(parent) = worktree.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let worktree_arg = worktree.to_string_lossy();
+    run(repo, &["worktree", "add", &worktree_arg, branch])?;
+    Ok(run(worktree, &["rev-parse", "HEAD"])?.trim().to_string())
+}
+
+/// Whether the repository has a local branch of this name.
+pub fn has_branch(repo: &Path, branch: &str) -> bool {
+    run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
+}
+
+/// Whether the worktree has changes that aren't committed, new files included.
+pub fn has_uncommitted_changes(worktree: &Path) -> bool {
+    run(worktree, &["status", "--porcelain"]).is_ok_and(|status| !status.trim().is_empty())
 }
 
 /// A short, branch-safe slug from a task description: "Fix the login page!" → "fix-the-login-page".

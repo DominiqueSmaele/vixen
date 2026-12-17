@@ -55,6 +55,9 @@ impl AgentManager {
     /// the shell printed lately, to show again.
     pub fn open_terminal(self: &Arc<Self>, id: &str, cols: u16, rows: u16) -> Result<String, String> {
         let (worktree, base_commit) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone()))?;
+        if self.is_archived(id) {
+            return Err(super::ARCHIVED.into());
+        }
         if base_commit.is_empty() {
             return Err("The agent's worktree isn't ready yet. Open the terminal once it is.".into());
         }

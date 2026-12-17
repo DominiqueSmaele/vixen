@@ -573,6 +573,22 @@ async fn discard_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Res
     manager.discard(&id).await
 }
 
+/// Archived tasks, for the archive list.
+#[tauri::command]
+fn list_archived(manager: State<Arc<AgentManager>>) -> Vec<agents::ArchivedTask> {
+    manager.archived()
+}
+
+#[tauri::command]
+async fn archive_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Option<String>, String> {
+    manager.archive(&id).await
+}
+
+#[tauri::command]
+fn restore_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<AgentView, String> {
+    manager.restore(&id)
+}
+
 /// Open the agent's worktree in the chosen editor, terminal or Finder.
 #[tauri::command]
 fn open_agent_in(app: AppHandle, manager: State<Arc<AgentManager>>, id: String, target: String) -> Result<(), String> {
@@ -1297,6 +1313,9 @@ fn main() {
             agent_diff,
             merge_agent,
             discard_agent,
+            list_archived,
+            archive_agent,
+            restore_agent,
             open_agent_in,
             get_settings,
             save_preferences,

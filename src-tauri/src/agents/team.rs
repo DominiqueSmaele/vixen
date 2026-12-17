@@ -102,6 +102,9 @@ impl AgentManager {
         if author.role == Role::Reviewer {
             return Err("That's a reviewer already.".into());
         }
+        if author.archived.is_some() {
+            return Err(super::ARCHIVED.into());
+        }
         if author.base_commit.is_empty() {
             return Err("The agent is still being set up.".into());
         }
@@ -151,6 +154,7 @@ impl AgentManager {
             cost_usd: 0.0,
             tokens: Tokens::default(),
             unseen: false,
+            archived: None,
             choice,
             model: None,
             effort,

@@ -41,6 +41,9 @@ impl AgentManager {
             };
             (saved.agent.status, saved.agent.worktree.clone(), commit, message)
         })?;
+        if self.is_archived(id) {
+            return Err(super::ARCHIVED.into());
+        }
         let commit = commit.ok_or("Vixen has no snapshot of the files from before that message.")?;
         if matches!(status, AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Preparing) {
             return Err("The agent is still working. Stop it, or wait for its turn to end, then restore the files.".into());

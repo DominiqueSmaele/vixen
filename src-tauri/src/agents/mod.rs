@@ -2,6 +2,7 @@
 //! Claude Code CLI (driven headless over stream-json) or in Vixen's own engine on any
 //! provider's API; both report the same events, so Vixen draws the conversation itself.
 
+mod archive;
 mod attachments;
 mod checkpoint;
 pub mod diff;
@@ -22,6 +23,7 @@ use crate::engine::rules::{Rules, Ruling};
 use crate::engine::tools::{BoxFuture, Decision, Extras, Toolbox};
 use crate::engine::{self, Input};
 use crate::providers::Endpoint;
+pub use archive::ArchivedTask;
 pub use attachments::Upload;
 pub use checkpoint::Checkpoint;
 use environment::{AgentEnv, Database};
@@ -188,6 +190,10 @@ pub struct Agent {
     pub tokens: Tokens,
     /// Finished or asking for something since the user last looked.
     pub unseen: bool,
+    /// Put away in the archive: its worktree, app and database are gone, its branch and
+    /// conversation stay. None while it is in the task list.
+    #[serde(default)]
+    pub archived: Option<archive::Archived>,
     /// The model picked for this agent. None follows the Settings page.
     #[serde(default)]
     pub choice: Option<ModelChoice>,
@@ -646,7 +652,7 @@ impl AgentManager {
 
     pub fn remove_project(&self, id: &str) -> Result<(), String> {
         if self.agents.lock().unwrap().values().any(|saved| saved.agent.project_id == id) {
-            return Err("Merge or discard this project's agents first.".into());
+            return Err("Merge or discard this project's agents first, and delete its archived tasks.".into());
         }
         let mut projects = self.projects.lock().unwrap();
         projects.retain(|project| project.id != id);
@@ -700,7 +706,8 @@ impl AgentManager {
     pub fn views(&self) -> Vec<AgentView> {
         let agents = self.agents.lock().unwrap();
         let running = self.running.lock().unwrap();
-        let mut views: Vec<AgentView> = agents.values().map(|saved| self.view(saved, running.contains_key(&saved.agent.id))).collect();
+        let mut views: Vec<AgentView> =
+            agents.values().filter(|saved| saved.agent.archived.is_none()).map(|saved| self.view(saved, running.contains_key(&saved.agent.id))).collect();
         views.sort_by_key(|a| a.agent.created_at);
         views
     }
@@ -715,6 +722,7 @@ impl AgentManager {
             .lock()
             .unwrap()
             .values()
+            .filter(|saved| saved.agent.archived.is_none())
             .filter(|saved| saved.agent.status == AgentStatus::NeedsYou || (saved.agent.unseen && saved.agent.status != AgentStatus::Working))
             .count()
     }
@@ -797,6 +805,7 @@ impl AgentManager {
             cost_usd: 0.0,
             tokens: Tokens::default(),
             unseen: false,
+            archived: None,
             choice,
             model: None,
             effort,
@@ -970,6 +979,9 @@ impl AgentManager {
             text => text,
         };
         let status = self.with_agent(id, |saved| saved.agent.status)?;
+        if self.is_archived(id) {
+            return Err(ARCHIVED.into());
+        }
         if status == AgentStatus::Preparing {
             return Err("The agent is still being set up. Try again in a moment.".into());
         }
@@ -1317,6 +1329,9 @@ impl AgentManager {
     pub fn start_dev_server(self: &Arc<Self>, id: &str) -> Result<String, String> {
         let (worktree, env, project_id, base_commit) =
             self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.env.clone(), saved.agent.project_id.clone(), saved.agent.base_commit.clone()))?;
+        if self.is_archived(id) {
+            return Err(ARCHIVED.into());
+        }
         if base_commit.is_empty() {
             return Err("The agent's worktree isn't ready yet.".into());
         }
@@ -1470,6 +1485,9 @@ impl AgentManager {
 
     fn finishable(&self, id: &str) -> Result<(Agent, Project), String> {
         let agent = self.with_agent(id, |saved| saved.agent.clone())?;
+        if agent.archived.is_some() {
+            return Err(ARCHIVED.into());
+        }
         match agent.status {
             AgentStatus::Queued => Err("This task hasn't started yet.".into()),
             AgentStatus::Preparing => Err("The agent is still being set up.".into()),
@@ -1549,19 +1567,34 @@ impl AgentManager {
     }
 
     async fn prepare(&self, id: &str, project: &Project) -> Result<(), String> {
+        self.prepare_worktree(id, project, archive::Branch::New).await
+    }
+
+    /// Make the agent's worktree, on a new branch or on the branch it has already, and set it
+    /// up: files copied, its own environment, the setup scripts.
+    async fn prepare_worktree(&self, id: &str, project: &Project, branch_from: archive::Branch) -> Result<(), String> {
+        let on_its_branch = branch_from != archive::Branch::New;
         let (worktree, branch, base) = self.with_agent(id, |saved| {
             (saved.agent.worktree.clone(), saved.agent.branch.clone(), saved.agent.start_from.clone().unwrap_or_else(|| saved.agent.base_branch.clone()))
         })?;
         let repo = project.path.clone();
         let settings = project.settings.clone();
         let target = worktree.clone();
-        let (commit, copied) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
-            let commit = git::create_worktree(&repo, &target, &branch, &base)?;
+        let (commit, copied, put_back) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, Option<Entry>), String> {
+            let (commit, put_back) = match branch_from {
+                archive::Branch::New => (git::create_worktree(&repo, &target, &branch, &base)?, None),
+                archive::Branch::Existing { work } => (git::add_worktree(&repo, &target, &branch)?, work.map(|work| archive::put_back_work(&target, &work))),
+            };
             let copied = setup::copy(&repo, &target, &settings)?;
-            Ok((commit, copied))
+            Ok((commit, copied, put_back))
         })
         .await
         .map_err(|e| e.to_string())??;
+        if let Some(notice) = put_back
+            && let Ok(index) = self.update(id, |saved| saved.transcript.push(notice))
+        {
+            self.emit_entry(id, index);
+        }
 
         let (env, problems) = self.give_environment(id, &worktree, &project.settings).await;
         let index = self.update(id, |saved| {
@@ -1569,7 +1602,10 @@ impl AgentManager {
             if let Ok(resolved) = std::fs::canonicalize(&saved.agent.worktree) {
                 saved.agent.worktree = resolved;
             }
-            saved.agent.base_commit = commit;
+            // On its own branch, its work still counts from where it branched off.
+            if !on_its_branch || saved.agent.base_commit.is_empty() {
+                saved.agent.base_commit = commit;
+            }
             saved.agent.env = env.clone();
             let copied = if copied.is_empty() { String::new() } else { format!(" Copied {} from the project.", copied.join(", ")) };
             let mut given = Vec::new();
@@ -1973,6 +2009,10 @@ impl AgentManager {
             self.take_usage(usage);
             return;
         }
+        // What an agent still says while it's stopped for the archive is left out.
+        if self.is_archived(id) {
+            return;
+        }
         if let Event::PermissionRequest { request_id, tool_name, input } = &event {
             let ruling = self.rules_for(id).and_then(|(rules, worktree)| rules.decide(tool_name, input, &worktree));
             if let Some(Ruling::Deny(rule)) = ruling {
@@ -2056,7 +2096,7 @@ impl AgentManager {
         let busy = self
             .update(id, |saved| {
                 saved.transcript.expire_permissions();
-                matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou)
+                saved.agent.archived.is_none() && matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou)
             })
             .unwrap_or(false);
 
@@ -2420,13 +2460,17 @@ impl AgentManager {
         }
     }
 
+    /// Tell the screen how the agent is now. Archived agents are only in the archive list.
     fn emit_agent(&self, id: &str) {
         let running = self.running.lock().unwrap().contains_key(id);
-        if let Ok(view) = self.with_agent(id, |saved| self.view(saved, running)) {
+        if let Ok(Some(view)) = self.with_agent(id, |saved| saved.agent.archived.is_none().then(|| self.view(saved, running))) {
             self.host.emit("agent-changed", json!(view));
         }
     }
 }
+
+/// Why an archived task can't do what it's asked.
+const ARCHIVED: &str = "This task is archived. Restore it to carry on with it.";
 
 /// Told to Claude Code agents on Vixen's tools, whose tool names differ from Claude Code's own.
 const VIXEN_TOOLS_PROMPT: &str = "\n\nYour tools for files, search, the web and commands are Vixen's, in the `vixen` MCP server: \
