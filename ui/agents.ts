@@ -905,7 +905,7 @@ function permissionOf(agent: AgentView | null): string {
 /** The permission mode, on the bar only while it isn't the one set in Settings. It's chosen in the model menu. */
 /** "What should we build in shop?", naming the project the new task is for. */
 function newTaskHeadingHtml(project: Project | null): string {
-    return project ? `What should we build in <span class="new-task-project">${escapeHtml(project.name)}</span>?` : 'What should we work on?';
+    return project ? `What should we build in <span class="new-task-project">${escapeHtml(Agents.projectTitle(project.name))}</span>?` : 'What should we work on?';
 }
 
 /**

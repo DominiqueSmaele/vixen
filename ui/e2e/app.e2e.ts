@@ -48,7 +48,7 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 test('the app starts on a new task with its finished tasks under Settled', async () => {
     const page = await open();
-    expect(await page.text('#new-task-heading')).toBe('What should we build in shop?');
+    expect(await page.text('#new-task-heading')).toBe('What should we build in Shop?');
     await page.click('[data-toggle-group="settled"]');
     expect(await page.text('#task-pane')).toContain('Add a confirmation page after signing up');
     expect(await page.text('#task-pane')).toContain('Explain how checkout works');
@@ -279,7 +279,7 @@ test('each button in the sidebar footer shows its view', async () => {
     }
     await page.click('[data-action="new-task"]');
     await page.waitFor(`document.querySelector('#view-agents.active')`, 'the agents view');
-    expect(await page.text('#agent-main')).toContain('What should we build in shop?');
+    expect(await page.text('#agent-main')).toContain('What should we build in Shop?');
 });
 
 test('a task that only reads shows no branch and no worktree rows', async () => {

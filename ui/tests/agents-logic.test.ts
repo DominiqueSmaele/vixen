@@ -495,3 +495,7 @@ test('the model menu lists one provider’s models, or every provider’s that m
     expect(logic.modelMenuProvider(groups, '')).toBe('claude_code');
     expect(logic.modelMenuProvider([], '')).toBe(null);
 });
+
+test('a project reads with a capital letter in a sentence, whatever its folder is called', () => {
+    expect(['vixen', 'Shop', 'my-app', 'été', ''].map(logic.projectTitle)).toEqual(['Vixen', 'Shop', 'My-app', 'Été', '']);
+});

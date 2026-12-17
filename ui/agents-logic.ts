@@ -696,3 +696,8 @@ export {
     menuPlacement,
     matchesWords,
 };
+
+/** A project's name as it reads in a sentence: folders are often lower case, names aren't. */
+export function projectTitle(name: string): string {
+    return name.charAt(0).toLocaleUpperCase() + name.slice(1);
+}
