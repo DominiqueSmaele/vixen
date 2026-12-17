@@ -4,6 +4,7 @@ mod clock;
 mod config;
 mod engine;
 mod hub;
+mod instance;
 mod mail;
 mod mail_check;
 mod mail_relay;
@@ -1143,6 +1144,9 @@ fn main() {
                 None => config::data_folder(&app.path().app_data_dir()?),
             };
             std::fs::create_dir_all(&data_dir)?;
+            // Before anything reads the folder or stops an agent process noted in it.
+            let data_lock = instance::lock_data_folder(&data_dir).unwrap_or_else(|message| instance::explain_and_quit(&message));
+            app.manage(data_lock);
 
             let config = Arc::new(Mutex::new(Config::load(&data_dir.join("config.json"))));
             let smtp_port = config.lock().unwrap().smtp_port;
