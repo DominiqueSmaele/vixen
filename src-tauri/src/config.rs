@@ -110,7 +110,7 @@ impl Config {
         });
         config.path = path.to_path_buf();
         config.providers.retain(|provider| providers::kind(&provider.kind).is_some());
-        // The coding CLIs (Claude Code, Codex) are always there, and always first.
+        // The coding CLIs (Claude Code, Codex, Gemini) are always there, and always first.
         for (at, kind) in providers::KINDS.iter().filter(|kind| kind.builtin).enumerate() {
             let found = config.providers.iter().position(|provider| provider.id == kind.id);
             let mut builtin = found.map(|index| config.providers.remove(index)).unwrap_or_else(|| Provider::builtin(kind));
@@ -444,13 +444,14 @@ mod tests {
         let mut config = Config::load(&path);
         assert_eq!(config.providers[0].id, providers::CLAUDE_CODE, "a fresh config starts with Claude Code");
         assert_eq!(config.providers[1].id, providers::CODEX, "and Codex");
+        assert_eq!(config.providers[2].id, providers::GEMINI_CLI, "and Gemini");
         config.providers.push(Provider::new("a1".into(), providers::kind("ollama").unwrap(), &[]));
         config.save();
         assert_eq!(Config::load(&path).providers, config.providers);
 
         std::fs::write(&path, r#"{"providers": [{"id": "x", "kind": "skynet", "name": "?"}]}"#).unwrap();
         let ids: Vec<String> = Config::load(&path).providers.into_iter().map(|provider| provider.id).collect();
-        assert_eq!(ids, [providers::CLAUDE_CODE, providers::CODEX]);
+        assert_eq!(ids, [providers::CLAUDE_CODE, providers::CODEX, providers::GEMINI_CLI]);
     }
 
     #[test]
@@ -465,7 +466,7 @@ mod tests {
         .unwrap();
         let config = Config::load(&path);
         let ids: Vec<&str> = config.providers.iter().map(|provider| provider.id.as_str()).collect();
-        assert_eq!(ids, [providers::CLAUDE_CODE, providers::CODEX, "or"], "Codex arrives after Claude Code, before the user's own");
+        assert_eq!(ids, [providers::CLAUDE_CODE, providers::CODEX, providers::GEMINI_CLI, "or"], "the other CLIs arrive after Claude Code, before the user's own");
         assert_eq!(config.providers[0].models, ["fable", "opus", "sonnet", "haiku"], "new aliases arrive switched on");
         assert_eq!((config.preferences.provider.as_str(), config.preferences.model.as_str()), (providers::CLAUDE_CODE, "opus"));
     }

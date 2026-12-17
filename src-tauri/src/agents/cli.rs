@@ -1,6 +1,6 @@
-//! Agents in a coding CLI other than Claude Code, such as OpenAI's Codex. The CLI speaks
-//! JSON-RPC over its stdin and stdout; its own module (`codex.rs`) turns what Vixen tells the
-//! agent into requests, and what the CLI says into the same events Claude Code's stream gives,
+//! Agents in a coding CLI other than Claude Code: OpenAI's Codex or Google's Gemini CLI. The
+//! CLI speaks JSON-RPC over its stdin and stdout; its own module (`codex.rs`, `gemini.rs`)
+//! turns what Vixen tells the agent into requests, and what the CLI says into the same events Claude Code's stream gives,
 //! so the conversation, permission cards and turns work as they do for every agent. This
 //! module finds the CLI, runs it in its own process group and carries the messages.
 
@@ -79,6 +79,27 @@ impl Cli {
 
 /// OpenAI's Codex CLI.
 pub const CODEX: Cli = Cli { name: "Codex", program: "codex", install: "npm install -g @openai/codex" };
+
+/// Google's Gemini CLI.
+pub const GEMINI: Cli = Cli { name: "Gemini", program: "gemini", install: "npm install -g @google/gemini-cli" };
+
+/// What an agent in a coding CLI starts with.
+pub(super) struct Setup {
+    /// The CLI's own id for the conversation to go on with (a thread, a session).
+    pub session: Option<String>,
+    pub cwd: PathBuf,
+    /// None is the CLI's own default.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Vixen's instructions for the agent.
+    pub instructions: String,
+    pub permission_mode: String,
+    /// A reviewer: it looks and runs things, but changes no file.
+    pub read_only: bool,
+    /// Folders outside the worktree its commands may write: the repository's git folder.
+    pub writable: Vec<PathBuf>,
+    pub mcp: Option<McpAccess>,
+}
 
 /// The CLI to start, and what it starts with.
 pub(super) struct Launching {
@@ -224,6 +245,7 @@ mod tests {
     #[test]
     fn a_missing_cli_says_how_to_install_it_and_sign_in() {
         assert_eq!(CODEX.missing(), "Codex isn't installed. Install it with `npm install -g @openai/codex`, then run `codex` once in a terminal to sign in.");
+        assert_eq!(GEMINI.missing(), "Gemini isn't installed. Install it with `npm install -g @google/gemini-cli`, then run `gemini` once in a terminal to sign in.");
     }
 
     #[test]

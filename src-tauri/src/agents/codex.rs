@@ -18,13 +18,12 @@
 //!
 //! A reviewer's sandbox is `read-only`, and its file changes are refused.
 
-use super::cli::{self, CODEX, Launching, McpAccess, Protocol, Reply};
+use super::cli::{self, CODEX, Launching, McpAccess, Protocol, Reply, Setup};
 use super::stream::{Event, Tokens, truncate};
 use super::{AgentManager, Runtime};
 use crate::engine::{Input, Message};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Codex asks Vixen about everything but what it knows only reads; Vixen decides the rest.
@@ -32,24 +31,6 @@ const APPROVAL_POLICY: &str = "untrusted";
 /// The variable Codex reads the agent's token for Vixen's hub from. Its name has TOKEN in it,
 /// so Codex keeps it out of the commands it runs.
 const TOKEN_VARIABLE: &str = "VIXEN_MCP_TOKEN";
-
-/// What a Codex agent starts with.
-pub(super) struct Setup {
-    /// The thread to go on with: the agent's conversation so far.
-    pub thread: Option<String>,
-    pub cwd: PathBuf,
-    /// None is Codex's own default.
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    /// Vixen's instructions, given to Codex as developer instructions.
-    pub instructions: String,
-    pub permission_mode: String,
-    /// A reviewer: it looks and runs things, but changes no file.
-    pub read_only: bool,
-    /// Folders outside the worktree its commands may write: the repository's git folder.
-    pub writable: Vec<PathBuf>,
-    pub mcp: Option<McpAccess>,
-}
 
 impl AgentManager {
     /// Run the agent in Codex's app server.
@@ -119,7 +100,7 @@ pub(super) struct Codex {
 impl Codex {
     pub fn new(setup: Setup) -> Self {
         Self {
-            thread: setup.thread.clone(),
+            thread: setup.session.clone(),
             setup,
             opened: false,
             next_id: 1,
@@ -547,10 +528,11 @@ fn minus(total: Tokens, before: Tokens) -> Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn setup() -> Setup {
         Setup {
-            thread: None,
+            session: None,
             cwd: PathBuf::from("/w"),
             model: Some("gpt-6.2-sol".into()),
             effort: Some("high".into()),
@@ -633,7 +615,7 @@ mod tests {
 
     #[test]
     fn resumes_the_saved_thread_and_starts_afresh_if_codex_lost_it() {
-        let mut codex = Codex::new(Setup { thread: Some("t0".into()), ..setup() });
+        let mut codex = Codex::new(Setup { session: Some("t0".into()), ..setup() });
         codex.open();
         let reply = codex.read(&line(r#"{"id":1,"result":{}}"#));
         assert_eq!(reply.send[1]["method"], "thread/resume");

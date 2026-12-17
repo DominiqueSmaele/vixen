@@ -3,4 +3,4 @@
 /**
  * The API a provider's chat endpoint speaks.
  */
-export type Api = "claude_code" | "codex" | "anthropic" | "open_ai" | "google";
+export type Api = "claude_code" | "codex" | "gemini_cli" | "anthropic" | "open_ai" | "google";

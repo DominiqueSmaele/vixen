@@ -371,7 +371,7 @@ function modelChoices(providers: Provider[] | null | undefined, kinds: Kind[], c
 }
 
 /** The built-in provider whose CLI runs a conversation of each runtime but the engine's. */
-const runtimeProviders: Partial<Record<Runtime, string>> = { claude_code: CLAUDE_CODE, codex: 'codex' };
+const runtimeProviders: Partial<Record<Runtime, string>> = { claude_code: CLAUDE_CODE, codex: 'codex', gemini: 'gemini_cli' };
 
 /**
  * The choices that can continue a conversation: a coding CLI's own models for one in that

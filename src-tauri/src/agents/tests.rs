@@ -2037,13 +2037,17 @@ impl RealAgent {
             // Never started: the engine talks to the API itself.
             Runtime::Engine => fallback,
             // Only names tasks, when it's there.
-            Runtime::Codex => shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback),
+            Runtime::Codex | Runtime::Gemini => shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback),
         };
         let options = match runtime {
             Runtime::Engine => real_api_options(options),
             Runtime::Codex => {
                 assert!(shell_env::find_executable("codex", &env, &[]).is_some(), "{}", cli::CODEX.missing());
                 AgentOptions { provider: Some(crate::providers::CODEX.into()), ..options }
+            }
+            Runtime::Gemini => {
+                assert!(shell_env::find_executable("gemini", &env, &[]).is_some(), "{}", cli::GEMINI.missing());
+                AgentOptions { provider: Some(crate::providers::GEMINI_CLI.into()), ..options }
             }
             Runtime::ClaudeCode => options,
         };

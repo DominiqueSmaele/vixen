@@ -9,6 +9,7 @@ pub mod cli;
 mod codex;
 pub mod diff;
 pub mod environment;
+mod gemini;
 pub mod git;
 pub mod pull_request;
 mod queue;
@@ -266,7 +267,7 @@ pub struct AgentView {
     pub runtime: Option<Runtime>,
 }
 
-/// What runs an agent: a coding CLI signed in on its own (Claude Code, Codex), or Vixen's
+/// What runs an agent: a coding CLI signed in on its own (Claude Code, Codex, Gemini), or Vixen's
 /// engine on a provider's API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
@@ -274,6 +275,7 @@ pub enum Runtime {
     ClaudeCode,
     Engine,
     Codex,
+    Gemini,
 }
 
 impl Runtime {
@@ -283,6 +285,7 @@ impl Runtime {
             Self::ClaudeCode => "Claude Code",
             Self::Engine => "Vixen's engine",
             Self::Codex => "Codex",
+            Self::Gemini => "Gemini",
         }
     }
 
@@ -292,6 +295,8 @@ impl Runtime {
             Some(Self::ClaudeCode)
         } else if id == crate::providers::CODEX {
             Some(Self::Codex)
+        } else if id == crate::providers::GEMINI_CLI {
+            Some(Self::Gemini)
         } else {
             None
         }
@@ -925,7 +930,7 @@ impl AgentManager {
 
     /// Whether a new agent starts by only looking: a task on its own, when the user wants
     /// worktrees only when needed. A lead's work, and its workers', start in worktrees, and so
-    /// do agents in Codex, whose own sandbox works in the folder it starts in.
+    /// do agents in Codex and Gemini, which work in the folder they start in.
     fn can_wait_for_worktree(&self, id: &str) -> bool {
         let Ok((solo, choice)) = self.with_agent(id, |saved| (saved.agent.role == Role::Solo, saved.agent.choice.clone())) else { return false };
         let options = self.options.lock().unwrap();
@@ -1760,12 +1765,12 @@ impl AgentManager {
         let runtime = if endpoint.is_some() { Runtime::Engine } else { options.cli(choice.as_ref()) };
         // A conversation another CLI kept can't go on in this one: it starts afresh.
         let session_id = session_id.filter(|_| session_runtime.unwrap_or(Runtime::ClaudeCode) == runtime);
-        if runtime == Runtime::Codex {
+        if matches!(runtime, Runtime::Codex | Runtime::Gemini) {
             let read_only = role == Role::Reviewer;
             let writable = cli::git_folder(&worktree).into_iter().collect();
             let mcp = tools.as_ref().and_then(|tools| tools.mcp(id, &permission_mode));
-            let setup = codex::Setup { thread: session_id, cwd: worktree, model, effort, instructions, permission_mode, read_only, writable, mcp };
-            return self.start_codex(id, setup);
+            let setup = cli::Setup { session: session_id, cwd: worktree, model, effort, instructions, permission_mode, read_only, writable, mcp };
+            return if runtime == Runtime::Codex { self.start_codex(id, setup) } else { self.start_gemini(id, setup) };
         }
         if runtime == Runtime::ClaudeCode {
             self.update(id, |saved| saved.agent.session_runtime = Some(Runtime::ClaudeCode))?;

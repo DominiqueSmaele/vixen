@@ -43,6 +43,8 @@ pub enum Api {
     ClaudeCode,
     /// Not an API: agents run in OpenAI's Codex CLI with its own sign-in.
     Codex,
+    /// Not an API: agents run in Google's Gemini CLI with its own sign-in.
+    GeminiCli,
     /// Anthropic's Messages API.
     Anthropic,
     /// OpenAI's Chat Completions, which most providers copy.
@@ -110,6 +112,10 @@ pub fn is_claude_code(id: &str) -> bool {
 /// The id of the built-in Codex provider: agents run in OpenAI's Codex CLI, signed in as it is.
 pub const CODEX: &str = "codex";
 
+/// The id of the built-in Gemini provider: agents run in Google's Gemini CLI, signed in as it
+/// is. Not `google`, which is Gemini's API with a key.
+pub const GEMINI_CLI: &str = "gemini_cli";
+
 /// Whether a provider id means a coding CLI's own sign-in rather than an API: Claude Code's,
 /// or another built-in CLI's. Their ids are their kinds' ids.
 pub fn is_builtin(id: &str) -> bool {
@@ -150,6 +156,26 @@ pub const KINDS: &[Kind] = &[
         builtin: true,
         // The models `codex app-server` lists (model/list) for a ChatGPT plan, newest first.
         seeds: seeds!["gpt-6.3-astra" => "GPT-6.3-Astra", "gpt-6.2-sol" => "GPT-6.2-Sol", "gpt-6.1-terra" => "GPT-6.1 Terra", "gpt-6-luna" => "GPT-6-Luna"],
+    },
+    Kind {
+        id: GEMINI_CLI,
+        name: "Gemini",
+        default_base_url: "",
+        models_path: "",
+        auth: Auth::None,
+        listing: Listing::Data,
+        key_url: "",
+        api: Api::GeminiCli,
+        chat_path: "",
+        needs_base_url: false,
+        builtin: true,
+        // The models `gemini --acp` offers a new session; its own default picks among them.
+        seeds: seeds![
+            "gemini-3.1-pro-preview" => "Gemini 3.1 Pro Preview",
+            "gemini-3.8-flash" => "Gemini 3.8 Flash",
+            "gemini-3.5-flash-lite" => "Gemini 3.5 Flash-Lite",
+            "gemini-2.5-pro" => "Gemini 2.5 Pro",
+        ],
     },
     Kind {
         id: "anthropic",
@@ -714,7 +740,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), KINDS.len(), "kind ids are unique");
-        assert_eq!(KINDS.iter().filter(|kind| kind.builtin).map(|kind| kind.id).collect::<Vec<_>>(), [CLAUDE_CODE, CODEX]);
+        assert_eq!(KINDS.iter().filter(|kind| kind.builtin).map(|kind| kind.id).collect::<Vec<_>>(), [CLAUDE_CODE, CODEX, GEMINI_CLI]);
         for kind in KINDS.iter().filter(|kind| !kind.builtin) {
             assert_eq!(kind.needs_base_url, kind.default_base_url.is_empty(), "{}", kind.id);
             assert!(kind.refreshable(), "{}", kind.id);
@@ -828,6 +854,15 @@ mod tests {
         let mut off = codex.clone();
         off.enabled = false;
         assert_eq!(off.validate(&codex).unwrap_err(), "Codex is always on and uses its own sign-in.");
+    }
+
+    #[test]
+    fn the_gemini_cli_is_built_in_apart_from_geminis_api() {
+        let gemini = Provider::builtin(kind(GEMINI_CLI).unwrap());
+        assert_eq!((gemini.id.as_str(), gemini.name.as_str()), (GEMINI_CLI, "Gemini"));
+        assert!(gemini.models.contains(&"gemini-3.1-pro-preview".to_string()));
+        assert!(endpoint(&gemini, None).is_none(), "it runs as its own program");
+        assert!(is_builtin(GEMINI_CLI) && !is_builtin("google"), "Google's API still takes a key");
     }
 
     #[test]

@@ -300,19 +300,27 @@ test('the model button shows the provider’s mark and the version an alias last
     expect(await page.clipped('#new-agent-composer')).toEqual([]);
 });
 
-test('the model menu offers Codex once the login shell finds it, and Settings says where it is', async () => {
+test('the model menu offers Codex and Gemini once the login shell finds them, and Settings says where they are', async () => {
     const page = await open({
         kinds: [
             kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true }),
             kind({ id: 'codex', name: 'Codex', auth: 'none', api: 'codex', builtin: true }),
+            kind({ id: 'gemini_cli', name: 'Gemini', auth: 'none', api: 'gemini_cli', builtin: true }),
         ],
         providers: [
             provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '', models: ['opus'], available: [model('opus', 'Opus')] }),
             provider({ id: 'codex', kind: 'codex', name: 'Codex', key_hint: '', models: ['gpt-6.3-astra'], available: [model('gpt-6.3-astra', 'GPT-6.3-Astra')] }),
+            provider({ id: 'gemini_cli', kind: 'gemini_cli', name: 'Gemini', key_hint: '', models: ['gemini-2.5-pro'], available: [model('gemini-2.5-pro', 'Gemini 2.5 Pro')] }),
         ],
-        clis: [{ provider: 'codex', name: 'Codex', path: '/opt/homebrew/bin/codex', help: 'Found through your login shell. Run `codex` once in a terminal to sign in.' }],
+        clis: [
+            { provider: 'codex', name: 'Codex', path: '/opt/homebrew/bin/codex', help: 'Found through your login shell. Run `codex` once in a terminal to sign in.' },
+            { provider: 'gemini_cli', name: 'Gemini', path: '/opt/homebrew/bin/gemini', help: 'Found through your login shell. Run `gemini` once in a terminal to sign in.' },
+        ],
     });
     await page.click('#model-slot [data-agent-model-menu]');
+    await page.click('[data-model-rail="gemini_cli"]');
+    await page.waitFor(`document.querySelector('[data-agent-model="gemini_cli|gemini-2.5-pro"]')`, 'Gemini’s models');
+    expect(await page.text('[data-agent-model="gemini_cli|"]'), 'Gemini’s own default').toContain('Default');
     await page.click('[data-model-rail="codex"]');
     await page.waitFor(`document.querySelector('[data-agent-model="codex|gpt-6.3-astra"]')`, 'Codex’s models');
     expect(await page.text('[data-agent-model="codex|"]'), 'Codex’s own default').toContain('Default');
@@ -322,6 +330,7 @@ test('the model menu offers Codex once the login shell finds it, and Settings sa
     await page.click('.nav-item[data-view="settings"]');
     await page.waitFor(`document.querySelector('[data-cli-path="codex"]')`, 'the Codex row');
     expect(await page.text('[data-cli-path="codex"]')).toBe('/opt/homebrew/bin/codex');
+    expect(await page.text('[data-cli-path="gemini_cli"]')).toBe('/opt/homebrew/bin/gemini');
 });
 
 test('Codex isn’t offered when it isn’t installed, and Settings says how to install it', async () => {

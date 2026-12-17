@@ -94,6 +94,7 @@ const providerColors: Record<string, string> = {
     anthropic: '#d97757',
     openai: '#10a37f',
     codex: '#10a37f',
+    gemini_cli: '#4285f4',
     google: '#4285f4',
     mistral: '#fa520f',
     xai: '#6b6b76',

@@ -657,7 +657,7 @@ fn cli_views(manager: &AgentManager) -> Vec<CliView> {
     if manager.claude_path().is_none() {
         return Vec::new();
     }
-    [(providers::CODEX, agents::cli::CODEX)]
+    [(providers::CODEX, agents::cli::CODEX), (providers::GEMINI_CLI, agents::cli::GEMINI)]
         .into_iter()
         .map(|(provider, cli)| {
             let path = manager.cli_path(cli.program);

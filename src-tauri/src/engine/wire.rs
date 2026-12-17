@@ -60,7 +60,7 @@ pub fn request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>, V
     match ask.endpoint.api {
         Api::Anthropic => anthropic_request(ask, history),
         Api::Google => google_request(ask, history),
-        Api::OpenAi | Api::ClaudeCode | Api::Codex => openai_request(ask, history),
+        Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => openai_request(ask, history),
     }
 }
 
@@ -68,7 +68,7 @@ pub fn parse(api: Api, body: &Value) -> Result<Reply, String> {
     match api {
         Api::Anthropic => anthropic_reply(body),
         Api::Google => Ok(google_reply(body)),
-        Api::OpenAi | Api::ClaudeCode | Api::Codex => openai_reply(body),
+        Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => openai_reply(body),
     }
 }
 
