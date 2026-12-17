@@ -263,7 +263,7 @@ function choiceMenuHtml({
             <button type="button" class="dropdown-button" data-${toggle}="1" aria-haspopup="listbox" aria-expanded="${open}" ${title ? `title="${escapeHtml(title)}"` : ''}>
                 ${icon}<span class="dropdown-button-label">${escapeHtml(label)}</span>${detail ? `<span class="dropdown-button-detail">${escapeHtml(detail)}</span>` : ''}${chevron}
             </button>
-            ${open ? `<div class="dropdown-menu dropdown-menu-${align}" role="listbox">${header}${menu}</div>` : ''}
+            ${open ? `<div class="dropdown-menu dropdown-menu-${align}" role="listbox">${header ? `${header}<div class="dropdown-scroll">${menu}</div>` : menu}</div>` : ''}
         </div>`;
 }
 

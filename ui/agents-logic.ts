@@ -581,6 +581,19 @@ function matchesWords(text: string, query: string | null | undefined): boolean {
         .every((word) => haystack.includes(word));
 }
 
+/**
+ * Where a composer menu opens from its button, in a window `viewport` pixels tall: upward, as
+ * the composer sits low, unless it won't fit there and there's more room below. Never taller than
+ * the room it has, so its top or bottom is never cut off by the window.
+ */
+function menuPlacement(button: { top: number; bottom: number }, viewport: number, natural: number): { up: boolean; maxHeight: number } {
+    const gap = 6 + 8; // between the button and the menu, and between the menu and the window's edge
+    const above = button.top - gap;
+    const below = viewport - button.bottom - gap;
+    const up = natural <= above || above >= below;
+    return { up, maxHeight: Math.max(0, Math.floor(Math.min(natural, up ? above : below))) };
+}
+
 const badgeColors = ['#e2387f', '#7c6cff', '#0ea5e9', '#16a34a', '#d97706', '#9333ea', '#0d9488', '#dc2626'];
 
 /** A small coloured square with two letters, stable per project name. */
@@ -649,5 +662,6 @@ export {
     filterAgents,
     projectBadge,
     projectMenu,
+    menuPlacement,
     matchesWords,
 };

@@ -456,3 +456,10 @@ test('the project menu finds projects by every word typed, in their name or fold
     expect(logic.projectMenu(projects, [], 'work blog')).toEqual([]);
     expect(logic.matchesWords('main', '  ')).toBe(true);
 });
+
+test('a composer menu opens upward, downward when there is more room below, and never past the window', () => {
+    expect(logic.menuPlacement({ top: 600, bottom: 630 }, 800, 400)).toEqual({ up: true, maxHeight: 400 });
+    expect(logic.menuPlacement({ top: 350, bottom: 380 }, 640, 460), 'too tall: as tall as the room above').toEqual({ up: true, maxHeight: 336 });
+    expect(logic.menuPlacement({ top: 120, bottom: 150 }, 800, 400), 'more room below').toEqual({ up: false, maxHeight: 400 });
+    expect(logic.menuPlacement({ top: 120, bottom: 150 }, 300, 400), 'below is short too').toEqual({ up: false, maxHeight: 136 });
+});

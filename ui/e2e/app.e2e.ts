@@ -192,6 +192,42 @@ test('the model button shows the provider’s mark and the version an alias last
     expect(await page.clipped('#new-agent-composer')).toEqual([]);
 });
 
+test('the model and project menus stay inside a short window', async () => {
+    const claude = provider({
+        id: 'claude_code',
+        kind: 'claude_code',
+        name: 'Claude Code',
+        key_hint: '',
+        models: ['fable', 'opus', 'sonnet', 'haiku'],
+        available: [model('fable', 'Fable'), model('opus', 'Opus'), model('sonnet', 'Sonnet'), model('haiku', 'Haiku')],
+    });
+    const page = await open(
+        {
+            kinds: [
+                kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true }),
+                kind({ id: 'openrouter', name: 'OpenRouter', auth: 'bearer', api: 'open_ai' }),
+            ],
+            providers: [claude, provider({ id: 'or', models: ['a', 'b', 'c', 'd'], available: [model('a'), model('b'), model('c'), model('d')] })],
+            projects: fiftyProjects,
+        },
+        { width: 1100, height: 560 },
+    );
+    const inWindow = (selector: string) =>
+        page.eval<boolean>(
+            `(() => { const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; })()`,
+        );
+    await page.click('#model-slot [data-agent-model-menu]');
+    expect(await inWindow('#model-slot .dropdown-menu'), 'the whole model menu shows').toBe(true);
+    expect(await inWindow('[data-agent-permission="auto"]'), 'its permissions stay in view').toBe(true);
+    const scrolls = await page.eval<boolean>(`(() => { const list = document.querySelector('#model-slot .dropdown-scroll'); return list.scrollHeight > list.clientHeight; })()`);
+    expect(scrolls, 'only the model list scrolls').toBe(true);
+    await page.press('Escape');
+
+    await page.click('[data-agent-project-menu]');
+    expect(await inWindow('.project-menu'), 'the whole project menu shows').toBe(true);
+    expect(await inWindow('#project-search')).toBe(true);
+});
+
 test('effort is picked in the model menu and named next to the model', async () => {
     const page = await open();
     expect(await page.eval<number>(`document.querySelectorAll('.effort-picker').length`), 'no separate effort picker').toBe(0);

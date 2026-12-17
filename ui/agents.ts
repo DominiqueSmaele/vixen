@@ -1034,6 +1034,20 @@ function renderPickers(): void {
         slot.querySelector('.dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
     }
     if (searching || agentState.openMenu === 'project') $<HTMLInputElement>('#project-search')?.focus();
+    for (const menu of document.querySelectorAll<HTMLElement>('.model-picker.open > .dropdown-menu')) fitMenu(menu);
+}
+
+/** Size an open composer menu to the room the window has, and open it the way there's more of it. */
+function fitMenu(menu: HTMLElement): void {
+    const button = menu.parentElement?.querySelector('.dropdown-button');
+    if (!button) return;
+    // The stylesheet's limit still holds when the window has room for more.
+    const limit = Number.parseFloat(getComputedStyle(menu).maxHeight) || Number.POSITIVE_INFINITY;
+    menu.style.maxHeight = 'none';
+    const natural = Math.min(menu.scrollHeight + 2, limit);
+    const { up, maxHeight } = Agents.menuPlacement(button.getBoundingClientRect(), window.innerHeight, natural);
+    menu.classList.toggle('opens-down', !up);
+    menu.style.maxHeight = `${maxHeight}px`;
 }
 
 function toggleMenu(menu: Menu): void {
