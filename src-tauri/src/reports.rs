@@ -274,7 +274,7 @@ mod tests {
     #[test]
     #[ignore = "sends a report to Sentry, from a build made with VIXEN_SENTRY_DSN"]
     fn real_sentry_receives_a_scrubbed_report() {
-        let _guard = start().expect("build with VIXEN_SENTRY_DSN set");
+        let _guard = start().expect("VIXEN_SENTRY_DSN isn't set. Run VIXEN_SENTRY_DSN=… npm run test:sentry, with the DSN from the vixen project's Client Keys in Sentry.");
         set_sending(true);
         let home = std::env::var("HOME").unwrap();
         error("Test report from real_sentry_receives_a_scrubbed_report", &format!("Couldn't read {home}/.vixen/x with sk-ant-api03-abcdefghijklmnopqrstuvwxyz."));
