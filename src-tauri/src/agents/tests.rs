@@ -1830,6 +1830,23 @@ async fn a_task_whose_branch_is_gone_cant_be_restored_and_says_so() {
 }
 
 #[tokio::test]
+async fn an_archived_task_forks_from_one_of_its_messages_but_not_as_it_is_now() {
+    let fixture = Fixture::new("fork-archived");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "please-write a file").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.archive(&id).await.unwrap();
+
+    let error = fixture.manager.fork(&id, None).unwrap_err();
+    assert!(error.contains("archived") && error.contains("Fork From Here"), "{error}");
+    let message = user_entries(&fixture, &id)[1];
+    let fork = fixture.manager.fork(&id, Some(message)).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert!(fork.worktree.join("readme.md").exists() && !fork.worktree.join("made.txt").exists(), "the files from before that message");
+}
+
+#[tokio::test]
 async fn archiving_a_working_agent_stops_it_and_makes_room_for_a_waiting_task() {
     let fixture = Fixture::new("archive-room");
     fixture.manager.set_options(AgentOptions { max_agents: Some(1), ..AgentOptions::default() });

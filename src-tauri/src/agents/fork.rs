@@ -77,6 +77,10 @@ impl AgentManager {
             AgentStatus::Queued => return Err(format!("“{title}” hasn't started yet, so there's nothing to fork. Start it, or run it again instead.")),
             AgentStatus::Preparing => return Err(format!("“{title}” is still being set up. Fork it once it's ready.")),
             _ if source.role == Role::Reviewer => return Err("A review changes nothing, so there's nothing to fork. Fork the task it reviews instead.".into()),
+            // Its worktree is gone; the snapshots before its messages are still there.
+            _ if source.archived.is_some() && entry.is_none() => {
+                return Err(format!("“{title}” is archived, so it has no files to fork as they are now. Restore it first, or use Fork From Here on one of its messages."));
+            }
             _ => {}
         }
         let project = self.project(&source.project_id)?;
@@ -139,6 +143,8 @@ impl AgentManager {
             cost_usd: 0.0,
             tokens: super::Tokens::default(),
             unseen: false,
+            // A fork of an archived task is a task of its own, out in the list.
+            archived: None,
             pull_request: None,
             env: super::AgentEnv::default(),
             changed_files: Vec::new(),
