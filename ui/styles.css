@@ -2290,6 +2290,59 @@ svg.provider-icon.plain {
     padding: 0 10px;
 }
 
+/* A newer Vixen has downloaded: a quiet note above the footer, with its restart below it */
+
+.update-notice {
+    display: grid;
+    flex-shrink: 0;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 2px 7px;
+    margin: 0 10px 2px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    color: var(--text);
+    font-size: 12px;
+}
+
+.update-notice[hidden] {
+    display: none;
+}
+
+.update-notice-icon {
+    display: flex;
+    color: var(--accent-text);
+}
+
+.update-notice-icon svg {
+    width: 13px;
+    height: 13px;
+    stroke-width: 2;
+}
+
+.update-notice-text {
+    overflow: hidden;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.update-notice .link-button {
+    grid-column: 2;
+    justify-self: start;
+    color: var(--accent-text);
+    font-size: 12px;
+}
+
+.update-notice .link-button:hover {
+    color: var(--text);
+}
+
+.update-notice .link-button:disabled {
+    color: var(--muted);
+}
+
 /* Claude plan usage: a ring at the end of the footer, and a card above it */
 
 .usage {

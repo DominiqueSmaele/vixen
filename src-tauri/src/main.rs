@@ -16,6 +16,7 @@ mod services;
 mod settings;
 mod setup;
 mod smtp;
+mod updates;
 
 use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
 use config::{Config, Preferences};
@@ -1126,6 +1127,30 @@ fn enter_async_runtime() -> tokio::runtime::EnterGuard<'static> {
     handle.enter()
 }
 
+// ---- Updates ----------------------------------------------------------------
+
+#[tauri::command]
+fn update_status(app: AppHandle, updates: State<Arc<updates::Updates>>) -> updates::UpdateStatus {
+    updates.status(&app)
+}
+
+/// Check Now on the Settings page: the newer version, if there is one. It downloads in the
+/// background and arrives as an `update-ready` event.
+#[tauri::command]
+async fn check_for_updates(app: AppHandle, updates: State<'_, Arc<updates::Updates>>) -> Result<Option<String>, String> {
+    updates::check_now(&app, &updates).await
+}
+
+/// Put the downloaded update in place and restart into it. Quitting stops agents' turns the
+/// way any quit does; they pick up where they left off with Continue.
+#[tauri::command]
+async fn install_update(app: AppHandle, updates: State<'_, Arc<updates::Updates>>) -> Result<(), String> {
+    let installing = updates.inner().clone();
+    tokio::task::spawn_blocking(move || installing.install()).await.map_err(|e| format!("Vixen couldn't install the update ({e}). Try again."))??;
+    app.request_restart();
+    Ok(())
+}
+
 /// Report an error thrown in Vixen's window. It never fails, so reporting can't cause a report.
 #[tauri::command]
 fn report_window_error(error: reports::WindowError) {
@@ -1137,6 +1162,7 @@ fn main() {
     let _reports = reports::start();
     let _inside = enter_async_runtime();
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let data_dir: PathBuf = match std::env::var_os("VIXEN_DATA_DIR") {
                 Some(dir) => PathBuf::from(dir),
@@ -1199,6 +1225,11 @@ fn main() {
                 start_mail_server(&handle, smtp_port).await;
             });
             manager.autostart_all();
+
+            let updates = Arc::new(updates::Updates::default());
+            app.manage(updates.clone());
+            let saved = config.clone();
+            updates::watch(app.handle().clone(), updates, move || saved.lock().unwrap().preferences.check_for_updates);
 
             Ok(())
         })
@@ -1307,6 +1338,9 @@ fn main() {
             play_sound,
             reveal_folder,
             report_window_error,
+            update_status,
+            check_for_updates,
+            install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Vixen");

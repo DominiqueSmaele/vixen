@@ -61,4 +61,8 @@ mail_notifications: boolean,
 /**
  * Send reports of crashes and errors, without code, prompts or keys, to the people making Vixen.
  */
-error_reports: boolean, };
+error_reports: boolean, 
+/**
+ * Look for a newer Vixen now and then, and download it to install on the next restart.
+ */
+check_for_updates: boolean, };
