@@ -4995,3 +4995,221 @@ a.panel-row {
 .palette-problem {
     color: var(--amber);
 }
+
+/* ---- The model menu: providers, models, effort, and access at the foot ------------ */
+
+.model-picker .dropdown-menu.model-menu {
+    display: flex;
+    flex-direction: column;
+    width: 460px;
+    max-width: calc(100vw - 48px);
+    max-height: 380px;
+    padding: 0;
+    overflow: hidden;
+}
+
+.model-menu.with-rail {
+    width: 520px;
+}
+
+.model-menu-body {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+}
+
+.model-rail {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 6px;
+    overflow-y: auto;
+    border-right: 1px solid var(--border);
+}
+
+.model-rail-item {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+}
+
+.model-rail-item:hover {
+    background: var(--surface-3);
+    color: var(--text);
+}
+
+.model-rail-item.active {
+    background: var(--surface-3);
+    color: var(--text);
+}
+
+.model-rail-item.active::after {
+    position: absolute;
+    top: 8px;
+    right: -7px;
+    bottom: 8px;
+    width: 2px;
+    border-radius: 1px;
+    background: var(--accent);
+    content: '';
+}
+
+.model-rail-item .provider-icon {
+    width: 16px;
+    height: 16px;
+}
+
+.model-list-col {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    padding: 8px 6px;
+}
+
+.model-search {
+    flex: none;
+    height: 30px;
+    margin: 0 4px 6px;
+    padding: 0 8px;
+    border: 0;
+    border-bottom: 1px solid var(--border-strong);
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font-size: 12.5px;
+}
+
+.model-search:focus {
+    border-bottom-color: var(--accent);
+}
+
+.model-menu-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+.model-menu-list .dropdown-option {
+    gap: 8px;
+}
+
+.model-menu-list .dropdown-option .provider-icon {
+    flex: none;
+    width: 13px;
+    height: 13px;
+}
+
+.model-menu-list .option-check {
+    flex: none;
+    width: 13px;
+    height: 13px;
+}
+
+.model-key {
+    margin-left: auto;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-3);
+    color: var(--muted);
+    font-family: var(--font);
+    font-size: 10.5px;
+}
+
+.model-none {
+    padding: 10px 8px;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.model-effort-col {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: 1px;
+    width: 150px;
+    padding: 8px 6px;
+    overflow-y: auto;
+    border-left: 1px solid var(--border);
+}
+
+.model-col-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px 8px;
+    color: var(--muted);
+    font-size: 11.5px;
+}
+
+.model-col-model {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.effort-choice.effort-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 28px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 6px;
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 400;
+    text-align: left;
+}
+
+.effort-choice.effort-line:hover {
+    background: var(--surface-3);
+}
+
+.effort-choice.effort-line.selected {
+    background: transparent;
+    color: var(--text);
+    font-weight: 500;
+}
+
+.effort-line .option-check {
+    width: 13px;
+    height: 13px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+}
+
+.model-menu-foot {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 6px 8px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+}
+
+.model-menu-foot > svg {
+    width: 13px;
+    height: 13px;
+}
+
+.model-menu-foot .effort-row {
+    padding: 0;
+}
+
+.effort-choice.warn.selected {
+    border-color: color-mix(in srgb, var(--amber) 55%, transparent);
+    background: var(--amber-soft);
+    color: var(--amber);
+}

@@ -231,7 +231,11 @@ export class Page {
             Tab: { code: 'Tab', keyCode: 9 },
             Backspace: { code: 'Backspace', keyCode: 8 },
         };
-        const known = special[key] ?? { code: `Key${key.toUpperCase()}`, keyCode: key.toUpperCase().charCodeAt(0), text: meta ? undefined : key };
+        const known = special[key] ?? {
+            code: /^\d$/.test(key) ? `Digit${key}` : `Key${key.toUpperCase()}`,
+            keyCode: key.toUpperCase().charCodeAt(0),
+            text: meta ? undefined : key,
+        };
         const event = { key, code: known.code, windowsVirtualKeyCode: known.keyCode, modifiers: meta ? 4 : 0 };
         await this.send('Input.dispatchKeyEvent', { type: known.text ? 'keyDown' : 'rawKeyDown', ...event, text: known.text });
         await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });

@@ -3,7 +3,7 @@
 
 import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
-import { $, appendLog, call, choiceMenuHtml, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
+import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
 import type { MenuEntry } from './context-menu.ts';
 import { ContextMenu } from './context-menu.ts';
@@ -75,6 +75,10 @@ type AgentState = {
     leadChoice: boolean;
     afterChoice: string | null;
     openMenu: Menu | null;
+    /** The provider the model menu shows the models of; null is the picked model's. */
+    modelProvider: string | null;
+    /** What's typed in the model menu's search. */
+    modelQuery: string;
     /** What's typed in the project menu's search. */
     projectQuery: string;
     branches: Record<string, Branches | undefined>;
@@ -128,6 +132,8 @@ const agentState: AgentState = {
     afterChoice: null,
     /** The composer menu that is open: 'model', 'effort', 'permission' or null. */
     openMenu: null,
+    modelProvider: null,
+    modelQuery: '',
     projectQuery: '',
     /** Branches a new agent can start from, per project, and the one picked (null: the checked-out one). */
     branches: {},
@@ -750,48 +756,88 @@ function modelPickerHtml(agent: AgentView | null): string {
     const runs = modelRuns();
     const full = agent ? agentModelLabel(agent) : (Settings.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default');
     const effort = agent ? (agent.effort ?? agentState.defaultEffort) : (agentState.effortChoice ?? agentState.defaultEffort);
+    const label = Settings.choiceName(value, agentState.modelGroups, runs) ?? full;
+    const open = agentState.openMenu === 'model';
+    const title = effort ? `${full}, ${effortLabel(effort).toLowerCase()} effort` : full;
+    return `
+        <div class="dropdown model-picker ${open ? 'open' : ''}">
+            <button type="button" class="dropdown-button" data-agent-model-menu="1" aria-haspopup="dialog" aria-expanded="${open}" title="${escapeHtml(title)}">
+                ${providerIcon(Settings.choiceKind(value, agentState.modelGroups) ?? 'claude_code')}<span class="dropdown-button-label">${escapeHtml(label)}</span>${effort ? `<span class="dropdown-button-detail">${escapeHtml(effortLabel(effort))}</span>` : ''}${pickerChevron}
+            </button>
+            ${open ? modelMenuHtml(agent, value, label, effort) : ''}
+        </div>`;
+}
+
+/**
+ * The model menu: providers down the left, the chosen one's models (or every match for what's
+ * typed) in the middle with ⌘1–⌘9, effort on the right, and what the agent may do at the foot.
+ */
+function modelMenuHtml(agent: AgentView | null, value: string, label: string, effort: string): string {
+    const runs = modelRuns();
     // An agent's conversation can only go on in the runtime it started in.
     const groups = agent ? Settings.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
-    return choiceMenuHtml({
-        toggle: 'agent-model-menu',
-        option: 'agent-model',
-        value,
-        label: Settings.choiceName(value, agentState.modelGroups, runs) ?? full,
-        icon: providerIcon(Settings.choiceKind(value, agentState.modelGroups) ?? 'claude_code'),
-        detail: effort ? effortLabel(effort) : '',
-        title: effort ? `${full}, ${effortLabel(effort).toLowerCase()} effort` : full,
-        header: modeRowHtml(permissionOf(agent)) + effortRowHtml(effort),
-        groups: groups.map((group) => ({
-            label: group.label,
-            icon: providerIcon(group.kind),
-            options: group.options.map((option) => ({ ...option, label: Settings.choiceName(option.value, groups, runs) ?? option.label })),
-        })),
-        open: agentState.openMenu === 'model',
-        className: 'model-picker',
-        align: 'right',
-    });
-}
-
-/** What the agent may do without asking, as a row of choices at the top of the model menu. */
-function modeRowHtml(value: string): string {
-    const choices = Settings.permissionModes
+    const query = agentState.modelQuery;
+    const provider = agentState.modelProvider ?? Agents.modelMenuProvider(groups, value);
+    const models = Agents.modelMenuModels(groups, provider, query);
+    const check = '<svg class="option-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
+    const rail =
+        groups.length > 1
+            ? `<div class="model-rail" role="tablist" aria-label="Providers">${groups
+                  .map(
+                      (group) =>
+                          `<button type="button" class="model-rail-item ${group.provider === provider && !query ? 'active' : ''}" role="tab" aria-selected="${group.provider === provider && !query}" data-model-rail="${escapeHtml(group.provider)}" title="${escapeHtml(group.label)}">${providerIcon(group.kind)}</button>`,
+                  )
+                  .join('')}</div>`
+            : '';
+    const list = models.length
+        ? models
+              .map(({ group, option }, index) => {
+                  const name = Settings.choiceName(option.value, groups, runs) ?? option.label;
+                  const picked = option.value === value;
+                  return `
+                    <button type="button" role="option" aria-selected="${picked}" class="dropdown-option ${picked ? 'selected' : ''}" data-agent-model="${escapeHtml(option.value)}" title="${escapeHtml(option.model || name)}">
+                        ${providerIcon(group.kind)}<span class="dropdown-option-label">${escapeHtml(name)}</span>${picked ? check : ''}${index < 9 ? `<kbd class="model-key">⌘${index + 1}</kbd>` : ''}
+                    </button>`;
+              })
+              .join('')
+        : `<div class="model-none">No model matches “${escapeHtml(query)}”.</div>`;
+    const efforts = Settings.efforts
+        .map(
+            (choice) =>
+                `<button type="button" class="effort-choice effort-line ${choice.value === effort ? 'selected' : ''}" data-agent-effort="${escapeHtml(choice.value)}" aria-pressed="${choice.value === effort}" title="${escapeHtml(choice.help)}"><span>${escapeHtml(choice.label)}</span>${choice.value === effort ? check : ''}</button>`,
+        )
+        .join('');
+    const permission = permissionOf(agent);
+    const modes = Settings.permissionModes
         .map(
             (mode) =>
-                `<button type="button" class="effort-choice ${mode.value === value ? 'selected' : ''}" data-agent-permission="${escapeHtml(mode.value)}" aria-pressed="${mode.value === value}" title="${escapeHtml(mode.help)}">${escapeHtml(mode.label)}</button>`,
+                `<button type="button" class="effort-choice ${mode.value === permission ? 'selected' : ''} ${mode.value === 'allowAll' ? 'warn' : ''}" data-agent-permission="${escapeHtml(mode.value)}" aria-pressed="${mode.value === permission}" title="${escapeHtml(mode.help)}">${escapeHtml(mode.label)}</button>`,
         )
         .join('');
-    return `<div class="dropdown-group">Permissions</div><div class="effort-row" role="group" aria-label="Permissions">${choices}</div>`;
+    return `
+        <div class="dropdown-menu dropdown-menu-right model-menu ${rail ? 'with-rail' : ''}" role="dialog" aria-label="Model, effort and permissions">
+            <div class="model-menu-body">
+                ${rail}
+                <div class="model-list-col">
+                    <input class="model-search" id="model-search" type="text" placeholder="Search models…" value="${escapeHtml(query)}" autocomplete="off" spellcheck="false">
+                    <div class="dropdown-scroll model-menu-list" role="listbox">${list}</div>
+                </div>
+                <div class="model-effort-col" role="group" aria-label="Effort">
+                    <div class="model-col-head"><span>Effort</span><span class="model-col-model">${escapeHtml(label)}</span></div>
+                    ${efforts}
+                </div>
+            </div>
+            <div class="model-menu-foot" role="group" aria-label="Permissions">${agentIcons.shield}<div class="effort-row">${modes}</div></div>
+        </div>`;
 }
 
-/** How hard the model thinks, as a row of choices at the top of the model menu. */
-function effortRowHtml(value: string): string {
-    const choices = Settings.efforts
-        .map(
-            (effort) =>
-                `<button type="button" class="effort-choice ${effort.value === value ? 'selected' : ''}" data-agent-effort="${escapeHtml(effort.value)}" aria-pressed="${effort.value === value}" title="${escapeHtml(effort.help)}">${escapeHtml(effort.value === 'xhigh' ? 'Extra' : effort.label)}</button>`,
-        )
-        .join('');
-    return `<div class="dropdown-group">Effort</div><div class="effort-row" role="group" aria-label="Effort">${choices}</div>`;
+/** The model ⌘1–⌘9 picks while the model menu is open. */
+function modelAtKey(index: number): string | null {
+    const agent = selectedAgent();
+    const value = agent ? (agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
+    const groups = agent ? Settings.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
+    const provider = agentState.modelProvider ?? Agents.modelMenuProvider(groups, value);
+    return Agents.modelMenuModels(groups, provider, agentState.modelQuery)[index]?.option.value ?? null;
 }
 
 async function pickModel(value: string): Promise<void> {
@@ -1046,6 +1092,7 @@ function renderPickers(): void {
         ['#model-slot', modelPickerHtml],
     ];
     const searching = document.activeElement?.id === 'project-search';
+    const searchingModels = document.activeElement?.id === 'model-search';
     for (const [selector, html] of slots) {
         const slot = $(selector);
         if (!slot) continue;
@@ -1055,6 +1102,11 @@ function renderPickers(): void {
     const heading = $('#new-task-heading');
     if (heading && !agent) heading.innerHTML = newTaskHeadingHtml(newTaskProject());
     if (searching || agentState.openMenu === 'project') $<HTMLInputElement>('#project-search')?.focus();
+    const modelSearch = $<HTMLInputElement>('#model-search');
+    if (searchingModels && modelSearch) {
+        modelSearch.focus();
+        modelSearch.setSelectionRange(modelSearch.value.length, modelSearch.value.length);
+    }
     for (const menu of document.querySelectorAll<HTMLElement>('.model-picker.open > .dropdown-menu')) fitMenu(menu);
 }
 
@@ -1073,7 +1125,10 @@ function fitMenu(menu: HTMLElement): void {
 
 function toggleMenu(menu: Menu): void {
     agentState.openMenu = agentState.openMenu === menu ? null : menu;
+    agentState.modelProvider = null;
+    agentState.modelQuery = '';
     renderPickers();
+    if (agentState.openMenu === 'model') $<HTMLInputElement>('#model-search')?.focus();
 }
 
 function takeModelChoices({ providers, kinds, preferences }: ProvidersChanged): void {
@@ -1973,6 +2028,13 @@ function bindAgentEvents(): void {
             toggleMenu('model');
             return;
         }
+        if (target.dataset.modelRail !== undefined) {
+            agentState.modelProvider = target.dataset.modelRail;
+            agentState.modelQuery = '';
+            renderPickers();
+            $<HTMLInputElement>('#model-search')?.focus();
+            return;
+        }
         if (target.dataset.agentModel !== undefined) {
             pickModel(target.dataset.agentModel).catch(() => {});
             return;
@@ -2103,7 +2165,7 @@ function bindAgentEvents(): void {
         if (event instanceof CustomEvent) takeModelChoices(event.detail as ProvidersChanged);
     });
     document.addEventListener('click', (event) => {
-        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker, .mode-chip')) {
+        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker, .mode-chip, .access-button')) {
             agentState.openMenu = null;
             renderPickers();
         }
@@ -2112,7 +2174,27 @@ function bindAgentEvents(): void {
         if (event.key === 'Escape' && agentState.openMenu) {
             agentState.openMenu = null;
             renderPickers();
+            $<HTMLTextAreaElement>('#new-agent-input, #agent-input')?.focus();
         }
+        // ⌘1–⌘9 pick from the open model menu's list.
+        if (agentState.openMenu === 'model' && event.metaKey && /^[1-9]$/.test(event.key)) {
+            const value = modelAtKey(Number(event.key) - 1);
+            if (!value) return;
+            event.preventDefault();
+            pickModel(value).catch(() => {});
+        }
+    });
+    document.addEventListener('input', (event) => {
+        if (!(event.target instanceof HTMLInputElement) || event.target.id !== 'model-search') return;
+        agentState.modelQuery = event.target.value;
+        renderPickers();
+    });
+    document.addEventListener('keydown', (event) => {
+        // Enter in the model search picks the first model it lists.
+        if (!(event.target instanceof HTMLInputElement) || event.target.id !== 'model-search' || event.key !== 'Enter') return;
+        event.preventDefault();
+        const value = modelAtKey(0);
+        if (value) pickModel(value).catch(() => {});
     });
 
     window.addEventListener('focus', markSeenIfLooking);

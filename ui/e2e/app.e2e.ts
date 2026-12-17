@@ -187,7 +187,8 @@ test('the model button shows the provider’s mark and the version an alias last
 
     await page.click('#model-slot [data-agent-model-menu]');
     expect(await page.text('[data-agent-model="claude_code|opus"]')).toContain('Opus 5.5');
-    expect(await page.eval<number>(`document.querySelectorAll('#model-slot .dropdown-group svg.provider-icon').length`), 'each provider’s heading has its mark').toBe(2);
+    expect(await page.eval<number>(`document.querySelectorAll('#model-slot .model-rail-item svg.provider-icon').length`), 'each provider has its mark down the side').toBe(2);
+    await page.click('[data-model-rail="g"]');
     await page.click('[data-agent-model="g|gemini-flash-latest"]');
     await page.waitFor(`document.querySelector('#model-slot .dropdown-button-label')?.innerText === 'Gemini Flash Latest'`, 'the other provider');
     expect(await page.clipped('#new-agent-composer')).toEqual([]);
@@ -220,8 +221,8 @@ test('the model and project menus stay inside a short window', async () => {
     await page.click('#model-slot [data-agent-model-menu]');
     expect(await inWindow('#model-slot .dropdown-menu'), 'the whole model menu shows').toBe(true);
     expect(await inWindow('[data-agent-permission="auto"]'), 'its permissions stay in view').toBe(true);
-    const scrolls = await page.eval<boolean>(`(() => { const list = document.querySelector('#model-slot .dropdown-scroll'); return list.scrollHeight > list.clientHeight; })()`);
-    expect(scrolls, 'only the model list scrolls').toBe(true);
+    expect(await inWindow('#model-search'), 'its search stays in view').toBe(true);
+    expect(await page.clipped('#model-slot .dropdown-menu')).toEqual([]);
     await page.press('Escape');
 
     await page.click('[data-agent-project-menu]');
@@ -651,4 +652,56 @@ test('a typed path lists its folders, goes into one that is no project, and adds
     await page.waitFor(`document.querySelector('.palette-problem')?.innerText.includes('No such file')`, 'why the path can’t be listed');
     await page.press('Escape');
     await page.waitFor(`document.querySelector('#palette').hidden`, 'the palette to close');
+});
+
+test('the model menu finds a model as you type, picks one with ⌘ and a digit, and sets effort beside it', async () => {
+    const claude = provider({
+        id: 'claude_code',
+        kind: 'claude_code',
+        name: 'Claude Code',
+        key_hint: '',
+        models: ['opus', 'sonnet', 'haiku'],
+        available: [model('opus', 'Opus'), model('sonnet', 'Sonnet'), model('haiku', 'Haiku')],
+    });
+    const page = await open({
+        kinds: [
+            kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true }),
+            kind({ id: 'openrouter', name: 'OpenRouter', auth: 'bearer', api: 'open_ai' }),
+        ],
+        providers: [
+            claude,
+            provider({
+                id: 'or',
+                models: ['anthropic/claude-haiku', 'openai/gpt-5'],
+                available: [model('anthropic/claude-haiku', 'Claude Haiku'), model('openai/gpt-5', 'GPT-5')],
+            }),
+        ],
+        preferences: { provider: 'claude_code', model: 'opus' },
+    });
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.waitFor(`document.activeElement?.id === 'model-search'`, 'the search to take the keyboard');
+    expect(await page.text('[data-model-rail="claude_code"][aria-selected="true"]').catch(() => 'missing'), 'it opens on the picked model’s provider').toBe('');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.model-menu-list .model-key')].map((key) => key.innerText)`), 'the default and three models').toEqual([
+        '⌘1',
+        '⌘2',
+        '⌘3',
+        '⌘4',
+    ]);
+
+    await page.type('haiku');
+    await page.waitFor(`document.querySelectorAll('.model-menu-list [data-agent-model]').length === 2`, 'a Haiku from each provider');
+    await page.press('2', { meta: true });
+    await page.waitFor(`!document.querySelector('#model-slot .dropdown-menu')`, 'picking to close the menu');
+
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.waitFor(`document.querySelector('[data-agent-model="or|anthropic/claude-haiku"].selected')`, 'the second match to be the one picked');
+    expect(await page.eval<string | null>(`document.querySelector('[data-model-rail].active')?.dataset.modelRail`), 'the menu opens on its provider').toBe('or');
+    expect(await page.text('.model-col-head'), 'effort names the model it is for').toContain('Haiku');
+    await page.click('[data-agent-effort="max"]');
+    await page.waitFor(`document.querySelector('#model-slot .dropdown-button-detail')?.innerText === 'Max'`, 'the effort beside the model');
+    await page.click('#new-agent-input');
+    await page.type('Speed up search');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ effort: 'max', choice: { provider: 'or', model: 'anthropic/claude-haiku' } });
 });

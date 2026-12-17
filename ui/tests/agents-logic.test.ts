@@ -463,3 +463,35 @@ test('a composer menu opens upward, downward when there is more room below, and 
     expect(logic.menuPlacement({ top: 120, bottom: 150 }, 800, 400), 'more room below').toEqual({ up: false, maxHeight: 400 });
     expect(logic.menuPlacement({ top: 120, bottom: 150 }, 300, 400), 'below is short too').toEqual({ up: false, maxHeight: 136 });
 });
+
+test('the model menu lists one provider’s models, or every provider’s that match what is typed', () => {
+    const groups = [
+        {
+            provider: 'claude_code',
+            kind: 'claude_code',
+            label: 'Claude Code',
+            options: [
+                { value: 'claude_code|opus', label: 'Opus 5.5', model: 'opus' },
+                { value: 'claude_code|haiku', label: 'Haiku 5.5', model: 'haiku' },
+            ],
+        },
+        {
+            provider: 'or',
+            kind: 'openrouter',
+            label: 'OpenRouter',
+            options: [
+                { value: 'or|anthropic/claude-haiku', label: 'Claude Haiku', model: 'anthropic/claude-haiku' },
+                { value: 'or|gpt-5', label: 'GPT-5', model: 'openai/gpt-5' },
+            ],
+        },
+    ];
+    const listed = (provider: string | null, query: string) => logic.modelMenuModels(groups, provider, query).map(({ group, option }) => `${group.provider}:${option.label}`);
+    expect(listed('or', '')).toEqual(['or:Claude Haiku', 'or:GPT-5']);
+    expect(listed('gone', ''), 'a provider that went falls back to the first').toEqual(['claude_code:Opus 5.5', 'claude_code:Haiku 5.5']);
+    expect(listed('claude_code', 'haiku')).toEqual(['claude_code:Haiku 5.5', 'or:Claude Haiku']);
+    expect(listed('claude_code', 'openai gpt')).toEqual(['or:GPT-5']);
+    expect(listed('claude_code', 'nothing')).toEqual([]);
+    expect(logic.modelMenuProvider(groups, 'or|gpt-5')).toBe('or');
+    expect(logic.modelMenuProvider(groups, '')).toBe('claude_code');
+    expect(logic.modelMenuProvider([], '')).toBe(null);
+});

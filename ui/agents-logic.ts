@@ -8,6 +8,7 @@ import type { Project } from './rust/Project.ts';
 import type { Template } from './rust/Template.ts';
 import type { Tokens } from './rust/Tokens.ts';
 import type { JsonValue } from './rust/serde_json/JsonValue.ts';
+import type { ChoiceGroup, ChoiceOption } from './settings-logic.ts';
 
 /** A comment on a line of an agent's diff, until it's sent. */
 export type DiffComment = { path: string; line: number; side: 'old' | 'new'; code: string; text: string };
@@ -614,7 +615,37 @@ function describeInput(input: JsonValue | undefined): string {
     return JSON.stringify(input, null, 2);
 }
 
+/** A model the model menu lists, with the provider it's from. */
+export type MenuModel = { group: ChoiceGroup; option: ChoiceOption };
+
+/**
+ * The models the model menu lists: the chosen provider's, or, while something is typed, every
+ * provider's whose name or model matches each word.
+ */
+function modelMenuModels(groups: ChoiceGroup[], provider: string | null, query: string): MenuModel[] {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length) {
+        return groups.flatMap((group) =>
+            group.options
+                .filter((option) => {
+                    const text = `${option.label} ${option.model} ${group.label}`.toLowerCase();
+                    return words.every((word) => text.includes(word));
+                })
+                .map((option) => ({ group, option })),
+        );
+    }
+    const group = groups.find((candidate) => candidate.provider === provider) ?? groups[0];
+    return group ? group.options.map((option) => ({ group, option })) : [];
+}
+
+/** The provider the model menu opens on: the picked model's, else the first. */
+function modelMenuProvider(groups: ChoiceGroup[], value: string): string | null {
+    return (groups.find((group) => group.options.some((option) => option.value === value)) ?? groups[0])?.provider ?? null;
+}
+
 export {
+    modelMenuModels,
+    modelMenuProvider,
     attachable,
     commentOn,
     commentsMessage,
