@@ -1981,6 +1981,37 @@ async fn a_lead_takes_its_workers_and_reviewers_into_the_archive_and_back() {
 }
 
 #[tokio::test]
+async fn a_lead_that_cant_be_archived_keeps_its_workers_in_the_task_list_with_it() {
+    let fixture = Fixture::new("archive-team-fails");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    let lead_view = fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "please-write a file", false).unwrap().agent.id;
+    let worker_view = fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    // A file git can't read: Vixen can't snapshot the lead's work, so it can't archive the lead,
+    // and only finds out once its worker is archived already.
+    let unreadable = lead_view.agent.worktree.join("unreadable.txt");
+    std::fs::write(&unreadable, "secret").unwrap();
+    std::fs::set_permissions(&unreadable, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+
+    let error = fixture.manager.archive(&lead).await.unwrap_err();
+
+    assert!(error.starts_with("Couldn't archive the task, so it stays in the task list"), "{error}");
+    assert!(fixture.manager.archived().is_empty(), "nothing is left in the archive");
+    let back = fixture.wait_for(&worker, AgentStatus::Idle).await.agent;
+    assert_eq!((back.archived.as_ref(), back.parent_id.as_deref()), (None, Some(lead.as_str())), "the worker is back in the list, with its lead");
+    assert_eq!(git::current_branch(&back.worktree).unwrap(), worker_view.agent.branch, "with its worktree again");
+    assert_eq!(std::fs::read_to_string(back.worktree.join("made.txt")).unwrap(), "made\n", "and the work it hadn't committed");
+    assert_eq!(fixture.manager.views().len(), 2);
+
+    std::fs::set_permissions(&unreadable, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    fixture.manager.archive(&lead).await.unwrap();
+    assert!(fixture.manager.views().is_empty(), "once it can be, the whole team goes into the archive");
+    assert_eq!(fixture.manager.archived().len(), 1);
+}
+
+#[tokio::test]
 async fn a_failing_teardown_still_archives_the_task_and_says_so() {
     let fixture = Fixture::new("archive-teardown-fails");
     with_teardown(&fixture, "echo 'nothing to stop' >&2; exit 1");

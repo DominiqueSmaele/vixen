@@ -86,16 +86,53 @@ impl AgentManager {
             return Err(format!("“{}” is still being set up. Archive the task once it's ready.", busy.title));
         }
         let mut warnings = Vec::new();
-        for child in &children {
-            warnings.extend(self.put_away(&child.id).await?);
+        let mut put_away = Vec::new();
+        // The lead last: once it's archived, the archive lists its workers with it.
+        for agent in children.iter().map(|child| child.id.as_str()).chain(std::iter::once(id)) {
+            match self.put_away(agent).await {
+                Ok(warning) => {
+                    warnings.extend(warning);
+                    put_away.push(agent.to_string());
+                }
+                Err(error) => {
+                    // The archive only lists a lead, and a worker only comes back with it: the
+                    // ones archived already go back to the task list, where the lead stays.
+                    self.bring_back(&put_away);
+                    self.host.attention_changed();
+                    return Err(error);
+                }
+            }
         }
-        warnings.extend(self.put_away(id).await?);
         self.host.attention_changed();
         self.start_queued();
         Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
     }
 
-    /// Archive one agent.
+    /// Take the workers and reviewers `ids` back out of the archive after their lead couldn't
+    /// go in, and give the workers their worktrees again in the background.
+    fn bring_back(&self, ids: &[String]) {
+        let mut setting_up = Vec::new();
+        for id in ids {
+            let Ok(agent) = self.agent(id) else { continue };
+            if self.take_out(&agent) {
+                setting_up.push((agent.id.clone(), agent.project_id.clone(), agent.archived.as_ref().and_then(|archived| archived.work.clone())));
+            }
+        }
+        if setting_up.is_empty() {
+            return;
+        }
+        let Some(manager) = self.this.upgrade() else { return };
+        tauri::async_runtime::spawn(async move {
+            for (id, project_id, work) in setting_up {
+                match manager.project(&project_id) {
+                    Ok(project) => manager.set_up_again(&id, &project, work).await,
+                    Err(_) => manager.fail(&id, "Its project is no longer in Vixen, so its worktree couldn't be made again.".into()),
+                }
+            }
+        });
+    }
+
+    /// Archive one agent. When that fails, it's back in the task list, as it was.
     async fn put_away(&self, id: &str) -> Result<Option<String>, String> {
         // Marked first, so what the stopping agent still says can't set it working again.
         let agent = self.update(id, |saved| {
@@ -119,19 +156,7 @@ impl AgentManager {
         let mut work = None;
         let had_worktree = !agent.base_commit.is_empty() && !agent.looking && agent.worktree.is_dir();
         if had_worktree {
-            let repo = self.project(&agent.project_id)?.path;
-            let (worktree, agent_id) = (agent.worktree.clone(), agent.id.clone());
-            // What isn't committed is kept as a snapshot, from before teardown touches anything.
-            work = tokio::task::spawn_blocking(move || if git::has_uncommitted_changes(&worktree) { git::checkpoint(&worktree, &agent_id).map(Some) } else { Ok(None) })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|error| self.unarchive_after(id, &error))?;
-            warning = self.run_teardown_scripts(id).await;
-            let worktree = agent.worktree.clone();
-            tokio::task::spawn_blocking(move || git::remove_worktree_folder(&repo, &worktree))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|error| self.unarchive_after(id, &error))?;
+            (work, warning) = self.remove_worktree(&agent).await.map_err(|error| self.unarchive_after(id, &error))?;
         } else if agent.looking {
             // The empty folder it read the project from; restoring makes it again.
             let _ = std::fs::remove_dir(&agent.worktree);
@@ -149,6 +174,21 @@ impl AgentManager {
         self.emit_entry(id, index);
         self.emit_archived(id);
         Ok(warning)
+    }
+
+    /// Snapshot what `agent` hasn't committed, run its teardown and remove its worktree folder.
+    /// Returns the snapshot, and a sentence to show when a teardown script failed.
+    async fn remove_worktree(&self, agent: &super::Agent) -> Result<(Option<String>, Option<String>), String> {
+        let repo = self.project(&agent.project_id)?.path;
+        let (worktree, agent_id) = (agent.worktree.clone(), agent.id.clone());
+        // What isn't committed is kept as a snapshot, from before teardown touches anything.
+        let work = tokio::task::spawn_blocking(move || if git::has_uncommitted_changes(&worktree) { git::checkpoint(&worktree, &agent_id).map(Some) } else { Ok(None) })
+            .await
+            .map_err(|e| e.to_string())??;
+        let warning = self.run_teardown_scripts(&agent.id).await;
+        let worktree = agent.worktree.clone();
+        tokio::task::spawn_blocking(move || git::remove_worktree_folder(&repo, &worktree)).await.map_err(|e| e.to_string())??;
+        Ok((work, warning))
     }
 
     /// Tell the screen the agent left the task list for the archive.
