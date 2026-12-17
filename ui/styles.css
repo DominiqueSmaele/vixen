@@ -2963,18 +2963,23 @@ svg.provider-icon.plain {
     display: none;
 }
 
-.attachment {
+.composer-image {
     position: relative;
-    width: 56px;
     height: 56px;
 }
 
-.attachment img {
-    width: 100%;
+/* At the image's own shape, so a wide screenshot isn't cropped to a sliver. */
+.composer-image img {
+    display: block;
+    width: auto;
+    min-width: 40px;
+    max-width: 120px;
     height: 100%;
     border: 1px solid var(--border);
     border-radius: 8px;
+    background: var(--surface-2);
     object-fit: cover;
+    object-position: top left;
 }
 
 .attachment-remove {
@@ -2999,7 +3004,7 @@ svg.provider-icon.plain {
     height: 10px;
 }
 
-.attachment:hover .attachment-remove,
+.composer-image:hover .attachment-remove,
 .attachment-remove:focus-visible {
     opacity: 1;
 }

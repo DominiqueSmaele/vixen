@@ -615,6 +615,22 @@ test('a task waiting on a permission question says so and takes the answer', asy
     await page.waitFor(`document.querySelector('.task-card[data-agent="asking"]')?.innerText.includes('Working')`, 'the card to say it works again');
 });
 
+test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
+    const page = await open();
+    await page.eval(`(async () => {
+        const canvas = Object.assign(document.createElement('canvas'), { width: 1600, height: 800 });
+        canvas.getContext('2d').fillRect(0, 0, 1600, 800);
+        const blob = await new Promise((done) => canvas.toBlob(done, 'image/png'));
+        const data = new DataTransfer();
+        data.items.add(new File([blob], 'screenshot.png', { type: 'image/png' }));
+        document.querySelector('#new-agent-composer textarea').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true }));
+    })()`);
+    await page.waitFor(`document.querySelector('.composer-image img')?.complete && document.querySelector('.composer-image img').naturalWidth > 0`, 'the thumbnail');
+    const image = await page.box('.composer-image img');
+    expect(image.width / image.height, 'wide, as the screenshot is').toBeGreaterThan(1.8);
+    expect(await page.eval(`getComputedStyle(document.querySelector('.composer-image')).padding`), 'no mail attachment frame').toBe('0px');
+});
+
 test('a lead and each of its workers show their own mode on the bar', async () => {
     const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', branch: 'vixen/build-the-loyalty-programme', base_commit: 'abc123' });
     const worker = (id: string, title: string, permission_mode: string | null) =>

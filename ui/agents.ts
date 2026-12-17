@@ -1688,7 +1688,7 @@ function attachmentsHtml(key: string | undefined): string {
     return `<div class="composer-attachments" ${images.length ? '' : 'hidden'}>${images
         .map(
             (image, index) =>
-                `<span class="attachment"><img src="${escapeHtml(image.url)}" alt="Attached image"><button type="button" class="attachment-remove" data-remove-attachment="${index}" title="Remove this image">${agentIcons.cross}</button></span>`,
+                `<span class="composer-image"><img src="${escapeHtml(image.url)}" alt="Attached image"><button type="button" class="attachment-remove" data-remove-attachment="${index}" title="Remove this image">${agentIcons.cross}</button></span>`,
         )
         .join('')}</div>`;
 }
