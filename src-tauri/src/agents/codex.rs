@@ -3,7 +3,7 @@
 //! `codex app-server generate-json-schema` prints its schema): an `initialize` handshake, a
 //! thread per agent (`thread/start`, or `thread/resume` by the thread id saved as the agent's
 //! session), a turn per message (`turn/start`, `turn/interrupt`), and `item/*` notifications
-//! for the text, commands, file changes and MCP calls of each turn. Codex asks before it runs
+//! for the text, reasoning, commands, file changes and MCP calls of each turn. Codex asks before it runs
 //! something with a request of its own, which becomes Vixen's permission card.
 //!
 //! Vixen's permission modes reach Codex like this. Codex's approval policy is always
@@ -317,6 +317,12 @@ impl Codex {
             "item/agentMessage/delta" => {
                 Reply::events(params["delta"].as_str().filter(|delta| !delta.is_empty()).map(|delta| vec![Event::TextDelta(delta.to_string())]).unwrap_or_default())
             }
+            // The model's reasoning, as the summary Codex shows of it (or the raw text, for
+            // models that give it); the whole of it comes as a `reasoning` item.
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                Reply::events(params["delta"].as_str().filter(|delta| !delta.is_empty()).map(|delta| vec![Event::ThinkingDelta(delta.to_string())]).unwrap_or_default())
+            }
+            "item/reasoning/summaryPartAdded" if params["summaryIndex"].as_u64().unwrap_or(0) > 0 => Reply::events(vec![Event::ThinkingDelta("\n\n".into())]),
             "item/completed" => Reply::events(self.item_completed(&params["item"])),
             "thread/tokenUsage/updated" => {
                 self.count(&params["tokenUsage"]);
@@ -332,12 +338,19 @@ impl Codex {
     }
 
     fn item_started(&mut self, item: &Value) -> Vec<Event> {
+        if item["type"] == "reasoning" {
+            // A thought begins, though its text may stay hidden.
+            return vec![Event::ThinkingDelta(String::new())];
+        }
         let (Some(id), Some((name, input))) = (item["id"].as_str(), tool_call(item)) else { return Vec::new() };
         self.calls.insert(id.to_string(), (name.clone(), input.clone()));
         vec![Event::ToolUse { id: id.to_string(), name, input }]
     }
 
     fn item_completed(&mut self, item: &Value) -> Vec<Event> {
+        if item["type"] == "reasoning" {
+            return vec![Event::Thinking(reasoning(item))];
+        }
         if item["type"] == "agentMessage" {
             let text = item["text"].as_str().unwrap_or_default();
             if text.trim().is_empty() {
@@ -434,6 +447,16 @@ fn mcp_config(mcp: &McpAccess) -> Value {
         config.insert(format!("{server}.tools.{tool}.approval_mode"), json!("approve"));
     }
     Value::Object(config)
+}
+
+/// A reasoning item's text: its summary, or its raw text when there is no summary. Empty
+/// when the model kept its reasoning hidden.
+fn reasoning(item: &Value) -> String {
+    let parts = |key: &str| -> Vec<String> {
+        item[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim).filter(|part| !part.is_empty()).map(str::to_string).collect()
+    };
+    let summary = parts("summary");
+    if summary.is_empty() { parts("content") } else { summary }.join("\n\n")
 }
 
 /// A message as Codex's turn input: its text, then its images from where Vixen saved them.
@@ -745,6 +768,33 @@ mod tests {
         let ended = codex.read(&line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","items":[],"status":"failed","error":{"message":"401 Unauthorized","codexErrorInfo":"unauthorized"},"durationMs":5}}}"#));
         assert_eq!(ended.events.len(), 1, "not told twice: {:?}", ended.events);
         assert!(codex.read(&line(r#"{"method":"error","params":{"error":{"message":"Reconnecting"},"willRetry":true}}"#)).events.is_empty());
+    }
+
+    #[test]
+    fn reasoning_streams_as_thinking_and_ends_as_the_whole_thought() {
+        let mut codex = ready(setup());
+        codex.input(Input::User("Go".to_string().into()));
+        let lines = [
+            r#"{"method":"item/started","params":{"item":{"type":"reasoning","id":"rs_1","summary":[],"content":[]},"threadId":"t1","turnId":"u1","startedAtMs":1}}"#,
+            r#"{"method":"item/reasoning/summaryPartAdded","params":{"threadId":"t1","turnId":"u1","itemId":"rs_1","summaryIndex":0}}"#,
+            r#"{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"t1","turnId":"u1","itemId":"rs_1","delta":"**Reading** the tests","summaryIndex":0}}"#,
+            r#"{"method":"item/reasoning/summaryPartAdded","params":{"threadId":"t1","turnId":"u1","itemId":"rs_1","summaryIndex":1}}"#,
+            r#"{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"t1","turnId":"u1","itemId":"rs_1","delta":"Then fixing","summaryIndex":1}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"reasoning","id":"rs_1","summary":["**Reading** the tests","Then fixing"],"content":[]},"threadId":"t1","turnId":"u1","completedAtMs":2}}"#,
+        ];
+        let events: Vec<Event> = lines.iter().flat_map(|text| codex.read(&line(text)).events).collect();
+        assert_eq!(
+            events,
+            [
+                Event::ThinkingDelta(String::new()),
+                Event::ThinkingDelta("**Reading** the tests".into()),
+                Event::ThinkingDelta("\n\n".into()),
+                Event::ThinkingDelta("Then fixing".into()),
+                Event::Thinking("**Reading** the tests\n\nThen fixing".into()),
+            ]
+        );
+        let hidden = r#"{"method":"item/completed","params":{"item":{"type":"reasoning","id":"rs_2","summary":[],"content":[]},"threadId":"t1","turnId":"u1"}}"#;
+        assert_eq!(codex.read(&line(hidden)).events, [Event::Thinking(String::new())], "a hidden thought still shows how long it took");
     }
 
     #[test]

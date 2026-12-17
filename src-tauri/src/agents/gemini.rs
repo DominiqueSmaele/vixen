@@ -2,7 +2,7 @@
 //! Protocol (agentclientprotocol.com): JSON-RPC over stdio with an `initialize` handshake, a
 //! session per agent (`session/new`, or `session/load` by the session id saved as the
 //! agent's), a `session/prompt` per message, `session/cancel` to stop, and `session/update`
-//! notifications for the text and tool calls of each prompt. Gemini asks before it runs
+//! notifications for the text, thoughts and tool calls of each prompt. Gemini asks before it runs
 //! something with `session/request_permission`, which becomes Vixen's permission card.
 //!
 //! Vixen's permission modes reach Gemini like this. Gemini stays in its `default` approval
@@ -88,6 +88,8 @@ pub(super) struct Gemini {
     calls: HashMap<String, (String, Value)>,
     /// The reply being written, shown piece by piece until a tool call or the end.
     text: String,
+    /// The thought being written, until something else comes; None when Gemini isn't thinking.
+    thought: Option<String>,
     /// The prompt's last reply, its summary.
     last_text: String,
 }
@@ -106,6 +108,7 @@ impl Gemini {
             approvals: HashMap::new(),
             calls: HashMap::new(),
             text: String::new(),
+            thought: None,
             last_text: String::new(),
         }
     }
@@ -165,14 +168,21 @@ impl Gemini {
         vec![Event::Notice { text, is_error: true }, Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: Tokens::default(), duration_ms: 0, summary: String::new() }]
     }
 
-    /// The reply written so far, as a whole, once it's done.
+    /// The thought written so far, as a whole, once something else comes.
+    fn finish_thought(&mut self) -> Vec<Event> {
+        self.thought.take().map(|thought| vec![Event::Thinking(thought.trim().to_string())]).unwrap_or_default()
+    }
+
+    /// What was being written, thought or reply, as a whole, once it's done.
     fn finish_text(&mut self) -> Vec<Event> {
+        let mut events = self.finish_thought();
         let text = std::mem::take(&mut self.text);
         if text.trim().is_empty() {
-            return Vec::new();
+            return events;
         }
         self.last_text.clone_from(&text);
-        vec![Event::Text(text)]
+        events.push(Event::Text(text));
+        events
     }
 
     fn answer(&mut self, id: &Value, message: &Value) -> Reply {
@@ -275,10 +285,22 @@ impl Gemini {
 
     fn updated(&mut self, update: &Value) -> Vec<Event> {
         match update["sessionUpdate"].as_str() {
+            Some("agent_thought_chunk") => match update["content"]["text"].as_str().filter(|text| !text.is_empty()) {
+                Some(text) => {
+                    // A new thought ends the reply written before it.
+                    let mut events = if self.thought.is_none() { self.finish_text() } else { Vec::new() };
+                    self.thought.get_or_insert_default().push_str(text);
+                    events.push(Event::ThinkingDelta(text.to_string()));
+                    events
+                }
+                None => Vec::new(),
+            },
             Some("agent_message_chunk") => match update["content"]["text"].as_str().filter(|text| !text.is_empty()) {
                 Some(text) => {
+                    let mut events = self.finish_thought();
                     self.text.push_str(text);
-                    vec![Event::TextDelta(text.to_string())]
+                    events.push(Event::TextDelta(text.to_string()));
+                    events
                 }
                 None => Vec::new(),
             },
@@ -672,6 +694,32 @@ mod tests {
         assert_eq!(tool_of_id("mcp_vixen_mail-list-1765400000000-12"), Some("mcp_vixen_mail-list"));
         assert_eq!(tool_of_id("call_abc123"), None);
         assert_eq!(tool_call(&json!({ "toolCallId": "call_abc", "title": "src/a.rs", "kind": "read", "locations": [{ "path": "/w/src/a.rs" }] })).0, "Read");
+    }
+
+    #[test]
+    fn thoughts_stream_as_thinking_and_end_when_the_reply_or_a_tool_call_begins() {
+        let mut gemini = ready(setup());
+        gemini.input(Input::User("Go".to_string().into()));
+        let thought = |text: &str| json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "s1", "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": text } } } });
+        let mut events: Vec<Event> = [thought("**Planning** the fix\n"), thought("I'll run the tests.")].iter().flat_map(|message| gemini.read(message).events).collect();
+        events.extend(gemini.read(&line(SHELL)).events);
+        assert_eq!(
+            events[..3],
+            [
+                Event::ThinkingDelta("**Planning** the fix\n".into()),
+                Event::ThinkingDelta("I'll run the tests.".into()),
+                Event::Thinking("**Planning** the fix\nI'll run the tests.".into()),
+            ]
+        );
+        assert!(matches!(events[3], Event::ToolUse { .. }));
+
+        let mut events: Vec<Event> = gemini.read(&thought("Done.")).events;
+        events.extend(gemini.read(&line(CHUNK)).events);
+        assert_eq!(events, [Event::ThinkingDelta("Done.".into()), Event::Thinking("Done.".into()), Event::TextDelta("Running the tests.".into())]);
+        let ended = gemini.read(&thought("Last."));
+        assert_eq!(ended.events, [Event::Text("Running the tests.".into()), Event::ThinkingDelta("Last.".into())], "the reply before it is done");
+        let events = gemini.read(&line(PROMPT_DONE)).events;
+        assert_eq!(events[1], Event::Thinking("Last.".into()), "a thought at the end finishes with the prompt: {events:?}");
     }
 
     #[test]

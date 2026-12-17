@@ -49,6 +49,11 @@ while IFS= read -r line; do
           command started "touch x" inProgress "" null
           printf '%s\n' '{"id":0,"method":"item/commandExecution/requestApproval","params":{"kind":"command","threadId":"thread-1","turnId":"'$turn'","itemId":"cmd-'$turns'","command":"touch x","cwd":"'"$PWD"'"}}' ;;
         *please-hang*) ;;
+        *please-think*)
+          printf '%s\n' '{"method":"item/started","params":{"item":{"type":"reasoning","id":"rs-'$turns'","summary":[],"content":[]},"threadId":"thread-1","turnId":"'$turn'"}}'
+          printf '%s\n' '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"rs-'$turns'","delta":"Weighing it up","summaryIndex":0}}'
+          printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"reasoning","id":"rs-'$turns'","summary":["Weighing it up."],"content":[]},"threadId":"thread-1","turnId":"'$turn'"}}'
+          finish "Thought it through." ;;
         *please-plan*)
           printf '%s\n' '{"method":"item/started","params":{"item":{"type":"fileChange","id":"patch-'$turns'","changes":[{"path":"'"$PWD"'/x","kind":{"type":"add"},"diff":"+x"}],"status":"inProgress"},"threadId":"thread-1","turnId":"'$turn'"}}'
           printf '%s\n' '{"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"patch-'$turns'"}}' ;;
@@ -389,6 +394,10 @@ while IFS= read -r line; do
           update '{"sessionUpdate":"tool_call","toolCallId":"'$call'-'$prompts'","status":"pending","title":"touch x","content":[],"locations":[],"kind":"execute"}'
           say '{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"session-1","options":[{"optionId":"proceed_once","name":"Allow","kind":"allow_once"},{"optionId":"cancel","name":"Reject","kind":"reject_once"}],"toolCall":{"toolCallId":"'$call'-'$prompts'","status":"pending","title":"touch x","content":[],"locations":[],"kind":"execute"}}}' ;;
         *please-hang*) ;;
+        *please-think*)
+          update '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Weighing it up"}}'
+          update '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"."}}'
+          finish "Thought it through." ;;
         *please-plan*)
           edit='{"toolCallId":"replace-1765400000000-'$prompts'","status":"pending","title":"x","content":[{"type":"diff","path":"'"$PWD"'/x","oldText":null,"newText":"x"}],"locations":[{"path":"'"$PWD"'/x"}],"kind":"edit"}'
           update '{"sessionUpdate":"tool_call",'"${edit#\{}"
@@ -732,4 +741,27 @@ async fn stopping_an_agent_that_waits_on_its_plan_ends_the_hubs_call() {
     fixture.manager.stop(&id).unwrap();
     fixture.wait_until(|| log_of(&fixture, "gemini").contains("hub said")).await;
     assert!(log_of(&fixture, "gemini").contains("stopped the agent"), "{}", log_of(&fixture, "gemini"));
+}
+
+/// An agent in `program` that thinks before it answers: its thought shows as it comes, then
+/// as a finished thought with its time, before the reply.
+async fn thinks_in(program: &str, choice: ModelChoice) {
+    let fixture = Fixture::new(&format!("{program}-think"));
+    install(&fixture, program, if program == "codex" { FAKE_CODEX } else { FAKE_GEMINI });
+    let id = fixture.manager.create_with(&fixture.project.id, "please-think about it", Some(choice), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(kinds(&transcript), ["user", "notice", "thinking", "assistant", "turn_ended"], "{transcript:?}");
+    assert!(matches!(&transcript[2], Entry::Thinking { text, live: false, .. } if text == "Weighing it up."), "{:?}", transcript[2]);
+    assert!(matches!(&transcript[3], Entry::Assistant { text, .. } if text == "Thought it through."));
+}
+
+#[tokio::test]
+async fn a_codex_agents_reasoning_shows_as_its_thinking() {
+    thinks_in("codex", codex("")).await;
+}
+
+#[tokio::test]
+async fn a_gemini_agents_thoughts_show_as_its_thinking() {
+    thinks_in("gemini", gemini("")).await;
 }
