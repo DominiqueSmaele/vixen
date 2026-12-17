@@ -216,7 +216,7 @@ impl Default for Preferences {
             provider: providers::CLAUDE_CODE.into(),
             model: String::new(),
             permission_mode: "auto".into(),
-            claude_code_tools: "own".into(),
+            claude_code_tools: "vixen".into(),
             sandbox: true,
             worktree_when_needed: true,
             effort: String::new(),
@@ -343,7 +343,7 @@ mod tests {
         let preferences = Config::load(&path).preferences;
         assert_eq!(preferences.model, "opus");
         assert_eq!(preferences.permission_mode, "auto");
-        assert_eq!(preferences.claude_code_tools, "own");
+        assert_eq!(preferences.claude_code_tools, "vixen", "and Claude Code on Vixen’s tools");
         assert!(preferences.sandbox, "older settings get the sandbox");
         assert!(preferences.worktree_when_needed, "and worktrees only when needed");
         assert_eq!(preferences.agent_budget, "", "and no spending limit");

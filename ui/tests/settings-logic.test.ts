@@ -56,10 +56,10 @@ test('the option lists match what the backend accepts', () => {
     expect(logic.claudeCodeTools.map((o) => o.value)).toStrictEqual(['own', 'vixen']);
 });
 
-test('each choice of Claude Code tools explains itself, and older settings read as its own', () => {
+test('each choice of Claude Code tools explains itself, and settings without one read as Vixen’s', () => {
     expect(logic.claudeCodeToolsHelp('vixen')).toMatch(/Vixen’s tools/);
     expect(logic.claudeCodeToolsHelp('own')).toMatch(/own tools/);
-    expect(logic.claudeCodeToolsHelp(undefined)).toBe(logic.claudeCodeToolsHelp('own'));
+    expect(logic.claudeCodeToolsHelp(undefined)).toBe(logic.claudeCodeToolsHelp('vixen'));
 });
 
 test('an unknown settings section falls back to the first one', () => {

@@ -167,7 +167,7 @@ const preferences: Preferences = {
     provider: 'claude_code',
     model: '',
     permission_mode: 'auto',
-    claude_code_tools: 'own',
+    claude_code_tools: 'vixen',
     sandbox: true,
     worktree_when_needed: true,
     effort: '',

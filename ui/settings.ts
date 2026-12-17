@@ -238,7 +238,7 @@ function agentsSectionHtml(view: SettingsView): string {
                 rowHtml(
                     'Claude Code’s tools',
                     escapeHtml(Settings.claudeCodeToolsHelp(preferences.claude_code_tools)),
-                    segmentedHtml('claude_code_tools', preferences.claude_code_tools ?? 'own', Settings.claudeCodeTools),
+                    segmentedHtml('claude_code_tools', preferences.claude_code_tools ?? 'vixen', Settings.claudeCodeTools),
                 ) +
                 rowHtml('Sandbox commands', 'Commands can only write inside the agent’s worktree.', toggleHtml('sandbox', preferences.sandbox ?? true)) +
                 rowHtml(

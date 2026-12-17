@@ -57,7 +57,7 @@ const claudeCodeTools = [
 
 /** The help line under the Claude Code tools choice. */
 function claudeCodeToolsHelp(value: string | null | undefined): string {
-    return claudeCodeTools.find((option) => option.value === value)?.help ?? claudeCodeTools[0].help;
+    return claudeCodeTools.find((option) => option.value === value)?.help ?? claudeCodeTools[1].help;
 }
 
 const efforts = [
