@@ -107,9 +107,13 @@ export class Chrome {
         return page;
     }
 
-    close(): void {
-        this.process.kill();
-        // Chrome may still be writing its profile as it quits.
+    /** Quit Chrome, and once it has stopped writing to its profile, delete it. */
+    async close(): Promise<void> {
+        if (this.process.exitCode === null && this.process.signalCode === null) {
+            const exited = new Promise((done) => this.process.once('exit', done));
+            this.process.kill();
+            await exited;
+        }
         rmSync(this.profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
 }

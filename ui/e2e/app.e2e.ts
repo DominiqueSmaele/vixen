@@ -18,7 +18,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-    chrome?.close();
+    await chrome?.close();
     await server?.close();
 });
 
