@@ -594,6 +594,12 @@ impl AgentManager {
         self.launch.get().map(|launch| launch.claude.clone())
     }
 
+    /// How Claude Code starts, once the login shell has been read.
+    pub async fn launch_ready(&self) -> Result<Launch, String> {
+        let slot = self.launch.clone();
+        tokio::task::spawn_blocking(move || slot.wait().clone()).await.map_err(|_| "Your login shell couldn't be read. Restart Vixen and try again.".to_string())
+    }
+
     /// The PATH agents and their commands get, once the login shell has been read.
     pub fn agent_path(&self) -> Option<String> {
         self.launch.get().and_then(|launch| launch.env.iter().find(|(key, _)| key == "PATH").map(|(_, path)| path.clone()))

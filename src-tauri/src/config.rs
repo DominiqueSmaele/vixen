@@ -32,6 +32,9 @@ pub struct Config {
     /// The server caught mail is sent on through, when the user asks.
     #[serde(default)]
     pub relay: crate::mail_relay::Relay,
+    /// The setup page's Start was pressed, so it doesn't open on its own again.
+    #[serde(default)]
+    pub setup_done: bool,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -86,6 +89,7 @@ impl Config {
             providers: vec![Provider::claude_code()],
             templates: Vec::new(),
             relay: crate::mail_relay::Relay::default(),
+            setup_done: false,
             path: PathBuf::new(),
         });
         config.path = path.to_path_buf();
@@ -314,6 +318,7 @@ mod tests {
         assert_eq!(config.preferences, Preferences::default());
         assert!(!config.relay.is_set_up(), "no outgoing server until one is set up");
         assert!(config.service_versions.is_empty(), "only the usual versions until others are added");
+        assert!(!config.setup_done, "the setup page hasn't been finished");
     }
 
     #[test]

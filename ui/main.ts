@@ -5,11 +5,13 @@ import { initAgents } from './agents.ts';
 import { initDatabases } from './databases.ts';
 import { installContextMenu } from './context-menu.ts';
 import { initSettings } from './settings.ts';
+import { initSetup } from './setup.ts';
 import { initTerminals } from './terminal.ts';
 
 installContextMenu();
 void init();
 void initAgents();
 void initSettings();
+void initSetup();
 void initTerminals();
 initDatabases();

@@ -6,6 +6,7 @@ import type { AgentView } from '../rust/AgentView.ts';
 import type { Branches } from '../rust/Branches.ts';
 import type { Entry } from '../rust/Entry.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
+import type { FoundProject } from '../rust/FoundProject.ts';
 import type { Kind } from '../rust/Kind.ts';
 import type { MailDetail } from '../rust/MailDetail.ts';
 import type { MailSummary } from '../rust/MailSummary.ts';
@@ -14,8 +15,9 @@ import type { Project } from '../rust/Project.ts';
 import type { Provider } from '../rust/Provider.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
+import type { SetupView } from '../rust/SetupView.ts';
 import type { Usage } from '../rust/Usage.ts';
-import { agent, fileDiff, project } from '../tests/fixtures.ts';
+import { agent, fileDiff, project, provider } from '../tests/fixtures.ts';
 
 type Handler = (event: { payload: unknown }) => void;
 type Call = { command: string; args: Record<string, unknown> };
@@ -31,6 +33,12 @@ export type Scenario = {
     /** The providers set up in Settings, and what Vixen knows of their kinds. */
     providers?: Provider[];
     kinds?: Kind[];
+    /** A new Vixen: the setup page opens on its own. */
+    needsSetup?: boolean;
+    /** What the setup page finds on this pretend Mac. */
+    setup?: Partial<SetupView>;
+    /** The projects Claude Code has worked in. */
+    found?: FoundProject[];
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -182,7 +190,7 @@ function settingsView(): SettingsView {
         editors: ['Visual Studio Code'],
         terminals: ['Terminal'],
         sounds: [{ value: 'Glass', label: 'Glass', group: 'macOS' }],
-        providers: scenario.providers ?? [],
+        providers: state.providers,
         provider_kinds: scenario.kinds ?? [],
         search_services: [],
         claude_path: '/usr/local/bin/claude',
@@ -207,9 +215,26 @@ const state = {
             ? { session: { utilization: 0.12, resets_at: now + 2580, status: 'allowed' }, weekly: { utilization: 0.4, resets_at: now + 4 * 86400, status: 'allowed' } }
             : scenario.usage,
     preferences: { ...preferences, ...scenario.preferences },
+    projects: [shop, ...(scenario.projects ?? [])],
+    providers: scenario.providers ?? [],
     /** What each agent's pretend shell has been typed since its last Enter. */
     lines: {} as Record<string, string>,
 };
+
+function setupView(): SetupView {
+    return {
+        claude: { installed: true, path: '/Users/me/.local/bin/claude', version: '2.1.351', signed_in: true, plan: 'Claude Team plan' },
+        keys: [],
+        tools: [
+            { id: 'git', found: true, detail: '2.39.5' },
+            { id: 'brew', found: true, detail: '7.0.2' },
+            { id: 'gh', found: true, detail: '2.80.0' },
+        ],
+        browser: { version: null, downloading: null, error: null },
+        mail: { port: 2525, running: true, error: null },
+        ...scenario.setup,
+    };
+}
 
 const calls: Call[] = [];
 const unhandled: string[] = [];
@@ -235,6 +260,8 @@ function typeInShell(id: string, data: string): void {
 /** Commands that change something and send nothing back. */
 const quiet = new Set([
     'answer_permission',
+    'finish_setup',
+    'sign_in_to_claude',
     'mark_agent_seen',
     'resize_terminal',
     'close_terminal',
@@ -253,7 +280,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
     const id = typeof args.id === 'string' ? args.id : '';
     switch (command) {
         case 'list_projects':
-            return [shop, ...(scenario.projects ?? [])];
+            return state.projects;
         case 'list_agents':
             return state.agents;
         case 'list_templates':
@@ -300,6 +327,26 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return [];
         case 'check_mail_links':
             return [];
+        case 'needs_setup':
+            return scenario.needsSetup ?? false;
+        case 'setup_status':
+            return setupView();
+        case 'find_projects':
+            return (scenario.found ?? []).filter((found) => !state.projects.some((known) => known.path === found.path));
+        case 'add_project': {
+            const path = String(args.path);
+            const added = project({ id: `p-${state.projects.length}`, name: path.split('/').at(-1) ?? path, path });
+            state.projects = [...state.projects, added];
+            return added;
+        }
+        case 'add_provider_from_shell': {
+            const kind = String(args.kind);
+            const name = (scenario.kinds ?? []).find((candidate) => candidate.id === kind)?.name ?? kind;
+            state.providers = [...state.providers, provider({ id: `from-shell-${kind}`, kind, name, key_hint: 'w0rd' })];
+            return { providers: state.providers, preferences: state.preferences };
+        }
+        case 'refresh_provider_models':
+            return { providers: state.providers, preferences: state.preferences };
         default:
             if (quiet.has(command)) return null;
             unhandled.push(command);

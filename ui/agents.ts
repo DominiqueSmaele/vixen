@@ -1461,6 +1461,13 @@ function markSeenIfLooking(): void {
     }
 }
 
+/** A project added somewhere else, such as the setup page: list it. */
+function takeProject(project: Project): void {
+    agentState.projects = Agents.upsertById(agentState.projects, project);
+    renderTaskList();
+    renderAgentMain();
+}
+
 async function addProject(): Promise<void> {
     const path = await call<string | null>('choose_project_folder');
     if (!path) return;
@@ -2308,4 +2315,4 @@ ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
         : [];
 });
 
-export { agentState, initAgents };
+export { agentState, initAgents, takeProject };

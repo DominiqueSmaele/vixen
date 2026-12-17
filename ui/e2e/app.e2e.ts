@@ -521,3 +521,83 @@ test('a lead and each of its workers show their own mode on the bar', async () =
     await page.click('.task-card[data-agent="lead"]');
     await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the lead keeps its mode');
 });
+
+test('a new Vixen opens on setup, finds the projects Claude Code worked in and adds the ticked ones', async () => {
+    const found = (name: string, daysAgo: number, remote = '') => ({
+        path: `/Users/me/code/${name}`,
+        name,
+        remote,
+        last_used: new Date(Date.now() - daysAgo * 86400000).toISOString(),
+    });
+    const page = await open({
+        needsSetup: true,
+        found: [found('blog', 1, 'github.com/me/blog'), found('api', 2), found('docs', 3), found('cli', 4), found('site', 5), found('old', 40), found('older', 60)],
+    });
+    await page.waitFor(`document.querySelector('.setup-head')`, 'the setup page');
+    expect(await page.text('.setup-head h1')).toBe('You’re set. 1 agent ready.');
+    expect(await page.text('[data-setup-row="claude_code"]')).toContain('Claude Team plan · 2.1.351');
+    const covered = `(() => { const pane = document.querySelector('#task-pane').getBoundingClientRect(); return document.elementFromPoint(pane.x + pane.width / 2, pane.y + pane.height / 2).closest('#setup') !== null; })()`;
+    expect(await page.eval<boolean>(covered), 'the setup page covers the sidebar').toBe(true);
+
+    await page.click('[data-setup-action="find-projects"]');
+    await page.waitFor(`document.querySelectorAll('.setup-found').length === 7`, 'the found projects');
+    expect(await page.text('.setup-found:first-child')).toContain('github.com/me/blog');
+    expect(await page.text('.setup-found:nth-child(2)')).toContain('~/code/api');
+    expect(await page.text('[data-setup-action="add-found"]'), 'the five most recent are ticked').toBe('Add 5 projects');
+    await page.click('[data-found="/Users/me/code/site"]');
+    await page.click('[data-found="/Users/me/code/old"]');
+    await page.click('[data-setup-action="add-found"]');
+    await page.waitFor(`document.querySelectorAll('.setup-found').length === 2`, 'the added projects to leave the list');
+    expect((await page.calls('add_project')).map((args) => args.path)).toEqual([
+        '/Users/me/code/blog',
+        '/Users/me/code/api',
+        '/Users/me/code/docs',
+        '/Users/me/code/cli',
+        '/Users/me/code/old',
+    ]);
+    expect(await page.text('.setup-rows')).not.toContain('Add 5');
+
+    await page.click('[data-setup-action="start"]');
+    await page.waitFor(`document.querySelector('#setup').hidden`, 'the setup page to close');
+    expect(await page.calls('finish_setup')).toHaveLength(1);
+    expect(await page.eval<boolean>(covered)).toBe(false);
+});
+
+test('a key in the login shell sets up its provider in one click, and Claude Code signed out says how to sign in', async () => {
+    const page = await open({
+        needsSetup: true,
+        kinds: [
+            kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true }),
+            kind({ id: 'openai', name: 'OpenAI', auth: 'bearer', api: 'open_ai' }),
+        ],
+        providers: [provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '' })],
+        setup: {
+            claude: { installed: true, path: '/Users/me/.local/bin/claude', version: '2.1.351', signed_in: false, plan: '' },
+            keys: [{ kind: 'openai', variable: 'OPENAI_API_KEY' }],
+        },
+    });
+    await page.waitFor(`document.querySelector('.setup-head')`, 'the setup page');
+    expect(await page.text('.setup-head h1')).toBe('Almost there. Sign in to Claude Code, or set up a provider.');
+    expect(await page.text('[data-setup-row="claude_code"]')).toContain('Not signed in');
+    await page.click('[data-setup-row="claude_code"] [data-setup-action="sign-in"]');
+    await page.waitFor(`window.vixenFake.callsOf('sign_in_to_claude').length === 1`, 'Terminal to open for signing in');
+
+    expect(await page.text('[data-setup-row="openai"]')).toContain('Key found in OPENAI_API_KEY');
+    await page.click('[data-setup-row="openai"] [data-setup-action="use-key"]');
+    await page.waitFor(`document.querySelector('.setup-head h1').innerText === 'You’re set. 1 agent ready.'`, 'the provider to count');
+    expect(await page.calls('add_provider_from_shell')).toEqual([{ kind: 'openai' }]);
+    expect(await page.text('[data-setup-row="from-shell-openai"]')).toContain('API key …w0rd');
+    expect(await page.visible('[data-setup-action="use-key"]'), 'the key is used').toBe(false);
+});
+
+test('Settings opens setup again, and Escape closes it without finishing', async () => {
+    const page = await open();
+    expect(await page.visible('#setup'), 'not on a Vixen that has projects').toBe(false);
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-open-setup]');
+    await page.waitFor(`document.querySelector('.setup-head')`, 'the setup page');
+    expect(await page.text('[data-setup-row="browser"]')).toContain('Download');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#setup').hidden`, 'the setup page to close');
+    expect(await page.calls('finish_setup')).toHaveLength(0);
+});

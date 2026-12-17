@@ -198,6 +198,8 @@ export class Page {
     /** Click the middle of what `selector` matches with the mouse, so whatever is on top there gets it. */
     async click(selector: string): Promise<void> {
         await this.waitFor(`document.querySelector(${JSON.stringify(selector)})`, selector);
+        // As a person would scroll to it first.
+        await this.eval(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({ block: 'nearest' })`);
         const box = await this.box(selector);
         const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
         await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });

@@ -13,6 +13,7 @@ mod pty;
 mod secrets;
 mod services;
 mod settings;
+mod setup;
 mod smtp;
 
 use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
@@ -919,6 +920,67 @@ fn reveal_folder(state: State<AppState>, manager: State<Arc<AgentManager>>, whic
 
 // ---- Shared -----------------------------------------------------------------
 
+/// What the setup page shows: Claude Code, API keys in the login shell, and Vixen's tools.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct SetupView {
+    claude: setup::ClaudeCodeStatus,
+    keys: Vec<setup::FoundKey>,
+    tools: Vec<setup::Tool>,
+    browser: browser::BrowserStatus,
+    mail: MailServerStatus,
+}
+
+#[tauri::command]
+async fn setup_status(manager: State<'_, Arc<AgentManager>>, browser: State<'_, Arc<browser::Browser>>, server: State<'_, MailServer>) -> Result<SetupView, String> {
+    let launch = manager.launch_ready().await?;
+    let (claude, tools) = tokio::join!(setup::claude_code(&launch), setup::tools(&launch.env));
+    Ok(SetupView { claude, keys: setup::keys_in(&launch.env), tools, browser: browser.status(), mail: server.status.lock().unwrap().clone() })
+}
+
+/// The git projects Claude Code has worked in that aren't added yet, most recent first.
+#[tauri::command]
+async fn find_projects(app: AppHandle, manager: State<'_, Arc<AgentManager>>) -> Result<Vec<setup::FoundProject>, String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    let launch = manager.launch_ready().await?;
+    // A home folder kept in git (dotfiles) isn't a project.
+    let known: Vec<PathBuf> = manager.projects().into_iter().map(|project| project.path).chain([home.clone()]).collect();
+    let dir = setup::claude_projects_dir(&launch.env, &home);
+    tokio::task::spawn_blocking(move || setup::find_projects(&dir, &known)).await.map_err(|e| format!("Couldn't look for projects: {e}"))
+}
+
+/// Add a provider with the API key the login shell has for it.
+#[tauri::command]
+async fn add_provider_from_shell(app: AppHandle, manager: State<'_, Arc<AgentManager>>, kind: String) -> Result<ProvidersView, String> {
+    let launch = manager.launch_ready().await?;
+    let key = setup::key_for(&launch.env, &kind).ok_or("Your login shell has no key for that provider any more. Add one on the Settings page.")?;
+    let view = add_provider(app.clone(), kind)?;
+    let id = view.providers.last().map(|provider| provider.id.clone()).ok_or("The provider couldn't be added. Try again.")?;
+    set_provider_key(app, id, key)
+}
+
+/// Sign in to Claude Code in Terminal, installing it first if it isn't there.
+#[tauri::command]
+async fn sign_in_to_claude(state: State<'_, AppState>, manager: State<'_, Arc<AgentManager>>) -> Result<(), String> {
+    let launch = manager.launch_ready().await?;
+    let claude = agents::shell_env::is_executable(&launch.claude).then_some(launch.claude.as_path());
+    let script = setup::write_sign_in_script(&state.data_dir, claude)?;
+    open_with_system(&[script.display().to_string()])
+}
+
+/// Show the setup page on start: it hasn't been finished, and there's no project yet.
+#[tauri::command]
+fn needs_setup(state: State<AppState>, manager: State<Arc<AgentManager>>) -> bool {
+    !state.config.lock().unwrap().setup_done && manager.projects().is_empty()
+}
+
+#[tauri::command]
+fn finish_setup(state: State<AppState>) {
+    let mut config = state.config.lock().unwrap();
+    config.setup_done = true;
+    config.save();
+}
+
 /// Links in a mail preview open in the default browser, never inside the app.
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
@@ -1130,6 +1192,12 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            setup_status,
+            find_projects,
+            add_provider_from_shell,
+            sign_in_to_claude,
+            needs_setup,
+            finish_setup,
             list_mails,
             get_mail,
             check_mail_links,

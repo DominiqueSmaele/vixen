@@ -15,6 +15,7 @@ import type { SearchService } from './rust/SearchService.ts';
 import type { SettingsView } from './rust/SettingsView.ts';
 import type { Template } from './rust/Template.ts';
 import type { KindInfo } from './settings-logic.ts';
+import { openSetup } from './setup.ts';
 import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, listen, relativeTime, renderSmtp, setView, showDialog, stackEnvHtml, state, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
@@ -172,7 +173,8 @@ function generalSectionHtml(view: SettingsView): string {
     return sectionHtml(
         'General',
         rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
-            rowHtml('Open at login', 'Start Vixen in the menu bar when you log in.', toggleHtml('open_at_login', view.open_at_login)),
+            rowHtml('Open at login', 'Start Vixen in the menu bar when you log in.', toggleHtml('open_at_login', view.open_at_login)) +
+            rowHtml('Setup', 'See which agents, projects and tools Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),
     );
 }
 
@@ -980,6 +982,10 @@ function bindSettingsEvents() {
         const button = closest<HTMLButtonElement>(event, 'button');
         if (button?.disabled) return;
 
+        if (button?.hasAttribute('data-open-setup')) {
+            void openSetup();
+            return;
+        }
         if (!button) {
             // A click on a provider card's header, away from its switch, opens or closes it.
             const head = closest(event, '[data-provider-open]');
@@ -1192,4 +1198,4 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     ];
 });
 
-export { initSettings, openSettingsSection, renderSettingsMail };
+export { initSettings, openSettingsSection, renderSettingsMail, takeProviders };

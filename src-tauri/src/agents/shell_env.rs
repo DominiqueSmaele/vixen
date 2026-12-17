@@ -69,7 +69,7 @@ pub fn find_executable(name: &str, env: &[(String, String)], fallbacks: &[PathBu
     path.split(':').filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join(name)).chain(fallbacks.iter().cloned()).find(|candidate| is_executable(candidate))
 }
 
-fn is_executable(path: &std::path::Path) -> bool {
+pub fn is_executable(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata().map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }
