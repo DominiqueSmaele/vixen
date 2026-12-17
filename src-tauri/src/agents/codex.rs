@@ -442,7 +442,8 @@ impl Protocol for Codex {
 }
 
 /// The MCP server `vixen` for one thread, as config overrides: the user's own config.toml is
-/// left as it is. Tools the agent's mode allows run without asking; the others ask Vixen.
+/// left as it is. The tools in `mcp.allowed` run without asking; the others ask Vixen, which
+/// refuses those the project's rules deny, as the hub does when one is called anyway.
 fn mcp_config(mcp: &McpAccess) -> Value {
     let server = format!("mcp_servers.{}", crate::hub::SERVER_NAME);
     let mut config = Map::new();

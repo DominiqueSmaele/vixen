@@ -3646,6 +3646,31 @@ async fn a_projects_rules_answer_claude_codes_requests_and_reach_its_own_tools()
 }
 
 #[tokio::test]
+async fn a_never_rule_on_one_of_vixens_tools_refuses_it_on_the_hub_for_claude_code_on_vixens_tools() {
+    let fixture = Fixture::new("rules-vixen-tool");
+    let (hub, port) = with_hub(&fixture, true).await;
+    set_rules(&fixture, &[], &["database_create"]);
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let refused = mcp(port, &hub.token_for(&id), "tools/call", json!({ "name": "database_create", "arguments": { "service": "mysql", "name": "shop" } })).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("never allow this (database_create)"), "{refused}");
+}
+
+#[tokio::test]
+async fn claude_code_on_its_own_tools_isnt_told_to_allow_one_of_vixens_tools_a_rule_denies() {
+    let fixture = Fixture::new("rules-own-tools");
+    with_hub(&fixture, false).await;
+    set_rules(&fixture, &[], &["mail_clear"]);
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let start = last_start(&fixture.log());
+    let allowed: Vec<&str> = start.split(' ').find_map(|arg| arg.strip_prefix("--allowedTools=")).unwrap_or_default().split(',').collect();
+    assert!(allowed.contains(&"mcp__vixen__mail_list") && !allowed.contains(&"mcp__vixen__mail_clear"), "{start}");
+    assert!(start.contains("--disallowedTools=mcp__vixen__mail_clear"), "{start}");
+}
+
+#[tokio::test]
 async fn an_allow_rule_lets_a_call_run_without_asking() {
     let fixture = Fixture::new("rules-allow");
     set_rules(&fixture, &["Bash(touch x)"], &[]);

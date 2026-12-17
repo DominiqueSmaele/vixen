@@ -354,6 +354,24 @@ async fn a_codex_agent_reaches_vixens_tools_on_the_hub_with_its_own_token() {
 }
 
 #[tokio::test]
+async fn a_never_rule_on_one_of_vixens_tools_holds_for_a_codex_agent() {
+    let fixture = Fixture::new("codex-never-tool");
+    install_codex(&fixture);
+    let (hub, port) = with_hub(&fixture, false).await;
+    set_rules(&fixture, &[], &["mail_clear"]);
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let thread = sent_to_codex(&fixture).into_iter().find(|message| message["method"] == "thread/start").unwrap();
+    let config = &thread["params"]["config"];
+    assert!(config["mcp_servers.vixen.tools.mail_clear.approval_mode"].is_null(), "Codex doesn't run it without asking: {config}");
+    assert_eq!(config["mcp_servers.vixen.tools.mail_list.approval_mode"], "approve", "the others still run in Auto: {config}");
+    let refused = mcp(port, &hub.token_for(&id), "tools/call", json!({ "name": "mail_clear", "arguments": {} })).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("never allow this (mail_clear)"), "the hub refuses it: {refused}");
+}
+
+#[tokio::test]
 async fn a_conversation_in_codex_cant_move_to_claude_code() {
     let fixture = Fixture::new("codex-switch");
     install_codex(&fixture);
