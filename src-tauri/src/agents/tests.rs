@@ -3241,7 +3241,12 @@ async fn a_failed_agent_tries_again_with_one_click() {
     let fixture = Fixture::new("try-again");
     let id = fixture.manager.create(&fixture.project.id, "please-crash now").unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Failed).await;
+    let before = fixture.host.events.lock().unwrap().len();
     fixture.manager.continue_agent(&id).unwrap();
+    let told_working = fixture.host.events.lock().unwrap()[before..]
+        .iter()
+        .any(|(event, payload)| event == "agent-changed" && payload["id"] == json!(id) && payload["status"] == json!("working"));
+    assert!(told_working, "the screen hears straight away that it works again, so the error line goes");
     fixture.wait_for(&id, AgentStatus::Idle).await;
     let transcript = fixture.manager.transcript(&id).unwrap();
     assert!(transcript.iter().any(|entry| matches!(entry, Entry::User { text, .. } if text.contains("Try again"))), "{transcript:?}");

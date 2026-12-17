@@ -993,6 +993,12 @@ impl AgentManager {
         })?;
         self.keep_checkpoint(id, index, snapshot);
         self.emit_entry(id, index);
+        // From idle, failed or asking: later events of the turn don't change the status
+        // again, so the screen hears now that it works.
+        if status != AgentStatus::Working {
+            self.emit_agent(id);
+            self.host.attention_changed();
+        }
 
         if !self.running.lock().unwrap().contains_key(id)
             && let Err(error) = self.start(id)
