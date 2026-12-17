@@ -114,6 +114,14 @@ function browserAction(status: BrowserStatus): { action: 'install' | 'remove'; l
     return status.version ? { action: 'remove', label: 'Remove' } : { action: 'install', label: 'Download' };
 }
 
+/** How hard an effort thinks, 0 (the model decides) to 5 (Max): how many of its bars fill. */
+function effortLevel(value: string): number {
+    return Math.max(
+        efforts.findIndex((effort) => effort.value === value),
+        0,
+    );
+}
+
 function effortHelp(value: string): string {
     const help = efforts.find((effort) => effort.value === value)?.help ?? '';
     return help;
@@ -448,6 +456,7 @@ export {
     browserHelp,
     browserAction,
     effortHelp,
+    effortLevel,
     formatResetIn,
     usageMeters,
     usageRing,

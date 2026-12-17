@@ -762,7 +762,7 @@ function modelPickerHtml(agent: AgentView | null): string {
     return `
         <div class="dropdown model-picker ${open ? 'open' : ''}">
             <button type="button" class="dropdown-button" data-agent-model-menu="1" aria-haspopup="dialog" aria-expanded="${open}" title="${escapeHtml(title)}">
-                ${providerIcon(Settings.choiceKind(value, agentState.modelGroups) ?? 'claude_code')}<span class="dropdown-button-label">${escapeHtml(label)}</span>${effort ? `<span class="dropdown-button-detail">${escapeHtml(effortLabel(effort))}</span>` : ''}${pickerChevron}
+                ${providerIcon(Settings.choiceKind(value, agentState.modelGroups) ?? 'claude_code')}<span class="dropdown-button-label">${escapeHtml(label)}</span>${effort ? effortNameHtml(effort, 'dropdown-button-detail') : ''}${pickerChevron}
             </button>
             ${open ? modelMenuHtml(agent, value, label, effort) : ''}
         </div>`;
@@ -792,7 +792,7 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
     const efforts = Settings.efforts
         .map(
             (choice) =>
-                `<button type="button" class="effort-choice effort-line ${choice.value === effort ? 'selected' : ''}" data-agent-effort="${escapeHtml(choice.value)}" aria-pressed="${choice.value === effort}" title="${escapeHtml(choice.help)}"><span>${escapeHtml(choice.label)}</span>${choice.value === effort ? check : ''}</button>`,
+                `<button type="button" class="effort-choice effort-line ${choice.value === effort ? 'selected' : ''}" data-agent-effort="${escapeHtml(choice.value)}" aria-pressed="${choice.value === effort}" title="${escapeHtml(choice.help)}">${effortMeterHtml(choice.value)}${effortNameHtml(choice.value)}${choice.value === effort ? check : ''}</button>`,
         )
         .join('');
     const permission = permissionOf(agent);
@@ -821,7 +821,9 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
 
 /** The models the menu lists, each with ⌘ and its place for the first nine. */
 function modelListHtml(models: Agents.MenuModel[], groups: Settings.ChoiceGroup[], value: string, query: string): string {
-    if (!models.length) return `<div class="model-none">No model matches “${escapeHtml(query)}”.</div>`;
+    if (!models.length) {
+        return `<div class="model-none">${query.trim() ? `No model matches “${escapeHtml(query)}”.` : 'Add a provider in Settings to pick from more models.'}</div>`;
+    }
     const runs = modelRuns();
     const check = '<svg class="option-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
     return models
@@ -945,6 +947,18 @@ async function pickPermission(value: string): Promise<void> {
         agent.permission_mode = previous;
         renderPickers();
     }
+}
+
+/** Five bars that fill, and warm, as effort goes up. */
+function effortMeterHtml(value: string): string {
+    const level = Settings.effortLevel(value);
+    const bars = [1, 2, 3, 4, 5].map((bar) => `<i class="${bar <= level ? 'on' : ''}"></i>`).join('');
+    return `<span class="effort-meter level-${level}" aria-hidden="true">${bars}</span>`;
+}
+
+/** An effort's name, dressed for how hard it thinks: a gradient at Extra high, a shimmer at Max. */
+function effortNameHtml(value: string, className = ''): string {
+    return `<span class="effort-name level-${Settings.effortLevel(value)} ${className}">${escapeHtml(effortLabel(value))}</span>`;
 }
 
 function effortLabel(value: string): string {

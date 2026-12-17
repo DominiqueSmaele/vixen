@@ -5201,7 +5201,7 @@ a.panel-row {
 .effort-choice.effort-line {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    gap: 10px;
     height: 28px;
     padding: 0 8px;
     border: 0;
@@ -5223,6 +5223,7 @@ a.panel-row {
 }
 
 .effort-line .option-check {
+    margin-left: auto;
     width: 13px;
     height: 13px;
     fill: none;
@@ -5248,4 +5249,123 @@ a.panel-row {
 
 .model-menu-foot .effort-row {
     padding: 0;
+}
+
+/* ---- Effort that grows: bars fill and warm from Low to Max, whose name shimmers ---- */
+
+.effort-meter {
+    display: inline-flex;
+    flex: none;
+    align-items: flex-end;
+    gap: 2px;
+    height: 12px;
+}
+
+.effort-meter i {
+    width: 3px;
+    border-radius: 1px;
+    background: var(--border-strong);
+    transition:
+        background 0.2s var(--ease),
+        box-shadow 0.2s var(--ease);
+}
+
+.effort-meter i:nth-child(1) {
+    height: 4px;
+}
+
+.effort-meter i:nth-child(2) {
+    height: 6px;
+}
+
+.effort-meter i:nth-child(3) {
+    height: 8px;
+}
+
+.effort-meter i:nth-child(4) {
+    height: 10px;
+}
+
+.effort-meter i:nth-child(5) {
+    height: 12px;
+}
+
+/* The model decides: an outline rather than a level. */
+.effort-meter.level-0 i {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.effort-meter i.on {
+    background: var(--accent);
+}
+
+.effort-meter.level-3 i.on {
+    background: linear-gradient(to top, var(--accent), #8b5cf6);
+}
+
+.effort-meter.level-4 i.on {
+    background: linear-gradient(to top, #7c3aed, #c026d3);
+}
+
+.effort-meter.level-5 i.on {
+    background: linear-gradient(to top, #7c3aed, #db2777);
+    box-shadow: 0 0 6px color-mix(in srgb, #db2777 55%, transparent);
+    animation: effort-glow 2.4s ease-in-out infinite;
+}
+
+.effort-meter.level-5 i.on:nth-child(2) {
+    animation-delay: 0.12s;
+}
+
+.effort-meter.level-5 i.on:nth-child(3) {
+    animation-delay: 0.24s;
+}
+
+.effort-meter.level-5 i.on:nth-child(4) {
+    animation-delay: 0.36s;
+}
+
+.effort-meter.level-5 i.on:nth-child(5) {
+    animation-delay: 0.48s;
+}
+
+.effort-name.level-4,
+.effort-name.level-5 {
+    background-clip: text;
+    -webkit-background-clip: text;
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+}
+
+.effort-name.level-4 {
+    background-image: linear-gradient(90deg, #8b5cf6, #c026d3);
+    font-weight: 500;
+}
+
+.effort-name.level-5 {
+    background-image: linear-gradient(90deg, #8b5cf6 0%, #db2777 25%, #f59e0b 50%, #db2777 75%, #8b5cf6 100%);
+    background-size: 200% 100%;
+    font-weight: 600;
+    animation: effort-shimmer 3s linear infinite;
+}
+
+@keyframes effort-shimmer {
+    to {
+        background-position: -200% 0;
+    }
+}
+
+@keyframes effort-glow {
+    50% {
+        box-shadow: 0 0 10px color-mix(in srgb, #db2777 80%, transparent);
+        filter: brightness(1.25);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .effort-meter.level-5 i.on,
+    .effort-name.level-5 {
+        animation: none;
+    }
 }

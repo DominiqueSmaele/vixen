@@ -350,3 +350,7 @@ test('only a real view is shown, so a button without one never empties the windo
     expect(logic.isView(undefined)).toBe(false);
     expect(logic.isView('usage')).toBe(false);
 });
+
+test('effort grows a level at a time from the model’s own choice to Max', () => {
+    expect(['', 'low', 'medium', 'high', 'xhigh', 'max', 'unknown'].map(logic.effortLevel)).toEqual([0, 1, 2, 3, 4, 5, 0]);
+});

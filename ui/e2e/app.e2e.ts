@@ -188,7 +188,7 @@ test('the model button shows the provider’s mark and the version an alias last
     await page.click('#model-slot [data-agent-model-menu]');
     expect(await page.text('[data-agent-model="claude_code|opus"]')).toContain('Opus 5.5');
     expect(await page.eval<number>(`document.querySelectorAll('#model-slot .model-rail-item svg.provider-icon').length`), 'each provider has its mark down the side').toBe(2);
-    await page.waitFor(`!document.getAnimations().length`, 'the menu to finish opening');
+    await page.waitFor(`!document.getAnimations().some((animation) => animation.effect?.getTiming().iterations !== Infinity)`, 'the menu to finish opening');
     const menu = await page.box('#model-slot .model-menu');
     await page.eval(`document.querySelector('#model-slot .model-menu').dataset.first = 'yes'`);
     await page.click('[data-model-rail="g"]');
@@ -237,6 +237,9 @@ test('the model and project menus stay inside a short window', async () => {
 
 test('effort is picked in the model menu and named next to the model', async () => {
     const page = await open();
+    await page.click('#model-slot [data-agent-model-menu]');
+    expect(await page.text('.model-none'), 'with no provider set up, where to add one').toBe('Add a provider in Settings to pick from more models.');
+    await page.press('Escape');
     expect(await page.eval<number>(`document.querySelectorAll('.effort-picker').length`), 'no separate effort picker').toBe(0);
     await page.click('#model-slot [data-agent-model-menu]');
     await page.clickText('.effort-choice', 'High');
@@ -705,8 +708,13 @@ test('the model menu finds a model as you type, picks one with ⌘ and a digit, 
     await page.waitFor(`document.querySelector('[data-agent-model="or|anthropic/claude-haiku"].selected')`, 'the second match to be the one picked');
     expect(await page.eval<string | null>(`document.querySelector('[data-model-rail].active')?.dataset.modelRail`), 'the menu opens on its provider').toBe('or');
     expect(await page.text('.model-col-head'), 'effort names the model it is for').toContain('Haiku');
+    expect(
+        await page.eval<number[]>(`[...document.querySelectorAll('[data-agent-effort] .effort-meter')].map((meter) => meter.querySelectorAll('i.on').length)`),
+        'each effort fills one more bar',
+    ).toEqual([0, 1, 2, 3, 4, 5]);
     await page.click('[data-agent-effort="max"]');
     await page.waitFor(`document.querySelector('#model-slot .dropdown-button-detail')?.innerText === 'Max'`, 'the effort beside the model');
+    expect(await page.eval<string>(`getComputedStyle(document.querySelector('#model-slot .dropdown-button-detail')).animationName`), 'Max shimmers').toBe('effort-shimmer');
     await page.click('#new-agent-input');
     await page.type('Speed up search');
     await page.press('Enter');
