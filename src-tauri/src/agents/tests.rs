@@ -793,6 +793,29 @@ async fn a_busy_provider_is_tried_again_and_the_agent_says_why_it_waits() {
 }
 
 #[tokio::test]
+async fn a_spending_limit_on_a_provider_without_prices_says_once_that_it_cant_apply() {
+    let api = MockApi::start(vec![(200, text_reply("Hi.")), (200, text_reply("Bye."))]).await;
+    let fixture = Fixture::new("engine-unpriced");
+    fixture.manager.set_options(AgentOptions { budget_usd: Some(1.0), ..api.options() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "Bye").unwrap();
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Bye.")).await;
+
+    let told: Vec<String> = fixture
+        .manager
+        .transcript(&id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| if let Entry::Notice { text, .. } = entry { text.contains("spending limit").then_some(text) } else { None })
+        .collect();
+    assert_eq!(
+        told,
+        ["Test AI doesn't say what its requests cost, so this agent's spending limit can't stop it. Agents on Claude Code, Anthropic or OpenRouter keep to their limit."]
+    );
+}
+
+#[tokio::test]
 async fn a_setting_the_model_refuses_is_dropped_and_the_request_retried() {
     let api = MockApi::start(vec![(400, json!({ "error": { "message": "reasoning_effort is not supported with this model" } })), (200, text_reply("Hello."))]).await;
     let fixture = Fixture::new("engine-retry");
@@ -2075,8 +2098,14 @@ async fn carries_on_from_a_restored_checkpoint(runtime: Runtime) {
 async fn stops_at_its_spending_limit_until_allowed_more(runtime: Runtime) {
     let real = RealAgent::new("budget", runtime, AgentOptions { budget_usd: Some(0.001), ..AgentOptions::default() });
     let id = real.manager.create(&real.project.id, "Say hello in one word.").unwrap().agent.id;
-    let (_, agent) = real.turns(&id, 1).await;
-    assert!(agent.cost_usd > 0.0, "what the turn cost is known: {agent:?}");
+    let (entries, agent) = real.turns(&id, 1).await;
+    if agent.cost_usd == 0.0 {
+        // Gemini, OpenAI and the rest give no prices: the limit can't apply, and the agent says so.
+        assert_eq!(runtime, Runtime::Engine, "Claude Code reports what a turn costs");
+        assert!(entry_texts(&entries).contains("spending limit can't stop it"), "{entries:?}");
+        return real.manager.stop_all();
+    }
+
     let refused = real.manager.send(&id, "Say goodbye in one word.").unwrap_err();
     assert!(refused.contains("limit"), "{refused}");
     real.manager.raise_budget(&id, 1.0).unwrap();

@@ -441,6 +441,8 @@ struct Engine {
     cost_usd: f64,
     /// The model can't take tools, so they're described in text instead (see `text_tools`).
     text_tools: bool,
+    /// The user has been told the spending limit can't apply: the provider gives no prices.
+    told_unpriced: bool,
 }
 
 impl Engine {
@@ -459,7 +461,7 @@ impl Engine {
             .with_extras(setup.extras.clone())
             .with_browser(setup.browser.clone())
             .sandboxed(setup.sandbox);
-        Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0, text_tools: false }
+        Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0, text_tools: false, told_unpriced: false }
     }
 
     async fn turn(&mut self, message: Message, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) {
@@ -817,6 +819,14 @@ impl Engine {
     fn charge(&mut self, reply: &Reply) {
         self.spent += reply.usage;
         self.cost_usd += reply.cost.unwrap_or(0.0);
+        if reply.cost.is_none() && !self.told_unpriced && (self.setup.budget_left)().is_some() {
+            self.told_unpriced = true;
+            let text = format!(
+                "{} doesn't say what its requests cost, so this agent's spending limit can't stop it. Agents on Claude Code, Anthropic or OpenRouter keep to their limit.",
+                self.setup.endpoint.name
+            );
+            (self.emit)(Event::Notice { text, is_error: false });
+        }
     }
 
     /// A user's message: its images first, then its text.
