@@ -89,6 +89,9 @@ while IFS= read -r line; do
       changing=1
       echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"'"$PWD"'/made.txt","content":"made"}}}'
       ;;
+    *please-note-plan*)
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/Users/someone/.claude/plans/quiet-fox.md","content":"A plan"}}}'
+      ;;
     *please-look*)
       echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"README.md"}}}'
       ;;
@@ -4053,6 +4056,15 @@ async fn claude_code_plans_first_and_carries_out_the_approved_plan_in_the_mode_p
     fixture.manager.send(&id, "Thanks").unwrap();
     fixture.wait_until(|| last_start(&fixture.log()).contains("--resume sess-1")).await;
     assert!(!last_start(&fixture.log()).contains("--permission-mode plan"), "{}", fixture.log());
+}
+
+#[tokio::test]
+async fn claude_code_in_its_own_plan_mode_may_still_write_its_plan_file() {
+    let fixture = Fixture::new("plan-file");
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-note-plan in its file", planning()).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0, "Vixen answered it");
+    assert!(told(&fixture).contains(r#""behavior":"allow""#), "{}", told(&fixture));
 }
 
 #[tokio::test]

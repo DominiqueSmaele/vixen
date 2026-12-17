@@ -48,9 +48,11 @@ pub fn plan_of(input: &Value) -> &str {
 /// Why a call can't run while the agent plans; None lets it go on to the usual checks, where
 /// what only looks runs and the rest asks the user. An agent that is only looking has no
 /// worktree for a command that changes something to run in, and planning sets none up.
+/// Every edit is refused: only Claude Code's own plan mode may write its plan file, which its
+/// caller allows first (see `is_claude_codes_plan_file`).
 pub fn planning_refusal(name: &str, input: &Value, looking: bool) -> Option<String> {
     let name = name.strip_prefix("mcp__vixen__").unwrap_or(name);
-    if is_edit(name) && !is_claude_codes_plan_file(input) {
+    if is_edit(name) {
         return Some(
             "You're planning, so nothing changes yet: Vixen refused this edit. Finish working out the plan, then hand it to the user with ExitPlanMode. Once they approve it, make the changes.".into(),
         );
@@ -68,9 +70,13 @@ pub fn is_edit(name: &str) -> bool {
     EDITS.contains(&name.strip_prefix("mcp__vixen__").unwrap_or(name))
 }
 
-/// Whether an edit is of the file Claude Code keeps its plan in, which its own plan mode lets it write.
-fn is_claude_codes_plan_file(input: &Value) -> bool {
-    input["file_path"].as_str().is_some_and(|path| path.contains("/.claude/plans/"))
+/// Whether an edit is of the file Claude Code keeps its plan in, which its own plan mode lets
+/// it write: one file in a `.claude/plans` folder, that doesn't climb out of it.
+pub fn is_claude_codes_plan_file(input: &Value) -> bool {
+    let Some(path) = input["file_path"].as_str() else { return false };
+    let only_one = input.get("paths").is_none() && input.get("notebook_path").is_none();
+    let climbs = std::path::Path::new(path).components().any(|part| part == std::path::Component::ParentDir);
+    only_one && !climbs && path.contains("/.claude/plans/")
 }
 
 /// What an agent hears when the user approves its plan: the plan to follow, as the user left it.
@@ -111,9 +117,16 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_may_write_its_own_plan_file_while_planning() {
+    fn only_a_single_file_in_claude_codes_plans_folder_is_its_plan_file() {
         let plan_file = json!({ "file_path": "/Users/me/.claude/plans/quiet-fox.md", "content": "# Plan" });
-        assert!(planning_refusal("Write", &plan_file, true).is_none());
+        assert!(is_claude_codes_plan_file(&plan_file));
+        assert!(planning_refusal("Write", &plan_file, true).is_some(), "refused unless the caller is Claude Code's own plan mode");
+        assert!(!is_claude_codes_plan_file(&json!({ "file_path": "/Users/me/.claude/plans/../../work/a.rs" })), "it doesn't climb out");
+        assert!(
+            !is_claude_codes_plan_file(&json!({ "file_path": "/Users/me/.claude/plans/p.md", "paths": ["/Users/me/.claude/plans/p.md", "/work/a.rs"] })),
+            "nor take another file along"
+        );
+        assert!(!is_claude_codes_plan_file(&json!({ "file_path": "/work/src/plans.rs" })));
     }
 
     #[test]

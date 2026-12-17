@@ -306,6 +306,14 @@ async fn a_codex_change_that_names_no_file_asks_the_user_even_in_auto() {
 }
 
 #[tokio::test]
+async fn a_planning_codex_agents_change_to_a_claude_plan_file_and_another_file_is_refused() {
+    let (fixture, id) = codex_changes("codex-change-plans", "plan", &[], "please-patch-plans and a.txt");
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0);
+    assert_eq!(change_answer(&fixture).unwrap()["result"]["decision"], "decline", "{}", codex_log(&fixture));
+}
+
+#[tokio::test]
 async fn a_codex_agent_stops_its_turn_when_stopped() {
     let fixture = Fixture::new("codex-stop");
     install_codex(&fixture);
