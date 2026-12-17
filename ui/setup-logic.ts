@@ -142,6 +142,14 @@ function toolRows(view: SetupView): Row[] {
     return rows;
 }
 
+/** One line under the heading: "3 agents · 2 projects · all tools ready". */
+function summary(ready: number, projects: number, tools: Row[]): string {
+    const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+    const readyTools = tools.filter((tool) => tool.tone === 'ready').length;
+    const toolsText = readyTools === tools.length ? 'all tools ready' : `${readyTools} of ${tools.length} tools ready`;
+    return [count(ready, 'agent', 'agents'), count(projects, 'project', 'projects'), toolsText].join(' · ');
+}
+
 /** `/Users/someone/code/shop` as `~/code/shop`. */
 function shortPath(path: string): string {
     return path.replace(/^\/Users\/[^/]+(?=\/|$)/, '~');
@@ -152,4 +160,4 @@ function projectWhere(project: { path: string; remote: string }): string {
     return project.remote || shortPath(project.path);
 }
 
-export const Setup = { agentRows, claudeRow, headline, keysToSetUp, projectWhere, providerReady, readyCount, shortPath, toolRows };
+export const Setup = { agentRows, claudeRow, headline, keysToSetUp, projectWhere, providerReady, readyCount, shortPath, summary, toolRows };

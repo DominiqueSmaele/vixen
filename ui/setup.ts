@@ -5,6 +5,7 @@ import { call, escapeHtml, invoke, listen, need, relativeTime, toast } from './a
 import { takeProject } from './agents.ts';
 import { providerIcon } from './provider-icons.ts';
 import { openSettingsSection, takeProviders } from './settings.ts';
+import iconUrl from './icon.png';
 import { type Row, Setup } from './setup-logic.ts';
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
@@ -145,23 +146,29 @@ function renderSetup(): void {
         root.innerHTML = `<div class="setup-column"><p class="setup-note setup-looking">Looking at what’s on this Mac…</p></div>`;
         return;
     }
-    const [loud, quiet] = Setup.headline(Setup.readyCount(view, setupState.providers, setupState.kinds));
-    const scroll = root.querySelector('.setup-column')?.scrollTop ?? 0;
+    const ready = Setup.readyCount(view, setupState.providers, setupState.kinds);
+    const [loud, quiet] = Setup.headline(ready);
+    const scroll = root.scrollTop;
     root.innerHTML = `
+        <div class="setup-drag" data-tauri-drag-region></div>
         <div class="setup-column">
             <header class="setup-head">
-                <h1><span class="setup-loud">${escapeHtml(loud)}</span> <span class="setup-quiet">${escapeHtml(quiet)}</span></h1>
+                <div>
+                    <img class="setup-logo" src="${iconUrl}" alt="">
+                    <h1><span class="setup-loud">${escapeHtml(loud)}</span> <span class="setup-quiet">${escapeHtml(quiet)}</span></h1>
+                    <p class="setup-summary">${escapeHtml(Setup.summary(ready, setupState.projects.length, Setup.toolRows(view)))}</p>
+                </div>
                 <button class="button" type="button" data-setup-action="refresh">Check again</button>
             </header>
             ${agentsHtml(view)}
             ${projectsHtml()}
             ${toolsHtml(view)}
             <footer class="setup-foot">
-                <button class="button button-primary setup-start" type="button" data-setup-action="start">Start</button>
+                <span class="setup-foot-hint">Everything here can be changed later in Settings.</span>
+                <button class="button button-primary setup-start" type="button" data-setup-action="start" title="Start (Enter)">Start</button>
             </footer>
         </div>`;
-    const column = root.querySelector('.setup-column');
-    if (column) column.scrollTop = scroll;
+    root.scrollTop = scroll;
 }
 
 async function refresh(): Promise<void> {
@@ -301,9 +308,14 @@ function bindSetupEvents(): void {
         if (!root.hidden) renderSetup();
     });
     document.addEventListener('keydown', (event) => {
-        if (root.hidden || event.key !== 'Escape' || !need('#dialog').hidden) return;
+        if (root.hidden || !need('#dialog').hidden) return;
         // Escape closes it without finishing, so it opens again next time.
-        closeSetup();
+        if (event.key === 'Escape') closeSetup();
+        // Enter starts, unless a button or box has the keyboard.
+        if (event.key === 'Enter' && !(event.target instanceof HTMLButtonElement || event.target instanceof HTMLInputElement)) {
+            event.preventDefault();
+            root.querySelector<HTMLButtonElement>('.setup-start')?.click();
+        }
     });
 }
 

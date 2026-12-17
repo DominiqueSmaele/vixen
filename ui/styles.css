@@ -4603,8 +4603,22 @@ a.panel-row {
     z-index: 60;
     display: flex;
     justify-content: center;
-    overflow: hidden;
-    background: var(--surface);
+    overflow-y: auto;
+    background: radial-gradient(ellipse 560px 260px at 50% -60px, var(--accent-soft), transparent 70%), var(--surface);
+}
+
+.setup::-webkit-scrollbar {
+    display: none;
+}
+
+/* The window's title bar is hidden: this strip still moves the window. */
+.setup-drag {
+    position: fixed;
+    top: 0;
+    right: 0;
+    left: 0;
+    z-index: 1;
+    height: 40px;
 }
 
 .setup[hidden] {
@@ -4613,25 +4627,37 @@ a.panel-row {
 
 .setup-column {
     width: min(720px, 100% - 64px);
-    max-height: 100%;
-    overflow-y: auto;
-    padding: 72px 0 0;
-    scrollbar-width: none;
+    height: max-content;
+    padding: 64px 0 0;
 }
 
 .setup-head {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     justify-content: space-between;
     gap: 16px;
-    padding-bottom: 28px;
-    border-bottom: 1px solid var(--border);
+    padding-bottom: 26px;
+}
+
+.setup-logo {
+    display: block;
+    width: 44px;
+    height: 44px;
+    margin-bottom: 18px;
+    border-radius: 11px;
+    box-shadow: 0 8px 24px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 .setup-head h1 {
-    font-size: 22px;
+    font-size: 24px;
     font-weight: 600;
     letter-spacing: -0.02em;
+}
+
+.setup-summary {
+    margin-top: 6px;
+    color: var(--muted);
+    font-size: 12.5px;
 }
 
 .setup-quiet {
@@ -4641,31 +4667,39 @@ a.panel-row {
 
 .setup-group {
     display: grid;
-    grid-template-columns: 136px 1fr;
+    grid-template-columns: 120px 1fr;
     gap: 16px;
-    padding: 22px 0;
-    border-bottom: 1px solid var(--border);
+    padding: 12px 0;
 }
 
 .setup-label {
-    padding-top: 7px;
+    padding-top: 16px;
     color: var(--muted);
     font-size: 13px;
 }
 
+/* Each section's rows in one soft panel, split by hairlines. */
 .setup-rows {
     display: flex;
     flex-direction: column;
-    gap: 6px;
     min-width: 0;
+    padding: 4px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
 }
 
 .setup-row {
     display: flex;
     align-items: center;
     gap: 12px;
-    min-height: 44px;
+    min-height: 52px;
+    padding: 6px 0;
     text-align: left;
+}
+
+.setup-row + .setup-row {
+    border-top: 1px solid var(--border);
 }
 
 .setup-mark {
@@ -4745,9 +4779,10 @@ a.panel-row {
 
 .setup-more {
     width: 100%;
-    min-height: 36px;
+    min-height: 44px;
     padding: 0;
     border: 0;
+    border-top: 1px solid var(--border);
     background: none;
     color: var(--muted);
 }
@@ -4773,6 +4808,7 @@ a.panel-row {
 }
 
 .setup-note {
+    padding: 4px 0 12px;
     color: var(--muted);
     font-size: 12.5px;
 }
@@ -4785,9 +4821,10 @@ a.panel-row {
 .setup-found-list {
     display: flex;
     flex-direction: column;
-    margin-top: 4px;
+    margin: 2px 0 4px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
+    background: var(--surface);
 }
 
 .setup-found {
@@ -4832,7 +4869,7 @@ a.panel-row {
     align-items: center;
     justify-content: flex-end;
     gap: 12px;
-    margin-top: 10px;
+    margin: 6px 0 10px;
 }
 
 /* Start stays in sight however long the page is. */
@@ -4840,9 +4877,16 @@ a.panel-row {
     position: sticky;
     bottom: 0;
     display: flex;
+    align-items: center;
     justify-content: flex-end;
-    padding: 16px 0 28px;
-    background: var(--surface);
+    gap: 12px;
+    padding: 18px 0 28px;
+    background: linear-gradient(transparent, var(--surface) 30%);
+}
+
+.setup-foot-hint {
+    color: var(--muted);
+    font-size: 12px;
 }
 
 .setup-start {

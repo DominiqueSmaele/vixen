@@ -97,3 +97,9 @@ test('a found project shows where it is pushed, or its folder from home', () => 
     expect(Setup.shortPath('/Users/someone')).toBe('~');
     expect(Setup.shortPath('/opt/work')).toBe('/opt/work');
 });
+
+test('the line under the heading counts agents, projects and the tools that are ready', () => {
+    expect(Setup.summary(3, 2, Setup.toolRows(view()))).toBe('3 agents · 2 projects · all tools ready');
+    const noBrowser = Setup.toolRows(view({ browser: { version: null, downloading: null, error: null } }));
+    expect(Setup.summary(1, 0, noBrowser)).toBe('1 agent · 0 projects · 4 of 5 tools ready');
+});

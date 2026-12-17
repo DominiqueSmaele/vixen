@@ -563,8 +563,10 @@ test('a new Vixen opens on setup, finds the projects Claude Code worked in and a
     ]);
     expect(await page.text('.setup-rows')).not.toContain('Add 5');
 
-    await page.click('[data-setup-action="start"]');
-    await page.waitFor(`document.querySelector('#setup').hidden`, 'the setup page to close');
+    expect(await page.text('.setup-summary')).toBe('1 agent · 6 projects · 4 of 5 tools ready');
+    await page.eval(`document.activeElement?.blur()`);
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#setup').hidden`, 'Enter to start');
     expect(await page.calls('finish_setup')).toHaveLength(1);
     expect(await page.eval<boolean>(covered)).toBe(false);
 });
