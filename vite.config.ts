@@ -12,10 +12,14 @@ export default defineConfig({
             // so the page shows something rather than staying blank. Builds never include it.
             name: 'vixen-preview-backend',
             apply: 'serve',
-            transformIndexHtml: (html) =>
-                html.includes('./e2e/fake-backend.ts')
-                    ? html
-                    : html.replace('<script type="module" src="./main.ts"></script>', '<script type="module" src="./e2e/fake-backend.ts"></script>$&'),
+            // Before Vite's own changes to the page, which add a version to main.ts once a file changed.
+            transformIndexHtml: {
+                order: 'pre',
+                handler: (html) =>
+                    html.includes('./e2e/fake-backend.ts')
+                        ? html
+                        : html.replace(/<script type="module" src="\.\/main\.ts[^"]*"><\/script>/, '<script type="module" src="./e2e/fake-backend.ts"></script>$&'),
+            },
         },
     ],
     // Tauri shows Rust's errors; Vite shouldn't clear them away.
