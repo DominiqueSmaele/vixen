@@ -26,6 +26,12 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 
 version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' src-tauri/tauri.conf.json)
+# Error reports name the release after Cargo.toml's version, and updates after this one.
+crate_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+if [ "$crate_version" != "$version" ]; then
+    echo "src-tauri/tauri.conf.json says $version but src-tauri/Cargo.toml says $crate_version. Give both the new version."
+    exit 1
+fi
 
 if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
     key_file=${TAURI_SIGNING_PRIVATE_KEY_PATH:-$HOME/.tauri/vixen-updater.key}
