@@ -1,6 +1,6 @@
 //! Services installed with Homebrew and run for real, through Vixen's own code. They install
-//! MySQL, PostgreSQL and Memcached if they're missing and take minutes, so they're ignored
-//! unless asked for: `npm run test:services`.
+//! MySQL (two versions), PostgreSQL, Redis, Memcached, Typesense and MongoDB if they're
+//! missing and take minutes, so they're ignored unless asked for: `npm run test:services`.
 
 use super::{ServiceEvents, ServiceManager, ServiceView, Status};
 use std::path::PathBuf;
@@ -48,6 +48,11 @@ async fn stopped(manager: &Arc<ServiceManager>, id: &str) {
         assert!(Instant::now() < deadline, "{id} didn't stop: {:?}", manager.status(&instance));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// The port the service `id` runs on.
+fn port(manager: &ServiceManager, id: &str) -> u16 {
+    manager.service_config(&manager.instance(id).unwrap()).port
 }
 
 /// Run SQL in `database` with the server's own client and give back what it printed.
@@ -127,5 +132,255 @@ async fn real_services_memcached_stores_and_returns_a_value() {
     assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("hello"));
 
     stopped(&manager, "memcached").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs PostgreSQL with Homebrew and runs it; npm run test:services"]
+async fn real_services_postgres_restores_a_snapshot_while_an_app_is_connected_and_its_ids_carry_on() {
+    let (manager, dir) = manager("pg-restore");
+    running(&manager, "postgres").await;
+    manager.create_database("postgres", "shop").await.unwrap();
+    sql(
+        &manager,
+        "postgres",
+        "shop",
+        "CREATE TABLE orders (id SERIAL PRIMARY KEY, total INT); CREATE INDEX by_total ON orders (total); \
+         CREATE VIEW big AS SELECT * FROM orders WHERE total > 10; INSERT INTO orders (total) VALUES (5), (50);",
+    )
+    .await;
+    let snapshot = manager.take_snapshot("postgres", "shop").await.unwrap();
+    sql(&manager, "postgres", "shop", "INSERT INTO orders (total) VALUES (7); CREATE TABLE later (id INT);").await;
+
+    // An app that keeps a connection open, as a dev server does, mustn't stop the restore.
+    let mut app = tokio::process::Command::new(manager.binary_path(&manager.instance("postgres").unwrap(), "psql"))
+        .args(["-h", "127.0.0.1", "-p", &port(&manager, "postgres").to_string(), "-U", "root", "-d", "shop"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sql(&manager, "postgres", "postgres", "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = 'shop';").await == "0" {
+        assert!(Instant::now() < deadline, "the app never connected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    manager.restore_snapshot("postgres", "shop", &snapshot.id).await.unwrap();
+    assert_eq!(sql(&manager, "postgres", "shop", "SELECT string_agg(total::text, ',' ORDER BY id) FROM orders;").await, "5,50", "the rows are as they were");
+    assert_eq!(sql(&manager, "postgres", "shop", "SELECT COUNT(*) FROM big;").await, "1", "the view came back");
+    assert_eq!(sql(&manager, "postgres", "shop", "SELECT to_regclass('later') IS NULL;").await, "t", "what came after the snapshot is gone");
+    assert_eq!(sql(&manager, "postgres", "shop", "SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'by_total';").await, "1", "the index came back");
+    assert_eq!(
+        sql(&manager, "postgres", "shop", "INSERT INTO orders (total) VALUES (9) RETURNING id;").await.lines().next(),
+        Some("3"),
+        "new rows get the next id, not one already taken"
+    );
+
+    let _ = app.kill().await;
+    stopped(&manager, "postgres").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs two versions of MySQL with Homebrew and runs them; npm run test:services"]
+async fn real_services_two_mysql_versions_run_side_by_side_each_with_its_own_data() {
+    let (manager, dir) = manager("mysql-two");
+    manager.add_version("mysql@8.4").unwrap();
+    running(&manager, "mysql").await;
+    running(&manager, "mysql@8.4").await;
+    assert_ne!(port(&manager, "mysql"), port(&manager, "mysql@8.4"));
+
+    let latest = sql(&manager, "mysql", "mysql", "SELECT VERSION();").await;
+    let older = sql(&manager, "mysql@8.4", "mysql", "SELECT VERSION();").await;
+    assert!(older.starts_with("8.4."), "{older}");
+    assert_ne!(latest, older, "two different servers answer");
+
+    for id in ["mysql", "mysql@8.4"] {
+        manager.create_database(id, "shop").await.unwrap();
+    }
+    sql(&manager, "mysql", "shop", "CREATE TABLE orders (id INT); INSERT INTO orders VALUES (1);").await;
+    sql(&manager, "mysql@8.4", "shop", "CREATE TABLE customers (id INT);").await;
+    assert_eq!(sql(&manager, "mysql", "shop", "SHOW TABLES;").await, "orders");
+    assert_eq!(sql(&manager, "mysql@8.4", "shop", "SHOW TABLES;").await, "customers", "each keeps its own data");
+    assert_ne!(manager.data_dir_of("mysql").unwrap(), manager.data_dir_of("mysql@8.4").unwrap());
+
+    // Snapshots are kept per server, and stopping one leaves the other running.
+    let snapshot = manager.take_snapshot("mysql@8.4", "shop").await.unwrap();
+    assert!(manager.databases("mysql").await.unwrap().iter().all(|database| database.snapshots.is_empty()), "the other version has no snapshots");
+    stopped(&manager, "mysql").await;
+    assert_eq!(manager.status(&manager.instance("mysql@8.4").unwrap()), Status::Running);
+    manager.restore_snapshot("mysql@8.4", "shop", &snapshot.id).await.unwrap();
+    assert_eq!(sql(&manager, "mysql@8.4", "shop", "SHOW TABLES;").await, "customers");
+
+    stopped(&manager, "mysql@8.4").await;
+    manager.remove_version("mysql@8.4", true).unwrap();
+    assert!(!manager.data_dir_of("mysql").unwrap().parent().unwrap().join("mysql@8.4").exists(), "its data went with it");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs Redis with Homebrew and runs it; npm run test:services"]
+async fn real_services_redis_answers_and_keeps_a_value() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (manager, dir) = manager("redis");
+    running(&manager, "redis").await;
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port(&manager, "redis"))).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    writer.write_all(b"PING\r\n").await.unwrap();
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("+PONG"));
+    writer.write_all(b"SET greeting hello\r\nGET greeting\r\n").await.unwrap();
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("+OK"));
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("$5"));
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("hello"));
+    // Redis keeps its data in the service's own folder, not wherever it was started from.
+    writer.write_all(b"CONFIG GET dir\r\n").await.unwrap();
+    let mut answer = Vec::new();
+    for _ in 0..5 {
+        answer.push(lines.next_line().await.unwrap().unwrap_or_default());
+    }
+    assert!(answer.iter().any(|line| line.ends_with("/services/redis")), "{answer:?}");
+
+    stopped(&manager, "redis").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs Typesense with Homebrew and runs it; npm run test:services"]
+async fn real_services_typesense_indexes_a_document_and_finds_it_with_vixens_key() {
+    let (manager, dir) = manager("typesense");
+    running(&manager, "typesense").await;
+    let base = format!("http://127.0.0.1:{}", port(&manager, "typesense"));
+    let client = reqwest::Client::new();
+    let api = |request: reqwest::RequestBuilder| request.header("X-TYPESENSE-API-KEY", super::TYPESENSE_KEY);
+
+    // Typesense listens before it's ready to take writes.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let health = client.get(format!("{base}/health")).send().await.ok();
+        if let Some(health) = health
+            && health.json::<serde_json::Value>().await.is_ok_and(|body| body["ok"] == true)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Typesense never said it was healthy");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    let schema = serde_json::json!({ "name": "fruit", "fields": [{ "name": "name", "type": "string" }] });
+    let created = api(client.post(format!("{base}/collections"))).json(&schema).send().await.unwrap();
+    assert!(created.status().is_success(), "{}", created.text().await.unwrap());
+    let added = api(client.post(format!("{base}/collections/fruit/documents"))).json(&serde_json::json!({ "name": "plum" })).send().await.unwrap();
+    assert!(added.status().is_success(), "{}", added.text().await.unwrap());
+    let found: serde_json::Value = api(client.get(format!("{base}/collections/fruit/documents/search?q=plu&query_by=name"))).send().await.unwrap().json().await.unwrap();
+    assert_eq!(found["found"], 1, "{found}");
+    assert_eq!(found["hits"][0]["document"]["name"], "plum");
+
+    let refused = client.get(format!("{base}/collections")).header("X-TYPESENSE-API-KEY", "wrong").send().await.unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED, "only Vixen's key works");
+
+    stopped(&manager, "typesense").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A BSON value, for the few documents the MongoDB test sends.
+enum Bson<'a> {
+    Number(i32),
+    Text(&'a str),
+    Document(Vec<(&'a str, Bson<'a>)>),
+    Array(Vec<Bson<'a>>),
+}
+
+fn bson(fields: &[(&str, Bson)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        let (kind, bytes) = match value {
+            Bson::Number(number) => (0x10, number.to_le_bytes().to_vec()),
+            Bson::Text(text) => {
+                let mut bytes = i32::try_from(text.len() + 1).unwrap().to_le_bytes().to_vec();
+                bytes.extend_from_slice(text.as_bytes());
+                bytes.push(0);
+                (0x02, bytes)
+            }
+            Bson::Document(fields) => (0x03, bson(fields)),
+            Bson::Array(items) => {
+                let keys: Vec<String> = (0..items.len()).map(|index| index.to_string()).collect();
+                let items: Vec<(&str, Bson)> = keys.iter().map(String::as_str).zip(items.iter().map(Bson::shallow)).collect();
+                (0x04, bson(&items))
+            }
+        };
+        body.push(kind);
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&bytes);
+    }
+    let mut document = i32::try_from(body.len() + 5).unwrap().to_le_bytes().to_vec();
+    document.extend_from_slice(&body);
+    document.push(0);
+    document
+}
+
+impl Bson<'_> {
+    /// The same value, borrowed again, to nest in an array.
+    fn shallow(&self) -> Bson<'_> {
+        match self {
+            Bson::Number(number) => Bson::Number(*number),
+            Bson::Text(text) => Bson::Text(text),
+            Bson::Document(fields) => Bson::Document(fields.iter().map(|(name, value)| (*name, value.shallow())).collect()),
+            Bson::Array(items) => Bson::Array(items.iter().map(Bson::shallow).collect()),
+        }
+    }
+}
+
+/// Send one command to MongoDB as an `OP_MSG` and give back the raw reply.
+async fn mongo_command(stream: &mut tokio::net::TcpStream, command: &[(&str, Bson<'_>)]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const OP_MSG: i32 = 2013;
+    let document = bson(command);
+    let length = i32::try_from(16 + 4 + 1 + document.len()).unwrap();
+    let mut message = Vec::new();
+    for field in [length, 1, 0, OP_MSG] {
+        message.extend_from_slice(&field.to_le_bytes());
+    }
+    message.extend_from_slice(&0u32.to_le_bytes());
+    message.push(0);
+    message.extend_from_slice(&document);
+    stream.write_all(&message).await.unwrap();
+
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).await.unwrap();
+    let mut reply = vec![0; usize::try_from(i32::from_le_bytes(length)).unwrap() - 4];
+    stream.read_exact(&mut reply).await.unwrap();
+    reply
+}
+
+/// Whether a reply holds `ok: 1.0`.
+fn mongo_ok(reply: &[u8]) -> bool {
+    let mut ok = b"\x01ok\x00".to_vec();
+    ok.extend_from_slice(&1.0f64.to_le_bytes());
+    reply.windows(ok.len()).any(|window| window == ok.as_slice())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs MongoDB with Homebrew and runs it; npm run test:services"]
+async fn real_services_mongodb_stores_a_document_and_finds_it() {
+    let (manager, dir) = manager("mongodb");
+    running(&manager, "mongodb").await;
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port(&manager, "mongodb"))).await.unwrap();
+
+    let hello = mongo_command(&mut stream, &[("hello", Bson::Number(1)), ("$db", Bson::Text("admin"))]).await;
+    assert!(mongo_ok(&hello), "MongoDB says hello: {}", String::from_utf8_lossy(&hello));
+    let document = Bson::Document(vec![("word", Bson::Text("plum-42"))]);
+    let inserted = mongo_command(&mut stream, &[("insert", Bson::Text("greetings")), ("documents", Bson::Array(vec![document])), ("$db", Bson::Text("shop"))]).await;
+    assert!(mongo_ok(&inserted), "{}", String::from_utf8_lossy(&inserted));
+    let found =
+        mongo_command(&mut stream, &[("find", Bson::Text("greetings")), ("filter", Bson::Document(vec![("word", Bson::Text("plum-42"))])), ("$db", Bson::Text("shop"))]).await;
+    assert!(mongo_ok(&found) && found.windows(7).any(|window| window == b"plum-42"), "it found the document: {}", String::from_utf8_lossy(&found));
+    assert!(manager.data_dir_of("mongodb").unwrap().read_dir().unwrap().next().is_some(), "MongoDB keeps its data in the service's folder");
+
+    stopped(&manager, "mongodb").await;
     let _ = std::fs::remove_dir_all(dir);
 }
