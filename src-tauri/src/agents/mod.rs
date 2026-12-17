@@ -1954,7 +1954,8 @@ impl AgentManager {
             let read_only = role == Role::Reviewer;
             let writable = cli::git_folder(&worktree).into_iter().collect();
             let mcp = tools.as_ref().and_then(|tools| tools.mcp(id, &permission_mode));
-            let setup = cli::Setup { session: session_id, cwd: worktree, model, effort, instructions, permission_mode, read_only, writable, mcp };
+            let fork = agent_now.session_fork.clone().filter(|_| session_id.is_some());
+            let setup = cli::Setup { session: session_id, cwd: worktree, model, effort, instructions, permission_mode, read_only, writable, mcp, fork };
             return if runtime == Runtime::Codex { self.start_codex(id, setup) } else { self.start_gemini(id, setup) };
         }
         if runtime == Runtime::ClaudeCode {

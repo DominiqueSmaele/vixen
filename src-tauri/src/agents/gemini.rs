@@ -501,6 +501,7 @@ mod tests {
             read_only: false,
             writable: Vec::new(),
             mcp: Some(McpAccess { url: "http://127.0.0.1:2580/mcp".into(), token: "secret".into(), allowed: Vec::new() }),
+            fork: None,
         }
     }
 

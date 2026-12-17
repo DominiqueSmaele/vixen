@@ -99,6 +99,9 @@ pub(super) struct Setup {
     /// Folders outside the worktree its commands may write: the repository's git folder.
     pub writable: Vec<PathBuf>,
     pub mcp: Option<McpAccess>,
+    /// A fork's first start: `session` is its source's conversation, to copy as a new one cut
+    /// where the fork was made.
+    pub fork: Option<super::fork::SessionFork>,
 }
 
 /// The CLI to start, and what it starts with.

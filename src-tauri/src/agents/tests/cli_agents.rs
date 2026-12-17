@@ -28,6 +28,11 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*) printf '%s\n' '{"id":'$id',"result":{"userAgent":"fake-codex"}}' ;;
     *'"method":"thread/start"'*) printf '%s\n' '{"id":'$id',"result":{"thread":{"id":"thread-1"},"model":"gpt-fake"}}' ;;
+    *'"method":"thread/fork"'*)
+      from=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+      through=$(printf '%s' "$line" | sed -n 's/.*"lastTurnId":"\([^"]*\)".*/\1/p')
+      echo "forked $from through $through" >> "$log"
+      printf '%s\n' '{"id":'$id',"result":{"thread":{"id":"thread-2"},"model":"gpt-fake"}}' ;;
     *'"method":"thread/resume"'*)
       case "$line" in
         *'"threadId":"thread-1"'*) echo "resumed thread-1" >> "$log"; printf '%s\n' '{"id":'$id',"result":{"thread":{"id":"thread-1"},"model":"gpt-fake"}}' ;;
@@ -764,4 +769,50 @@ async fn a_codex_agents_reasoning_shows_as_its_thinking() {
 #[tokio::test]
 async fn a_gemini_agents_thoughts_show_as_its_thinking() {
     thinks_in("gemini", gemini("")).await;
+}
+
+#[tokio::test]
+async fn a_fork_of_a_codex_task_forks_its_thread_through_the_turn_before_the_message() {
+    let fixture = Fixture::new("codex-fork");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "Then the tests").unwrap();
+    fixture.wait_until(|| kinds(&fixture.manager.transcript(&id).unwrap()).iter().filter(|kind| **kind == "turn_ended").count() == 2).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let second = user_entries(&fixture, &id)[1];
+    let fork = fixture.manager.fork(&id, Some(second)).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert_eq!((fork.session_id.as_deref(), fork.session_runtime), (Some("thread-1"), Some(Runtime::Codex)), "still its source's thread");
+    assert!(fork.note.is_none(), "no summary: Codex copies the thread itself");
+
+    fixture.manager.send(&fork.id, "Try another way").unwrap();
+    fixture.wait_until(|| log_of(&fixture, "codex").contains("forked thread-1 through turn-1")).await;
+    fixture.wait_until(|| fixture.agent(&fork.id).agent.session_id.as_deref() == Some("thread-2")).await;
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+    assert!(fixture.agent(&fork.id).agent.session_fork.is_none(), "its thread is its own now");
+    assert_eq!(fixture.agent(&id).agent.session_id.as_deref(), Some("thread-1"), "the source keeps its own");
+}
+
+#[tokio::test]
+async fn a_fork_of_a_gemini_task_hears_a_summary_of_the_conversation() {
+    let fixture = Fixture::new("gemini-fork");
+    install_gemini(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around the readme", Some(gemini("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "Then the tests").unwrap();
+    fixture.wait_until(|| kinds(&fixture.manager.transcript(&id).unwrap()).iter().filter(|kind| **kind == "turn_ended").count() == 2).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let second = user_entries(&fixture, &id)[1];
+    let fork = fixture.manager.fork(&id, Some(second)).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert!(fork.session_id.is_none() && fork.note.is_some(), "Gemini can't copy its session, so the fork gets a summary");
+
+    fixture.manager.send(&fork.id, "Try another way").unwrap();
+    fixture.wait_until(|| fixture.agent(&fork.id).agent.session_id.is_some()).await;
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+    let prompt = sent_to(&fixture, "gemini").into_iter().rfind(|message| message["method"] == "session/prompt").unwrap().to_string();
+    assert!(prompt.contains("Look around the readme") && prompt.contains("Try another way") && !prompt.contains("Then the tests"), "{prompt}");
 }

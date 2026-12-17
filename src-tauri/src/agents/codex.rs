@@ -1,8 +1,8 @@
 //! OpenAI's Codex CLI as an agent runtime. Vixen runs `codex app-server`, Codex's long-lived
 //! JSON-RPC protocol over stdio (codex-rs/app-server/README.md in github.com/openai/codex;
 //! `codex app-server generate-json-schema` prints its schema): an `initialize` handshake, a
-//! thread per agent (`thread/start`, or `thread/resume` by the thread id saved as the agent's
-//! session), a turn per message (`turn/start`, `turn/interrupt`), and `item/*` notifications
+//! thread per agent (`thread/start`, `thread/resume` by the thread id saved as the agent's
+//! session, or `thread/fork` for a forked task, cut after a turn), a turn per message (`turn/start`, `turn/interrupt`), and `item/*` notifications
 //! for the text, reasoning, commands, file changes and MCP calls of each turn. Codex asks before it runs
 //! something with a request of its own, which becomes Vixen's permission card.
 //!
@@ -141,6 +141,11 @@ impl Codex {
             Some(thread) => {
                 params["threadId"] = json!(thread);
                 params["excludeTurns"] = json!(true);
+                // A fork copies its source's thread once, through the turn it was forked after.
+                if let Some(fork) = self.setup.fork.take() {
+                    params["lastTurnId"] = json!(fork.after);
+                    return self.request("thread/fork", params, Asked::Thread { resuming: true });
+                }
                 self.request("thread/resume", params, Asked::Thread { resuming: true })
             }
             None => self.request("thread/start", params, Asked::Thread { resuming: false }),
@@ -378,7 +383,8 @@ impl Codex {
 
     fn turn_completed(&mut self, turn: &Value) -> Reply {
         let status = turn["status"].as_str().unwrap_or("completed");
-        let mut events = Vec::new();
+        // The turn's id is where a fork made before the next message cuts the thread.
+        let mut events: Vec<Event> = turn["id"].as_str().map(|id| Event::Message { id: id.to_string() }).into_iter().collect();
         if status == "failed"
             && !self.told_error
             && let Some(error) = turn.get("error").filter(|error| !error.is_null())
@@ -566,6 +572,7 @@ mod tests {
             read_only: false,
             writable: vec![PathBuf::from("/repo/.git")],
             mcp: Some(McpAccess { url: "http://127.0.0.1:2580/mcp".into(), token: "secret".into(), allowed: vec!["mail_list".into()] }),
+            fork: None,
         }
     }
 
@@ -651,6 +658,22 @@ mod tests {
     }
 
     #[test]
+    fn a_fork_copies_its_sources_thread_through_the_turn_it_was_forked_after_once() {
+        let fork = Some(crate::agents::fork::SessionFork { after: Some("u3".into()) });
+        let mut codex = Codex::new(Setup { session: Some("t0".into()), fork, ..setup() });
+        codex.open();
+        let reply = codex.read(&line(r#"{"id":1,"result":{}}"#));
+        let forked = &reply.send[1];
+        assert_eq!(forked["method"], "thread/fork");
+        assert_eq!((forked["params"]["threadId"].as_str(), forked["params"]["lastTurnId"].as_str()), (Some("t0"), Some("u3")));
+        assert_eq!(forked["params"]["sandbox"], "workspace-write", "the fork runs with its own settings");
+        assert!(forked["params"]["config"]["mcp_servers.vixen.url"].is_string(), "and its own tools");
+        let reply = codex.read(&line(r#"{"id":2,"result":{"thread":{"id":"t9"},"model":"m"}}"#));
+        assert_eq!(reply.events, [Event::Init { session_id: "t9".into(), model: Some("m".into()) }], "the fork's own thread from now on");
+        assert_eq!(codex.open_thread()["method"], "thread/resume", "it's copied only once");
+    }
+
+    #[test]
     fn streams_a_turns_text_commands_and_tokens_into_events() {
         let mut codex = ready(setup());
         codex.input(Input::User("Run the tests".to_string().into()));
@@ -662,6 +685,7 @@ mod tests {
                 Event::ToolResult { tool_use_id: "call_1".into(), output: "1 passed\n".into(), is_error: false },
                 Event::TextDelta("All ".into()),
                 Event::Text("All tests pass.".into()),
+                Event::Message { id: "u1".into() },
                 Event::TurnEnded {
                     is_error: false,
                     cost_usd: 0.0,
@@ -746,7 +770,7 @@ mod tests {
         assert_eq!(reply.send[0]["method"], "turn/interrupt");
         assert_eq!(reply.send[0]["params"], json!({ "threadId": "t1", "turnId": "u7" }));
         let ended = codex.read(&line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u7","items":[],"status":"interrupted","error":null,"durationMs":5}}}"#));
-        assert!(matches!(ended.events[0], Event::TurnEnded { is_error: true, .. }));
+        assert!(matches!(ended.events.last(), Some(Event::TurnEnded { is_error: true, .. })));
     }
 
     #[test]
@@ -766,7 +790,7 @@ mod tests {
         let error = codex.read(&line(r#"{"method":"error","params":{"error":{"message":"401 Unauthorized","codexErrorInfo":"unauthorized","additionalDetails":null},"willRetry":false,"threadId":"t1","turnId":"u1"}}"#));
         assert_eq!(error.events, [Event::Notice { text: "Codex isn't signed in. Run `codex` once in a terminal to sign in, then try again.".into(), is_error: true }]);
         let ended = codex.read(&line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","items":[],"status":"failed","error":{"message":"401 Unauthorized","codexErrorInfo":"unauthorized"},"durationMs":5}}}"#));
-        assert_eq!(ended.events.len(), 1, "not told twice: {:?}", ended.events);
+        assert!(!ended.events.iter().any(|event| matches!(event, Event::Notice { .. })), "not told twice: {:?}", ended.events);
         assert!(codex.read(&line(r#"{"method":"error","params":{"error":{"message":"Reconnecting"},"willRetry":true}}"#)).events.is_empty());
     }
 
