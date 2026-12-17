@@ -23,6 +23,13 @@ tokio-native-tls = "0.3"
 jiff = "1.1.1"
 # Types for the UI, written to ui/rust/ by the tests.
 ts-rs = { version = "12", features = ["serde-json-impl"] }
+# Error reports from other people's Macs: panics and errors in the window, sent to Sentry.
+# Its transport is the reqwest 0.13 and native-tls already in the tree.
+sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "debug-images", "panic", "reqwest", "native-tls"] }
+
+[dev-dependencies]
+# Catches reports in tests instead of sending them.
+sentry = { version = "0.49", default-features = false, features = ["test"] }
 
 [profile.release]
 strip = true

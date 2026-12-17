@@ -10,6 +10,7 @@ mod mail_relay;
 mod process;
 mod providers;
 mod pty;
+mod reports;
 mod secrets;
 mod services;
 mod settings;
@@ -765,6 +766,7 @@ fn set_linear_key(app: AppHandle, key: String) -> Result<String, String> {
 }
 
 fn apply_preferences(app: &AppHandle, manager: &AgentManager, preferences: &Preferences) {
+    reports::set_sending(preferences.error_reports);
     let state = app.state::<AppState>();
     let providers = state.config.lock().unwrap().providers.clone();
     manager.set_options(settings::agent_options(preferences, &providers, |id| state.key_of(id)));
@@ -1124,7 +1126,15 @@ fn enter_async_runtime() -> tokio::runtime::EnterGuard<'static> {
     handle.enter()
 }
 
+/// Report an error thrown in Vixen's window. It never fails, so reporting can't cause a report.
+#[tauri::command]
+fn report_window_error(error: reports::WindowError) {
+    reports::window_error(&error);
+}
+
 fn main() {
+    // First, so a panic while Vixen starts is caught; nothing is sent until the settings say so.
+    let _reports = reports::start();
     let _inside = enter_async_runtime();
     let app = tauri::Builder::default()
         .setup(|app| {
@@ -1175,6 +1185,7 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = started.start(hub_port(std::env::var("VIXEN_HUB_PORT").ok().as_deref())).await {
                     eprintln!("Vixen's hub couldn't start: {error}");
+                    reports::error("Vixen's hub couldn't start", &error.to_string());
                 }
             });
             app.manage(hub);
@@ -1295,6 +1306,7 @@ fn main() {
             set_open_at_login,
             play_sound,
             reveal_folder,
+            report_window_error,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Vixen");

@@ -181,6 +181,7 @@ const preferences: Preferences = {
     sound: '',
     banners: true,
     mail_notifications: true,
+    error_reports: true,
 };
 
 function settingsView(): SettingsView {
@@ -260,6 +261,7 @@ function typeInShell(id: string, data: string): void {
 /** Commands that change something and send nothing back. */
 const quiet = new Set([
     'answer_permission',
+    'report_window_error',
     'finish_setup',
     'sign_in_to_claude',
     'mark_agent_seen',

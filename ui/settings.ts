@@ -174,6 +174,11 @@ function generalSectionHtml(view: SettingsView): string {
         'General',
         rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
             rowHtml('Open at login', 'Start Vixen in the menu bar when you log in.', toggleHtml('open_at_login', view.open_at_login)) +
+            rowHtml(
+                'Error reports',
+                'Send crashes and errors to Vixen’s makers, without code, prompts or keys.',
+                toggleHtml('error_reports', view.preferences.error_reports ?? true),
+            ) +
             rowHtml('Setup', 'See which agents, projects and tools Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),
     );
 }

@@ -204,6 +204,9 @@ pub struct Preferences {
     pub banners: bool,
     /// Also notify when a mail is caught.
     pub mail_notifications: bool,
+    /// Send reports of crashes and errors, without code, prompts or keys, to the people making Vixen.
+    #[serde(default = "yes")]
+    pub error_reports: bool,
 }
 
 impl Default for Preferences {
@@ -227,6 +230,7 @@ impl Default for Preferences {
             sound: "Glass".into(),
             banners: true,
             mail_notifications: false,
+            error_reports: true,
         }
     }
 }
@@ -344,6 +348,7 @@ mod tests {
         assert!(preferences.worktree_when_needed, "and worktrees only when needed");
         assert_eq!(preferences.agent_budget, "", "and no spending limit");
         assert!(preferences.watch_pull_requests, "and pull requests watched");
+        assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert_eq!(preferences.sound, "Glass");
     }
 

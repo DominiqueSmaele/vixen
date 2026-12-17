@@ -17,6 +17,9 @@ export default defineConfig({
         emptyOutDir: true,
         // The macOS web view is WebKit; this is the target Tauri recommends for it.
         target: 'safari13',
+        // Error reports from the window name the functions they were thrown in. A desktop
+        // app loads from disk, so the smaller files minifying would give don't matter.
+        minify: false,
     },
     test: {
         root: '.',

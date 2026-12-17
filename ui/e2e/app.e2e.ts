@@ -382,6 +382,31 @@ test('Allow all can be picked for a new task and in Settings', async () => {
     expect(saved.preferences.permission_mode).toBe('allowAll');
 });
 
+test('an error thrown in the window is reported once, and a refused command’s message is not', async () => {
+    const page = await open();
+    await page.eval(`(() => {
+        void Promise.reject('Choose a port of 1024 or higher.');
+        for (const n of [1, 2]) setTimeout(() => { throw new TypeError('agent is undefined'); }, 0);
+        setTimeout(() => { window.thrownTwice = true; }, 0);
+    })()`);
+    await page.waitFor('window.thrownTwice === true', 'both errors to be thrown');
+    await page.waitFor(`window.vixenFake.callsOf('report_window_error').length > 0`, 'the error to be reported');
+    const reports = (await page.calls('report_window_error')) as { error: { name: string; message: string; frames: unknown[] } }[];
+    expect(reports.map((report) => [report.error.name, report.error.message])).toEqual([['TypeError', 'agent is undefined']]);
+    expect(reports[0].error.frames.length).toBeGreaterThan(0);
+    // Thrown on purpose: they aren't the page's problems.
+    page.errors.length = 0;
+});
+
+test('error reports can be turned off in Settings', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-toggle-pref="error_reports"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the setting to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { error_reports: boolean } };
+    expect(saved.preferences.error_reports).toBe(false);
+});
+
 test('a caught mail opens with its message and its links', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');

@@ -164,7 +164,7 @@ function renderSetup(): void {
             ${projectsHtml()}
             ${toolsHtml(view)}
             <footer class="setup-foot">
-                <span class="setup-foot-hint">Everything here can be changed later in Settings.</span>
+                <span class="setup-foot-hint">Vixen sends crash reports without your code, prompts or keys. This and everything here can be changed in Settings.</span>
                 <button class="button button-primary setup-start" type="button" data-setup-action="start" title="Start (Enter)">Start</button>
             </footer>
         </div>`;

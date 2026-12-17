@@ -57,4 +57,8 @@ banners: boolean,
 /**
  * Also notify when a mail is caught.
  */
-mail_notifications: boolean, };
+mail_notifications: boolean, 
+/**
+ * Send reports of crashes and errors, without code, prompts or keys, to the people making Vixen.
+ */
+error_reports: boolean, };

@@ -4,11 +4,13 @@ import { init } from './app.ts';
 import { initAgents } from './agents.ts';
 import { initDatabases } from './databases.ts';
 import { installContextMenu } from './context-menu.ts';
+import { installErrorReports } from './error-reports.ts';
 import { initPalette } from './palette.ts';
 import { initSettings } from './settings.ts';
 import { initSetup } from './setup.ts';
 import { initTerminals } from './terminal.ts';
 
+installErrorReports();
 installContextMenu();
 void init();
 void initAgents();
