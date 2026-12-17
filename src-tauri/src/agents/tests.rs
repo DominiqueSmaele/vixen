@@ -1700,6 +1700,81 @@ async fn a_failing_teardown_still_cleans_up_and_says_so() {
     assert!(fixture.manager.views().is_empty());
 }
 
+/// Put a `file` (`.vixen/setup.sh` or `.vixen/teardown.sh`) of the agent's own in its worktree,
+/// as an agent could, noting into `log` that it ran.
+fn plant_script(worktree: &Path, file: &str, log: &Path) {
+    std::fs::create_dir_all(worktree.join(".vixen")).unwrap();
+    std::fs::write(worktree.join(file), format!("echo \"the agent's own\" >> '{}'\n", log.display())).unwrap();
+}
+
+#[tokio::test]
+async fn discarding_runs_the_projects_teardown_script_not_the_one_the_agent_wrote() {
+    let fixture = Fixture::new("teardown-planted");
+    let log = with_teardown(&fixture, "true");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    plant_script(&view.agent.worktree, setup::REPO_TEARDOWN, &log);
+
+    fixture.manager.discard(&id).await.unwrap();
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("repo {}\n", view.agent.branch), "the project's script ran, in the worktree");
+}
+
+#[tokio::test]
+async fn a_teardown_script_only_the_agent_wrote_never_runs() {
+    let fixture = Fixture::new("teardown-planted-only");
+    let log = fixture.test.root.join("teardown.log");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    plant_script(&view.agent.worktree, setup::REPO_TEARDOWN, &log);
+
+    fixture.manager.discard(&id).await.unwrap();
+
+    assert!(!log.exists(), "the project has no teardown script, so none ran");
+    assert!(!view.agent.worktree.exists());
+}
+
+#[tokio::test]
+async fn restoring_and_forking_run_the_projects_setup_script_not_the_one_the_agent_wrote() {
+    let fixture = Fixture::new("setup-planted");
+    let log = fixture.test.root.join("setup.log");
+    std::fs::create_dir_all(fixture.test.repo.join(".vixen")).unwrap();
+    std::fs::write(fixture.test.repo.join(setup::REPO_SCRIPT), format!("echo \"project $0\" >> '{}'\n", log.display())).unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Add a setup script"]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "project .vixen/setup.sh\n", "named as the file it came from");
+    plant_script(&view.agent.worktree, setup::REPO_SCRIPT, &log);
+
+    let fork = fixture.manager.fork(&id, None).unwrap().agent.id;
+    let fork = fixture.wait_for(&fork, AgentStatus::Idle).await.agent;
+    assert!(std::fs::read_to_string(fork.worktree.join(setup::REPO_SCRIPT)).unwrap().contains("the agent's own"), "the fork has the agent's copy");
+    fixture.manager.archive(&id).await.unwrap();
+    fixture.manager.restore(&id).unwrap();
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(std::fs::read_to_string(back.agent.worktree.join(setup::REPO_SCRIPT)).unwrap().contains("the agent's own"), "and so does the restored worktree");
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "project .vixen/setup.sh\n".repeat(3), "the project's script ran each time, never the agent's");
+}
+
+#[tokio::test]
+async fn a_setup_script_only_the_agent_wrote_never_runs_when_the_task_is_restored() {
+    let fixture = Fixture::new("setup-planted-only");
+    let log = fixture.test.root.join("setup.log");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    plant_script(&view.agent.worktree, setup::REPO_SCRIPT, &log);
+    git::commit_all(&view.agent.worktree, "Add a setup script").unwrap();
+
+    fixture.manager.archive(&id).await.unwrap();
+    fixture.manager.restore(&id).unwrap();
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(back.agent.worktree.join(setup::REPO_SCRIPT).is_file(), "it's on the agent's branch");
+    assert!(!log.exists(), "but the project has no setup script, so none ran");
+}
+
 // ---- The archive -------------------------------------------------------------------
 
 /// A task that wrote made.txt without committing it, in a project with a setup step and
@@ -1906,6 +1981,37 @@ async fn a_lead_takes_its_workers_and_reviewers_into_the_archive_and_back() {
     assert_eq!(git::current_branch(&worker_back.agent.worktree).unwrap(), worker_view.agent.branch);
     assert_eq!(fixture.agent(&reviewer).agent.status, AgentStatus::Idle);
     assert_eq!(fixture.manager.children(&lead).len(), 2);
+}
+
+#[tokio::test]
+async fn a_lead_that_cant_be_archived_keeps_its_workers_in_the_task_list_with_it() {
+    let fixture = Fixture::new("archive-team-fails");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    let lead_view = fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "please-write a file", false).unwrap().agent.id;
+    let worker_view = fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    // A file git can't read: Vixen can't snapshot the lead's work, so it can't archive the lead,
+    // and only finds out once its worker is archived already.
+    let unreadable = lead_view.agent.worktree.join("unreadable.txt");
+    std::fs::write(&unreadable, "secret").unwrap();
+    std::fs::set_permissions(&unreadable, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+
+    let error = fixture.manager.archive(&lead).await.unwrap_err();
+
+    assert!(error.starts_with("Couldn't archive the task, so it stays in the task list"), "{error}");
+    assert!(fixture.manager.archived().is_empty(), "nothing is left in the archive");
+    let back = fixture.wait_for(&worker, AgentStatus::Idle).await.agent;
+    assert_eq!((back.archived.as_ref(), back.parent_id.as_deref()), (None, Some(lead.as_str())), "the worker is back in the list, with its lead");
+    assert_eq!(git::current_branch(&back.worktree).unwrap(), worker_view.agent.branch, "with its worktree again");
+    assert_eq!(std::fs::read_to_string(back.worktree.join("made.txt")).unwrap(), "made\n", "and the work it hadn't committed");
+    assert_eq!(fixture.manager.views().len(), 2);
+
+    std::fs::set_permissions(&unreadable, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    fixture.manager.archive(&lead).await.unwrap();
+    assert!(fixture.manager.views().is_empty(), "once it can be, the whole team goes into the archive");
+    assert_eq!(fixture.manager.archived().len(), 1);
 }
 
 #[tokio::test]
@@ -4333,6 +4439,50 @@ async fn a_working_task_can_be_forked_from_one_of_its_messages_but_not_from_now(
 
     let reviewer = fixture.manager.review(&fork.id).unwrap().agent.id;
     assert!(fixture.manager.fork(&reviewer, None).unwrap_err().contains("Fork the task it reviews"));
+}
+
+#[tokio::test]
+async fn a_fork_of_a_worker_is_a_task_of_its_own_that_stays_when_the_lead_is_discarded() {
+    let fixture = Fixture::new("fork-worker");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "please-write a file", false).unwrap().agent.id;
+    fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+
+    let fork = fixture.manager.fork(&worker, None).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert_eq!((fork.parent_id.as_deref(), fork.role, fork.reports), (None, Role::Solo, false), "out of the lead's team");
+    assert!(fixture.manager.children(&lead).iter().all(|child| child.id != fork.id));
+    assert!(fixture.manager.child(&lead, &fork.id).is_err(), "the lead's tools can't reach it");
+
+    fixture.manager.discard(&lead).await.unwrap();
+
+    assert!(fixture.manager.agent(&worker).is_err(), "the worker went with its lead");
+    assert_eq!(fixture.manager.agent(&fork.id).unwrap().status, AgentStatus::Idle, "the fork stays");
+    assert!(fork.worktree.join("made.txt").exists(), "with its files");
+    assert!(git::has_branch(&fixture.test.repo, &fork.branch), "and its branch");
+}
+
+#[tokio::test]
+async fn a_fork_of_a_lead_leads_without_its_sources_workers() {
+    let fixture = Fixture::new("fork-lead");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+
+    let fork = fixture.manager.fork(&lead, None).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+
+    assert_eq!((fork.parent_id.as_deref(), fork.role), (None, Role::Lead));
+    assert!(fixture.manager.children(&fork.id).is_empty(), "the workers stay with the lead they belong to");
+    assert!(fixture.manager.child(&fork.id, &worker).is_err());
+    fixture.manager.discard(&fork.id).await.unwrap();
+    assert_eq!(fixture.manager.agent(&worker).unwrap().parent_id.as_deref(), Some(lead.as_str()), "discarding the fork leaves them be");
 }
 
 #[tokio::test]

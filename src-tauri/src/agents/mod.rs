@@ -1742,7 +1742,7 @@ impl AgentManager {
             self.emit_entry(id, index);
         }
 
-        self.run_setup_scripts(id, &worktree, &project.settings).await?;
+        self.run_setup_scripts(id, &worktree, project).await?;
         // An agent that was only looking is set up in the middle of its turn, and keeps its status.
         self.update(id, |saved| {
             if saved.agent.status == AgentStatus::Preparing {
@@ -1802,23 +1802,17 @@ impl AgentManager {
         (env, problems)
     }
 
-    /// Run the project's setup steps, then the repository's own `.vixen/setup.sh`.
-    async fn run_setup_scripts(&self, id: &str, worktree: &Path, settings: &ProjectSettings) -> Result<(), String> {
-        let mut scripts = Vec::new();
-        if !settings.setup_script.trim().is_empty() {
-            scripts.push(("Project setup".to_string(), settings.setup_script.clone()));
-        }
-        if worktree.join(setup::REPO_SCRIPT).is_file() {
-            scripts.push((setup::REPO_SCRIPT.to_string(), format!("bash {}", setup::REPO_SCRIPT)));
-        }
+    /// Run the project's setup steps, then the project's own `.vixen/setup.sh`, in the worktree.
+    async fn run_setup_scripts(&self, id: &str, worktree: &Path, project: &Project) -> Result<(), String> {
+        let scripts = setup::scripts("Project setup", &project.settings.setup_script, &project.path, setup::REPO_SCRIPT);
         if scripts.is_empty() {
             return Ok(());
         }
         let variables = self.script_env(id)?;
-        for (n, (name, script)) in scripts.into_iter().enumerate() {
+        for (n, (name, script, file)) in scripts.into_iter().enumerate() {
             let call = format!("setup-{n}");
             self.handle_event(id, Event::ToolUse { id: call.clone(), name: "Setup".into(), input: json!({ "name": name, "command": script }) });
-            let run = setup::run_script(&script, worktree, &variables, setup::SCRIPT_TIMEOUT).await;
+            let run = setup::run_script(&script, file, worktree, &variables, setup::SCRIPT_TIMEOUT).await;
             self.handle_event(id, Event::ToolResult { tool_use_id: call, output: run.output, is_error: !run.ok });
             if !run.ok {
                 let index = self
@@ -1829,7 +1823,7 @@ impl AgentManager {
         Ok(())
     }
 
-    /// Run the project's teardown steps, then the repository's own `.vixen/teardown.sh`, in the
+    /// Run the project's teardown steps, then the project's own `.vixen/teardown.sh`, in the
     /// agent's worktree before it goes away, with the environment setup had. Their output shows
     /// in the conversation. One that fails doesn't stop the cleanup: the sentence returned says so.
     async fn run_teardown_scripts(&self, id: &str) -> Option<String> {
@@ -1838,14 +1832,8 @@ impl AgentManager {
         if base_commit.is_empty() || looking || !worktree.is_dir() {
             return None;
         }
-        let settings = self.project(&project_id).ok()?.settings;
-        let mut scripts = Vec::new();
-        if !settings.teardown_script.trim().is_empty() {
-            scripts.push(("Project teardown".to_string(), settings.teardown_script.clone()));
-        }
-        if worktree.join(setup::REPO_TEARDOWN).is_file() {
-            scripts.push((setup::REPO_TEARDOWN.to_string(), format!("bash {}", setup::REPO_TEARDOWN)));
-        }
+        let project = self.project(&project_id).ok()?;
+        let scripts = setup::scripts("Project teardown", &project.settings.teardown_script, &project.path, setup::REPO_TEARDOWN);
         if scripts.is_empty() {
             return None;
         }
@@ -1854,10 +1842,10 @@ impl AgentManager {
             Err(error) => return Some(format!("The teardown didn't run: {error}")),
         };
         let mut failed = Vec::new();
-        for (n, (name, script)) in scripts.into_iter().enumerate() {
+        for (n, (name, script, file)) in scripts.into_iter().enumerate() {
             let call = format!("teardown-{n}-{}", new_token());
             self.log_event(id, &Event::ToolUse { id: call.clone(), name: "Teardown".into(), input: json!({ "name": name, "command": script }) });
-            let run = setup::run_script(&script, &worktree, &variables, setup::TEARDOWN_TIMEOUT).await;
+            let run = setup::run_script(&script, file, &worktree, &variables, setup::TEARDOWN_TIMEOUT).await;
             self.log_event(id, &Event::ToolResult { tool_use_id: call, output: run.output.clone(), is_error: !run.ok });
             if !run.ok {
                 // What it said last says more than its exit code, which `run_script` adds at the end.

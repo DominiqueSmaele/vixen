@@ -129,17 +129,26 @@ impl AgentManager {
         let told = if note.is_some() { " The agent gets a summary of that conversation with your next message." } else { "" };
         transcript.push(Entry::Notice { text: format!("Forked from “{title}”{since}. The original task stays as it was.{told}"), is_error: false });
 
+        // Every field is spelled out, so a field added to `Agent` later can't slip into forks
+        // from their source unnoticed.
         let agent = Agent {
             id: fork_id.clone(),
+            // A task of its own: a fork of a worker is out of its lead's team, so discarding or
+            // archiving the lead, or the lead's own tools, can't take the fork with it.
+            parent_id: None,
             forked_from: Some(ForkedFrom { agent_id: source.id.clone(), title: title.clone(), entry }),
             session_fork,
             last_message,
+            role: fork_role(source.role),
             reports: false,
             unreported: false,
             after: None,
+            project_id: source.project_id.clone(),
             title: fork_title,
             branch,
             worktree,
+            base_branch: source.base_branch.clone(),
+            start_from: source.start_from.clone(),
             base_commit: String::new(),
             session_id,
             status: AgentStatus::Preparing,
@@ -149,6 +158,11 @@ impl AgentManager {
             unseen: false,
             // A fork of an archived task is a task of its own, out in the list.
             archived: None,
+            choice: source.choice.clone(),
+            model: source.model.clone(),
+            session_runtime: source.session_runtime,
+            effort: source.effort.clone(),
+            permission_mode: source.permission_mode.clone(),
             pull_request: None,
             env: super::AgentEnv::default(),
             changed_files: Vec::new(),
@@ -160,9 +174,10 @@ impl AgentManager {
             looking: false,
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: super::pull_request::Watch::default(),
+            // The issue is the source's to close.
+            closes: None,
             created_at: now,
             updated_at: now,
-            ..source.clone()
         };
         // Its snapshots are its own too, kept from git's clean-up when the source's go.
         for checkpoint in &agent.checkpoints {
@@ -375,6 +390,17 @@ fn handoff(title: &str, entries: &[Entry]) -> String {
         "[Vixen] This task is a fork of the task “{title}”. You can't see that conversation, so here it is in short:\n\n{}\n\nYour worktree's files are as they were at that point. Carry on from there with the user's message below.",
         kept.join("\n\n")
     )
+}
+
+/// The role of a fork of a task with role `source`. A lead's fork leads too: its conversation
+/// is a lead's, and it would otherwise be left talking of a team it can no longer start. Its
+/// source's workers stay with the source; the fork starts workers of its own. Every other
+/// fork works alone.
+fn fork_role(source: Role) -> Role {
+    match source {
+        Role::Lead => Role::Lead,
+        Role::Solo | Role::Worker | Role::Reviewer => Role::Solo,
+    }
 }
 
 /// Create `worktree` on a new `branch` with the files of `snapshot`, uncommitted, on the commit

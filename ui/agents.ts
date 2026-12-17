@@ -821,12 +821,12 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                 <label class="field">
                     <span class="field-label">Setup script</span>
                     <textarea class="input mono" id="ps-script" rows="4" spellcheck="false" placeholder="composer install&#10;php artisan migrate --seed">${escapeHtml(settings.setup_script)}</textarea>
-                    <span class="field-help">Runs with bash in each new worktree before the agent starts. <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> are set. ${repoScript ? "The repository's <code>.vixen/setup.sh</code> runs after it." : 'A <code>.vixen/setup.sh</code> in the repository runs too.'}</span>
+                    <span class="field-help">Runs with bash in each new worktree before the agent starts. <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> are set. ${repoScript ? "The project's own <code>.vixen/setup.sh</code> runs after it." : "A <code>.vixen/setup.sh</code> in the project's folder runs too."}</span>
                 </label>
                 <label class="field">
                     <span class="field-label">Teardown script</span>
                     <textarea class="input mono" id="ps-teardown" rows="2" spellcheck="false" placeholder="docker compose down">${escapeHtml(settings.teardown_script)}</textarea>
-                    <span class="field-help">Runs in the worktree, with the same variables, before it's archived, discarded or merged away. ${repoTeardown ? "The repository's <code>.vixen/teardown.sh</code> runs after it." : 'A <code>.vixen/teardown.sh</code> in the repository runs too.'}</span>
+                    <span class="field-help">Runs in the worktree, with the same variables, before it's archived, discarded or merged away. ${repoTeardown ? "The project's own <code>.vixen/teardown.sh</code> runs after it." : "A <code>.vixen/teardown.sh</code> in the project's folder runs too."}</span>
                 </label>
                 <label class="field">
                     <span class="field-label">Dev command</span>

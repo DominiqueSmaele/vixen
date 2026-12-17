@@ -16,9 +16,11 @@ const FILES: &[&str] = &[".env", ".env.testing"];
 /// checkout's classes instead of the agent's.
 const FOLDERS: &[&str] = &["vendor", "node_modules", "public/build"];
 
-/// A setup script in the repository itself, run in every new worktree.
+/// A setup script in the project's folder, run in every new worktree. The project's own copy
+/// runs, never the worktree's, which its agent may have changed.
 pub const REPO_SCRIPT: &str = ".vixen/setup.sh";
-/// A teardown script in the repository itself, run in a worktree before it goes away.
+/// A teardown script in the project's folder, run in a worktree before it goes away. As with
+/// setup, the project's own copy runs.
 pub const REPO_TEARDOWN: &str = ".vixen/teardown.sh";
 /// How long a setup script may run.
 pub const SCRIPT_TIMEOUT: Duration = Duration::from_mins(15);
@@ -146,11 +148,30 @@ pub fn put_back(aside: &Path, folder: &Path) {
     let _ = std::fs::remove_dir_all(aside);
 }
 
+/// The scripts to run, in order, to set up or tear down a worktree: the project's `steps` from
+/// Vixen's settings, under `label`, then the project's own `file` (`REPO_SCRIPT` or
+/// `REPO_TEARDOWN`). Each is its name, its text and the file it came from.
+///
+/// The file is read from the project's folder, never from the worktree: the agent can change
+/// its worktree's copy, and teardown runs most often when its work is thrown away.
+pub fn scripts(label: &str, steps: &str, project: &Path, file: &'static str) -> Vec<(String, String, Option<&'static str>)> {
+    let mut scripts = Vec::new();
+    if !steps.trim().is_empty() {
+        scripts.push((label.to_string(), steps.to_string(), None));
+    }
+    if let Ok(text) = std::fs::read_to_string(project.join(file)) {
+        scripts.push((file.to_string(), text, Some(file)));
+    }
+    scripts
+}
+
 /// Run one setup or teardown script with bash in the worktree, with the agent's environment
-/// variables, for at most `timeout`.
-pub async fn run_script(script: &str, worktree: &Path, env: &[(String, String)], timeout: Duration) -> ScriptRun {
+/// variables, for at most `timeout`. A script from a file gets its name, relative to the
+/// worktree, as `$0`, as if it ran from there.
+pub async fn run_script(script: &str, file: Option<&str>, worktree: &Path, env: &[(String, String)], timeout: Duration) -> ScriptRun {
     let child = tokio::process::Command::new("/bin/bash")
         .args(["-c", script])
+        .args(file)
         .current_dir(worktree)
         .env_clear()
         .envs(env.iter().cloned())
@@ -250,7 +271,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vixen-setup-timeout-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
-        let run = run_script("sleep 30", &dir, &env, Duration::from_millis(200)).await;
+        let run = run_script("sleep 30", None, &dir, &env, Duration::from_millis(200)).await;
         assert!(!run.ok && run.output.starts_with("The script was stopped after"), "{}", run.output);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -328,10 +349,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vixen-setup-script-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string()), ("PORT".to_string(), "8123".to_string())];
-        let run = run_script("echo on $PORT && touch ready", &dir, &env, SCRIPT_TIMEOUT).await;
+        let run = run_script("echo on $PORT && touch ready", None, &dir, &env, SCRIPT_TIMEOUT).await;
         assert_eq!(run, ScriptRun { ok: true, output: "on 8123".into() });
         assert!(dir.join("ready").exists());
-        let failed = run_script("echo nope >&2; exit 4", &dir, &env, SCRIPT_TIMEOUT).await;
+        let failed = run_script("echo nope >&2; exit 4", None, &dir, &env, SCRIPT_TIMEOUT).await;
         assert!(!failed.ok && failed.output.contains("nope") && failed.output.contains("Exit code 4"), "{}", failed.output);
         let _ = std::fs::remove_dir_all(dir);
     }
