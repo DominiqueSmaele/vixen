@@ -340,6 +340,8 @@ impl Client {
 /// Streamed text on its way to the screen.
 pub(crate) enum LiveText {
     More(String),
+    /// More of the model's thinking.
+    Thinking(String),
     /// Forget the text shown so far: the request is being made again.
     Restart,
     /// The provider didn't answer and the request waits to be made again: why, and how long.
@@ -349,39 +351,46 @@ pub(crate) enum LiveText {
 type Live = dyn Fn(LiveText) + Send + Sync;
 
 /// Read a streamed reply into the body the provider would have sent whole, handing out text
-/// in batches as it arrives.
+/// and thinking in batches as they arrive.
 async fn read_stream(mut response: reqwest::Response, api: Api, live: Option<&Live>, shown: &mut bool) -> Result<Value, sse::Broken> {
     let mut parser = sse::Parser::default();
     let mut assembler = sse::Assembler::new(api);
-    let mut pending = String::new();
+    let (mut pending, mut thinking) = (String::new(), String::new());
     let mut last_sent = Instant::now();
-    let mut take = |event: sse::Event, pending: &mut String| -> Result<(), sse::Broken> {
+    let mut take = |event: sse::Event, pending: &mut String, thinking: &mut String| -> Result<(), sse::Broken> {
         if let Some(text) = assembler.take(&event)? {
             pending.push_str(&text);
         }
+        thinking.push_str(&assembler.take_thinking());
         Ok(())
     };
     loop {
         match response.chunk().await {
             Ok(Some(bytes)) => {
                 for event in parser.feed(&bytes) {
-                    take(event, &mut pending)?;
+                    take(event, &mut pending, &mut thinking)?;
                 }
             }
             Ok(None) => break,
             Err(error) => return Err(sse::Broken { message: format!("The reply broke off: {}", plain_error(&error)), retry: true }),
         }
         if let Some(live) = live
-            && !pending.is_empty()
+            && (!pending.is_empty() || !thinking.is_empty())
             && last_sent.elapsed() >= LIVE_EVERY
         {
-            live(LiveText::More(std::mem::take(&mut pending)));
+            // Thinking comes before the text it led to.
+            if !thinking.is_empty() {
+                live(LiveText::Thinking(std::mem::take(&mut thinking)));
+            }
+            if !pending.is_empty() {
+                live(LiveText::More(std::mem::take(&mut pending)));
+            }
             *shown = true;
             last_sent = Instant::now();
         }
     }
     if let Some(event) = parser.finish() {
-        take(event, &mut pending)?;
+        take(event, &mut pending, &mut thinking)?;
     }
     // Whatever text is left over comes with the finished reply.
     assembler.finish()
@@ -487,6 +496,9 @@ impl Engine {
                 None => return self.stopped(started),
             };
             self.record(Item::Assistant { api: self.setup.endpoint.api, raw: reply.raw.clone(), text: reply.text.clone(), calls: reply.calls.clone() });
+            if let Some(thought) = wire::thinking(self.setup.endpoint.api, &reply.raw) {
+                (self.emit)(Event::Thinking(thought));
+            }
             if !shown.is_empty() {
                 (self.emit)(Event::Text(shown));
             } else if self.text_tools {
@@ -593,6 +605,7 @@ impl Engine {
             return Box::new(move |text: LiveText| {
                 emit(match text {
                     LiveText::More(text) => Event::TextDelta(text),
+                    LiveText::Thinking(text) => Event::ThinkingDelta(text),
                     LiveText::Restart => Event::TextRestart,
                     LiveText::Waiting(text) => Event::Notice { text, is_error: false },
                 });
@@ -607,6 +620,7 @@ impl Engine {
                     emit(Event::TextRestart);
                 }
                 LiveText::Waiting(text) => emit(Event::Notice { text, is_error: false }),
+                LiveText::Thinking(text) => emit(Event::ThinkingDelta(text)),
                 LiveText::More(text) => {
                     written.0.push_str(&text);
                     let showable = text_tools::showable(&written.0);

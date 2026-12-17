@@ -285,21 +285,113 @@ function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
 
 /**
  * Collapse runs of consecutive tool calls into one block, so the chat reads as
- * messages with "used 4 tools" in between rather than a wall of commands.
+ * messages with "used 4 tools" in between rather than a wall of commands. Thoughts
+ * between and around those calls go in the same block; a thought among messages
+ * stands on its own.
  */
 function groupEntries(entries: Entry[]): Block[] {
     const blocks: Block[] = [];
+    let run: number[] = [];
+    const flush = () => {
+        if (run.some((index) => entries[index]?.kind === 'tool')) blocks.push({ kind: 'tools', indices: run });
+        else blocks.push(...run.map((index): Block => ({ kind: 'entry', index })));
+        run = [];
+    };
     entries.forEach((entry, index) => {
-        const last = blocks.at(-1);
-        if (entry.kind === 'tool' && last?.kind === 'tools') {
-            last.indices.push(index);
-        } else if (entry.kind === 'tool') {
-            blocks.push({ kind: 'tools', indices: [index] });
+        if (entry.kind === 'tool' || entry.kind === 'thinking') {
+            run.push(index);
         } else {
+            flush();
             blocks.push({ kind: 'entry', index });
         }
     });
+    flush();
     return blocks;
+}
+
+// ---- What an agent is doing -------------------------------------------------
+
+/**
+ * What a working agent is doing right now, for the status line and the task list. `key`
+ * names the step, so its time can be counted from when it began: a thought keeps its key
+ * from before its first word to its end.
+ */
+export type Activity = { key: string; kind: 'thinking' | 'writing' | 'tool' | 'waiting'; verb: string; detail: string };
+
+/** How long the part of a tool call an activity line quotes may be. */
+const ACTIVITY_DETAIL = 60;
+
+/** What a tool call in progress is doing, in words: "Running", "Reading". */
+const TOOL_VERBS: Record<string, string> = {
+    Bash: 'Running',
+    Setup: 'Running',
+    Read: 'Reading',
+    Write: 'Writing',
+    Edit: 'Editing',
+    MultiEdit: 'Editing',
+    NotebookEdit: 'Editing',
+    Grep: 'Searching for',
+    Glob: 'Searching for',
+    WebFetch: 'Fetching',
+    WebSearch: 'Searching the web for',
+    Task: 'Delegating',
+    Agent: 'Delegating',
+    TodoWrite: 'Updating the task list',
+    browser_open: 'Browsing',
+    browser_snapshot: 'Reading the page',
+    browser_click: 'Clicking',
+    browser_type: 'Typing',
+    browser_select: 'Choosing',
+    browser_press: 'Pressing',
+    browser_screenshot: 'Taking a screenshot',
+    browser_console: 'Reading the console',
+    browser_close: 'Closing the tab',
+};
+
+/** Shorten to `limit` characters, ending in an ellipsis when cut. */
+function truncate(text: string, limit: number): string {
+    return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
+}
+
+/** What a running agent is doing, judged from its conversation; null when it isn't running. */
+function activity(entries: Entry[], status: AgentView['status']): Activity | null {
+    if (status === 'needs_you') return { key: 'waiting', kind: 'waiting', verb: 'Waiting for your approval above', detail: '' };
+    if (status !== 'working') return null;
+    // The newest call without an answer, among the calls since the last message.
+    for (let index = entries.length - 1; index >= 0; index--) {
+        const entry = entries[index];
+        if (entry.kind === 'thinking') continue;
+        if (entry.kind !== 'tool') break;
+        if (entry.output != null) continue;
+        const name = entry.name.replace(/^mcp__vixen__/, '');
+        const verb = TOOL_VERBS[name];
+        const detail = name === 'TodoWrite' || entry.summary === entry.name ? '' : truncate(entry.summary.split('\n')[0].trim(), ACTIVITY_DETAIL);
+        return { key: `tool:${index}`, kind: 'tool', verb: verb ?? `Using ${toolLabel(name)}`, detail };
+    }
+    const lastIndex = entries.length - 1;
+    const last = entries[lastIndex];
+    if (last?.kind === 'thinking') return { key: `thinking:${lastIndex}`, kind: 'thinking', verb: 'Thinking', detail: '' };
+    if (last?.kind === 'assistant' && last.text.trim()) return { key: `writing:${lastIndex}`, kind: 'writing', verb: 'Writing', detail: '' };
+    // Before its first word, the model is thinking about what comes next, where the next entry will go.
+    return { key: `thinking:${entries.length}`, kind: 'thinking', verb: 'Thinking', detail: '' };
+}
+
+/** An activity as one line of plain text: "Running npm test…". */
+function activityText(activity: Activity): string {
+    if (activity.kind === 'waiting') return activity.verb;
+    if (!activity.detail) return `${activity.verb}…`;
+    return activity.detail.endsWith('…') ? `${activity.verb} ${activity.detail}` : `${activity.verb} ${activity.detail}…`;
+}
+
+/** When the current step began: kept while the step goes on, `now` once another begins. */
+function stepStart(previous: { key: string; since: number } | undefined, key: string, now: number): { key: string; since: number } {
+    return previous?.key === key ? previous : { key, since: now };
+}
+
+/** What a thought's row says: "Thinking…" while it goes on, then how long it took. */
+function thoughtLabel(entry: Extract<Entry, { kind: 'thinking' }>, live: boolean): string {
+    if (live) return 'Thinking…';
+    return entry.duration_ms > 0 ? `Thought for ${formatDuration(Math.max(entry.duration_ms, 1000))}` : 'Thought';
 }
 
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
@@ -679,6 +771,10 @@ export {
     upsertById,
     describeInput,
     groupEntries,
+    activity,
+    activityText,
+    stepStart,
+    thoughtLabel,
     toolNames,
     toolLabel,
     toolImages,

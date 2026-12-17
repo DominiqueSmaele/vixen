@@ -1,9 +1,10 @@
 //! Turns Claude Code's `--output-format stream-json` lines into a readable
-//! transcript: user messages, assistant text, tool calls with their results,
-//! permission requests and the end-of-turn summary.
+//! transcript: user messages, assistant text, the model's thinking, tool calls
+//! with their results, permission requests and the end-of-turn summary.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Instant;
 
 const MAX_OUTPUT_CHARS: usize = 20_000;
 /// How `browser_screenshot`'s answer starts: the saved picture's path follows, which the
@@ -55,6 +56,12 @@ pub enum Event {
         text: String,
         is_error: bool,
     },
+    /// A piece of the model's thinking still being written; the whole thought follows as
+    /// `Thinking`. Empty when a thought starts that the provider keeps hidden.
+    ThinkingDelta(String),
+    /// The model's finished thought. Empty when the provider keeps it hidden and sends only
+    /// a signature, as Claude Code often does.
+    Thinking(String),
 }
 
 /// The tokens a turn used, as the provider counted them.
@@ -121,8 +128,8 @@ fn window(value: &Value) -> Option<Window> {
     })
 }
 
-/// Parse one stdout line. Lines Vixen doesn't show (thinking, rate limits,
-/// sub-agent chatter, partial chunks) give no events.
+/// Parse one stdout line. Lines Vixen doesn't show (rate limits without windows,
+/// sub-agent chatter, pieces of tool input) give no events.
 pub fn parse_line(line: &str) -> Vec<Event> {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return Vec::new();
@@ -137,9 +144,12 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             .as_str()
             .map(|id| vec![Event::Init { session_id: id.to_string(), model: value["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string) }])
             .unwrap_or_default(),
+        Some("stream_event") => partial_message(&value["event"]).into_iter().collect(),
         Some("assistant") => content_blocks(&value)
             .filter_map(|block| match block["type"].as_str() {
                 Some("text") => block["text"].as_str().filter(|text| !text.trim().is_empty()).map(|text| Event::Text(text.to_string())),
+                Some("thinking") => Some(Event::Thinking(block["thinking"].as_str().unwrap_or_default().trim().to_string())),
+                Some("redacted_thinking") => Some(Event::Thinking(String::new())),
                 Some("tool_use") => Some(Event::ToolUse {
                     id: block["id"].as_str().unwrap_or_default().to_string(),
                     name: tool_name(block["name"].as_str().unwrap_or_default()),
@@ -174,6 +184,22 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             summary: value["result"].as_str().unwrap_or_default().to_string(),
         }],
         _ => Vec::new(),
+    }
+}
+
+/// A piece of a message Claude Code is still receiving (`--include-partial-messages`): the
+/// text and thinking as they're written. The whole blocks follow as `assistant` lines.
+fn partial_message(event: &Value) -> Option<Event> {
+    match event["type"].as_str()? {
+        // A new request: text left unfinished by the one before won't be finished.
+        "message_start" => Some(Event::TextRestart),
+        "content_block_start" => matches!(event["content_block"]["type"].as_str(), Some("thinking" | "redacted_thinking")).then(|| Event::ThinkingDelta(String::new())),
+        "content_block_delta" => match event["delta"]["type"].as_str()? {
+            "text_delta" => Some(Event::TextDelta(event["delta"]["text"].as_str()?.to_string())),
+            "thinking_delta" => Some(Event::ThinkingDelta(event["delta"]["thinking"].as_str()?.to_string())),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -290,24 +316,96 @@ pub enum Entry {
         text: String,
         is_error: bool,
     },
+    /// What the model thought before it went on. Not part of its answer.
+    Thinking {
+        /// Empty when the provider kept the thought hidden.
+        text: String,
+        /// How long it thought; 0 when Vixen couldn't tell.
+        #[serde(default)]
+        duration_ms: u64,
+        /// Still being thought.
+        #[serde(default)]
+        live: bool,
+    },
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Transcript {
     pub entries: Vec<Entry>,
+    /// When an entry was last added or changed: a thought that arrives whole took the time
+    /// since then. Not saved.
+    #[serde(skip)]
+    changed_at: Option<Instant>,
+    /// When the thought being written began. Not saved.
+    #[serde(skip)]
+    thinking_since: Option<Instant>,
+    /// A thought written piece by piece whose whole text hasn't come yet. Claude Code may
+    /// send it only once the rest of the message is written.
+    #[serde(skip)]
+    unconfirmed_thought: Option<usize>,
+    /// A thought that finished because something else began, for the screen to hear of.
+    #[serde(skip)]
+    settled: Option<usize>,
 }
 
 impl Transcript {
     pub fn push(&mut self, entry: Entry) -> usize {
+        self.settle_thinking();
         self.entries.push(entry);
+        self.changed_at = Some(Instant::now());
         self.entries.len() - 1
     }
 
     /// Fold an event into the transcript, returning the index of the entry it
     /// added or changed. Tool results land on the tool call they belong to.
     pub fn apply(&mut self, event: &Event, worktree: &str) -> Option<usize> {
+        let index = self.fold(event, worktree);
+        if index.is_some() {
+            self.changed_at = Some(Instant::now());
+        }
+        index
+    }
+
+    /// The thought that finished while applying the last event because something else
+    /// began, besides the entry `apply` returned.
+    pub fn take_settled(&mut self) -> Option<usize> {
+        self.settled.take()
+    }
+
+    fn fold(&mut self, event: &Event, worktree: &str) -> Option<usize> {
+        if !matches!(event, Event::Init { .. } | Event::Usage(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Thinking(_)) {
+            self.settle_thinking();
+        }
         match event {
             Event::Init { .. } | Event::Usage(_) => None,
+            Event::ThinkingDelta(piece) => {
+                if let Some(index) = self.live_thinking() {
+                    if let Entry::Thinking { text, .. } = &mut self.entries[index] {
+                        text.push_str(piece);
+                    }
+                    return Some(index);
+                }
+                self.thinking_since = Some(self.changed_at.unwrap_or_else(Instant::now));
+                let index = self.push(Entry::Thinking { text: piece.clone(), duration_ms: 0, live: true });
+                self.unconfirmed_thought = Some(index);
+                Some(index)
+            }
+            Event::Thinking(whole) => {
+                let streamed = self.live_thinking().or(self.unconfirmed_thought.take());
+                self.unconfirmed_thought = None;
+                let Some(index) = streamed else {
+                    let duration_ms = self.changed_at.map(elapsed_ms).unwrap_or_default();
+                    return Some(self.push(Entry::Thinking { text: whole.clone(), duration_ms, live: false }));
+                };
+                self.settle_thinking();
+                self.settled = None;
+                if let Entry::Thinking { text, .. } = &mut self.entries[index]
+                    && !whole.is_empty()
+                {
+                    text.clone_from(whole);
+                }
+                Some(index)
+            }
             Event::Text(text) => match self.live_text() {
                 Some(index) => {
                     self.entries[index] = Entry::Assistant { text: text.clone(), live: false };
@@ -325,8 +423,8 @@ impl Transcript {
                 None => Some(self.push(Entry::Assistant { text: piece.clone(), live: true })),
             },
             Event::TextRestart => {
-                let index = self.live_text()?;
-                if let Entry::Assistant { text, .. } = &mut self.entries[index] {
+                let index = self.live_text().or_else(|| self.live_thinking())?;
+                if let Entry::Assistant { text, .. } | Entry::Thinking { text, .. } = &mut self.entries[index] {
                     text.clear();
                 }
                 Some(index)
@@ -371,6 +469,25 @@ impl Transcript {
             Some(Entry::Assistant { live: true, .. }) => Some(self.entries.len() - 1),
             _ => None,
         }
+    }
+
+    /// The thought being written, if the last entry is one.
+    fn live_thinking(&self) -> Option<usize> {
+        match self.entries.last() {
+            Some(Entry::Thinking { live: true, .. }) => Some(self.entries.len() - 1),
+            _ => None,
+        }
+    }
+
+    /// The thought being written is over: something else began, or it was sent whole.
+    fn settle_thinking(&mut self) {
+        let Some(index) = self.live_thinking() else { return };
+        let since = self.thinking_since.take();
+        if let Entry::Thinking { live, duration_ms, .. } = &mut self.entries[index] {
+            *live = false;
+            *duration_ms = since.map(elapsed_ms).unwrap_or_default();
+        }
+        self.settled = Some(index);
     }
 
     /// Record the user's answer on a permission card; returns its index and the tool input.
@@ -444,6 +561,10 @@ fn element(input: &Value) -> String {
     described.or_else(|| input["ref"].as_str()).unwrap_or_default().to_string()
 }
 
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 fn relative_path(path: &str, worktree: &str) -> String {
     let prefix = format!("{}/", worktree.trim_end_matches('/'));
     path.strip_prefix(&prefix).unwrap_or(path).to_string()
@@ -492,12 +613,113 @@ mod tests {
     }
 
     #[test]
-    fn parses_assistant_text_and_tool_calls_but_skips_thinking() {
-        let line = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"On it."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/w/a.php"}}]},"parent_tool_use_id":null}"#;
+    fn parses_assistant_thinking_text_and_tool_calls() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm\n","signature":"EqQB"},{"type":"text","text":"On it."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/w/a.php"}}]},"parent_tool_use_id":null}"#;
         let events = parse_line(line);
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0], Event::Text("On it.".into()));
-        assert!(matches!(&events[1], Event::ToolUse { name, .. } if name == "Read"));
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], Event::Thinking("hmm".into()));
+        assert_eq!(events[1], Event::Text("On it.".into()));
+        assert!(matches!(&events[2], Event::ToolUse { name, .. } if name == "Read"));
+    }
+
+    #[test]
+    fn a_hidden_thought_with_only_a_signature_gives_an_empty_thinking_event() {
+        let signed = r#"{"type":"assistant","message":{"id":"msg_01","role":"assistant","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"","signature":"EpYCCkgIBxABGAIqQ"}]},"parent_tool_use_id":null,"session_id":"s","uuid":"u1"}"#;
+        assert_eq!(parse_line(signed), vec![Event::Thinking(String::new())]);
+        let redacted = r#"{"type":"assistant","message":{"content":[{"type":"redacted_thinking","data":"EmwKAhgBEgy3va3"}]},"parent_tool_use_id":null}"#;
+        assert_eq!(parse_line(redacted), vec![Event::Thinking(String::new())]);
+    }
+
+    #[test]
+    fn parses_thinking_and_text_as_claude_code_streams_them() {
+        let lines = [
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5-5"}},"session_id":"s","parent_tool_use_id":null,"uuid":"u1"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}},"session_id":"s","parent_tool_use_id":null,"uuid":"u2"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"391 is 17"}},"session_id":"s","parent_tool_use_id":null,"uuid":"u3"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqQB"}},"session_id":"s","parent_tool_use_id":null,"uuid":"u4"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}},"session_id":"s","parent_tool_use_id":null,"uuid":"u5"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"No."}},"session_id":"s","parent_tool_use_id":null,"uuid":"u6"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"co"}},"session_id":"s","parent_tool_use_id":null,"uuid":"u7"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"inside"}},"session_id":"s","parent_tool_use_id":"toolu_9","uuid":"u8"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_stop"},"session_id":"s","parent_tool_use_id":null,"uuid":"u9"}"#,
+        ];
+        let events: Vec<Event> = lines.iter().flat_map(|line| parse_line(line)).collect();
+        assert_eq!(events, vec![Event::TextRestart, Event::ThinkingDelta(String::new()), Event::ThinkingDelta("391 is 17".into()), Event::TextDelta("No.".into())]);
+    }
+
+    #[test]
+    fn a_streamed_thought_finishes_with_its_duration_when_the_text_begins() {
+        let mut transcript = Transcript::default();
+        transcript.push(Entry::User { text: "Is 391 prime?".into(), images: Vec::new() });
+        assert_eq!(transcript.apply(&Event::ThinkingDelta(String::new()), "/w"), Some(1));
+        assert_eq!(transcript.apply(&Event::ThinkingDelta("391 is ".into()), "/w"), Some(1));
+        assert_eq!(transcript.apply(&Event::ThinkingDelta("17 × 23".into()), "/w"), Some(1));
+        assert!(matches!(&transcript.entries[1], Entry::Thinking { text, live: true, .. } if text == "391 is 17 × 23"));
+        assert_eq!(transcript.take_settled(), None);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(transcript.apply(&Event::TextDelta("No".into()), "/w"), Some(2));
+        assert_eq!(transcript.take_settled(), Some(1), "the screen hears the thought finished");
+        let Entry::Thinking { live, duration_ms, .. } = &transcript.entries[1] else { panic!() };
+        assert!(!live);
+        assert!(*duration_ms >= 20, "timed from the user's message: {duration_ms}");
+
+        // Claude Code may send the whole thought only with the rest of the message.
+        assert_eq!(transcript.apply(&Event::Thinking("391 is 17 × 23.".into()), "/w"), Some(1));
+        assert_eq!(transcript.apply(&Event::Text("No: 17 × 23.".into()), "/w"), Some(2));
+        assert_eq!(transcript.entries.len(), 3, "no second thought");
+        assert!(matches!(&transcript.entries[1], Entry::Thinking { text, live: false, .. } if text == "391 is 17 × 23."));
+        assert!(matches!(&transcript.entries[2], Entry::Assistant { text, .. } if text == "No: 17 × 23."));
+    }
+
+    #[test]
+    fn a_hidden_thought_keeps_no_text_but_still_its_time() {
+        let mut transcript = Transcript::default();
+        transcript.push(Entry::User { text: "Go".into(), images: Vec::new() });
+        transcript.apply(&Event::ThinkingDelta(String::new()), "/w");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(transcript.apply(&Event::Thinking(String::new()), "/w"), Some(1));
+        assert_eq!(transcript.take_settled(), None, "the entry the event changed is told anyway");
+        let Entry::Thinking { text, live, duration_ms } = &transcript.entries[1] else { panic!() };
+        assert!(text.is_empty() && !live && *duration_ms >= 20);
+
+        // A thought that arrives whole took the time since the last thing that happened.
+        transcript.apply(&Event::ToolUse { id: "t1".into(), name: "Bash".into(), input: json!({ "command": "ls" }) }, "/w");
+        transcript.apply(&Event::ToolResult { tool_use_id: "t1".into(), output: "a".into(), is_error: false }, "/w");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(transcript.apply(&Event::Thinking("Done.".into()), "/w"), Some(3));
+        assert!(matches!(&transcript.entries[3], Entry::Thinking { live: false, duration_ms, .. } if *duration_ms >= 20));
+    }
+
+    #[test]
+    fn a_retried_request_drops_the_thought_it_was_writing() {
+        let mut transcript = Transcript::default();
+        transcript.apply(&Event::ThinkingDelta("first try".into()), "/w");
+        assert_eq!(transcript.apply(&Event::TextRestart, "/w"), Some(0));
+        transcript.apply(&Event::ThinkingDelta("second".into()), "/w");
+        assert!(matches!(&transcript.entries[..], [Entry::Thinking { text, live: true, .. }] if text == "second"));
+        // A message Vixen adds ends the thought too.
+        transcript.push(Entry::Notice { text: "Stopped.".into(), is_error: false });
+        assert!(matches!(&transcript.entries[0], Entry::Thinking { live: false, .. }));
+    }
+
+    #[test]
+    fn transcripts_saved_before_thinking_was_shown_still_load() {
+        let older = r#"{"entries": [
+            {"kind": "user", "text": "Fix the mail filter"},
+            {"kind": "assistant", "text": "On it."},
+            {"kind": "tool", "id": "t1", "name": "Bash", "summary": "ls", "input": {"command": "ls"}, "output": "a", "is_error": false},
+            {"kind": "turn_ended", "is_error": false, "cost_usd": 0.01, "duration_ms": 2500},
+            {"kind": "notice", "text": "Vixen was closed while this agent was working.", "is_error": false}
+        ]}"#;
+        let transcript: Transcript = serde_json::from_str(older).unwrap();
+        assert_eq!(transcript.entries.len(), 5);
+        assert!(!transcript.entries.iter().any(|entry| matches!(entry, Entry::Thinking { .. })));
+
+        let thought: Entry = serde_json::from_str(r#"{"kind": "thinking", "text": "hmm"}"#).unwrap();
+        assert_eq!(thought, Entry::Thinking { text: "hmm".into(), duration_ms: 0, live: false });
+        let saved = serde_json::to_value(Entry::Thinking { text: String::new(), duration_ms: 1200, live: false }).unwrap();
+        assert_eq!(saved, json!({"kind": "thinking", "text": "", "duration_ms": 1200, "live": false}));
     }
 
     #[test]
@@ -532,6 +754,8 @@ mod tests {
         assert!(parse_line(sub_agent).is_empty());
         assert!(parse_line(r#"{"type":"rate_limit_event"}"#).is_empty());
         assert!(parse_line(r#"{"type":"system","subtype":"thinking_tokens"}"#).is_empty());
+        let sub_agent_thought = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"inside"}]},"parent_tool_use_id":"toolu_9"}"#;
+        assert!(parse_line(sub_agent_thought).is_empty());
         assert!(parse_line("not json").is_empty());
     }
 

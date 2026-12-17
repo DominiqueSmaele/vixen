@@ -43,6 +43,7 @@ type Menu = 'model' | 'project';
 type ProvidersChanged = { providers: Provider[]; kinds: Kind[]; preferences: Preferences };
 
 type ToolEntry = Extract<Entry, { kind: 'tool' }>;
+type ThinkingEntry = Extract<Entry, { kind: 'thinking' }>;
 
 type AgentState = {
     projects: Project[];
@@ -88,6 +89,10 @@ type AgentState = {
     /** How much more an agent that reached its spending limit may spend, from the Settings page. */
     budgetStep: number;
     templates: Template[];
+    /** When each working agent's current step began (`Agents.stepStart`), for the time the status line counts. */
+    steps: Record<string, { key: string; since: number }>;
+    /** What each working agent is doing, as the task list says it under the title. */
+    activities: Record<string, string>;
 };
 
 const agentState: AgentState = {
@@ -142,7 +147,18 @@ const agentState: AgentState = {
     baseChoice: null,
     budgetStep: 5,
     templates: [],
+    steps: {},
+    activities: {},
 };
+
+/** What the conversation shows block by block, so an update replaces only the blocks that changed. */
+const shownTranscript: { list: Element | null; blocks: string[] } = { list: null, blocks: [] };
+/** The status line as last drawn, so the spinner keeps turning when nothing in it changed. */
+let shownStatusLine = '';
+/** Counts the seconds of the current step while a working agent is on screen. */
+let stepTimer: ReturnType<typeof setInterval> | null = null;
+/** Assistant messages as HTML, by entry: only the one being written changes. */
+const markdownCache = new WeakMap<Entry, string>();
 
 /** Each tool's icon in the conversation, by the tool's name. */
 const toolIcons: Record<string, string> = {
@@ -263,7 +279,11 @@ function taskCard(agent: AgentView): string {
                 ${cardStatus(agent)}
             </span>
             <span class="task-title">${escapeHtml(agent.title)}</span>
-            <span class="task-line task-branch">${agentIcons.branch}<span>${escapeHtml(Agents.branchLine(agent))}</span></span>
+            ${
+                agent.status === 'working' && agentState.activities[agent.id]
+                    ? `<span class="task-line task-activity" title="${escapeHtml(agentState.activities[agent.id])}">${escapeHtml(agentState.activities[agent.id])}</span>`
+                    : `<span class="task-line task-branch">${agentIcons.branch}<span>${escapeHtml(Agents.branchLine(agent))}</span></span>`
+            }
         </button>`;
 }
 
@@ -373,11 +393,13 @@ function renderAgentMain(): void {
                     <div class="agent-body" id="agent-body"></div>
                     ${agentState.panelOpen ? `<aside class="side-panel" id="side-panel">${sidePanelHtml(agent)}</aside>` : ''}
                 </div>
-                ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line">${statusLineHtml(agent)}</div>${composerHtml(agent)}</div>` : ''}
+                ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line"></div>${composerHtml(agent)}</div>` : ''}
             </div>
             ${agentState.terminalOpen ? `<aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
         </div>`;
     renderTerminalPanel(agent);
+    shownStatusLine = '';
+    renderStatusLine();
 
     if (agentState.view === 'chat') {
         renderTranscript(true);
@@ -450,8 +472,11 @@ function statusLineHtml(agent: AgentView): string {
                 : 'Starts when another agent finishes: you limit how many work at once';
             return `<div class="status-line">${agentIcons.clock} ${why}<button class="link-button" data-action="start-now">Start now</button></div>`;
         }
-        case 'working':
-            return `<div class="status-line"><span class="spinner"></span> Working${tools ? ` · ${tools} tool ${tools === 1 ? 'call' : 'calls'}` : ''}<button class="link-button" data-action="stop">Stop</button></div>`;
+        case 'working': {
+            const doing = currentActivity(agent);
+            const count = tools ? `<span class="status-count">· ${tools} tool ${tools === 1 ? 'call' : 'calls'}</span>` : '';
+            return `<div class="status-line"><span class="spinner"></span><span class="status-activity">${doing ? activityHtml(doing) : 'Working…'}</span><span class="status-elapsed" id="status-elapsed"></span>${count}<button class="link-button" data-action="stop">Stop</button></div>`;
+        }
         case 'needs_you':
             return `<div class="status-line attention">${agentIcons.shield} Waiting for your approval above<button class="link-button" data-action="stop">Stop</button></div>`;
         case 'failed':
@@ -1279,6 +1304,35 @@ function toolRowHtml(entry: ToolEntry, index: number, agent: AgentView): string 
         </div>`;
 }
 
+/** Whether a thought is still going on: the agent's last entry, while it works. */
+function isLiveThought(entries: Entry[], index: number, agent: AgentView): boolean {
+    const entry = entries[index];
+    return entry?.kind === 'thinking' && entry.live && index === entries.length - 1 && agent.status === 'working';
+}
+
+/** A thought: "Thought for 12s", which opens to its text when there is one. */
+function thoughtHtml(entry: ThinkingEntry, index: number, agent: AgentView, live: boolean, block: boolean): string {
+    const key = `${agent.id}:t${index}`;
+    const text = entry.text.trim();
+    const open = !!text && agentState.expanded.has(key);
+    const label = `<span>${escapeHtml(Agents.thoughtLabel(entry, live))}</span>`;
+    const marker = live ? '<span class="spinner"></span>' : text ? `<span class="tool-group-chevron">${agentIcons.chevron}</span>` : '<span class="thought-dot"></span>';
+    const row = text ? `<button class="thought-row" data-toggle="${key}" aria-expanded="${open}">${marker}${label}</button>` : `<div class="thought-row">${marker}${label}</div>`;
+    return `
+        <div class="${block ? 'block ' : ''}thought ${open ? 'open' : ''} ${live ? 'live' : ''}" data-entry="${index}">
+            ${row}
+            ${open ? `<div class="thought-text markdown">${Agents.renderMarkdown(text)}</div>` : ''}
+        </div>`;
+}
+
+/** A row of an open tool group: a tool call, or a thought between calls. */
+function groupRowHtml(entries: Entry[], index: number, agent: AgentView): string {
+    const entry = entries[index];
+    if (entry?.kind === 'tool') return toolRowHtml(entry, index, agent);
+    if (entry?.kind === 'thinking') return thoughtHtml(entry, index, agent, isLiveThought(entries, index, agent), false);
+    return '';
+}
+
 function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView, isLast: boolean): string {
     const key = `${agent.id}:g${indices[0]}`;
     const open = agentState.expanded.has(key);
@@ -1286,10 +1340,16 @@ function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView, is
         const entry = entries[index];
         return entry?.kind === 'tool' ? [{ entry, index }] : [];
     });
-    const running = isLast && isBusy(agent) && tools.at(-1)?.entry.output == null;
+    // What's going on in the group now: calls without a result, and a thought being written.
+    const inProgress = indices.filter((index) => {
+        const entry = entries[index];
+        return entry?.kind === 'tool' ? entry.output == null : isLiveThought(entries, index, agent);
+    });
+    const running = isLast && isBusy(agent) && inProgress.length > 0;
     const errors = tools.filter(({ entry }) => entry.is_error).length;
     const count = tools.length;
-    const label = running ? `Using ${count === 1 ? 'a tool' : `${count} tools`}` : `Used ${count === 1 ? 'a tool' : `${count} tools`}`;
+    const calling = running && tools.some(({ entry }) => entry.output == null);
+    const label = calling ? `Using ${count === 1 ? 'a tool' : `${count} tools`}` : `Used ${count === 1 ? 'a tool' : `${count} tools`}`;
     // Screenshots show without opening the group: they're what the agent saw.
     const images = Agents.toolImages(entries, indices);
     const shots = images.length
@@ -1303,7 +1363,14 @@ function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView, is
                 <span class="tool-group-names">${escapeHtml(Agents.toolNames(entries, indices))}</span>
                 ${errors ? `<span class="tool-group-errors">${errors} failed</span>` : ''}
             </button>
-            ${open ? `<div class="tool-list">${tools.map(({ entry, index }) => toolRowHtml(entry, index, agent)).join('')}</div>` : ''}
+            ${
+                open
+                    ? `<div class="tool-list">${indices.map((index) => groupRowHtml(entries, index, agent)).join('')}</div>`
+                    : running && inProgress.length
+                      ? // Closed, it still shows what it's doing now, without being opened.
+                        `<div class="tool-list tool-list-live">${inProgress.map((index) => groupRowHtml(entries, index, agent)).join('')}</div>`
+                      : ''
+            }
             ${shots}
         </div>`;
 }
@@ -1332,7 +1399,11 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
         case 'assistant':
             // A reply being written can be empty for a moment (a retried request).
             if (!entry.text.trim()) return '';
-            return `<div class="block message-assistant markdown" data-entry="${index}">${Agents.renderMarkdown(entry.text)}</div>`;
+            return `<div class="block message-assistant markdown" data-entry="${index}">${markdownOf(entry)}</div>`;
+        case 'thinking': {
+            const entries = agentState.transcripts[agent.id] ?? [];
+            return thoughtHtml(entry, index, agent, isLiveThought(entries, index, agent), true);
+        }
         case 'permission': {
             const decided = entry.decision != null;
             return `
@@ -1364,7 +1435,27 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
     }
 }
 
-/** Re-render the conversation, staying pinned to the bottom when the reader was there. */
+function markdownOf(entry: Extract<Entry, { kind: 'assistant' }>): string {
+    let html = markdownCache.get(entry);
+    if (html === undefined) {
+        html = Agents.renderMarkdown(entry.text);
+        markdownCache.set(entry, html);
+    }
+    return html;
+}
+
+/** One element made from HTML a block function wrote. */
+function elementFrom(html: string): Element {
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    return template.content.firstElementChild ?? document.createElement('div');
+}
+
+/**
+ * Draw the conversation, staying pinned to the bottom when the reader was there. Only the
+ * blocks whose HTML changed are replaced, so an update while the agent works doesn't redraw
+ * the whole conversation.
+ */
 function renderTranscript(jumpToBottom = false): void {
     const body = $('#agent-body');
     const agent = selectedAgent();
@@ -1373,21 +1464,99 @@ function renderTranscript(jumpToBottom = false): void {
     const entries = agentState.transcripts[agent.id] ?? [];
     const stick = jumpToBottom || body.scrollHeight - body.scrollTop - body.clientHeight < 120;
     const previousScroll = body.scrollTop;
-    const blocks = Agents.groupEntries(entries);
+    const blocks = Agents.groupEntries(entries).map((block, position, all) => {
+        const html = block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent, position === all.length - 1) : entryHtml(entries[block.index], block.index, agent);
+        // Every block is one element, an empty one hidden, so blocks and elements line up.
+        return html.trim() || '<div hidden></div>';
+    });
 
-    body.innerHTML = `<div class="transcript">${blocks
-        .map((block, position) =>
-            block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent, position === blocks.length - 1) : entryHtml(entries[block.index], block.index, agent),
-        )
-        .join('')}</div>`;
+    const list = body.firstElementChild;
+    if (!list || list !== shownTranscript.list || !list.classList.contains('transcript')) {
+        body.innerHTML = `<div class="transcript">${blocks.join('')}</div>`;
+        shownTranscript.list = body.firstElementChild;
+    } else {
+        blocks.forEach((html, position) => {
+            const shown = list.children[position];
+            if (!shown) list.append(elementFrom(html));
+            else if (shownTranscript.blocks[position] !== html) shown.replaceWith(elementFrom(html));
+        });
+        while (list.children.length > blocks.length) list.lastElementChild?.remove();
+    }
+    shownTranscript.blocks = blocks;
     body.scrollTop = stick ? body.scrollHeight : previousScroll;
     loadImages(body);
+}
+
+/** What the selected agent is doing, noting when that step began. */
+function currentActivity(agent: AgentView): Agents.Activity | null {
+    const doing = Agents.activity(agentState.transcripts[agent.id] ?? [], agent.status);
+    if (doing) agentState.steps[agent.id] = Agents.stepStart(agentState.steps[agent.id], doing.key, Date.now());
+    return doing;
+}
+
+/** "Running `npm test`…": the part of a tool call it quotes in code style. */
+function activityHtml(doing: Agents.Activity): string {
+    if (!doing.detail) return escapeHtml(Agents.activityText(doing));
+    const ellipsis = doing.detail.endsWith('…') ? '' : '…';
+    return `${escapeHtml(doing.verb)} <code>${escapeHtml(doing.detail)}</code>${ellipsis}`;
 }
 
 function renderStatusLine(): void {
     const line = $('#status-line');
     const agent = selectedAgent();
-    if (line && agent) line.innerHTML = statusLineHtml(agent);
+    if (line && agent) {
+        const html = statusLineHtml(agent);
+        if (html !== shownStatusLine || !line.firstElementChild) {
+            line.innerHTML = html;
+            shownStatusLine = html;
+        }
+        showStepTime();
+    }
+    keepStepTimer();
+}
+
+/** The time the current step has taken, next to what the agent is doing. */
+function showStepTime(): void {
+    const agent = selectedAgent();
+    const elapsed = $('#status-elapsed');
+    const step = agent ? agentState.steps[agent.id] : undefined;
+    if (elapsed) elapsed.textContent = step ? Agents.formatDuration(Date.now() - step.since) : '';
+}
+
+/** Tick once a second only while a working agent's conversation is on screen. */
+function keepStepTimer(): void {
+    const agent = selectedAgent();
+    const wanted = agent?.status === 'working' && agentState.view === 'chat' && document.visibilityState === 'visible' && !!$('#status-elapsed');
+    if (wanted && !stepTimer) stepTimer = setInterval(showStepTime, 1000);
+    if (!wanted && stepTimer) {
+        clearInterval(stepTimer);
+        stepTimer = null;
+    }
+}
+
+/**
+ * Keep the task list's line about what an agent is doing up to date, changing only that
+ * card when it's drawn.
+ */
+function noteActivity(agentId: string, latest: Entry | null, redraw = true): void {
+    const agent = agentState.agents.find((candidate) => candidate.id === agentId);
+    if (!agent) return;
+    // Without its conversation loaded, the latest entry tells enough for one line.
+    const doing = Agents.activity(agentState.transcripts[agentId] ?? (latest ? [latest] : []), agent.status);
+    const text = doing ? Agents.activityText(doing) : '';
+    if (agentState.activities[agentId] === text || !redraw) {
+        agentState.activities[agentId] = text;
+        return;
+    }
+    agentState.activities[agentId] = text;
+    const card = document.querySelector(`.task-card[data-agent="${CSS.escape(agentId)}"]`);
+    const line = card?.querySelector('.task-activity');
+    if (line && text) {
+        line.textContent = text;
+        line.setAttribute('title', text);
+    } else if (card && agent.status === 'working') {
+        renderTaskList();
+    }
 }
 
 // ---- Diff ------------------------------------------------------------------------------
@@ -1572,6 +1741,7 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
     }
     renderTaskList();
     agentState.transcripts[id] = await call<Entry[]>('agent_transcript', { id });
+    noteActivity(id, null);
     if (agentState.selectedAgentId !== id) return;
     renderAgentMain();
     markSeenIfLooking();
@@ -2309,6 +2479,10 @@ function bindAgentEvents(): void {
     });
 
     window.addEventListener('focus', markSeenIfLooking);
+    document.addEventListener('visibilitychange', () => {
+        showStepTime();
+        keepStepTimer();
+    });
 
     // Keep the relative times in the task list fresh.
     setInterval(renderTaskList, 60_000);
@@ -2318,6 +2492,7 @@ async function listenToAgents(): Promise<void> {
     await listen<AgentView>('agent-changed', ({ payload }) => {
         const previous = agentState.agents.find((agent) => agent.id === payload.id);
         agentState.agents = Agents.upsertById(agentState.agents, payload);
+        if (previous?.status !== payload.status) noteActivity(payload.id, null, false);
         renderTaskList();
 
         // What any agent changed can make or end an overlap with the one shown.
@@ -2358,8 +2533,13 @@ async function listenToAgents(): Promise<void> {
 
     await listen<AgentEntry>('agent-entry', ({ payload }) => {
         const entries = agentState.transcripts[payload.agent_id];
-        if (!entries) return;
+        if (!entries) {
+            // The task list still says what an agent whose conversation isn't loaded is doing.
+            noteActivity(payload.agent_id, payload.entry);
+            return;
+        }
         agentState.transcripts[payload.agent_id] = Agents.applyEntry(entries, payload.index, payload.entry);
+        noteActivity(payload.agent_id, payload.entry);
         if (payload.agent_id === agentState.selectedAgentId) {
             renderTranscript();
             renderStatusLine();

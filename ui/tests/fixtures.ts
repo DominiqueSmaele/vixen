@@ -75,6 +75,16 @@ export function tool(name: string, image?: string): Entry {
     return { kind: 'tool', id: name, name, summary: name, input: null, output: null, is_error: false, ...(image ? { image } : {}) };
 }
 
+/** A tool call with what the conversation shows of it; `output` null while it runs. */
+export function call(name: string, summary: string, output: string | null = null): Entry {
+    return { kind: 'tool', id: `${name}:${summary}`, name, summary, input: null, output, is_error: false };
+}
+
+/** A thought: empty text when the provider kept it hidden. */
+export function thought(text = '', fields: { duration_ms?: number; live?: boolean } = {}): Entry {
+    return { kind: 'thinking', text, duration_ms: 0, live: false, ...fields };
+}
+
 export function permission(): Entry {
     return { kind: 'permission', request_id: 'request', tool_name: 'Bash', summary: 'ls', input: null, decision: null };
 }

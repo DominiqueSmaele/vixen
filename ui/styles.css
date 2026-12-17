@@ -2675,6 +2675,15 @@ svg.provider-icon.plain {
     font-size: 11.5px;
 }
 
+/* What a working agent is doing, in place of its branch. */
+.task-activity {
+    display: block;
+    overflow: hidden;
+    color: var(--muted);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .task-branch svg {
     width: 11px;
     height: 11px;
@@ -3193,6 +3202,53 @@ svg.provider-icon.plain {
     border-left: 1px solid var(--border-strong);
 }
 
+.tool-list-live {
+    margin-top: 6px;
+}
+
+/* The model's thinking: one quiet row that opens to the thought. */
+.thought-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 100%;
+    padding: 2px 0;
+    border: 0;
+    background: transparent;
+    color: var(--faint);
+    font: inherit;
+    font-size: 12.5px;
+    text-align: left;
+    cursor: default;
+}
+
+button.thought-row:hover {
+    color: var(--text);
+}
+
+.thought.open .tool-group-chevron svg {
+    transform: rotate(90deg);
+}
+
+.thought-dot {
+    flex-shrink: 0;
+    width: 12px;
+    height: 12px;
+    background: radial-gradient(circle, var(--faint) 2px, transparent 2.5px);
+}
+
+.thought-text {
+    margin: 6px 0 2px 5px;
+    padding-left: 12px;
+    border-left: 1px solid var(--border-strong);
+    color: var(--muted);
+    font-size: 12.5px;
+}
+
+.tool-list .thought {
+    padding: 2px 9px;
+}
+
 .tool-row {
     display: flex;
     align-items: center;
@@ -3533,6 +3589,26 @@ button.panel-row:hover {
 .status-line svg {
     width: 14px;
     height: 14px;
+}
+
+.status-activity {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.status-activity code {
+    font-family: var(--mono);
+    font-size: 11.5px;
+}
+
+.status-elapsed,
+.status-count {
+    flex-shrink: 0;
+    color: var(--faint);
+    font-variant-numeric: tabular-nums;
 }
 
 .status-line.attention {
