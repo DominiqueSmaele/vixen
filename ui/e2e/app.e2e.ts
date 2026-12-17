@@ -607,6 +607,7 @@ test('⌘K finds a task as you type and opens it with Enter', async () => {
     const page = await open();
     await page.press('k', { meta: true });
     await page.waitFor(`document.activeElement?.id === 'palette-input'`, 'the palette to take the keyboard');
+    expect(await page.eval<string>(`getComputedStyle(document.querySelector('#palette')).backdropFilter`), 'the window behind is blurred').toContain('blur');
     expect(await page.text('#palette-list')).toContain('New task in shop');
     await page.type('checkout');
     await page.waitFor(`document.querySelectorAll('.palette-item').length === 1`, 'one task to match');

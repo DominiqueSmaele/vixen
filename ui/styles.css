@@ -4871,6 +4871,9 @@ a.panel-row {
     align-items: flex-start;
     padding-top: 14vh;
     background: rgba(10, 10, 20, 0.28);
+    /* The window behind stays recognisable, but out of the way. */
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
     animation: fade 0.12s var(--ease);
 }
 
