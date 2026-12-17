@@ -2172,7 +2172,9 @@ impl AgentManager {
                 return;
             }
             let unknown = changes_unknown_files(tool_name, input);
-            if !unknown && (ruling == Some(Ruling::Allow) || self.decide_for_vixen_tools(id, tool_name, input) == Some(Decision::Allow)) {
+            // A rule never lets a command out of the sandbox: only the user does (see `decide_in`).
+            let ruled = ruling == Some(Ruling::Allow) && !engine::tools::leaves_sandbox(tool_name, input);
+            if !unknown && (ruled || self.decide_for_vixen_tools(id, tool_name, input) == Some(Decision::Allow)) {
                 self.write(id, Input::Permission { request_id: request_id.clone(), allow: true, input: input.clone() });
                 return;
             }
@@ -2343,7 +2345,7 @@ impl AgentManager {
             }
             return true;
         }
-        if looking && engine::tools::changes_things(tool_name) {
+        if looking && engine::tools::changes_things(tool_name) && !engine::tools::leaves_sandbox(tool_name, input) {
             // A command that only reads: it may look around the project.
             self.write(id, Input::Permission { request_id: request_id.to_string(), allow: true, input: input.clone() });
             return true;

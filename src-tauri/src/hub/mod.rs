@@ -404,7 +404,12 @@ impl AgentTools for HubTools {
     }
 
     fn decide(&self, agent_id: &str, permission_mode: &str, name: &str, input: &Value) -> Decision {
-        if tools::is_ours(&self.0, agent_id, name) { tools::decide(permission_mode, name, input) } else { crate::engine::tools::decide(permission_mode, name, input) }
+        if tools::is_ours(&self.0, agent_id, name) {
+            return tools::decide(permission_mode, name, input);
+        }
+        // Commands of an agent on Vixen's tools run in Vixen's sandbox when it's on.
+        let sandboxed = self.0.agents().and_then(|agents| agents.vixen_tools(agent_id)).is_some_and(|vixen| vixen.toolbox.sandbox.is_some());
+        crate::engine::tools::decide_in(permission_mode, name, input, sandboxed)
     }
 
     fn stopped(&self, agent_id: &str) {

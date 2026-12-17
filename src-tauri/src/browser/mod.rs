@@ -236,8 +236,12 @@ impl Browser {
         let (child_reads, we_write) = std::io::pipe().map_err(pipe_error)?;
         let (we_read, child_writes) = std::io::pipe().map_err(pipe_error)?;
         let mut command = tokio::process::Command::new(&program);
+        command.args(SWITCHES);
+        // In an agent's sandbox (its tests start this browser) Chrome can't start a sandbox of its own.
+        if std::env::var_os(crate::engine::sandbox::SANDBOXED_VARIABLE).is_some() {
+            command.arg("--no-sandbox");
+        }
         command
-            .args(SWITCHES)
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("about:blank")
             .stdin(std::process::Stdio::null())

@@ -7,6 +7,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { env } from 'node:process';
 import type { Readable, Writable } from 'node:stream';
 import { createServer, type ViteDevServer } from 'vite-plus';
 import type { Scenario } from './fake-backend.ts';
@@ -72,9 +73,11 @@ export class Chrome {
 
     static launch(): Chrome {
         const profile = mkdtempSync(join(tmpdir(), 'vixen-ui-chrome-'));
+        // In an agent's sandbox (Vixen sets VIXEN_SANDBOX) Chrome can't start a sandbox of its own.
+        const sandboxed = env.VIXEN_SANDBOX ? ['--no-sandbox'] : [];
         const child = spawn(
             chromePath(),
-            ['--remote-debugging-pipe', '--no-first-run', '--use-mock-keychain', '--hide-scrollbars', '--mute-audio', `--user-data-dir=${profile}`, 'about:blank'],
+            ['--remote-debugging-pipe', '--no-first-run', '--use-mock-keychain', '--hide-scrollbars', '--mute-audio', ...sandboxed, `--user-data-dir=${profile}`, 'about:blank'],
             {
                 stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
             },

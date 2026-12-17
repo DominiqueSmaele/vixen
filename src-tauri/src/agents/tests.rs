@@ -904,6 +904,10 @@ async fn the_engine_asks_before_risky_commands_and_tells_the_model_when_denied()
 
 #[tokio::test]
 async fn an_agents_commands_stay_inside_its_worktree_when_the_sandbox_is_on() {
+    if !crate::engine::sandbox::can_nest() {
+        eprintln!("Skipped: this test runs inside a sandbox already, and macOS can't start one inside another.");
+        return;
+    }
     let fixture = Fixture::new("engine-sandbox");
     let outside = fixture.test.root.join("outside");
     std::fs::create_dir_all(&outside).unwrap();

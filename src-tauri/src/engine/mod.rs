@@ -2,6 +2,7 @@
 //! permission rules and transcript as Claude Code. It reports what happens as the same
 //! events Claude Code's stream gives, so the rest of Vixen treats both alike.
 
+mod jobs;
 pub mod plan;
 mod prices;
 pub mod rules;
@@ -826,12 +827,15 @@ impl Engine {
         }
         // While it only looks, a command that only reads looks around the project.
         let only_reads = self.setup.set_up.is_some() && tools::changes_things(&call.name);
+        // Running outside the sandbox is the user's to allow, whatever the rules and the mode say.
+        let sandboxed = self.toolbox.sandbox.is_some();
         let decision = match &self.toolbox.extras {
+            _ if sandboxed && tools::leaves_sandbox(&call.name, &call.input) => Some(Decision::Ask),
             _ if ruling == Some(rules::Ruling::Allow) || only_reads => Some(Decision::Allow),
             Some(extras) => extras.decide(&self.setup.permission_mode, &call.name, &call.input),
             None => None,
         };
-        if decision.unwrap_or_else(|| tools::decide(&self.setup.permission_mode, &call.name, &call.input)) == Decision::Ask {
+        if decision.unwrap_or_else(|| tools::decide_in(&self.setup.permission_mode, &call.name, &call.input, sandboxed)) == Decision::Ask {
             let request_id = self.new_request_id();
             (self.emit)(Event::PermissionRequest { request_id: request_id.clone(), tool_name: call.name.clone(), input: call.input.clone() });
             match answer(&request_id, inbox, queued).await? {

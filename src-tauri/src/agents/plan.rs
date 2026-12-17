@@ -328,7 +328,7 @@ impl AgentManager {
             return true;
         }
         // A command that only looks runs where it is, without setting up a worktree.
-        if name == "Bash" && only_looks(input["command"].as_str().unwrap_or_default()) {
+        if name == "Bash" && only_looks(input["command"].as_str().unwrap_or_default()) && !crate::engine::tools::leaves_sandbox(name, input) {
             allow();
             return true;
         }
