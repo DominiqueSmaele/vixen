@@ -33,7 +33,7 @@ type Upload = { media_type: string; data: string; url: string };
 type CommentDraft = { agentId: string; path: string; line: number; side: 'old' | 'new'; code: string };
 
 /** The composer's menus. */
-type Menu = 'model' | 'permission' | 'project';
+type Menu = 'model' | 'project';
 
 /** What the Settings page announces when the models agents can use change. */
 type ProvidersChanged = { providers: Provider[]; kinds: Kind[]; preferences: Preferences };
@@ -417,8 +417,8 @@ function composerHtml(agent: AgentView): string {
             ${attachmentsHtml(agent.id)}
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
             <div class="composer-bar">
-                <span id="permission-slot">${permissionPickerHtml(agent)}</span>
                 <div class="composer-actions">
+                    <span id="permission-slot">${permissionChipHtml(agent)}</span>
                     <span id="model-slot">${modelPickerHtml(agent)}</span>
                     <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
                 </div>
@@ -749,12 +749,23 @@ function modelPickerHtml(agent: AgentView | null): string {
         option: 'agent-model',
         value,
         label: Agents.modelEffortLabel(model, effort, effortLabel(effort)),
-        header: effortRowHtml(effort),
+        header: modeRowHtml(permissionOf(agent)) + effortRowHtml(effort),
         groups,
         open: agentState.openMenu === 'model',
         className: 'model-picker',
         align: 'right',
     });
+}
+
+/** What the agent may do without asking, as a row of choices at the top of the model menu. */
+function modeRowHtml(value: string): string {
+    const choices = Settings.permissionModes
+        .map(
+            (mode) =>
+                `<button type="button" class="effort-choice ${mode.value === value ? 'selected' : ''}" data-agent-permission="${escapeHtml(mode.value)}" aria-pressed="${mode.value === value}" title="${escapeHtml(mode.help)}">${escapeHtml(mode.label)}</button>`,
+        )
+        .join('');
+    return `<div class="dropdown-group">Permissions</div><div class="effort-row" role="group" aria-label="Permissions">${choices}</div>`;
 }
 
 /** How hard the model thinks, as a row of choices at the top of the model menu. */
@@ -801,19 +812,16 @@ function permissionLabel(value: string): string {
 }
 
 /** What the next agent, or the open agent from its next message, may do without asking. */
-function permissionPickerHtml(agent: AgentView | null): string {
-    const value = agent ? (agent.permission_mode ?? agentState.defaultPermission) : (agentState.permissionChoice ?? agentState.defaultPermission);
-    return choiceMenuHtml({
-        toggle: 'agent-permission-menu',
-        option: 'agent-permission',
-        value,
-        // The modes read clearly on their own; a shorter label leaves room in the composer.
-        label: value === 'auto' ? 'Auto mode' : permissionLabel(value),
-        groups: [{ label: 'Permissions', options: Settings.permissionModes.map((mode) => ({ value: mode.value, label: mode.label, model: mode.help })) }],
-        open: agentState.openMenu === 'permission',
-        className: 'model-picker permission-picker',
-        align: agent ? 'left' : 'right',
-    });
+/** The agent's permission mode: the one it runs in, or the one the next agent will. */
+function permissionOf(agent: AgentView | null): string {
+    return agent ? (agent.permission_mode ?? agentState.defaultPermission) : (agentState.permissionChoice ?? agentState.defaultPermission);
+}
+
+/** The permission mode, on the bar only while it isn't the one set in Settings. It's chosen in the model menu. */
+function permissionChipHtml(agent: AgentView | null): string {
+    const value = permissionOf(agent);
+    if (value === agentState.defaultPermission) return '';
+    return `<button type="button" class="composer-chip mode-chip ${value === 'allowAll' ? 'warn' : ''}" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
 }
 
 async function pickPermission(value: string): Promise<void> {
@@ -995,13 +1003,13 @@ async function loadBranches(projectId: string | undefined): Promise<void> {
     if (!selectedAgent() && newTaskProject()?.id === projectId) renderPickers();
 }
 
-/** Redraw the composer's menus: project and branch, what the + menu switched on, permissions, and model with effort. */
+/** Redraw the composer's menus: project and branch, what the + menu switched on, and the model with its permissions and effort. */
 function renderPickers(): void {
     const agent = selectedAgent();
     const slots: [string, (agent: AgentView | null) => string][] = [
         ['#project-slot', () => projectPickerHtml(newTaskProject())],
         ['#chips-slot', () => composerChipsHtml(newTaskProject())],
-        ['#permission-slot', permissionPickerHtml],
+        ['#permission-slot', permissionChipHtml],
         ['#model-slot', modelPickerHtml],
     ];
     const searching = document.activeElement?.id === 'project-search';
@@ -1051,7 +1059,7 @@ function renderNewTask(main: HTMLElement): void {
                         <span id="chips-slot" class="composer-chips">${composerChipsHtml(project)}</span>
                     </div>
                     <div class="composer-actions">
-                        <span id="permission-slot">${permissionPickerHtml(null)}</span>
+                        <span id="permission-slot">${permissionChipHtml(null)}</span>
                         <span id="model-slot">${modelPickerHtml(null)}</span>
                         <button class="send-button" type="submit" title="Start agent (Enter)">${agentIcons.send}</button>
                     </div>
@@ -1897,10 +1905,6 @@ function bindAgentEvents(): void {
             $<HTMLTextAreaElement>('#new-agent-input')?.focus();
             return;
         }
-        if (target.dataset.agentPermissionMenu) {
-            toggleMenu('permission');
-            return;
-        }
         if (target.dataset.agentPermission !== undefined) {
             pickPermission(target.dataset.agentPermission).catch(() => {});
             return;
@@ -2042,7 +2046,7 @@ function bindAgentEvents(): void {
         if (event instanceof CustomEvent) takeModelChoices(event.detail as ProvidersChanged);
     });
     document.addEventListener('click', (event) => {
-        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker')) {
+        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker, .mode-chip')) {
             agentState.openMenu = null;
             renderPickers();
         }

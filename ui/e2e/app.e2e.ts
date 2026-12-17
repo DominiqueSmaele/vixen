@@ -142,6 +142,21 @@ test('the + menu turns on Lead and Start after as chips that turn them off again
     expect((await page.calls('create_agent'))[0]).toMatchObject({ lead: false, after: 'ready' });
 });
 
+test('an open agent’s bar holds only the model and send until its mode is changed', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await openTask(page, 'ready');
+    await page.waitFor(`document.querySelector('#agent-composer')`);
+    const controls = await page.eval<number>(`document.querySelectorAll('#agent-composer .composer-bar :is(button, .dropdown)').length`);
+    expect(controls, 'the model picker and send').toBe(3);
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.click('[data-agent-permission="default"]');
+    await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the mode chip');
+    expect((await page.calls('set_agent_permission_mode'))[0]).toMatchObject({ id: 'ready', permissionMode: 'default' });
+    await page.click('#agent-composer .mode-chip');
+    await page.waitFor(`document.querySelector('#model-slot .dropdown-menu [data-agent-permission="default"].selected')`, 'the chip to open the model menu on its mode');
+    expect(await page.clipped('#agent-composer')).toEqual([]);
+});
+
 test('effort is picked in the model menu and named next to the model', async () => {
     const page = await open();
     expect(await page.eval<number>(`document.querySelectorAll('.effort-picker').length`), 'no separate effort picker').toBe(0);
@@ -261,10 +276,10 @@ test('the terminal of a task that only reads waits for its worktree, then opens'
 
 test('Allow all can be picked for a new task and in Settings', async () => {
     const page = await open();
-    await page.click('[data-agent-permission-menu]');
-    await page.waitFor(`document.querySelector('[data-agent-permission="allowAll"]')`);
+    expect(await page.visible('.mode-chip'), 'the default mode needs no room on the bar').toBe(false);
+    await page.click('#model-slot [data-agent-model-menu]');
     await page.click('[data-agent-permission="allowAll"]');
-    expect(await page.text('.permission-picker .dropdown-button-label')).toBe('Allow all');
+    await page.waitFor(`document.querySelector('.mode-chip')?.innerText.includes('Allow all')`, 'the bar to say the mode is no longer the default');
     await page.click('#new-agent-input');
     await page.type('Clean up the cart');
     await page.press('Enter');

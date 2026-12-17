@@ -3732,6 +3732,11 @@ button.panel-row:hover {
     opacity: 1;
 }
 
+.composer-chip.warn {
+    background: var(--amber-soft);
+    color: var(--amber);
+}
+
 .composer-chip-label {
     max-width: 200px;
     overflow: hidden;
@@ -3741,7 +3746,6 @@ button.panel-row:hover {
 
 .effort-row {
     display: flex;
-    flex-wrap: wrap;
     gap: 4px;
     padding: 2px 6px 6px;
 }
@@ -4093,9 +4097,9 @@ button.panel-row:hover {
     font-weight: 550;
 }
 
-.effort-picker .dropdown-menu,
-.permission-picker .dropdown-menu {
-    min-width: 180px;
+/* The model menu also holds the permissions and effort rows. */
+.model-picker .dropdown-menu:has(.effort-row) {
+    min-width: max-content;
 }
 
 .dialog-textarea {
