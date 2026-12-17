@@ -22,6 +22,13 @@ finish() {
 command() {
   printf '%s\n' '{"method":"item/'$1'","params":{"item":{"type":"commandExecution","id":"cmd-'$turns'","command":"'"$2"'","status":"'$3'","aggregatedOutput":"'"$4"'","exitCode":'$5'},"threadId":"thread-1","turnId":"'$turn'"}}'
 }
+change() {
+  printf '{"path":"%s","kind":{"type":"update","move_path":null},"diff":"+x"}' "$1"
+}
+patch() {
+  printf '%s\n' '{"method":"item/started","params":{"item":{"type":"fileChange","id":"patch-'$turns'","changes":['"$(change "$1")"','"$(change "$2")"'],"status":"inProgress"},"threadId":"thread-1","turnId":"'$turn'"}}'
+  printf '%s\n' '{"id":9,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"patch-'$turns'"}}'
+}
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$log.stdin"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -62,6 +69,11 @@ while IFS= read -r line; do
         *please-plan*)
           printf '%s\n' '{"method":"item/started","params":{"item":{"type":"fileChange","id":"patch-'$turns'","changes":[{"path":"'"$PWD"'/x","kind":{"type":"add"},"diff":"+x"}],"status":"inProgress"},"threadId":"thread-1","turnId":"'$turn'"}}'
           printf '%s\n' '{"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"patch-'$turns'"}}' ;;
+        *please-patch-env*) patch "$PWD/a.txt" "$PWD/.env" ;;
+        *please-patch-outside*) patch "$PWD/a.txt" "/etc/vixen-elsewhere.txt" ;;
+        *please-patch-plans*) patch "/Users/someone/.claude/plans/p.md" "$PWD/a.txt" ;;
+        *please-patch-unannounced*)
+          printf '%s\n' '{"id":9,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"patch-unknown"}}' ;;
         *) finish "Got it" ;;
       esac ;;
     *'"id":7,'*)
@@ -72,6 +84,9 @@ while IFS= read -r line; do
       said=$(curl -s -X POST "$url" -H "Authorization: Bearer $VIXEN_MCP_TOKEN" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ExitPlanMode","arguments":{"plan":"1. Make x"}}}')
       echo "hub said $said" >> "$log"
       finish "Planned." ;;
+    *'"id":9,'*)
+      echo "patch answered $line" >> "$log"
+      finish "Answered." ;;
     *'"decision":"accept"'*)
       touch x
       command completed "touch x" completed "" 0
@@ -247,6 +262,47 @@ async fn a_never_rule_refuses_what_codex_asks_without_asking_the_user() {
     assert!(transcript.iter().any(|entry| matches!(entry, Entry::Tool { is_error: true, .. })), "{transcript:?}");
     let thread = sent_to_codex(&fixture).into_iter().find(|message| message["method"] == "thread/start").unwrap();
     assert_eq!(thread["params"]["sandbox"], "danger-full-access", "Allow all runs outside Codex's sandbox");
+}
+
+/// How Vixen answered the change the fake Codex asked about, if it did.
+fn change_answer(fixture: &Fixture) -> Option<Value> {
+    sent_to_codex(fixture).into_iter().find(|message| message["id"] == 9 && message.get("method").is_none())
+}
+
+/// A Codex agent asks about a change to files, as `prompt` makes the fake Codex do, in `mode`.
+fn codex_changes(name: &str, mode: &str, deny: &[&str], prompt: &str) -> (Fixture, String) {
+    let fixture = Fixture::new(name);
+    install_codex(&fixture);
+    set_rules(&fixture, &[], deny);
+    fixture.manager.set_options(AgentOptions { permission_mode: mode.into(), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, prompt, Some(codex("")), None).unwrap().agent.id;
+    (fixture, id)
+}
+
+#[tokio::test]
+async fn a_never_rule_on_the_second_file_of_a_codex_change_refuses_the_whole_change() {
+    let (fixture, id) = codex_changes("codex-change-env", "auto", &["Edit(.env)"], "please-patch-env and a.txt");
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0, "the rule answered");
+    assert_eq!(change_answer(&fixture).unwrap()["result"]["decision"], "decline", "{}", codex_log(&fixture));
+}
+
+#[tokio::test]
+async fn a_codex_change_with_a_second_file_outside_the_worktree_isnt_allowed_in_auto() {
+    let (fixture, id) = codex_changes("codex-change-outside", "auto", &[], "please-patch-outside the worktree");
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0);
+    assert_eq!(change_answer(&fixture).unwrap()["result"]["decision"], "decline", "{}", codex_log(&fixture));
+}
+
+#[tokio::test]
+async fn a_codex_change_that_names_no_file_asks_the_user_even_in_auto() {
+    let (fixture, id) = codex_changes("codex-change-unannounced", "auto", &["Edit(.env)"], "please-patch-unannounced");
+    let view = fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    assert_eq!(view.pending_permissions, 1);
+    assert!(change_answer(&fixture).is_none(), "Vixen didn't answer it by itself");
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(matches!(transcript.last(), Some(Entry::Permission { tool_name, .. }) if tool_name == "Edit"), "{transcript:?}");
 }
 
 #[tokio::test]

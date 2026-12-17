@@ -484,7 +484,8 @@ fn tool_call(item: &Value) -> Option<(String, Value)> {
         "commandExecution" => Some(("Bash".into(), json!({ "command": item["command"].as_str().unwrap_or_default() }))),
         "fileChange" => {
             let changes = item["changes"].as_array().cloned().unwrap_or_default();
-            let paths: Vec<&str> = changes.iter().filter_map(|change| change["path"].as_str()).collect();
+            // Every file it touches, where one moves to too: the rules and the worktree check judge them all.
+            let paths: Vec<&str> = changes.iter().flat_map(|change| [change["path"].as_str(), change["kind"]["move_path"].as_str()]).flatten().collect();
             let new_file = changes.len() == 1 && changes[0]["kind"]["type"] == "add";
             let input = json!({ "file_path": paths.first().copied().unwrap_or_default(), "paths": paths, "diff": changes.iter().filter_map(|change| change["diff"].as_str()).collect::<Vec<_>>().join("\n") });
             Some((if new_file { "Write" } else { "Edit" }.into(), input))
@@ -723,6 +724,17 @@ mod tests {
         let answer = codex.input(Input::Refuse { request_id: "1".into(), message: "Never".into() });
         assert_eq!(answer[0]["result"]["decision"], "decline");
         assert!(codex.input(Input::Permission { request_id: "1".into(), allow: true, input: json!({}) }).is_empty(), "a request is answered once");
+    }
+
+    #[test]
+    fn a_change_to_several_files_names_every_file_and_where_one_moves_to() {
+        let item = json!({ "type": "fileChange", "id": "c", "changes": [
+            { "path": "/w/a.rs", "kind": { "type": "update", "move_path": "/w/b.rs" }, "diff": "" },
+            { "path": "/w/.env", "kind": { "type": "delete" }, "diff": "" },
+        ] });
+        let (name, input) = tool_call(&item).unwrap();
+        assert_eq!((name.as_str(), input["file_path"].as_str()), ("Edit", Some("/w/a.rs")));
+        assert_eq!(input["paths"], json!(["/w/a.rs", "/w/b.rs", "/w/.env"]));
     }
 
     #[test]
