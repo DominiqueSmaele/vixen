@@ -1244,3 +1244,33 @@ test('the model menu finds a model as you type, picks one with ⌘ and a digit, 
     await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
     expect((await page.calls('create_agent'))[0]).toMatchObject({ effort: 'max', choice: { provider: 'or', model: 'anthropic/claude-haiku' } });
 });
+
+test('Fork From Here and Restore Files are small icons beside a message, named by their tooltips', async () => {
+    const done = agent({
+        id: 'done',
+        project_id: 'shop',
+        title: 'Add a footer',
+        status: 'idle',
+        branch: 'vixen/add-a-footer',
+        base_commit: 'abc123',
+        checkpoints: [{ entry: 0, commit: 'def456' }],
+    });
+    const page = await open({
+        agents: [done],
+        transcripts: {
+            done: [
+                { kind: 'user', text: 'Add a footer.' },
+                { kind: 'assistant', text: 'Added.' },
+            ],
+        },
+    });
+    await openTask(page, 'done');
+    await page.waitFor(`document.querySelector('[data-fork-from="0"]')`, 'Fork From Here');
+    for (const selector of ['[data-fork-from="0"]', '[data-restore="0"]']) {
+        const button = await page.box(selector);
+        expect(button.width, `${selector} is an icon, not a word`).toBeLessThanOrEqual(24);
+        expect(await page.text(selector)).toBe('');
+    }
+    expect(await page.eval<string>(`document.querySelector('[data-fork-from="0"]').getAttribute('aria-label')`)).toBe('Fork From Here');
+    expect(await page.eval<string>(`document.querySelector('[data-restore="0"]').title`)).toContain('Restore Files');
+});

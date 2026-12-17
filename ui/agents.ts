@@ -1512,8 +1512,8 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                         ${images.length ? `<div class="message-images">${images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>` : ''}
                         <div class="bubble">${escapeHtml(entry.text)}</div>
                     </div>
-                    ${Agents.canForkFrom(agent, index) ? `<button class="message-restore" data-fork-from="${index}" title="Start a new task from the files and conversation as they were before this message, with this message to change and send">${agentIcons.fork} Fork From Here</button>` : ''}
-                    ${Agents.canRestore(agent, index) ? `<button class="message-restore" data-restore="${index}" title="Put the files back to how they were before this message">${agentIcons.undo} Restore Files</button>` : ''}
+                    ${Agents.canForkFrom(agent, index) ? `<button class="message-restore" data-fork-from="${index}" aria-label="Fork From Here" title="Fork From Here: start a new task from the files and conversation as they were before this message, with this message to change and send">${agentIcons.fork}</button>` : ''}
+                    ${Agents.canRestore(agent, index) ? `<button class="message-restore" data-restore="${index}" aria-label="Restore Files" title="Restore Files: put the files back to how they were before this message">${agentIcons.undo}</button>` : ''}
                 </div>`;
         }
         case 'assistant':

@@ -3092,15 +3092,17 @@ svg.provider-icon.plain {
     color: var(--text);
 }
 
-/* Restoring the files is there when you look for it: beside the message, on hover. */
+/* Fork From Here and Restore Files are there when you look for them: small icons beside the
+   message, on hover, named by their tooltip. The message's menu has them too. */
 .message-restore {
     display: inline-flex;
     flex-shrink: 0;
     order: -1;
     align-items: center;
-    gap: 5px;
+    justify-content: center;
+    width: 22px;
     height: 22px;
-    padding: 0 8px;
+    padding: 0;
     border: 0;
     border-radius: 6px;
     background: none;
@@ -3112,8 +3114,8 @@ svg.provider-icon.plain {
 }
 
 .message-restore svg {
-    width: 12px;
-    height: 12px;
+    width: 13px;
+    height: 13px;
     fill: none;
     stroke: currentColor;
     stroke-width: 2;
