@@ -456,8 +456,3 @@ test('the project menu finds projects by every word typed, in their name or fold
     expect(logic.projectMenu(projects, [], 'work blog')).toEqual([]);
     expect(logic.matchesWords('main', '  ')).toBe(true);
 });
-
-test('the model picker names the effort only when one is chosen', () => {
-    expect(logic.modelEffortLabel('Sonnet 5.5', '', 'Default')).toBe('Sonnet 5.5');
-    expect(logic.modelEffortLabel('Sonnet 5.5', 'high', 'High')).toBe('Sonnet 5.5 · High');
-});

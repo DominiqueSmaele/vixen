@@ -18,6 +18,8 @@ pub const SET_UP_NOTE: &str = "Vixen has now set up this task's own git worktree
 pub enum Event {
     Init {
         session_id: String,
+        /// The model Claude Code runs on, such as claude-opus-5-5, whatever alias it was given.
+        model: Option<String>,
     },
     Text(String),
     /// A piece of text still being written; the whole text follows as `Text`.
@@ -131,7 +133,10 @@ pub fn parse_line(line: &str) -> Vec<Event> {
     }
 
     match value["type"].as_str() {
-        Some("system") if value["subtype"] == "init" => value["session_id"].as_str().map(|id| vec![Event::Init { session_id: id.to_string() }]).unwrap_or_default(),
+        Some("system") if value["subtype"] == "init" => value["session_id"]
+            .as_str()
+            .map(|id| vec![Event::Init { session_id: id.to_string(), model: value["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string) }])
+            .unwrap_or_default(),
         Some("assistant") => content_blocks(&value)
             .filter_map(|block| match block["type"].as_str() {
                 Some("text") => block["text"].as_str().filter(|text| !text.trim().is_empty()).map(|text| Event::Text(text.to_string())),
@@ -483,7 +488,7 @@ mod tests {
 
     #[test]
     fn parses_the_session_id_from_init() {
-        assert_eq!(parse_line(INIT), vec![Event::Init { session_id: "f04eb1eb-fbf2".into() }]);
+        assert_eq!(parse_line(INIT), vec![Event::Init { session_id: "f04eb1eb-fbf2".into(), model: Some("claude-haiku-5-5".into()) }]);
     }
 
     #[test]

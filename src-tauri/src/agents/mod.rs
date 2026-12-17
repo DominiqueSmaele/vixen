@@ -185,6 +185,9 @@ pub struct Agent {
     /// The model picked for this agent. None follows the Settings page.
     #[serde(default)]
     pub choice: Option<ModelChoice>,
+    /// The model the agent last ran on, as Claude Code named it: what an alias like opus meant then.
+    #[serde(default)]
+    pub model: Option<String>,
     /// The effort picked for this agent: None follows the Settings page, empty is Claude Code's default.
     #[serde(default)]
     pub effort: Option<String>,
@@ -761,6 +764,7 @@ impl AgentManager {
             tokens: Tokens::default(),
             unseen: false,
             choice,
+            model: None,
             effort,
             permission_mode,
             pull_request: None,
@@ -1876,7 +1880,12 @@ impl AgentManager {
                 let worktree = saved.agent.worktree.to_string_lossy().into_owned();
                 let index = saved.transcript.apply(&event, &worktree);
                 match &event {
-                    Event::Init { session_id } => saved.agent.session_id = Some(session_id.clone()),
+                    Event::Init { session_id, model } => {
+                        saved.agent.session_id = Some(session_id.clone());
+                        if model.is_some() {
+                            saved.agent.model.clone_from(model);
+                        }
+                    }
                     Event::PermissionRequest { tool_name, .. } => {
                         saved.agent.status = AgentStatus::NeedsYou;
                         saved.agent.unseen = true;

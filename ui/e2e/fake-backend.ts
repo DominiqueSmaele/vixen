@@ -6,10 +6,12 @@ import type { AgentView } from '../rust/AgentView.ts';
 import type { Branches } from '../rust/Branches.ts';
 import type { Entry } from '../rust/Entry.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
+import type { Kind } from '../rust/Kind.ts';
 import type { MailDetail } from '../rust/MailDetail.ts';
 import type { MailSummary } from '../rust/MailSummary.ts';
 import type { Preferences } from '../rust/Preferences.ts';
 import type { Project } from '../rust/Project.ts';
+import type { Provider } from '../rust/Provider.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { Usage } from '../rust/Usage.ts';
@@ -26,6 +28,9 @@ export type Scenario = {
     preferences?: Partial<Preferences>;
     /** Projects besides the shop, which the scenario's tasks are in. */
     projects?: Project[];
+    /** The providers set up in Settings, and what Vixen knows of their kinds. */
+    providers?: Provider[];
+    kinds?: Kind[];
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -177,8 +182,8 @@ function settingsView(): SettingsView {
         editors: ['Visual Studio Code'],
         terminals: ['Terminal'],
         sounds: [{ value: 'Glass', label: 'Glass', group: 'macOS' }],
-        providers: [],
-        provider_kinds: [],
+        providers: scenario.providers ?? [],
+        provider_kinds: scenario.kinds ?? [],
         search_services: [],
         claude_path: '/usr/local/bin/claude',
         worktree_root: '/Users/me/.vixen/worktrees',

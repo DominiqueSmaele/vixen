@@ -218,25 +218,36 @@ function choiceMenuHtml({
     className = '',
     align = 'right',
     header = '',
+    icon = '',
+    detail = '',
+    title = '',
 }: {
     toggle: string;
     option: string;
     /** The picked value; null when nothing is picked, as in an "Add …" menu. */
     value: string | null;
     label: string;
-    groups: { label: string; options: Choice[] }[];
+    /** Each group may have a mark of its own: trusted markup, never user text. */
+    groups: { label: string; icon?: string; options: Choice[] }[];
     open: boolean;
     className?: string;
     align?: 'left' | 'right';
     /** Shown above the options, such as other choices that belong with them. */
     header?: string;
+    /** A mark before the label: trusted markup, never user text. */
+    icon?: string;
+    /** Quieter text after the label, such as the effort after a model. */
+    detail?: string;
+    /** The button's tooltip. */
+    title?: string;
 }): string {
     const chevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>';
     const check = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
+    const groupHeader = (group: { label: string; icon?: string }) => `<div class="dropdown-group">${group.icon ?? ''}${escapeHtml(group.label)}</div>`;
     const menu = groups
         .map(
             (group) => `
-                ${groups.length > 1 ? `<div class="dropdown-group">${escapeHtml(group.label)}</div>` : ''}
+                ${groups.length > 1 || header ? groupHeader(group) : ''}
                 ${group.options
                     .map(
                         (choice) => `
@@ -249,10 +260,10 @@ function choiceMenuHtml({
         .join('');
     return `
         <div class="dropdown ${open ? 'open' : ''} ${className}">
-            <button type="button" class="dropdown-button" data-${toggle}="1" aria-haspopup="listbox" aria-expanded="${open}">
-                <span class="dropdown-button-label">${escapeHtml(label)}</span>${chevron}
+            <button type="button" class="dropdown-button" data-${toggle}="1" aria-haspopup="listbox" aria-expanded="${open}" ${title ? `title="${escapeHtml(title)}"` : ''}>
+                ${icon}<span class="dropdown-button-label">${escapeHtml(label)}</span>${detail ? `<span class="dropdown-button-detail">${escapeHtml(detail)}</span>` : ''}${chevron}
             </button>
-            ${open ? `<div class="dropdown-menu dropdown-menu-${align}" role="listbox">${header}${header && groups.length === 1 ? `<div class="dropdown-group">${escapeHtml(groups[0].label)}</div>` : ''}${menu}</div>` : ''}
+            ${open ? `<div class="dropdown-menu dropdown-menu-${align}" role="listbox">${header}${menu}</div>` : ''}
         </div>`;
 }
 

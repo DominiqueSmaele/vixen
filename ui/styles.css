@@ -1991,6 +1991,37 @@ h1 {
     color: #fff;
 }
 
+/* A provider's mark, before a model's name and in the model menu's group headers. */
+svg.provider-icon {
+    flex-shrink: 0;
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+    fill: currentColor;
+    stroke: none;
+}
+
+svg.provider-icon.plain {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+}
+
+.dropdown-group svg.provider-icon {
+    width: 11px;
+    height: 11px;
+    margin-right: 6px;
+    vertical-align: -1px;
+    color: var(--faint);
+}
+
+.dropdown-button-detail {
+    flex-shrink: 0;
+    margin-left: -4px;
+    color: var(--faint);
+}
+
 .dropdown-option svg {
     width: 13px;
     height: 13px;
@@ -4101,6 +4132,7 @@ button.panel-row:hover {
 /* The model menu also holds the permissions and effort rows. */
 .model-picker .dropdown-menu:has(.effort-row) {
     min-width: max-content;
+    max-height: min(460px, 70vh);
 }
 
 .dialog-textarea {

@@ -151,6 +151,7 @@ impl AgentManager {
             tokens: Tokens::default(),
             unseen: false,
             choice,
+            model: None,
             effort,
             permission_mode: author.permission_mode.clone(),
             pull_request: None,

@@ -5,7 +5,7 @@
 import type { ViteDevServer } from 'vite-plus';
 import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import type { Scenario } from './fake-backend.ts';
-import { project } from '../tests/fixtures.ts';
+import { agent, kind, model, project, provider } from '../tests/fixtures.ts';
 import { Chrome, type Page, startUi } from './harness.ts';
 
 let server: ViteDevServer;
@@ -159,12 +159,45 @@ test('an open agent’s bar holds only the model and send until its mode is chan
     expect(await page.clipped('#agent-composer')).toEqual([]);
 });
 
+test('the model button shows the provider’s mark and the version an alias last ran on', async () => {
+    const opus = { provider: 'claude_code', model: 'opus' };
+    const page = await open({
+        kinds: [
+            kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true }),
+            kind({ id: 'google', name: 'Google', auth: 'bearer', api: 'google' }),
+        ],
+        providers: [
+            provider({
+                id: 'claude_code',
+                kind: 'claude_code',
+                name: 'Claude Code',
+                key_hint: '',
+                models: ['opus', 'sonnet'],
+                available: [model('opus', 'Opus'), model('sonnet', 'Sonnet')],
+            }),
+            provider({ id: 'g', kind: 'google', name: 'Google', models: ['gemini-flash-latest'], available: [model('gemini-flash-latest', 'Gemini Flash Latest')] }),
+        ],
+        preferences: { provider: 'claude_code', model: 'opus', effort: 'high' },
+        agents: [agent({ id: 'done', project_id: 'shop', title: 'Earlier work', choice: opus, model: 'claude-opus-5-5', base_commit: 'abc' })],
+    });
+    await page.waitFor(`document.querySelector('#model-slot .dropdown-button-label')?.innerText === 'Opus 5.5'`, 'the alias named by its version');
+    expect(await page.text('#model-slot .dropdown-button-detail')).toBe('High');
+    expect(await page.visible('#model-slot .dropdown-button svg.provider-icon')).toBe(true);
+
+    await page.click('#model-slot [data-agent-model-menu]');
+    expect(await page.text('[data-agent-model="claude_code|opus"]')).toContain('Opus 5.5');
+    expect(await page.eval<number>(`document.querySelectorAll('#model-slot .dropdown-group svg.provider-icon').length`), 'each provider’s heading has its mark').toBe(2);
+    await page.click('[data-agent-model="g|gemini-flash-latest"]');
+    await page.waitFor(`document.querySelector('#model-slot .dropdown-button-label')?.innerText === 'Gemini Flash Latest'`, 'the other provider');
+    expect(await page.clipped('#new-agent-composer')).toEqual([]);
+});
+
 test('effort is picked in the model menu and named next to the model', async () => {
     const page = await open();
     expect(await page.eval<number>(`document.querySelectorAll('.effort-picker').length`), 'no separate effort picker').toBe(0);
     await page.click('#model-slot [data-agent-model-menu]');
     await page.clickText('.effort-choice', 'High');
-    await page.waitFor(`document.querySelector('#model-slot')?.innerText.includes('· High')`, 'the label to name the effort');
+    await page.waitFor(`document.querySelector('#model-slot .dropdown-button-detail')?.innerText === 'High'`, 'the label to name the effort');
     await page.click('#new-agent-input');
     await page.type('Refactor checkout');
     await page.press('Enter');

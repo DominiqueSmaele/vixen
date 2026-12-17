@@ -24,6 +24,7 @@ import type { Provider } from './rust/Provider.ts';
 import type { Template } from './rust/Template.ts';
 import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
+import { providerIcon } from './provider-icons.ts';
 import { focusTerminal, mountTerminal } from './terminal.ts';
 
 /** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
@@ -737,10 +738,16 @@ function agentModelLabel(agent: AgentView): string {
     return Settings.choiceLabel(value, agentState.modelGroups) ?? `${agent.choice.model || 'Default'} (provider unavailable)`;
 }
 
-/** The model for the next agent, or for the open agent from its next message. */
+/** Which model each agent ran on, for the picker to name what an alias like opus meant. */
+function modelRuns(): { value: string; model: string | null; at: string }[] {
+    return agentState.agents.map((run) => ({ value: run.choice ? Settings.choiceValue(run.choice) : agentState.defaultModel, model: run.model, at: run.updated_at }));
+}
+
+/** The model for the next agent, or for the open agent from its next message: its provider's mark, its name and the effort. */
 function modelPickerHtml(agent: AgentView | null): string {
     const value = agent ? (agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
-    const model = agent ? agentModelLabel(agent) : (Settings.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default');
+    const runs = modelRuns();
+    const full = agent ? agentModelLabel(agent) : (Settings.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default');
     const effort = agent ? (agent.effort ?? agentState.defaultEffort) : (agentState.effortChoice ?? agentState.defaultEffort);
     // An agent's conversation can only go on in the runtime it started in.
     const groups = agent ? Settings.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
@@ -748,9 +755,16 @@ function modelPickerHtml(agent: AgentView | null): string {
         toggle: 'agent-model-menu',
         option: 'agent-model',
         value,
-        label: Agents.modelEffortLabel(model, effort, effortLabel(effort)),
+        label: Settings.choiceName(value, agentState.modelGroups, runs) ?? full,
+        icon: providerIcon(Settings.choiceKind(value, agentState.modelGroups) ?? 'claude_code'),
+        detail: effort ? effortLabel(effort) : '',
+        title: effort ? `${full}, ${effortLabel(effort).toLowerCase()} effort` : full,
         header: modeRowHtml(permissionOf(agent)) + effortRowHtml(effort),
-        groups,
+        groups: groups.map((group) => ({
+            label: group.label,
+            icon: providerIcon(group.kind),
+            options: group.options.map((option) => ({ ...option, label: Settings.choiceName(option.value, groups, runs) ?? option.label })),
+        })),
         open: agentState.openMenu === 'model',
         className: 'model-picker',
         align: 'right',

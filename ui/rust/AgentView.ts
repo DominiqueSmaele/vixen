@@ -52,6 +52,10 @@ unseen: boolean,
  */
 choice: ModelChoice | null, 
 /**
+ * The model the agent last ran on, as Claude Code named it: what an alias like opus meant then.
+ */
+model: string | null, 
+/**
  * The effort picked for this agent: None follows the Settings page, empty is Claude Code's default.
  */
 effort: string | null, 

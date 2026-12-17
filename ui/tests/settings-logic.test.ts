@@ -185,11 +185,47 @@ test('agents can choose Claude Code first, then every usable provider', () => {
     expect(logic.agentsCanUse(logic.kindOf(provider({ kind: 'gone' }), kinds)), 'an unknown kind can’t run agents').toBe(false);
 });
 
+test('the model picker shortens Claude names and says which version an alias last ran on', () => {
+    expect(logic.shortModelName('claude-opus-5-5')).toBe('Opus 5.5');
+    expect(logic.shortModelName('claude-opus-4-5-20251101')).toBe('Opus 4.5');
+    expect(logic.shortModelName('claude-sonnet-4-20250514')).toBe('Sonnet 4');
+    expect(logic.shortModelName('claude-3-5-haiku-20241022')).toBe('Haiku 3.5');
+    expect(logic.shortModelName('anthropic/claude-haiku-5.5')).toBe('Haiku 5.5');
+    expect(logic.shortModelName('claude-opus-5-5[1m]')).toBe('Opus 5.5');
+    expect(logic.shortModelName('Claude Fable 5.2')).toBe('Fable 5.2');
+    expect(logic.shortModelName('Gemini Flash Latest')).toBe('Gemini Flash Latest');
+    expect(logic.shortModelName('OpenAI: GPT-5')).toBe('OpenAI: GPT-5');
+
+    const groups: ChoiceGroup[] = [
+        {
+            provider: 'claude_code',
+            kind: 'claude_code',
+            label: 'Claude Code',
+            options: [
+                { value: 'claude_code|', label: 'Default', model: '' },
+                { value: 'claude_code|opus', label: 'Opus', model: 'opus' },
+            ],
+        },
+        { provider: 'g', kind: 'google', label: 'Google', options: [{ value: 'g|gemini-flash-latest', label: 'Gemini Flash Latest', model: 'gemini-flash-latest' }] },
+    ];
+    const runs = [
+        { value: 'claude_code|opus', model: 'claude-opus-4-5', at: '2026-11-01T10:00:00Z' },
+        { value: 'claude_code|opus', model: 'claude-opus-5-5', at: '2026-12-16T10:00:00Z' },
+        { value: 'claude_code|opus', model: null, at: '2026-12-17T10:00:00Z' },
+    ];
+    expect(logic.choiceName('claude_code|opus', groups, runs), 'the latest run that said').toBe('Opus 5.5');
+    expect(logic.choiceName('claude_code|opus', groups, []), 'before any run, the alias').toBe('Opus');
+    expect(logic.choiceName('claude_code|', groups, [])).toBe('Default');
+    expect(logic.choiceName('g|gemini-flash-latest', groups, runs)).toBe('Gemini Flash Latest');
+    expect(logic.choiceName('gone|x', groups, runs)).toBe(null);
+    expect(logic.choiceKind('g|gemini-flash-latest', groups)).toBe('google');
+});
+
 test('an agent only offers the models that can continue its conversation', () => {
     const groups: ChoiceGroup[] = [
-        { provider: 'claude_code', label: 'Claude Code', options: [] },
-        { provider: 'or', label: 'OpenRouter', options: [] },
-        { provider: 'local', label: 'Ollama', options: [] },
+        { provider: 'claude_code', kind: 'claude_code', label: 'Claude Code', options: [] },
+        { provider: 'or', kind: 'openrouter', label: 'OpenRouter', options: [] },
+        { provider: 'local', kind: 'ollama', label: 'Ollama', options: [] },
     ];
     const providers = (runtime: Runtime | null) => logic.choicesForRuntime(groups, runtime).map((group) => group.provider);
     expect(providers('claude_code')).toStrictEqual(['claude_code']);

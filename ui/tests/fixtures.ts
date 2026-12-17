@@ -35,6 +35,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         tokens: { input: 0, cache_read: 0, cache_write: 0, output: 0 },
         unseen: false,
         choice: null,
+        model: null,
         effort: null,
         permission_mode: null,
         pull_request: null,

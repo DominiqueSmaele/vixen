@@ -581,11 +581,6 @@ function matchesWords(text: string, query: string | null | undefined): boolean {
         .every((word) => haystack.includes(word));
 }
 
-/** The model picker's label: the model, then the effort when it isn't the default. */
-function modelEffortLabel(model: string, effort: string | null | undefined, effortName: string): string {
-    return effort ? `${model} · ${effortName}` : model;
-}
-
 const badgeColors = ['#e2387f', '#7c6cff', '#0ea5e9', '#16a34a', '#d97706', '#9333ea', '#0d9488', '#dc2626'];
 
 /** A small coloured square with two letters, stable per project name. */
@@ -655,5 +650,4 @@ export {
     projectBadge,
     projectMenu,
     matchesWords,
-    modelEffortLabel,
 };

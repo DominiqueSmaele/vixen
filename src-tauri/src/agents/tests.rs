@@ -26,7 +26,7 @@ case "$*" in *"--output-format json"*)
 esac
 echo "$@" >> "$FAKE_CLAUDE_LOG"
 echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset}" >> "$FAKE_CLAUDE_LOG"
-echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
+echo '{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-opus-5-5"}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$FAKE_CLAUDE_LOG.stdin"
   case "$line" in
@@ -259,6 +259,7 @@ async fn creates_an_agent_in_its_own_prepared_worktree_and_runs_the_prompt() {
     assert!(view.running, "the process stays up for follow-ups");
     assert!(view.agent.unseen);
     assert_eq!(view.agent.session_id.as_deref(), Some("sess-1"));
+    assert_eq!(view.agent.model.as_deref(), Some("claude-opus-5-5"), "what the alias meant, for the composer to name");
     assert!((view.agent.cost_usd - 0.01).abs() < 1e-9);
     assert_eq!(git::current_branch(&view.agent.worktree).unwrap(), "vixen/fix-the-mail-filter");
     assert_eq!(view.agent.worktree, std::fs::canonicalize(&view.agent.worktree).unwrap(), "stored resolved");
@@ -1699,6 +1700,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 tokens: Tokens::default(),
                 unseen: false,
                 choice: None,
+                model: None,
                 effort: None,
                 permission_mode: None,
                 pull_request: None,
@@ -2918,6 +2920,7 @@ fn an_agent_saved_before_checkpoints_loads_without_any() {
     assert_eq!(saved.agent.note, None);
     assert_eq!(saved.agent.budget_usd, None, "and no spending limit");
     assert!(!saved.agent.interrupted);
+    assert_eq!(saved.agent.model, None, "nor the model it ran on");
 }
 
 #[tokio::test]

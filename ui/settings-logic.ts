@@ -27,7 +27,8 @@ export type KindInfo = Partial<Omit<Kind, 'api'>> & Pick<Kind, 'id' | 'name' | '
 export type ChoiceOption = { value: string; label: string; model: string };
 
 /** A provider's models in a choice menu. */
-export type ChoiceGroup = { provider: string; label: string; options: ChoiceOption[] };
+/** A provider's models in a model menu; `kind` says which mark it gets. */
+export type ChoiceGroup = { provider: string; kind: string; label: string; options: ChoiceOption[] };
 
 const appearances = [
     { value: 'system', label: 'System' },
@@ -351,7 +352,7 @@ function modelChoices(providers: Provider[] | null | undefined, kinds: Kind[]): 
         const ids = builtin ? provider.models : [...provider.models].sort((a, b) => a.localeCompare(b));
         const options = ids.map((id) => ({ value: choiceValue({ provider: provider.id, model: id }), label: names.get(id) || id, model: id }));
         if (builtin) options.unshift({ value: choiceValue({ provider: CLAUDE_CODE, model: '' }), label: 'Default', model: '' });
-        groups.push({ provider: provider.id, label: provider.name, options });
+        groups.push({ provider: provider.id, kind: kind.id, label: provider.name, options });
     }
     return groups;
 }
@@ -374,6 +375,41 @@ function choiceLabel(value: string, groups: ChoiceGroup[]): string | null {
         if (option) return group.provider === CLAUDE_CODE && !option.model ? `${group.label} default` : `${option.label} · ${group.label}`;
     }
     return null;
+}
+
+/**
+ * A model's short name, as a model picker shows it: claude-opus-5-5, anthropic/claude-opus-5.5
+ * and Claude Opus 5.5 all become Opus 5.5. Other names stay as they are.
+ */
+function shortModelName(name: string): string {
+    // A provider's prefix, such as anthropic/, and a context size, such as [1m], aren't part of the name.
+    const bare = name.replace(/^.*\//, '').replace(/\[[^\]]*\]$/, '');
+    const capital = (word: string) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+    const current = /^claude-([a-z]+)-(\d+)(?:[-.](\d{1,2}))?(?:-\d{8})?$/i.exec(bare);
+    if (current) return `${capital(current[1])} ${current[2]}${current[3] ? `.${current[3]}` : ''}`;
+    const older = /^claude-(\d+)(?:[-.](\d{1,2}))?-([a-z]+)(?:-\d{8})?$/i.exec(bare);
+    if (older) return `${capital(older[3])} ${older[1]}${older[2] ? `.${older[2]}` : ''}`;
+    return name.replace(/^Claude (?=\S)/, '');
+}
+
+/**
+ * The model picker's name for a choice: the model it last ran on, as Claude Code reported it, so
+ * an alias like opus reads Opus 5.5; else the choice's own short name. Null for an unknown choice.
+ */
+function choiceName(value: string, groups: ChoiceGroup[], runs: { value: string; model: string | null; at: string }[]): string | null {
+    const latest = runs.filter((run) => run.value === value && run.model).sort((a, b) => b.at.localeCompare(a.at))[0];
+    for (const group of groups) {
+        const option = group.options.find((candidate) => candidate.value === value);
+        if (!option) continue;
+        if (latest?.model) return shortModelName(latest.model);
+        return group.provider === CLAUDE_CODE && !option.model ? 'Default' : shortModelName(option.label);
+    }
+    return null;
+}
+
+/** The provider kind behind a choice, for its mark. */
+function choiceKind(value: string, groups: ChoiceGroup[]): string | null {
+    return groups.find((group) => group.options.some((option) => option.value === value))?.kind ?? null;
 }
 
 /** The usual port for each way of securing mail to a server. */
@@ -428,6 +464,9 @@ export {
     smtpStatus,
     soundLabel,
     permissionHelp,
+    shortModelName,
+    choiceName,
+    choiceKind,
     withPreference,
     parsePort,
     sections,
