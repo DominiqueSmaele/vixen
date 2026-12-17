@@ -1885,6 +1885,8 @@ struct RealAgent {
     project: Project,
     /// The tools Claude Code asked the user about. The test said yes to each.
     asked: Arc<Mutex<Vec<String>>>,
+    /// How much of each agent's transcript has been printed.
+    shown: Mutex<HashMap<String, usize>>,
 }
 
 impl RealAgent {
@@ -1907,7 +1909,7 @@ impl RealAgent {
         let manager = AgentManager::new(host.clone(), test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env });
         manager.set_options(options);
         let project = manager.add_project(&test.repo).unwrap();
-        Self { test, host, manager, project, asked: Arc::default() }
+        Self { test, host, manager, project, asked: Arc::default(), shown: Mutex::default() }
     }
 
     /// Give the agents Vixen's tools, the team's among them, through a hub of their own.
@@ -1939,9 +1941,16 @@ impl RealAgent {
 
     /// Wait until agent `id` has ended `turns` turns and stopped working.
     async fn turns(&self, id: &str, turns: usize) -> (Vec<Entry>, Agent) {
+        // Shown as it happens, so a test that hangs or times out shows how far it got.
+        let mut shown = self.shown.lock().unwrap().get(id).copied().unwrap_or(0);
         for _ in 0..2400 {
             self.answer_all();
             let entries = self.manager.transcript(id).unwrap();
+            for entry in entries.iter().skip(shown) {
+                println!("{entry:?}");
+            }
+            shown = shown.max(entries.len());
+            self.shown.lock().unwrap().insert(id.to_string(), shown);
             // Nothing a scenario checks can work without a key: say so rather than fail on something else.
             if let Some(refused) =
                 entries.iter().find_map(|entry| if let Entry::Notice { text, is_error: true } = entry { text.contains("key was refused").then_some(text) } else { None })
@@ -1951,9 +1960,6 @@ impl RealAgent {
             let ended = entries.iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count();
             let agent = self.manager.agent(id).unwrap();
             if ended >= turns && matches!(agent.status, AgentStatus::Idle | AgentStatus::Failed) {
-                for entry in &entries {
-                    println!("{entry:?}");
-                }
                 return (entries, agent);
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2042,7 +2048,6 @@ async fn stops_at_its_spending_limit_until_allowed_more(runtime: Runtime) {
     let id = real.manager.create(&real.project.id, "Say hello in one word.").unwrap().agent.id;
     let (_, agent) = real.turns(&id, 1).await;
     assert!(agent.cost_usd > 0.0, "what the turn cost is known: {agent:?}");
-
     let refused = real.manager.send(&id, "Say goodbye in one word.").unwrap_err();
     assert!(refused.contains("limit"), "{refused}");
     real.manager.raise_budget(&id, 1.0).unwrap();
@@ -2222,7 +2227,7 @@ async fn remembers_the_conversation_after_vixen_restarts(runtime: Runtime) {
     };
     let restarted = AgentManager::new(Arc::new(RecordingHost::default()), real.test.root.join("data"), real.test.root.join("worktrees"), move || Launch { claude, env });
     restarted.set_options(real.manager.options.lock().unwrap().clone());
-    let again = RealAgent { test: real.test, host: real.host, manager: restarted, project: real.project, asked: Arc::default() };
+    let again = RealAgent { test: real.test, host: real.host, manager: restarted, project: real.project, asked: Arc::default(), shown: Mutex::default() };
     again.manager.send(&id, "Which word did I ask you to remember? Reply with just the word.").unwrap();
     let (entries, agent) = again.turns(&id, 2).await;
     assert_eq!(agent.status, AgentStatus::Idle);
