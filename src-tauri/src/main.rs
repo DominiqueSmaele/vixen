@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde_json::Value;
 use services::{ServiceManager, ServiceView};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::async_runtime::JoinHandle;
 use tauri::image::Image;
@@ -949,6 +949,13 @@ async fn find_projects(app: AppHandle, manager: State<'_, Arc<AgentManager>>) ->
     tokio::task::spawn_blocking(move || setup::find_projects(&dir, &known)).await.map_err(|e| format!("Couldn't look for projects: {e}"))
 }
 
+/// The folders in `path` whose names start with `prefix`, for typing a project's path.
+#[tauri::command]
+fn list_folders(app: AppHandle, path: String, prefix: String) -> Result<Vec<setup::Folder>, String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    setup::folders_in(Path::new(&path), &prefix, &home)
+}
+
 /// Add a provider with the API key the login shell has for it.
 #[tauri::command]
 async fn add_provider_from_shell(app: AppHandle, manager: State<'_, Arc<AgentManager>>, kind: String) -> Result<ProvidersView, String> {
@@ -1194,6 +1201,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             setup_status,
             find_projects,
+            list_folders,
             add_provider_from_shell,
             sign_in_to_claude,
             needs_setup,

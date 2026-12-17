@@ -1,0 +1,138 @@
+// The ⌘K palette's items and how typing narrows them: no DOM here.
+
+import type { AgentView } from './rust/AgentView.ts';
+import type { Folder } from './rust/Folder.ts';
+import type { FoundProject } from './rust/FoundProject.ts';
+import type { Project } from './rust/Project.ts';
+
+/** What choosing an item does. */
+export type Target =
+    | { kind: 'action'; action: 'new-task' | 'add-project' | 'mail' | 'services' | 'settings' | 'setup' }
+    | { kind: 'project'; id: string }
+    | { kind: 'task'; id: string }
+    | { kind: 'found'; path: string }
+    | { kind: 'folder'; path: string; repository: boolean }
+    | { kind: 'choose-folder' };
+
+export type Item = { key: string; group: string; label: string; hint: string; shortcut: string; target: Target };
+
+/** Tasks shown before anything is typed. */
+const RECENT_TASKS = 6;
+/** Items shown at most, so a long list stays quick to draw. */
+const MOST = 50;
+
+const actions: Item[] = [
+    { key: 'new-task', group: 'Actions', label: 'New task', hint: '', shortcut: '⌘N', target: { kind: 'action', action: 'new-task' } },
+    {
+        key: 'add-project',
+        group: 'Actions',
+        label: 'Add project…',
+        hint: 'From Claude Code’s history or a folder',
+        shortcut: '',
+        target: { kind: 'action', action: 'add-project' },
+    },
+    { key: 'mail', group: 'Actions', label: 'Open Mail', hint: '', shortcut: '', target: { kind: 'action', action: 'mail' } },
+    { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: '', target: { kind: 'action', action: 'services' } },
+    { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: '', target: { kind: 'action', action: 'settings' } },
+    { key: 'setup', group: 'Actions', label: 'Open Setup', hint: 'Agents, projects and tools on this Mac', shortcut: '', target: { kind: 'action', action: 'setup' } },
+];
+
+/**
+ * How well `text` matches `query`: every word of the query must be in the text. Higher is
+ * better; 0 is no match. A match at the start of the text, then at the start of a word, wins.
+ */
+function score(text: string, query: string): number {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) return 1;
+    const haystack = text.toLowerCase();
+    let total = 0;
+    for (const word of words) {
+        const at = haystack.indexOf(word);
+        if (at < 0) return 0;
+        total += at === 0 ? 3 : /[\s/·._-]/.test(haystack[at - 1] ?? '') ? 2 : 1;
+    }
+    return total;
+}
+
+/** The items whose label and hint match `query`, best first, keeping their order otherwise. */
+function narrow(items: Item[], query: string): Item[] {
+    return items
+        .map((item, index) => ({ item, index, score: Math.max(score(item.label, query) * 2, score(`${item.label} ${item.hint}`, query)) }))
+        .filter((entry) => entry.score > 0)
+        .sort((a, b) => b.score - a.score || a.index - b.index)
+        .map((entry) => entry.item)
+        .slice(0, MOST);
+}
+
+/** What ⌘K offers: actions, a new task in each project, and the tasks themselves. */
+function mainItems(projects: Project[], agents: AgentView[], query: string): Item[] {
+    const projectName = (id: string) => projects.find((project) => project.id === id)?.name ?? '';
+    const projectItems: Item[] = projects.map((project) => ({
+        key: `project:${project.id}`,
+        group: 'Projects',
+        label: `New task in ${project.name}`,
+        hint: project.base_branch,
+        shortcut: '',
+        target: { kind: 'project', id: project.id },
+    }));
+    const newest = [...agents].sort((a, b) => b.created_at.localeCompare(a.created_at));
+    const taskItems: Item[] = newest.map((agent) => ({
+        key: `task:${agent.id}`,
+        group: 'Tasks',
+        label: agent.title || 'Untitled task',
+        hint: projectName(agent.project_id),
+        shortcut: '',
+        target: { kind: 'task', id: agent.id },
+    }));
+    if (!query.trim()) return [...actions, ...projectItems, ...taskItems.slice(0, RECENT_TASKS)];
+    // Grouped as they are, each group narrowed and ordered by how well it matches.
+    return [...narrow(actions, query), ...narrow(projectItems, query), ...narrow(taskItems, query)].slice(0, MOST);
+}
+
+/** A typed path rather than a name: it starts at the top or at home. */
+function isPath(query: string): boolean {
+    return query.startsWith('/') || query.startsWith('~');
+}
+
+/** `~/code/sh` is the folder `~/code/` and the start of a name, `sh`. */
+function splitPath(query: string): { dir: string; prefix: string } {
+    if (query === '~') return { dir: '~/', prefix: '' };
+    const slash = query.lastIndexOf('/');
+    return { dir: query.slice(0, slash + 1), prefix: query.slice(slash + 1) };
+}
+
+/**
+ * What Add project offers: while a path is typed, the folders in it; otherwise the projects
+ * Claude Code worked in that match, and the macOS folder picker.
+ */
+function addItems(found: FoundProject[], query: string, folders: Folder[]): Item[] {
+    const choose: Item = { key: 'choose', group: '', label: 'Choose a folder…', hint: 'In Finder', shortcut: '', target: { kind: 'choose-folder' } };
+    if (isPath(query)) {
+        const folderItems = folders.map((folder): Item => ({
+            key: `folder:${folder.path}`,
+            group: 'Folders',
+            label: folder.name,
+            hint: folder.repository ? 'git' : '',
+            shortcut: folder.repository ? '↵ Add' : '↵ Open',
+            target: { kind: 'folder', path: folder.path, repository: folder.repository },
+        }));
+        return [...folderItems.slice(0, MOST), choose];
+    }
+    const foundItems = found.map((project): Item => ({
+        key: `found:${project.path}`,
+        group: 'Worked in with Claude Code',
+        label: project.name,
+        hint: project.remote || project.path.replace(/^\/Users\/[^/]+(?=\/|$)/, '~'),
+        shortcut: '',
+        target: { kind: 'found', path: project.path },
+    }));
+    return [...(query.trim() ? narrow(foundItems, query) : foundItems.slice(0, MOST)), choose];
+}
+
+/** The next item to highlight, moving `step` from `index`, wrapping around. */
+function move(index: number, step: number, count: number): number {
+    if (!count) return 0;
+    return (((index + step) % count) + count) % count;
+}
+
+export const Palette = { addItems, isPath, mainItems, move, narrow, score, splitPath };

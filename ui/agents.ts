@@ -4,6 +4,7 @@
 import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
 import { $, appendLog, call, choiceMenuHtml, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
+import { closePalette, openPalette } from './palette.ts';
 import type { MenuEntry } from './context-menu.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { AgentEntry } from './rust/AgentEntry.ts';
@@ -1468,9 +1469,8 @@ function takeProject(project: Project): void {
     renderAgentMain();
 }
 
-async function addProject(): Promise<void> {
-    const path = await call<string | null>('choose_project_folder');
-    if (!path) return;
+/** Add the project at `path` and start a new task in it. */
+async function addProjectAt(path: string): Promise<void> {
     const project = await call<Project>('add_project', { path });
     agentState.projects = Agents.upsertById(agentState.projects, project);
     showNewTask(project.id);
@@ -1774,7 +1774,7 @@ async function reviewAgent(agent: AgentView): Promise<void> {
 function handleAction(action: string, agent: AgentView | null): void {
     switch (action) {
         case 'add-project':
-            addProject().catch(() => {});
+            openPalette('add');
             break;
         case 'new-task':
             showNewTask();
@@ -2074,7 +2074,8 @@ function bindAgentEvents(): void {
         }
         if (event.metaKey && event.key === 'k') {
             event.preventDefault();
-            need('#task-search').focus();
+            if (need('#palette').hidden) openPalette();
+            else closePalette();
         }
         if (event.metaKey && event.key === 'j' && state.view === 'agents' && selectedAgent()) {
             event.preventDefault();
@@ -2315,4 +2316,4 @@ ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
         : [];
 });
 
-export { agentState, initAgents, takeProject };
+export { addProjectAt, agentState, initAgents, selectAgent, showNewTask, takeProject };

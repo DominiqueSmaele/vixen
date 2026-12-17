@@ -18,9 +18,9 @@
                             <circle cx="11" cy="11" r="7" />
                             <path d="m20 20-3.5-3.5" />
                         </svg>
-                        <input type="search" id="task-search" placeholder="Search  ⌘K" autocomplete="off" spellcheck="false" />
+                        <input type="search" id="task-search" placeholder="Search" autocomplete="off" spellcheck="false" />
                     </div>
-                    <button type="button" class="icon-button" data-action="add-project" title="Add a project">
+                    <button type="button" class="icon-button" data-action="add-project" title="Add a project (⌘K)">
                         <svg viewBox="0 0 24 24">
                             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
                             <path d="M12 10v6M9 13h6" />
@@ -144,6 +144,9 @@
 
         <!-- Setup: over everything, the first time and from Settings -->
         <div class="setup" id="setup" data-tauri-drag-region hidden></div>
+
+        <!-- ⌘K -->
+        <div class="palette-backdrop" id="palette" hidden></div>
 
         <!-- Log drawer -->
         <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>

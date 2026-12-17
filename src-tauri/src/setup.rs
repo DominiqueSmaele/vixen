@@ -21,6 +21,8 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSIONS_READ: usize = 3;
 /// Lines of a session file read looking for the folder it ran in.
 const LINES_READ: usize = 50;
+/// Folders `folders_in` lists.
+const FOLDERS_LISTED: usize = 300;
 
 /// The environment variables API keys are usually kept in, and the provider kind each is for.
 pub const KEY_VARIABLES: &[(&str, &str)] = &[
@@ -80,6 +82,16 @@ pub struct FoundProject {
     /// Where it's pushed, shortened: `github.com/owner/repo`. Empty when it has no `origin`.
     pub remote: String,
     pub last_used: Stamp,
+}
+
+/// A folder in a folder, for typing a project's path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct Folder {
+    pub name: String,
+    pub path: String,
+    /// It's a git repository: it can be added as a project.
+    pub repository: bool,
 }
 
 /// Claude Code's version and sign-in, asked of `claude` itself.
@@ -271,6 +283,34 @@ pub fn short_remote(url: &str) -> String {
     without_user.split_once(':').map_or_else(|| without_user.to_string(), |(host, path)| format!("{host}/{}", path.trim_start_matches('/')))
 }
 
+/// The folders in `path` (`~` is `home`) whose names start with `prefix`, ignoring case; hidden
+/// ones only when `prefix` starts with a dot.
+pub fn folders_in(path: &Path, prefix: &str, home: &Path) -> Result<Vec<Folder>, String> {
+    let path = expand_home(path, home);
+    let entries = std::fs::read_dir(&path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
+    let prefix = prefix.to_lowercase();
+    let mut folders: Vec<Folder> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir())))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let shown = name.to_lowercase().starts_with(&prefix) && (prefix.starts_with('.') || !name.starts_with('.'));
+            shown.then(|| Folder { repository: entry.path().join(".git").exists(), path: entry.path().display().to_string(), name })
+        })
+        .collect();
+    folders.sort_by_key(|folder| folder.name.to_lowercase());
+    folders.truncate(FOLDERS_LISTED);
+    Ok(folders)
+}
+
+/// `~` and `~/…` start at `home`.
+pub fn expand_home(path: &Path, home: &Path) -> PathBuf {
+    match path.strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
 /// A file Terminal opens and runs: `claude auth login` to sign in, or Claude Code's
 /// installer when there's no `claude` yet. Returns its path.
 pub fn write_sign_in_script(dir: &Path, claude: Option<&Path>) -> Result<PathBuf, String> {
@@ -398,6 +438,24 @@ mod tests {
         assert_eq!(folder_of_session(&file), None);
         std::fs::write(&file, "{\"type\":\"summary\"}\n{\"cwd\":\"/Users/someone/shop\"}\n").unwrap();
         assert_eq!(folder_of_session(&file), Some(PathBuf::from("/Users/someone/shop")));
+    }
+
+    #[test]
+    fn typing_a_path_lists_the_folders_in_it_and_marks_repositories() {
+        let test = TestRepo::new("setup-folders");
+        for folder in ["Apps", "api", ".hidden", "Blog"] {
+            std::fs::create_dir_all(test.root.join(folder)).unwrap();
+        }
+        std::fs::write(test.root.join("apple.txt"), "").unwrap();
+        let names = |prefix: &str| folders_in(&test.root, prefix, Path::new("/")).unwrap().into_iter().map(|folder| (folder.name, folder.repository)).collect::<Vec<_>>();
+        assert_eq!(names("a"), [("api".to_string(), false), ("Apps".to_string(), false)]);
+        assert_eq!(names("p"), [("project".to_string(), true)]);
+        assert_eq!(names(".h"), [(".hidden".to_string(), false)]);
+        assert!(names("").iter().all(|(name, _)| !name.starts_with('.')), "hidden folders only when asked for");
+
+        let home_relative = folders_in(Path::new("~"), "proj", &test.root).unwrap();
+        assert_eq!(home_relative.len(), 1);
+        assert!(folders_in(&test.root.join("nothing-here"), "", Path::new("/")).unwrap_err().contains("nothing-here"));
     }
 
     #[test]

@@ -601,3 +601,54 @@ test('Settings opens setup again, and Escape closes it without finishing', async
     await page.waitFor(`document.querySelector('#setup').hidden`, 'the setup page to close');
     expect(await page.calls('finish_setup')).toHaveLength(0);
 });
+
+test('⌘K finds a task as you type and opens it with Enter', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.waitFor(`document.activeElement?.id === 'palette-input'`, 'the palette to take the keyboard');
+    expect(await page.text('#palette-list')).toContain('New task in shop');
+    await page.type('checkout');
+    await page.waitFor(`document.querySelectorAll('.palette-item').length === 1`, 'one task to match');
+    expect(await page.text('.palette-item.active')).toContain('Explain how checkout works');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#palette').hidden`, 'the palette to close');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Explain how checkout works')`, 'the task to open');
+});
+
+test('Add project lists the projects Claude Code worked in and adds the one picked', async () => {
+    const page = await open({ found: [{ path: '/Users/me/code/blog', name: 'blog', remote: 'github.com/me/blog', last_used: new Date().toISOString() }] });
+    await page.click('[data-action="add-project"]');
+    await page.waitFor(`document.querySelector('.palette-crumb')?.innerText === 'Add project'`, 'Add project');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('github.com/me/blog')`, 'the found project');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('add_project').length === 1`, 'the project to be added');
+    expect((await page.calls('add_project'))[0]).toEqual({ path: '/Users/me/code/blog' });
+    await page.waitFor(`document.querySelector('#agent-main')?.innerText.includes('blog')`, 'a new task in the added project');
+});
+
+test('a typed path lists its folders, goes into one that is no project, and adds the repository in it', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.type('add project');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.palette-crumb')`, 'Add project');
+    await page.type('~/code/s');
+    await page.waitFor(`document.querySelectorAll('[data-palette-index]').length === 3`, 'the two folders and Finder');
+    expect(await page.text('#palette-list')).toContain('shopfront');
+    await page.press('ArrowDown');
+    expect(await page.text('.palette-item.active')).toContain('side-projects');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#palette-input').value === '~/code/side-projects/'`, 'the path to go into the folder');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('game')`, 'the folder in it');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('add_project').length === 1`, 'the repository to be added');
+    expect((await page.calls('add_project'))[0]).toEqual({ path: '/Users/me/code/side-projects/game' });
+
+    await page.press('k', { meta: true });
+    await page.type('add project');
+    await page.press('Enter');
+    await page.type('~/nowhere/');
+    await page.waitFor(`document.querySelector('.palette-problem')?.innerText.includes('No such file')`, 'why the path can’t be listed');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#palette').hidden`, 'the palette to close');
+});

@@ -1,0 +1,85 @@
+import { expect, test } from 'vitest';
+import { Palette } from '../palette-logic.ts';
+import { agent, project } from './fixtures.ts';
+
+const projects = [project({ id: 'shop', name: 'shop', base_branch: 'main' }), project({ id: 'blog', name: 'blog', base_branch: 'develop' })];
+const agents = [
+    agent({ id: 'a1', project_id: 'shop', title: 'Fix the checkout total', created_at: '2026-12-15T10:00:00+01:00' }),
+    agent({ id: 'a2', project_id: 'blog', title: 'Add an RSS feed', created_at: '2026-12-16T10:00:00+01:00' }),
+    agent({ id: 'a3', project_id: 'shop', title: 'Explain how checkout works', created_at: '2026-12-14T10:00:00+01:00' }),
+];
+
+test('before anything is typed ⌘K offers actions, a new task per project and the newest tasks', () => {
+    const items = Palette.mainItems(projects, agents, '');
+    expect(items.map((item) => item.label)).toEqual([
+        'New task',
+        'Add project…',
+        'Open Mail',
+        'Open Services',
+        'Open Settings',
+        'Open Setup',
+        'New task in shop',
+        'New task in blog',
+        'Add an RSS feed',
+        'Fix the checkout total',
+        'Explain how checkout works',
+    ]);
+    expect(items.find((item) => item.label === 'Add an RSS feed')?.hint).toBe('blog');
+});
+
+test('typing keeps the items with every word, best matches of each group first', () => {
+    const labels = (query: string) => Palette.mainItems(projects, agents, query).map((item) => item.label);
+    expect(labels('checkout')).toEqual(['Fix the checkout total', 'Explain how checkout works']);
+    expect(labels('explain checkout')).toEqual(['Explain how checkout works']);
+    expect(labels('blog')).toEqual(['New task in blog', 'Add an RSS feed']);
+    expect(labels('set')).toEqual(['Open Settings', 'Open Setup']);
+    expect(labels('nothing like this')).toEqual([]);
+});
+
+test('a match at the start, then at a word start, scores higher than one inside a word', () => {
+    expect(Palette.score('Settings', 'set')).toBeGreaterThan(Palette.score('Open Settings', 'set'));
+    expect(Palette.score('Open Settings', 'set')).toBeGreaterThan(Palette.score('Reset', 'set'));
+    expect(Palette.score('Reset', 'xyz')).toBe(0);
+});
+
+test('a typed path is split into its folder and the start of a name', () => {
+    expect(Palette.isPath('~/code')).toBe(true);
+    expect(Palette.isPath('/Users')).toBe(true);
+    expect(Palette.isPath('shop')).toBe(false);
+    expect(Palette.splitPath('~/code/sh')).toEqual({ dir: '~/code/', prefix: 'sh' });
+    expect(Palette.splitPath('/Users/me/')).toEqual({ dir: '/Users/me/', prefix: '' });
+    expect(Palette.splitPath('~')).toEqual({ dir: '~/', prefix: '' });
+    expect(Palette.splitPath('/')).toEqual({ dir: '/', prefix: '' });
+});
+
+test('Add project offers the projects Claude Code worked in, or the folders of a typed path, and always Finder', () => {
+    const found = [
+        { path: '/Users/me/code/api', name: 'api', remote: 'github.com/me/api', last_used: '2026-12-16T10:00:00+01:00' },
+        { path: '/Users/me/code/docs', name: 'docs', remote: '', last_used: '2026-12-15T10:00:00+01:00' },
+    ];
+    const plain = Palette.addItems(found, '', []);
+    expect(plain.map((item) => [item.label, item.hint])).toEqual([
+        ['api', 'github.com/me/api'],
+        ['docs', '~/code/docs'],
+        ['Choose a folder…', 'In Finder'],
+    ]);
+    expect(Palette.addItems(found, 'doc', []).map((item) => item.label)).toEqual(['docs', 'Choose a folder…']);
+
+    const folders = [
+        { name: 'shop', path: '/Users/me/code/shop', repository: true },
+        { name: 'sites', path: '/Users/me/code/sites', repository: false },
+    ];
+    const typed = Palette.addItems(found, '~/code/s', folders);
+    expect(typed.map((item) => [item.label, item.shortcut])).toEqual([
+        ['shop', '↵ Add'],
+        ['sites', '↵ Open'],
+        ['Choose a folder…', ''],
+    ]);
+});
+
+test('moving through the list wraps around at either end', () => {
+    expect(Palette.move(0, -1, 3)).toBe(2);
+    expect(Palette.move(2, 1, 3)).toBe(0);
+    expect(Palette.move(1, 1, 3)).toBe(2);
+    expect(Palette.move(0, 1, 0)).toBe(0);
+});

@@ -4816,3 +4816,139 @@ a.panel-row {
     padding: 0 18px;
     font-size: 13px;
 }
+
+/* ---- ⌘K ---------------------------------------------------------------------- */
+
+.palette-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding-top: 14vh;
+    background: rgba(10, 10, 20, 0.28);
+    animation: fade 0.12s var(--ease);
+}
+
+.palette-backdrop[hidden] {
+    display: none;
+}
+
+.palette {
+    display: flex;
+    flex-direction: column;
+    width: min(600px, 100% - 48px);
+    max-height: min(480px, 72vh);
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: var(--shadow-lg);
+    animation: pop 0.16s var(--ease);
+}
+
+.palette-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--border);
+}
+
+.palette-search {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 2;
+    stroke-linecap: round;
+}
+
+.palette-crumb {
+    flex: none;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: 12px;
+    font-weight: 500;
+}
+
+#palette-input {
+    flex: 1;
+    min-width: 0;
+    height: 50px;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font-size: 15px;
+}
+
+.palette-list {
+    overflow-y: auto;
+    padding: 6px;
+}
+
+.palette-group {
+    padding: 10px 10px 4px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+.palette-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 34px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text);
+    font-size: 13px;
+    text-align: left;
+}
+
+.palette-item.active {
+    background: var(--surface-3);
+}
+
+.palette-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.palette-hint {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.palette-key {
+    margin-left: auto;
+    color: var(--muted);
+    font-family: var(--font);
+    font-size: 11.5px;
+}
+
+.palette-empty,
+.palette-problem {
+    padding: 14px 10px;
+    color: var(--muted);
+    font-size: 12.5px;
+}
+
+.palette-problem {
+    color: var(--amber);
+}

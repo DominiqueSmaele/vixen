@@ -327,6 +327,23 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return [];
         case 'check_mail_links':
             return [];
+        case 'list_folders': {
+            // A pretend disk: ~/code holds a repository and a folder with one inside.
+            const disk: Record<string, { name: string; repository: boolean }[]> = {
+                '~/code/': [
+                    { name: 'shopfront', repository: true },
+                    { name: 'side-projects', repository: false },
+                ],
+                '~/code/side-projects/': [{ name: 'game', repository: true }],
+            };
+            const dir = String(args.path);
+            const listing = disk[dir];
+            if (!listing) throw `Couldn't open ${dir}: No such file or directory`;
+            const prefix = String(args.prefix).toLowerCase();
+            return listing
+                .filter((folder) => folder.name.toLowerCase().startsWith(prefix))
+                .map((folder) => ({ ...folder, path: `/Users/me/code/${dir.slice('~/code/'.length)}${folder.name}` }));
+        }
         case 'needs_setup':
             return scenario.needsSetup ?? false;
         case 'setup_status':

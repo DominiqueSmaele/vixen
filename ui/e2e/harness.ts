@@ -226,6 +226,10 @@ export class Page {
         const special: Record<string, { code: string; keyCode: number; text?: string }> = {
             Enter: { code: 'Enter', keyCode: 13, text: '\r' },
             Escape: { code: 'Escape', keyCode: 27 },
+            ArrowDown: { code: 'ArrowDown', keyCode: 40 },
+            ArrowUp: { code: 'ArrowUp', keyCode: 38 },
+            Tab: { code: 'Tab', keyCode: 9 },
+            Backspace: { code: 'Backspace', keyCode: 8 },
         };
         const known = special[key] ?? { code: `Key${key.toUpperCase()}`, keyCode: key.toUpperCase().charCodeAt(0), text: meta ? undefined : key };
         const event = { key, code: known.code, windowsVirtualKeyCode: known.keyCode, modifiers: meta ? 4 : 0 };
