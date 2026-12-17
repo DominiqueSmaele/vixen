@@ -43,6 +43,8 @@ const STDERR_LINES: usize = 30;
 const DEV_LOG_LINES: usize = 500;
 /// How long a preview waits for the app to start listening.
 const DEV_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a Claude Code process left by a Vixen that crashed gets to stop before it's killed.
+const LEFTOVER_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// What the agent manager needs from the app around it; tests use a recorder.
 pub trait Host: Send + Sync + 'static {
@@ -495,7 +497,8 @@ pub struct Launch {
 
 impl AgentManager {
     /// Load projects and agents saved in `data_dir`. Agents that were busy when
-    /// Vixen quit come back idle: their conversation continues with `--resume`.
+    /// Vixen quit come back idle: their conversation continues with `--resume`. Claude Code
+    /// processes a crashed Vixen left running are stopped.
     pub fn new(host: Arc<dyn Host>, data_dir: PathBuf, worktree_root: PathBuf, launch: impl FnOnce() -> Launch + Send + 'static) -> Arc<Self> {
         let _ = std::fs::create_dir_all(data_dir.join("agents"));
         let projects = std::fs::read_to_string(data_dir.join("projects.json")).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
@@ -520,6 +523,9 @@ impl AgentManager {
             }
             agents.insert(saved.agent.id.clone(), saved);
         }
+
+        // Only once the agents are read, so they load as the Vixen that closed left them.
+        stop_leftover_processes(&data_dir);
 
         let usage = std::fs::read_to_string(data_dir_usage(&data_dir)).ok().and_then(|json| serde_json::from_str(&json).ok());
         let launch_slot = Arc::new(OnceLock::new());
@@ -1778,6 +1784,7 @@ impl AgentManager {
             .map_err(|e| format!("Couldn't start Claude Code ({}): {e}", launch.claude.display()))?;
 
         let pid = child.id().unwrap_or_default();
+        remember_process(&self.data_dir, id, pid);
         let mut stdin = child.stdin.take().ok_or("No stdin")?;
         let stdout = child.stdout.take().ok_or("No stdout")?;
         let stderr = child.stderr.take().ok_or("No stderr")?;
@@ -1823,6 +1830,7 @@ impl AgentManager {
                 }
             }
             let status = child.wait().await.ok();
+            forget_process(&manager.data_dir, &id, pid);
             // The stderr reader may still be draining.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let tail: Vec<String> = stderr_tail.lock().unwrap().iter().cloned().collect();
@@ -2545,6 +2553,50 @@ fn cleans_the_titles_models_write() {
 }
 
 /// Write through a temporary file, so a reader (or a crash) never sees half a file.
+/// Where Vixen notes the Claude Code process each agent runs in: its pid, and when it started.
+fn process_file(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("processes").join(id)
+}
+
+/// Note the agent's process, so a Vixen that starts after this one crashed can stop it.
+fn remember_process(data_dir: &Path, id: &str, pid: u32) {
+    let Some(started) = crate::process::started(pid) else { return };
+    let _ = std::fs::create_dir_all(data_dir.join("processes"));
+    write_atomically(&process_file(data_dir, id), &format!("{pid} {started}"));
+}
+
+/// Forget the agent's process once it has ended, unless a newer one took its place.
+fn forget_process(data_dir: &Path, id: &str, pid: u32) {
+    let file = process_file(data_dir, id);
+    if std::fs::read_to_string(&file).is_ok_and(|noted| noted.split(' ').next() == Some(pid.to_string().as_str())) {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Stop the Claude Code processes a Vixen that crashed or was killed left behind. They carry
+/// on without anyone to watch them, and would work in the same worktree and conversation as
+/// the agent continued in this Vixen. A process is only stopped while its pid is still the
+/// process that started then, so a pid given to something else since is left alone.
+fn stop_leftover_processes(data_dir: &Path) {
+    let mut stopping = Vec::new();
+    for entry in std::fs::read_dir(data_dir.join("processes")).into_iter().flatten().flatten() {
+        let noted = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        let _ = std::fs::remove_file(entry.path());
+        let Some((Ok(pid), Ok(started))) = noted.trim().split_once(' ').map(|(pid, started)| (pid.parse::<u32>(), started.parse::<u64>())) else { continue };
+        if crate::process::started(pid) == Some(started) {
+            crate::process::signal_group(pid, libc::SIGTERM);
+            stopping.push(pid);
+        }
+    }
+    let deadline = std::time::Instant::now() + LEFTOVER_STOP_TIMEOUT;
+    while stopping.iter().any(|pid| crate::process::alive(*pid)) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for pid in stopping.into_iter().filter(|pid| crate::process::alive(*pid)) {
+        crate::process::signal_group(pid, libc::SIGKILL);
+    }
+}
+
 pub(crate) fn write_atomically(path: &Path, contents: &str) {
     let temporary = path.with_extension(format!("tmp{}", new_token()));
     if std::fs::write(&temporary, contents).is_ok() && std::fs::rename(&temporary, path).is_err() {

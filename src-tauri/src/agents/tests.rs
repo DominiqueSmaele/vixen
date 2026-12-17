@@ -1724,6 +1724,29 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
     assert_eq!(status("preparing").agent.status, AgentStatus::Failed);
 }
 
+#[tokio::test]
+async fn an_agent_process_a_crashed_vixen_left_running_is_stopped_when_vixen_opens_again() {
+    let fixture = Fixture::new("leftover");
+    let id = fixture.manager.create(&fixture.project.id, "Hello").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let noted = std::fs::read_to_string(fixture.test.root.join("data/processes").join(&id)).expect("the agent's process is noted");
+    let pid: u32 = noted.split(' ').next().unwrap().parse().unwrap();
+    assert!(crate::process::alive(pid), "Claude Code waits for the next message");
+
+    // A process that started at another time than noted: its pid was given out again since.
+    let mut stranger = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    std::fs::write(fixture.test.root.join("data/processes/stranger"), format!("{} 1700000000000000", stranger.id())).unwrap();
+
+    // The first Vixen never got to stop its agent, as after a crash; the next one starts.
+    let reopened = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    fixture.wait_until(|| !crate::process::alive(pid)).await;
+    assert!(reopened.views().iter().any(|view| view.agent.id == id), "the agent itself stays");
+    assert!(stranger.try_wait().unwrap().is_none(), "another program is left alone");
+    assert!(std::fs::read_dir(fixture.test.root.join("data/processes")).unwrap().next().is_none(), "nothing is left noted");
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
+}
+
 /// Runs a real Claude Code agent end to end on Haiku; costs a cent or two.
 /// `cargo test real_claude -- --ignored --nocapture`
 ///
@@ -1945,6 +1968,15 @@ struct RealAgent {
 
 impl RealAgent {
     fn new(name: &str, runtime: Runtime, options: AgentOptions) -> Self {
+        let test = TestRepo::new(&format!("real-{runtime:?}-{name}").to_lowercase());
+        std::fs::write(test.repo.join("greet.py"), "def greet(name):\n    return \"Hello \" + name\n").unwrap();
+        git::run(&test.repo, &["add", "."]).unwrap();
+        git::run(&test.repo, &["commit", "--quiet", "-m", "Add greet"]).unwrap();
+        Self::on(test, runtime, options)
+    }
+
+    /// Vixen started on `test`'s project and the data it saved there, as when the app opens.
+    fn on(test: TestRepo, runtime: Runtime, options: AgentOptions) -> Self {
         let mut env = shell_env::login_environment();
         env.push(("ANTHROPIC_MODEL".into(), "haiku".into()));
         let home = PathBuf::from(env.iter().find(|(key, _)| key == "HOME").expect("HOME").1.clone());
@@ -1955,10 +1987,6 @@ impl RealAgent {
             Runtime::Engine => fallback,
         };
         let options = if runtime == Runtime::Engine { real_api_options(options) } else { options };
-        let test = TestRepo::new(&format!("real-{runtime:?}-{name}").to_lowercase());
-        std::fs::write(test.repo.join("greet.py"), "def greet(name):\n    return \"Hello \" + name\n").unwrap();
-        git::run(&test.repo, &["add", "."]).unwrap();
-        git::run(&test.repo, &["commit", "--quiet", "-m", "Add greet"]).unwrap();
         let host = Arc::new(RecordingHost::default());
         let manager = AgentManager::new(host.clone(), test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env });
         manager.set_options(options);
@@ -2322,55 +2350,6 @@ async fn on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox(runtime: R
     real.manager.stop_all();
 }
 
-/// Whether `model` reads as `claude-<family>-<major>[-<minor>][-<date>]`, such as
-/// `claude-haiku-5-5`, which the model button shows as "Haiku 5.5" (see `shortModelName`
-/// in ui/settings-logic.ts).
-fn names_a_claude_version(model: &str) -> bool {
-    let digits = |part: &str, most: usize| !part.is_empty() && part.len() <= most && part.chars().all(|c| c.is_ascii_digit());
-    let parts: Vec<&str> = model.split('-').collect();
-    let rest = parts.get(3..).unwrap_or_default();
-    parts.len() >= 3
-        && parts[0] == "claude"
-        && parts[1].chars().all(|c| c.is_ascii_lowercase())
-        && digits(parts[2], 3)
-        && match rest {
-            [] => true,
-            [one] => digits(one, 2) || (one.len() == 8 && digits(one, 8)),
-            [minor, date] => digits(minor, 2) && date.len() == 8 && digits(date, 8),
-            _ => false,
-        }
-}
-
-#[test]
-fn a_claude_model_name_with_its_version_is_told_from_others() {
-    for named in ["claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5-5-20261101", "claude-fable-5-2"] {
-        assert!(names_a_claude_version(named), "{named}");
-    }
-    for other in ["haiku", "claude-3-5-sonnet", "gpt-5-mini", "claude-opus-latest", "claude-haiku-5-5-x"] {
-        assert!(!names_a_claude_version(other), "{other}");
-    }
-}
-
-/// Vixen shows the version an agent runs on from what Claude Code says when it starts, so a
-/// Claude Code that stops saying it would leave the model button on the alias.
-#[tokio::test]
-#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
-async fn real_claude_reports_the_model_it_runs_on() {
-    let real = RealAgent::new("model", Runtime::ClaudeCode, AgentOptions::default());
-    let id = real.manager.create(&real.project.id, "Say hello in one word.").unwrap().agent.id;
-    let (_, agent) = real.turns(&id, 1).await;
-    let model = agent.model.expect("Claude Code said which model it runs on");
-    println!("Claude Code {} runs on {model}", claude_code_version(&real));
-    assert!(names_a_claude_version(&model) && model.contains("haiku"), "Haiku, by a name the model button can show: {model}");
-    real.manager.stop_all();
-}
-
-/// What `claude --version` says.
-fn claude_code_version(real: &RealAgent) -> String {
-    let launch = real.manager.launch.wait();
-    std::process::Command::new(&launch.claude).arg("--version").output().map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string()).unwrap_or_default()
-}
-
 /// What `python3 -c` prints in `folder`.
 fn python(folder: &Path, code: &str) -> String {
     let output = std::process::Command::new("python3").args(["-c", code]).current_dir(folder).output().unwrap();
@@ -2456,6 +2435,150 @@ async fn merges_once_it_has_caught_up_with_a_main_that_moved_on(runtime: Runtime
     real.manager.stop_all();
 }
 
+/// Where the Vixen that `continues_after_vixen_is_killed_mid_turn` kills keeps its test repo.
+const KILLED_ROOT: &str = "VIXEN_KILLED_ROOT";
+/// Which runtime that Vixen's agent runs in, as `Runtime`'s debug name.
+const KILLED_RUNTIME: &str = "VIXEN_KILLED_RUNTIME";
+/// The task it works on when it's killed: the second step takes long enough to be killed in,
+/// and the third needs what the second prints, so they can't run at once.
+const KILLED_TASK: &str = "Do these three steps in order. 1: create the file one.txt containing 1. \
+                           2: run the shell command `sleep 15; echo 4711` with Bash. 3: create the file two.txt containing the number step 2 printed. \
+                           Then reply with just DONE.";
+
+/// A Vixen in a process of its own for `continues_after_vixen_is_killed_mid_turn` to kill, as
+/// a crash or a power cut would. Run alone, it does nothing.
+#[tokio::test]
+#[ignore = "started by real_claude_continues_after_vixen_is_killed_mid_turn and real_api_continues_after_vixen_is_killed_mid_turn"]
+async fn a_vixen_that_is_killed_mid_turn() {
+    let (Ok(root), Ok(runtime)) = (std::env::var(KILLED_ROOT), std::env::var(KILLED_RUNTIME)) else { return };
+    let runtime = if runtime == "Engine" { Runtime::Engine } else { Runtime::ClaudeCode };
+    let root = PathBuf::from(root);
+    let test = TestRepo { repo: root.join("project"), root };
+    // Never dropped, even by a panic: the test repo is the killer's to delete.
+    let real = std::mem::ManuallyDrop::new(RealAgent::on(test, runtime, AgentOptions { permission_mode: "allowAll".into(), ..AgentOptions::default() }));
+    let id = real.manager.create(&real.project.id, KILLED_TASK).unwrap().agent.id;
+    let _ = real.turns(&id, 1).await;
+    // Killed long before this.
+    std::process::exit(1);
+}
+
+async fn continues_after_vixen_is_killed_mid_turn(runtime: Runtime) {
+    let test = TestRepo::new(&format!("real-{runtime:?}-killed").to_lowercase());
+    let root = test.root.clone();
+    let mut vixen = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["agents::tests::a_vixen_that_is_killed_mid_turn", "--exact", "--ignored", "--nocapture"])
+        .env(KILLED_ROOT, &root)
+        .env(KILLED_RUNTIME, format!("{runtime:?}"))
+        .spawn()
+        .unwrap();
+
+    // Kill it once the first step is done and the second is running.
+    let saved_agent = || {
+        let file = std::fs::read_dir(root.join("data/agents")).ok()?.flatten().find(|entry| entry.path().extension().is_some_and(|extension| extension == "json"))?;
+        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(file.path()).ok()?).ok()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    let worktree = loop {
+        if let Some(saved) = saved_agent() {
+            let worktree = PathBuf::from(saved["agent"]["worktree"].as_str().unwrap_or_default());
+            let sleeping = saved["transcript"]["entries"].as_array().is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "Bash" && entry["output"].is_null()));
+            if worktree.join("one.txt").exists() && sleeping {
+                break worktree;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "the agent never got to its second step: {:#?}", saved_agent());
+        assert!(vixen.try_wait().unwrap().is_none(), "the Vixen to kill stopped by itself");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    vixen.kill().unwrap();
+    vixen.wait().unwrap();
+    println!("killed Vixen while its agent ran its second step; Claude Code processes still in its worktree: {:?}", processes_in(&worktree));
+
+    // Opened again, on what the killed Vixen saved.
+    let real = RealAgent::on(test, runtime, AgentOptions { permission_mode: "allowAll".into(), ..AgentOptions::default() });
+    let view = real.manager.views().into_iter().next().expect("the agent is still there");
+    let id = view.agent.id.clone();
+    assert_eq!(view.agent.status, AgentStatus::Idle);
+    assert!(view.agent.interrupted, "it knows its turn stopped part-way");
+    assert!(entry_texts(&real.manager.transcript(&id).unwrap()).contains("Vixen was closed while this agent was working"));
+
+    assert_eq!(processes_in(&worktree), Vec::<u32>::new(), "the Claude Code the killed Vixen left behind was stopped");
+
+    real.manager.continue_agent(&id).unwrap();
+    let (entries, agent) = real.turns(&id, 1).await;
+    assert_eq!(agent.status, AgentStatus::Idle, "{entries:#?}");
+    assert_eq!(std::fs::read_to_string(worktree.join("one.txt")).unwrap().trim(), "1", "the work done before is still there");
+    assert_eq!(std::fs::read_to_string(worktree.join("two.txt")).unwrap_or_default().trim(), "4711", "it carried on to the last step");
+    assert!(last_reply(&entries).contains("DONE"), "{}", last_reply(&entries));
+    real.manager.stop_all();
+}
+
+/// The processes whose working folder is `folder`.
+fn processes_in(folder: &Path) -> Vec<u32> {
+    let output =
+        std::process::Command::new("lsof").args(["-a", "-d", "cwd", "-Fpn"]).output().map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
+    let folder = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+    let mut pid = 0;
+    let mut found = Vec::new();
+    for line in output.lines() {
+        if let Some(number) = line.strip_prefix('p') {
+            pid = number.parse().unwrap_or(0);
+        } else if line.strip_prefix('n').is_some_and(|path| Path::new(path) == folder) {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+/// Whether `model` reads as `claude-<family>-<major>[-<minor>][-<date>]`, such as
+/// `claude-haiku-5-5`, which the model button shows as "Haiku 5.5" (see `shortModelName`
+/// in ui/settings-logic.ts).
+fn names_a_claude_version(model: &str) -> bool {
+    let digits = |part: &str, most: usize| !part.is_empty() && part.len() <= most && part.chars().all(|c| c.is_ascii_digit());
+    let parts: Vec<&str> = model.split('-').collect();
+    let rest = parts.get(3..).unwrap_or_default();
+    parts.len() >= 3
+        && parts[0] == "claude"
+        && parts[1].chars().all(|c| c.is_ascii_lowercase())
+        && digits(parts[2], 3)
+        && match rest {
+            [] => true,
+            [one] => digits(one, 2) || (one.len() == 8 && digits(one, 8)),
+            [minor, date] => digits(minor, 2) && date.len() == 8 && digits(date, 8),
+            _ => false,
+        }
+}
+
+#[test]
+fn a_claude_model_name_with_its_version_is_told_from_others() {
+    for named in ["claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5-5-20261101", "claude-fable-5-2"] {
+        assert!(names_a_claude_version(named), "{named}");
+    }
+    for other in ["haiku", "claude-3-5-sonnet", "gpt-5-mini", "claude-opus-latest", "claude-haiku-5-5-x"] {
+        assert!(!names_a_claude_version(other), "{other}");
+    }
+}
+
+/// Vixen shows the version an agent runs on from what Claude Code says when it starts, so a
+/// Claude Code that stops saying it would leave the model button on the alias.
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_reports_the_model_it_runs_on() {
+    let real = RealAgent::new("model", Runtime::ClaudeCode, AgentOptions::default());
+    let id = real.manager.create(&real.project.id, "Say hello in one word.").unwrap().agent.id;
+    let (_, agent) = real.turns(&id, 1).await;
+    let model = agent.model.expect("Claude Code said which model it runs on");
+    println!("Claude Code {} runs on {model}", claude_code_version(&real));
+    assert!(names_a_claude_version(&model) && model.contains("haiku"), "Haiku, by a name the model button can show: {model}");
+    real.manager.stop_all();
+}
+
+/// What `claude --version` says.
+fn claude_code_version(real: &RealAgent) -> String {
+    let launch = real.manager.launch.wait();
+    std::process::Command::new(&launch.claude).arg("--version").output().map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string()).unwrap_or_default()
+}
+
 in_claude_code_and_over_the_api! {
     in_allow_all_asks_nothing_but_still_obeys_never_allow => real_claude_in_allow_all_asks_nothing_but_still_obeys_never_allow, real_api_in_allow_all_asks_nothing_but_still_obeys_never_allow;
     names_the_branch_after_the_follow_up_and_learns_its_port_at_once => real_claude_names_the_branch_after_the_follow_up_and_learns_its_port_at_once, real_api_names_the_branch_after_the_follow_up_and_learns_its_port_at_once;
@@ -2470,6 +2593,7 @@ in_claude_code_and_over_the_api! {
     on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox => real_claude_on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox, real_api_on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox;
     has_a_worker_resolve_its_clash_with_another_workers_merged_change => real_claude_has_a_worker_resolve_its_clash_with_another_workers_merged_change, real_api_has_a_worker_resolve_its_clash_with_another_workers_merged_change;
     merges_once_it_has_caught_up_with_a_main_that_moved_on => real_claude_merges_once_it_has_caught_up_with_a_main_that_moved_on, real_api_merges_once_it_has_caught_up_with_a_main_that_moved_on;
+    continues_after_vixen_is_killed_mid_turn => real_claude_continues_after_vixen_is_killed_mid_turn, real_api_continues_after_vixen_is_killed_mid_turn;
 }
 
 #[tokio::test]

@@ -64,6 +64,22 @@ pub fn program(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf8_lossy(&buffer[..length]).into_owned()))
 }
 
+/// When the process started, in microseconds since 1970. With its pid, it tells one process
+/// from a later one that was given the same pid, even after the process ran another program.
+pub fn started(pid: u32) -> Option<u64> {
+    let pid = pid_t(pid)?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // Fills at most `size` bytes of `info` and says how many it filled.
+    let filled = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+    if filled != size {
+        return None;
+    }
+    // Every byte was filled, and any bytes make a valid `proc_bsdinfo`.
+    let info = unsafe { info.assume_init() };
+    info.pbi_start_tvsec.checked_mul(1_000_000)?.checked_add(info.pbi_start_tvusec)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,6 +92,18 @@ mod tests {
         assert!(alive(std::process::id()));
         assert!(!alive(0));
         assert!(program(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn a_process_keeps_its_start_time_and_a_later_one_has_another() {
+        let mine = started(std::process::id()).unwrap();
+        assert_eq!(started(std::process::id()), Some(mine));
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let theirs = started(child.id()).unwrap();
+        assert!(theirs > mine, "{theirs} after {mine}");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(started(child.id()), None, "a process that's gone has no start time");
     }
 
     #[tokio::test]
