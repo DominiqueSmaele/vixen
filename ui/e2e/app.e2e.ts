@@ -175,6 +175,43 @@ test('common shortcuts switch views, step through tasks, stop an agent and list 
     await page.waitFor(`document.querySelector('#dialog').hidden`, 'Escape to close it');
 });
 
+test('clicking an open menu’s button closes it and it stays closed', async () => {
+    const page = await open();
+    const sleep200 = () => new Promise((done) => setTimeout(done, 200));
+    await page.click('[data-action="composer-more"]');
+    await page.waitFor(`document.querySelector('.context-menu')`, 'the + menu');
+    await page.click('[data-action="composer-more"]');
+    await sleep200();
+    expect(await page.eval<boolean>(`!document.querySelector('.context-menu')`), 'the + menu stays closed').toBe(true);
+    await page.click('[data-action="composer-more"]');
+    await page.waitFor(`document.querySelector('.context-menu')`, 'and opens again on the next click');
+
+    // Another button still does its own thing while a menu is open.
+    await page.click('[data-toggle-group="settled"]');
+    await page.waitFor(`document.querySelector('.task-group.open')`, 'the Settled group to open');
+    expect(await page.eval<boolean>(`!document.querySelector('.context-menu')`), 'which closes the + menu').toBe(true);
+
+    await page.click('[data-agent-project-menu]');
+    await page.waitFor(`document.querySelector('.project-menu')`, 'the project menu');
+    await page.click('[data-agent-project-menu]');
+    await sleep200();
+    expect(await page.visible('.project-menu'), 'the project menu stays closed').toBe(false);
+
+    await page.click('[data-agent-model-menu]');
+    await page.waitFor(`document.querySelector('.model-menu, .model-picker.open .dropdown-menu')`, 'the model menu');
+    await page.click('.model-picker [data-agent-model-menu]');
+    await sleep200();
+    expect(await page.eval<boolean>(`!document.querySelector('.model-picker.open')`), 'the model menu stays closed').toBe(true);
+
+    await page.press(',', { meta: true });
+    await page.click('[data-section="agents"]');
+    await page.click('[data-dropdown]');
+    await page.waitFor(`document.querySelector('.dropdown.open')`, 'a Settings menu');
+    await page.click('.dropdown.open [data-dropdown]');
+    await sleep200();
+    expect(await page.eval<boolean>(`!document.querySelector('.dropdown.open')`), 'the Settings menu stays closed').toBe(true);
+});
+
 test('the + menu turns on Lead and Start after as chips that turn them off again', async () => {
     const page = await open();
     await page.click('[data-action="composer-more"]');

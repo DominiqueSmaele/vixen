@@ -47,6 +47,12 @@ function place(x: number, y: number, width: number, height: number, viewWidth: n
 const providers: Provider[] = [];
 let menu: HTMLDivElement | null = null;
 let restoreFocus: HTMLElement | null = null;
+/** The button whose click is being handled, so a menu opened from it knows its button. */
+let clicking: Element | null = null;
+/** The button the open menu was opened from, if any. */
+let opener: Element | null = null;
+/** A button whose press just closed its own menu: its click mustn't open the menu again. */
+let swallow: Element | null = null;
 
 const htmlEscapes: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (c) => htmlEscapes[c] ?? c);
@@ -63,6 +69,7 @@ function close(): void {
     if (!menu) return;
     menu.remove();
     menu = null;
+    opener = null;
     document.removeEventListener('keydown', onKey, true);
 }
 
@@ -123,6 +130,7 @@ function open(x: number, y: number, items: MenuEntry[]): void {
     });
     menu.addEventListener('contextmenu', (event) => event.preventDefault());
     document.body.appendChild(menu);
+    opener = clicking;
 
     const { left, top } = place(x, y, shown.offsetWidth, shown.offsetHeight, window.innerWidth, window.innerHeight);
     shown.style.left = `${left}px`;
@@ -255,8 +263,27 @@ export function installContextMenu() {
     });
 
     document.addEventListener('mousedown', (event) => {
-        if (menu && !(event.target instanceof Node && menu.contains(event.target))) close();
+        if (!menu || (event.target instanceof Node && menu.contains(event.target))) return;
+        // Pressing the menu's own button closes it, and the click that follows leaves it closed.
+        swallow = opener && event.target instanceof Node && opener.contains(event.target) ? opener : null;
+        close();
     });
+    document.addEventListener(
+        'click',
+        (event) => {
+            const button = event.target instanceof Element ? event.target.closest('button') : null;
+            const closedBy = swallow;
+            swallow = null;
+            if (button && button === closedBy) {
+                event.stopImmediatePropagation();
+                event.preventDefault();
+                return;
+            }
+            clicking = button;
+            setTimeout(() => (clicking = null));
+        },
+        true,
+    );
     window.addEventListener('blur', close);
     window.addEventListener('resize', close);
     document.addEventListener('scroll', close, true);
