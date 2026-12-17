@@ -1005,14 +1005,14 @@ async function pickEffort(value: string): Promise<void> {
 
 /** Fetch the project's branches; the list changes as you work, so it's fetched each time. */
 /**
- * The branch the next agent starts from, and the branches it could: the default first, then
- * the most recent, then the remotes' branches that aren't local yet, such as origin/feature.
+ * The branch the next agent starts from, and the branches it could: local ones with the
+ * default first, then the most recent; and the remotes', such as origin/main.
  */
-function baseBranches(project: Project | null): { value: string; current: string | null | undefined; branches: string[] } {
+function baseBranches(project: Project | null): { value: string; current: string | null | undefined; local: string[]; remote: string[] } {
     const known = project ? agentState.branches[project.id] : undefined;
     const fallback = known?.default ?? project?.base_branch ?? '';
-    const branches = [fallback, ...(known?.branches ?? []).filter((branch) => branch !== fallback), ...(known?.remote ?? [])].filter(Boolean);
-    return { value: agentState.baseChoice ?? fallback, current: known?.current, branches };
+    const local = [fallback, ...(known?.branches ?? []).filter((branch) => branch !== fallback)].filter(Boolean);
+    return { value: agentState.baseChoice ?? fallback, current: known?.current, local, remote: known?.remote ?? [] };
 }
 
 const pickerChevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>';
@@ -1060,19 +1060,28 @@ function projectMenuListHtml(project: Project | null): string {
                 </div>`;
         })
         .join('');
-    const { value, current, branches } = baseBranches(project);
-    const matching = branches.filter((branch) => Agents.matchesWords(branch, query));
-    const branchRows = matching
-        .map(
-            (branch) => `
+    const { value, current, local, remote } = baseBranches(project);
+    const branchRows = (branches: string[]) =>
+        branches
+            .filter((branch) => Agents.matchesWords(branch, query))
+            .map(
+                (branch) => `
                 <button type="button" role="option" aria-selected="${branch === value}" class="dropdown-option ${branch === value ? 'selected' : ''}" data-agent-base="${escapeHtml(branch)}" title="${escapeHtml(branch)}">
                     <span class="dropdown-option-label">${escapeHtml(branch === current ? `${branch} (checked out)` : branch)}</span>${branch === value ? agentIcons.check : ''}
                 </button>`,
-        )
-        .join('');
+            )
+            .join('');
+    const localRows = branchRows(local);
+    // One group per remote, origin first, each branch with its remote's name: origin/main.
+    const remotes = [...new Set(remote.map((branch) => branch.split('/')[0]))].sort((a, b) => Number(b === 'origin') - Number(a === 'origin') || a.localeCompare(b));
+    const remoteGroups = remotes.map((name) => {
+        const rows = branchRows(remote.filter((branch) => branch.startsWith(`${name}/`)));
+        return rows && `<div class="dropdown-group">${escapeHtml(name)}</div>${rows}`;
+    });
     const sections = [
         projects && `<div class="dropdown-group">Projects</div>${projects}`,
-        branchRows && project && `<div class="dropdown-group">Start ${escapeHtml(project.name)} from</div>${branchRows}`,
+        localRows && project && `<div class="dropdown-group">Local</div>${localRows}`,
+        ...(project ? remoteGroups : []),
     ];
     return sections.filter(Boolean).join('') || `<p class="dropdown-empty">No project or branch matches “${escapeHtml(query)}”.</p>`;
 }

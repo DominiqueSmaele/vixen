@@ -36,6 +36,11 @@ unreported: boolean,
  */
 after: string | null, project_id: string, title: string, branch: string, worktree: string, base_branch: string, 
 /**
+ * Where the worktree starts when that isn't the tip of `base_branch`: a remote's branch,
+ * such as origin/main, picked to start from what's pushed rather than what's local.
+ */
+start_from: string | null, 
+/**
  * Empty until the worktree exists.
  */
 base_commit: string, session_id: string | null, status: AgentStatus, error: string | null, cost_usd: number, 

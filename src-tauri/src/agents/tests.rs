@@ -328,37 +328,49 @@ async fn an_agent_can_start_from_another_branch() {
 }
 
 #[tokio::test]
-async fn an_agent_can_start_from_a_branch_that_is_only_on_origin() {
+async fn an_agent_can_start_from_a_branch_on_origin() {
     let fixture = Fixture::new("remote-base");
     let repo = fixture.project.path.clone();
     let remote = fixture.test.root.join("remote.git");
     git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
     git::run(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
-    // A colleague pushed 'shared'; this checkout has fetched it but never checked it out.
+    // A colleague pushed 'shared' and a newer main; this checkout has fetched both but its
+    // own main is a commit behind, and it never checked out 'shared'.
+    let commit = |file: &str| {
+        std::fs::write(repo.join(file), "pushed\n").unwrap();
+        git::run(&repo, &["add", file]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", file]).unwrap();
+    };
     git::run(&repo, &["checkout", "-q", "-b", "shared"]).unwrap();
-    std::fs::write(repo.join("shared.txt"), "from a colleague\n").unwrap();
-    git::run(&repo, &["add", "shared.txt"]).unwrap();
-    git::run(&repo, &["commit", "-q", "-m", "Shared work"]).unwrap();
-    git::run(&repo, &["push", "-q", "origin", "main", "shared"]).unwrap();
-    git::run(&repo, &["push", "-q", "origin", "shared:vixen/an-agents-branch"]).unwrap();
-    git::run(&repo, &["remote", "set-head", "origin", "main"]).unwrap();
+    commit("shared.txt");
     git::run(&repo, &["checkout", "-q", "main"]).unwrap();
+    commit("newer-main.txt");
+    git::run(&repo, &["push", "-q", "origin", "main", "shared", "shared:vixen/an-agents-branch"]).unwrap();
+    git::run(&repo, &["remote", "set-head", "origin", "main"]).unwrap();
+    git::run(&repo, &["reset", "-q", "--hard", "HEAD~1"]).unwrap();
     git::run(&repo, &["branch", "-q", "-D", "shared"]).unwrap();
 
     let branches = fixture.manager.branches(&fixture.project.id).unwrap();
-    assert_eq!(branches.remote, ["origin/shared"], "main is already local, and agents' branches and origin's HEAD are left out");
+    let mut remote_branches = branches.remote.clone();
+    remote_branches.sort();
+    assert_eq!(remote_branches, ["origin/main", "origin/shared"], "every branch on origin, but not agents' branches or origin's HEAD");
     assert!(!branches.branches.contains(&"shared".to_string()));
 
     let picks = Picks { base_branch: Some("origin/shared".into()), ..Picks::default() };
     let view = fixture.manager.create_picked(&fixture.project.id, "Build on the shared work", picks).unwrap();
-    assert_eq!(view.agent.base_branch, "shared", "it starts from a local branch, so merging and pull requests work as usual");
+    assert_eq!(view.agent.base_branch, "shared", "it merges into a local branch, so merging and pull requests work as usual");
     assert_eq!(git::run(&repo, &["rev-parse", "--abbrev-ref", "shared@{upstream}"]).unwrap().trim(), "origin/shared", "which follows origin's");
     let view = fixture.wait_for(&view.agent.id, AgentStatus::Idle).await;
     assert!(view.agent.worktree.join("shared.txt").is_file());
+    assert!(fixture.manager.branches(&fixture.project.id).unwrap().branches.contains(&"shared".to_string()));
 
-    let branches = fixture.manager.branches(&fixture.project.id).unwrap();
-    assert!(branches.remote.is_empty(), "now it's a local branch: {branches:?}");
-    assert!(branches.branches.contains(&"shared".to_string()));
+    let picks = Picks { base_branch: Some("origin/main".into()), ..Picks::default() };
+    let view = fixture.manager.create_picked(&fixture.project.id, "Build on what is pushed", picks).unwrap();
+    assert_eq!(view.agent.base_branch, "main", "it merges into the local main");
+    let view = fixture.wait_for(&view.agent.id, AgentStatus::Idle).await;
+    assert!(view.agent.worktree.join("newer-main.txt").is_file(), "but starts from origin's newer main");
+    assert!(!repo.join("newer-main.txt").exists(), "and the project's checkout is left alone");
+    assert!(fixture.manager.diff(&view.agent.id).await.unwrap().is_empty(), "origin's commits aren't counted as the agent's work");
 }
 
 #[tokio::test]
@@ -1726,6 +1738,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 branch: format!("vixen/{id}"),
                 worktree: test.root.join(id),
                 base_branch: "main".into(),
+                start_from: None,
                 base_commit: "abc".into(),
                 session_id: Some("s".into()),
                 status,

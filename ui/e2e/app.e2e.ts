@@ -116,12 +116,14 @@ test('the project menu also picks the branch to start from', async () => {
     expect((await page.calls('create_agent'))[0]).toMatchObject({ projectId: 'shop', baseBranch: 'develop' });
 });
 
-test('the project menu also offers branches that are only on origin', async () => {
+test('the project menu offers local branches and each remote’s, under their own headings', async () => {
     const page = await open();
     await page.click('[data-agent-project-menu]');
-    await page.waitFor(`document.querySelector('[data-agent-base="origin/release-2"]')`, 'the branch on origin, after the local ones');
-    const order = await page.eval<string[]>(`[...document.querySelectorAll('[data-agent-base]')].map((row) => row.dataset.agentBase)`);
-    expect(order).toEqual(['main', 'develop', 'origin/release-2']);
+    await page.waitFor(`document.querySelector('[data-agent-base="origin/release-2"]')`, 'the branches on origin, after the local ones');
+    const rows = await page.eval<string[]>(
+        `[...document.querySelectorAll('#project-menu-list :is(.dropdown-group, [data-agent-base])')].map((row) => row.dataset.agentBase ?? '# ' + row.textContent.trim())`,
+    );
+    expect(rows).toEqual(['# Projects', '# Local', 'main', 'develop', '# origin', 'origin/release-2', 'origin/main', '# upstream', 'upstream/main']);
     await page.click('[data-agent-base="origin/release-2"]');
     await page.waitFor(`document.querySelector('#project-slot')?.innerText.includes('shop · origin/release-2')`, 'origin/release-2 to be chosen');
     await page.click('#new-agent-input');

@@ -83,10 +83,9 @@ pub fn local_branches(repo: &Path) -> Result<Vec<String>, String> {
     Ok(out.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect())
 }
 
-/// The remotes' branches that have no local branch of the same name, such as origin/feature,
-/// most recently committed to first. A remote's HEAD, which only points at another, is left out.
+/// The remotes' branches, such as origin/main, most recently committed to first. A remote's
+/// HEAD, which only points at another, is left out.
 pub fn remote_branches(repo: &Path) -> Result<Vec<String>, String> {
-    let local = local_branches(repo)?;
     let out = run(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(symref)", "refs/remotes"])?;
     Ok(out
         .lines()
@@ -95,7 +94,7 @@ pub fn remote_branches(repo: &Path) -> Result<Vec<String>, String> {
             Some(_) => None,
             None => Some(line.trim()),
         })
-        .filter(|name| local_name(name).is_some_and(|short| !short.is_empty() && !local.iter().any(|branch| branch == short)))
+        .filter(|name| local_name(name).is_some_and(|short| !short.is_empty()))
         .map(str::to_string)
         .collect())
 }

@@ -17,7 +17,7 @@ current: string | null,
  */
 branches: Array<string>, 
 /**
- * The remotes' branches without a local one, such as origin/feature, most recent first.
- * Starting from one makes the local branch.
+ * The remotes' branches, such as origin/main, most recent first. Starting from one starts
+ * from what's pushed, and merges into the local branch of that name.
  */
 remote: Array<string>, };

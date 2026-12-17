@@ -26,6 +26,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         branch: 'vixen/a-task',
         worktree: '/worktrees/a-task',
         base_branch: 'main',
+        start_from: null,
         base_commit: '',
         looking: false,
         session_id: null,

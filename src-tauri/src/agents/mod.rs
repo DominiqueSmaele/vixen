@@ -173,6 +173,10 @@ pub struct Agent {
     pub branch: String,
     pub worktree: PathBuf,
     pub base_branch: String,
+    /// Where the worktree starts when that isn't the tip of `base_branch`: a remote's branch,
+    /// such as origin/main, picked to start from what's pushed rather than what's local.
+    #[serde(default)]
+    pub start_from: Option<String>,
     /// Empty until the worktree exists.
     pub base_commit: String,
     pub session_id: Option<String>,
@@ -285,8 +289,8 @@ pub struct Branches {
     /// Local branches, most recent first; agents' own branches are left out.
     #[expect(clippy::struct_field_names, reason = "the screen reads it by this name")]
     pub branches: Vec<String>,
-    /// The remotes' branches without a local one, such as origin/feature, most recent first.
-    /// Starting from one makes the local branch.
+    /// The remotes' branches, such as origin/main, most recent first. Starting from one starts
+    /// from what's pushed, and merges into the local branch of that name.
     pub remote: Vec<String>,
 }
 
@@ -752,11 +756,16 @@ impl AgentManager {
             return self.create_reviewer(&project, prompt, parent.ok_or("A reviewer needs an agent to review.")?, choice, effort, reports);
         }
         let local = git::local_branches(&project.path)?;
-        let base_branch = match base_branch.filter(|branch| !branch.is_empty()) {
-            Some(branch) if local.contains(&branch) => branch,
-            Some(branch) if remote_bases(&project.path).contains(&branch) => git::track(&project.path, &branch)?,
+        // A remote's branch, such as origin/main, starts from what's pushed; the agent merges
+        // into the local branch of that name, made to follow the remote's if there isn't one.
+        let (base_branch, start_from) = match base_branch.filter(|branch| !branch.is_empty()) {
+            Some(branch) if local.contains(&branch) => (branch, None),
+            Some(branch) if remote_bases(&project.path).contains(&branch) => match git::local_name(&branch) {
+                Some(name) if local.iter().any(|own| own == name) => (name.to_string(), Some(branch)),
+                _ => (git::track(&project.path, &branch)?, Some(branch)),
+            },
             Some(branch) => return Err(format!("There's no branch '{branch}' in {}.", project.name)),
-            None => default_base(&local, git::current_branch(&project.path).ok().as_deref(), &project),
+            None => (default_base(&local, git::current_branch(&project.path).ok().as_deref(), &project), None),
         };
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None);
@@ -775,6 +784,7 @@ impl AgentManager {
             branch,
             worktree,
             base_branch,
+            start_from,
             base_commit: String::new(),
             session_id: None,
             status: if starts_now { AgentStatus::Preparing } else { AgentStatus::Queued },
@@ -1516,7 +1526,9 @@ impl AgentManager {
     }
 
     async fn prepare(&self, id: &str, project: &Project) -> Result<(), String> {
-        let (worktree, branch, base) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.branch.clone(), saved.agent.base_branch.clone()))?;
+        let (worktree, branch, base) = self.with_agent(id, |saved| {
+            (saved.agent.worktree.clone(), saved.agent.branch.clone(), saved.agent.start_from.clone().unwrap_or_else(|| saved.agent.base_branch.clone()))
+        })?;
         let repo = project.path.clone();
         let settings = project.settings.clone();
         let target = worktree.clone();

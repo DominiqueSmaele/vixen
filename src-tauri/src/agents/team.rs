@@ -143,6 +143,7 @@ impl AgentManager {
             branch: author.branch.clone(),
             worktree: author.worktree.clone(),
             base_branch: author.base_branch.clone(),
+            start_from: None,
             base_commit: author.base_commit.clone(),
             session_id: None,
             status: AgentStatus::Working,
