@@ -920,7 +920,7 @@ async fn an_agents_commands_stay_inside_its_worktree_when_the_sandbox_is_on() {
     assert!(fixture.agent(&id).agent.worktree.join("inside.txt").exists());
     assert!(!outside.join("x").exists());
     let tool_message = api.request(1)["messages"][3]["content"].as_str().unwrap().to_string();
-    assert!(tool_message.contains("Commands run in a sandbox"), "{tool_message}");
+    assert!(tool_message.contains(crate::engine::sandbox::BLOCKED_HINT), "the agent hears how to go on: {tool_message}");
 }
 
 #[tokio::test]
