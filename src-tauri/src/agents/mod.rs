@@ -435,6 +435,9 @@ pub struct AgentManager {
     projects: Mutex<Vec<Project>>,
     agents: Mutex<HashMap<String, Saved>>,
     running: Mutex<HashMap<String, Running>>,
+    /// Plans coding CLI agents handed over on Vixen's hub, waiting for the user: the agent
+    /// and where its answer goes, by request id.
+    plans: Mutex<HashMap<String, (String, tokio::sync::oneshot::Sender<Input>)>>,
     options: Mutex<AgentOptions>,
     /// The Claude plan's session and weekly usage, as last reported by any agent.
     usage: Mutex<Option<Usage>>,
@@ -625,6 +628,7 @@ impl AgentManager {
             projects: Mutex::new(projects),
             agents: Mutex::new(agents),
             running: Mutex::new(HashMap::new()),
+            plans: Mutex::new(HashMap::new()),
             options: Mutex::new(AgentOptions::default()),
             usage: Mutex::new(usage),
             dev: Mutex::new(HashMap::new()),
@@ -1944,6 +1948,9 @@ impl AgentManager {
         // A conversation another CLI kept can't go on in this one: it starts afresh.
         let session_id = session_id.filter(|_| session_runtime.unwrap_or(Runtime::ClaudeCode) == runtime);
         if matches!(runtime, Runtime::Codex | Runtime::Gemini) {
+            if permission_mode == engine::plan::PLAN {
+                instructions.push_str(engine::plan::PLAN_PROMPT);
+            }
             let read_only = role == Role::Reviewer;
             let writable = cli::git_folder(&worktree).into_iter().collect();
             let mcp = tools.as_ref().and_then(|tools| tools.mcp(id, &permission_mode));
@@ -2179,74 +2186,78 @@ impl AgentManager {
                 return;
             }
         }
-        {
-            let mut notification = None;
-            // Text still being written changes many times a second; only the finished text is saved.
-            // So is a message's id: the events that come with it save it.
-            let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Message { .. });
-            let outcome = self.change(id, save, |saved| {
-                let before = saved.agent.status;
-                let worktree = saved.agent.worktree.to_string_lossy().into_owned();
-                let index = saved.transcript.apply(&event, &worktree);
-                let settled = saved.transcript.take_settled().filter(|settled| Some(*settled) != index);
-                match &event {
-                    Event::Init { session_id, model } => {
-                        saved.agent.session_id = Some(session_id.clone());
-                        // A fork's conversation is its own from now on.
-                        saved.agent.session_fork = None;
-                        if model.is_some() {
-                            saved.agent.model.clone_from(model);
-                        }
-                    }
-                    Event::PermissionRequest { tool_name, .. } => {
-                        saved.agent.status = AgentStatus::NeedsYou;
-                        saved.agent.unseen = true;
-                        notification = Some(if tool_name == engine::plan::EXIT_PLAN {
-                            (format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
-                        } else {
-                            (format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
-                        });
-                    }
-                    Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
-                        saved.agent.unreported = saved.agent.reports;
-                        saved.agent.cost_usd += cost_usd;
-                        saved.agent.tokens += *tokens;
-                        saved.agent.unseen = true;
-                        saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
-                        let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
-                        notification = Some((saved.agent.title.clone(), body.to_string()));
-                    }
-                    Event::Message { id } => saved.agent.last_message = Some(id.clone()),
-                    Event::Usage(_) | Event::Notice { .. } => {}
-                    Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
-                        if saved.agent.status == AgentStatus::Idle {
-                            saved.agent.status = AgentStatus::Working;
-                        }
+        self.record_event(id, event);
+    }
+
+    /// Show what happened in the agent's conversation and status, without answering it: a
+    /// permission request recorded here waits for the user.
+    fn record_event(&self, id: &str, event: Event) {
+        let mut notification = None;
+        // Text still being written changes many times a second; only the finished text is saved.
+        // So is a message's id: the events that come with it save it.
+        let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Message { .. });
+        let outcome = self.change(id, save, |saved| {
+            let before = saved.agent.status;
+            let worktree = saved.agent.worktree.to_string_lossy().into_owned();
+            let index = saved.transcript.apply(&event, &worktree);
+            let settled = saved.transcript.take_settled().filter(|settled| Some(*settled) != index);
+            match &event {
+                Event::Init { session_id, model } => {
+                    saved.agent.session_id = Some(session_id.clone());
+                    // A fork's conversation is its own from now on.
+                    saved.agent.session_fork = None;
+                    if model.is_some() {
+                        saved.agent.model.clone_from(model);
                     }
                 }
-                (index, settled, before != saved.agent.status)
-            });
+                Event::PermissionRequest { tool_name, .. } => {
+                    saved.agent.status = AgentStatus::NeedsYou;
+                    saved.agent.unseen = true;
+                    notification = Some(if tool_name == engine::plan::EXIT_PLAN {
+                        (format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
+                    } else {
+                        (format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
+                    });
+                }
+                Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
+                    saved.agent.unreported = saved.agent.reports;
+                    saved.agent.cost_usd += cost_usd;
+                    saved.agent.tokens += *tokens;
+                    saved.agent.unseen = true;
+                    saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
+                    let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
+                    notification = Some((saved.agent.title.clone(), body.to_string()));
+                }
+                Event::Message { id } => saved.agent.last_message = Some(id.clone()),
+                Event::Usage(_) | Event::Notice { .. } => {}
+                Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
+                    if saved.agent.status == AgentStatus::Idle {
+                        saved.agent.status = AgentStatus::Working;
+                    }
+                }
+            }
+            (index, settled, before != saved.agent.status)
+        });
 
-            let Ok((index, settled, status_changed)) = outcome else { return };
-            // A thought that something else ended shows as finished.
-            if let Some(settled) = settled {
-                self.emit_entry(id, settled);
-            }
-            if let Some(index) = index {
-                self.emit_entry(id, index);
-            }
-            if status_changed || notification.is_some() {
-                self.emit_agent(id);
-                self.host.attention_changed();
-            }
-            if let Some((title, body)) = notification {
-                self.host.notify(&title, &body);
-            }
-            if matches!(event, Event::TurnEnded { .. }) {
-                self.report_after_turn(id);
-                self.refresh_standing(id);
-                self.start_queued();
-            }
+        let Ok((index, settled, status_changed)) = outcome else { return };
+        // A thought that something else ended shows as finished.
+        if let Some(settled) = settled {
+            self.emit_entry(id, settled);
+        }
+        if let Some(index) = index {
+            self.emit_entry(id, index);
+        }
+        if status_changed || notification.is_some() {
+            self.emit_agent(id);
+            self.host.attention_changed();
+        }
+        if let Some((title, body)) = notification {
+            self.host.notify(&title, &body);
+        }
+        if matches!(event, Event::TurnEnded { .. }) {
+            self.report_after_turn(id);
+            self.refresh_standing(id);
+            self.start_queued();
         }
     }
 
@@ -2536,12 +2547,15 @@ impl AgentManager {
     }
 
     fn write(&self, id: &str, input: Input) {
+        // A plan handed over on the hub hears its answer there.
+        let Err(input) = self.answer_plan(id, input) else { return };
         if let Some(process) = self.running.lock().unwrap().get(id) {
             let _ = process.input.send(input);
         }
     }
 
     fn kill(&self, id: &str) {
+        self.forget_plans(id);
         let process = self.running.lock().unwrap().remove(id);
         if let Some(process) = process {
             if let Some(abort) = process.abort {

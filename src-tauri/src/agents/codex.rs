@@ -399,6 +399,7 @@ impl Protocol for Codex {
                 self.start_turn()
             }
             Input::Permission { request_id, allow, .. } => self.decide(&request_id, allow),
+            // Plans are answered on Vixen's hub; Codex only asked to call it.
             Input::ApprovePlan { request_id, .. } => self.decide(&request_id, true),
             // Codex can't be told why; it hears that the call was declined.
             Input::Refuse { request_id, .. } => self.decide(&request_id, false),

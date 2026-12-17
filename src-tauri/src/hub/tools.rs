@@ -104,6 +104,10 @@ const DEFS: &[Def] = &[
 /// Vixen's tools for an agent: the worktree's own first, for a Claude Code agent on Vixen's tools.
 pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
     let mut specs: Vec<Spec> = hub.agents().and_then(|agents| agents.vixen_tools(agent)).map(|vixen| worktree::specs(&vixen)).unwrap_or_default();
+    // A coding CLI on its own tools hands its plan over here.
+    if hub.agents().is_some_and(|agents| agents.plans_on_hub(agent)) {
+        specs.push(crate::engine::plan::exit_plan_spec());
+    }
     specs.extend(DEFS.iter().map(|def| Spec { name: def.name.into(), description: def.description.into(), schema: (def.schema)() }));
     if browser::offered(hub) {
         specs.extend(browser::specs());
@@ -152,6 +156,14 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
         && let Some(vixen) = hub.agents().and_then(|agents| agents.vixen_tools(agent))
     {
         return worktree::call(hub, agent, &vixen, name, input).await;
+    }
+    if name == crate::engine::plan::EXIT_PLAN
+        && let Some(agents) = hub.agents()
+    {
+        return match agents.hand_over_plan(agent, input.clone()).await {
+            Ok(text) => crate::engine::tools::ok(text),
+            Err(text) => crate::engine::tools::fail(text),
+        };
     }
     if name == "browser_screenshot" && browser::offered(hub) {
         return browser::screenshot(hub, agent, input).await;

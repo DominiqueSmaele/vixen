@@ -164,7 +164,8 @@ impl AgentManager {
         let token = new_token();
         // Vixen answers what the CLI asks by the agent's own permission mode, as it does for
         // Claude Code agents that ask it about everything.
-        let running = Running { input, pid, token, abort: None, stale: false, vixen: None, mode_by_vixen: Some(launching.permission_mode), planning: None };
+        let planning = super::plan::Planner::for_cli(&launching.permission_mode);
+        let running = Running { input, pid, token, abort: None, stale: false, vixen: None, mode_by_vixen: Some(launching.permission_mode), planning };
         self.running.lock().unwrap().insert(id.to_string(), running);
 
         let manager = self.clone();

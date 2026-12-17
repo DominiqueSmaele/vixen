@@ -328,6 +328,7 @@ impl Protocol for Gemini {
                 self.start_prompt()
             }
             Input::Permission { request_id, allow, .. } => self.decide(&request_id, allow),
+            // Plans are answered on Vixen's hub; Gemini only asked to call it.
             Input::ApprovePlan { request_id, .. } => self.decide(&request_id, true),
             // Gemini can't be told why; it hears that the call was refused.
             Input::Refuse { request_id, .. } => self.decide(&request_id, false),

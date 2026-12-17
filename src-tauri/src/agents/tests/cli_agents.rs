@@ -49,8 +49,19 @@ while IFS= read -r line; do
           command started "touch x" inProgress "" null
           printf '%s\n' '{"id":0,"method":"item/commandExecution/requestApproval","params":{"kind":"command","threadId":"thread-1","turnId":"'$turn'","itemId":"cmd-'$turns'","command":"touch x","cwd":"'"$PWD"'"}}' ;;
         *please-hang*) ;;
+        *please-plan*)
+          printf '%s\n' '{"method":"item/started","params":{"item":{"type":"fileChange","id":"patch-'$turns'","changes":[{"path":"'"$PWD"'/x","kind":{"type":"add"},"diff":"+x"}],"status":"inProgress"},"threadId":"thread-1","turnId":"'$turn'"}}'
+          printf '%s\n' '{"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"patch-'$turns'"}}' ;;
         *) finish "Got it" ;;
       esac ;;
+    *'"id":7,'*)
+      echo "edit answered $line" >> "$log"
+      printf '%s\n' '{"id":8,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"'$turn'","serverName":"vixen","mode":"form","message":"Allow ExitPlanMode?","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"ExitPlanMode","tool_params":{"plan":"1. Make x"}}}}' ;;
+    *'"id":8,'*)
+      url=$(sed -n 's/.*"mcp_servers.vixen.url":"\([^"]*\)".*/\1/p' "$log.stdin" | head -n 1)
+      said=$(curl -s -X POST "$url" -H "Authorization: Bearer $VIXEN_MCP_TOKEN" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ExitPlanMode","arguments":{"plan":"1. Make x"}}}')
+      echo "hub said $said" >> "$log"
+      finish "Planned." ;;
     *'"decision":"accept"'*)
       touch x
       command completed "touch x" completed "" 0
@@ -378,8 +389,26 @@ while IFS= read -r line; do
           update '{"sessionUpdate":"tool_call","toolCallId":"'$call'-'$prompts'","status":"pending","title":"touch x","content":[],"locations":[],"kind":"execute"}'
           say '{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"session-1","options":[{"optionId":"proceed_once","name":"Allow","kind":"allow_once"},{"optionId":"cancel","name":"Reject","kind":"reject_once"}],"toolCall":{"toolCallId":"'$call'-'$prompts'","status":"pending","title":"touch x","content":[],"locations":[],"kind":"execute"}}}' ;;
         *please-hang*) ;;
+        *please-plan*)
+          edit='{"toolCallId":"replace-1765400000000-'$prompts'","status":"pending","title":"x","content":[{"type":"diff","path":"'"$PWD"'/x","oldText":null,"newText":"x"}],"locations":[{"path":"'"$PWD"'/x"}],"kind":"edit"}'
+          update '{"sessionUpdate":"tool_call",'"${edit#\{}"
+          say '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"session-1","options":[{"optionId":"proceed_once","name":"Allow","kind":"allow_once"},{"optionId":"cancel","name":"Reject","kind":"reject_once"}],"toolCall":'"$edit"'}}' ;;
         *) finish "Got it" ;;
       esac ;;
+    *'"id":7,'*)
+      echo "edit answered $line" >> "$log"
+      update '{"sessionUpdate":"tool_call_update","toolCallId":"replace-1765400000000-'$prompts'","status":"failed","content":[]}'
+      call='{"toolCallId":"mcp_vixen_ExitPlanMode-1765400000001-'$prompts'","status":"pending","title":"ExitPlanMode(plan: 1. Make x)","content":[],"locations":[],"kind":"other"}'
+      update '{"sessionUpdate":"tool_call",'"${call#\{}"
+      say '{"jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{"sessionId":"session-1","options":[{"optionId":"proceed_once","name":"Allow","kind":"allow_once"},{"optionId":"cancel","name":"Reject","kind":"reject_once"}],"toolCall":{"toolCallId":"mcp_vixen_ExitPlanMode-1765400000001-'$prompts'","title":"ExitPlanMode(plan: 1. Make x)","kind":"other","_meta":{"gemini-cli":{"mcp":{"server_name":"vixen","tool_name":"ExitPlanMode"}}}}}}' ;;
+    *'"id":8,'*)
+      new=$(grep '"method":"session/new"' "$log.stdin" | head -n 1)
+      url=$(printf '%s' "$new" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      token=$(printf '%s' "$new" | sed -n 's/.*"value":"Bearer \([^"]*\)".*/\1/p')
+      said=$(curl -s -X POST "$url" -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ExitPlanMode","arguments":{"plan":"1. Make x"}}}')
+      echo "hub said $said" >> "$log"
+      update '{"sessionUpdate":"tool_call_update","toolCallId":"mcp_vixen_ExitPlanMode-1765400000001-'$prompts'","status":"completed","content":[]}'
+      finish "Planned." ;;
     *'"optionId":"proceed_once"'*)
       touch x
       update '{"sessionUpdate":"tool_call_update","toolCallId":"'$call'-'$prompts'","status":"completed","content":[]}'
@@ -613,4 +642,94 @@ async fn real_gemini_asks_before_editing_in_ask_first() {
     assert!(!real.asked().is_empty(), "it asked first");
     assert!(agent.worktree.join("hello.txt").is_file(), "it went on once allowed");
     real.manager.stop_all();
+}
+
+/// The plan agent `id` handed over and waits on: its request id and plan.
+fn pending_plan(fixture: &Fixture, id: &str) -> (String, String) {
+    fixture
+        .manager
+        .transcript(id)
+        .unwrap()
+        .into_iter()
+        .find_map(|entry| match entry {
+            Entry::Permission { request_id, tool_name, input, decision: None, .. } if tool_name == "ExitPlanMode" => {
+                Some((request_id, input["plan"].as_str().unwrap_or_default().to_string()))
+            }
+            _ => None,
+        })
+        .expect("a plan to approve")
+}
+
+/// An agent in `program` that starts in Plan: it proposes an edit, which Vixen refuses, then
+/// hands its plan over on Vixen's hub and waits there for the user's answer.
+async fn plans_in(program: &str, choice: ModelChoice) -> (Fixture, String, Arc<crate::hub::Hub>, u16) {
+    let fixture = Fixture::new(&format!("{program}-plan"));
+    install(&fixture, program, if program == "codex" { FAKE_CODEX } else { FAKE_GEMINI });
+    let (hub, port) = with_hub(&fixture, false).await;
+    fixture.manager.set_options(AgentOptions { permission_mode: "plan".into(), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "please-plan the x file", Some(choice), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    assert!(fixture.manager.plans_on_hub(&id));
+    assert!(tool_names(port, &hub.token_for(&id)).await.iter().any(|name| name == "ExitPlanMode"), "the hub offers it while the agent plans");
+    let log = log_of(&fixture, program);
+    assert!(log.contains("edit answered") && !log.contains(r#""decision":"accept""#) && !log.contains("proceed_once\"}"), "the edit was refused: {log}");
+    assert!(!fixture.agent(&id).agent.worktree.join("x").exists());
+    let first = sent_to(&fixture, program).into_iter().find(|message| message["method"] == "thread/start" || message["method"] == "session/prompt").unwrap();
+    assert!(first.to_string().contains("You are planning"), "the agent hears how to plan: {first}");
+    (fixture, id, hub, port)
+}
+
+#[tokio::test]
+async fn a_codex_agent_in_plan_hands_its_plan_over_and_carries_it_out_once_approved() {
+    let (fixture, id, _hub, _port) = plans_in("codex", codex("")).await;
+    let (request, plan) = pending_plan(&fixture, &id);
+    assert_eq!(plan, "1. Make x", "the card shows the plan the agent wrote");
+    let refused = sent_to(&fixture, "codex").into_iter().find(|message| message["id"] == 7 && message.get("method").is_none()).unwrap();
+    assert_eq!(refused["result"]["decision"], "decline");
+
+    fixture.manager.approve_plan(&id, &request, "acceptEdits", Some("1. Make x\n2. Test it".into())).unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let log = log_of(&fixture, "codex");
+    assert!(log.contains("The user approved your plan") && log.contains("2. Test it"), "the hub told the agent the plan as edited: {log}");
+    assert_eq!(view.agent.permission_mode.as_deref(), Some("acceptEdits"));
+    assert!(!fixture.manager.plans_on_hub(&id), "it plans no more");
+
+    fixture.manager.send(&id, "Go on").unwrap();
+    fixture.wait_until(|| log_of(&fixture, "codex").matches("args app-server").count() == 2).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(log_of(&fixture, "codex").contains("resumed thread-1"), "the next message runs in the new mode, in the same thread");
+}
+
+#[tokio::test]
+async fn keep_planning_tells_a_codex_agent_what_to_change_on_the_hub() {
+    let (fixture, id, _hub, _port) = plans_in("codex", codex("")).await;
+    let (request, _) = pending_plan(&fixture, &id);
+    fixture.manager.revise_plan(&id, &request, "Use a table.").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let log = log_of(&fixture, "codex");
+    assert!(log.contains("Use a table.") && log.contains("Revise the plan") && log.contains(r#""isError":true"#), "{log}");
+    assert!(fixture.manager.plans_on_hub(&id), "it goes on planning");
+}
+
+#[tokio::test]
+async fn a_gemini_agent_in_plan_hands_its_plan_over_and_carries_it_out_once_approved() {
+    let (fixture, id, _hub, _port) = plans_in("gemini", gemini("")).await;
+    let (request, plan) = pending_plan(&fixture, &id);
+    assert_eq!(plan, "1. Make x");
+    let answers: Vec<Value> = sent_to(&fixture, "gemini").into_iter().filter(|message| message.get("method").is_none()).collect();
+    assert_eq!(answers.iter().find(|message| message["id"] == 7).unwrap()["result"]["outcome"]["optionId"], "cancel", "the edit was refused");
+    assert_eq!(answers.iter().find(|message| message["id"] == 8).unwrap()["result"]["outcome"]["optionId"], "proceed_once", "Gemini may call the hub");
+    assert_eq!(kinds(&fixture.manager.transcript(&id).unwrap()).iter().filter(|kind| **kind == "permission").count(), 1, "only the plan asks the user");
+
+    fixture.manager.approve_plan(&id, &request, "auto", None).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(log_of(&fixture, "gemini").contains("The user approved your plan"), "{}", log_of(&fixture, "gemini"));
+}
+
+#[tokio::test]
+async fn stopping_an_agent_that_waits_on_its_plan_ends_the_hubs_call() {
+    let (fixture, id, _hub, _port) = plans_in("gemini", gemini("")).await;
+    fixture.manager.stop(&id).unwrap();
+    fixture.wait_until(|| log_of(&fixture, "gemini").contains("hub said")).await;
+    assert!(log_of(&fixture, "gemini").contains("stopped the agent"), "{}", log_of(&fixture, "gemini"));
 }
