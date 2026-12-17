@@ -16,6 +16,8 @@ npm test             # UI tests (Vitest) and Rust tests (cargo nextest)
 npm run types        # regenerate ui/rust/, the UI's types for what Rust sends it
 npm run test:claude  # tests against the real Claude CLI; costs money, ask first
 npm run test:api     # the same tests in Vixen's engine, over an API provider set up in Vixen; costs money, ask first
+npm run test:codex   # tests against the real Codex CLI, signed in; uses your plan, ask first
+npm run test:gemini  # tests against the real Gemini CLI, signed in; uses your quota, ask first
 npm run test:browser # tests in a real headless Chrome (downloads it once, about 100 MB)
 npm run test:services # MySQL (two versions), PostgreSQL, Redis, Memcached, Typesense and MongoDB run for real (installs them with Homebrew)
 npm run test:ui      # the real UI in headless Chrome with a scripted backend (needs test:browser's Chrome)
@@ -25,10 +27,12 @@ npm run test:app     # builds Vixen.app and opens it as Finder would, empty and 
 npm run watch:claude # runs test:claude once per new Claude Code version; `-- install` checks hourly
 cargo tauri dev      # run the app (starts the Vite dev server too)
 npm run dmg          # build the installer: src-tauri/target/release/bundle/dmg/, signed ad hoc, not notarized
-npm run release      # the DMG people download, checked to send error reports; uploads vixen.dSYM to Sentry when it can
+npm run release      # the DMG people download and the signed update (needs ~/.tauri/vixen-updater.key), checked to send error reports; writes updates/latest.json; uploads vixen.dSYM to Sentry when it can
 ```
 
 Run commands from the repo root. Cargo commands run in `src-tauri/`.
+
+Debug builds (`cargo tauri dev`, `npm run test:app`) keep their data in `~/Library/Application Support/be.vulpo.vixen.dev`, apart from the installed Vixen's `be.vulpo.vixen`.
 
 ## Layout
 
@@ -42,6 +46,7 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
 | `src-tauri/src/services.rs` | Homebrew services |
+| `src-tauri/src/updates.rs` | Vixen updating itself from `updates/latest.json`, which `scripts/release.sh` writes |
 | `ui/*-logic.ts` | Pure, DOM-free logic, tested in `ui/tests/` |
 | `ui/app.ts`, `agents.ts`, `settings.ts` | Views; `main.ts` starts them |
 
@@ -62,5 +67,5 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
   - Logic you can test without a browser belongs in a `*-logic.ts` file, with a test.
 - **Text the user reads** (errors, buttons, notices): plain full sentences that say what to do next.
 - **Commits:** one feature per commit. The subject is imperative and says what the user gets; the body says why.
-- **Don't push, open pull requests, or run `npm run test:claude` or `npm run test:api` unless the user asks.**
+- **Don't push, open pull requests, or run `npm run test:claude`, `npm run test:api`, `npm run test:codex` or `npm run test:gemini` unless the user asks.**
 - **New dependencies need a reason** in the commit body, and must pass `cargo deny check`.

@@ -134,7 +134,7 @@ impl AgentManager {
             .lock()
             .unwrap()
             .values()
-            .filter(|saved| !matches!(saved.agent.status, AgentStatus::Queued | AgentStatus::Preparing))
+            .filter(|saved| saved.agent.archived.is_none() && !matches!(saved.agent.status, AgentStatus::Queued | AgentStatus::Preparing))
             .filter(|saved| saved.agent.pull_request_watch.state.is_empty() || saved.agent.pull_request_watch.state == "OPEN")
             .filter_map(|saved| saved.agent.pull_request.clone().map(|url| (saved.agent.id.clone(), url)))
             .collect();

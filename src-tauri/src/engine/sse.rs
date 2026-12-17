@@ -76,6 +76,8 @@ pub struct Assembler {
     /// Text has been shown; the next text block starts a new paragraph.
     shown: bool,
     finished: bool,
+    /// Thinking that arrived since `take_thinking` was last called.
+    thinking: String,
 }
 
 impl Assembler {
@@ -83,9 +85,14 @@ impl Assembler {
         let body = match api {
             Api::Anthropic => json!({ "content": [] }),
             Api::Google => json!({}),
-            Api::OpenAi | Api::ClaudeCode => json!({ "message": { "role": "assistant", "content": null } }),
+            Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => json!({ "message": { "role": "assistant", "content": null } }),
         };
-        Self { api, body, pieces: Vec::new(), shown: false, finished: false }
+        Self { api, body, pieces: Vec::new(), shown: false, finished: false, thinking: String::new() }
+    }
+
+    /// The model's thinking that arrived since the last call, to show as it's written.
+    pub fn take_thinking(&mut self) -> String {
+        std::mem::take(&mut self.thinking)
     }
 
     /// Take in one event; returns any text to show now.
@@ -100,7 +107,7 @@ impl Assembler {
         let text = match self.api {
             Api::Anthropic => self.anthropic(&event.name, &data)?,
             Api::Google => self.google(&data)?,
-            Api::OpenAi | Api::ClaudeCode => self.openai(&data)?,
+            Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => self.openai(&data)?,
         };
         Ok(text.filter(|text| !text.is_empty()))
     }
@@ -116,7 +123,7 @@ impl Assembler {
                 }
                 Ok(self.body)
             }
-            Api::OpenAi | Api::ClaudeCode => {
+            Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => {
                 if !self.finished && self.body.get("finish_reason").is_none() {
                     return Err(Broken::new("The reply broke off before it finished.", true));
                 }
@@ -181,7 +188,11 @@ impl Assembler {
                         self.shown |= !piece.is_empty();
                         return Ok(Some(piece.to_string()));
                     }
-                    Some("thinking_delta") => append(block, "thinking", delta["thinking"].as_str().unwrap_or_default()),
+                    Some("thinking_delta") => {
+                        let piece = delta["thinking"].as_str().unwrap_or_default();
+                        append(block, "thinking", piece);
+                        self.thinking.push_str(piece);
+                    }
                     Some("signature_delta") => block["signature"] = delta["signature"].clone(),
                     Some("citations_delta") => {
                         if !block["citations"].is_array() {
@@ -261,6 +272,12 @@ impl Assembler {
         let message = &mut self.body["message"];
         if let Some(reasoning) = delta["reasoning_content"].as_str() {
             append(message, "reasoning_content", reasoning);
+            self.thinking.push_str(reasoning);
+        } else if let Some(details) = delta["reasoning_details"].as_array() {
+            // OpenRouter sends both for some models; the details only for others.
+            for detail in details {
+                self.thinking.push_str(detail["text"].as_str().or_else(|| detail["summary"].as_str()).unwrap_or_default());
+            }
         }
         if let Some(details) = delta["reasoning_details"].as_array() {
             merge_reasoning(message, details);
@@ -333,7 +350,9 @@ impl Assembler {
             let parts = merged["content"]["parts"].as_array_mut().expect("made above");
             let thought = part["thought"].as_bool().unwrap_or(false);
             if let Some(text) = part["text"].as_str() {
-                if !thought {
+                if thought {
+                    self.thinking.push_str(text);
+                } else {
                     shown.push_str(text);
                 }
                 // Text arrives in pieces; join a piece to the text before it, unless a
@@ -390,16 +409,18 @@ mod tests {
     use crate::agents::stream::Tokens;
     use crate::engine::wire::{Stop, parse};
 
-    fn assemble(api: Api, stream: &str) -> (Value, String) {
+    /// The whole reply, the text shown as it came, and the thinking shown as it came.
+    fn assemble(api: Api, stream: &str) -> (Value, String, String) {
         let mut parser = Parser::default();
         let mut assembler = Assembler::new(api);
-        let mut shown = String::new();
+        let (mut shown, mut thinking) = (String::new(), String::new());
         // Feed in small pieces, as a network would.
         for chunk in stream.as_bytes().chunks(7) {
             for event in parser.feed(chunk) {
                 if let Some(text) = assembler.take(&event).unwrap() {
                     shown.push_str(&text);
                 }
+                thinking.push_str(&assembler.take_thinking());
             }
         }
         if let Some(event) = parser.finish()
@@ -407,7 +428,7 @@ mod tests {
         {
             shown.push_str(&text);
         }
-        (assembler.finish().unwrap(), shown)
+        (assembler.finish().unwrap(), shown, thinking)
     }
 
     #[test]
@@ -425,6 +446,7 @@ mod tests {
         let stream = concat!(
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":500,\"output_tokens\":1}}}\n\n",
             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Read a.\"}}\n\n",
             "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
             "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
@@ -439,9 +461,11 @@ mod tests {
             "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":42}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
         );
-        let (body, shown) = assemble(Api::Anthropic, stream);
+        let (body, shown, thinking) = assemble(Api::Anthropic, stream);
         assert_eq!(shown, "Reading it.");
-        assert_eq!(body["content"][0], json!({"type": "thinking", "thinking": "", "signature": "sig"}));
+        assert_eq!(thinking, "Read a.", "the thinking shows as it's written");
+        assert_eq!(body["content"][0], json!({"type": "thinking", "thinking": "Read a.", "signature": "sig"}));
+        assert_eq!(crate::engine::wire::thinking(Api::Anthropic, &parse(Api::Anthropic, &body).unwrap().raw).as_deref(), Some("Read a."));
         let reply = parse(Api::Anthropic, &body).unwrap();
         assert_eq!(reply.text, "Reading it.");
         assert_eq!(reply.stop, Stop::Tools);
@@ -477,10 +501,12 @@ mod tests {
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"cost\":0.004}}\n\n",
             "data: [DONE]\n\n",
         );
-        let (body, shown) = assemble(Api::OpenAi, stream);
+        let (body, shown, thinking) = assemble(Api::OpenAi, stream);
         assert_eq!(shown, "On it.");
+        assert_eq!(thinking, "Hmm.", "OpenRouter's reasoning shows as it's written");
         assert_eq!(body["choices"][0]["message"]["reasoning_details"], json!([{"type": "reasoning.text", "index": 0, "text": "Hmm.", "signature": "s"}]));
         let reply = parse(Api::OpenAi, &body).unwrap();
+        assert_eq!(crate::engine::wire::thinking(Api::OpenAi, &reply.raw).as_deref(), Some("Hmm."));
         assert_eq!((reply.text.as_str(), &reply.stop), ("On it.", &Stop::Tools));
         assert_eq!(reply.calls.len(), 2);
         assert_eq!(reply.calls[0].input, json!({"file_path": "a.rs"}));
@@ -504,13 +530,29 @@ mod tests {
             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ing.\",\"thoughtSignature\":\"sig\"}]}}]}\r\n\r\n",
             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"Read\",\"args\":{\"file_path\":\"a\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":4},\"modelVersion\":\"gemini-3-pro\"}\r\n\r\n",
         );
-        let (body, shown) = assemble(Api::Google, stream);
+        let (body, shown, thinking) = assemble(Api::Google, stream);
         assert_eq!(shown, "Looking.");
+        assert_eq!(thinking, "Plan", "Gemini's thoughts show as they're written");
         assert_eq!(
             body["candidates"][0]["content"]["parts"],
             json!([{"text": "Plan", "thought": true}, {"text": "Looking.", "thoughtSignature": "sig"}, {"functionCall": {"name": "Read", "args": {"file_path": "a"}}}])
         );
         let reply = parse(Api::Google, &body).unwrap();
+        assert_eq!(crate::engine::wire::thinking(Api::Google, &reply.raw).as_deref(), Some("Plan"));
         assert_eq!((reply.text.as_str(), reply.calls.len(), reply.usage.output), ("Looking.", 1, 4));
+    }
+
+    #[test]
+    fn an_openai_stream_shows_deepseek_style_reasoning_content_as_it_is_written() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"Two \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"steps.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (body, shown, thinking) = assemble(Api::OpenAi, stream);
+        assert_eq!((shown.as_str(), thinking.as_str()), ("Done.", "Two steps."));
+        let reply = parse(Api::OpenAi, &body).unwrap();
+        assert_eq!(crate::engine::wire::thinking(Api::OpenAi, &reply.raw).as_deref(), Some("Two steps."));
     }
 }

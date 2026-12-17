@@ -1,6 +1,7 @@
 // The ⌘K palette's items and how typing narrows them: no DOM here.
 
 import type { AgentView } from './rust/AgentView.ts';
+import type { ArchivedTask } from './rust/ArchivedTask.ts';
 import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
 import type { Project } from './rust/Project.ts';
@@ -66,8 +67,8 @@ function narrow(items: Item[], query: string): Item[] {
         .slice(0, MOST);
 }
 
-/** What ⌘K offers: actions, a new task in each project, and the tasks themselves. */
-function mainItems(projects: Project[], agents: AgentView[], query: string): Item[] {
+/** What ⌘K offers: actions, a new task in each project, and the tasks themselves. Archived tasks only show for a search. */
+function mainItems(projects: Project[], agents: AgentView[], query: string, archived: ArchivedTask[] = []): Item[] {
     const projectName = (id: string) => projects.find((project) => project.id === id)?.name ?? '';
     const projectItems: Item[] = projects.map((project) => ({
         key: `project:${project.id}`,
@@ -87,8 +88,16 @@ function mainItems(projects: Project[], agents: AgentView[], query: string): Ite
         target: { kind: 'task', id: agent.id },
     }));
     if (!query.trim()) return [...actions, ...projectItems, ...taskItems.slice(0, RECENT_TASKS)];
+    const archivedItems: Item[] = archived.map((task) => ({
+        key: `task:${task.id}`,
+        group: 'Archived',
+        label: task.title || 'Untitled task',
+        hint: `${projectName(task.project_id)} · ${task.branch}`,
+        shortcut: '',
+        target: { kind: 'task', id: task.id },
+    }));
     // Grouped as they are, each group narrowed and ordered by how well it matches.
-    return [...narrow(actions, query), ...narrow(projectItems, query), ...narrow(taskItems, query)].slice(0, MOST);
+    return [...narrow(actions, query), ...narrow(projectItems, query), ...narrow(taskItems, query), ...narrow(archivedItems, query)].slice(0, MOST);
 }
 
 /** A typed path rather than a name: it starts at the top or at home. */

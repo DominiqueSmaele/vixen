@@ -18,7 +18,8 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 app="$root/src-tauri/target/debug/bundle/macos/Vixen.app"
 binary="$app/Contents/MacOS/vixen"
-yours="$HOME/Library/Application Support/be.vulpo.vixen"
+# A debug build keeps its data beside the installed app's, in a folder of its own.
+yours="$HOME/Library/Application Support/be.vulpo.vixen.dev"
 
 if [ "${1:-}" != "--no-build" ]; then
     echo "Building Vixen.app (debug)…"

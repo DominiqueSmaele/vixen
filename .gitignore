@@ -4,3 +4,4 @@
 /node_modules
 /dist
 /src-tauri/bindings
+/ui/node_modules

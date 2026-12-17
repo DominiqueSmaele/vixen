@@ -18,6 +18,11 @@ copy_folders: Array<string>,
  */
 setup_script: string, 
 /**
+ * Shell commands run in a worktree before it goes away: when its task is archived,
+ * discarded or merged. Stops what setup started, such as containers.
+ */
+teardown_script: string, 
+/**
  * Give each agent's app a database of its own.
  */
 own_database: boolean, 

@@ -54,7 +54,7 @@ impl Rules {
         // A command line is judged by the commands in it: one denied part refuses it all,
         // and it runs without asking only if every part is allowed.
         let command = input["command"].as_str().unwrap_or_default();
-        let parts: Vec<Value> = if name == "Bash" { command_parts(command).into_iter().map(|part| json!({ "command": part })).collect() } else { vec![input.clone()] };
+        let parts: Vec<Value> = if name == "Bash" { command_parts(command).into_iter().map(|part| json!({ "command": part })).collect() } else { file_parts(input) };
         let matching = |rule: &String, part: &Value| parse(rule).is_ok_and(|rule| rule.matches(name, part, root));
         if let Some(rule) = self.deny.iter().find(|rule| parts.iter().any(|part| matching(rule, part))) {
             return Some(Ruling::Deny(rule.clone()));
@@ -147,6 +147,13 @@ fn command_parts(command: &str) -> Vec<&str> {
     command.split(['\n', ';', '|', '&']).map(str::trim).filter(|part| !part.is_empty()).collect()
 }
 
+/// A call as the rules judge it: one part for each file a change to several files names in
+/// `paths` (as Codex's do), so one denied file refuses it all; else the call as it is.
+fn file_parts(input: &Value) -> Vec<Value> {
+    let Some(paths) = input["paths"].as_array().filter(|paths| !paths.is_empty()) else { return vec![input.clone()] };
+    input["file_path"].as_str().into_iter().chain(paths.iter().filter_map(Value::as_str)).map(|path| json!({ "file_path": path })).collect()
+}
+
 /// A path as the rules see it: relative to the worktree, without `./`.
 fn relative(path: &str, root: &Path) -> String {
     let path = Path::new(path);
@@ -226,6 +233,15 @@ mod tests {
         assert_eq!(call("Edit", "docs/src/x.md"), None);
         assert!(glob("src/*.rs", "src/main.rs", true) && !glob("src/*.rs", "src/a/main.rs", true));
         assert!(glob("**/test/**", "test/a.rs", true));
+    }
+
+    #[test]
+    fn a_change_to_several_files_is_judged_by_every_file_it_names() {
+        let rules = rules(&["Edit(src/**)"], &["Edit(.env)"]);
+        let change = |paths: &[&str]| rules.decide("Edit", &json!({ "file_path": paths[0], "paths": paths }), Path::new("/work"));
+        assert_eq!(change(&["/work/src/a.rs", "/work/.env"]), Some(Ruling::Deny("Edit(.env)".into())), "one denied file refuses it all");
+        assert_eq!(change(&["/work/src/a.rs", "/work/src/b.rs"]), Some(Ruling::Allow));
+        assert_eq!(change(&["/work/src/a.rs", "/work/docs/b.md"]), None, "it runs without asking only if every file is allowed");
     }
 
     #[test]

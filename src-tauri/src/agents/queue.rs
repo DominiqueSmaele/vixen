@@ -7,7 +7,13 @@ impl AgentManager {
     /// Whether another agent may start working now.
     pub(super) fn has_room(&self) -> bool {
         let Some(limit) = self.options.lock().unwrap().max_agents else { return true };
-        let busy = self.agents.lock().unwrap().values().filter(|saved| matches!(saved.agent.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou)).count();
+        let busy = self
+            .agents
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|saved| saved.agent.archived.is_none() && matches!(saved.agent.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou))
+            .count();
         busy < limit
     }
 
@@ -19,7 +25,7 @@ impl AgentManager {
                 let agents = self.agents.lock().unwrap();
                 agents
                     .values()
-                    .filter(|saved| saved.agent.status == AgentStatus::Queued && saved.agent.after.is_none())
+                    .filter(|saved| saved.agent.archived.is_none() && saved.agent.status == AgentStatus::Queued && saved.agent.after.is_none())
                     .min_by_key(|saved| saved.agent.created_at)
                     .map(|saved| saved.agent.id.clone())
             };
@@ -32,7 +38,11 @@ impl AgentManager {
 
     /// Start a waiting task now, whatever it waits for.
     pub fn start_now(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        if self.agent(id)?.status != AgentStatus::Queued {
+        let agent = self.agent(id)?;
+        if agent.archived.is_some() {
+            return Err(super::ARCHIVED.into());
+        }
+        if agent.status != AgentStatus::Queued {
             return Err("It has started already.".into());
         }
         self.begin(id)
@@ -95,7 +105,7 @@ impl AgentManager {
             .lock()
             .unwrap()
             .values()
-            .filter(|saved| saved.agent.status == AgentStatus::Queued && saved.agent.after.as_deref() == Some(id))
+            .filter(|saved| saved.agent.archived.is_none() && saved.agent.status == AgentStatus::Queued && saved.agent.after.as_deref() == Some(id))
             .map(|saved| saved.agent.id.clone())
             .collect()
     }

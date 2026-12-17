@@ -12,6 +12,11 @@ pub struct Checkpoint {
     pub entry: usize,
     /// The snapshot's commit.
     pub commit: String,
+    /// Claude Code's id for the conversation's last message before that user message: a fork
+    /// from it resumes the conversation up to there. None when Vixen doesn't know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub after: Option<String>,
 }
 
 impl AgentManager {
@@ -23,10 +28,11 @@ impl AgentManager {
         git::checkpoint(&worktree, id).ok()
     }
 
-    /// Remember `commit` as the snapshot from before the user message at `entry`.
-    pub(super) fn keep_checkpoint(&self, id: &str, entry: usize, commit: Option<String>) {
+    /// Remember `commit` as the snapshot from before the user message at `entry`, and `after`
+    /// as Claude Code's last message before it.
+    pub(super) fn keep_checkpoint(&self, id: &str, entry: usize, commit: Option<String>, after: Option<String>) {
         if let Some(commit) = commit {
-            let _ = self.update(id, |saved| saved.agent.checkpoints.push(Checkpoint { entry, commit }));
+            let _ = self.update(id, |saved| saved.agent.checkpoints.push(Checkpoint { entry, commit, after }));
         }
     }
 
@@ -41,6 +47,9 @@ impl AgentManager {
             };
             (saved.agent.status, saved.agent.worktree.clone(), commit, message)
         })?;
+        if self.is_archived(id) {
+            return Err(super::ARCHIVED.into());
+        }
         let commit = commit.ok_or("Vixen has no snapshot of the files from before that message.")?;
         if matches!(status, AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Preparing) {
             return Err("The agent is still working. Stop it, or wait for its turn to end, then restore the files.".into());
@@ -71,7 +80,7 @@ impl AgentManager {
 }
 
 /// The start of a message, to name it by.
-fn excerpt(text: &str) -> String {
+pub(super) fn excerpt(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default().trim();
     if line.chars().count() > 60 { format!("{}…", line.chars().take(60).collect::<String>().trim_end()) } else { line.to_string() }
 }

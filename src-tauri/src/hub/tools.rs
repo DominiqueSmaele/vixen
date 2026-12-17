@@ -104,6 +104,10 @@ const DEFS: &[Def] = &[
 /// Vixen's tools for an agent: the worktree's own first, for a Claude Code agent on Vixen's tools.
 pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
     let mut specs: Vec<Spec> = hub.agents().and_then(|agents| agents.vixen_tools(agent)).map(|vixen| worktree::specs(&vixen)).unwrap_or_default();
+    // A coding CLI on its own tools hands its plan over here.
+    if hub.agents().is_some_and(|agents| agents.plans_on_hub(agent)) {
+        specs.push(crate::engine::plan::exit_plan_spec());
+    }
     specs.extend(DEFS.iter().map(|def| Spec { name: def.name.into(), description: def.description.into(), schema: (def.schema)() }));
     if browser::offered(hub) {
         specs.extend(browser::specs());
@@ -120,13 +124,13 @@ pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
         || (team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent))
 }
 
-/// Looking runs straight away; changing things asks first in the ask-first mode.
+/// Looking runs straight away; changing things asks first in the ask-first mode, and while planning.
 pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
     let read_only = DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || team::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || browser::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")));
-    if read_only || mode != "default" { Decision::Allow } else { Decision::Ask }
+    if read_only || !matches!(mode, "default" | crate::engine::plan::PLAN) { Decision::Allow } else { Decision::Ask }
 }
 
 /// For the agent's system prompt.
@@ -152,6 +156,14 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
         && let Some(vixen) = hub.agents().and_then(|agents| agents.vixen_tools(agent))
     {
         return worktree::call(hub, agent, &vixen, name, input).await;
+    }
+    if name == crate::engine::plan::EXIT_PLAN
+        && let Some(agents) = hub.agents()
+    {
+        return match agents.hand_over_plan(agent, input.clone()).await {
+            Ok(text) => crate::engine::tools::ok(text),
+            Err(text) => crate::engine::tools::fail(text),
+        };
     }
     if name == "browser_screenshot" && browser::offered(hub) {
         return browser::screenshot(hub, agent, input).await;

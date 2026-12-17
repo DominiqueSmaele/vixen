@@ -74,6 +74,8 @@ Close the window and Vixen keeps running in the menu bar, with your services and
    Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Vixen.app`
 3. The setup page shows which agents, projects and tools Vixen found on your Mac.
 
+Vixen updates itself: it looks for a new version every few hours, downloads it in the background and offers to restart into it. Turn that off, or check at once, in **Settings → General**.
+
 **You need** a Mac with Apple Silicon and `git`. For agents, use [Claude Code](https://claude.com/claude-code) signed in, or an API key for one of the providers above. For services, you need [Homebrew](https://brew.sh). Pull requests use the [GitHub CLI](https://cli.github.com).
 
 ## Privacy
@@ -95,6 +97,8 @@ cargo tauri dev    # run Vixen with the UI reloading as you edit
 npm run check      # lint and every test
 npm run dmg        # build the installer
 ```
+
+`npm run release` builds a release: the installer, and the signed update installed copies download. It needs the updater key (see `scripts/release.sh`) and says what to upload and commit.
 
 The backend is Rust in `src-tauri/src`; the UI is plain TypeScript in `ui/`, with no framework. Before you change code, read [AGENTS.md](AGENTS.md) for the layout and commands, and [STYLE.md](STYLE.md) for the rules.
 

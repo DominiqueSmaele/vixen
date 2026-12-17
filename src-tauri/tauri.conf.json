@@ -40,5 +40,12 @@
     "resources": ["sounds/*.m4a"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.png"],
     "macOS": { "signingIdentity": "-" }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENGNTEwNEI2M0Q2Qzk2M0UKUldRK2xtdzl0Z1JSend6bG12aEpkT05TZTdQc2VITDJxdWh2UEJzYmdZcStJUUpoVDdlQ3FMN2cK",
+      "endpoints": ["https://raw.githubusercontent.com/DominiqueSmaele/vixen/main/updates/latest.json"],
+      "requireSignedVersion": true
+    }
   }
 }

@@ -2,6 +2,7 @@ import { expect, test } from 'vitest';
 import type { MenuItem } from '../context-menu.ts';
 import { ContextMenu as menu } from '../context-menu.ts';
 import type { BrowserStatus } from '../rust/BrowserStatus.ts';
+import type { CliView } from '../rust/CliView.ts';
 import type { Provider } from '../rust/Provider.ts';
 import type { Runtime } from '../rust/Runtime.ts';
 import type { ChoiceGroup, Meter } from '../settings-logic.ts';
@@ -52,7 +53,7 @@ test('ports must be whole numbers between 1024 and 65535', () => {
 
 test('the option lists match what the backend accepts', () => {
     expect(logic.appearances.map((o) => o.value)).toStrictEqual(['system', 'light', 'dark']);
-    expect(logic.permissionModes.map((o) => o.value)).toStrictEqual(['auto', 'acceptEdits', 'default', 'allowAll']);
+    expect(logic.permissionModes.map((o) => o.value)).toStrictEqual(['plan', 'auto', 'acceptEdits', 'default', 'allowAll']);
     expect(logic.claudeCodeTools.map((o) => o.value)).toStrictEqual(['own', 'vixen']);
 });
 
@@ -185,6 +186,51 @@ test('agents can choose Claude Code first, then every usable provider', () => {
     expect(logic.agentsCanUse(logic.kindOf(provider({ kind: 'gone' }), kinds)), 'an unknown kind can’t run agents').toBe(false);
 });
 
+test('Gemini is offered beside Codex only when it is installed too', () => {
+    const withClis = [
+        ...kinds,
+        kind({ id: 'codex', name: 'Codex', auth: 'none', api: 'codex', builtin: true }),
+        kind({ id: 'gemini_cli', name: 'Gemini', auth: 'none', api: 'gemini_cli', builtin: true }),
+    ];
+    const providers = [
+        provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '', models: ['opus'], available: [model('opus', 'Opus')] }),
+        provider({ id: 'codex', kind: 'codex', name: 'Codex', key_hint: '', models: ['gpt-6.3-astra'], available: [model('gpt-6.3-astra')] }),
+        provider({ id: 'gemini_cli', kind: 'gemini_cli', name: 'Gemini', key_hint: '', models: ['gemini-2.5-pro'], available: [model('gemini-2.5-pro', 'Gemini 2.5 Pro')] }),
+    ];
+    const cli = (provider: string, path: string | null) => ({ provider, name: provider, path, help: '' });
+    const offered = (clis: CliView[]) => logic.modelChoices(providers, withClis, clis).map((group) => group.provider);
+    expect(offered([cli('codex', '/bin/codex'), cli('gemini_cli', null)])).toStrictEqual(['claude_code', 'codex']);
+    expect(offered([cli('codex', null), cli('gemini_cli', '/bin/gemini')])).toStrictEqual(['claude_code', 'gemini_cli']);
+    const groups = logic.modelChoices(providers, withClis, [cli('gemini_cli', '/bin/gemini')]);
+    expect(logic.choiceLabel('gemini_cli|', groups)).toBe('Gemini default');
+    expect(logic.choiceName('gemini_cli|gemini-2.5-pro', groups, [])).toBe('Gemini 2.5 Pro');
+});
+
+test('Codex is offered with its own default once the login shell finds it', () => {
+    const withCodex = [...kinds, kind({ id: 'codex', name: 'Codex', auth: 'none', api: 'codex', builtin: true })];
+    const providers = [
+        provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '', models: ['opus'], available: [model('opus', 'Opus')] }),
+        provider({ id: 'codex', kind: 'codex', name: 'Codex', key_hint: '', models: ['gpt-6.3-astra'], available: [model('gpt-6.3-astra', 'GPT-6.3-Astra')] }),
+    ];
+    const found = (path: string | null) => [{ provider: 'codex', name: 'Codex', path, help: '' }];
+
+    expect(
+        logic.modelChoices(providers, withCodex).map((group) => group.provider),
+        'not until Vixen knows it is installed',
+    ).toStrictEqual(['claude_code']);
+    expect(
+        logic.modelChoices(providers, withCodex, found(null)).map((group) => group.provider),
+        'not when it isn’t installed',
+    ).toStrictEqual(['claude_code']);
+    const groups = logic.modelChoices(providers, withCodex, found('/opt/homebrew/bin/codex'));
+    expect(groups.map((group) => group.provider)).toStrictEqual(['claude_code', 'codex']);
+    expect(groups[1]?.options.map((option) => option.value)).toStrictEqual(['codex|', 'codex|gpt-6.3-astra']);
+    expect(logic.choiceLabel('codex|', groups)).toBe('Codex default');
+    expect(logic.choiceLabel('codex|gpt-6.3-astra', groups)).toBe('GPT-6.3-Astra · Codex');
+    expect(logic.choiceName('codex|', groups, [])).toBe('Default');
+    expect(logic.choiceKind('codex|', groups)).toBe('codex');
+});
+
 test('the model picker shortens Claude names and says which version an alias last ran on', () => {
     expect(logic.shortModelName('claude-opus-5-5')).toBe('Opus 5.5');
     expect(logic.shortModelName('claude-opus-4-5-20251101')).toBe('Opus 4.5');
@@ -201,12 +247,19 @@ test('the model picker shortens Claude names and says which version an alias las
             provider: 'claude_code',
             kind: 'claude_code',
             label: 'Claude Code',
+            builtin: true,
             options: [
                 { value: 'claude_code|', label: 'Default', model: '' },
                 { value: 'claude_code|opus', label: 'Opus', model: 'opus' },
             ],
         },
-        { provider: 'g', kind: 'google', label: 'Google', options: [{ value: 'g|gemini-flash-latest', label: 'Gemini Flash Latest', model: 'gemini-flash-latest' }] },
+        {
+            provider: 'g',
+            kind: 'google',
+            label: 'Google',
+            builtin: false,
+            options: [{ value: 'g|gemini-flash-latest', label: 'Gemini Flash Latest', model: 'gemini-flash-latest' }],
+        },
     ];
     const runs = [
         { value: 'claude_code|opus', model: 'claude-opus-4-5', at: '2026-11-01T10:00:00Z' },
@@ -223,14 +276,18 @@ test('the model picker shortens Claude names and says which version an alias las
 
 test('an agent only offers the models that can continue its conversation', () => {
     const groups: ChoiceGroup[] = [
-        { provider: 'claude_code', kind: 'claude_code', label: 'Claude Code', options: [] },
-        { provider: 'or', kind: 'openrouter', label: 'OpenRouter', options: [] },
-        { provider: 'local', kind: 'ollama', label: 'Ollama', options: [] },
+        { provider: 'claude_code', kind: 'claude_code', label: 'Claude Code', builtin: true, options: [] },
+        { provider: 'codex', kind: 'codex', label: 'Codex', builtin: true, options: [] },
+        { provider: 'gemini_cli', kind: 'gemini_cli', label: 'Gemini', builtin: true, options: [] },
+        { provider: 'or', kind: 'openrouter', label: 'OpenRouter', builtin: false, options: [] },
+        { provider: 'local', kind: 'ollama', label: 'Ollama', builtin: false, options: [] },
     ];
     const providers = (runtime: Runtime | null) => logic.choicesForRuntime(groups, runtime).map((group) => group.provider);
     expect(providers('claude_code')).toStrictEqual(['claude_code']);
+    expect(providers('codex')).toStrictEqual(['codex']);
+    expect(providers('gemini')).toStrictEqual(['gemini_cli']);
     expect(providers('engine')).toStrictEqual(['or', 'local']);
-    expect(providers(null), 'before the first reply, anything goes').toStrictEqual(['claude_code', 'or', 'local']);
+    expect(providers(null), 'before the first reply, anything goes').toStrictEqual(['claude_code', 'codex', 'gemini_cli', 'or', 'local']);
 });
 
 test('choices survive a round trip, including model ids with separators of their own', () => {

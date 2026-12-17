@@ -5,6 +5,22 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SMTP_PORT: u16 = 2525;
 
+/// What a build adds to the name of its data folder. Debug builds keep their own, so a build
+/// being worked on never reads or changes the data of the Vixen in Applications, nor stops
+/// its agents.
+const BUILD_SUFFIX: &str = if cfg!(debug_assertions) { ".dev" } else { "" };
+
+/// The folder this build keeps its data in, from the one macOS gives the app.
+pub fn data_folder(standard: &Path) -> PathBuf {
+    with_suffix(standard, BUILD_SUFFIX)
+}
+
+fn with_suffix(folder: &Path, suffix: &str) -> PathBuf {
+    let mut name = folder.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    folder.with_file_name(name)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceConfig {
     pub port: u16,
@@ -86,7 +102,7 @@ impl Config {
             services: HashMap::new(),
             service_versions: Vec::new(),
             preferences: Preferences::default(),
-            providers: vec![Provider::claude_code()],
+            providers: Vec::new(),
             templates: Vec::new(),
             relay: crate::mail_relay::Relay::default(),
             setup_done: false,
@@ -94,11 +110,13 @@ impl Config {
         });
         config.path = path.to_path_buf();
         config.providers.retain(|provider| providers::kind(&provider.kind).is_some());
-        // Claude Code is always there, and always first.
-        let claude = config.providers.iter().position(|provider| provider.id == providers::CLAUDE_CODE);
-        let mut claude = claude.map(|index| config.providers.remove(index)).unwrap_or_else(Provider::claude_code);
-        claude.add_missing_seeds();
-        config.providers.insert(0, claude);
+        // The coding CLIs (Claude Code, Codex, Gemini) are always there, and always first.
+        for (at, kind) in providers::KINDS.iter().filter(|kind| kind.builtin).enumerate() {
+            let found = config.providers.iter().position(|provider| provider.id == kind.id);
+            let mut builtin = found.map(|index| config.providers.remove(index)).unwrap_or_else(|| Provider::builtin(kind));
+            builtin.add_missing_seeds();
+            config.providers.insert(at, builtin);
+        }
         if config.preferences.provider.is_empty() {
             config.preferences.provider = providers::CLAUDE_CODE.into();
         }
@@ -118,7 +136,8 @@ impl Config {
 }
 
 pub const APPEARANCES: &[&str] = &["system", "light", "dark"];
-pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default", "allowAll"];
+/// What agents may do without asking. Plan: they only plan until the user approves the plan.
+pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default", "allowAll", crate::engine::plan::PLAN];
 /// Whose tools Claude Code agents use: their own, or Vixen's (served over MCP, as engine agents use them).
 pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 /// How many agents may work at once; empty is no limit.
@@ -207,6 +226,9 @@ pub struct Preferences {
     /// Send reports of crashes and errors, without code, prompts or keys, to the people making Vixen.
     #[serde(default = "yes")]
     pub error_reports: bool,
+    /// Look for a newer Vixen now and then, and download it to install on the next restart.
+    #[serde(default = "yes")]
+    pub check_for_updates: bool,
 }
 
 impl Default for Preferences {
@@ -231,6 +253,7 @@ impl Default for Preferences {
             banners: true,
             mail_notifications: false,
             error_reports: true,
+            check_for_updates: true,
         }
     }
 }
@@ -242,10 +265,11 @@ impl Preferences {
             if allowed.contains(&value) { Ok(()) } else { Err(format!("Unknown {what}: {value}")) }
         };
         check(&self.appearance, APPEARANCES, "appearance")?;
-        if providers::is_claude_code(&self.provider) {
-            // Empty runs Claude Code's own default; anything else must be switched on.
-            let claude = providers.iter().find(|provider| provider.id == providers::CLAUDE_CODE);
-            let models = claude.map(|provider| provider.models.clone()).unwrap_or_else(|| Provider::claude_code().models);
+        if providers::is_builtin(&self.provider) {
+            // Empty runs the CLI's own default; anything else must be switched on.
+            let id = if providers::is_claude_code(&self.provider) { providers::CLAUDE_CODE } else { self.provider.as_str() };
+            let builtin = providers.iter().find(|provider| provider.id == id);
+            let models = builtin.map(|provider| provider.models.clone()).or_else(|| providers::kind(id).map(|kind| Provider::builtin(kind).models)).unwrap_or_default();
             if !self.model.is_empty() && !models.contains(&self.model) {
                 return Err(format!("Unknown model: {}", self.model));
             }
@@ -290,6 +314,14 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_builds_keep_their_data_beside_the_installed_apps() {
+        let standard = Path::new("/Users/me/Library/Application Support/be.vulpo.vixen");
+        assert_eq!(with_suffix(standard, ""), standard, "the installed app keeps the folder macOS gives it");
+        assert_eq!(with_suffix(standard, ".dev"), Path::new("/Users/me/Library/Application Support/be.vulpo.vixen.dev"));
+        assert_eq!(data_folder(standard), Path::new("/Users/me/Library/Application Support/be.vulpo.vixen.dev"), "tests are a debug build");
+    }
 
     #[test]
     fn templates_are_kept_by_name_in_order_and_replaced_when_saved_again() {
@@ -349,6 +381,7 @@ mod tests {
         assert_eq!(preferences.agent_budget, "", "and no spending limit");
         assert!(preferences.watch_pull_requests, "and pull requests watched");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
+        assert!(preferences.check_for_updates, "and Vixen looking for updates");
         assert_eq!(preferences.sound, "Glass");
     }
 
@@ -416,13 +449,15 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut config = Config::load(&path);
         assert_eq!(config.providers[0].id, providers::CLAUDE_CODE, "a fresh config starts with Claude Code");
+        assert_eq!(config.providers[1].id, providers::CODEX, "and Codex");
+        assert_eq!(config.providers[2].id, providers::GEMINI_CLI, "and Gemini");
         config.providers.push(Provider::new("a1".into(), providers::kind("ollama").unwrap(), &[]));
         config.save();
         assert_eq!(Config::load(&path).providers, config.providers);
 
         std::fs::write(&path, r#"{"providers": [{"id": "x", "kind": "skynet", "name": "?"}]}"#).unwrap();
         let ids: Vec<String> = Config::load(&path).providers.into_iter().map(|provider| provider.id).collect();
-        assert_eq!(ids, [providers::CLAUDE_CODE]);
+        assert_eq!(ids, [providers::CLAUDE_CODE, providers::CODEX, providers::GEMINI_CLI]);
     }
 
     #[test]
@@ -437,9 +472,20 @@ mod tests {
         .unwrap();
         let config = Config::load(&path);
         let ids: Vec<&str> = config.providers.iter().map(|provider| provider.id.as_str()).collect();
-        assert_eq!(ids, [providers::CLAUDE_CODE, "or"]);
+        assert_eq!(ids, [providers::CLAUDE_CODE, providers::CODEX, providers::GEMINI_CLI, "or"], "the other CLIs arrive after Claude Code, before the user's own");
         assert_eq!(config.providers[0].models, ["fable", "opus", "sonnet", "haiku"], "new aliases arrive switched on");
         assert_eq!((config.preferences.provider.as_str(), config.preferences.model.as_str()), (providers::CLAUDE_CODE, "opus"));
+    }
+
+    #[test]
+    fn codex_can_be_the_default_on_its_own_default_or_a_model_that_is_switched_on() {
+        let all = [Provider::claude_code(), Provider::builtin(providers::kind(providers::CODEX).unwrap())];
+        let mut preferences = Preferences { provider: providers::CODEX.into(), model: String::new(), ..Preferences::default() };
+        assert!(preferences.validate(&all).is_ok(), "Codex's own default");
+        preferences.model = "gpt-6.2-sol".into();
+        assert!(preferences.validate(&all).is_ok());
+        preferences.model = "opus".into();
+        assert!(preferences.validate(&all).unwrap_err().contains("Unknown model"), "Claude Code's aliases aren't Codex's");
     }
 
     #[test]

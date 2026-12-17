@@ -1,6 +1,7 @@
 // Whole objects of the shapes Rust sends, for tests: each test names only the fields it is about.
 
 import type { AgentView } from '../rust/AgentView.ts';
+import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Entry } from '../rust/Entry.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
 import type { Kind } from '../rust/Kind.ts';
@@ -17,6 +18,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         runtime: null,
         id: 'agent',
         parent_id: null,
+        forked_from: null,
         role: 'solo',
         reports: false,
         unreported: false,
@@ -35,8 +37,10 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         cost_usd: 0,
         tokens: { input: 0, cache_read: 0, cache_write: 0, output: 0 },
         unseen: false,
+        archived: null,
         choice: null,
         model: null,
+        session_runtime: null,
         effort: null,
         permission_mode: null,
         pull_request: null,
@@ -56,13 +60,18 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
     };
 }
 
+export function archivedTask(fields: Partial<ArchivedTask> = {}): ArchivedTask {
+    const { pending_permissions: _permissions, running: _running, dev_server: _devServer, runtime: _runtime, ...task } = agent();
+    return { ...task, archived: { at: '2026-12-16T09:00:00+01:00', work: null }, base_commit: 'abc', text: '', branch_exists: true, ...fields };
+}
+
 export function project(fields: Partial<Project> = {}): Project {
     return {
         id: 'project',
         name: 'project',
         path: '/code/project',
         base_branch: 'main',
-        settings: { copy_files: [], copy_folders: [], setup_script: '', own_database: false, dev_command: '', rules: { allow: [], deny: [] } },
+        settings: { copy_files: [], copy_folders: [], setup_script: '', teardown_script: '', own_database: false, dev_command: '', rules: { allow: [], deny: [] } },
         ...fields,
     };
 }
@@ -73,6 +82,16 @@ export function fileDiff(fields: Partial<FileDiff> = {}): FileDiff {
 
 export function tool(name: string, image?: string): Entry {
     return { kind: 'tool', id: name, name, summary: name, input: null, output: null, is_error: false, ...(image ? { image } : {}) };
+}
+
+/** A tool call with what the conversation shows of it; `output` null while it runs. */
+export function call(name: string, summary: string, output: string | null = null): Entry {
+    return { kind: 'tool', id: `${name}:${summary}`, name, summary, input: null, output, is_error: false };
+}
+
+/** A thought: empty text when the provider kept it hidden. */
+export function thought(text = '', fields: { duration_ms?: number; live?: boolean } = {}): Entry {
+    return { kind: 'thinking', text, duration_ms: 0, live: false, ...fields };
 }
 
 export function permission(): Entry {

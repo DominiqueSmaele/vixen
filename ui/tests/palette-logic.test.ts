@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import { Palette } from '../palette-logic.ts';
-import { agent, project } from './fixtures.ts';
+import { agent, archivedTask, project } from './fixtures.ts';
 
 const projects = [project({ id: 'shop', name: 'shop', base_branch: 'main' }), project({ id: 'blog', name: 'blog', base_branch: 'develop' })];
 const agents = [
@@ -83,4 +83,12 @@ test('moving through the list wraps around at either end', () => {
     expect(Palette.move(2, 1, 3)).toBe(0);
     expect(Palette.move(1, 1, 3)).toBe(2);
     expect(Palette.move(0, 1, 0)).toBe(0);
+});
+
+test('⌘K finds archived tasks once something is typed, after the tasks in the list', () => {
+    const archived = [archivedTask({ id: 'old', project_id: 'shop', title: 'Old checkout experiment', branch: 'vixen/old-checkout' })];
+    expect(Palette.mainItems(projects, agents, '', archived).some((item) => item.group === 'Archived')).toBe(false);
+    const items = Palette.mainItems(projects, agents, 'checkout', archived);
+    expect(items.map((item) => item.label)).toEqual(['Fix the checkout total', 'Explain how checkout works', 'Old checkout experiment']);
+    expect(items.at(-1)).toMatchObject({ group: 'Archived', hint: 'shop · vixen/old-checkout', target: { kind: 'task', id: 'old' } });
 });

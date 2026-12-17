@@ -6,6 +6,8 @@ use super::*;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod cli_agents;
+
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 # Naming a task: a one-off question, answered only for prompts that ask for it.
 case "$*" in *"--output-format json"*)
@@ -26,8 +28,24 @@ case "$*" in *"--output-format json"*)
 esac
 echo "$@" >> "$FAKE_CLAUDE_LOG"
 echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset}" >> "$FAKE_CLAUDE_LOG"
-echo '{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-opus-5-5"}'
+# Like Claude Code, it keeps conversations by folder and resumes only those of its own folder;
+# a fork gets a session of its own.
+sid=sess-1
+case "$*" in *--fork-session*) sid=sess-fork ;; esac
+if [ -n "$CLAUDE_CONFIG_DIR" ]; then
+  sessions="$CLAUDE_CONFIG_DIR/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"
+  resumed=$(echo "$*" | sed -n 's/.*--resume \([^ ]*\).*/\1/p')
+  if [ -n "$resumed" ] && [ ! -f "$sessions/$resumed.jsonl" ]; then
+    echo "No conversation found with session ID: $resumed" >&2
+    exit 1
+  fi
+  mkdir -p "$sessions"
+  echo "{}" >> "$sessions/$sid.jsonl"
+fi
+echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"claude-opus-5-5"}'
+replies=0
 while IFS= read -r line; do
+  replies=$((replies + 1))
   printf '%s\n' "$line" >> "$FAKE_CLAUDE_LOG.stdin"
   case "$line" in
     *control_response*)
@@ -35,6 +53,19 @@ while IFS= read -r line; do
         *'"allow"'*) answer=allowed ;;
         *) answer=denied ;;
       esac
+      # A plan sent back comes again, revised; an approved one is carried out with a change.
+      if [ -n "$planning" ]; then
+        if [ "$answer" = denied ]; then
+          echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"revise","is_error":true}]},"parent_tool_use_id":null}'
+          echo '{"type":"control_request","request_id":"req-2","request":{"subtype":"can_use_tool","tool_name":"'"$planning"'","input":{"plan":"1. Add shout() with a docstring."}}}'
+          continue
+        fi
+        planning=
+        echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"approved"}]},"parent_tool_use_id":null}'
+        changing=1
+        echo '{"type":"control_request","request_id":"req-3","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"'"$PWD"'/made.txt","content":"made"}}}'
+        continue
+      fi
       # Refused the first time, a change is tried again, the way Claude does when told to.
       if [ "$changing" = 1 ] && [ "$answer" = denied ]; then
         changing=2
@@ -58,6 +89,9 @@ while IFS= read -r line; do
       changing=1
       echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"'"$PWD"'/made.txt","content":"made"}}}'
       ;;
+    *please-note-plan*)
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/Users/someone/.claude/plans/quiet-fox.md","content":"A plan"}}}'
+      ;;
     *please-look*)
       echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"README.md"}}}'
       ;;
@@ -69,7 +103,7 @@ while IFS= read -r line; do
       ;;
     *please-write*)
       echo made > made.txt
-      echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Wrote made.txt"}]},"parent_tool_use_id":null}'
+      echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Wrote made.txt"}]},"parent_tool_use_id":null}'
       echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.02,"result":"done"}'
       ;;
     *please-use-vixen*)
@@ -84,12 +118,21 @@ while IFS= read -r line; do
       echo "something broke" >&2
       exit 3
       ;;
+    *set_permission_mode*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"mode"}}'
+      ;;
+    *please-plan*)
+      # On Vixen's tools, its plan tool is Vixen's.
+      case "$line" in *please-plan-vixen*) planning=mcp__vixen__ExitPlanMode ;; *) planning=ExitPlanMode ;; esac
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"'"$planning"'","input":{"plan":"1. Add shout()."}}]},"parent_tool_use_id":null}'
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"'"$planning"'","input":{"plan":"1. Add shout()."}}}'
+      ;;
     *usage-report*)
       echo '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.4,"resetsAt":1797339600,"status":"allowed"}}},"session_id":"sess-1"}'
       echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
       ;;
     *)
-      echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Got it"}]},"parent_tool_use_id":null}'
+      echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Got it"}]},"parent_tool_use_id":null}'
       echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
       ;;
   esac
@@ -159,6 +202,8 @@ impl Fixture {
             ("FAKE_CLAUDE_LOG".to_string(), test.root.join("claude.log").display().to_string()),
             // The terminal's shell: plain, so the tests don't run anyone's own shell setup.
             ("SHELL".to_string(), "/bin/sh".to_string()),
+            // Where the fake Claude Code keeps its conversations, as the real one does in ~/.claude.
+            ("CLAUDE_CONFIG_DIR".to_string(), test.root.join("claude-config").display().to_string()),
         ];
         let claude = test.root.join("fake-claude");
         AgentManager::new(host, test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env })
@@ -210,6 +255,7 @@ fn kinds(entries: &[Entry]) -> Vec<&'static str> {
             Entry::Permission { .. } => "permission",
             Entry::TurnEnded { .. } => "turn_ended",
             Entry::Notice { .. } => "notice",
+            Entry::Thinking { .. } => "thinking",
         })
         .collect()
 }
@@ -654,6 +700,88 @@ async fn streamed_text_shows_while_it_is_written_and_is_saved_once_done() {
     // Saved as finished text.
     let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
     assert!(entry_texts(&reopened.transcript(&id).unwrap()).contains("Looking at the code now."));
+}
+
+/// The `agent-entry` events Vixen sent for entries of `kind`.
+fn entry_events(fixture: &Fixture, kind: &str) -> Vec<Value> {
+    fixture
+        .host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, payload)| name == "agent-entry" && payload["entry"]["kind"] == kind)
+        .map(|(_, payload)| payload["entry"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_engine_agent_shows_what_an_openai_style_model_reasons_before_it_answers() {
+    let delta = |delta: Value| format!("data: {}\n\n", json!({ "choices": [{ "delta": delta }] }));
+    let mut stream = [
+        delta(json!({ "role": "assistant", "reasoning_content": "The readme " })),
+        delta(json!({ "reasoning_content": "says hello." })),
+        delta(json!({ "content": "It says " })),
+        delta(json!({ "content": "hello." })),
+    ]
+    .concat();
+    stream.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+    let api = MockApi::start(vec![(200, Value::String(stream))]).await;
+    let fixture = Fixture::new("engine-reasoning");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "What does the readme say?", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(kinds(&transcript), ["user", "notice", "thinking", "assistant", "turn_ended"], "{transcript:?}");
+    assert!(matches!(&transcript[2], Entry::Thinking { text, live: false, duration_ms } if text == "The readme says hello." && *duration_ms > 0), "{transcript:?}");
+    let thoughts = entry_events(&fixture, "thinking");
+    assert_eq!(thoughts.first().map(|entry| entry["live"].clone()), Some(json!(true)), "shown while it's written: {thoughts:?}");
+    assert_eq!(thoughts.last().map(|entry| entry["live"].clone()), Some(json!(false)), "{thoughts:?}");
+    assert_eq!(fixture.manager.last_message(&id).as_deref(), Some("It says hello."), "the thought isn't the agent's answer");
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn an_engine_agent_shows_claudes_thinking_and_a_hidden_thought_as_its_time_only() {
+    let hidden = json!({ "model": "claude-test", "stop_reason": "tool_use", "content": [
+        { "type": "thinking", "thinking": "", "signature": "EpYCCkgIBxAB" },
+        { "type": "tool_use", "id": "toolu_1", "name": "Read", "input": { "file_path": "README.md" } }
+    ] });
+    let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+    let streamed = [
+        event(
+            "message_start",
+            json!({ "type": "message_start", "message": { "model": "claude-test", "role": "assistant", "content": [], "usage": { "input_tokens": 10, "output_tokens": 1 } } }),
+        ),
+        event("content_block_start", json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "", "signature": "" } })),
+        event("content_block_delta", json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "It greets " } })),
+        event("content_block_delta", json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "the reader." } })),
+        event("content_block_delta", json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "sig" } })),
+        event("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })),
+        event("content_block_start", json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "text", "text": "" } })),
+        event("content_block_delta", json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "It greets you." } })),
+        event("content_block_stop", json!({ "type": "content_block_stop", "index": 1 })),
+        event("message_delta", json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 30 } })),
+        event("message_stop", json!({ "type": "message_stop" })),
+    ]
+    .concat();
+    let api = MockApi::start(vec![(200, hidden), (200, Value::String(streamed))]).await;
+    let fixture = Fixture::new("engine-thinking");
+    let endpoint =
+        Endpoint { api: crate::providers::Api::Anthropic, kind: "custom_anthropic", name: "Test Claude".into(), url: format!("{}/v1/messages", api.url), headers: Vec::new() };
+    fixture.manager.set_options(AgentOptions { endpoints: HashMap::from([("test".to_string(), endpoint)]), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Read the readme", Some(on_test("claude-test")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(kinds(&transcript), ["user", "notice", "thinking", "tool", "thinking", "assistant", "turn_ended"], "{transcript:?}");
+    assert!(matches!(&transcript[2], Entry::Thinking { text, live: false, .. } if text.is_empty()), "{transcript:?}");
+    assert!(matches!(&transcript[4], Entry::Thinking { text, live: false, .. } if text == "It greets the reader."), "{transcript:?}");
+    assert!(matches!(&transcript[5], Entry::Assistant { text, .. } if text == "It greets you."), "{transcript:?}");
+    let replayed = &api.request(1)["messages"][1]["content"][0];
+    assert_eq!(replayed["signature"], "EpYCCkgIBxAB", "the hidden thought goes back to the model unchanged");
+    fixture.manager.stop_all();
 }
 
 #[tokio::test]
@@ -1164,13 +1292,35 @@ async fn waits_for_permission_and_continues_after_allowing() {
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Allow Bash?")).await;
     assert!(fixture.manager.merge(&id, "Too early").await.unwrap_err().contains("still working"));
 
+    let before = fixture.host.events.lock().unwrap().len();
     fixture.manager.answer_permission(&id, "req-1", true).unwrap();
+    let told_working = fixture.host.events.lock().unwrap()[before..]
+        .iter()
+        .any(|(event, payload)| event == "agent-changed" && payload["id"] == json!(id) && payload["status"] == json!("working"));
+    assert!(told_working, "the screen hears straight away that the agent works again");
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
     let transcript = fixture.manager.transcript(&id).unwrap();
     assert!(matches!(&transcript[3], Entry::Permission { decision: Some(true), .. }));
     assert!(matches!(&transcript[2], Entry::Tool { output: Some(output), .. } if output == "allowed"));
     assert!(fixture.manager.answer_permission(&id, "req-1", true).is_err(), "can't answer twice");
+}
+
+#[tokio::test]
+async fn an_old_run_ending_after_a_newer_one_started_leaves_the_newer_one_alone() {
+    let fixture = Fixture::new("stale-exit");
+    let id = fixture.manager.create(&fixture.project.id, "please-ask before touching").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+
+    // An exit from a run that is no longer the agent's, as when a run started before a change of
+    // mode is stopped and started again.
+    fixture.manager.on_exit(&id, u64::MAX, false, vec!["killed".into()]);
+
+    let view = fixture.agent(&id);
+    assert_eq!(view.agent.status, AgentStatus::NeedsYou, "{:?}", view.agent.error);
+    assert_eq!(view.pending_permissions, 1, "its question still waits for the user");
+    fixture.manager.answer_permission(&id, "req-1", true).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
 }
 
 #[test]
@@ -1505,6 +1655,398 @@ async fn gives_each_agent_its_own_app_database_and_setup() {
     assert!(reqwest::get(&url).await.is_err(), "its app stopped");
 }
 
+/// Give the fixture's project a teardown step and the repository a `.vixen/teardown.sh`,
+/// each noting into `teardown.log` where it ran and with what. Returns the log's path.
+fn with_teardown(fixture: &Fixture, project_step: &str) -> PathBuf {
+    let log = fixture.test.root.join("teardown.log");
+    std::fs::write(fixture.test.repo.join(".env"), "APP_KEY=x\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=shop\n").unwrap();
+    std::fs::create_dir_all(fixture.test.repo.join(".vixen")).unwrap();
+    std::fs::write(fixture.test.repo.join(setup::REPO_TEARDOWN), format!("echo \"repo $VIXEN_BRANCH\" >> '{}'\n", log.display())).unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Add a teardown script"]).unwrap();
+    let settings = setup::ProjectSettings { teardown_script: project_step.replace("LOG", &log.display().to_string()), ..setup::ProjectSettings::default() };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    log
+}
+
+#[tokio::test]
+async fn discarding_runs_the_teardown_steps_in_the_worktree_with_the_agents_environment_first() {
+    let fixture = Fixture::new("teardown-discard");
+    let log = with_teardown(&fixture, "echo \"project $PORT $VIXEN_DATABASE $(basename \"$PWD\") $(test -f .env && echo env-there)\" >> 'LOG'");
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let port = view.agent.env.port.unwrap();
+    let folder = view.agent.worktree.file_name().unwrap().to_string_lossy().into_owned();
+
+    assert_eq!(fixture.manager.discard(&id).await.unwrap(), None, "nothing failed");
+
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(ran, format!("project {port} shop_add_a_checkout_page {folder} env-there\nrepo {}\n", view.agent.branch), "the project's step, then the repository's");
+    assert!(!view.agent.worktree.exists());
+    assert_eq!(fixture.host.databases.lock().unwrap().last().map(String::as_str), Some("drop shop_add_a_checkout_page"));
+}
+
+#[tokio::test]
+async fn merging_runs_the_teardown_steps_once_the_work_is_merged() {
+    let fixture = Fixture::new("teardown-merge");
+    let log = with_teardown(&fixture, "echo \"project $(cat made.txt)\" >> 'LOG'");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(!log.exists(), "nothing tears down a worktree that stays");
+
+    let summary = fixture.manager.merge(&id, "Add the made file").await.unwrap();
+
+    assert_eq!(summary, "Merged into main. There's no remote to push to.");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("project made\nrepo {}\n", view.agent.branch));
+    assert!(!view.agent.worktree.exists());
+}
+
+#[tokio::test]
+async fn a_failing_teardown_still_cleans_up_and_says_so() {
+    let fixture = Fixture::new("teardown-fails");
+    with_teardown(&fixture, "echo 'the containers are gone already' >&2; exit 2");
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let warning = fixture.manager.discard(&id).await.unwrap().expect("a warning");
+
+    assert_eq!(warning, "Project teardown failed: “the containers are gone already”. The worktree was cleaned up anyway.");
+    assert!(!view.agent.worktree.exists());
+    assert!(git::run(&fixture.test.repo, &["rev-parse", "--verify", "--quiet", &view.agent.branch]).is_err());
+    assert_eq!(fixture.host.databases.lock().unwrap().last().map(String::as_str), Some("drop shop_add_a_checkout_page"));
+    assert!(fixture.manager.views().is_empty());
+}
+
+/// Put a `file` (`.vixen/setup.sh` or `.vixen/teardown.sh`) of the agent's own in its worktree,
+/// as an agent could, noting into `log` that it ran.
+fn plant_script(worktree: &Path, file: &str, log: &Path) {
+    std::fs::create_dir_all(worktree.join(".vixen")).unwrap();
+    std::fs::write(worktree.join(file), format!("echo \"the agent's own\" >> '{}'\n", log.display())).unwrap();
+}
+
+#[tokio::test]
+async fn discarding_runs_the_projects_teardown_script_not_the_one_the_agent_wrote() {
+    let fixture = Fixture::new("teardown-planted");
+    let log = with_teardown(&fixture, "true");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    plant_script(&view.agent.worktree, setup::REPO_TEARDOWN, &log);
+
+    fixture.manager.discard(&id).await.unwrap();
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("repo {}\n", view.agent.branch), "the project's script ran, in the worktree");
+}
+
+#[tokio::test]
+async fn a_teardown_script_only_the_agent_wrote_never_runs() {
+    let fixture = Fixture::new("teardown-planted-only");
+    let log = fixture.test.root.join("teardown.log");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    plant_script(&view.agent.worktree, setup::REPO_TEARDOWN, &log);
+
+    fixture.manager.discard(&id).await.unwrap();
+
+    assert!(!log.exists(), "the project has no teardown script, so none ran");
+    assert!(!view.agent.worktree.exists());
+}
+
+#[tokio::test]
+async fn restoring_and_forking_run_the_projects_setup_script_not_the_one_the_agent_wrote() {
+    let fixture = Fixture::new("setup-planted");
+    let log = fixture.test.root.join("setup.log");
+    std::fs::create_dir_all(fixture.test.repo.join(".vixen")).unwrap();
+    std::fs::write(fixture.test.repo.join(setup::REPO_SCRIPT), format!("echo \"project $0\" >> '{}'\n", log.display())).unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Add a setup script"]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "project .vixen/setup.sh\n", "named as the file it came from");
+    plant_script(&view.agent.worktree, setup::REPO_SCRIPT, &log);
+
+    let fork = fixture.manager.fork(&id, None).unwrap().agent.id;
+    let fork = fixture.wait_for(&fork, AgentStatus::Idle).await.agent;
+    assert!(std::fs::read_to_string(fork.worktree.join(setup::REPO_SCRIPT)).unwrap().contains("the agent's own"), "the fork has the agent's copy");
+    fixture.manager.archive(&id).await.unwrap();
+    fixture.manager.restore(&id).unwrap();
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(std::fs::read_to_string(back.agent.worktree.join(setup::REPO_SCRIPT)).unwrap().contains("the agent's own"), "and so does the restored worktree");
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "project .vixen/setup.sh\n".repeat(3), "the project's script ran each time, never the agent's");
+}
+
+#[tokio::test]
+async fn a_setup_script_only_the_agent_wrote_never_runs_when_the_task_is_restored() {
+    let fixture = Fixture::new("setup-planted-only");
+    let log = fixture.test.root.join("setup.log");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    plant_script(&view.agent.worktree, setup::REPO_SCRIPT, &log);
+    git::commit_all(&view.agent.worktree, "Add a setup script").unwrap();
+
+    fixture.manager.archive(&id).await.unwrap();
+    fixture.manager.restore(&id).unwrap();
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(back.agent.worktree.join(setup::REPO_SCRIPT).is_file(), "it's on the agent's branch");
+    assert!(!log.exists(), "but the project has no setup script, so none ran");
+}
+
+// ---- The archive -------------------------------------------------------------------
+
+/// A task that wrote made.txt without committing it, in a project with a setup step and
+/// teardown steps, its own database, and a preview running. Returns its view and the teardown log.
+async fn archivable(fixture: &Fixture) -> (AgentView, PathBuf) {
+    let log = with_teardown(fixture, "echo \"project $VIXEN_DATABASE $(cat made.txt)\" >> 'LOG'");
+    let mut settings = fixture.manager.projects()[0].settings.clone();
+    settings.setup_script = format!("echo \"set up $(basename \"$PWD\")\" >> '{}'", fixture.test.root.join("setup.log").display());
+    settings.dev_command = "exec python3 -m http.server $PORT --bind 127.0.0.1".into();
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "please-write the checkout page").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.start_dev_server(&id).unwrap();
+    fixture.manager.open_terminal(&id, 80, 24).ok();
+    (fixture.agent(&id), log)
+}
+
+#[tokio::test]
+async fn archiving_tears_down_drops_the_database_removes_the_worktree_and_keeps_the_branch_and_conversation() {
+    let fixture = Fixture::new("archive");
+    let (view, log) = archivable(&fixture).await;
+    let (id, database) = (view.agent.id.clone(), view.agent.env.database.clone().unwrap().name);
+    let transcript = fixture.manager.transcript(&id).unwrap();
+
+    assert_eq!(fixture.manager.archive(&id).await.unwrap(), None);
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("project {database} made\nrepo {}\n", view.agent.branch), "teardown ran in the worktree");
+    assert_eq!(fixture.host.databases.lock().unwrap().last(), Some(&format!("drop {database}")));
+    assert!(!view.agent.worktree.exists(), "the worktree folder is gone");
+    assert!(git::has_branch(&fixture.test.repo, &view.agent.branch), "the branch stays");
+    assert!(fixture.manager.views().is_empty(), "it leaves the task list");
+    assert!(!fixture.manager.dev_server(&id).unwrap().running, "its app stopped");
+    let after = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(&after[..transcript.len()], &transcript[..], "the conversation stays");
+    assert!(entry_texts(&after).contains("Archived. The branch"), "{}", entry_texts(&after));
+
+    let archived = fixture.manager.archived();
+    assert_eq!(archived.len(), 1);
+    assert!(archived[0].branch_exists);
+    assert!(archived[0].text.contains("please-write the checkout page") && archived[0].text.contains("Wrote made.txt"), "{}", archived[0].text);
+    assert_eq!(archived[0].agent.env, AgentEnv::default(), "its port and database are free again");
+    assert!(fixture.host.events.lock().unwrap().iter().any(|(event, payload)| event == "agent-archived" && payload["id"] == id.as_str()));
+    assert_eq!(fixture.manager.attention_count(), 0, "it no longer asks for attention");
+    assert!(fixture.manager.send(&id, "More").unwrap_err().contains("archived"));
+    assert!(fixture.manager.archive(&id).await.is_err(), "once is enough");
+}
+
+#[tokio::test]
+async fn restoring_makes_the_worktree_again_on_its_branch_and_the_agent_carries_on_its_conversation() {
+    let fixture = Fixture::new("archive-restore");
+    let (view, _) = archivable(&fixture).await;
+    let id = view.agent.id.clone();
+    fixture.manager.archive(&id).await.unwrap();
+
+    let restored = fixture.manager.restore(&id).unwrap();
+    assert_eq!(restored.agent.status, AgentStatus::Preparing);
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(fixture.manager.archived().is_empty());
+    assert_eq!(back.agent.worktree, view.agent.worktree, "where Claude Code keeps its conversation");
+    assert_eq!(git::current_branch(&back.agent.worktree).unwrap(), view.agent.branch);
+    assert_eq!(back.agent.base_commit, view.agent.base_commit, "its changes still count from where it branched off");
+    assert_eq!(std::fs::read_to_string(back.agent.worktree.join("made.txt")).unwrap(), "made\n", "what it hadn't committed is back");
+    assert!(git::has_uncommitted_changes(&back.agent.worktree), "and still uncommitted");
+    let folder = back.agent.worktree.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(std::fs::read_to_string(fixture.test.root.join("setup.log")).unwrap(), format!("set up {folder}\n").repeat(2), "setup ran again, as for a new task");
+    let database = back.agent.env.database.clone().expect("a fresh database").name;
+    assert_eq!(fixture.host.databases.lock().unwrap().iter().filter(|line| **line == format!("create {database}")).count(), 2);
+    assert!(back.agent.env.port.is_some());
+
+    fixture.manager.send(&id, "Carry on").unwrap();
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&id).unwrap()).len() == 2 && fixture.agent(&id).agent.status == AgentStatus::Idle).await;
+    assert!(fixture.log().contains("--resume sess-1"), "the same conversation: {}", fixture.log());
+    assert_eq!(fixture.manager.diff(&id).await.unwrap().iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["made.txt"]);
+}
+
+#[tokio::test]
+async fn deleting_an_archived_task_removes_its_branch_and_conversation() {
+    let fixture = Fixture::new("archive-delete");
+    let (view, _) = archivable(&fixture).await;
+    let id = view.agent.id.clone();
+    fixture.manager.archive(&id).await.unwrap();
+
+    fixture.manager.discard(&id).await.unwrap();
+
+    assert!(!git::has_branch(&fixture.test.repo, &view.agent.branch));
+    assert!(fixture.manager.archived().is_empty() && fixture.manager.agent(&id).is_err());
+    assert!(git::run(&fixture.test.repo, &["for-each-ref", "refs/vixen/"]).unwrap().trim().is_empty(), "nor the snapshot of its uncommitted work");
+    assert!(fixture.manager.remove_project(&fixture.project.id).is_ok());
+}
+
+#[tokio::test]
+async fn an_archived_task_stays_archived_after_a_restart() {
+    let fixture = Fixture::new("archive-restart");
+    let (view, _) = archivable(&fixture).await;
+    let id = view.agent.id.clone();
+    fixture.manager.archive(&id).await.unwrap();
+    fixture.manager.stop_all();
+
+    let restarted = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    assert!(restarted.views().is_empty());
+    assert_eq!(restarted.archived().iter().map(|task| task.agent.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+    assert_eq!(restarted.attention_count(), 0);
+    assert!(restarted.remove_project(&fixture.project.id).unwrap_err().contains("archived"), "its project stays while it's there");
+    restarted.stop_all();
+}
+
+#[test]
+fn an_agent_saved_before_the_archive_loads_as_not_archived() {
+    let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
+    let saved: Saved = serde_json::from_str(saved).unwrap();
+    assert_eq!(saved.agent.archived, None);
+}
+
+#[tokio::test]
+async fn a_task_whose_branch_is_gone_cant_be_restored_and_says_so() {
+    let fixture = Fixture::new("archive-branch-gone");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.archive(&id).await.unwrap();
+    git::run(&fixture.test.repo, &["branch", "-D", &view.agent.branch]).unwrap();
+
+    assert!(!fixture.manager.archived()[0].branch_exists);
+    let error = fixture.manager.restore(&id).unwrap_err();
+    assert_eq!(
+        error,
+        format!(
+            "The branch {} of “Something small” is gone, so it can't have a worktree again. Its conversation is still here: delete the task once you no longer need it.",
+            view.agent.branch
+        )
+    );
+    assert_eq!(fixture.manager.archived().len(), 1, "it stays in the archive");
+}
+
+#[tokio::test]
+async fn an_archived_task_forks_from_one_of_its_messages_but_not_as_it_is_now() {
+    let fixture = Fixture::new("fork-archived");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "please-write a file").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.archive(&id).await.unwrap();
+
+    let error = fixture.manager.fork(&id, None).unwrap_err();
+    assert!(error.contains("archived") && error.contains("Fork From Here"), "{error}");
+    let message = user_entries(&fixture, &id)[1];
+    let fork = fixture.manager.fork(&id, Some(message)).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert!(fork.worktree.join("readme.md").exists() && !fork.worktree.join("made.txt").exists(), "the files from before that message");
+}
+
+#[tokio::test]
+async fn archiving_a_working_agent_stops_it_and_makes_room_for_a_waiting_task() {
+    let fixture = Fixture::new("archive-room");
+    fixture.manager.set_options(AgentOptions { max_agents: Some(1), ..AgentOptions::default() });
+    let busy = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    fixture.wait_for(&busy, AgentStatus::NeedsYou).await;
+    let waiting = fixture.manager.create(&fixture.project.id, "Second task").unwrap().agent.id;
+    let queued = fixture.manager.create(&fixture.project.id, "Third task").unwrap().agent.id;
+    // A waiting task put in the archive doesn't start from there.
+    fixture.manager.archive(&queued).await.unwrap();
+    assert_eq!(fixture.manager.attention_count(), 1);
+
+    fixture.manager.archive(&busy).await.unwrap();
+
+    assert!(!fixture.manager.running.lock().unwrap().contains_key(&busy), "its agent stopped");
+    assert_eq!(fixture.manager.attention_count(), 0, "it doesn't wait for you from the archive");
+    fixture.wait_for(&waiting, AgentStatus::Idle).await;
+    assert_eq!(fixture.manager.agent(&queued).unwrap().status, AgentStatus::Queued);
+    assert_eq!(fixture.manager.agent(&busy).unwrap().status, AgentStatus::Idle);
+
+    // Restored, the waiting task waits in the queue again; it had no worktree to make.
+    fixture.manager.restore(&queued).unwrap();
+    fixture.wait_for(&queued, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
+async fn a_lead_takes_its_workers_and_reviewers_into_the_archive_and_back() {
+    let fixture = Fixture::new("archive-team");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    let worker_view = fixture.wait_for(&worker, AgentStatus::Idle).await;
+    // The lead hears of its worker's turn, and answers.
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let reviewer = fixture.manager.review(&lead).unwrap().agent.id;
+    fixture.wait_for(&reviewer, AgentStatus::Idle).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+
+    assert!(fixture.manager.archive(&worker).await.unwrap_err().contains("with its lead"));
+    assert!(fixture.manager.archive(&reviewer).await.unwrap_err().contains("with the task it reviews"));
+    fixture.manager.archive(&lead).await.unwrap();
+
+    assert!(fixture.manager.views().is_empty(), "all three left the task list");
+    assert_eq!(fixture.manager.archived().iter().map(|task| task.agent.id.as_str()).collect::<Vec<_>>(), [lead.as_str()], "listed as one task");
+    assert!(!worker_view.agent.worktree.exists());
+    assert!(git::has_branch(&fixture.test.repo, &worker_view.agent.branch));
+    assert!(fixture.manager.restore(&worker).unwrap_err().contains("Restore that one instead"));
+
+    fixture.manager.restore(&lead).unwrap();
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker_back = fixture.wait_for(&worker, AgentStatus::Idle).await;
+    assert_eq!(git::current_branch(&worker_back.agent.worktree).unwrap(), worker_view.agent.branch);
+    assert_eq!(fixture.agent(&reviewer).agent.status, AgentStatus::Idle);
+    assert_eq!(fixture.manager.children(&lead).len(), 2);
+}
+
+#[tokio::test]
+async fn a_lead_that_cant_be_archived_keeps_its_workers_in_the_task_list_with_it() {
+    let fixture = Fixture::new("archive-team-fails");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    let lead_view = fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "please-write a file", false).unwrap().agent.id;
+    let worker_view = fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    // A file git can't read: Vixen can't snapshot the lead's work, so it can't archive the lead,
+    // and only finds out once its worker is archived already.
+    let unreadable = lead_view.agent.worktree.join("unreadable.txt");
+    std::fs::write(&unreadable, "secret").unwrap();
+    std::fs::set_permissions(&unreadable, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+
+    let error = fixture.manager.archive(&lead).await.unwrap_err();
+
+    assert!(error.starts_with("Couldn't archive the task, so it stays in the task list"), "{error}");
+    assert!(fixture.manager.archived().is_empty(), "nothing is left in the archive");
+    let back = fixture.wait_for(&worker, AgentStatus::Idle).await.agent;
+    assert_eq!((back.archived.as_ref(), back.parent_id.as_deref()), (None, Some(lead.as_str())), "the worker is back in the list, with its lead");
+    assert_eq!(git::current_branch(&back.worktree).unwrap(), worker_view.agent.branch, "with its worktree again");
+    assert_eq!(std::fs::read_to_string(back.worktree.join("made.txt")).unwrap(), "made\n", "and the work it hadn't committed");
+    assert_eq!(fixture.manager.views().len(), 2);
+
+    std::fs::set_permissions(&unreadable, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    fixture.manager.archive(&lead).await.unwrap();
+    assert!(fixture.manager.views().is_empty(), "once it can be, the whole team goes into the archive");
+    assert_eq!(fixture.manager.archived().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failing_teardown_still_archives_the_task_and_says_so() {
+    let fixture = Fixture::new("archive-teardown-fails");
+    with_teardown(&fixture, "echo 'nothing to stop' >&2; exit 1");
+    let id = fixture.manager.create(&fixture.project.id, "Something small").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let warning = fixture.manager.archive(&id).await.unwrap().expect("a warning");
+
+    assert!(warning.starts_with("Project teardown failed: “nothing to stop”."), "{warning}");
+    assert!(!view.agent.worktree.exists());
+    assert_eq!(fixture.manager.archived().len(), 1);
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert!(transcript.iter().any(|entry| matches!(entry, Entry::Tool { name, is_error: true, .. } if name == "Teardown")), "its output shows: {transcript:?}");
+}
+
 /// Everything the agent's terminal has printed, from its events.
 fn terminal_output(fixture: &Fixture, id: &str) -> String {
     let events = fixture.host.events.lock().unwrap();
@@ -1714,7 +2256,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
     let saved = |id: &str, status: AgentStatus| {
         let now = Stamp::now();
         let mut transcript = Transcript::default();
-        transcript.push(Entry::Permission { request_id: "r".into(), tool_name: "Bash".into(), summary: "ls".into(), input: json!({}), decision: None });
+        transcript.push(Entry::Permission { request_id: "r".into(), tool_name: "Bash".into(), summary: "ls".into(), input: json!({}), decision: None, review: None });
         let saved = Saved {
             agent: Agent {
                 changed_files: Vec::new(),
@@ -1728,6 +2270,9 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 pull_request_watch: pull_request::Watch::default(),
                 closes: None,
                 parent_id: None,
+                forked_from: None,
+                session_fork: None,
+                last_message: None,
                 role: Role::Solo,
                 reports: false,
                 unreported: false,
@@ -1746,8 +2291,10 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 cost_usd: 0.0,
                 tokens: Tokens::default(),
                 unseen: false,
+                archived: None,
                 choice: None,
                 model: None,
+                session_runtime: None,
                 effort: None,
                 permission_mode: None,
                 pull_request: None,
@@ -1955,7 +2502,8 @@ async fn real_claude_sets_up_its_worktree_only_once_it_changes_something() {
 /// `VIXEN_TEST_MODEL`, or else a small one: these tests check Vixen, not the model.
 fn real_api_options(mut options: AgentOptions) -> AgentOptions {
     let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
-    let config = crate::config::Config::load(&home.join("Library/Application Support/be.vulpo.vixen/config.json"));
+    // Tests are a debug build: the providers are those of the Vixen built from this repository.
+    let config = crate::config::Config::load(&crate::config::data_folder(&home.join("Library/Application Support/be.vulpo.vixen")).join("config.json"));
     let wanted = std::env::var("VIXEN_TEST_PROVIDER").ok().map(|wanted| wanted.to_lowercase());
     let provider = config
         .providers
@@ -2032,8 +2580,21 @@ impl RealAgent {
             Runtime::ClaudeCode => shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).expect("claude is installed"),
             // Never started: the engine talks to the API itself.
             Runtime::Engine => fallback,
+            // Only names tasks, when it's there.
+            Runtime::Codex | Runtime::Gemini => shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback),
         };
-        let options = if runtime == Runtime::Engine { real_api_options(options) } else { options };
+        let options = match runtime {
+            Runtime::Engine => real_api_options(options),
+            Runtime::Codex => {
+                assert!(shell_env::find_executable("codex", &env, &[]).is_some(), "{}", cli::CODEX.missing());
+                AgentOptions { provider: Some(crate::providers::CODEX.into()), ..options }
+            }
+            Runtime::Gemini => {
+                assert!(shell_env::find_executable("gemini", &env, &[]).is_some(), "{}", cli::GEMINI.missing());
+                AgentOptions { provider: Some(crate::providers::GEMINI_CLI.into()), ..options }
+            }
+            Runtime::ClaudeCode => options,
+        };
         let host = Arc::new(RecordingHost::default());
         let manager = AgentManager::new(host.clone(), test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env });
         manager.set_options(options);
@@ -2169,6 +2730,36 @@ async fn carries_on_from_a_restored_checkpoint(runtime: Runtime) {
     let (entries, _) = real.turns(&id, 3).await;
     let reply = last_reply(&entries);
     assert!(reply.contains("a.txt") && !reply.contains("b.txt"), "it looked again rather than remember: {reply}");
+    real.manager.stop_all();
+}
+
+async fn forks_remember_what_was_said_before_them_and_keep_what_is_said_after_to_themselves(runtime: Runtime) {
+    let real = RealAgent::new("fork", runtime, AgentOptions::default());
+    let id = real.manager.create(&real.project.id, "Remember the code word PELICAN. Don't use any tools. Reply only with OK.").unwrap().agent.id;
+    real.turns(&id, 1).await;
+    real.manager.send(&id, "Remember a second code word: WALRUS. Don't use any tools. Reply only with OK.").unwrap();
+    let (entries, _) = real.turns(&id, 2).await;
+    let second = entries.iter().enumerate().filter(|(_, entry)| matches!(entry, Entry::User { .. })).nth(1).unwrap().0;
+    let list = "List every code word I asked you to remember in this conversation, in capitals. Don't use any tools. Reply with just the words.";
+
+    // From before the second message: the first code word only, and one of its own.
+    let early = real.manager.fork(&id, Some(second)).unwrap().agent.id;
+    real.turns(&early, 1).await;
+    real.manager.send(&early, &format!("Remember the code word OSPREY too. {list}")).unwrap();
+    let reply = last_reply(&real.turns(&early, 2).await.0);
+    assert!(reply.contains("PELICAN") && reply.contains("OSPREY") && !reply.contains("WALRUS"), "{reply}");
+
+    // From now: both.
+    let now = real.manager.fork(&id, None).unwrap().agent.id;
+    real.turns(&now, 2).await;
+    real.manager.send(&now, list).unwrap();
+    let reply = last_reply(&real.turns(&now, 3).await.0);
+    assert!(reply.contains("PELICAN") && reply.contains("WALRUS") && !reply.contains("OSPREY"), "{reply}");
+
+    // The source never heard what was said in its forks.
+    real.manager.send(&id, list).unwrap();
+    let reply = last_reply(&real.turns(&id, 3).await.0);
+    assert!(reply.contains("PELICAN") && reply.contains("WALRUS") && !reply.contains("OSPREY"), "{reply}");
     real.manager.stop_all();
 }
 
@@ -2610,6 +3201,25 @@ fn a_claude_model_name_with_its_version_is_told_from_others() {
 /// Claude Code that stops saying it would leave the model button on the alias.
 #[tokio::test]
 #[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_shows_its_thinking_apart_from_its_answer() {
+    let options = AgentOptions { model: Some("sonnet".into()), effort: Some("high".into()), ..AgentOptions::default() };
+    let real = RealAgent::new("thinking", Runtime::ClaudeCode, options);
+    let id = real.manager.create(&real.project.id, "Is 391 a prime number? Think it through carefully, then answer in one short sentence.").unwrap().agent.id;
+    let (entries, _) = real.turns(&id, 1).await;
+    let thought = entries.iter().position(|entry| matches!(entry, Entry::Thinking { .. })).unwrap_or_else(|| panic!("a thought: {entries:#?}"));
+    let answer = entries.iter().rposition(|entry| matches!(entry, Entry::Assistant { .. })).expect("an answer");
+    assert!(thought < answer, "the thought comes before the answer");
+    assert!(entries.iter().all(|entry| !matches!(entry, Entry::Thinking { live: true, .. })), "every thought is finished once the turn is: {entries:#?}");
+    assert!(matches!(&entries[thought], Entry::Thinking { duration_ms, .. } if *duration_ms > 0), "it was timed: {:?}", entries[thought]);
+    let reply = real.manager.last_message(&id).unwrap_or_default();
+    assert!(reply.contains("17") || reply.to_lowercase().contains("not"), "the report is the answer, not the thought: {reply}");
+    let thoughts = real.host.events.lock().unwrap().iter().filter(|(name, payload)| name == "agent-entry" && payload["entry"]["kind"] == "thinking").count();
+    println!("{thoughts} updates of the thinking were sent to the screen");
+    real.manager.stop_all();
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
 async fn real_claude_reports_the_model_it_runs_on() {
     let real = RealAgent::new("model", Runtime::ClaudeCode, AgentOptions::default());
     let id = real.manager.create(&real.project.id, "Say hello in one word.").unwrap().agent.id;
@@ -2626,10 +3236,60 @@ fn claude_code_version(real: &RealAgent) -> String {
     std::process::Command::new(&launch.claude).arg("--version").output().map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string()).unwrap_or_default()
 }
 
+/// Started in plan mode, the agent hands over a plan before it changes anything, and carries
+/// it out in the same turn once approved, in the mode picked.
+async fn plans_first_and_carries_out_the_approved_plan(runtime: Runtime) {
+    let real = RealAgent::new("plan", runtime, AgentOptions::default());
+    let prompt = "Add a function shout(name) to greet.py that returns greet(name) in upper case. Keep the plan to three short lines.";
+    let id = real.manager.create_picked(&real.project.id, prompt, Picks { permission_mode: Some("plan".into()), ..Picks::default() }).unwrap().agent.id;
+
+    // Nothing is answered for it until the plan comes.
+    let mut shown = 0;
+    let (request_id, plan) = 'plan: {
+        for _ in 0..1200 {
+            let entries = real.manager.transcript(&id).unwrap();
+            for entry in entries.iter().skip(shown) {
+                println!("{entry:?}");
+            }
+            shown = entries.len();
+            if let Some(found) = entries.iter().find_map(|entry| match entry {
+                Entry::Permission { request_id, tool_name, input, decision: None, .. } if tool_name == "ExitPlanMode" => {
+                    Some((request_id.clone(), input["plan"].as_str().unwrap_or_default().to_string()))
+                }
+                _ => None,
+            }) {
+                break 'plan found;
+            }
+            assert!(!entries.iter().any(|entry| matches!(entry, Entry::TurnEnded { .. })), "the turn ended without a plan: {entries:#?}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("no plan came in time: {:#?}", real.manager.transcript(&id));
+    };
+    println!("plan: {plan}");
+    assert!(plan.to_lowercase().contains("shout"), "{plan}");
+    let agent = real.manager.agent(&id).unwrap();
+    assert_eq!(agent.status, AgentStatus::NeedsYou);
+    assert!(agent.looking && agent.base_commit.is_empty(), "a plan needs no worktree: {agent:?}");
+    assert!(!std::fs::read_to_string(real.test.repo.join("greet.py")).unwrap().contains("shout"), "nothing changed while it planned");
+    assert!(real.host.notifications.lock().unwrap().iter().any(|(title, _)| title.ends_with("has a plan")));
+
+    real.manager.approve_plan(&id, &request_id, "acceptEdits", None).unwrap();
+    let (entries, agent) = real.turns(&id, 1).await;
+    assert_eq!(agent.status, AgentStatus::Idle, "{entries:#?}");
+    assert_eq!(agent.permission_mode.as_deref(), Some("acceptEdits"));
+    assert!(std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap().contains("def shout"), "it carried out the plan in its worktree");
+    assert!(!std::fs::read_to_string(real.test.repo.join("greet.py")).unwrap().contains("shout"), "the user's checkout stays as it was");
+    assert_eq!(entries.iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count(), 1, "in the same turn");
+    println!("asked the user about: {:?}", real.asked());
+    real.manager.stop_all();
+}
+
 in_claude_code_and_over_the_api! {
+    plans_first_and_carries_out_the_approved_plan => real_claude_plans_first_and_carries_out_the_approved_plan, real_api_plans_first_and_carries_out_the_approved_plan;
     in_allow_all_asks_nothing_but_still_obeys_never_allow => real_claude_in_allow_all_asks_nothing_but_still_obeys_never_allow, real_api_in_allow_all_asks_nothing_but_still_obeys_never_allow;
     names_the_branch_after_the_follow_up_and_learns_its_port_at_once => real_claude_names_the_branch_after_the_follow_up_and_learns_its_port_at_once, real_api_names_the_branch_after_the_follow_up_and_learns_its_port_at_once;
     carries_on_from_a_restored_checkpoint => real_claude_carries_on_from_a_restored_checkpoint, real_api_carries_on_from_a_restored_checkpoint;
+    forks_remember_what_was_said_before_them_and_keep_what_is_said_after_to_themselves => real_claude_forks_remember_what_was_said_before_them_and_keep_what_is_said_after_to_themselves, real_api_forks_remember_what_was_said_before_them_and_keep_what_is_said_after_to_themselves;
     stops_at_its_spending_limit_until_allowed_more => real_claude_stops_at_its_spending_limit_until_allowed_more, real_api_stops_at_its_spending_limit_until_allowed_more;
     starts_a_queued_task_once_the_one_before_is_merged => real_claude_starts_a_queued_task_once_the_one_before_is_merged, real_api_starts_a_queued_task_once_the_one_before_is_merged;
     leads_a_worker_and_merges_its_work => real_claude_leads_a_worker_and_merges_its_work, real_api_leads_a_worker_and_merges_its_work;
@@ -3109,6 +3769,31 @@ async fn a_projects_rules_answer_claude_codes_requests_and_reach_its_own_tools()
 }
 
 #[tokio::test]
+async fn a_never_rule_on_one_of_vixens_tools_refuses_it_on_the_hub_for_claude_code_on_vixens_tools() {
+    let fixture = Fixture::new("rules-vixen-tool");
+    let (hub, port) = with_hub(&fixture, true).await;
+    set_rules(&fixture, &[], &["database_create"]);
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let refused = mcp(port, &hub.token_for(&id), "tools/call", json!({ "name": "database_create", "arguments": { "service": "mysql", "name": "shop" } })).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("never allow this (database_create)"), "{refused}");
+}
+
+#[tokio::test]
+async fn claude_code_on_its_own_tools_isnt_told_to_allow_one_of_vixens_tools_a_rule_denies() {
+    let fixture = Fixture::new("rules-own-tools");
+    with_hub(&fixture, false).await;
+    set_rules(&fixture, &[], &["mail_clear"]);
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let start = last_start(&fixture.log());
+    let allowed: Vec<&str> = start.split(' ').find_map(|arg| arg.strip_prefix("--allowedTools=")).unwrap_or_default().split(',').collect();
+    assert!(allowed.contains(&"mcp__vixen__mail_list") && !allowed.contains(&"mcp__vixen__mail_clear"), "{start}");
+    assert!(start.contains("--disallowedTools=mcp__vixen__mail_clear"), "{start}");
+}
+
+#[tokio::test]
 async fn an_allow_rule_lets_a_call_run_without_asking() {
     let fixture = Fixture::new("rules-allow");
     set_rules(&fixture, &["Bash(touch x)"], &[]);
@@ -3235,7 +3920,12 @@ async fn a_failed_agent_tries_again_with_one_click() {
     let fixture = Fixture::new("try-again");
     let id = fixture.manager.create(&fixture.project.id, "please-crash now").unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Failed).await;
+    let before = fixture.host.events.lock().unwrap().len();
     fixture.manager.continue_agent(&id).unwrap();
+    let told_working = fixture.host.events.lock().unwrap()[before..]
+        .iter()
+        .any(|(event, payload)| event == "agent-changed" && payload["id"] == json!(id) && payload["status"] == json!("working"));
+    assert!(told_working, "the screen hears straight away that it works again, so the error line goes");
     fixture.wait_for(&id, AgentStatus::Idle).await;
     let transcript = fixture.manager.transcript(&id).unwrap();
     assert!(transcript.iter().any(|entry| matches!(entry, Entry::User { text, .. } if text.contains("Try again"))), "{transcript:?}");
@@ -3447,4 +4137,417 @@ async fn a_linear_issue_without_a_key_starts_the_agent_with_the_message_and_says
     fixture.wait_for(&id, AgentStatus::Idle).await;
     let texts = entry_texts(&fixture.manager.transcript(&id).unwrap());
     assert!(texts.contains("add a Linear API key on the Settings page"), "{texts}");
+}
+
+// ---- Plan mode ------------------------------------------------------------------------
+
+/// What the fixture's fake Claude Code was told on its stdin.
+fn told(fixture: &Fixture) -> String {
+    std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap_or_default()
+}
+
+/// The plan agent `id` waits on: its request and the plan.
+fn pending_plan(fixture: &Fixture, id: &str) -> Option<(String, String)> {
+    fixture.manager.transcript(id).unwrap().into_iter().find_map(|entry| match entry {
+        Entry::Permission { request_id, tool_name, input, decision: None, .. } if tool_name == "ExitPlanMode" => {
+            Some((request_id, input["plan"].as_str().unwrap_or_default().to_string()))
+        }
+        _ => None,
+    })
+}
+
+/// How the user answered agent `id`'s plans, in order.
+fn plan_reviews(fixture: &Fixture, id: &str) -> Vec<Option<stream::PlanReview>> {
+    fixture
+        .manager
+        .transcript(id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| if let Entry::Permission { tool_name, review, .. } = entry { (tool_name == "ExitPlanMode").then_some(review) } else { None })
+        .collect()
+}
+
+fn planning() -> Picks {
+    Picks { permission_mode: Some("plan".into()), ..Picks::default() }
+}
+
+#[tokio::test]
+async fn claude_code_plans_first_and_carries_out_the_approved_plan_in_the_mode_picked() {
+    let fixture = Fixture::new("plan-claude");
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-plan the shout function", planning()).unwrap().agent.id;
+
+    let view = fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    assert!(last_start(&fixture.log()).contains("--permission-mode plan"), "{}", fixture.log());
+    assert!(view.agent.looking && view.agent.base_commit.is_empty(), "a plan needs no worktree, even with worktrees made up front: {:?}", view.agent);
+    let (request_id, plan) = pending_plan(&fixture, &id).expect("the plan waits for the user");
+    assert_eq!(plan, "1. Add shout().");
+    fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(title, _)| title.ends_with("has a plan"))).await;
+    assert_eq!(fixture.manager.attention_count(), 1);
+
+    assert!(fixture.manager.approve_plan(&id, &request_id, "plan", None).unwrap_err().contains("can't stay in Plan"));
+    fixture.manager.approve_plan(&id, &request_id, "acceptEdits", None).unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    // The approval carried the plan and the new mode; Vixen answers while it only looks, so
+    // Claude Code keeps asking in its default mode, and Vixen allows edits as Accept edits does.
+    let told = told(&fixture);
+    assert!(told.contains(r#""behavior":"allow","updatedInput":{"plan":"1. Add shout()."}"#) && told.contains(r#""mode":"default""#), "{told}");
+    assert!(told.contains(r#""subtype":"set_permission_mode""#), "{told}");
+    assert_eq!(view.agent.permission_mode.as_deref(), Some("acceptEdits"), "it goes on in the mode picked");
+    assert!(matches!(&plan_reviews(&fixture, &id)[..], [Some(stream::PlanReview::Approved { mode, edited: false })] if mode == "acceptEdits"));
+    // In the same turn it made its change, in the worktree set up only now.
+    assert!(!view.agent.looking && !view.agent.base_commit.is_empty(), "{:?}", view.agent);
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("made.txt")).unwrap().trim(), "made");
+    assert!(fixture.manager.approve_plan(&id, &request_id, "auto", None).unwrap_err().contains("already answered"));
+
+    // Its next message starts it again in its new mode, out of plan mode.
+    fixture.manager.send(&id, "Thanks").unwrap();
+    fixture.wait_until(|| last_start(&fixture.log()).contains("--resume sess-1")).await;
+    assert!(!last_start(&fixture.log()).contains("--permission-mode plan"), "{}", fixture.log());
+}
+
+#[tokio::test]
+async fn claude_code_in_its_own_plan_mode_may_still_write_its_plan_file() {
+    let fixture = Fixture::new("plan-file");
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-note-plan in its file", planning()).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.pending_permissions, 0, "Vixen answered it");
+    assert!(told(&fixture).contains(r#""behavior":"allow""#), "{}", told(&fixture));
+}
+
+#[tokio::test]
+async fn keep_planning_tells_claude_code_what_to_change_and_an_edited_plan_is_the_one_it_follows() {
+    let fixture = Fixture::new("plan-revise");
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-plan the shout function", planning()).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    let (first, _) = pending_plan(&fixture, &id).unwrap();
+
+    assert!(fixture.manager.revise_plan(&id, &first, "  ").is_err(), "it needs to know what to change");
+    fixture.manager.revise_plan(&id, &first, "Give it a docstring.").unwrap();
+    fixture.wait_until(|| pending_plan(&fixture, &id).is_some_and(|(request, _)| request != first)).await;
+    let told_now = told(&fixture);
+    assert!(told_now.contains(r#""behavior":"deny""#) && told_now.contains("Give it a docstring.") && told_now.contains("again with ExitPlanMode"), "{told_now}");
+    assert!(matches!(&plan_reviews(&fixture, &id)[0], Some(stream::PlanReview::Revised { feedback }) if feedback == "Give it a docstring."));
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::NeedsYou, "the revised plan waits for the user");
+
+    let (second, plan) = pending_plan(&fixture, &id).unwrap();
+    assert_eq!(plan, "1. Add shout() with a docstring.");
+    fixture.manager.approve_plan(&id, &second, "auto", Some("1. Add shout() with a docstring.\n2. Test it.".into())).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(told(&fixture).contains(r#""updatedInput":{"plan":"1. Add shout() with a docstring.\n2. Test it."}"#), "{}", told(&fixture));
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    let kept =
+        transcript.iter().rev().find_map(|entry| if let Entry::Permission { input, review: Some(review), .. } = entry { Some((input.clone(), review.clone())) } else { None });
+    assert_eq!(kept, Some((json!({ "plan": "1. Add shout() with a docstring.\n2. Test it." }), stream::PlanReview::Approved { mode: "auto".into(), edited: true })));
+    assert_eq!(fixture.agent(&id).agent.permission_mode, None, "Auto is the Settings page's mode, which it follows again");
+}
+
+#[tokio::test]
+async fn while_planning_changes_are_refused_and_no_worktree_is_set_up() {
+    let fixture = Fixture::new("plan-refuses");
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-change a file", planning()).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let refusals = told(&fixture).lines().filter(|line| line.contains(r#""behavior":"deny""#) && line.contains("You're planning")).count();
+    assert_eq!(refusals, 2, "both tries refused: {}", told(&fixture));
+
+    fixture.manager.send(&id, "please-ask to touch a file").unwrap();
+    fixture.wait_until(|| told(&fixture).contains("only commands that look run")).await;
+    fixture.manager.send(&id, "please-list the files").unwrap();
+    fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count() == 3).await;
+    assert!(told(&fixture).lines().last().unwrap_or_default().contains(r#""behavior":"allow""#), "a command that only looks runs: {}", told(&fixture));
+
+    let view = fixture.agent(&id);
+    assert_eq!(view.pending_permissions, 0, "nothing was put to the user");
+    assert!(view.agent.looking && view.agent.base_commit.is_empty(), "{:?}", view.agent);
+    assert_eq!(branches(&fixture), "", "no branch either");
+    assert!(!fixture.test.repo.join("made.txt").exists() && !view.agent.worktree.join("made.txt").exists());
+}
+
+#[tokio::test]
+async fn claude_code_on_vixens_tools_plans_with_vixens_plan_tool_and_goes_on_in_the_mode_picked() {
+    let fixture = Fixture::new("plan-vixen-tools");
+    let (hub, port) = with_hub(&fixture, true).await;
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-plan-vixen the shout function", planning()).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--permission-mode default"), "Vixen refuses its changes, not Claude Code: {start}");
+    assert!(fixture.log().contains("You are planning"), "the prompt says so");
+
+    let token = hub.token_for(&id);
+    assert!(tool_names(port, &token).await.iter().any(|name| name == "ExitPlanMode"));
+    let written = mcp(port, &token, "tools/call", json!({"name": "Write", "arguments": {"file_path": "notes.md", "content": "hi\n"}})).await;
+    assert_eq!(written["result"]["isError"], true, "{written}");
+    assert!(written["result"]["content"][0]["text"].as_str().unwrap().contains("You're planning"), "{written}");
+
+    let (request_id, _) = pending_plan(&fixture, &id).unwrap();
+    fixture.manager.approve_plan(&id, &request_id, "acceptEdits", None).unwrap();
+    assert_eq!(fixture.manager.vixen_tools(&id).unwrap().permission_mode, "acceptEdits", "Vixen decides by the new mode at once");
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(told(&fixture).contains(r#""mode":"default""#), "Claude Code itself keeps asking Vixen: {}", told(&fixture));
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("made.txt")).unwrap().trim(), "made", "Accept edits let it write");
+
+    let approved = mcp(port, &token, "tools/call", json!({"name": "ExitPlanMode", "arguments": {"plan": "1. Add shout()."}})).await;
+    assert!(approved["result"]["content"][0]["text"].as_str().unwrap().contains("approved your plan"), "{approved}");
+}
+
+#[tokio::test]
+async fn an_engine_agent_plans_without_edits_and_carries_out_the_plan_as_the_user_edited_it() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "Write", json!({ "file_path": "made.txt", "content": "hello\n" }))),
+        (200, tool_reply("Here's the plan.", "ExitPlanMode", json!({ "plan": "1. Write made.txt" }))),
+        (200, tool_reply("", "Write", json!({ "file_path": "made.txt", "content": "hello\n" }))),
+        (200, tool_reply("", "Write", json!({ "file_path": "made.txt", "content": "hello\n" }))),
+        (200, text_reply("Done.")),
+    ])
+    .await;
+    let fixture = Fixture::new("plan-engine");
+    fixture.manager.set_options(api.options());
+    let picks = Picks { choice: Some(on_test("gpt-test")), ..planning() };
+    let id = fixture.manager.create_picked(&fixture.project.id, "Make a file", picks).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+
+    let offered =
+        |index: usize| -> Vec<String> { api.request(index)["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_string()).collect() };
+    let first = offered(0);
+    assert!(first.contains(&"ExitPlanMode".to_string()) && !first.contains(&"Write".to_string()) && !first.contains(&"Edit".to_string()), "{first:?}");
+    assert!(api.request(0)["messages"][0]["content"].as_str().unwrap().contains("You are planning"));
+    assert!(api.request(1).to_string().contains("You're planning, so nothing changes yet"), "the write was refused");
+    let view = fixture.agent(&id);
+    assert!(view.agent.looking && view.agent.base_commit.is_empty(), "{:?}", view.agent);
+
+    let (request_id, plan) = pending_plan(&fixture, &id).unwrap();
+    assert_eq!(plan, "1. Write made.txt");
+    fixture.manager.approve_plan(&id, &request_id, "acceptEdits", Some("1. Write made.txt saying hello".into())).unwrap();
+    fixture.wait_until(|| api.count() >= 5).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert!(api.request(2).to_string().contains("1. Write made.txt saying hello"), "the agent follows the plan as edited");
+    assert!(offered(2).contains(&"Write".to_string()), "edits come back once the plan is approved");
+    assert!(api.request(3).to_string().contains("Vixen has now set up"), "the worktree is set up only now");
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("made.txt")).unwrap(), "hello\n", "Accept edits let it write without asking");
+    assert_eq!(view.agent.permission_mode.as_deref(), Some("acceptEdits"));
+    assert!(matches!(&plan_reviews(&fixture, &id)[..], [Some(stream::PlanReview::Approved { edited: true, .. })]));
+}
+
+#[tokio::test]
+async fn an_engine_agent_kept_planning_hears_what_to_change_and_hands_over_a_new_plan() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "ExitPlanMode", json!({ "plan": "1. Write made.txt" }))),
+        (200, tool_reply("", "ExitPlanMode", json!({ "plan": "1. Write made.txt as a table" }))),
+        (200, text_reply("Done.")),
+    ])
+    .await;
+    let fixture = Fixture::new("plan-engine-revise");
+    fixture.manager.set_options(api.options());
+    let picks = Picks { choice: Some(on_test("gpt-test")), ..planning() };
+    let id = fixture.manager.create_picked(&fixture.project.id, "Make a file", picks).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    let (first, _) = pending_plan(&fixture, &id).unwrap();
+
+    fixture.manager.revise_plan(&id, &first, "Make it a table.").unwrap();
+    fixture.wait_until(|| pending_plan(&fixture, &id).is_some_and(|(request, _)| request != first)).await;
+    assert!(api.request(1).to_string().contains("Make it a table."), "{}", api.request(1));
+
+    // Allowing it as any request is approving it, in the mode it would have run in.
+    let (second, _) = pending_plan(&fixture, &id).unwrap();
+    assert!(fixture.manager.answer_permission(&id, &second, false).is_err(), "sending it back needs a say in what to change");
+    fixture.manager.answer_permission(&id, &second, true).unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.agent.permission_mode, None, "the Settings page's Auto");
+    assert!(api.request(2).to_string().contains("approved your plan"), "{}", api.request(2));
+}
+
+/// Where the user's messages are in an agent's conversation.
+fn user_entries(fixture: &Fixture, id: &str) -> Vec<usize> {
+    fixture.manager.transcript(id).unwrap().iter().enumerate().filter(|(_, entry)| matches!(entry, Entry::User { .. })).map(|(index, _)| index).collect()
+}
+
+#[tokio::test]
+async fn forking_a_task_now_copies_its_files_uncommitted_ones_too_and_continues_its_conversation_as_a_new_one() {
+    let fixture = Fixture::new("fork-now");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "please-write a file").unwrap();
+    let source = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    std::fs::write(source.worktree.join("committed.txt"), "kept\n").unwrap();
+    git::commit_all(&source.worktree, "Commit one").unwrap();
+    std::fs::write(source.worktree.join("readme.md"), "changed, not committed\n").unwrap();
+    std::fs::write(source.worktree.join("notes.txt"), "new, not committed\n").unwrap();
+    let source_entries = fixture.manager.transcript(&id).unwrap();
+
+    let created = fixture.manager.fork(&id, None).unwrap().agent;
+    assert_eq!(created.title, "Look around (fork)");
+    assert_eq!(created.forked_from, Some(ForkedFrom { agent_id: id.clone(), title: "Look around".into(), entry: None }));
+    let fork = fixture.wait_for(&created.id, AgentStatus::Idle).await.agent;
+
+    assert_eq!(fork.branch, "vixen/look-around-fork");
+    assert_eq!(git::run(&fork.worktree, &["rev-parse", "HEAD"]).unwrap(), git::run(&source.worktree, &["rev-parse", "HEAD"]).unwrap(), "on the source's commits");
+    assert_eq!(std::fs::read_to_string(fork.worktree.join("readme.md")).unwrap(), "changed, not committed\n");
+    let status = git::run(&fork.worktree, &["status", "--porcelain"]).unwrap();
+    assert!(status.contains(" M readme.md") && status.contains("?? notes.txt"), "uncommitted, as in the source: {status}");
+    assert!(fork.worktree.join("made.txt").exists() && fork.worktree.join("committed.txt").exists());
+    assert_eq!(fork.base_commit, source.base_commit, "its changes count from where the source's do");
+    assert!(fork.env.port.is_some() && fork.env.port != source.env.port, "an app of its own");
+    assert!(std::fs::read_to_string(fork.worktree.join(".env")).unwrap().contains(&format!("{}", fork.env.port.unwrap())));
+
+    let entries = fixture.manager.transcript(&fork.id).unwrap();
+    assert_eq!(entries[..source_entries.len()], source_entries[..], "the conversation so far");
+    assert!(entry_texts(&entries[source_entries.len()..]).contains("Forked from “Look around”"), "{entries:?}");
+    assert_eq!(fork.checkpoints.len(), source.checkpoints.len(), "its messages can be restored and forked from too");
+
+    fixture.manager.send(&fork.id, "Carry on").unwrap();
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--resume sess-1 --fork-session") && !start.contains("--resume-session-at"), "{start}");
+    assert_eq!(fork.session_id.as_deref(), Some("sess-fork"), "a conversation of its own from then on");
+    // Started again later, it resumes its own conversation.
+    fixture.manager.set_effort(&fork.id, Some("low".into())).unwrap();
+    fixture.manager.send(&fork.id, "And more").unwrap();
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--resume sess-fork") && !start.contains("--fork-session"), "{start}");
+
+    let after = fixture.agent(&id).agent;
+    assert_eq!(fixture.manager.transcript(&id).unwrap(), source_entries, "the source is left as it was");
+    assert_eq!((after.session_id, after.checkpoints), (source.session_id, source.checkpoints));
+    assert_eq!(git::run(&source.worktree, &["status", "--porcelain"]).unwrap(), status, "and so are its files");
+}
+
+#[tokio::test]
+async fn forking_from_a_message_starts_from_the_files_before_it_with_the_conversation_cut_there() {
+    let fixture = Fixture::new("fork-message");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "please-write a file").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "Tidy up").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let users = user_entries(&fixture, &id);
+
+    let fork = fixture.manager.fork(&id, Some(users[1])).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert!(!fork.worktree.join("made.txt").exists(), "the files from before “please-write a file”");
+    assert!(fixture.agent(&id).agent.worktree.join("made.txt").exists(), "the source keeps its own");
+    let entries = fixture.manager.transcript(&fork.id).unwrap();
+    assert_eq!(entries[..users[1]], fixture.manager.transcript(&id).unwrap()[..users[1]]);
+    assert!(!entry_texts(&entries).contains("please-write") || entry_texts(&entries).contains("before your message “please-write a file”"), "{entries:?}");
+    assert_eq!(user_entries(&fixture, &fork.id), vec![0], "the message itself is the user's to send again");
+    assert_eq!(fork.checkpoints.iter().map(|checkpoint| checkpoint.entry).collect::<Vec<_>>(), vec![0]);
+
+    fixture.manager.send(&fork.id, "please-write it differently").unwrap();
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+    let start = last_start(&fixture.log());
+    assert!(start.contains("--resume sess-1 --fork-session --resume-session-at sess-1-reply-1"), "cut after the reply to the first message: {start}");
+}
+
+#[tokio::test]
+async fn a_working_task_can_be_forked_from_one_of_its_messages_but_not_from_now() {
+    let fixture = Fixture::new("fork-busy");
+    let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    let error = fixture.manager.fork(&id, None).unwrap_err();
+    assert!(error.contains("still working") && error.contains("Fork From Here"), "{error}");
+
+    let fork = fixture.manager.fork(&id, Some(0)).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert_eq!(fork.session_id, None, "nothing was said before the first message");
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::NeedsYou, "the source carries on");
+    assert!(fixture.manager.fork(&id, Some(5)).unwrap_err().contains("no snapshot"));
+
+    let reviewer = fixture.manager.review(&fork.id).unwrap().agent.id;
+    assert!(fixture.manager.fork(&reviewer, None).unwrap_err().contains("Fork the task it reviews"));
+}
+
+#[tokio::test]
+async fn a_fork_of_a_worker_is_a_task_of_its_own_that_stays_when_the_lead_is_discarded() {
+    let fixture = Fixture::new("fork-worker");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "please-write a file", false).unwrap().agent.id;
+    fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+
+    let fork = fixture.manager.fork(&worker, None).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert_eq!((fork.parent_id.as_deref(), fork.role, fork.reports), (None, Role::Solo, false), "out of the lead's team");
+    assert!(fixture.manager.children(&lead).iter().all(|child| child.id != fork.id));
+    assert!(fixture.manager.child(&lead, &fork.id).is_err(), "the lead's tools can't reach it");
+
+    fixture.manager.discard(&lead).await.unwrap();
+
+    assert!(fixture.manager.agent(&worker).is_err(), "the worker went with its lead");
+    assert_eq!(fixture.manager.agent(&fork.id).unwrap().status, AgentStatus::Idle, "the fork stays");
+    assert!(fork.worktree.join("made.txt").exists(), "with its files");
+    assert!(git::has_branch(&fixture.test.repo, &fork.branch), "and its branch");
+}
+
+#[tokio::test]
+async fn a_fork_of_a_lead_leads_without_its_sources_workers() {
+    let fixture = Fixture::new("fork-lead");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+
+    let fork = fixture.manager.fork(&lead, None).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+
+    assert_eq!((fork.parent_id.as_deref(), fork.role), (None, Role::Lead));
+    assert!(fixture.manager.children(&fork.id).is_empty(), "the workers stay with the lead they belong to");
+    assert!(fixture.manager.child(&fork.id, &worker).is_err());
+    fixture.manager.discard(&fork.id).await.unwrap();
+    assert_eq!(fixture.manager.agent(&worker).unwrap().parent_id.as_deref(), Some(lead.as_str()), "discarding the fork leaves them be");
+}
+
+#[tokio::test]
+async fn forking_an_engine_task_copies_its_history_up_to_the_message() {
+    let api = MockApi::start(vec![(200, text_reply("One done.")), (200, text_reply("Two done.")), (200, text_reply("Forked and done."))]).await;
+    let fixture = Fixture::new("fork-engine");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "First task", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "Second message").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let history = std::fs::read_to_string(fixture.test.root.join("data/agents").join(format!("{id}.engine.json"))).unwrap();
+
+    let fork = fixture.manager.fork(&id, Some(user_entries(&fixture, &id)[1])).unwrap().agent;
+    assert_eq!(fork.choice, Some(on_test("m")), "on the source's model");
+    assert_eq!(fixture.agent(&fork.id).runtime, Some(Runtime::Engine));
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+    fixture.manager.send(&fork.id, "Another way").unwrap();
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+
+    let sent = api.request(2)["messages"].to_string();
+    assert!(sent.contains("First task") && sent.contains("One done.") && sent.contains("Another way"), "{sent}");
+    assert!(!sent.contains("Second message") && !sent.contains("Two done."), "cut before the second message: {sent}");
+    assert_eq!(std::fs::read_to_string(fixture.test.root.join("data/agents").join(format!("{id}.engine.json"))).unwrap(), history, "the source's history is left as it was");
+}
+
+#[tokio::test]
+async fn a_fork_whose_claude_code_conversation_is_gone_gets_a_summary_of_it_with_its_first_message() {
+    let fixture = Fixture::new("fork-summary");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    std::fs::remove_dir_all(fixture.test.root.join("claude-config")).unwrap();
+
+    let fork = fixture.manager.fork(&id, None).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert!(entry_texts(&fixture.manager.transcript(&fork.id).unwrap()).contains("gets a summary of the conversation"));
+    fixture.manager.send(&fork.id, "Carry on").unwrap();
+    fixture.wait_for(&fork.id, AgentStatus::Idle).await;
+    assert!(!last_start(&fixture.log()).contains("--resume"), "a conversation of its own");
+    let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    let summary = sent.rfind("This task is a fork of the task “Look around”").expect(&sent);
+    assert!(summary < sent.rfind("Carry on").unwrap() && sent[summary..].contains("The user: Look around") && sent[summary..].contains("You: Got it"), "{sent}");
+}
+
+#[test]
+fn an_agent_saved_before_forks_loads_with_no_fork_and_its_checkpoints() {
+    let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":"s","status":"idle","error":null,"cost_usd":0.0,"unseen":false,"checkpoints":[{"entry":0,"commit":"c0"}],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[{"kind":"user","text":"Hi"}]}}"#;
+    let saved: Saved = serde_json::from_str(saved).unwrap();
+    assert_eq!((saved.agent.forked_from, saved.agent.session_fork, saved.agent.last_message), (None, None, None));
+    assert_eq!(saved.agent.checkpoints, vec![Checkpoint { entry: 0, commit: "c0".into(), after: None }]);
 }

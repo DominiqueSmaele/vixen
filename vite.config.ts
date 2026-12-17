@@ -5,6 +5,23 @@ import { defineConfig } from 'vite-plus';
 // Oxlint and Oxfmt. The Rust side has its own tools (rustfmt, clippy, nextest).
 export default defineConfig({
     root: 'ui',
+    plugins: [
+        {
+            // Vixen's window gets its backend from Tauri. In a plain browser, such as an agent's
+            // preview of its worktree, the dev server gives the UI the tests' sample backend instead,
+            // so the page shows something rather than staying blank. Builds never include it.
+            name: 'vixen-preview-backend',
+            apply: 'serve',
+            // Before Vite's own changes to the page, which add a version to main.ts once a file changed.
+            transformIndexHtml: {
+                order: 'pre',
+                handler: (html) =>
+                    html.includes('./e2e/fake-backend.ts')
+                        ? html
+                        : html.replace(/<script type="module" src="\.\/main\.ts[^"]*"><\/script>/, '<script type="module" src="./e2e/fake-backend.ts"></script>$&'),
+            },
+        },
+    ],
     // Tauri shows Rust's errors; Vite shouldn't clear them away.
     clearScreen: false,
     server: {

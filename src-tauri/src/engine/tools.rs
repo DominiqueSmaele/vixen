@@ -253,13 +253,18 @@ pub enum Decision {
 /// Whether a call may run straight away under the permission mode, or needs the user.
 /// Allow all: everything runs. Auto: reading and editing run, commands run unless they look
 /// risky. Accept edits: reading and editing run, commands ask. Ask first: only reading runs.
-/// The project's rules and the sandbox apply before and around this, in every mode.
+/// Plan: reading and commands that only look run, and edits are refused before this is asked
+/// (see `plan::planning_refusal`). The project's rules and the sandbox apply before and
+/// around this, in every mode.
 pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
+    let command = || input["command"].as_str().unwrap_or_default();
     match name {
         _ if mode == ALLOW_ALL => Decision::Allow,
         "Read" | "Glob" | "Grep" | "Task" => Decision::Allow,
-        "WebFetch" | "WebSearch" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if mode != "default" => Decision::Allow,
-        "Bash" if mode == "auto" && !is_risky(input["command"].as_str().unwrap_or_default()) => Decision::Allow,
+        "WebFetch" | "WebSearch" if mode != "default" => Decision::Allow,
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if mode != "default" && mode != super::plan::PLAN => Decision::Allow,
+        "Bash" if mode == "auto" && !is_risky(command()) => Decision::Allow,
+        "Bash" if mode == super::plan::PLAN && only_looks(command()) => Decision::Allow,
         _ => Decision::Ask,
     }
 }
@@ -1260,6 +1265,16 @@ mod tests {
         assert_eq!(decide("default", "Edit", &edit), Decision::Ask);
         assert_eq!(decide("default", "Grep", &edit), Decision::Allow);
         assert_eq!(decide("auto", "Mystery", &edit), Decision::Ask);
+    }
+
+    #[test]
+    fn while_planning_reading_and_looking_run_and_everything_else_asks() {
+        assert_eq!(decide("plan", "Read", &json!({"file_path": "a"})), Decision::Allow);
+        assert_eq!(decide("plan", "WebFetch", &json!({"url": "https://example.com"})), Decision::Allow);
+        assert_eq!(decide("plan", "Bash", &json!({"command": "git log --oneline"})), Decision::Allow);
+        assert_eq!(decide("plan", "Bash", &json!({"command": "php artisan test"})), Decision::Ask);
+        assert_eq!(decide("plan", "Write", &json!({"file_path": "a"})), Decision::Ask, "never allowed on its own while planning");
+        assert_eq!(decide("plan", "ExitPlanMode", &json!({"plan": "1."})), Decision::Ask, "a plan is always the user's to approve");
     }
 
     #[test]

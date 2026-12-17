@@ -5,6 +5,7 @@
 
 import { agentState } from './agents.ts';
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
+import type { CliView } from './rust/CliView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
@@ -19,6 +20,8 @@ import { openSetup } from './setup.ts';
 import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, listen, relativeTime, renderSmtp, setView, showDialog, stackEnvHtml, state, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
+import { checkResult } from './updates-logic.ts';
+import { restartToUpdate, updateState } from './updates.ts';
 
 type SettingsState = {
     view: SettingsView | null;
@@ -32,6 +35,7 @@ type SettingsState = {
     refreshing: string | null;
     saving: Promise<void>;
     entering: { section: boolean; provider: string | null };
+    updateCheck: { checking: boolean; result: string };
 };
 
 /** A choice in a dropdown or segmented control. */
@@ -55,6 +59,8 @@ const settingsState: SettingsState = {
     saving: Promise.resolve(),
     /** Fade in on the next draw only: a section was switched to, or a provider card opened. */
     entering: { section: true, provider: null },
+    /** Check Now: running, and what it found last. */
+    updateCheck: { checking: false, result: '' },
 };
 
 const MAX_MODEL_GROUPS = 150;
@@ -92,6 +98,8 @@ const providerColors: Record<string, string> = {
     claude_code: '#c96442',
     anthropic: '#d97757',
     openai: '#10a37f',
+    codex: '#10a37f',
+    gemini_cli: '#4285f4',
     google: '#4285f4',
     mistral: '#fa520f',
     xai: '#6b6b76',
@@ -169,11 +177,37 @@ function sectionHtml(title: string, rows: string, id = '', intro = ''): string {
 
 // ---- Sections ---------------------------------------------------------------------
 
+/** The running version, with Check Now, or Restart to Update once a newer one has downloaded. */
+function versionRowHtml(view: SettingsView): string {
+    const label = `Vixen ${escapeHtml(view.version)}`;
+    const status = updateState.status;
+    if (status && !status.supported) return rowHtml(label, 'This development build doesn’t update itself.', '');
+    if (status?.ready) {
+        return rowHtml(
+            label,
+            `Vixen ${escapeHtml(status.ready.version)} is ready.`,
+            `<button class="button button-primary" type="button" data-settings-restart ${updateState.restarting ? 'disabled' : ''}>Restart to Update</button>`,
+        );
+    }
+    const { checking, result } = settingsState.updateCheck;
+    return rowHtml(
+        label,
+        escapeHtml(result),
+        `<button class="button" type="button" data-check-updates ${checking ? 'disabled' : ''}>${checking ? 'Checking…' : 'Check Now'}</button>`,
+    );
+}
+
 function generalSectionHtml(view: SettingsView): string {
     return sectionHtml(
         'General',
         rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
             rowHtml('Open at login', 'Start Vixen in the menu bar when you log in.', toggleHtml('open_at_login', view.open_at_login)) +
+            rowHtml(
+                'Check for updates automatically',
+                'Look for a new Vixen every few hours and download it in the background.',
+                toggleHtml('check_for_updates', view.preferences.check_for_updates ?? true),
+            ) +
+            versionRowHtml(view) +
             rowHtml(
                 'Error reports',
                 'Send crashes and errors to Vixen’s makers, without code, prompts or keys.',
@@ -184,7 +218,7 @@ function generalSectionHtml(view: SettingsView): string {
 }
 
 function defaultModelHtml(view: SettingsView): string {
-    const groups = Settings.modelChoices(view.providers, view.provider_kinds);
+    const groups = Settings.modelChoices(view.providers, view.provider_kinds, view.clis);
     const value = Settings.choiceValue({ provider: view.preferences.provider, model: view.preferences.model });
     return choiceMenuHtml({
         toggle: 'dropdown-model',
@@ -293,8 +327,20 @@ function agentsSectionHtml(view: SettingsView): string {
                     'Claude Code',
                     'Found through your login shell.',
                     `<span class="mono settings-path" id="claude-path" title="${escapeHtml(view.claude_path ?? '')}">${escapeHtml(view.claude_path ?? 'Looking…')}</span>`,
-                ),
+                ) +
+                (view.clis ?? []).map(cliRowHtml).join(''),
         )
+    );
+}
+
+/** Another coding CLI agents can run in: where it is, or how to install it. */
+function cliRowHtml(cli: CliView): string {
+    return rowHtml(
+        escapeHtml(cli.name),
+        escapeHtml(cli.help),
+        cli.path
+            ? `<span class="mono settings-path" data-cli-path="${escapeHtml(cli.provider)}" title="${escapeHtml(cli.path)}">${escapeHtml(cli.path)}</span>`
+            : `<span class="status-text off" data-cli-path="${escapeHtml(cli.provider)}"><span class="dot"></span>Not installed</span>`,
     );
 }
 
@@ -555,7 +601,7 @@ function providerCardHtml(provider: Provider, kind: KindInfo): string {
                 ${providerBadgeHtml(kind)}
                 <div class="provider-title">
                     <div class="settings-label">${escapeHtml(provider.name)}</div>
-                    <div class="settings-help">${kind.builtin ? 'Built in · Uses Claude Code’s own sign-in' : `${escapeHtml(kind.name)} · ${agents ? 'Runs agents in Vixen' : 'Models only'}`}</div>
+                    <div class="settings-help">${kind.builtin ? `Built in · Uses ${escapeHtml(kind.name)}’s own sign-in` : `${escapeHtml(kind.name)} · ${agents ? 'Runs agents in Vixen' : 'Models only'}`}</div>
                 </div>
                 <span class="status-text ${status.tone}"><span class="dot"></span>${escapeHtml(status.label)}</span>
                 ${
@@ -585,7 +631,7 @@ function providerBodyHtml(provider: Provider, kind: KindInfo): string {
                </form>`,
           )
         : '';
-    const agentsHelp = kind.builtin ? 'Agents run in Claude Code, signed in as it is.' : 'Agents run on these models in Vixen’s engine. Models need tool calling.';
+    const agentsHelp = kind.builtin ? `Agents run in ${kind.name}, signed in as it is.` : 'Agents run on these models in Vixen’s engine. Models need tool calling.';
 
     return `
         <div class="provider-body ${settingsState.entering.provider === provider.id ? 'entering' : ''}">
@@ -624,7 +670,9 @@ function modelsHeaderHtml(provider: Provider, kind: KindInfo): string {
     const filter = settingsState.modelFilter[provider.id] ?? 'all';
     const refreshing = settingsState.refreshing === provider.id;
     const source = kind.builtin
-        ? 'Claude Code’s model aliases, which always point at the latest models. Add a full model id to pin a version.'
+        ? kind.id === 'claude_code'
+            ? 'Claude Code’s model aliases, which always point at the latest models. Add a full model id to pin a version.'
+            : `${escapeHtml(kind.name)}’s common models. Add any other model id it knows.`
         : provider.refreshed_at
           ? `Listed by the provider. Last refreshed: ${escapeHtml(relativeTime(provider.refreshed_at))}.`
           : Settings.needsKey(kind)
@@ -792,7 +840,7 @@ function showSection(id: string): void {
 function announceProviders() {
     window.dispatchEvent(
         new CustomEvent('vixen:providers-changed', {
-            detail: { providers: loaded().providers, kinds: loaded().provider_kinds, preferences: loaded().preferences },
+            detail: { providers: loaded().providers, kinds: loaded().provider_kinds, preferences: loaded().preferences, clis: loaded().clis ?? [] },
         }),
     );
 }
@@ -991,6 +1039,14 @@ function bindSettingsEvents() {
             void openSetup();
             return;
         }
+        if (button?.hasAttribute('data-check-updates')) {
+            void checkForUpdates();
+            return;
+        }
+        if (button?.hasAttribute('data-settings-restart')) {
+            void restartToUpdate();
+            return;
+        }
         if (!button) {
             // A click on a provider card's header, away from its switch, opens or closes it.
             const head = closest(event, '[data-provider-open]');
@@ -1159,19 +1215,41 @@ function bindSettingsEvents() {
     );
 }
 
-/** Claude Code is found in the background at launch; fill its path in once it's known. */
+/**
+ * The coding CLIs are found in the background at launch; fill their paths in once they're
+ * known, and tell the model picker which ones it can offer.
+ */
 async function waitForClaudePath(attempt = 0): Promise<void> {
     if (loaded().claude_path || attempt > 20) return;
     await new Promise((resolve) => setTimeout(resolve, 1000));
-    const { claude_path } = await invoke<SettingsView>('get_settings');
+    const { claude_path, clis } = await invoke<SettingsView>('get_settings');
     if (!claude_path) return waitForClaudePath(attempt + 1);
     loaded().claude_path = claude_path;
+    loaded().clis = clis;
     const path = $('#claude-path');
     if (path) path.textContent = claude_path;
+    const typing = document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea');
+    if (clis.length && !typing) renderSettings();
+    announceProviders();
+}
+
+/** Check Now: look for a newer Vixen at once. A failure shows its own toast. */
+async function checkForUpdates(): Promise<void> {
+    settingsState.updateCheck = { checking: true, result: '' };
+    renderSettings();
+    try {
+        settingsState.updateCheck = { checking: false, result: checkResult(await call<string | null>('check_for_updates')) };
+    } catch {
+        settingsState.updateCheck = { checking: false, result: '' };
+    }
+    renderSettings();
 }
 
 async function initSettings(): Promise<void> {
     bindSettingsEvents();
+    window.addEventListener('vixen:update-changed', () => {
+        if (settingsState.section === 'general') renderSettings();
+    });
     await listen<BrowserStatus>('browser-changed', ({ payload }) => showBrowserStatus(payload));
     settingsState.view = await invoke<SettingsView>('get_settings');
     renderSettings();

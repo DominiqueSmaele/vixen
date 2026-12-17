@@ -29,6 +29,7 @@ chat_path: string,
  */
 needs_base_url: boolean, 
 /**
- * Always there, always first, and can't be removed: Claude Code itself.
+ * Always there, always first, and can't be removed: a coding CLI that runs agents with
+ * its own sign-in, such as Claude Code itself.
  */
 builtin: boolean, seeds: Array<Seed>, };

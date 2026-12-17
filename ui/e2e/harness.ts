@@ -25,19 +25,14 @@ function chromePath(): string {
     throw new Error('No Chrome for the UI tests yet. Run npm run test:browser once: it downloads it.');
 }
 
-/** Serve the UI with the fake backend loaded first. */
+/** Serve the UI with the fake backend loaded first, as the dev server does in any browser. */
 export async function startUi(): Promise<ViteDevServer> {
     const server = await createServer({
         configFile: join(root, 'vite.config.ts'),
         root: join(root, 'ui'),
         logLevel: 'error',
+        // vite.config.ts loads the fake backend before main.ts on the dev server.
         server: { port: 0, strictPort: false, hmr: false },
-        plugins: [
-            {
-                name: 'vixen-fake-backend',
-                transformIndexHtml: (html) => html.replace('<script type="module" src="./main.ts"></script>', '<script type="module" src="./e2e/fake-backend.ts"></script>$&'),
-            },
-        ],
     });
     await server.listen();
     return server;
@@ -99,8 +94,8 @@ export class Chrome {
     }
 
     /** A new tab of `width` by `height` in macOS's dark or light appearance, with what the page
-     *  sees of the backend set by `scenario`. */
-    async open(url: string, scenario: Scenario = {}, { width = 1240, height = 800, scheme = 'dark' }: Viewport = {}): Promise<Page> {
+     *  sees of the backend set by `scenario`; null opens it as a person would, without one. */
+    async open(url: string, scenario: Scenario | null = {}, { width = 1240, height = 800, scheme = 'dark' }: Viewport = {}): Promise<Page> {
         const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' })) as { targetId: string };
         const { sessionId } = (await this.send('Target.attachToTarget', { targetId, flatten: true })) as { sessionId: string };
         const page = new Page(this, sessionId);
@@ -154,13 +149,14 @@ export class Page {
         return this.chrome.send(method, params, this.session);
     }
 
-    async start(url: string, scenario: Scenario, width: number, height: number, scheme: 'dark' | 'light'): Promise<void> {
+    async start(url: string, scenario: Scenario | null, width: number, height: number, scheme: 'dark' | 'light'): Promise<void> {
         await this.send('Runtime.enable');
         await this.send('Log.enable');
         await this.send('Page.enable');
         await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
         await this.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] });
-        await this.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.vixenScenario = ${JSON.stringify(scenario)}; localStorage.clear();` });
+        const given = scenario ? `window.vixenScenario = ${JSON.stringify(scenario)};` : '';
+        await this.send('Page.addScriptToEvaluateOnNewDocument', { source: `${given} localStorage.clear();` });
         await this.send('Page.navigate', { url });
         await this.waitFor('document.querySelector("#agent-main")?.children.length > 0 && window.vixenFake.callsOf("list_agents").length > 0', 'the UI to start');
     }
