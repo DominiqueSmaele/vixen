@@ -98,12 +98,13 @@ export class Chrome {
         this.listeners.push(listener);
     }
 
-    /** A new tab of `width` by `height`, with what the page sees of the backend set by `scenario`. */
-    async open(url: string, scenario: Scenario = {}, { width = 1240, height = 800 } = {}): Promise<Page> {
+    /** A new tab of `width` by `height` in macOS's dark or light appearance, with what the page
+     *  sees of the backend set by `scenario`. */
+    async open(url: string, scenario: Scenario = {}, { width = 1240, height = 800, scheme = 'dark' }: Viewport = {}): Promise<Page> {
         const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' })) as { targetId: string };
         const { sessionId } = (await this.send('Target.attachToTarget', { targetId, flatten: true })) as { sessionId: string };
         const page = new Page(this, sessionId);
-        await page.start(url, scenario, width, height);
+        await page.start(url, scenario, width, height, scheme);
         return page;
     }
 
@@ -119,6 +120,10 @@ export class Chrome {
 }
 
 type Box = { x: number; y: number; width: number; height: number };
+
+/** The window a test opens the app in. The app follows macOS's appearance, which Vixen's
+ *  Appearance setting sets for its window. */
+export type Viewport = { width?: number; height?: number; scheme?: 'dark' | 'light' };
 
 export class Page {
     /** Uncaught exceptions and console errors: a test fails if there are any. */
@@ -149,12 +154,12 @@ export class Page {
         return this.chrome.send(method, params, this.session);
     }
 
-    async start(url: string, scenario: Scenario, width: number, height: number): Promise<void> {
+    async start(url: string, scenario: Scenario, width: number, height: number, scheme: 'dark' | 'light'): Promise<void> {
         await this.send('Runtime.enable');
         await this.send('Log.enable');
         await this.send('Page.enable');
         await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
-        await this.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+        await this.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] });
         await this.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.vixenScenario = ${JSON.stringify(scenario)}; localStorage.clear();` });
         await this.send('Page.navigate', { url });
         await this.waitFor('document.querySelector("#agent-main")?.children.length > 0 && window.vixenFake.callsOf("list_agents").length > 0', 'the UI to start');
@@ -227,14 +232,51 @@ export class Page {
     }
 
     /** Labels of controls in `within` whose text doesn't fit and is cut off. Long content,
-     *  such as titles and branch names, may be shortened; a button's own label may not. */
+     *  such as titles, project and branch names, may be shortened; a button's own label may not. */
     async clipped(within = 'body'): Promise<string[]> {
         return this.eval<string[]>(`(() => {
-            const labels = document.querySelectorAll(${JSON.stringify(within)} + ' :is(button, .dropdown-button-label, .panel-row > span:not(.panel-value, .panel-branch), .segmented > *, .pane-title, h1, h2, label)');
+            const labels = document.querySelectorAll(${JSON.stringify(within)} + ' :is(button, .dropdown-button-label, .panel-row > span:not(.panel-value, .panel-branch, .panel-name), .segmented > *, .pane-title, h1, h2, label)');
             return [...labels]
                 .filter((label) => label.offsetParent !== null && label.children.length === 0 || label.matches('.dropdown-button-label'))
                 .filter((label) => label.offsetParent !== null && label.scrollWidth > label.clientWidth + 1)
                 .map((label) => label.innerText.trim() || label.getAttribute('title') || label.className);
+        })()`);
+    }
+
+    /** Visible text in `within` that is hard to read on what is behind it: a contrast below
+     *  3 to 1, the least WCAG allows even for large text. Placeholders and disabled controls,
+     *  which are meant to be faint, are left out. */
+    async hardToRead(within = 'body'): Promise<string[]> {
+        return this.eval<string[]>(`(() => {
+            const rgba = (value) => (value.match(/[\\d.]+/g) ?? []).map(Number);
+            const luminance = ([r, g, b]) => {
+                const linear = (channel) => { const c = channel / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+                return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+            };
+            const over = ([r, g, b, a = 1], [br, bg, bb]) => [r * a + br * (1 - a), g * a + bg * (1 - a), b * a + bb * (1 - a)];
+            // The colour behind an element: its own and its ancestors' backgrounds, laid on white.
+            const behind = (element) => {
+                const layers = [];
+                for (let node = element; node; node = node.parentElement) {
+                    const colour = rgba(getComputedStyle(node).backgroundColor);
+                    if (colour.length >= 3 && (colour[3] ?? 1) > 0) layers.push(colour);
+                    if ((colour[3] ?? 0) === 1 || (colour.length === 3)) break;
+                }
+                return layers.reverse().reduce((base, layer) => over(layer, base), [255, 255, 255]);
+            };
+            const found = [];
+            for (const element of document.querySelectorAll(${JSON.stringify(within)} + ' *')) {
+                const own = [...element.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent.trim()).join(' ').trim();
+                if (!own || element.offsetParent === null || element.closest('[disabled], .xterm, svg')) continue;
+                const style = getComputedStyle(element);
+                if (style.visibility === 'hidden' || Number(style.opacity) < 0.3) continue;
+                const background = behind(element);
+                const text = over(rgba(style.color), background);
+                const [light, dark] = [luminance(text), luminance(background)].sort((a, b) => b - a);
+                const ratio = (light + 0.05) / (dark + 0.05);
+                if (ratio < 3) found.push(own.slice(0, 40) + ' (' + ratio.toFixed(2) + ')');
+            }
+            return found;
         })()`);
     }
 

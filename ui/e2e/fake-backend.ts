@@ -234,6 +234,7 @@ function typeInShell(id: string, data: string): void {
 
 /** Commands that change something and send nothing back. */
 const quiet = new Set([
+    'answer_permission',
     'mark_agent_seen',
     'resize_terminal',
     'close_terminal',

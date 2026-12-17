@@ -12,15 +12,16 @@
     --border-strong: rgba(15, 15, 30, 0.14);
     --text: #1c1c22;
     --muted: #6b6b76;
-    --faint: #a3a3ad;
+    /* Faint, yet at least 3:1 on every surface, so it can still be read. */
+    --faint: #878791;
 
     --accent: #5b47e0;
     --accent-hover: #4c39cf;
     --accent-soft: rgba(91, 71, 224, 0.1);
     --accent-text: #4a37c9;
 
-    --green: #16a34a;
-    --green-soft: rgba(22, 163, 74, 0.12);
+    --green: #15913f;
+    --green-soft: rgba(21, 145, 63, 0.12);
     --amber: #d97706;
     --amber-soft: rgba(217, 119, 6, 0.12);
     --red: #dc2626;
@@ -44,7 +45,7 @@
         --border-strong: rgba(255, 255, 255, 0.13);
         --text: #f3f3f6;
         --muted: #a0a0ab;
-        --faint: #6a6a74;
+        --faint: #76767f;
 
         --accent: #7c6cff;
         --accent-hover: #8e80ff;
@@ -495,7 +496,7 @@ h1 {
 .mail-item.selected .mail-item-meta,
 .mail-item.selected .mail-item-preview,
 .mail-item.selected .mail-item-to {
-    color: rgba(255, 255, 255, 0.78);
+    color: rgba(255, 255, 255, 0.9);
 }
 
 .mail-item.new {
@@ -1725,6 +1726,17 @@ h1 {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* The project button: a long name is cut short, so the branch the agent starts from stays in view. */
+.project-label-name {
+    display: inline-block;
+    /* Room for a short branch, such as main or develop; a longer one is cut short at its end. */
+    max-width: calc(100% - 7em);
+    min-width: 4ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
 }
 
 .dropdown-add .dropdown-button {

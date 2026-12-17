@@ -466,7 +466,7 @@ function sidePanelHtml(agent: AgentView): string {
     const looking = Agents.worktreeState(agent) === 'looking';
     return `
         <div class="panel-section">
-            <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="Show ${escapeHtml(agent.worktree)} in Finder">${agentIcons.folder}<span>${escapeHtml(project?.name ?? '')}</span></button>
+            <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="Show ${escapeHtml(agent.worktree)} in Finder">${agentIcons.folder}<span class="panel-name">${escapeHtml(project?.name ?? '')}</span></button>
             ${menuRowHtml('open-in', agentIcons.editor, 'Open in…', !ready)}
             <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
             <button class="panel-row" data-action="run-again" title="Start a new agent with this task's first message and choices, to change before it starts">${agentIcons.repeat}<span>Run again</span></button>
@@ -901,11 +901,17 @@ const pickerChevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>'
 function projectPickerHtml(project: Project | null): string {
     const open = agentState.openMenu === 'project';
     const { value } = baseBranches(project);
-    const label = project ? [project.name, value].filter(Boolean).join(' · ') : 'Choose a project';
+    // A long project name is cut short, so the branch the agent starts from stays in view.
+    const label = project
+        ? `<span class="project-label-name">${escapeHtml(project.name)}</span>${value ? `<span class="project-label-branch"> · ${escapeHtml(value)}</span>` : ''}`
+        : 'Choose a project';
+    const title = project
+        ? `${[project.name, value].filter(Boolean).join(' · ')}: the project, and the branch the agent starts from`
+        : 'The project, and the branch the agent starts from';
     return `
         <div class="dropdown model-picker project-picker ${open ? 'open' : ''}">
-            <button type="button" class="dropdown-button" data-agent-project-menu="1" aria-haspopup="listbox" aria-expanded="${open}" title="The project, and the branch the agent starts from">
-                ${project ? badgeHtml(project.name) : ''}<span class="dropdown-button-label">${escapeHtml(label)}</span>${pickerChevron}
+            <button type="button" class="dropdown-button" data-agent-project-menu="1" aria-haspopup="listbox" aria-expanded="${open}" title="${escapeHtml(title)}">
+                ${project ? badgeHtml(project.name) : ''}<span class="dropdown-button-label">${label}</span>${pickerChevron}
             </button>
             ${
                 open

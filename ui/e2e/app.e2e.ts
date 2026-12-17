@@ -5,8 +5,9 @@
 import type { ViteDevServer } from 'vite-plus';
 import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import type { Scenario } from './fake-backend.ts';
+import type { Entry } from '../rust/Entry.ts';
 import { agent, kind, model, project, provider } from '../tests/fixtures.ts';
-import { Chrome, type Page, startUi } from './harness.ts';
+import { Chrome, type Page, startUi, type Viewport } from './harness.ts';
 
 let server: ViteDevServer;
 let chrome: Chrome;
@@ -31,12 +32,12 @@ afterEach(async (context) => {
     expect(problems, `see ${shot}`).toEqual([]);
 });
 
-async function open(scenario: Scenario = {}, size?: { width: number; height: number }): Promise<Page> {
-    page = await chrome.open(server.resolvedUrls?.local[0] ?? '', scenario, size);
+async function open(scenario: Scenario = {}, viewport?: Viewport): Promise<Page> {
+    page = await chrome.open(server.resolvedUrls?.local[0] ?? '', scenario, viewport);
     return page;
 }
 
-/** Open the sidebar's Settled group and the task `id`. */
+/** Open the task `id`, opening the sidebar's Settled group first if it's there. */
 async function openTask(page: Page, id: string): Promise<void> {
     if (!(await page.visible(`.task-card[data-agent="${id}"]`))) await page.click('[data-toggle-group="settled"]');
     await page.click(`.task-card[data-agent="${id}"]`);
@@ -373,4 +374,150 @@ test('a caught mail opens with its message and its links', async () => {
     await page.waitFor(`window.vixenFake.callsOf('get_mail').length > 0`);
     await page.waitFor(`document.querySelector('#view-mail')?.innerText.includes('Confirm your email address')`);
     expect(await page.clipped('#view-mail')).toEqual([]);
+});
+
+for (const scheme of ['light', 'dark'] as const) {
+    test(`in ${scheme} mode the text of every view can be read`, async () => {
+        const page = await open({}, { scheme });
+        const surface = await page.eval<string>(`getComputedStyle(document.documentElement).getPropertyValue('--surface').trim()`);
+        expect(surface, 'the app follows the appearance').toBe(scheme === 'light' ? '#ffffff' : '#141417');
+        expect(await page.hardToRead(), 'new task').toEqual([]);
+        await openTask(page, 'ready');
+        await page.waitFor(`document.querySelector('.side-panel .panel-row')`);
+        expect(await page.hardToRead(), 'open task').toEqual([]);
+        for (const view of ['mail', 'services', 'settings']) {
+            await page.click(`.nav-item[data-view="${view}"]`);
+            await page.waitFor(`document.querySelector('#view-${view}.active')`, `the ${view} view`);
+            expect(await page.hardToRead(`#view-${view}`), view).toEqual([]);
+        }
+        await page.click('.nav-item[data-view="mail"]');
+        await page.click('.mail-item[data-id="m1"]');
+        await page.waitFor(`document.querySelector('#view-mail')?.innerText.includes('Confirm your email address')`);
+        expect(await page.hardToRead('#view-mail'), 'an open mail').toEqual([]);
+    });
+}
+
+const longProject = project({
+    id: 'long',
+    name: 'customer-loyalty-programme-and-gift-card-backend-service',
+    path: '/Users/me/code/customer-loyalty-programme-and-gift-card-backend-service',
+});
+const longTask = agent({
+    id: 'long-task',
+    project_id: 'long',
+    title: 'Make the checkout page remember the shipping address the customer typed last time, even after they sign out and back in again',
+    branch: 'vixen/make-the-checkout-page-remember-the-shipping-address-the-customer-typed-last-time-even-after-they-sign-out',
+    base_branch: 'release/2027-spring-loyalty-programme-and-gift-cards',
+    worktree: '/Users/me/.vixen/worktrees/customer-loyalty-programme-and-gift-card-backend-service/make-the-checkout-page-remember-the-shipping-address',
+    base_commit: 'abc123',
+    env: {
+        port: 8101,
+        database: { connection: 'mysql', port: 3306, name: 'customer_loyalty_programme_make_the_checkout_page_remember' },
+        redis_db: null,
+        mail_user: 'agent-make-the-checkout-page-remember-the-shipping-address',
+        changed: [],
+    },
+    changed_files: ['app/Http/Controllers/Checkout/RememberShippingAddressController.php'],
+});
+
+test('very long project and branch names are shortened without pushing anything out of the window', async () => {
+    const page = await open({ projects: [longProject], agents: [longTask], transcripts: { 'long-task': [{ kind: 'user', text: longTask.title }] } }, { width: 1000, height: 700 });
+    await page.click('[data-agent-project-menu]');
+    await page.click('[data-choose-project="long"]');
+    await page.waitFor(`document.querySelector('#project-slot')?.innerText.includes('customer-loyalty')`, 'the long project to be chosen');
+    expect(await page.clipped('#agent-main'), 'new task').toEqual([]);
+    const [branch, label] = await Promise.all([page.box('#project-slot .project-label-branch'), page.box('#project-slot .dropdown-button-label')]);
+    expect(branch.x + branch.width, 'the branch it starts from stays in view, whole').toBeLessThanOrEqual(label.x + label.width + 1);
+    expect(await page.eval<string>(`document.querySelector('[data-agent-project-menu]').title`)).toContain('customer-loyalty-programme-and-gift-card-backend-service · main');
+    const [send, composer] = await Promise.all([page.box('#new-agent-composer .send-button'), page.box('#new-agent-composer')]);
+    expect(send.x + send.width, 'send stays inside the composer').toBeLessThanOrEqual(composer.x + composer.width);
+    expect(await page.overflowsSideways()).toBe(false);
+
+    await openTask(page, 'long-task');
+    await page.waitFor(`document.querySelector('.side-panel .panel-row')`);
+    expect(await page.clipped('#agent-main'), 'open task').toEqual([]);
+    expect(await page.clipped('#task-pane'), 'sidebar').toEqual([]);
+    expect(await page.overflowsSideways()).toBe(false);
+    for (const selector of ['.side-panel', '#agent-composer', `.task-card[data-agent="long-task"]`]) {
+        const box = await page.box(selector);
+        expect(box.x + box.width, `${selector} stays in the window`).toBeLessThanOrEqual(1000);
+    }
+    const cardHeight = (await page.box(`.task-card[data-agent="long-task"]`)).height;
+    expect(cardHeight, 'the task card keeps to its usual few lines').toBeLessThan(110);
+});
+
+test('a task waiting on a permission question says so and takes the answer', async () => {
+    const asking = agent({
+        id: 'asking',
+        project_id: 'shop',
+        title: 'Take card payments with Stripe',
+        branch: 'vixen/take-card-payments-with-stripe',
+        base_commit: 'abc123',
+        status: 'needs_you',
+        pending_permissions: 1,
+        permission_mode: 'default',
+    });
+    const question: Entry = { kind: 'permission', request_id: 'r1', tool_name: 'Bash', summary: 'npm install stripe', input: { command: 'npm install stripe' }, decision: null };
+    const page = await open({ agents: [asking], transcripts: { asking: [{ kind: 'user', text: 'Take card payments with Stripe.' }, question] } }, { width: 1000, height: 700 });
+
+    expect(await page.text(`.task-card[data-agent="asking"]`)).toContain('Needs you');
+    await openTask(page, 'asking');
+    await page.waitFor(`document.querySelector('[data-permission="r1"][data-allow="true"]')`, 'the question');
+    expect(await page.text('#agent-main')).toContain('Allow Bash?');
+    expect(await page.text('#agent-main')).toContain('npm install stripe');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    expect(await page.visible('#agent-composer .mode-chip'), 'the mode that made it ask shows').toBe(true);
+
+    await page.click('[data-permission="r1"][data-allow="true"]');
+    await page.waitFor(`window.vixenFake.callsOf('answer_permission').length === 1`, 'the answer to be sent');
+    expect((await page.calls('answer_permission'))[0]).toEqual({ id: 'asking', requestId: 'r1', allow: true });
+
+    await page.emit('agent-entry', { agent_id: 'asking', index: 1, entry: { ...question, decision: true } });
+    await page.emit('agent-changed', { ...asking, status: 'working', pending_permissions: 0 });
+    await page.waitFor(`!document.querySelector('[data-permission="r1"]')`, 'the buttons to go');
+    expect(await page.text('.block.permission')).toContain('Allowed');
+    await page.waitFor(`document.querySelector('.task-card[data-agent="asking"]')?.innerText.includes('Working')`, 'the card to say it works again');
+});
+
+test('a lead and each of its workers show their own mode on the bar', async () => {
+    const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', branch: 'vixen/build-the-loyalty-programme', base_commit: 'abc123' });
+    const worker = (id: string, title: string, permission_mode: string | null) =>
+        agent({
+            id,
+            role: 'worker',
+            parent_id: 'lead',
+            project_id: 'shop',
+            title,
+            branch: `vixen/${id}`,
+            base_branch: lead.branch,
+            base_commit: 'abc123',
+            status: 'working',
+            permission_mode,
+        });
+    const page = await open(
+        { agents: [lead, worker('points', 'Award points for each order', null), worker('cards', 'Sell gift cards', 'acceptEdits')] },
+        { width: 1000, height: 700 },
+    );
+    await openTask(page, 'lead');
+    expect(await page.eval<number>(`document.querySelectorAll('.task-children .task-child').length`), 'its workers sit under it').toBe(2);
+    expect(await page.visible('#agent-composer .mode-chip'), 'the default mode needs no chip').toBe(false);
+
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.click('[data-agent-permission="default"]');
+    await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the lead’s chip');
+    expect((await page.calls('set_agent_permission_mode'))[0]).toMatchObject({ id: 'lead', permissionMode: 'default' });
+    expect(await page.clipped('#agent-composer')).toEqual([]);
+    const tops = await page.eval<number[]>(
+        `[...document.querySelectorAll('#agent-composer .composer-bar :is(.mode-chip, .dropdown-button, .send-button)')].map((control) => control.getBoundingClientRect().top)`,
+    );
+    expect(Math.max(...tops) - Math.min(...tops), 'the chip sits on the bar’s one row').toBeLessThan(12);
+
+    await page.click('.task-child[data-agent="cards"]');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Sell gift cards')`, 'the worker to open');
+    await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Accept edits')`, 'the worker’s own mode');
+    await page.click('.task-child[data-agent="points"]');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Award points')`, 'the other worker to open');
+    expect(await page.visible('#agent-composer .mode-chip'), 'a worker on the default mode has no chip').toBe(false);
+    await page.click('.task-card[data-agent="lead"]');
+    await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the lead keeps its mode');
 });
