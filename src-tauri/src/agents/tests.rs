@@ -2322,6 +2322,55 @@ async fn on_vixens_tools_edits_runs_commands_and_stays_in_its_sandbox(runtime: R
     real.manager.stop_all();
 }
 
+/// Whether `model` reads as `claude-<family>-<major>[-<minor>][-<date>]`, such as
+/// `claude-haiku-5-5`, which the model button shows as "Haiku 5.5" (see `shortModelName`
+/// in ui/settings-logic.ts).
+fn names_a_claude_version(model: &str) -> bool {
+    let digits = |part: &str, most: usize| !part.is_empty() && part.len() <= most && part.chars().all(|c| c.is_ascii_digit());
+    let parts: Vec<&str> = model.split('-').collect();
+    let rest = parts.get(3..).unwrap_or_default();
+    parts.len() >= 3
+        && parts[0] == "claude"
+        && parts[1].chars().all(|c| c.is_ascii_lowercase())
+        && digits(parts[2], 3)
+        && match rest {
+            [] => true,
+            [one] => digits(one, 2) || (one.len() == 8 && digits(one, 8)),
+            [minor, date] => digits(minor, 2) && date.len() == 8 && digits(date, 8),
+            _ => false,
+        }
+}
+
+#[test]
+fn a_claude_model_name_with_its_version_is_told_from_others() {
+    for named in ["claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5-5-20261101", "claude-fable-5-2"] {
+        assert!(names_a_claude_version(named), "{named}");
+    }
+    for other in ["haiku", "claude-3-5-sonnet", "gpt-5-mini", "claude-opus-latest", "claude-haiku-5-5-x"] {
+        assert!(!names_a_claude_version(other), "{other}");
+    }
+}
+
+/// Vixen shows the version an agent runs on from what Claude Code says when it starts, so a
+/// Claude Code that stops saying it would leave the model button on the alias.
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a cent: npm run test:claude"]
+async fn real_claude_reports_the_model_it_runs_on() {
+    let real = RealAgent::new("model", Runtime::ClaudeCode, AgentOptions::default());
+    let id = real.manager.create(&real.project.id, "Say hello in one word.").unwrap().agent.id;
+    let (_, agent) = real.turns(&id, 1).await;
+    let model = agent.model.expect("Claude Code said which model it runs on");
+    println!("Claude Code {} runs on {model}", claude_code_version(&real));
+    assert!(names_a_claude_version(&model) && model.contains("haiku"), "Haiku, by a name the model button can show: {model}");
+    real.manager.stop_all();
+}
+
+/// What `claude --version` says.
+fn claude_code_version(real: &RealAgent) -> String {
+    let launch = real.manager.launch.wait();
+    std::process::Command::new(&launch.claude).arg("--version").output().map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string()).unwrap_or_default()
+}
+
 in_claude_code_and_over_the_api! {
     in_allow_all_asks_nothing_but_still_obeys_never_allow => real_claude_in_allow_all_asks_nothing_but_still_obeys_never_allow, real_api_in_allow_all_asks_nothing_but_still_obeys_never_allow;
     names_the_branch_after_the_follow_up_and_learns_its_port_at_once => real_claude_names_the_branch_after_the_follow_up_and_learns_its_port_at_once, real_api_names_the_branch_after_the_follow_up_and_learns_its_port_at_once;

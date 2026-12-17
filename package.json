@@ -15,7 +15,8 @@
         "test:terminal": "cd src-tauri && cargo nextest run --run-ignored only --no-capture real_terminal",
         "test:ui": "VIXEN_UI_TESTS=1 vp test run",
         "test:services": "cd src-tauri && cargo nextest run --run-ignored only real_services --test-threads 1",
-        "test:app": "sh scripts/app-smoke.sh"
+        "test:app": "sh scripts/app-smoke.sh",
+        "watch:claude": "sh scripts/claude-watch.sh"
     },
     "dependencies": {
         "@xterm/addon-fit": "0.11.0",
