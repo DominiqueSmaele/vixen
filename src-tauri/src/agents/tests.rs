@@ -1306,6 +1306,23 @@ async fn waits_for_permission_and_continues_after_allowing() {
     assert!(fixture.manager.answer_permission(&id, "req-1", true).is_err(), "can't answer twice");
 }
 
+#[tokio::test]
+async fn an_old_run_ending_after_a_newer_one_started_leaves_the_newer_one_alone() {
+    let fixture = Fixture::new("stale-exit");
+    let id = fixture.manager.create(&fixture.project.id, "please-ask before touching").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+
+    // An exit from a run that is no longer the agent's, as when a run started before a change of
+    // mode is stopped and started again.
+    fixture.manager.on_exit(&id, u64::MAX, false, vec!["killed".into()]);
+
+    let view = fixture.agent(&id);
+    assert_eq!(view.agent.status, AgentStatus::NeedsYou, "{:?}", view.agent.error);
+    assert_eq!(view.pending_permissions, 1, "its question still waits for the user");
+    fixture.manager.answer_permission(&id, "req-1", true).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+}
+
 #[test]
 fn only_paths_within_the_folders_count_as_inside() {
     let project = Path::new("/work/shop");

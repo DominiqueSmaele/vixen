@@ -2252,12 +2252,20 @@ impl AgentManager {
     }
 
     fn on_exit(&self, id: &str, token: u64, success: bool, stderr: Vec<String>) {
-        {
+        let replaced = {
             let mut running = self.running.lock().unwrap();
-            // A newer run may already have replaced this one.
-            if running.get(id).map(|process| process.token) == Some(token) {
-                running.remove(id);
+            match running.get(id).map(|process| process.token) {
+                Some(current) if current == token => {
+                    running.remove(id);
+                    false
+                }
+                Some(_) => true,
+                None => false,
             }
+        };
+        // A newer run already took this one's place: the agent's state is that run's now.
+        if replaced {
+            return;
         }
         let busy = self
             .update(id, |saved| {
