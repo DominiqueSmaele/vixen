@@ -1,11 +1,11 @@
 {
-    "version": "0.0.4",
+    "version": "0.0.5",
     "notes": "",
-    "pub_date": "2026-12-17T16:40:41Z",
+    "pub_date": "2026-12-18T00:32:31Z",
     "platforms": {
         "darwin-aarch64": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRK2xtdzl0Z1JSejFhOTdxQlBPQ2VzRG1GYm1scXkwVldjUzFsRk4vUUcvUFBGenFzQU1WTHZmMkJPMVNZWVZqejVacVB2NmhWVUo5ZU1YaUhKSzl2YnBoS28zYXg1SGdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTI1NjQxCWZpbGU6Vml4ZW4uYXBwLnRhci5negl2ZXJzaW9uOjAuMC40CjhtVm83WUdSMUhzeGZVTW1aSmw3d1dIRWFZdkR3OCtNb2dWcHJzRnZDNXBuVW5OelBDUk1zQjlyTlFNaXJqUzI5NE5NZTVtZW9TQUdXWXdaOURsT0RBPT0K",
-            "url": "https://github.com/DominiqueSmaele/vixen/releases/download/v0.0.4/Vixen.app.tar.gz"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRK2xtdzl0Z1JSenlIYTljWklTZ2tub0VpRVpLelI1TitYdUdOTFhMRVdubXZQcXhsQ0VERFNWcXlaV2t0bmVjSm1GTGh3bzZwMFdOL2E5Nm13Y3RtSjNiWWtrcWd0SHdjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTUzOTUxCWZpbGU6Vml4ZW4uYXBwLnRhci5negl2ZXJzaW9uOjAuMC41CkYrKzNMSzQzREQwbjBCczk1Z0dHbG9aUno3NUFLdWF6UEdEcVFBb1VhRnNPajNUZlpMUk5YaHBsVWpHbkcvYk1RejgvYVdDOUJRM3M2bTRmc0NPUkFnPT0K",
+            "url": "https://github.com/DominiqueSmaele/vixen/releases/download/v0.0.5/Vixen.app.tar.gz"
         }
     }
 }
