@@ -70,4 +70,39 @@ function issueSummary(issues: Issue[], hasHtml: boolean): string {
     return issues.length === 1 ? '1 thing some mail apps show differently:' : `${issues.length} things some mail apps show differently:`;
 }
 
-export { issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime };
+/** How the preview shows a mail: as written, or darkened the way a mail app does it. */
+type Scheme = 'light' | 'apple' | 'gmail';
+
+const SCHEMES: { id: Scheme; label: string; help: string }[] = [
+    { id: 'light', label: 'Light', help: 'As written, in light mode' },
+    { id: 'apple', label: 'Apple Mail', help: 'Apple Mail in dark mode: a dark page, light text where the mail sets no colour, and its prefers-color-scheme: dark styles' },
+    { id: 'gmail', label: 'Gmail', help: 'Gmail’s app in dark mode: every colour inverted, pictures left alone, dark styles ignored' },
+];
+
+// The mail's own `prefers-color-scheme` queries, made to say what the app being imitated would.
+const DARK_QUERY = /\(\s*prefers-color-scheme\s*:\s*dark\s*\)/gi;
+const LIGHT_QUERY = /\(\s*prefers-color-scheme\s*:\s*light\s*\)/gi;
+/** A media feature that always matches, and one that never does (a negative width is invalid). */
+const ALWAYS = '(min-width: 0px)';
+const NEVER = '(max-width: -1px)';
+
+/**
+ * A mail's HTML as a mail app in dark mode would show it. The preview follows Vixen's own
+ * appearance otherwise, so even Light pins the mail's colour-scheme queries to light.
+ */
+function darkenedHtml(html: string, scheme: Scheme): string {
+    const dark = scheme === 'apple';
+    // Gmail ignores the mail's dark styles: it inverts what's there.
+    const queries = html.replace(DARK_QUERY, dark ? ALWAYS : NEVER).replace(LIGHT_QUERY, dark ? NEVER : ALWAYS);
+    if (scheme === 'light') return `<style>:root{color-scheme:light}</style>${queries}`;
+    if (scheme === 'apple') {
+        // First, so the mail's own colours win where it sets them.
+        return `<style>:root{color-scheme:dark}html,body{background-color:#1e1e1e;color:#f2f2f7}a{color:#4aa3ff}</style>${queries}`;
+    }
+    // Last, so it applies over everything: invert all, then turn pictures back.
+    const invert = 'filter:invert(1) hue-rotate(180deg)';
+    return `${queries}<style>:root{color-scheme:light;background:#fff;${invert}}img,picture,video,svg,[style*="background-image"]{${invert}}</style>`;
+}
+
+export { issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, SCHEMES };
+export type { Scheme };

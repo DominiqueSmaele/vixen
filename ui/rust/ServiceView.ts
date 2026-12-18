@@ -13,7 +13,7 @@ kind: string, name: string, description: string, formula: string,
 /**
  * What `brew install` is given, tap included.
  */
-install: string, port: number, autostart: boolean, installed: boolean, version: string | null, status: Status, data_dir: string, env: Array<[string, string]>, 
+install: string, port: number, autostart: boolean, installed: boolean, version: string | null, status: Status, data_dir: string, 
 /**
  * How any app reaches it, whatever its language: `mysql://root@127.0.0.1:3306`.
  */

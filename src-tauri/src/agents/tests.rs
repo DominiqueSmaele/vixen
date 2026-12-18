@@ -1873,6 +1873,66 @@ async fn restoring_makes_the_worktree_again_on_its_branch_and_the_agent_carries_
 }
 
 #[tokio::test]
+async fn what_agents_spend_adds_up_by_project_and_provider_for_the_week_and_is_kept_over_a_restart() {
+    let fixture = Fixture::new("spending");
+    assert_eq!(fixture.manager.spending().total_usd, 0.0);
+    let first = fixture.manager.create(&fixture.project.id, "Fix the mail filter").unwrap().agent.id;
+    let second = fixture.manager.create(&fixture.project.id, "Fix the footer").unwrap().agent.id;
+    fixture.wait_for(&first, AgentStatus::Idle).await;
+    fixture.wait_for(&second, AgentStatus::Idle).await;
+
+    let week = fixture.manager.spending();
+    assert!((week.total_usd - 0.02).abs() < 1e-9, "both turns: {week:?}");
+    assert_eq!(week.projects.len(), 1);
+    assert_eq!(week.projects[0].id, fixture.project.id);
+    assert_eq!(week.providers.iter().map(|share| share.id.as_str()).collect::<Vec<_>>(), ["claude_code"]);
+    assert!(fixture.host.events.lock().unwrap().iter().any(|(event, payload)| event == "spending-changed" && payload["total_usd"].as_f64().is_some_and(|total| total > 0.0)));
+
+    let again = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    assert!((again.spending().total_usd - 0.02).abs() < 1e-9, "read back from spending.json");
+}
+
+#[tokio::test]
+async fn storage_shows_what_each_task_takes_and_clean_up_deletes_only_tasks_archived_long_ago() {
+    let fixture = Fixture::new("disk");
+    let live = fixture.manager.create(&fixture.project.id, "please-write a big file").unwrap().agent.id;
+    let old = fixture.manager.create(&fixture.project.id, "please-write an old task").unwrap().agent.id;
+    let recent = fixture.manager.create(&fixture.project.id, "please-write a recent task").unwrap().agent.id;
+    for id in [&live, &old, &recent] {
+        fixture.wait_for(id, AgentStatus::Idle).await;
+    }
+    let worktree = fixture.agent(&live).agent.worktree;
+    std::fs::create_dir_all(worktree.join("node_modules/pkg")).unwrap();
+    std::fs::write(worktree.join("node_modules/pkg/index.js"), vec![b'x'; 400_000]).unwrap();
+    // A folder left under the worktree root by a task that is gone.
+    let stray = worktree.parent().unwrap().join("long-gone");
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::write(stray.join("left.txt"), "left").unwrap();
+    let branch = fixture.agent(&old).agent.branch;
+    fixture.manager.archive(&old).await.unwrap();
+    fixture.manager.archive(&recent).await.unwrap();
+
+    let sizes = fixture.manager.task_sizes().await.unwrap();
+    assert_eq!(sizes[0].id.as_deref(), Some(live.as_str()), "the largest comes first: {sizes:?}");
+    assert!(sizes[0].bytes >= 400_000 && !sizes[0].archived);
+    assert!(sizes.iter().all(|size| size.id.as_deref() != Some(old.as_str())), "an archived task without images takes nothing: {sizes:?}");
+    let unowned = sizes.iter().find(|size| size.id.is_none()).expect("the folder no task owns");
+    assert_eq!((unowned.title.as_str(), unowned.path.as_str()), ("long-gone", stray.display().to_string().as_str()));
+
+    // Archived 31 days ago, and an hour ago.
+    let month_ago = Stamp::from_millis(Stamp::now().millis() - 31 * 86_400_000).unwrap();
+    fixture.manager.update(&old, |saved| saved.agent.archived.as_mut().unwrap().at = month_ago).unwrap();
+
+    let cleaned = fixture.manager.clean_up_archived(30).await;
+
+    assert_eq!(cleaned, super::disk::CleanUp { removed: 1, warning: None });
+    assert!(fixture.manager.agent(&old).is_err() && !git::has_branch(&fixture.test.repo, &branch), "the old one is gone with its branch");
+    assert_eq!(fixture.manager.archived().iter().map(|task| task.agent.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&recent), "the recent one stays");
+    assert!(fixture.agent(&live).agent.worktree.exists(), "tasks that aren't archived stay");
+    assert_eq!(fixture.manager.clean_up_archived(30).await.removed, 0, "nothing left to clean up");
+}
+
+#[tokio::test]
 async fn deleting_an_archived_task_removes_its_branch_and_conversation() {
     let fixture = Fixture::new("archive-delete");
     let (view, _) = archivable(&fixture).await;

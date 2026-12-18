@@ -371,8 +371,16 @@ fn only_reads(words: &[String]) -> bool {
             || matches!(word.as_str(), "-ok" | "-okdir" | "-delete" | "-fls")
             || word.starts_with("-fprint")
     };
-    if program.contains('=') || args.iter().any(writes) {
+    if program.contains('=') || program.contains(FILLED_IN) || args.iter().any(writes) {
         return false;
+    }
+    // What the shell fills in may turn out to be any option, such as rg --pre or find -delete:
+    // only a program that reads whatever it's given may take it. After `--` it's a file name,
+    // except to find, whose expression comes after its files.
+    let may_be_option =
+        args.iter().take_while(|word| program == "find" || *word != "--").any(|word| word.contains(FILLED_IN) && (word.starts_with(FILLED_IN) || word.starts_with('-')));
+    if may_be_option {
+        return program != "rg" && READERS.contains(&program.as_str());
     }
     let options = |word: &&String| word.starts_with('-');
     match program.as_str() {
@@ -484,11 +492,17 @@ fn sed_script_only_prints(script: &str) -> bool {
     true
 }
 
+/// Marks where the shell fills a word in: a variable, or what a command swapped in prints.
+const FILLED_IN: char = '\u{0}';
+
 /// A command line split into simple commands and their words, the way the shell would:
-/// quotes kept together, and |, ;, & and new lines between commands. None if something is
-/// written to a file, a command is swapped in, or a quote is left open.
+/// quotes kept together, and |, ;, & and new lines between commands. A command swapped in
+/// with `$(…)` is one more simple command, and where it goes in its word holds `FILLED_IN`,
+/// as does a variable. None if something is written to a file, a command is swapped in any
+/// other way, or a quote or parenthesis is left open.
 fn shell_parts(command: &str) -> Option<Vec<Vec<String>>> {
     let mut parts = vec![Vec::new()];
+    let mut swapped_in = Vec::new();
     let mut word: Option<String> = None;
     let mut chars = command.chars().peekable();
     let end_word = |parts: &mut Vec<Vec<String>>, word: &mut Option<String>| {
@@ -515,7 +529,14 @@ fn shell_parts(command: &str) -> Option<Vec<Vec<String>>> {
                     match chars.next()? {
                         '"' => break,
                         '`' => return None,
-                        '$' if chars.peek() == Some(&'(') => return None,
+                        '$' if chars.peek() == Some(&'(') => {
+                            swapped_in.extend(swapped_parts(&mut chars)?);
+                            text.push(FILLED_IN);
+                        }
+                        '$' if chars.peek().is_some_and(|&next| starts_variable(next)) => {
+                            text.push(FILLED_IN);
+                            text.push('$');
+                        }
                         // In double quotes a backslash only escapes these; elsewhere it stays.
                         '\\' => match chars.next()? {
                             escaped @ ('$' | '`' | '"' | '\\') => text.push(escaped),
@@ -534,7 +555,16 @@ fn shell_parts(command: &str) -> Option<Vec<Vec<String>>> {
                 Some(escaped) => word.get_or_insert_with(String::new).push(escaped),
             },
             '>' | '`' => return None,
-            '$' | '<' if chars.peek() == Some(&'(') => return None,
+            '<' if chars.peek() == Some(&'(') => return None,
+            '$' if chars.peek() == Some(&'(') => {
+                swapped_in.extend(swapped_parts(&mut chars)?);
+                word.get_or_insert_with(String::new).push(FILLED_IN);
+            }
+            '$' if chars.peek().is_some_and(|&next| starts_variable(next)) => {
+                let text = word.get_or_insert_with(String::new);
+                text.push(FILLED_IN);
+                text.push('$');
+            }
             '|' | ';' | '&' | '\n' => {
                 end_word(&mut parts, &mut word);
                 if parts.last().is_some_and(|part| !part.is_empty()) {
@@ -546,8 +576,56 @@ fn shell_parts(command: &str) -> Option<Vec<Vec<String>>> {
         }
     }
     end_word(&mut parts, &mut word);
+    parts.extend(swapped_in);
     parts.retain(|part| !part.is_empty());
     Some(parts)
+}
+
+/// Whether a `$` before this character starts a variable the shell fills in.
+fn starts_variable(next: char) -> bool {
+    next.is_ascii_alphanumeric() || matches!(next, '_' | '{' | '@' | '*' | '#' | '?' | '!' | '$' | '-')
+}
+
+/// The simple commands of what `$(…)` swaps in, read from just before its `(` to past its
+/// `)`. None if it is never closed, or the command inside can't be read.
+fn swapped_parts(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Vec<Vec<String>>> {
+    chars.next();
+    let mut inner = String::new();
+    let mut depth = 1;
+    while let Some(c) = chars.next() {
+        match c {
+            // Quotes inside are kept for the inner command, parentheses in them don't count.
+            '\'' | '"' => {
+                inner.push(c);
+                loop {
+                    let quoted = chars.next()?;
+                    inner.push(quoted);
+                    if quoted == '\\' && c == '"' {
+                        inner.push(chars.next()?);
+                    } else if quoted == c {
+                        break;
+                    }
+                }
+            }
+            '\\' => {
+                inner.push(c);
+                inner.push(chars.next()?);
+            }
+            '(' => {
+                depth += 1;
+                inner.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return shell_parts(&inner);
+                }
+                inner.push(c);
+            }
+            c => inner.push(c),
+        }
+    }
+    None
 }
 
 /// Commands that delete, rewrite history, reach out or escalate: auto mode asks first.
@@ -1639,6 +1717,12 @@ mod tests {
             "sed -n '/^## /,/^---/p' notes.md",
             "grep -rl TODO src | xargs wc -l",
             "sed -e 1d -e '$d' data.csv",
+            // What another agent asked for ideas ran, counting where words come up.
+            r#"cd /work/shop && wc -l src/*.rs | sort -n | tail -25; for w in tunnel "dark mode" "\.test"; do printf "%-20s %s\n" "$w" "$(grep -rIl -- "$w" src ui --include=*.rs 2>/dev/null | wc -l)"; done"#,
+            r#"echo "on $(git rev-parse --abbrev-ref HEAD)""#,
+            "wc -l $(git ls-files '*.rs') | tail -1",
+            r#"for w in cart checkout; do rg -n -- "$w" src; done"#,
+            r#"cat "$(dirname "$(git rev-parse --show-toplevel)")/notes.md""#,
         ] {
             assert!(only_looks(looking), "{looking}");
         }
@@ -1681,6 +1765,19 @@ mod tests {
             "git -c core.pager=less log",
             "git branch new",
             "tree -o out.txt",
+            "ls $(rm -rf src)",
+            r#"echo "$(ls; make)""#,
+            "ls $(ls",
+            "ls $(echo $(touch x))",
+            "$tool src",
+            "$(echo rm) -rf src",
+            // What the shell fills in may be an option that writes or runs something.
+            "for w in -delete; do find . $w; done",
+            "for w in a; do find -- . $w; done",
+            "for w in --pre=./run.sh; do rg $w x; done",
+            "git log $(echo --output=out.txt)",
+            "sort -$flags in.txt",
+            r#"sed -n 1p "$f""#,
         ] {
             assert!(!only_looks(changing), "{changing}");
         }

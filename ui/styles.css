@@ -707,8 +707,10 @@ h1 {
 
 .detail-tabs {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     margin-top: 18px;
     padding: 0 28px 12px;
     border-bottom: 1px solid var(--border);
@@ -733,6 +735,7 @@ h1 {
     color: var(--muted);
     font-size: 12px;
     font-weight: 500;
+    white-space: nowrap;
     transition:
         background 0.15s var(--ease),
         color 0.15s var(--ease);
@@ -778,6 +781,23 @@ h1 {
     background: #fff;
     box-shadow: var(--shadow-md);
     transition: max-width 0.35s var(--ease);
+}
+
+/* The preview's own controls: colours, then width. */
+.preview-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-left: auto;
+}
+
+.preview-controls[hidden] {
+    display: none;
+}
+
+/* A mail app's dark mode shows the mail on a dark page; the frame says so before it loads. */
+.preview-stage.dark .preview-frame {
+    background: #1e1e1e;
 }
 
 .preview-frame.tablet {
@@ -1395,11 +1415,18 @@ h1 {
     line-height: 1.5;
 }
 
-.settings-content {
+.settings-content,
+.settings-sections {
     display: flex;
     flex-direction: column;
     gap: 28px;
     min-width: 0;
+}
+
+/* Settings' sections differ in length: the scrollbar's gutter stays, so switching between a
+   long one and a short one doesn't shift the page sideways. Its track is transparent. */
+#view-settings .page-body {
+    overflow-y: scroll;
 }
 
 /* Only when a section or provider card opens: every redraw would otherwise replay it. */
@@ -1447,6 +1474,18 @@ h1 {
 .settings-empty {
     padding: 28px 16px;
     text-align: center;
+}
+
+/* Storage: each task's size beside a button to show it in Finder. */
+.storage-row .settings-control {
+    gap: 8px;
+}
+
+.storage-size {
+    color: var(--muted);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 
 /* AI providers */
@@ -2408,7 +2447,7 @@ svg.provider-icon.plain {
     display: flex;
     flex-direction: column;
     gap: 12px;
-    width: 220px;
+    width: 240px;
     padding: 12px 14px;
     border: 1px solid var(--border-strong);
     border-radius: 10px;
@@ -2454,6 +2493,57 @@ svg.provider-icon.plain {
     margin-top: 5px;
     color: var(--muted);
     font-size: 11px;
+}
+
+/* What agents spent in the last seven days, under the plan's usage. */
+.usage-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.usage-card > .usage-section:not(:first-child) {
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+}
+
+.spending-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.spending-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 3px 8px;
+    font-size: 12px;
+}
+
+.spending-row .usage-bar {
+    grid-column: 1 / -1;
+}
+
+.spending-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.spending-cost {
+    font-variant-numeric: tabular-nums;
+}
+
+.usage-ring svg.usage-coin {
+    fill: none;
+    stroke: currentColor;
+    stroke-linecap: round;
+    stroke-width: 1.4;
+    transform: none;
+}
+
+.usage-ring .usage-coin circle {
+    stroke-width: 1.4;
 }
 
 .usage-note {
@@ -3307,10 +3397,6 @@ svg.provider-icon.plain {
     margin: 8px 0 0 5px;
     padding-left: 12px;
     border-left: 1px solid var(--border-strong);
-}
-
-.tool-list-live {
-    margin-top: 6px;
 }
 
 /* The model's thinking: one quiet row that opens to the thought. */
@@ -4988,6 +5074,169 @@ button.crumb-fork:hover span {
 
 .db-snapshot span {
     flex: 1;
+}
+
+/* The Browse drawer: databases, then keys or collections, then the value or documents. */
+.drawer.browse-drawer {
+    width: min(1040px, 88vw);
+}
+
+.browse-body {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 180px 240px minmax(0, 1fr);
+}
+
+.browse-column {
+    min-height: 0;
+    overflow: auto;
+    padding: 8px;
+    border-right: 1px solid var(--border);
+}
+
+.browse-keys {
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+}
+
+.browse-filter {
+    padding: 10px 8px 2px;
+}
+
+.browse-filter[hidden] {
+    display: none;
+}
+
+.browse-filter .input {
+    width: 100%;
+}
+
+.browse-list {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 8px;
+}
+
+.browse-heading {
+    padding: 4px 8px 6px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.browse-row {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.browse-row:hover {
+    background: var(--surface-2);
+}
+
+.browse-row.selected {
+    background: var(--accent-soft);
+}
+
+.browse-row.quiet {
+    opacity: 0.55;
+}
+
+.browse-name {
+    overflow: hidden;
+    font-weight: 550;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.browse-detail,
+.browse-note {
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.browse-note {
+    padding: 8px;
+    white-space: normal;
+}
+
+.browse-view {
+    min-height: 0;
+    overflow: auto;
+    padding: 14px 20px 20px;
+}
+
+.browse-view-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+}
+
+.browse-view-title {
+    font-family: var(--mono);
+    font-weight: 600;
+    word-break: break-all;
+}
+
+.browse-empty {
+    padding: 40px 0;
+    color: var(--muted);
+    text-align: center;
+}
+
+.browse-text {
+    margin: 0 0 10px;
+    padding: 10px 12px;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-2);
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.browse-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 12px;
+}
+
+.browse-table th {
+    position: sticky;
+    top: -14px;
+    padding: 6px 8px;
+    background: var(--surface);
+    color: var(--muted);
+    font-family: var(--font);
+    font-weight: 600;
+    text-align: left;
+}
+
+.browse-table td {
+    padding: 6px 8px;
+    border-top: 1px solid var(--border);
+    vertical-align: top;
+    word-break: break-word;
 }
 
 /* ---- Setup ------------------------------------------------------------------ */

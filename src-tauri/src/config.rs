@@ -157,7 +157,28 @@ pub fn search_account(service: &str) -> String {
 
 /// Claude Code's `--effort` levels; empty leaves it to Claude Code.
 pub const EFFORTS: &[&str] = &["", "low", "medium", "high", "xhigh", "max"];
-pub const EDITORS: &[&str] = &["Visual Studio Code", "Cursor", "PhpStorm", "Zed", "Sublime Text"];
+/// Editors Settings offers, when they're installed: for every stack, not one.
+pub const EDITORS: &[&str] = &[
+    "Visual Studio Code",
+    "Cursor",
+    "Windsurf",
+    "Zed",
+    "Sublime Text",
+    "Nova",
+    "Xcode",
+    "IntelliJ IDEA",
+    "IntelliJ IDEA CE",
+    "WebStorm",
+    "PyCharm",
+    "PyCharm CE",
+    "PhpStorm",
+    "RubyMine",
+    "GoLand",
+    "RustRover",
+    "Rider",
+    "CLion",
+    "Android Studio",
+];
 pub const TERMINALS: &[&str] = &["Terminal", "iTerm", "Warp", "Ghostty"];
 /// Vixen's own sounds, made by `scripts/make-sounds.py` and shipped in `src-tauri/sounds`.
 pub const FUN_SOUNDS: &[(&str, &str)] = &[

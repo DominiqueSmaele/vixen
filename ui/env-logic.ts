@@ -1,14 +1,14 @@
 // The .env lines that point an app at Vixen's mail catcher and services, for the stacks
-// people use: Laravel, Symfony, Rails, Django, Node.js, Spring Boot, or plain URLs.
+// people use: plain URLs that suit any app, or one framework's own names for them.
 // No DOM, no Tauri, so it can be tested without a browser.
 const STACKS = [
-    { id: 'laravel', label: 'Laravel' },
-    { id: 'symfony', label: 'Symfony' },
-    { id: 'rails', label: 'Rails' },
+    { id: 'generic', label: 'Any app (URLs)' },
     { id: 'django', label: 'Django' },
+    { id: 'laravel', label: 'Laravel' },
     { id: 'node', label: 'Node.js' },
+    { id: 'rails', label: 'Rails' },
     { id: 'spring', label: 'Spring Boot' },
-    { id: 'generic', label: 'URLs' },
+    { id: 'symfony', label: 'Symfony' },
 ];
 
 /** One of the stacks people pick on the mail and services pages. */

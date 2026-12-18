@@ -9,6 +9,7 @@ mod checkpoint;
 pub mod cli;
 mod codex;
 pub mod diff;
+pub mod disk;
 pub mod environment;
 mod fork;
 mod gemini;
@@ -18,6 +19,7 @@ pub mod pull_request;
 mod queue;
 pub mod setup;
 pub mod shell_env;
+pub mod spending;
 pub mod stream;
 mod sync;
 pub mod team;
@@ -441,6 +443,8 @@ pub struct AgentManager {
     options: Mutex<AgentOptions>,
     /// The Claude plan's session and weekly usage, as last reported by any agent.
     usage: Mutex<Option<Usage>>,
+    /// What agents spent, by day, project and provider.
+    spending: Mutex<spending::Ledger>,
     /// Agents' apps running for a preview. Never locked while `agents` is wanted.
     dev: Mutex<HashMap<String, DevServer>>,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
@@ -542,6 +546,17 @@ impl AgentOptions {
         }
     }
 
+    /// The provider a pick runs on, as Settings names it: `claude_code` for Claude Code's own
+    /// sign-in, also when the pick's provider is gone and the default is Claude Code.
+    fn provider_of(&self, choice: Option<&ModelChoice>) -> String {
+        let known = |id: &str| crate::providers::is_builtin(id) || self.endpoints.contains_key(id);
+        let picked = choice.map(|choice| choice.provider.as_str()).filter(|id| !id.is_empty());
+        match picked {
+            Some(id) if known(id) => id.to_string(),
+            _ => self.provider.clone().filter(|id| known(id)).unwrap_or_else(|| crate::providers::CLAUDE_CODE.to_string()),
+        }
+    }
+
     /// Which runtime a pick runs on.
     fn runtime(&self, choice: Option<&ModelChoice>) -> Runtime {
         if self.resolve(choice).0.is_some() { Runtime::Engine } else { self.cli(choice) }
@@ -613,6 +628,7 @@ impl AgentManager {
         stop_leftover_processes(&data_dir);
 
         let usage = std::fs::read_to_string(data_dir_usage(&data_dir)).ok().and_then(|json| serde_json::from_str(&json).ok());
+        let ledger = std::fs::read_to_string(data_dir.join(SPENDING_FILE)).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
         let launch_slot = Arc::new(OnceLock::new());
         let slot = launch_slot.clone();
         std::thread::spawn(move || {
@@ -631,6 +647,7 @@ impl AgentManager {
             plans: Mutex::new(HashMap::new()),
             options: Mutex::new(AgentOptions::default()),
             usage: Mutex::new(usage),
+            spending: Mutex::new(ledger),
             dev: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
@@ -673,6 +690,29 @@ impl AgentManager {
             let _ = std::fs::write(data_dir_usage(&self.data_dir), json);
         }
         self.host.emit("usage-changed", json!(usage));
+    }
+
+    /// The last seven days' spending, by project and by provider.
+    pub fn spending(&self) -> spending::Spending {
+        self.spending.lock().unwrap().week(&crate::clock::today())
+    }
+
+    /// Date what an agent just spent: on its project and the provider it ran on.
+    fn record_spending(&self, project_id: &str, choice: Option<&ModelChoice>, cost_usd: f64) {
+        if cost_usd <= 0.0 {
+            return;
+        }
+        let provider = self.options.lock().unwrap().provider_of(choice);
+        let today = crate::clock::today();
+        let (json, week) = {
+            let mut ledger = self.spending.lock().unwrap();
+            ledger.add(&today, project_id, &provider, cost_usd);
+            (serde_json::to_string(&*ledger), ledger.week(&today))
+        };
+        if let Ok(json) = json {
+            write_atomically(&self.data_dir.join(SPENDING_FILE), &json);
+        }
+        self.host.emit("spending-changed", json!(week));
     }
 
     /// The Claude Code binary, once the login shell has been read.
@@ -2186,6 +2226,7 @@ impl AgentManager {
     /// permission request recorded here waits for the user.
     fn record_event(&self, id: &str, event: Event) {
         let mut notification = None;
+        let mut spent = None;
         // Text still being written changes many times a second; only the finished text is saved.
         // So is a message's id: the events that come with it save it.
         let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Message { .. });
@@ -2216,6 +2257,7 @@ impl AgentManager {
                     saved.agent.unreported = saved.agent.reports;
                     saved.agent.cost_usd += cost_usd;
                     saved.agent.tokens += *tokens;
+                    spent = Some((saved.agent.project_id.clone(), saved.agent.choice.clone(), *cost_usd));
                     saved.agent.unseen = true;
                     saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
                     let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
@@ -2246,6 +2288,9 @@ impl AgentManager {
         }
         if let Some((title, body)) = notification {
             self.host.notify(&title, &body);
+        }
+        if let Some((project_id, choice, cost)) = spent {
+            self.record_spending(&project_id, choice.as_ref(), cost);
         }
         if matches!(event, Event::TurnEnded { .. }) {
             self.report_after_turn(id);
@@ -2532,14 +2577,13 @@ impl AgentManager {
         let output = child.wait_with_output().await.map_err(|e| format!("The subagent stopped: {e}"))?;
         let answer: Value = serde_json::from_slice(&output.stdout).map_err(|_| "The subagent stopped without answering.".to_string())?;
         let (cost, tokens) = (answer["total_cost_usd"].as_f64().unwrap_or(0.0), Tokens::from_anthropic(&answer["usage"]));
-        if self
-            .update(id, |saved| {
-                saved.agent.cost_usd += cost;
-                saved.agent.tokens += tokens;
-            })
-            .is_ok()
-        {
+        if let Ok((project_id, choice)) = self.update(id, |saved| {
+            saved.agent.cost_usd += cost;
+            saved.agent.tokens += tokens;
+            (saved.agent.project_id.clone(), saved.agent.choice.clone())
+        }) {
             self.emit_agent(id);
+            self.record_spending(&project_id, choice.as_ref(), cost);
         }
         let text = answer["result"].as_str().unwrap_or_default().trim().to_string();
         if answer["is_error"] == true {
@@ -2676,6 +2720,9 @@ fn check_effort(effort: Option<&str>) -> Result<(), String> {
         _ => Ok(()),
     }
 }
+
+/// Where the spending ledger is kept in the data folder.
+const SPENDING_FILE: &str = "spending.json";
 
 fn data_dir_usage(data_dir: &Path) -> PathBuf {
     data_dir.join("usage.json")

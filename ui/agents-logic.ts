@@ -388,9 +388,8 @@ function stepStart(previous: { key: string; since: number } | undefined, key: st
     return previous?.key === key ? previous : { key, since: now };
 }
 
-/** What a thought's row says: "Thinking…" while it goes on, then how long it took. */
-function thoughtLabel(entry: Extract<Entry, { kind: 'thinking' }>, live: boolean): string {
-    if (live) return 'Thinking…';
+/** What the row of a thought that ended says: how long it took. */
+function thoughtLabel(entry: Extract<Entry, { kind: 'thinking' }>): string {
     return entry.duration_ms > 0 ? `Thought for ${formatDuration(Math.max(entry.duration_ms, 1000))}` : 'Thought';
 }
 

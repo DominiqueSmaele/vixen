@@ -61,3 +61,23 @@ test('the mail apps tab says what it found and what to do when it found nothing'
     expect(logic.issueSummary([issue], true)).toBe('1 thing some mail apps show differently:');
     expect(logic.issueSummary([issue, issue], true)).toBe('2 things some mail apps show differently:');
 });
+
+test('a mail darkens the way Apple Mail and Gmail darken it', () => {
+    const mail =
+        '<style>.title{color:#111}@media (prefers-color-scheme: dark){.title{color:#eee}}@media screen and (prefers-color-scheme:light){.logo{display:block}}</style><h1 class="title">Hi</h1>';
+
+    const apple = logic.darkenedHtml(mail, 'apple');
+    expect(apple.startsWith('<style>:root{color-scheme:dark}'), 'a dark page, before the mail’s own colours').toBe(true);
+    expect(apple).toContain('@media (min-width: 0px){.title{color:#eee}}');
+    expect(apple, 'light-only styles stay off').toContain('@media screen and (max-width: -1px){.logo');
+
+    const gmail = logic.darkenedHtml(mail, 'gmail');
+    expect(gmail.endsWith('</style>') && gmail.lastIndexOf('invert(1)') > gmail.indexOf('<h1'), 'inverted after the mail, so it wins').toBe(true);
+    expect(gmail, 'its dark styles are ignored').toContain('@media (max-width: -1px){.title{color:#eee}}');
+    expect(gmail, 'pictures are turned back').toMatch(/img,picture,video,svg[^{]*\{filter:invert\(1\)/);
+
+    const light = logic.darkenedHtml(mail, 'light');
+    expect(light, 'light even when Vixen is dark').toContain('@media (max-width: -1px){.title{color:#eee}}');
+    expect(light).toContain('@media screen and (min-width: 0px){.logo');
+    expect(logic.SCHEMES.map((scheme) => scheme.id)).toEqual(['light', 'apple', 'gmail']);
+});

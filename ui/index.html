@@ -64,7 +64,7 @@
                     </button>
                     <div class="usage" id="usage" hidden>
                         <button type="button" class="nav-item usage-ring" id="usage-ring" aria-haspopup="dialog" aria-expanded="false"></button>
-                        <div class="usage-card" id="usage-card" role="dialog" aria-label="Claude plan usage" hidden></div>
+                        <div class="usage-card" id="usage-card" role="dialog" aria-label="Plan usage and spending" hidden></div>
                     </div>
                 </div>
             </aside>
@@ -183,6 +183,41 @@
                 </div>
             </header>
             <div class="db-list" id="db-list"></div>
+        </aside>
+
+        <!-- Browse drawer: Redis and MongoDB -->
+        <aside class="drawer browse-drawer" id="browse-drawer" aria-hidden="true">
+            <header class="drawer-header">
+                <div>
+                    <div class="drawer-title" id="browse-title">Browse</div>
+                    <div class="drawer-subtitle" id="browse-subtitle"></div>
+                </div>
+                <div class="toolbar">
+                    <button type="button" class="button" id="browse-refresh">Refresh</button>
+                    <button type="button" class="button" id="browse-open" title="Open it in TablePlus or another database app">Open</button>
+                    <button type="button" class="icon-button" id="browse-close" title="Close">
+                        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></svg>
+                    </button>
+                </div>
+            </header>
+            <div class="browse-body">
+                <nav class="browse-column" id="browse-places" aria-label="Databases"></nav>
+                <div class="browse-column browse-keys">
+                    <div class="browse-filter" id="browse-filter-row">
+                        <input
+                            type="search"
+                            class="input"
+                            id="browse-filter"
+                            placeholder="Pattern, such as user:*"
+                            spellcheck="false"
+                            autocomplete="off"
+                            aria-label="Filter keys"
+                        />
+                    </div>
+                    <div class="browse-list" id="browse-items"></div>
+                </div>
+                <section class="browse-view" id="browse-view"></section>
+            </div>
         </aside>
 
         <!-- Dialog -->

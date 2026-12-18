@@ -9,7 +9,12 @@ import type { Provider } from './rust/Provider.ts';
 import type { Relay } from './rust/Relay.ts';
 import type { Runtime } from './rust/Runtime.ts';
 import type { SearchService } from './rust/SearchService.ts';
+import type { TaskSize } from './rust/TaskSize.ts';
+import type { Project } from './rust/Project.ts';
 import type { Usage } from './rust/Usage.ts';
+import type { Share } from './rust/Share.ts';
+import type { Spending } from './rust/Spending.ts';
+import { formatCost } from './agents-logic.ts';
 import type { Window } from './rust/Window.ts';
 
 /** How worrying something is, for its colour. */
@@ -215,6 +220,7 @@ const sections = [
     { id: 'general', label: 'General' },
     { id: 'agents', label: 'Agents' },
     { id: 'providers', label: 'AI providers' },
+    { id: 'tools', label: 'Tools' },
     { id: 'notifications', label: 'Notifications' },
     { id: 'mail', label: 'Mail' },
     { id: 'storage', label: 'Storage' },
@@ -454,7 +460,53 @@ function isView(view: string | undefined): view is string {
     return VIEWS.includes(view ?? '');
 }
 
+/** One row of Settings › Storage: a task, or a folder no task owns, and how to show it. */
+type StorageRow = { key: string; title: string; detail: string; bytes: number; reveal: { id: string } | { path: string } | null };
+
+/** How old an archived task is before Clean Up deletes it. */
+const CLEAN_UP_DAYS = 30;
+
+/** The rows of Settings › Storage, largest first as Vixen measured them, and what they add up to. */
+function storageRows(sizes: TaskSize[], projects: Project[]): { rows: StorageRow[]; total: number } {
+    const rows = sizes.map((size): StorageRow => {
+        const project = projects.find((candidate) => candidate.id === size.project_id)?.name;
+        if (!size.id) return { key: size.path, title: size.title, detail: 'Left in the worktrees by a task that is gone', bytes: size.bytes, reveal: { path: size.path } };
+        // An archived task has no worktree: what's left is the screenshots in its conversation.
+        if (size.archived) return { key: size.id, title: size.title, detail: [project, 'Archived: screenshots only'].filter(Boolean).join(' · '), bytes: size.bytes, reveal: null };
+        return { key: size.id, title: size.title, detail: project ?? '', bytes: size.bytes, reveal: { id: size.id } };
+    });
+    return { rows, total: sizes.reduce((sum, size) => sum + size.bytes, 0) };
+}
+
+/** One line of the usage card's spending: who spent it, how much, and its share of the week. */
+type SpendingRow = { id: string; label: string; cost: string; percent: number };
+
+/**
+ * The usage card's spending, by project and by provider, named as the user knows them. A
+ * project or provider that's gone keeps its line, by its id. Null when nothing was spent.
+ */
+function spendingSummary(
+    spending: Spending | null | undefined,
+    projects: Record<string, string>,
+    providers: Record<string, string>,
+): { total: string; projects: SpendingRow[]; providers: SpendingRow[] } | null {
+    if (!spending || spending.total_usd <= 0) return null;
+    const rows = (shares: Share[], names: Record<string, string>) =>
+        shares.map((share) => ({
+            id: share.id,
+            label: names[share.id] ?? share.id,
+            cost: formatCost(share.cost_usd),
+            percent: Math.round((share.cost_usd / spending.total_usd) * 100),
+        }));
+    return { total: formatCost(spending.total_usd), projects: rows(spending.projects, projects), providers: rows(spending.providers, providers) };
+}
+
+export type { StorageRow, SpendingRow };
+
 export {
+    spendingSummary,
+    storageRows,
+    CLEAN_UP_DAYS,
     isView,
     relayPort,
     relayHelp,

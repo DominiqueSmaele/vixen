@@ -244,7 +244,29 @@ async fn real_services_redis_answers_and_keeps_a_value() {
     }
     assert!(answer.iter().any(|line| line.ends_with("/services/redis")), "{answer:?}");
 
+    // Browsing it: an agent's own database, its keys, and each kind of value.
+    writer.write_all(b"SELECT 3\r\nRPUSH jobs first second\r\nHSET user:1 name Ada\r\nSETEX session 600 abc\r\n").await.unwrap();
+    for expected in ["+OK", ":2", ":1", "+OK"] {
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(expected));
+    }
+    let databases = manager.redis_databases("redis").await.unwrap();
+    assert_eq!(databases.len(), 16, "databases 0 to 15");
+    assert_eq!((databases[0].keys, databases[3].keys, databases[4].keys), (1, 3, 0), "{databases:?}");
+    let keys = manager.redis_keys("redis", 3, String::new()).await.unwrap();
+    let listed: Vec<(&str, &str)> = keys.keys.iter().map(|key| (key.name.as_str(), key.kind.as_str())).collect();
+    assert_eq!(listed, [("jobs", "list"), ("session", "string"), ("user:1", "hash")]);
+    assert!(keys.keys[1].ttl > 0 && keys.keys[0].ttl == -1, "{keys:?}");
+    assert_eq!(manager.redis_keys("redis", 3, "user:*".into()).await.unwrap().keys.len(), 1, "a pattern narrows the list");
+    let jobs = manager.redis_value("redis", 3, "jobs".into()).await.unwrap();
+    assert_eq!((jobs.length, jobs.rows.clone(), jobs.cut), (2, vec![vec!["0".to_string(), "first".into()], vec!["1".into(), "second".into()]], false));
+    let user = manager.redis_value("redis", 3, "user:1".into()).await.unwrap();
+    assert_eq!(user.rows, [["name", "Ada"]]);
+    assert_eq!(manager.redis_value("redis", 0, "greeting".into()).await.unwrap().text.as_deref(), Some("hello"));
+    assert!(manager.redis_value("redis", 3, "nothing".into()).await.unwrap_err().contains("gone"));
+
     stopped(&manager, "redis").await;
+    let error = manager.redis_databases("redis").await.unwrap_err();
+    assert!(error.contains("Start"), "a stopped Redis says to start it: {error}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -380,6 +402,15 @@ async fn real_services_mongodb_stores_a_document_and_finds_it() {
         mongo_command(&mut stream, &[("find", Bson::Text("greetings")), ("filter", Bson::Document(vec![("word", Bson::Text("plum-42"))])), ("$db", Bson::Text("shop"))]).await;
     assert!(mongo_ok(&found) && found.windows(7).any(|window| window == b"plum-42"), "it found the document: {}", String::from_utf8_lossy(&found));
     assert!(manager.data_dir_of("mongodb").unwrap().read_dir().unwrap().next().is_some(), "MongoDB keeps its data in the service's folder");
+
+    // Browsing it: the app's databases, their collections and a page of documents.
+    let databases = manager.mongo_databases("mongodb").await.unwrap();
+    assert_eq!(databases.iter().map(|db| db.name.as_str()).collect::<Vec<_>>(), ["shop"], "MongoDB's own databases stay out of the list");
+    let collections = manager.mongo_collections("mongodb", "shop".into()).await.unwrap();
+    assert_eq!(collections.iter().map(|c| (c.name.as_str(), c.count)).collect::<Vec<_>>(), [("greetings", 1)]);
+    let page = manager.mongo_documents("mongodb", "shop".into(), "greetings".into(), 0).await.unwrap();
+    assert_eq!((page.total, page.documents.len()), (1, 1));
+    assert!(page.documents[0].contains("\"word\": \"plum-42\"") && page.documents[0].contains("\"$oid\""), "{}", page.documents[0]);
 
     stopped(&manager, "mongodb").await;
     let _ = std::fs::remove_dir_all(dir);

@@ -15,8 +15,13 @@ import type { ProvidersView } from './rust/ProvidersView.ts';
 import type { SearchService } from './rust/SearchService.ts';
 import type { SettingsView } from './rust/SettingsView.ts';
 import type { Template } from './rust/Template.ts';
+import type { TaskSize } from './rust/TaskSize.ts';
+import type { CleanUp } from './rust/CleanUp.ts';
+import { Archive } from './archive-logic.ts';
+import { sizeText } from './database-logic.ts';
 import type { KindInfo } from './settings-logic.ts';
 import { openSetup } from './setup.ts';
+import { showShortcuts } from './shortcuts.ts';
 import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, listen, relativeTime, renderSmtp, setView, showDialog, stackEnvHtml, state, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
@@ -36,6 +41,9 @@ type SettingsState = {
     saving: Promise<void>;
     entering: { section: boolean; provider: string | null };
     updateCheck: { checking: boolean; result: string };
+    sizes: TaskSize[] | null;
+    measuring: boolean;
+    cleaningUp: boolean;
 };
 
 /** A choice in a dropdown or segmented control. */
@@ -61,6 +69,10 @@ const settingsState: SettingsState = {
     entering: { section: true, provider: null },
     /** Check Now: running, and what it found last. */
     updateCheck: { checking: false, result: '' },
+    /** What each task takes on disk, once measured for Storage. */
+    sizes: null,
+    measuring: false,
+    cleaningUp: false,
 };
 
 const MAX_MODEL_GROUPS = 150;
@@ -89,6 +101,7 @@ const settingsIcons = {
             '<svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9Z"/><path d="M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8Z"/></svg>',
         notifications: '<svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15Z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>',
         mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>',
+        tools: '<svg viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.2L4 16.8V20h3.2l5.3-5.3a4 4 0 0 0 5.2-5.4l-2.5 2.5-2.3-.6-.6-2.3Z"/></svg>',
         storage:
             '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
     },
@@ -198,22 +211,36 @@ function versionRowHtml(view: SettingsView): string {
 }
 
 function generalSectionHtml(view: SettingsView): string {
-    return sectionHtml(
-        'General',
-        rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
-            rowHtml('Open at login', 'Start Vixen in the menu bar when you log in.', toggleHtml('open_at_login', view.open_at_login)) +
+    const options = (values: string[]): Option[] => values.map((value) => ({ value, label: value }));
+    return (
+        sectionHtml(
+            'General',
+            rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
+                rowHtml('Open at login', 'Start Vixen in the menu bar when you log in.', toggleHtml('open_at_login', view.open_at_login)) +
+                rowHtml('Keyboard shortcuts', 'Press ⌘/ anywhere to see them.', '<button class="button" type="button" data-show-shortcuts>Show</button>') +
+                rowHtml('Setup', 'See which agents, projects and tools Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),
+        ) +
+        sectionHtml(
+            'Apps',
+            rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', view.preferences.editor, options(view.editors))) +
+                rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', view.preferences.terminal, options(view.terminals))),
+        ) +
+        sectionHtml(
+            'Updates',
             rowHtml(
-                'Check for updates automatically',
+                'Check automatically',
                 'Look for a new Vixen every few hours and download it in the background.',
                 toggleHtml('check_for_updates', view.preferences.check_for_updates ?? true),
-            ) +
-            versionRowHtml(view) +
+            ) + versionRowHtml(view),
+        ) +
+        sectionHtml(
+            'Privacy',
             rowHtml(
                 'Error reports',
                 'Send crashes and errors to Vixen’s makers, without code, prompts or keys.',
                 toggleHtml('error_reports', view.preferences.error_reports ?? true),
-            ) +
-            rowHtml('Setup', 'See which agents, projects and tools Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),
+            ),
+        )
     );
 }
 
@@ -247,7 +274,6 @@ function templatesHtml(templates: Template[]): string {
 
 function agentsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
-    const options = (values: string[]): Option[] => values.map((value) => ({ value, label: value }));
     const usable = view.providers.some((provider) => provider.id !== Settings.CLAUDE_CODE);
     return (
         sectionHtml(
@@ -258,9 +284,7 @@ function agentsSectionHtml(view: SettingsView): string {
                     ? 'New agents start on this model.'
                     : `New agents start on this model. <button class="link-button" data-section-link="providers">Add a provider</button> for more.`,
                 defaultModelHtml(view),
-            ) +
-                rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts)) +
-                webSearchRowsHtml(view),
+            ) + rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts)),
         ) +
         sectionHtml(
             'Permissions',
@@ -269,16 +293,11 @@ function agentsSectionHtml(view: SettingsView): string {
                 escapeHtml(Settings.permissionHelp(preferences.permission_mode)),
                 segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes),
             ) +
+                rowHtml('Sandbox commands', 'Commands can only write inside the agent’s worktree.', toggleHtml('sandbox', preferences.sandbox ?? true)) +
                 rowHtml(
                     'Claude Code’s tools',
                     escapeHtml(Settings.claudeCodeToolsHelp(preferences.claude_code_tools)),
                     segmentedHtml('claude_code_tools', preferences.claude_code_tools ?? 'vixen', Settings.claudeCodeTools),
-                ) +
-                rowHtml('Sandbox commands', 'Commands can only write inside the agent’s worktree.', toggleHtml('sandbox', preferences.sandbox ?? true)) +
-                rowHtml(
-                    'Spending limit',
-                    escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
-                    dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
                 ),
         ) +
         sectionHtml(
@@ -294,18 +313,9 @@ function agentsSectionHtml(view: SettingsView): string {
                     dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents),
                 ) +
                 rowHtml(
-                    'Watch pull requests',
-                    'Tell agents about failed checks and comments on their pull requests.',
-                    toggleHtml('watch_pull_requests', preferences.watch_pull_requests ?? true),
-                ) +
-                rowHtml(
-                    'Linear',
-                    view.linear_key_hint ? `Key ends in <span class="mono">${escapeHtml(view.linear_key_hint)}</span>.` : 'Add an API key to start tasks from Linear issues.',
-                    `<form class="inline-form" data-linear-key-form>
-                     <input type="password" class="input input-key" name="key" placeholder="${view.linear_key_hint ? 'Replace key' : 'Paste key'}" autocomplete="off" spellcheck="false">
-                     <button class="button" type="submit">Save</button>
-                     ${view.linear_key_hint ? '<button class="button button-ghost" type="button" data-remove-linear-key>Remove</button>' : ''}
-                 </form>`,
+                    'Spending limit',
+                    escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
+                    dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
                 ),
         ) +
         sectionHtml(
@@ -317,18 +327,38 @@ function agentsSectionHtml(view: SettingsView): string {
                  </div>
                  <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
              </div>` + templatesHtml(view.templates ?? []),
+        )
+    );
+}
+
+/** What agents work with besides their model: the web, a browser, other coding CLIs and services. */
+function toolsSectionHtml(view: SettingsView): string {
+    return (
+        sectionHtml('Agent tools', webSearchRowsHtml(view) + browserRowHtml(view.browser)) +
+        sectionHtml(
+            'Coding CLIs',
+            rowHtml(
+                'Claude Code',
+                'Found through your login shell.',
+                `<span class="mono settings-path" id="claude-path" title="${escapeHtml(view.claude_path ?? '')}">${escapeHtml(view.claude_path ?? 'Looking…')}</span>`,
+            ) + (view.clis ?? []).map(cliRowHtml).join(''),
         ) +
         sectionHtml(
-            'Apps',
-            rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', preferences.editor, options(view.editors))) +
-                rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', preferences.terminal, options(view.terminals))) +
-                browserRowHtml(view.browser) +
+            'Integrations',
+            rowHtml(
+                'GitHub pull requests',
+                'Tell agents about failed checks and comments on their pull requests.',
+                toggleHtml('watch_pull_requests', view.preferences.watch_pull_requests ?? true),
+            ) +
                 rowHtml(
-                    'Claude Code',
-                    'Found through your login shell.',
-                    `<span class="mono settings-path" id="claude-path" title="${escapeHtml(view.claude_path ?? '')}">${escapeHtml(view.claude_path ?? 'Looking…')}</span>`,
-                ) +
-                (view.clis ?? []).map(cliRowHtml).join(''),
+                    'Linear',
+                    view.linear_key_hint ? `Key ends in <span class="mono">${escapeHtml(view.linear_key_hint)}</span>.` : 'Add an API key to start tasks from Linear issues.',
+                    `<form class="inline-form" data-linear-key-form>
+                     <input type="password" class="input input-key" name="key" placeholder="${view.linear_key_hint ? 'Replace key' : 'Paste key'}" autocomplete="off" spellcheck="false">
+                     <button class="button" type="submit">Save</button>
+                     ${view.linear_key_hint ? '<button class="button button-ghost" type="button" data-remove-linear-key>Remove</button>' : ''}
+                 </form>`,
+                ),
         )
     );
 }
@@ -371,7 +401,8 @@ function browserRowHtml(status: BrowserStatus): string {
     const button = action
         ? `<button class="button ${action.action === 'remove' ? 'button-ghost' : ''}" type="button" data-browser="${action.action}">${action.label}</button>`
         : '';
-    return `<div id="browser-row">${rowHtml('Browser', escapeHtml(Settings.browserHelp(status)), button)}</div>`;
+    // The row itself carries the id, so it keeps the line between it and its neighbours.
+    return rowHtml('Browser', escapeHtml(Settings.browserHelp(status)), button).replace('<div class="settings-row ', '<div id="browser-row" class="settings-row ');
 }
 
 /** Redraw only the browser row, so a download's progress doesn't disturb typing elsewhere. */
@@ -429,10 +460,10 @@ function notificationsSectionHtml(view: SettingsView): string {
 
 function mailSectionHtml(): string {
     const status = Settings.smtpStatus(state.smtp);
-    return sectionHtml(
-        'Mail',
+    const catcher = sectionHtml(
+        'Mail catcher',
         rowHtml(
-            'Mail catcher',
+            'Status',
             status.detail ? escapeHtml(status.detail) : 'Mail sent to this port is caught, never delivered.',
             `<span class="status-text ${status.tone}"><span class="dot"></span>${escapeHtml(status.label)}</span>`,
         ) +
@@ -451,14 +482,19 @@ function mailSectionHtml(): string {
                     ? `<span class="mono settings-path" title="${escapeHtml(settingsState.view.mail_api)}">${escapeHtml(settingsState.view.mail_api)}</span>
                        <button class="button button-ghost" type="button" data-copy="${escapeHtml(settingsState.view.mail_api)}">Copy</button>`
                     : '<span class="settings-help">Starting…</span>',
-            ) +
-            `<div class="settings-row settings-row-stack">
-                 <div class="settings-label">Your app's <code>.env</code></div>
-                 ${stackEnvHtml('mail')}
-             </div>` +
-            relayRowHtml(),
-        'settings-mail',
+            ),
     );
+    const env = sectionHtml(
+        'Your app',
+        `<div class="settings-row settings-row-stack">
+             <div class="settings-text">
+                 <div class="settings-label">Mail settings for your app's <code>.env</code></div>
+                 <div class="settings-help">Pick your stack to copy the lines that send its mail to Vixen.</div>
+             </div>
+             ${stackEnvHtml('mail')}
+         </div>`,
+    );
+    return `<div class="settings-sections" id="settings-mail">${catcher}${env}${sectionHtml('Send on to a real inbox', relayRowHtml())}</div>`;
 }
 
 /** The server a caught mail is sent on through, when the user asks. */
@@ -471,7 +507,7 @@ function relayRowHtml(): string {
     return `
         <div class="settings-row settings-row-stack">
             <div class="settings-text">
-                <div class="settings-label">Send on to a real inbox</div>
+                <div class="settings-label">Outgoing server</div>
                 <div class="settings-help" id="relay-help">${escapeHtml(Settings.relayHelp(relay, view.relay_password))}</div>
             </div>
             <form class="relay-form" id="relay-form">
@@ -527,14 +563,95 @@ async function saveRelay(form: HTMLFormElement): Promise<void> {
 }
 
 function storageSectionHtml(view: SettingsView): string {
-    return sectionHtml(
-        'Storage',
+    const folders = sectionHtml(
+        'Folders',
         rowHtml(
             'Worktrees',
             `<span class="mono">${escapeHtml(view.worktree_root)}</span>`,
             `<button class="button" data-reveal="worktrees">${settingsIcons.folder} Show</button>`,
         ) + rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`),
     );
+    return folders + taskSizesHtml() + cleanUpHtml();
+}
+
+/** What each task takes on disk, largest first, measured when Storage opens. */
+function taskSizesHtml(): string {
+    const measure = `<button class="button" type="button" data-measure ${settingsState.measuring ? 'disabled' : ''}>${settingsState.measuring ? 'Measuring…' : 'Measure Again'}</button>`;
+    const sizes = settingsState.sizes;
+    if (!sizes) {
+        return sectionHtml('Space per task', rowHtml(settingsState.measuring ? 'Measuring…' : 'Not measured yet', 'Large worktrees can take a moment.', measure), 'storage-sizes');
+    }
+    const { rows, total } = Settings.storageRows(sizes, agentState.projects);
+    const list = rows
+        .map((row) => {
+            const reveal = row.reveal
+                ? `<button class="icon-button" type="button" title="Show in Finder" aria-label="Show ${escapeHtml(row.title)} in Finder" ${'id' in row.reveal ? `data-reveal-task="${escapeHtml(row.reveal.id)}"` : `data-reveal-path="${escapeHtml(row.reveal.path)}"`}>${settingsIcons.folder}</button>`
+                : '';
+            return rowHtml(escapeHtml(row.title), escapeHtml(row.detail), `<span class="storage-size">${escapeHtml(sizeText(row.bytes))}</span>${reveal}`, 'storage-row');
+        })
+        .join('');
+    return sectionHtml(
+        'Space per task',
+        rowHtml(
+            `All tasks: ${escapeHtml(sizeText(total))}`,
+            'Copied dependency folders, such as <code>node_modules</code>, are APFS clones: they share space with the project until they change, so the disk may lose less than this.',
+            measure,
+        ) + (list || rowHtml('No task takes space', 'Tasks only take space while they have a worktree.', '')),
+        'storage-sizes',
+    );
+}
+
+/** Delete the tasks archived long ago, with their branches, in one go. */
+function cleanUpHtml(): string {
+    const old = Archive.archivedBefore(agentState.archived, Settings.CLEAN_UP_DAYS, Date.now()).length;
+    const help = old
+        ? `${old} archived ${old === 1 ? 'task was' : 'tasks were'} put away more than ${Settings.CLEAN_UP_DAYS} days ago. Cleaning up deletes ${old === 1 ? 'its branch' : 'their branches'}, conversations and screenshots.`
+        : `No archived task is older than ${Settings.CLEAN_UP_DAYS} days.`;
+    return sectionHtml(
+        'Clean up',
+        rowHtml(
+            `Archived tasks older than ${Settings.CLEAN_UP_DAYS} days`,
+            escapeHtml(help),
+            `<button class="button" type="button" data-clean-up ${old && !settingsState.cleaningUp ? '' : 'disabled'}>${settingsState.cleaningUp ? 'Cleaning Up…' : 'Clean Up…'}</button>`,
+        ),
+    );
+}
+
+/** Measure what each task takes, and redraw Storage when it's on screen. */
+async function measureTasks(): Promise<void> {
+    if (settingsState.measuring) return;
+    settingsState.measuring = true;
+    if (settingsState.section === 'storage') renderSettings();
+    try {
+        settingsState.sizes = await call<TaskSize[]>('task_sizes');
+    } finally {
+        settingsState.measuring = false;
+        if (settingsState.section === 'storage') renderSettings();
+    }
+}
+
+async function cleanUpArchived(): Promise<void> {
+    const old = Archive.archivedBefore(agentState.archived, Settings.CLEAN_UP_DAYS, Date.now()).length;
+    if (!old) return;
+    const result = await showDialog({
+        title: `Delete ${old} archived ${old === 1 ? 'task' : 'tasks'}?`,
+        body: `<p class="dialog-text">Every task archived more than ${Settings.CLEAN_UP_DAYS} days ago is deleted with its branch, conversation and screenshots. This can't be undone.</p>`,
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Delete', value: 'delete', className: 'button-danger' },
+        ],
+    });
+    if (!result) return;
+    settingsState.cleaningUp = true;
+    renderSettings();
+    try {
+        const done = await call<CleanUp>('clean_up_archived', { days: Settings.CLEAN_UP_DAYS });
+        toast(done.warning ?? `Deleted ${done.removed} archived ${done.removed === 1 ? 'task' : 'tasks'}.`, done.warning ? 'error' : 'success');
+    } finally {
+        settingsState.cleaningUp = false;
+        renderSettings();
+        void measureTasks();
+    }
 }
 
 // ---- AI providers -----------------------------------------------------------------
@@ -577,8 +694,7 @@ function providersSectionHtml(view: SettingsView): string {
                 ${addProviderMenuHtml(kinds)}
             </div>
             <p class="settings-intro">
-                Add as many providers as you like, more than one of the same kind too. Keys are kept in your macOS Keychain.
-                Agents can run on any of them: Claude Code runs its own, and Vixen's engine runs the rest with the same tools, permissions and effort levels.
+                Agents run on any provider you add, with the same tools and permissions. Keys stay in your macOS Keychain.
             </p>
             ${
                 cards
@@ -784,6 +900,8 @@ function sectionContentHtml(view: SettingsView): string {
             return agentsSectionHtml(view);
         case 'providers':
             return providersSectionHtml(view);
+        case 'tools':
+            return toolsSectionHtml(view);
         case 'notifications':
             return notificationsSectionHtml(view);
         case 'mail':
@@ -834,6 +952,8 @@ function showSection(id: string): void {
     settingsState.entering.section = true;
     renderSettings();
     $('#view-settings .page-body')?.scrollTo({ top: 0 });
+    // Measured each time Storage opens: worktrees grow while agents work.
+    if (settingsState.section === 'storage') void measureTasks();
 }
 
 /** Tell the Agents view that the models it can offer may have changed. */
@@ -1039,6 +1159,10 @@ function bindSettingsEvents() {
             void openSetup();
             return;
         }
+        if (button?.hasAttribute('data-show-shortcuts')) {
+            showShortcuts();
+            return;
+        }
         if (button?.hasAttribute('data-check-updates')) {
             void checkForUpdates();
             return;
@@ -1137,6 +1261,10 @@ function bindSettingsEvents() {
             return;
         }
         if (data.reveal) void call('reveal_folder', { which: data.reveal });
+        if (data.revealTask) void call('open_agent_in', { id: data.revealTask, target: 'finder' });
+        if (data.revealPath) void call('reveal_folder', { which: 'worktree', path: data.revealPath });
+        if (button.hasAttribute('data-measure')) void measureTasks();
+        if (button.hasAttribute('data-clean-up')) void cleanUpArchived();
         if (data.relaySecurity) pickRelaySecurity(data.relaySecurity);
         if (data.action === 'preview-sound') void call('play_sound', { name: loaded().preferences.sound });
     });
@@ -1211,6 +1339,7 @@ function bindSettingsEvents() {
             if (document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea')) return;
             settingsState.view = await invoke<SettingsView>('get_settings');
             renderSettings();
+            if (settingsState.section === 'storage') void measureTasks();
         }),
     );
 }

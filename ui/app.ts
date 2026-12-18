@@ -10,9 +10,13 @@ import type { Relay } from './rust/Relay.ts';
 import type { ServiceView } from './rust/ServiceView.ts';
 import type { Status } from './rust/Status.ts';
 import type { Usage } from './rust/Usage.ts';
+import type { Spending } from './rust/Spending.ts';
+import { agentState } from './agents.ts';
+import { projectTitle } from './agents-logic.ts';
 import * as MailLogic from './mail-logic.ts';
 import * as ServicesLogic from './services-logic.ts';
 import * as SettingsLogic from './settings-logic.ts';
+import { openBrowser } from './browse.ts';
 import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
 
@@ -29,12 +33,16 @@ type AppState = {
     detail: MailDetail | null;
     tab: string;
     device: string;
+    /** The preview's colours: as written, or darkened the way a mail app does it. */
+    scheme: MailLogic.Scheme;
     search: string;
     services: ServiceView[];
     smtp: MailServerStatus | null;
     /** What the log drawer shows: a service's id, or `agent:<id>` for an agent's app. */
     logServiceId: string | null;
     usage: Usage | null;
+    /** What agents spent in the last seven days. */
+    spending: Spending | null;
     /** How each mail's links fared when last checked, by mail id. */
     linkChecks: Record<string, LinkCheck[]>;
     /** The mail whose links are being checked. */
@@ -52,11 +60,13 @@ const state: AppState = {
     detail: null,
     tab: 'html',
     device: 'desktop',
+    scheme: 'light',
     search: '',
     services: [],
     smtp: null,
     logServiceId: null,
     usage: null,
+    spending: null,
     linkChecks: {},
     checkingLinks: null,
     inbox: null,
@@ -171,7 +181,7 @@ function envBlock(lines: EnvLine[]): string {
     return `<div class="env-block">${rows}<button class="icon-button env-copy" title="Copy" data-copy="${escapeHtml(text)}">${icons.copy}</button></div>`;
 }
 
-/** The stack the user last picked for .env lines: Laravel, Rails, Django, … */
+/** The stack the user last picked for .env lines: plain URLs, or a framework's own names. */
 function currentStack(): string {
     return EnvLogic.stackOf(localStorage.getItem('vixen.stack')).id;
 }
@@ -547,7 +557,13 @@ function renderMailDetail() {
 
     const tab = (id: string, label: string, disabled = false) =>
         `<button data-tab="${id}" class="${state.tab === id ? 'active' : ''}" ${disabled ? 'disabled' : ''}>${label}</button>`;
-    const device = (id: string) => `<button data-device="${id}" title="${id}" class="${state.device === id ? 'active' : ''}">${icons[id]}</button>`;
+    const deviceNames: Record<string, string> = { desktop: 'Desktop width', tablet: 'Tablet width', mobile: 'Phone width' };
+    const device = (id: string) =>
+        `<button data-device="${id}" title="${deviceNames[id]}" aria-label="${deviceNames[id]}" class="${state.device === id ? 'active' : ''}">${icons[id]}</button>`;
+    const schemes = MailLogic.SCHEMES.map(
+        (scheme) =>
+            `<button data-scheme="${scheme.id}" title="${escapeHtml(scheme.help)}" aria-pressed="${state.scheme === scheme.id}" class="${state.scheme === scheme.id ? 'active' : ''}">${escapeHtml(scheme.label)}</button>`,
+    ).join('');
 
     container.innerHTML = `
         <div class="detail-header" data-tauri-drag-region>
@@ -575,8 +591,9 @@ function renderMailDetail() {
                 ${tab('links', `Links${detail.links.length ? ` ${detail.links.length}` : ''}`)}
                 ${tab('apps', `Mail apps${detail.issues.length ? ` ${detail.issues.length}` : ''}`)}
             </div>
-            <div class="segmented" ${state.tab === 'html' ? '' : 'hidden'}>
-                ${device('desktop')}${device('tablet')}${device('mobile')}
+            <div class="preview-controls" ${state.tab === 'html' ? '' : 'hidden'}>
+                <div class="segmented" role="group" aria-label="Colours: light, or dark the way a mail app makes it">${schemes}</div>
+                <div class="segmented" role="group" aria-label="Width">${device('desktop')}${device('tablet')}${device('mobile')}</div>
             </div>
         </div>
         <div class="detail-body" id="detail-body"></div>`;
@@ -590,7 +607,7 @@ function renderMailBody() {
     if (!body || !detail) return;
 
     if (state.tab === 'html' && detail.html) {
-        body.innerHTML = `<div class="preview-stage" style="height:100%"><iframe class="preview-frame ${state.device}" sandbox="allow-same-origin" style="height:100%"></iframe></div>`;
+        body.innerHTML = `<div class="preview-stage ${state.scheme === 'light' ? '' : 'dark'}" style="height:100%"><iframe class="preview-frame ${state.device}" sandbox="allow-same-origin" style="height:100%"></iframe></div>`;
         const frame = body.querySelector('iframe');
         if (!frame) return;
         frame.addEventListener('load', () => {
@@ -612,7 +629,7 @@ function renderMailBody() {
             });
             frame.contentDocument?.addEventListener('mousedown', () => ContextMenu.close());
         });
-        frame.srcdoc = detail.html;
+        frame.srcdoc = MailLogic.darkenedHtml(detail.html, state.scheme);
     } else if (state.tab === 'links') {
         body.innerHTML = linksHtml(detail);
     } else if (state.tab === 'apps') {
@@ -803,7 +820,7 @@ function serviceCard(service: ServiceView): string {
             <label class="checkbox"><input type="checkbox" data-autostart="${service.id}" ${service.autostart ? 'checked' : ''}> Start with Vixen</label>
             ${service.can_create_database ? `<button class="button button-ghost" data-databases="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to see its databases"'}>Databases</button>` : ''}
             ${ServicesLogic.isAddedVersion(service) ? `<button class="button button-ghost" data-remove-version="${escapeHtml(service.id)}" ${on || busy ? 'disabled title="Stop it to remove it"' : ''}>Remove</button>` : ''}
-            ${['redis', 'mongodb'].includes(service.kind) ? `<button class="button button-ghost" data-open-db="${service.id}" ${status === 'running' ? '' : 'disabled'} title="Open in TablePlus">Open</button>` : ''}
+            ${['redis', 'mongodb'].includes(service.kind) ? `<button class="button button-ghost" data-browse="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to browse it"'}>Browse</button>` : ''}
             <button class="button button-ghost" data-env="${service.id}">${icons.code} .env</button>
             <button class="button button-ghost" data-logs="${service.id}">${icons.logs} Logs</button>
             <button class="icon-button" data-folder="${service.id}" title="Open data folder">${icons.folder}</button>`
@@ -1035,6 +1052,14 @@ function bindEvents() {
             state.tab = target.dataset.tab;
             renderMailDetail();
         }
+        if (target.dataset.scheme) {
+            state.scheme = MailLogic.SCHEMES.find((scheme) => scheme.id === target.dataset.scheme)?.id ?? 'light';
+            document.querySelectorAll<HTMLElement>('[data-scheme]').forEach((button) => {
+                button.classList.toggle('active', button === target);
+                button.setAttribute('aria-pressed', String(button === target));
+            });
+            renderMailBody();
+        }
         if (target.dataset.device) {
             state.device = target.dataset.device;
             $('#detail-body iframe')?.setAttribute('class', `preview-frame ${state.device}`);
@@ -1065,7 +1090,7 @@ function bindEvents() {
         if (target.dataset.databases) void openDatabases(target.dataset.databases);
         if (target.dataset.addVersion) showVersionMenu(target, target.dataset.addVersion);
         if (target.dataset.removeVersion) void removeVersion(target.dataset.removeVersion).catch(() => {});
-        if (target.dataset.openDb) void call('open_database', { id: target.dataset.openDb }).catch(() => {});
+        if (target.dataset.browse) void openBrowser(target.dataset.browse);
         if (target.dataset.folder) void call('open_data_folder', { id: target.dataset.folder });
     });
 
@@ -1148,38 +1173,71 @@ async function listenToBackend() {
         state.usage = payload;
         renderUsage();
     });
+    await listen<Spending>('spending-changed', ({ payload }) => {
+        state.spending = payload;
+        renderUsage();
+    });
     await listen<string>('navigate', ({ payload }) => setView(payload));
 }
 
-/** The Claude plan's session and weekly usage: a ring in the sidebar's footer, with a card for the details. */
+/**
+ * The Claude plan's session and weekly usage, and what agents spent in the last seven days:
+ * a ring in the sidebar's footer (a coin when there's no plan to show), with a card for the details.
+ */
 function renderUsage() {
     const usage = need('#usage');
     const meters = SettingsLogic.usageMeters(state.usage, Date.now() / 1000);
     const ring = SettingsLogic.usageRing(meters);
-    usage.hidden = !ring;
-    if (!ring) return;
-    // A circle of radius 7 is about 44 long; the filled part is the session's share.
-    const filled = (ring.percent / 100) * 44;
+    const projects = Object.fromEntries(agentState.projects.map((project) => [project.id, projectTitle(project.name)]));
+    const providers = { [SettingsLogic.CLAUDE_CODE]: 'Claude Code', ...Object.fromEntries(agentState.modelGroups.map((group) => [group.provider, group.label])) };
+    const spent = SettingsLogic.spendingSummary(state.spending, projects, providers);
+    usage.hidden = !ring && !spent;
+    if (!ring && !spent) return;
     const button = need('#usage-ring');
-    button.className = `nav-item usage-ring ${ring.tone}`;
-    button.title = meters.map((item) => `${item.label === 'Week' ? 'This week' : 'This session'}: ${item.percent}% used`).join('\n');
-    button.innerHTML = `<svg viewBox="0 0 18 18"><circle class="usage-track" cx="9" cy="9" r="7"/><circle class="usage-fill" cx="9" cy="9" r="7" stroke-dasharray="${filled.toFixed(1)} 44"/></svg>`;
-    need('#usage-card').innerHTML =
-        `<div class="usage-card-title">Claude plan</div>` +
-        meters
-            .map(
-                (item) => `
+    button.className = `nav-item usage-ring ${ring?.tone ?? ''}`;
+    button.title = [
+        ...meters.map((item) => `${item.label === 'Week' ? 'This week' : 'This session'}: ${item.percent}% used`),
+        ...(spent ? [`Spent in the last 7 days: ${spent.total}`] : []),
+    ].join('\n');
+    // A circle of radius 7 is about 44 long; the filled part is the session's share.
+    button.innerHTML = ring
+        ? `<svg viewBox="0 0 18 18"><circle class="usage-track" cx="9" cy="9" r="7"/><circle class="usage-fill" cx="9" cy="9" r="7" stroke-dasharray="${((ring.percent / 100) * 44).toFixed(1)} 44"/></svg>`
+        : `<svg class="usage-coin" viewBox="0 0 18 18"><circle cx="9" cy="9" r="7"/><path d="M11 6.5H8.2a1.3 1.3 0 0 0 0 2.6h1.6a1.3 1.3 0 0 1 0 2.6H7M9 5v1.5M9 11.7v1.3"/></svg>`;
+    const plan = meters.length
+        ? `<div class="usage-card-title">Claude plan</div>` +
+          meters
+              .map(
+                  (item) => `
                 <div class="usage-row ${item.tone}">
                     <div class="usage-text"><span>${item.label === 'Week' ? 'This week' : 'This session'}</span><span>${item.percent}%</span></div>
                     <div class="usage-bar"><span style="width:${item.percent}%"></span></div>
                     <div class="usage-reset">${escapeHtml(item.resetText)}</div>
                 </div>`,
+              )
+              .join('') +
+          '<div class="usage-note">Updated whenever an agent runs on Claude Code.</div>'
+        : '';
+    const shares = (title: string, rows: SettingsLogic.SpendingRow[]) =>
+        `<div class="spending-group"><div class="usage-reset">${title}</div>${rows
+            .map(
+                (row) =>
+                    `<div class="spending-row"><span class="spending-name" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}</span><span class="spending-cost">${escapeHtml(row.cost)}</span><div class="usage-bar"><span style="width:${row.percent}%"></span></div></div>`,
             )
-            .join('') +
-        '<div class="usage-note">Updated whenever an agent runs on Claude Code.</div>';
+            .join('')}</div>`;
+    const spending = spent
+        ? `<div class="usage-section" id="usage-spending">
+               <div class="usage-text usage-card-title"><span>Spent in the last 7 days</span><span>${escapeHtml(spent.total)}</span></div>
+               ${shares('By project', spent.projects)}
+               ${shares('By provider', spent.providers)}
+               <div class="usage-note">As each provider reports it. On a Claude plan, Claude Code’s part is what the API would charge; Codex and Gemini report nothing.</div>
+           </div>`
+        : '';
+    need('#usage-card').innerHTML = plan + spending;
 }
 
 function toggleUsageCard(open = need('#usage-card').hidden): void {
+    // Project and provider names may have changed since it was drawn.
+    if (open) renderUsage();
     need('#usage-card').hidden = !open;
     need('#usage-ring').setAttribute('aria-expanded', String(open));
 }
@@ -1194,6 +1252,7 @@ async function init() {
         invoke<MailServerStatus>('mail_server_status'),
         invoke<Usage | null>('claude_usage'),
     ]);
+    state.spending = await invoke<Spending>('spending').catch(() => null);
     state.mails = mails;
     state.services = services;
     state.smtp = smtp;
@@ -1272,6 +1331,7 @@ ContextMenu.register('.service-card[data-service]', (card) => {
         { label: 'Show .env Lines', run: () => showEnv(service.id) },
         { label: 'Copy .env Lines', disabled: !env, run: () => copyText(env) },
         { label: 'Databases…', hidden: !service.can_create_database, disabled: !running, run: () => openDatabases(service.id) },
+        { label: 'Browse…', hidden: !['redis', 'mongodb'].includes(service.kind), disabled: !running, run: () => openBrowser(service.id) },
         {
             label: 'Open in TablePlus',
             hidden: !['mysql', 'postgres', 'redis', 'mongodb'].includes(service.kind),
