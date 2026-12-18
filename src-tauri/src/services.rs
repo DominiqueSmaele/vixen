@@ -2,6 +2,7 @@
 //! each with its own data folder and port. A service can run in more than one version at
 //! once: MySQL 8.0 next to the latest MySQL, each on its own port with its own data.
 
+pub mod browse;
 pub mod databases;
 #[cfg(test)]
 mod real_tests;
@@ -189,7 +190,6 @@ pub struct ServiceView {
     pub version: Option<String>,
     pub status: Status,
     pub data_dir: String,
-    pub env: Vec<(String, String)>,
     /// How any app reaches it, whatever its language: `mysql://root@127.0.0.1:3306`.
     pub url: String,
     pub can_create_database: bool,
@@ -661,7 +661,6 @@ impl ServiceManager {
             version: installed.then(|| self.version(instance)).flatten(),
             status: self.status(instance),
             data_dir: self.data_dir(instance).display().to_string(),
-            env: env_lines(instance.kind(), config.port),
             url: connection_url(instance.kind(), config.port),
             can_create_database: matches!(instance.kind(), "mysql" | "postgres"),
             addable,
@@ -935,32 +934,6 @@ fn connection_url(kind: &str, port: u16) -> String {
     }
 }
 
-/// The `.env` lines a Laravel app needs to use a server of this kind. The screen offers other stacks too.
-fn env_lines(kind: &str, port: u16) -> Vec<(String, String)> {
-    let lines: Vec<(&str, String)> = match kind {
-        "redis" => vec![("REDIS_HOST", "127.0.0.1".into()), ("REDIS_PASSWORD", "null".into()), ("REDIS_PORT", port.to_string())],
-        "mysql" => {
-            vec![("DB_CONNECTION", "mysql".into()), ("DB_HOST", "127.0.0.1".into()), ("DB_PORT", port.to_string()), ("DB_USERNAME", "root".into()), ("DB_PASSWORD", String::new())]
-        }
-        "postgres" => {
-            vec![("DB_CONNECTION", "pgsql".into()), ("DB_HOST", "127.0.0.1".into()), ("DB_PORT", port.to_string()), ("DB_USERNAME", "root".into()), ("DB_PASSWORD", String::new())]
-        }
-        "meilisearch" => vec![("SCOUT_DRIVER", "meilisearch".into()), ("MEILISEARCH_HOST", format!("http://127.0.0.1:{port}")), ("MEILISEARCH_KEY", String::new())],
-        "typesense" => vec![
-            ("SCOUT_DRIVER", "typesense".into()),
-            ("TYPESENSE_HOST", "127.0.0.1".into()),
-            ("TYPESENSE_PORT", port.to_string()),
-            ("TYPESENSE_PROTOCOL", "http".into()),
-            ("TYPESENSE_API_KEY", TYPESENSE_KEY.into()),
-        ],
-        "mongodb" => vec![("DB_CONNECTION", "mongodb".into()), ("MONGODB_URI", format!("mongodb://127.0.0.1:{port}/app"))],
-        "memcached" => vec![("CACHE_STORE", "memcached".into()), ("MEMCACHED_HOST", "127.0.0.1".into()), ("MEMCACHED_PORT", port.to_string())],
-        _ => vec![],
-    };
-
-    lines.into_iter().map(|(key, value)| (key.to_string(), value)).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,8 +1024,6 @@ mod tests {
     fn new_services_tell_apps_how_to_reach_them() {
         assert_eq!(connection_url("mongodb", 27017), "mongodb://127.0.0.1:27017");
         assert_eq!(connection_url("typesense", 8108), "http://127.0.0.1:8108");
-        assert!(env_lines("typesense", 8108).contains(&("TYPESENSE_API_KEY".into(), TYPESENSE_KEY.into())));
-        assert!(env_lines("memcached", 11211).contains(&("MEMCACHED_PORT".into(), "11211".into())));
     }
 
     #[test]

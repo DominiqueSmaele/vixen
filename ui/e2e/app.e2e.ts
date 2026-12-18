@@ -6,7 +6,7 @@ import type { ViteDevServer } from 'vite-plus';
 import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import type { Scenario } from './fake-backend.ts';
 import type { Entry } from '../rust/Entry.ts';
-import { agent, kind, model, project, provider } from '../tests/fixtures.ts';
+import { agent, archivedTask, kind, model, project, provider } from '../tests/fixtures.ts';
 import { Chrome, type Page, startUi, type Viewport } from './harness.ts';
 
 let server: ViteDevServer;
@@ -327,7 +327,9 @@ test('the model menu offers Codex and Gemini once the login shell finds them, an
     await page.click('[data-agent-model="codex|gpt-6.3-astra"]');
     await page.waitFor(`document.querySelector('#model-slot .dropdown-button-label')?.innerText === 'GPT-6.3-Astra'`, 'the pick on the button');
 
+    // The coding CLIs are listed in Settings' Tools section.
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="tools"]');
     await page.waitFor(`document.querySelector('[data-cli-path="codex"]')`, 'the Codex row');
     expect(await page.text('[data-cli-path="codex"]')).toBe('/opt/homebrew/bin/codex');
     expect(await page.text('[data-cli-path="gemini_cli"]')).toBe('/opt/homebrew/bin/gemini');
@@ -346,12 +348,14 @@ test('Codex isn’t offered when it isn’t installed, and Settings says how to 
         ],
         clis: [{ provider: 'codex', name: 'Codex', path: null, help: install }],
     });
+    // With Claude Code the only provider left, the menu has no providers down the side at all.
     await page.click('#model-slot [data-agent-model-menu]');
-    await page.waitFor(`document.querySelector('[data-model-rail="claude_code"]')`, 'the model menu');
-    expect(await page.visible('[data-model-rail="codex"]')).toBe(false);
+    await page.waitFor(`document.querySelector('#model-slot .model-menu [data-agent-model="claude_code|opus"]')`, 'the model menu');
+    expect(await page.eval<number>(`document.querySelectorAll('[data-model-rail], [data-agent-model^="codex|"]').length`), 'nothing of Codex').toBe(0);
     await page.press('Escape');
 
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="tools"]');
     await page.waitFor(`document.querySelector('[data-cli-path="codex"]')`, 'the Codex row');
     expect(await page.text('[data-cli-path="codex"]')).toBe('Not installed');
     expect(await page.eval<string>(`document.querySelector('[data-cli-path="codex"]').closest('.settings-row').innerText`)).toContain(install);
@@ -408,6 +412,34 @@ test('effort is picked in the model menu and named next to the model', async () 
     await page.press('Enter');
     await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
     expect((await page.calls('create_agent'))[0]).toMatchObject({ effort: 'high' });
+});
+
+test('the usage card adds up the week’s spending by project and provider, even without a Claude plan', async () => {
+    const spending = {
+        since: '2026-12-12',
+        total_usd: 12.5,
+        projects: [
+            { id: 'shop', cost_usd: 10 },
+            { id: 'blog', cost_usd: 2.5 },
+        ],
+        providers: [
+            { id: 'claude_code', cost_usd: 8 },
+            { id: 'openrouter', cost_usd: 4.5 },
+        ],
+    };
+    const page = await open({ usage: null, spending, projects: [project({ id: 'blog', name: 'blog', path: '/Users/me/code/blog' })] });
+    await page.waitFor(`!document.querySelector('#usage').hidden`, 'the card’s button, with spending alone');
+    expect(await page.eval<boolean>(`!!document.querySelector('#usage-ring .usage-coin')`), 'a coin, as there is no plan to show').toBe(true);
+    await page.click('#usage-ring');
+    const rows = await page.eval<string[]>(`[...document.querySelectorAll('#usage-spending .spending-row')].map((row) => row.innerText.replace(/\\s+/g, ' ').trim())`);
+    expect(rows).toEqual(['Shop $10.00', 'Blog $2.50', 'Claude Code $8.00', 'openrouter $4.50']);
+    expect(await page.text('#usage-spending')).toContain('Spent in the last 7 days');
+    expect(await page.text('#usage-spending')).toContain('$12.50');
+    expect(await page.text('#usage-card'), 'no plan to show').not.toContain('This session');
+    expect(await page.clipped('#usage-card')).toEqual([]);
+
+    await page.emit('spending-changed', { ...spending, total_usd: 13, projects: [{ id: 'shop', cost_usd: 13 }], providers: [{ id: 'claude_code', cost_usd: 13 }] });
+    await page.waitFor(`document.querySelector('#usage-spending')?.innerText.includes('$13.00')`, 'a new turn’s cost to add up');
 });
 
 test('opening the usage card keeps the window’s content', async () => {
@@ -822,7 +854,125 @@ test('a pasted wide screenshot shows in the composer at its own shape, without a
     expect(await page.eval(`getComputedStyle(document.querySelector('.composer-image')).padding`), 'no mail attachment frame').toBe('0px');
 });
 
-test('a working agent says what it is doing now, and its thoughts open to their text', async () => {
+test('a caught mail previews dark the way Apple Mail and Gmail show it, at every width', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    const inFrame = (expression: string) =>
+        `(() => { const doc = document.querySelector('.preview-frame')?.contentDocument; return doc && doc.querySelector('.welcome') ? ${expression} : null; })()`;
+    const color = (selector: string, property: string) => inFrame(`getComputedStyle(doc.querySelector('${selector}'))['${property}']`);
+    await page.waitFor(`${color('.welcome', 'color')} === 'rgb(20, 20, 20)'`, 'the mail as written, light even in a dark Vixen');
+
+    await page.click('[data-scheme="apple"]');
+    await page.waitFor(`${color('.welcome', 'color')} === 'rgb(200, 200, 200)'`, 'Apple Mail to use the mail’s dark styles');
+    expect(await page.eval(color('body', 'backgroundColor')), 'on a dark page').toBe('rgb(30, 30, 30)');
+    expect(await page.eval(color('a', 'color')), 'links light enough to read').toBe('rgb(74, 163, 255)');
+
+    await page.click('[data-scheme="gmail"]');
+    await page.waitFor(`${color('html', 'filter')}?.includes('invert(1)')`, 'Gmail to invert the mail');
+    expect(await page.eval(color('.welcome', 'color')), 'its dark styles ignored').toBe('rgb(20, 20, 20)');
+
+    // The colours stay while the width changes, and the width while the colours change.
+    await page.click('[data-device="mobile"]');
+    expect(await page.eval<string>(`document.querySelector('.preview-frame').className`)).toContain('mobile');
+    expect(await page.eval(color('html', 'filter'))).toContain('invert(1)');
+    await page.click('[data-scheme="light"]');
+    await page.waitFor(`${color('html', 'filter')} === 'none'`, 'light again');
+    expect(await page.eval<string>(`document.querySelector('.preview-frame').className`)).toContain('mobile');
+    expect(await page.eval<string>(`document.querySelector('[data-scheme="light"]').getAttribute('aria-pressed')`)).toBe('true');
+    expect(await page.clipped('#view-mail')).toEqual([]);
+    const tall = await page.eval<string[]>(
+        `[...document.querySelectorAll('.detail-tabs button')].filter((button) => button.scrollHeight > button.clientHeight + 1).map((button) => button.innerText)`,
+    );
+    expect(tall, 'every label on one line').toEqual([]);
+});
+
+test('storage shows what each task takes, and cleans up only tasks archived over thirty days ago', async () => {
+    const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    const archived = [
+        archivedTask({ id: 'old', project_id: 'shop', title: 'Last month’s spike', archived: { at: daysAgo(40), work: null } }),
+        archivedTask({ id: 'recent', project_id: 'shop', title: 'Yesterday’s fix', archived: { at: daysAgo(1), work: null } }),
+    ];
+    const page = await open({ archived });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="storage"]');
+    await page.waitFor(`document.querySelector('#storage-sizes')?.innerText.includes('1.5 GB')`, 'the sizes to be measured');
+    const rows = await page.eval<string[]>(`[...document.querySelectorAll('#storage-sizes .storage-row .settings-label')].map((label) => label.innerText)`);
+    expect(rows, 'largest first').toEqual(['Add a confirmation page after signing up', 'old-checkout']);
+    expect(await page.text('#storage-sizes')).toContain('All tasks: 1.5 GB');
+    expect(await page.text('#storage-sizes')).toContain('50.0 MB');
+    expect(await page.text('#storage-sizes')).toContain('Left in the worktrees by a task that is gone');
+    await page.click('[data-reveal-path]');
+    expect((await page.calls('reveal_folder')).at(-1)).toEqual({ which: 'worktree', path: '/Users/me/.vixen/worktrees/shop/old-checkout' });
+
+    expect(await page.text('#settings')).toContain('1 archived task was put away more than 30 days ago');
+    await page.click('[data-clean-up]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'to be asked first');
+    expect(await page.text('#dialog')).toContain('Delete 1 archived task?');
+    await page.clickText('#dialog button', 'Delete');
+    await page.waitFor(`window.vixenFake.callsOf('clean_up_archived').length === 1`, 'the clean-up');
+    expect((await page.calls('clean_up_archived'))[0]).toEqual({ days: 30 });
+    await page.waitFor(`document.querySelector('#settings')?.innerText.includes('No archived task is older than 30 days.')`, 'nothing left to clean up');
+    expect(await page.eval<boolean>(`document.querySelector('[data-clean-up]').disabled`)).toBe(true);
+    expect(await page.clipped('#settings')).toEqual([]);
+});
+
+test('Redis shows its databases 0 to 15 with the task each belongs to, their keys and values, and MongoDB its documents a page at a time', async () => {
+    const owner = agent({
+        id: 'owner',
+        project_id: 'shop',
+        title: 'Speed up checkout',
+        branch: 'vixen/speed-up-checkout',
+        env: { port: 8102, database: null, redis_db: 3, mail_user: null, changed: [] },
+    });
+    const page = await open({ browsable: true, agents: [owner] });
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-browse="redis"]');
+    await page.waitFor(`getComputedStyle(document.querySelector('#browse-drawer')).transform === 'none'`, 'the drawer to slide in');
+    await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('greeting')`, 'the keys of the first database with any');
+    const databases = await page.eval<string[]>(`[...document.querySelectorAll('#browse-places [data-place]')].map((row) => row.innerText.replace(/\\n/g, ' · '))`);
+    expect(databases).toHaveLength(16);
+    const heights = await page.eval<number[]>(`[...document.querySelectorAll('#browse-places [data-place]')].map((row) => Math.round(row.getBoundingClientRect().height))`);
+    expect(new Set(heights).size, `empty databases are dimmed, not laid out differently: ${heights.join(', ')}`).toBe(1);
+    expect(databases[3]).toBe('Database 3 · 3 keys · Speed up checkout');
+    expect(await page.eval<string>(`document.querySelector('#browse-places .selected').dataset.place`), 'the first database with keys').toBe('0');
+    await page.click('[data-place="3"]');
+    await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('session:abc')`, 'database 3’s keys');
+    expect(await page.text('#browse-items')).toContain('String · Expires in 10 min');
+
+    await page.click('[data-item="session:abc"]');
+    await page.waitFor(`document.querySelector('#browse-view .browse-text')`, 'the value');
+    expect(await page.text('#browse-view .browse-text'), 'JSON is laid out').toBe('{\n  "user": 1,\n  "cart": [\n    42\n  ]\n}');
+    await page.click('[data-item="user:1"]');
+    await page.waitFor(`document.querySelector('#browse-view .browse-table')`, 'the hash');
+    expect(await page.text('#browse-view .browse-table')).toBe('Field\tValue\nname\tAda\nplan\tpro');
+    expect(await page.calls('redis_value')).toEqual([
+        { id: 'redis', db: 3, key: 'session:abc' },
+        { id: 'redis', db: 3, key: 'user:1' },
+    ]);
+
+    await page.click('#browse-filter');
+    await page.type('user:*');
+    await page.waitFor(`document.querySelectorAll('#browse-items [data-item]').length === 1`, 'the pattern to narrow the keys');
+    expect((await page.calls('redis_keys')).at(-1)).toEqual({ id: 'redis', db: 3, pattern: 'user:*' });
+    expect(await page.clipped('#browse-drawer')).toEqual([]);
+    await page.click('#browse-close');
+    await page.waitFor(`document.querySelector('#browse-drawer').getBoundingClientRect().left >= innerWidth`, 'the drawer to slide away');
+
+    await page.click('[data-browse="mongodb"]');
+    await page.waitFor(`getComputedStyle(document.querySelector('#browse-drawer')).transform === 'none'`, 'the drawer to slide in');
+    await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('orders')`, 'the collections');
+    expect(await page.eval<boolean>(`document.querySelector('#browse-filter-row').hidden`), 'MongoDB has no key pattern').toBe(true);
+    await page.click('[data-item="orders"]');
+    await page.waitFor(`document.querySelector('#browse-page')?.innerText === '1–50 of 120'`, 'the first page');
+    expect(await page.eval<number>(`document.querySelectorAll('#browse-view .browse-document').length`)).toBe(50);
+    await page.clickText('#browse-view button', 'Next');
+    await page.waitFor(`document.querySelector('#browse-page')?.innerText === '51–100 of 120'`, 'the next page');
+    expect(await page.text('#browse-view .browse-document')).toContain('"number": 51');
+    expect((await page.calls('mongo_documents')).at(-1)).toEqual({ id: 'mongodb', db: 'shop', collection: 'orders', skip: 50 });
+});
+
+test('a working agent says what it is doing in the status line alone, and its thoughts open to their text', async () => {
     const busy = agent({
         id: 'busy',
         project_id: 'shop',
@@ -842,13 +992,13 @@ test('a working agent says what it is doing now, and its thoughts open to their 
     const page = await open({ agents: [busy], transcripts: { busy: transcript } }, { width: 1000, height: 700 });
     await openTask(page, 'busy');
 
-    // The status line and the task list say what it does; the running call shows without opening its group.
+    // The status line and the task list say what it does; the conversation doesn't say it twice.
     await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Running npm test…'`, 'the status line to name the command');
     expect(await page.text('#status-line')).toContain('1 tool call');
     expect(await page.visible('#status-line [data-action="stop"]')).toBe(true);
     await page.waitFor(`document.querySelector('.task-card[data-agent="busy"] .task-activity')?.innerText === 'Running npm test…'`, 'the card to say it too');
-    expect(await page.text('.tool-group .tool-list-live')).toContain('npm test');
-    expect(await page.visible('.tool-group .tool-list-live .spinner')).toBe(true);
+    expect(await page.text('.tool-group'), 'only the group, not the running call').toBe('Used a tool\nBash');
+    expect(await page.eval<number>(`document.querySelectorAll('#agent-body .spinner').length`), 'no spinner besides the status line’s').toBe(0);
     await page.waitFor(`/^[1-9]\\d*s$/.test(document.querySelector('#status-elapsed')?.textContent ?? '')`, 'the step’s time to count up');
 
     // A thought is one quiet row that opens to its text.
@@ -857,12 +1007,19 @@ test('a working agent says what it is doing now, and its thoughts open to their 
     await page.waitFor(`document.querySelector('.thought-text')?.innerText.includes('cart.test.js')`, 'the thought to open');
 
     // Updates change only what changed: the user's message stays the same element.
+    // A call that ends leaves its group as it was, so nothing flashes in and out.
     await page.eval(`document.querySelector('.message-user').dataset.marker = 'kept'`);
+    await page.eval(`document.querySelector('.tool-group').dataset.marker = 'kept'`);
     await page.emit('agent-entry', { agent_id: 'busy', index: 3, entry: { ...command, output: '1 failing' } });
     await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Thinking…'`, 'it to think again');
+    expect(await page.eval<string>(`document.querySelector('.tool-group').dataset.marker`)).toBe('kept');
+    // A thought being written is the status line's alone; it joins the conversation once it ends.
     await page.emit('agent-entry', { agent_id: 'busy', index: 4, entry: { kind: 'thinking', text: '', duration_ms: 0, live: true } });
-    await page.waitFor(`document.querySelector('.tool-group .tool-list-live .thought.live')?.innerText === 'Thinking…'`, 'the thought being written to show');
+    await page.waitFor(`document.querySelector('#status-line')?.innerText.includes('Thinking…')`, 'the status line to say it thinks');
+    expect(await page.eval<boolean>(`document.querySelector('#agent-body').innerText.includes('Thinking')`), 'no second “Thinking…”').toBe(false);
+    expect(await page.eval<string>(`document.querySelector('.tool-group').dataset.marker`), 'the group stays put').toBe('kept');
     await page.emit('agent-entry', { agent_id: 'busy', index: 4, entry: { kind: 'thinking', text: '', duration_ms: 3_000, live: false } });
+    await page.waitFor(`document.querySelector('.tool-group')?.innerText.includes('Used a tool')`, 'the group to stay');
     await page.emit('agent-entry', { agent_id: 'busy', index: 5, entry: { kind: 'assistant', text: 'Fixed the' } });
     await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Writing…'`, 'it to be writing');
     expect(await page.eval<string>(`document.querySelector('.message-user').dataset.marker`)).toBe('kept');

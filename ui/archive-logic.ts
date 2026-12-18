@@ -82,4 +82,10 @@ function without(tasks: ArchivedTask[], id: string): ArchivedTask[] {
     return tasks.filter((task) => task.id !== id);
 }
 
-export const Archive = { archivedNote, asAgentView, canRestore, matchSnippet, searchArchived, without };
+/** The tasks archived more than `days` days before `now` (milliseconds), for the clean-up. */
+function archivedBefore(tasks: ArchivedTask[], days: number, now: number): ArchivedTask[] {
+    const before = now - days * 86_400_000;
+    return tasks.filter((task) => task.archived && Date.parse(task.archived.at) < before);
+}
+
+export const Archive = { archivedBefore, archivedNote, asAgentView, canRestore, matchSnippet, searchArchived, without };

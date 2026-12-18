@@ -820,7 +820,7 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                 </label>
                 <label class="field">
                     <span class="field-label">Setup script</span>
-                    <textarea class="input mono" id="ps-script" rows="4" spellcheck="false" placeholder="composer install&#10;php artisan migrate --seed">${escapeHtml(settings.setup_script)}</textarea>
+                    <textarea class="input mono" id="ps-script" rows="4" spellcheck="false" placeholder="npm install&#10;npm run db:migrate">${escapeHtml(settings.setup_script)}</textarea>
                     <span class="field-help">Runs with bash in each new worktree before the agent starts. <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> are set. ${repoScript ? "The project's own <code>.vixen/setup.sh</code> runs after it." : "A <code>.vixen/setup.sh</code> in the project's folder runs too."}</span>
                 </label>
                 <label class="field">
@@ -830,7 +830,7 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                 </label>
                 <label class="field">
                     <span class="field-label">Dev command</span>
-                    <input class="input mono" id="ps-dev" spellcheck="false" value="${escapeHtml(settings.dev_command)}" placeholder="Guessed: artisan serve, npm run dev, rails server, manage.py runserver…">
+                    <input class="input mono" id="ps-dev" spellcheck="false" value="${escapeHtml(settings.dev_command)}" placeholder="Guessed from the project, such as npm run dev">
                     <span class="field-help">How Preview runs the app on the agent's own <code>$PORT</code>.</span>
                 </label>
                 <label class="field">
@@ -1429,46 +1429,46 @@ function isLiveThought(entries: Entry[], index: number, agent: AgentView): boole
     return entry?.kind === 'thinking' && entry.live && index === entries.length - 1 && agent.status === 'working';
 }
 
-/** A thought: "Thought for 12s", which opens to its text when there is one. */
-function thoughtHtml(entry: ThinkingEntry, index: number, agent: AgentView, live: boolean, block: boolean): string {
+/** A thought that ended: "Thought for 12s", which opens to its text when there is one. */
+function thoughtHtml(entry: ThinkingEntry, index: number, agent: AgentView, block: boolean): string {
     const key = `${agent.id}:t${index}`;
     const text = entry.text.trim();
     const open = !!text && agentState.expanded.has(key);
-    const label = `<span>${escapeHtml(Agents.thoughtLabel(entry, live))}</span>`;
-    const marker = live ? '<span class="spinner"></span>' : text ? `<span class="tool-group-chevron">${agentIcons.chevron}</span>` : '<span class="thought-dot"></span>';
+    const label = `<span>${escapeHtml(Agents.thoughtLabel(entry))}</span>`;
+    const marker = text ? `<span class="tool-group-chevron">${agentIcons.chevron}</span>` : '<span class="thought-dot"></span>';
     const row = text ? `<button class="thought-row" data-toggle="${key}" aria-expanded="${open}">${marker}${label}</button>` : `<div class="thought-row">${marker}${label}</div>`;
     return `
-        <div class="${block ? 'block ' : ''}thought ${open ? 'open' : ''} ${live ? 'live' : ''}" data-entry="${index}">
+        <div class="${block ? 'block ' : ''}thought ${open ? 'open' : ''}" data-entry="${index}">
             ${row}
             ${open ? `<div class="thought-text markdown">${Agents.renderMarkdown(text)}</div>` : ''}
         </div>`;
 }
 
-/** A row of an open tool group: a tool call, or a thought between calls. */
+/**
+ * A row of an open tool group: a tool call, or a thought between calls. A thought still going
+ * on isn't drawn: the status line says "Thinking…" until it ends.
+ */
 function groupRowHtml(entries: Entry[], index: number, agent: AgentView): string {
     const entry = entries[index];
     if (entry?.kind === 'tool') return toolRowHtml(entry, index, agent);
-    if (entry?.kind === 'thinking') return thoughtHtml(entry, index, agent, isLiveThought(entries, index, agent), false);
+    if (entry?.kind === 'thinking' && !isLiveThought(entries, index, agent)) return thoughtHtml(entry, index, agent, false);
     return '';
 }
 
-function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView, isLast: boolean): string {
+/**
+ * A run of tool calls as one quiet row that opens to them. It stays still while the agent
+ * works: what it does right now is the status line's, so a quick call doesn't flash a row in
+ * and out of the conversation, and no second spinner turns.
+ */
+function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView): string {
     const key = `${agent.id}:g${indices[0]}`;
     const open = agentState.expanded.has(key);
     const tools = indices.flatMap((index) => {
         const entry = entries[index];
-        return entry?.kind === 'tool' ? [{ entry, index }] : [];
+        return entry?.kind === 'tool' ? [entry] : [];
     });
-    // What's going on in the group now: calls without a result, and a thought being written.
-    const inProgress = indices.filter((index) => {
-        const entry = entries[index];
-        return entry?.kind === 'tool' ? entry.output == null : isLiveThought(entries, index, agent);
-    });
-    const running = isLast && isBusy(agent) && inProgress.length > 0;
-    const errors = tools.filter(({ entry }) => entry.is_error).length;
+    const errors = tools.filter((entry) => entry.is_error).length;
     const count = tools.length;
-    const calling = running && tools.some(({ entry }) => entry.output == null);
-    const label = calling ? `Using ${count === 1 ? 'a tool' : `${count} tools`}` : `Used ${count === 1 ? 'a tool' : `${count} tools`}`;
     // Screenshots show without opening the group: they're what the agent saw.
     const images = Agents.toolImages(entries, indices);
     const shots = images.length
@@ -1477,19 +1477,12 @@ function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView, is
     return `
         <div class="block tool-group ${open ? 'open' : ''}">
             <button class="tool-group-row" data-toggle="${key}">
-                ${running ? '<span class="spinner"></span>' : `<span class="tool-group-chevron">${agentIcons.chevron}</span>`}
-                <span>${label}</span>
+                <span class="tool-group-chevron">${agentIcons.chevron}</span>
+                <span>Used ${count === 1 ? 'a tool' : `${count} tools`}</span>
                 <span class="tool-group-names">${escapeHtml(Agents.toolNames(entries, indices))}</span>
                 ${errors ? `<span class="tool-group-errors">${errors} failed</span>` : ''}
             </button>
-            ${
-                open
-                    ? `<div class="tool-list">${indices.map((index) => groupRowHtml(entries, index, agent)).join('')}</div>`
-                    : running && inProgress.length
-                      ? // Closed, it still shows what it's doing now, without being opened.
-                        `<div class="tool-list tool-list-live">${inProgress.map((index) => groupRowHtml(entries, index, agent)).join('')}</div>`
-                      : ''
-            }
+            ${open ? `<div class="tool-list">${indices.map((index) => groupRowHtml(entries, index, agent)).join('')}</div>` : ''}
             ${shots}
         </div>`;
 }
@@ -1521,8 +1514,9 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
             if (!entry.text.trim()) return '';
             return `<div class="block message-assistant markdown" data-entry="${index}">${markdownOf(entry)}</div>`;
         case 'thinking': {
+            // A thought still going on is the status line's "Thinking…"; it shows once it ends.
             const entries = agentState.transcripts[agent.id] ?? [];
-            return thoughtHtml(entry, index, agent, isLiveThought(entries, index, agent), true);
+            return isLiveThought(entries, index, agent) ? '' : thoughtHtml(entry, index, agent, true);
         }
         case 'permission': {
             if (Agents.isPlan(entry)) return planCardHtml(entry, agent);
@@ -1679,8 +1673,8 @@ function renderTranscript(jumpToBottom = false): void {
     const entries = agentState.transcripts[agent.id] ?? [];
     const stick = jumpToBottom || body.scrollHeight - body.scrollTop - body.clientHeight < 120;
     const previousScroll = body.scrollTop;
-    const blocks = Agents.groupEntries(entries).map((block, position, all) => {
-        const html = block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent, position === all.length - 1) : entryHtml(entries[block.index], block.index, agent);
+    const blocks = Agents.groupEntries(entries).map((block) => {
+        const html = block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent) : entryHtml(entries[block.index], block.index, agent);
         // Every block is one element, an empty one hidden, so blocks and elements line up.
         return html.trim() || '<div hidden></div>';
     });

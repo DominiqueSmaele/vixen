@@ -7,7 +7,7 @@ import type { Provider } from '../rust/Provider.ts';
 import type { Runtime } from '../rust/Runtime.ts';
 import type { ChoiceGroup, Meter } from '../settings-logic.ts';
 import * as logic from '../settings-logic.ts';
-import { kind, model, provider, searchService } from './fixtures.ts';
+import { kind, model, project, provider, searchService } from './fixtures.ts';
 
 test('badges hide at zero and cap at 99+', () => {
     expect(logic.badgeText(0)).toBe('');
@@ -410,4 +410,43 @@ test('only a real view is shown, so a button without one never empties the windo
 
 test('effort grows a level at a time from the model’s own choice to Max', () => {
     expect(['', 'low', 'medium', 'high', 'xhigh', 'max', 'unknown'].map(logic.effortLevel)).toEqual([0, 1, 2, 3, 4, 5, 0]);
+});
+
+test('storage names each task by its project and says what a folder no task owns is', () => {
+    const sizes = [
+        { id: 'a', title: 'Fix the cart', project_id: 'shop', path: '/w/shop/fix-the-cart', archived: false, bytes: 3000 },
+        { id: null, title: 'old-task', project_id: null, path: '/w/shop/old-task', archived: false, bytes: 2000 },
+        { id: 'b', title: 'Earlier work', project_id: 'shop', path: '/w/shop/earlier', archived: true, bytes: 1000 },
+    ];
+    const { rows, total } = logic.storageRows(sizes, [project({ id: 'shop', name: 'shop' })]);
+    expect(total).toBe(6000);
+    expect(rows.map((row) => [row.title, row.detail, row.reveal])).toEqual([
+        ['Fix the cart', 'shop', { id: 'a' }],
+        ['old-task', 'Left in the worktrees by a task that is gone', { path: '/w/shop/old-task' }],
+        ['Earlier work', 'shop · Archived: screenshots only', null],
+    ]);
+    expect(logic.CLEAN_UP_DAYS).toBe(30);
+});
+
+test('the week’s spending reads by project and provider, by the names the user knows', () => {
+    const spending = {
+        since: '2026-12-12',
+        total_usd: 4,
+        projects: [
+            { id: 'shop', cost_usd: 3 },
+            { id: 'gone', cost_usd: 1 },
+        ],
+        providers: [{ id: 'claude_code', cost_usd: 4 }],
+    };
+    const summary = logic.spendingSummary(spending, { shop: 'Shop' }, { claude_code: 'Claude Code' });
+    expect(summary).toEqual({
+        total: '$4.00',
+        projects: [
+            { id: 'shop', label: 'Shop', cost: '$3.00', percent: 75 },
+            { id: 'gone', label: 'gone', cost: '$1.00', percent: 25 },
+        ],
+        providers: [{ id: 'claude_code', label: 'Claude Code', cost: '$4.00', percent: 100 }],
+    });
+    expect(logic.spendingSummary({ ...spending, total_usd: 0, projects: [], providers: [] }, {}, {}), 'nothing spent shows nothing').toBeNull();
+    expect(logic.spendingSummary(null, {}, {})).toBeNull();
 });

@@ -277,6 +277,37 @@ fn open_database(manager: State<Arc<ServiceManager>>, id: String, name: Option<S
     manager.open_in_app(&id, name.as_deref())
 }
 
+/// Redis's databases 0–15 and how many keys each holds.
+#[tauri::command]
+async fn redis_databases(manager: State<'_, Arc<ServiceManager>>, id: String) -> Result<Vec<services::browse::RedisDatabase>, String> {
+    manager.redis_databases(&id).await
+}
+
+#[tauri::command]
+async fn redis_keys(manager: State<'_, Arc<ServiceManager>>, id: String, db: u32, pattern: String) -> Result<services::browse::RedisKeys, String> {
+    manager.redis_keys(&id, db, pattern).await
+}
+
+#[tauri::command]
+async fn redis_value(manager: State<'_, Arc<ServiceManager>>, id: String, db: u32, key: String) -> Result<services::browse::RedisValue, String> {
+    manager.redis_value(&id, db, key).await
+}
+
+#[tauri::command]
+async fn mongo_databases(manager: State<'_, Arc<ServiceManager>>, id: String) -> Result<Vec<services::browse::MongoDatabase>, String> {
+    manager.mongo_databases(&id).await
+}
+
+#[tauri::command]
+async fn mongo_collections(manager: State<'_, Arc<ServiceManager>>, id: String, db: String) -> Result<Vec<services::browse::MongoCollection>, String> {
+    manager.mongo_collections(&id, db).await
+}
+
+#[tauri::command]
+async fn mongo_documents(manager: State<'_, Arc<ServiceManager>>, id: String, db: String, collection: String, skip: u64) -> Result<services::browse::MongoDocuments, String> {
+    manager.mongo_documents(&id, db, collection, skip).await
+}
+
 #[tauri::command]
 fn open_data_folder(manager: State<Arc<ServiceManager>>, id: String) -> Result<(), String> {
     let dir = manager.data_dir_of(&id)?;
@@ -564,6 +595,12 @@ fn set_agent_permission_mode(manager: State<Arc<AgentManager>>, id: String, perm
     manager.set_permission_mode(&id, permission_mode)
 }
 
+/// The last seven days' spending, by project and by provider, for the usage card.
+#[tauri::command]
+fn spending(manager: State<Arc<AgentManager>>) -> agents::spending::Spending {
+    manager.spending()
+}
+
 #[tauri::command]
 fn claude_usage(manager: State<Arc<AgentManager>>) -> Option<agents::stream::Usage> {
     manager.usage()
@@ -603,6 +640,18 @@ fn list_archived(manager: State<Arc<AgentManager>>) -> Vec<agents::ArchivedTask>
 #[tauri::command]
 async fn archive_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Option<String>, String> {
     manager.archive(&id).await
+}
+
+/// What each task takes on disk, for Settings › Storage.
+#[tauri::command]
+async fn task_sizes(manager: State<'_, Arc<AgentManager>>) -> Result<Vec<agents::disk::TaskSize>, String> {
+    manager.task_sizes().await
+}
+
+/// Delete the tasks archived more than `days` days ago.
+#[tauri::command]
+async fn clean_up_archived(manager: State<'_, Arc<AgentManager>>, days: u32) -> Result<agents::disk::CleanUp, String> {
+    Ok(manager.clean_up_archived(days).await)
 }
 
 #[tauri::command]
@@ -978,12 +1027,20 @@ fn play_sound(app: AppHandle, name: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Show Vixen's worktrees or data folder in Finder.
+/// Show Vixen's worktrees or data folder in Finder, or with `path` one folder in the worktrees.
 #[tauri::command]
-fn reveal_folder(state: State<AppState>, manager: State<Arc<AgentManager>>, which: String) -> Result<(), String> {
+fn reveal_folder(state: State<AppState>, manager: State<Arc<AgentManager>>, which: String, path: Option<String>) -> Result<(), String> {
     let folder = match which.as_str() {
         "worktrees" => manager.worktree_root().to_path_buf(),
         "data" => state.data_dir.clone(),
+        "worktree" => {
+            let folder = std::path::PathBuf::from(path.unwrap_or_default());
+            let root = manager.worktree_root().canonicalize().map_err(|e| e.to_string())?;
+            if !folder.canonicalize().is_ok_and(|folder| folder.starts_with(&root) && folder != root) {
+                return Err("That folder is no longer in Vixen's worktrees.".into());
+            }
+            return open_with_system(&[folder.display().to_string()]);
+        }
         _ => return Err(format!("Unknown folder: {which}")),
     };
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
@@ -1144,7 +1201,7 @@ async fn start_mail_server(app: &AppHandle, port: u16) {
             port,
             running: false,
             error: Some(if error.kind() == std::io::ErrorKind::AddrInUse {
-                format!("Port {port} is already in use. Another mail catcher (like Herd Pro) may still be running.")
+                format!("Port {port} is already in use. Another mail catcher may still be running: quit it, or pick another port in Settings › Mail.")
             } else {
                 error.to_string()
             }),
@@ -1358,6 +1415,12 @@ fn main() {
             drop_database,
             open_database,
             open_data_folder,
+            redis_databases,
+            redis_keys,
+            redis_value,
+            mongo_databases,
+            mongo_collections,
+            mongo_documents,
             open_url,
             take_screenshot,
             list_projects,
@@ -1383,6 +1446,7 @@ fn main() {
             stop_agent,
             mark_agent_seen,
             claude_usage,
+            spending,
             set_agent_effort,
             set_agent_model,
             project_branches,
@@ -1412,6 +1476,8 @@ fn main() {
             list_archived,
             archive_agent,
             restore_agent,
+            task_sizes,
+            clean_up_archived,
             open_agent_in,
             get_settings,
             save_preferences,

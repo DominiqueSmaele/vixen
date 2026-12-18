@@ -313,11 +313,10 @@ test('a step keeps the time it began until another step begins', () => {
     expect(logic.stepStart(first, 'tool:1', 5000)).toStrictEqual({ key: 'tool:1', since: 5000 });
 });
 
-test('a thought reads as thinking while it goes on, then as the time it took', () => {
-    expect(logic.thoughtLabel({ kind: 'thinking', text: 'Hmm', duration_ms: 0, live: true }, true)).toBe('Thinking…');
-    expect(logic.thoughtLabel({ kind: 'thinking', text: '', duration_ms: 12_400, live: false }, false)).toBe('Thought for 12s');
-    expect(logic.thoughtLabel({ kind: 'thinking', text: '', duration_ms: 200, live: false }, false)).toBe('Thought for 1s');
-    expect(logic.thoughtLabel({ kind: 'thinking', text: 'Hmm', duration_ms: 0, live: false }, false)).toBe('Thought');
+test('a thought that ended reads as the time it took', () => {
+    expect(logic.thoughtLabel({ kind: 'thinking', text: '', duration_ms: 12_400, live: false })).toBe('Thought for 12s');
+    expect(logic.thoughtLabel({ kind: 'thinking', text: '', duration_ms: 200, live: false })).toBe('Thought for 1s');
+    expect(logic.thoughtLabel({ kind: 'thinking', text: 'Hmm', duration_ms: 0, live: false })).toBe('Thought');
 });
 
 test('browser tools read as actions and their screenshots are collected', () => {

@@ -22,7 +22,7 @@ pub struct Upload {
 }
 
 impl AgentManager {
-    fn attachments_dir(&self, id: &str) -> PathBuf {
+    pub(super) fn attachments_dir(&self, id: &str) -> PathBuf {
         self.data_dir.join("attachments").join(id)
     }
 

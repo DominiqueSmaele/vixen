@@ -20,6 +20,8 @@ import type { SettingsView } from '../rust/SettingsView.ts';
 import type { SetupView } from '../rust/SetupView.ts';
 import type { UpdateStatus } from '../rust/UpdateStatus.ts';
 import type { Usage } from '../rust/Usage.ts';
+import type { TaskSize } from '../rust/TaskSize.ts';
+import type { Spending } from '../rust/Spending.ts';
 import { agent, fileDiff, project, provider } from '../tests/fixtures.ts';
 
 type Handler = (event: { payload: unknown }) => void;
@@ -32,6 +34,12 @@ export type Scenario = {
     archived?: ArchivedTask[];
     transcripts?: Record<string, Entry[]>;
     usage?: Usage | null;
+    /** What Settings › Storage measures each task to take. */
+    sizes?: TaskSize[];
+    /** What agents spent in the last seven days. */
+    spending?: Spending;
+    /** Redis is installed and running, and so is MongoDB, both with data to browse. */
+    browsable?: boolean;
     preferences?: Partial<Preferences>;
     /** Projects besides the shop, which the scenario's tasks are in. */
     projects?: Project[];
@@ -137,7 +145,7 @@ const mails: MailSummary[] = [
 const mailDetail: MailDetail = {
     summary: mails[0],
     cc: [],
-    html: '<p>Welcome to the shop!</p><p><a href="http://127.0.0.1:8101/confirm?token=abc">Confirm your address</a></p>',
+    html: '<style>.welcome{color:rgb(20,20,20)}@media (prefers-color-scheme: dark){.welcome{color:rgb(200,200,200)}}</style><p class="welcome">Welcome to the shop!</p><p><a href="http://127.0.0.1:8101/confirm?token=abc">Confirm your address</a></p>',
     text: 'Welcome to the shop!\nConfirm: http://127.0.0.1:8101/confirm?token=abc',
     headers: [
         ['From', 'Shop <hello@shop.test>'],
@@ -160,7 +168,6 @@ function service(fields: Partial<ServiceView> & Pick<ServiceView, 'id' | 'name' 
         version: '8.4.3',
         status: { state: 'stopped' },
         data_dir: `/opt/homebrew/var/${fields.id}`,
-        env: [],
         url: `${fields.id}://127.0.0.1:${fields.port}`,
         can_create_database: false,
         addable: [],
@@ -169,9 +176,46 @@ function service(fields: Partial<ServiceView> & Pick<ServiceView, 'id' | 'name' 
 }
 
 const services: ServiceView[] = [
-    service({ id: 'mysql', name: 'MySQL', port: 3306, status: { state: 'running' }, can_create_database: true, env: [['DB_HOST', '127.0.0.1']] }),
+    service({ id: 'mysql', name: 'MySQL', port: 3306, status: { state: 'running' }, can_create_database: true }),
     service({ id: 'redis', name: 'Redis', port: 6379, installed: false, version: null, status: { state: 'not_installed' } }),
 ];
+
+/** What the Browse drawer finds in Redis: database 3 is a task's, database 0 the project's own. */
+const redisData: Record<number, { name: string; kind: string; ttl: number; value: { text: string | null; rows: string[][]; length: number } }[]> = {
+    0: [{ name: 'greeting', kind: 'string', ttl: -1, value: { text: 'hello', rows: [], length: 5 } }],
+    3: [
+        {
+            name: 'jobs',
+            kind: 'list',
+            ttl: -1,
+            value: {
+                text: null,
+                rows: [
+                    ['0', 'send-welcome'],
+                    ['1', 'resize-avatar'],
+                ],
+                length: 2,
+            },
+        },
+        { name: 'session:abc', kind: 'string', ttl: 600, value: { text: '{"user":1,"cart":[42]}', rows: [], length: 22 } },
+        {
+            name: 'user:1',
+            kind: 'hash',
+            ttl: -1,
+            value: {
+                text: null,
+                rows: [
+                    ['name', 'Ada'],
+                    ['plan', 'pro'],
+                ],
+                length: 2,
+            },
+        },
+    ],
+};
+
+/** The shop's orders in MongoDB: enough for three pages. */
+const orders = Array.from({ length: 120 }, (_, index) => JSON.stringify({ _id: { $oid: index.toString(16).padStart(24, '0') }, number: index + 1, total: 9.5 }, null, 2));
 
 const preferences: Preferences = {
     appearance: 'dark',
@@ -187,8 +231,8 @@ const preferences: Preferences = {
     max_agents: '',
     agent_budget: '',
     watch_pull_requests: true,
-    editor: '',
-    terminal: '',
+    editor: 'Visual Studio Code',
+    terminal: 'Terminal',
     sound: '',
     banners: true,
     mail_notifications: true,
@@ -305,6 +349,8 @@ const quiet = new Set([
     'stop_agent',
     'mark_all_read',
     'install_update',
+    'reveal_folder',
+    'open_agent_in',
 ]);
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -341,6 +387,27 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             emit('agent-changed', restored);
             return restored;
         }
+        case 'task_sizes':
+            return (
+                scenario.sizes ?? [
+                    {
+                        id: 'ready',
+                        title: 'Add a confirmation page after signing up',
+                        project_id: 'shop',
+                        path: '/Users/me/.vixen/worktrees/shop/add-a-confirmation-page',
+                        archived: false,
+                        bytes: 1_610_612_736,
+                    },
+                    { id: null, title: 'old-checkout', project_id: null, path: '/Users/me/.vixen/worktrees/shop/old-checkout', archived: false, bytes: 52_428_800 },
+                ]
+            );
+        case 'clean_up_archived': {
+            const before = Date.now() - Number(args.days) * 86_400_000;
+            const old = state.archived.filter((task) => task.archived && Date.parse(task.archived.at) < before);
+            state.archived = state.archived.filter((task) => !old.includes(task));
+            for (const task of old) emit('agent-removed', { id: task.id });
+            return { removed: old.length, warning: null };
+        }
         case 'discard_agent':
             state.agents = state.agents.filter((candidate) => candidate.id !== id);
             state.archived = state.archived.filter((candidate) => candidate.id !== id);
@@ -353,9 +420,46 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'get_mail':
             return mailDetail;
         case 'list_services':
-            return services;
+            return scenario.browsable
+                ? [
+                      services[0],
+                      service({ id: 'redis', name: 'Redis', port: 6379, version: '8.0.2', status: { state: 'running' } }),
+                      service({ id: 'mongodb', name: 'MongoDB', port: 27017, version: '8.0.4', status: { state: 'running' } }),
+                  ]
+                : services;
+        case 'redis_databases':
+            return Array.from({ length: 16 }, (_, index) => ({ index, keys: redisData[index]?.length ?? 0 }));
+        case 'redis_keys': {
+            const glob = new RegExp(
+                `^${(typeof args.pattern === 'string' && args.pattern ? args.pattern : '*')
+                    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+                    .replace(/\*/g, '.*')
+                    .replace(/\?/g, '.')}$`,
+            );
+            const keys = (redisData[Number(args.db)] ?? []).filter((key) => glob.test(key.name)).map(({ name, kind, ttl }) => ({ name, kind, ttl }));
+            return { keys, more: false };
+        }
+        case 'redis_value': {
+            const key = (redisData[Number(args.db)] ?? []).find((candidate) => candidate.name === args.key);
+            if (!key) throw 'That key is gone: it may have expired. Refresh the list.';
+            return { kind: key.kind, ttl: key.ttl, cut: false, ...key.value };
+        }
+        case 'mongo_databases':
+            return [{ name: 'shop', size: 81_920 }];
+        case 'mongo_collections':
+            return [
+                { name: 'orders', count: orders.length },
+                { name: 'users', count: 0 },
+            ];
+        case 'mongo_documents': {
+            const skip = Number(args.skip);
+            const documents = args.collection === 'orders' ? orders.slice(skip, skip + 50) : [];
+            return { documents, total: args.collection === 'orders' ? orders.length : 0, skip };
+        }
         case 'mail_server_status':
             return { port: 2525, running: true, error: null };
+        case 'spending':
+            return scenario.spending ?? { since: '2026-12-12', total_usd: 0.45, projects: [{ id: 'shop', cost_usd: 0.45 }], providers: [{ id: 'claude_code', cost_usd: 0.45 }] };
         case 'claude_usage':
             return state.usage;
         case 'get_settings':

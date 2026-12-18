@@ -67,3 +67,11 @@ test('an archived task is drawn as an agent that runs nothing', () => {
     expect('text' in view).toBe(false);
     expect(Archive.without(tasks, 'older').map((task) => task.id)).toEqual(['newer']);
 });
+
+test('clean up finds the tasks archived more than thirty days ago', () => {
+    const now = Date.parse('2026-12-18T12:00:00Z');
+    const at = (iso: string) => archivedTask({ id: iso, archived: { at: iso, work: null } });
+    const old = at('2026-11-17T11:00:00Z');
+    const found = Archive.archivedBefore([old, at('2026-11-19T12:00:00Z'), archivedTask({ id: 'never', archived: null })], 30, now);
+    expect(found.map((task) => task.id)).toEqual([old.id]);
+});

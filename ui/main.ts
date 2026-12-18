@@ -2,6 +2,7 @@
 // views can use each other's functions.
 import { init } from './app.ts';
 import { initAgents } from './agents.ts';
+import { initBrowser } from './browse.ts';
 import { initDatabases } from './databases.ts';
 import { installContextMenu } from './context-menu.ts';
 import { installErrorReports } from './error-reports.ts';
@@ -25,3 +26,4 @@ initPalette();
 void initTerminals();
 void initUpdates();
 initDatabases();
+initBrowser();

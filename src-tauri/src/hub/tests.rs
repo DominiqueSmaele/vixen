@@ -21,7 +21,6 @@ impl Services for FakeServices {
             version: None,
             status: Status::Running,
             data_dir: String::new(),
-            env: vec![("DB_PORT".into(), "3306".into())],
             url: "mysql://root@127.0.0.1:3306".into(),
             can_create_database: true,
             addable: Vec::new(),

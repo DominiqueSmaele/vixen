@@ -15,7 +15,6 @@ const service = (id: string, name: string, addable: string[] = []): ServiceView 
     version: null,
     status: { state: 'stopped' },
     data_dir: '',
-    env: [],
     url: '',
     can_create_database: true,
     addable,

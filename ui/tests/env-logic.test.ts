@@ -11,7 +11,8 @@ test('mail lines point every stack at the catcher', () => {
     expect(value(env.mailLines('node', 2525), 'SMTP_HOST')).toBe('127.0.0.1');
     expect(value(env.mailLines('spring', 2525), 'SPRING_MAIL_PORT')).toBe('2525');
     expect(value(env.mailLines('generic', 2525), 'SMTP_URL')).toBe('smtp://127.0.0.1:2525');
-    expect(env.mailLines('cobol', 2525), 'an unknown stack falls back to the first').toStrictEqual(env.mailLines('laravel', 2525));
+    expect(env.mailLines('cobol', 2525), 'an unknown stack falls back to plain URLs, which suit any app').toStrictEqual(env.mailLines('generic', 2525));
+    expect(env.STACKS[0].id, 'and they come first').toBe('generic');
 });
 
 test("database lines use each stack's own format", () => {
