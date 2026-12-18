@@ -859,6 +859,16 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                     <span class="field-help">Runs before a worktree is removed. ${repoTeardown ? 'Then <code>.vixen/teardown.sh</code> runs.' : 'So does a <code>.vixen/teardown.sh</code>.'}</span>
                 </label>
                 <label class="field">
+                    <span class="field-label">Check</span>
+                    <textarea class="input mono" id="ps-check" rows="2" spellcheck="false" placeholder="npm test">${escapeHtml(settings.check_command ?? '')}</textarea>
+                    <span class="field-help">Runs after each turn that changed files; failures go back to the agent.</span>
+                </label>
+                <label class="field">
+                    <span class="field-label">Tries</span>
+                    <select class="input" id="ps-check-tries">${Agents.CHECK_TRIES.map((tries) => `<option value="${tries}" ${tries === (settings.check_tries ?? 3) ? 'selected' : ''}>${tries === 1 ? 'Once' : `${tries} times`}</option>`).join('')}</select>
+                    <span class="field-help">How often the check may fail in a row before Vixen hands it to you.</span>
+                </label>
+                <label class="field">
                     <span class="field-label">Dev command</span>
                     <input class="input mono" id="ps-dev" spellcheck="false" value="${escapeHtml(settings.dev_command)}" placeholder="Guessed from the project, such as npm run dev">
                     <span class="field-help">How Preview runs the app on the agent's own <code>$PORT</code>.</span>
@@ -906,6 +916,8 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
             clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
             rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
+            check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',
+            check_tries: Number($<HTMLSelectElement>('#ps-check-tries')?.value ?? 3),
         },
     });
     agentState.projects = Agents.upsertById(agentState.projects, saved);
@@ -1530,6 +1542,10 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
             if (entry.text.startsWith('[GitHub] ')) {
                 // News from the agent's pull request, passed on by Vixen.
                 return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.pullRequest} From GitHub</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(9))}</div></div>`;
+            }
+            if (entry.text.startsWith(Agents.CHECK_PREFIX)) {
+                // The project's check failed, and Vixen passed it on.
+                return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.alert} From the check</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(Agents.CHECK_PREFIX.length))}</div></div>`;
             }
             if (entry.text.startsWith('[Vixen] ')) {
                 // A report from one of its agents, sent by Vixen.

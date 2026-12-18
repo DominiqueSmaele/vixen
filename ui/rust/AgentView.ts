@@ -2,6 +2,7 @@
 import type { AgentEnv } from "./AgentEnv.ts";
 import type { AgentStatus } from "./AgentStatus.ts";
 import type { Archived } from "./Archived.ts";
+import type { CheckState } from "./CheckState.ts";
 import type { Checkpoint } from "./Checkpoint.ts";
 import type { ForkedFrom } from "./ForkedFrom.ts";
 import type { ModelChoice } from "./ModelChoice.ts";
@@ -128,4 +129,8 @@ pull_request_watch: Watch,
 /**
  * The line that closes the issue it started from, for its pull request's description.
  */
-closes: string | null, created_at: Stamp, updated_at: Stamp, };
+closes: string | null, 
+/**
+ * How it fares with its project's check.
+ */
+check: CheckState, created_at: Stamp, updated_at: Stamp, };

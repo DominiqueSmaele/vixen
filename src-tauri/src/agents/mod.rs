@@ -6,6 +6,7 @@
 mod archive;
 mod attachments;
 pub mod awake;
+pub mod check;
 mod checkpoint;
 pub mod cli;
 mod codex;
@@ -291,6 +292,9 @@ pub struct Agent {
     /// The line that closes the issue it started from, for its pull request's description.
     #[serde(default)]
     pub closes: Option<String>,
+    /// How it fares with its project's check.
+    #[serde(default)]
+    pub check: check::CheckState,
     pub created_at: Stamp,
     pub updated_at: Stamp,
 }
@@ -472,6 +476,8 @@ pub struct AgentManager {
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     /// One setup at a time per agent that is only looking, while its first changes come in.
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Checks running after agents' turns, each stopped by sending whether it was superseded.
+    checks: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
@@ -688,6 +694,7 @@ impl AgentManager {
             dev: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
+            checks: Mutex::new(HashMap::new()),
             tools: OnceLock::new(),
             code_maps,
         })
@@ -996,6 +1003,7 @@ impl AgentManager {
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: pull_request::Watch::default(),
             closes: None,
+            check: check::CheckState::default(),
             created_at: now,
             updated_at: now,
         };
@@ -1164,6 +1172,10 @@ impl AgentManager {
             "" => "Look at the attached image.",
             text => text,
         };
+        // A message while the check runs takes the turn over: the check runs again after it.
+        if self.stop_check(id, true) {
+            let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
+        }
         let status = self.with_agent(id, |saved| saved.agent.status)?;
         if self.is_archived(id) {
             return Err(ARCHIVED.into());
@@ -1192,6 +1204,10 @@ impl AgentManager {
             saved.agent.error = None;
             saved.agent.unseen = false;
             saved.agent.interrupted = false;
+            // The check gets its tries again with any message besides its own.
+            if !text.starts_with(check::PREFIX) {
+                saved.agent.check.failures = 0;
+            }
             (saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone())
         })?;
         self.keep_checkpoint(id, index, snapshot, after);
@@ -1361,6 +1377,9 @@ impl AgentManager {
 
     /// Interrupt the current turn; the agent stays available for follow-ups.
     pub fn stop(&self, id: &str) -> Result<(), String> {
+        if self.stop_check(id, false) {
+            return Ok(());
+        }
         if !self.running.lock().unwrap().contains_key(id) {
             return Err("The agent isn't running.".into());
         }
@@ -2354,6 +2373,11 @@ impl AgentManager {
         // Text still being written changes many times a second; only the finished text is saved.
         // So is a message's id: the events that come with it save it.
         let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Message { .. });
+        // A turn that ends well is checked first, if the project has a check: it isn't done till then.
+        let mut check = match &event {
+            Event::TurnEnded { is_error: false, .. } => self.check_command(id),
+            _ => None,
+        };
         let outcome = self.change(id, save, |saved| {
             let before = saved.agent.status;
             let worktree = saved.agent.worktree.to_string_lossy().into_owned();
@@ -2378,10 +2402,17 @@ impl AgentManager {
                     });
                 }
                 Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
-                    saved.agent.unreported = saved.agent.reports;
                     saved.agent.cost_usd += cost_usd;
                     saved.agent.tokens += *tokens;
                     spent = Some((saved.agent.project_id.clone(), saved.agent.choice.clone(), *cost_usd));
+                    if saved.transcript.pending_permissions() > 0 {
+                        check = None;
+                    }
+                    if check.is_some() {
+                        saved.agent.status = AgentStatus::Working;
+                        return (index, settled, before != saved.agent.status);
+                    }
+                    saved.agent.unreported = saved.agent.reports;
                     saved.agent.unseen = true;
                     saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
                     let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
@@ -2416,7 +2447,10 @@ impl AgentManager {
         if let Some((project_id, choice, cost)) = spent {
             self.record_spending(&project_id, choice.as_ref(), cost);
         }
-        if matches!(event, Event::TurnEnded { .. }) {
+        if let Some(command) = check {
+            self.refresh_standing(id);
+            self.check_after_turn(id, command);
+        } else if matches!(event, Event::TurnEnded { .. }) {
             self.report_after_turn(id);
             self.refresh_standing(id);
             self.start_queued();
@@ -2762,6 +2796,7 @@ impl AgentManager {
 
     fn kill(&self, id: &str) {
         self.forget_plans(id);
+        self.stop_check(id, true);
         let process = self.running.lock().unwrap().remove(id);
         if let Some(process) = process {
             if let Some(abort) = process.abort {

@@ -273,6 +273,7 @@ test('a working agent is writing while its reply grows', () => {
 test('a tool call without a result says what it is doing with its summary', () => {
     const doing = (name: string, summary: string) => logic.activityText(logic.activity([{ kind: 'user', text: 'Go' }, call(name, summary)], 'working')!);
     expect(doing('Bash', 'npm test')).toBe('Running npm test…');
+    expect(doing('Check', 'npm run check'), 'the project’s check after a turn').toBe('Checking with npm run check…');
     expect(doing('Read', 'src/app.ts')).toBe('Reading src/app.ts…');
     expect(doing('Edit', 'ui/agents.ts')).toBe('Editing ui/agents.ts…');
     expect(doing('mcp__vixen__Write', 'notes.md')).toBe('Writing notes.md…');

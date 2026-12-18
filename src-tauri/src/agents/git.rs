@@ -51,6 +51,22 @@ pub fn checkpoint(worktree: &Path, agent: &str) -> Result<String, String> {
     saved.map_err(|error: String| format!("Vixen couldn't save a snapshot of the files: {error}"))
 }
 
+/// What the worktree holds now, every file git doesn't ignore, as one id: the tree git would
+/// commit, through a copy of the index so nothing in the worktree changes. Equal ids, equal files.
+pub fn fingerprint(worktree: &Path) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let index = run(worktree, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let temp = std::env::temp_dir().join(format!("vixen-fingerprint-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::copy(index.trim(), &temp);
+    let tree = (|| {
+        let env = [("GIT_INDEX_FILE", temp.as_path())];
+        run_with(worktree, &["add", "-A"], &env)?;
+        run_with(worktree, &["write-tree"], &env)
+    })();
+    let _ = std::fs::remove_file(&temp);
+    tree.map(|tree| tree.trim().to_string())
+}
+
 /// Put the worktree's files and branch back as `checkpoint` saved them. Files created since
 /// are removed; files git ignores stay as they are.
 pub fn restore(worktree: &Path, checkpoint: &str) -> Result<(), String> {

@@ -176,6 +176,7 @@ impl AgentManager {
             pull_request_watch: super::pull_request::Watch::default(),
             // The issue is the source's to close.
             closes: None,
+            check: super::check::CheckState::default(),
             created_at: now,
             updated_at: now,
         };

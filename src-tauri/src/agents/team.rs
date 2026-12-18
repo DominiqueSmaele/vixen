@@ -175,6 +175,7 @@ impl AgentManager {
             budget_usd: None,
             pull_request_watch: super::pull_request::Watch::default(),
             closes: None,
+            check: super::check::CheckState::default(),
             created_at: now,
             updated_at: now,
         };

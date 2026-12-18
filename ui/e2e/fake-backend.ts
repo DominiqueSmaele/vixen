@@ -727,6 +727,15 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return scenario.updateFound ?? null;
         case 'refresh_provider_models':
             return { providers: state.providers, preferences: state.preferences };
+        case 'project_settings': {
+            const project = state.projects.find((candidate) => candidate.id === args.projectId);
+            return { settings: project?.settings, repo_script: false, repo_teardown: false };
+        }
+        case 'save_project_settings': {
+            const project = state.projects.find((candidate) => candidate.id === args.projectId);
+            if (project) project.settings = args.settings as Project['settings'];
+            return project;
+        }
         default:
             if (quiet.has(command)) return null;
             unhandled.push(command);

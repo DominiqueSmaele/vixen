@@ -1233,6 +1233,41 @@ test('while the agent writes, the reader can scroll up and stay there, and its r
     await page.waitFor(`document.querySelectorAll('.message-assistant:last-child .message-copy').length === 1`, 'the finished reply to get its Copy button');
 });
 
+test('a project’s check is set in its settings, says when it runs, and a failure reads as the check’s', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Fix the cart', branch: 'vixen/fix-the-cart', base_commit: 'abc123', status: 'working', running: true });
+    const check: Entry = { kind: 'tool', id: 'c1', name: 'Check', summary: 'npm test', input: { command: 'npm test' }, output: null, is_error: false };
+    const transcript: Entry[] = [{ kind: 'user', text: 'Fix the cart.' }, { kind: 'assistant', text: 'Fixed it.' }, check];
+    const page = await open({ agents: [busy], transcripts: { busy: transcript } }, { width: 1100, height: 800 });
+    await openTask(page, 'busy');
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Checking with npm test…'`, 'the status line to say the check runs');
+
+    await page.emit('agent-entry', { agent_id: 'busy', index: 2, entry: { ...check, output: '1 failing\nExit code 1.', is_error: true } });
+    await page.emit('agent-entry', {
+        agent_id: 'busy',
+        index: 3,
+        entry: {
+            kind: 'user',
+            text: "[Check] The project's check `npm test` failed after your turn (try 1 of 3). Its output:\n\n```\n1 failing\n```\n\nFix what it reports, then finish your turn.",
+        },
+    });
+    await page.waitFor(`document.querySelector('.message-report')?.innerText.includes('From the check')`, 'the failure to show as the check’s');
+    expect(await page.text('.message-report')).not.toContain('[Check]');
+
+    await page.click('[data-action="project-settings"]');
+    await page.waitFor(`!!document.querySelector('#ps-check')`, 'the project settings to open');
+    expect(await page.eval<string>(`document.querySelector('#ps-check-tries').value`), 'three tries unless changed').toBe('3');
+    await page.eval(`(() => {
+        document.querySelector('#ps-check').value = 'npm run lint\\nnpm test';
+        const tries = document.querySelector('#ps-check-tries');
+        tries.value = '5';
+    })()`);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the settings to be saved');
+    const [saved] = await page.calls('save_project_settings');
+    expect(saved.settings).toMatchObject({ check_command: 'npm run lint\nnpm test', check_tries: 5 });
+});
+
 test('a plan reads as Markdown and is approved in the mode picked, edited, or sent back with what should change', async () => {
     const planning = agent({
         id: 'planning',

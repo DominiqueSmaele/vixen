@@ -605,7 +605,7 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
     // Transcripts saved before tool names were shortened still have the MCP server's prefix.
     let name = name.strip_prefix("mcp__vixen__").unwrap_or(name);
     let summary = match name {
-        "Bash" => field("command"),
+        "Bash" | "Check" => field("command"),
         "Setup" | "Teardown" => field("name"),
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => path("file_path"),
         "Grep" => {

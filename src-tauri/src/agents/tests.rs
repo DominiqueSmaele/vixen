@@ -1785,6 +1785,87 @@ async fn discarding_removes_the_worktree_branch_and_agent() {
     assert!(fixture.manager.remove_project(&fixture.project.id).is_ok());
 }
 
+fn checks(entries: &[Entry]) -> Vec<(String, bool)> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Tool { name, output: Some(output), is_error, .. } if name == check::TOOL => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn with_check(fixture: &Fixture, command: &str, tries: u32) {
+    let settings = setup::ProjectSettings { check_command: command.into(), check_tries: tries, ..setup::ProjectSettings::default() };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+}
+
+#[tokio::test]
+async fn a_turn_that_changed_files_is_done_once_the_projects_check_passes() {
+    let fixture = Fixture::new("check-passes");
+    with_check(&fixture, "test -f made.txt && echo \"checked on $PORT\"", 3);
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Finished. The check passes.")).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(checks(&transcript), [(format!("checked on {}", view.agent.env.port.unwrap()), false)], "it ran in the worktree with the app's environment");
+    assert!(view.agent.check.passed.is_some());
+    assert!(!fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Finished. Ready for review."), "not done before the check");
+
+    // A follow-up that changes nothing isn't checked again.
+    fixture.manager.send(&id, "Thanks").unwrap();
+    fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count() == 2).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(checks(&fixture.manager.transcript(&id).unwrap()).len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_check_goes_back_to_the_agent_until_it_has_failed_as_often_as_the_project_allows() {
+    let fixture = Fixture::new("check-fails");
+    with_check(&fixture, "echo '1 failing: cart adds items'; exit 1", 2);
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "The check still fails.")).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(checks(&transcript).len(), 2, "{transcript:?}");
+    let sent: Vec<&String> =
+        transcript.iter().filter_map(|entry| if let Entry::User { text, .. } = entry { text.starts_with(check::PREFIX).then_some(text) } else { None }).collect();
+    assert_eq!(sent.len(), 1, "told once, then the tries ran out: {transcript:?}");
+    assert!(sent[0].contains("(try 1 of 2)") && sent[0].contains("1 failing: cart adds items"), "{}", sent[0]);
+    let heard = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap_or_default();
+    assert!(heard.contains("1 failing: cart adds items"), "the agent hears it: {heard}");
+    assert!(entry_texts(&transcript).contains("The check failed 2 times in a row."), "{transcript:?}");
+    assert_eq!(view.agent.check.failures, 2);
+
+    // The user's own message gives the check its tries again.
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).unwrap().check.failures == 1).await;
+}
+
+#[tokio::test]
+async fn stopping_a_running_check_ends_the_turn_and_a_message_takes_its_place() {
+    let fixture = Fixture::new("check-stop");
+    with_check(&fixture, "sleep 30", 3);
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let running = || fixture.manager.transcript(&id).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { name, output: None, .. } if name == check::TOOL));
+    fixture.wait_until(running).await;
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::Working, "working while it checks");
+    fixture.manager.stop(&id).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("The check was stopped."));
+
+    // A message sent while it checks stops it quietly and starts a turn of its own.
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until(|| checks(&fixture.manager.transcript(&id).unwrap()).len() == 1 && running()).await;
+    fixture.manager.send(&id, "Thanks").unwrap();
+    fixture.wait_until(|| checks(&fixture.manager.transcript(&id).unwrap()).len() == 2).await;
+    fixture.wait_until(running).await;
+    fixture.manager.stop(&id).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(entry_texts(&transcript).matches("The check was stopped.").count(), 2, "{transcript:?}");
+}
+
 #[tokio::test]
 async fn gives_each_agent_its_own_app_database_and_setup() {
     let fixture = Fixture::new("environment");
@@ -2558,6 +2639,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 budget_usd: None,
                 pull_request_watch: pull_request::Watch::default(),
                 closes: None,
+                check: check::CheckState::default(),
                 parent_id: None,
                 forked_from: None,
                 session_fork: None,

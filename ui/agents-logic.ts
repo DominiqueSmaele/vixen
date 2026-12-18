@@ -325,6 +325,7 @@ const ACTIVITY_DETAIL = 60;
 const TOOL_VERBS: Record<string, string> = {
     Bash: 'Running',
     Setup: 'Running',
+    Check: 'Checking with',
     Read: 'Reading',
     Write: 'Writing',
     Edit: 'Editing',
@@ -941,6 +942,12 @@ export function copyableText(entry: Entry | undefined): string | null {
     if (entry?.kind !== 'user' && entry?.kind !== 'assistant') return null;
     return entry.text.trim() ? entry.text : null;
 }
+
+/** A message the project's check sent the agent starts with this. */
+export const CHECK_PREFIX = '[Check] ';
+
+/** How often a project's check may fail in a row, as the project settings offer it. */
+export const CHECK_TRIES = [1, 2, 3, 5, 10];
 
 /** Whether an agent's reply is still being written: the last entry while it works. It gets its Copy button once it ends. */
 export function isLiveReply(entries: Entry[], index: number, status: AgentView['status']): boolean {
