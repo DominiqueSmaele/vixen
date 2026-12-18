@@ -15,4 +15,9 @@ path: string, archived: boolean,
 /**
  * Its worktree and the images in its conversation, as allocated on disk.
  */
-bytes: number, };
+bytes: number, 
+/**
+ * For a folder no task here owns: the other build of Vixen with a task in it, whose title
+ * `title` then is. None for a folder left over.
+ */
+kept_by: string | null, };

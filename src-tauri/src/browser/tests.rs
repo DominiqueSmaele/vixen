@@ -47,6 +47,16 @@ pub(crate) async fn site() -> String {
                 "<title>App</title><div id=\"root\"></div>
                  <script>setTimeout(() => { document.getElementById('root').innerHTML = '<h1>Built by script</h1><p>' + 'The cart holds three items. '.repeat(20) + '</p>'; }, 50);</script>",
             ),
+            "/busy" => html(
+                "<title>Busy</title><p id=\"count\">Clicked 0 times</p>
+                 <button onclick=\"fetch('/never')\">Ask the server</button>
+                 <button onclick=\"const p = document.getElementById('count'); p.textContent = 'Clicked ' + (parseInt(p.textContent.split(' ')[1]) + 1) + ' times'\">Count</button>",
+            ),
+            // A server that hangs, or a long poll: it never answers while the test runs.
+            "/never" => {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                Response::text(200, "Too late")
+            }
             _ => Response::text(404, "Not found"),
         }
     }));
@@ -85,6 +95,24 @@ async fn real_browser_fills_in_a_form_submits_it_and_reports_what_the_page_logge
 
     let stale = tab.click(&reference(&outline, "button \"Sign up\"")).await.unwrap_err();
     assert!(stale.contains("Take a new snapshot") || stale.contains("isn't visible"), "{stale}");
+    browser.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_waits_for_a_request_that_never_answers_only_once() {
+    let (browser, base) = (real_browser(), site().await);
+    let tab = browser.tab("agent-1").await.unwrap();
+    let outline = tab.open(&format!("{base}/busy")).await.unwrap();
+
+    let started = std::time::Instant::now();
+    tab.click(&reference(&outline, "button \"Ask the server\"")).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(8), "the click waited {:?} for a request that never answers", started.elapsed());
+
+    let started = std::time::Instant::now();
+    let counted = tab.click(&reference(&outline, "button \"Count\"")).await.unwrap();
+    assert!(counted.contains("Clicked 1 times"), "{counted}");
+    assert!(started.elapsed() < Duration::from_secs(2), "a later click waited {:?} for the hung request", started.elapsed());
     browser.stop().await;
 }
 

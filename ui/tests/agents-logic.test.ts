@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import type { DiffComment, Family, Sections } from '../agents-logic.ts';
+import type { Activity, DiffComment, Family, Sections } from '../agents-logic.ts';
 import * as logic from '../agents-logic.ts';
 import type { AgentStatus } from '../rust/AgentStatus.ts';
 import type { Entry } from '../rust/Entry.ts';
@@ -306,11 +306,29 @@ test('an agent waiting for approval says so, and one that is not running does no
     expect(logic.activity([], 'failed')).toBeNull();
 });
 
-test('a step keeps the time it began until another step begins', () => {
-    const first = logic.stepStart(undefined, 'thinking:1', 1000);
-    expect(first).toStrictEqual({ key: 'thinking:1', since: 1000 });
-    expect(logic.stepStart(first, 'thinking:1', 5000)).toBe(first);
-    expect(logic.stepStart(first, 'tool:1', 5000)).toStrictEqual({ key: 'tool:1', since: 5000 });
+test('a quick tool call never flashes in the status line, and a long one shows once it has lasted', () => {
+    const thinking = (index: number): Activity => ({ key: `thinking:${index}`, kind: 'thinking', verb: 'Thinking', detail: '' });
+    const reading: Activity = { key: 'tool:2', kind: 'tool', verb: 'Reading', detail: 'a.ts' };
+    const testing: Activity = { key: 'tool:4', kind: 'tool', verb: 'Running', detail: 'npm test' };
+    const first = logic.steadyActivity(undefined, thinking(1), 1000);
+    expect(first).toStrictEqual({ activity: thinking(1), since: 1000, next: null });
+
+    // Read answers within 40ms: the line keeps saying it thinks, and keeps counting from 1000.
+    const quick = logic.steadyActivity(first, reading, 5000);
+    expect(quick.activity).toStrictEqual(thinking(1));
+    expect(quick.next).toStrictEqual({ activity: reading, since: 5000 });
+    const after = logic.steadyActivity(quick, thinking(3), 5040);
+    expect([after.activity, after.since, after.next]).toStrictEqual([thinking(3), 1000, null]);
+
+    // npm test goes on: it shows once it has lasted, counted from when it began.
+    const started = logic.steadyActivity(after, testing, 6000);
+    expect(started.activity.key).toBe('thinking:3');
+    expect(logic.steadyActivity(started, testing, 6000 + logic.STEADY_MS - 1).activity.key).toBe('thinking:3');
+    expect(logic.steadyActivity(started, testing, 6000 + logic.STEADY_MS)).toStrictEqual({ activity: testing, since: 6000, next: null });
+
+    // Waiting for the user shows at once.
+    const waiting: Activity = { key: 'waiting', kind: 'waiting', verb: 'Waiting for your approval above', detail: '' };
+    expect(logic.steadyActivity(after, waiting, 7000).activity).toStrictEqual(waiting);
 });
 
 test('a thought that ended reads as the time it took', () => {
@@ -530,7 +548,7 @@ test('running a task again starts from its first message and its picks', () => {
 test('the templates menu says what templates are while there are none, and saves only what is typed', () => {
     const none = () => {};
     const empty = logic.templateMenu([], '', none, none);
-    expect(empty[0]).toMatchObject({ note: true, label: expect.stringMatching(/^Templates are prompts you reuse/) });
+    expect(empty[0]).toMatchObject({ note: true, label: 'Type a prompt, then save it here to reuse it.' });
     expect(empty.at(-1)).toMatchObject({ label: 'Save this prompt as a template…', disabled: true });
     expect(logic.templateMenu([], 'Fix it', none, none).at(-1)).toMatchObject({ disabled: false });
 
@@ -551,10 +569,10 @@ test('a message takes a few small images of known types, and says why it left ot
     const png = { type: 'image/png', size: 1000 };
     expect(logic.attachable([png], 0)).toStrictEqual({ take: [png], problem: null });
     expect(logic.attachable([png, { type: 'application/pdf', size: 10 }], 0).problem).toMatch(/Only PNG, JPEG, GIF and WebP/);
-    expect(logic.attachable([{ type: 'image/png', size: 6 * 1024 * 1024 }], 0).problem).toMatch(/larger than 5 MB/);
+    expect(logic.attachable([{ type: 'image/png', size: 6 * 1024 * 1024 }], 0).problem).toMatch(/over 5 MB/);
     const crowded = logic.attachable([png, png, png], 5);
     expect(crowded.take.length).toBe(1);
-    expect(crowded.problem).toMatch(/up to 6 images/);
+    expect(crowded.problem).toMatch(/Up to 6 images/);
 });
 
 test('a pull request shows its number, and whether it was merged or closed', () => {

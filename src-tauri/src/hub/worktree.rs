@@ -11,6 +11,13 @@ use serde_json::Value;
 
 /// What a research session may use: looking only, so it can't step on the agent's work.
 const RESEARCH_TOOLS: &[&str] = &["Read", "Glob", "Grep", "WebFetch", "WebSearch"];
+/// The models a Claude Code agent may pick for a research session, by Claude Code's names for
+/// the latest of each, quickest first.
+const RESEARCH_MODELS: &[&str] = &["haiku", "sonnet", "opus"];
+
+pub fn research_models() -> Vec<String> {
+    RESEARCH_MODELS.iter().map(|model| (*model).to_string()).collect()
+}
 
 /// Whether `name` is one of the worktree tools.
 pub fn is_worktree_tool(name: &str) -> bool {
@@ -22,7 +29,7 @@ pub fn is_worktree_tool(name: &str) -> bool {
 /// once, when it starts, and an approved plan goes on in the same run.
 pub fn specs(vixen: &VixenTools) -> Vec<Spec> {
     let mut specs: Vec<Spec> = vixen.toolbox.tools(false).into_iter().filter(|spec| !(vixen.read_only && changes_files(&spec.name))).collect();
-    specs.push(engine_tools::task_spec());
+    specs.push(engine_tools::task_spec(&vixen.subagent_models));
     if vixen.permission_mode == plan::PLAN {
         specs.push(plan::exit_plan_spec());
     }
@@ -86,9 +93,13 @@ async fn research(hub: &Hub, agent: &str, vixen: &VixenTools, input: &Value) -> 
     let Some(agents) = hub.agents() else {
         return fail("Vixen's agents aren't available.");
     };
+    let model = match engine_tools::task_model(input, &vixen.subagent_models) {
+        Ok(picked) => picked.or_else(|| vixen.model.clone()),
+        Err(error) => return fail(error),
+    };
     let token = hub.research_token(agent);
     let allowed: Vec<String> = research_specs(vixen).iter().map(|spec| format!("mcp__{}__{}", super::SERVER_NAME, spec.name)).collect();
-    let answer = agents.research(agent, &hub.mcp_config(&token), &allowed, vixen.model.as_deref(), prompt).await;
+    let answer = agents.research(agent, &hub.mcp_config(&token), &allowed, model.as_deref(), prompt).await;
     hub.revoke(&token);
     match answer {
         Ok(answer) => ok(answer),

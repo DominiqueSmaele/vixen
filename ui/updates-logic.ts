@@ -39,6 +39,6 @@ export function busyAgents(statuses: AgentStatus[]): number {
 /** The warning before restarting while agents work; null when none do. */
 export function restartWarning(working: number): string | null {
     if (working <= 0) return null;
-    if (working === 1) return '1 agent is working; restarting stops its turn. It picks up where it left off when you click Continue.';
-    return `${working} agents are working; restarting stops their turns. They pick up where they left off when you click Continue.`;
+    if (working === 1) return '1 agent is working. Click Continue after the restart to resume it.';
+    return `${working} agents are working. Click Continue after the restart to resume them.`;
 }

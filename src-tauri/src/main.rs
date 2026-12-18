@@ -648,6 +648,12 @@ async fn task_sizes(manager: State<'_, Arc<AgentManager>>) -> Result<Vec<agents:
     manager.task_sizes().await
 }
 
+/// Delete a folder under the worktree root that no task owns, from Settings › Storage.
+#[tauri::command]
+async fn delete_leftover_folder(manager: State<'_, Arc<AgentManager>>, path: String) -> Result<(), String> {
+    manager.delete_leftover_folder(std::path::Path::new(&path)).await
+}
+
 /// Delete the tasks archived more than `days` days ago.
 #[tauri::command]
 async fn clean_up_archived(manager: State<'_, Arc<AgentManager>>, days: u32) -> Result<agents::disk::CleanUp, String> {
@@ -1343,6 +1349,11 @@ fn main() {
             agents.set_tools(Arc::new(hub::HubTools(hub.clone())));
             agents.refresh_all();
             agents.watch_pull_requests();
+            agents.keep_awake();
+            let tidy = agents.clone();
+            tauri::async_runtime::spawn(async move {
+                tidy.clear_leftover_folders().await;
+            });
             let started = hub.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = started.start(hub_port(std::env::var("VIXEN_HUB_PORT").ok().as_deref())).await {
@@ -1478,6 +1489,7 @@ fn main() {
             restore_agent,
             task_sizes,
             clean_up_archived,
+            delete_leftover_folder,
             open_agent_in,
             get_settings,
             save_preferences,

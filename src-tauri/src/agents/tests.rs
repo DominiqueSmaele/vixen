@@ -590,6 +590,7 @@ impl MockApi {
             name: "Test AI".into(),
             url: format!("{}/v1/chat/completions", self.url),
             headers: vec![("Authorization".into(), "Bearer sk-test".into())],
+            models: vec!["m".into(), "small".into()],
         };
         AgentOptions { endpoints: HashMap::from([("test".to_string(), endpoint)]), ..AgentOptions::default() }
     }
@@ -768,8 +769,14 @@ async fn an_engine_agent_shows_claudes_thinking_and_a_hidden_thought_as_its_time
     .concat();
     let api = MockApi::start(vec![(200, hidden), (200, Value::String(streamed))]).await;
     let fixture = Fixture::new("engine-thinking");
-    let endpoint =
-        Endpoint { api: crate::providers::Api::Anthropic, kind: "custom_anthropic", name: "Test Claude".into(), url: format!("{}/v1/messages", api.url), headers: Vec::new() };
+    let endpoint = Endpoint {
+        api: crate::providers::Api::Anthropic,
+        kind: "custom_anthropic",
+        name: "Test Claude".into(),
+        url: format!("{}/v1/messages", api.url),
+        headers: Vec::new(),
+        models: Vec::new(),
+    };
     fixture.manager.set_options(AgentOptions { endpoints: HashMap::from([("test".to_string(), endpoint)]), ..AgentOptions::default() });
     let id = fixture.manager.create_with(&fixture.project.id, "Read the readme", Some(on_test("claude-test")), None).unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
@@ -1930,6 +1937,59 @@ async fn storage_shows_what_each_task_takes_and_clean_up_deletes_only_tasks_arch
     assert_eq!(fixture.manager.archived().iter().map(|task| task.agent.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&recent), "the recent one stays");
     assert!(fixture.agent(&live).agent.worktree.exists(), "tasks that aren't archived stay");
     assert_eq!(fixture.manager.clean_up_archived(30).await.removed, 0, "nothing left to clean up");
+}
+
+#[tokio::test]
+async fn folders_no_task_owns_go_by_themselves_when_nothing_in_them_would_be_lost() {
+    let fixture = Fixture::new("leftovers");
+    let task = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    fixture.wait_for(&task, AgentStatus::Idle).await;
+    let own = fixture.agent(&task).agent.worktree;
+    let project_folder = own.parent().unwrap().to_path_buf();
+    let worktree = |name: &str| {
+        let path = project_folder.join(name);
+        git::run(&fixture.test.repo, &["worktree", "add", "-b", &format!("vixen/{name}"), &path.to_string_lossy()]).unwrap();
+        path
+    };
+    let (clean, changed, theirs, young) = (worktree("clean"), worktree("changed"), worktree("theirs"), worktree("young"));
+    std::fs::write(changed.join("notes.txt"), "not committed").unwrap();
+    let empty = project_folder.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    // The debug build has a task in `theirs`; its engine's conversation file is no task.
+    let other = fixture.test.root.join("data.dev").join("agents");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("a1.json"), json!({"agent": {"title": "Their task", "worktree": theirs}, "transcript": {"entries": []}}).to_string()).unwrap();
+    std::fs::write(other.join("a1.engine.json"), "[]").unwrap();
+    let two_hours_ago = std::time::SystemTime::now() - Duration::from_hours(2);
+    for folder in [&clean, &changed, &theirs, &empty] {
+        std::fs::File::open(folder).unwrap().set_modified(two_hours_ago).unwrap();
+    }
+
+    let options = fixture.manager.options.lock().unwrap().clone();
+    fixture.manager.set_options(AgentOptions { clear_leftover_folders: false, ..options.clone() });
+    assert_eq!(fixture.manager.clear_leftover_folders().await, 0, "nothing goes by itself while the setting is off");
+    assert!(clean.exists() && empty.exists());
+    fixture.manager.set_options(options);
+    assert_eq!(fixture.manager.clear_leftover_folders().await, 2, "the clean worktree and the empty folder go");
+    assert!(!clean.exists() && !empty.exists());
+    assert!(git::has_branch(&fixture.test.repo, "vixen/clean"), "its commits stay on its branch");
+    assert!(changed.exists(), "uncommitted changes are never deleted by themselves");
+    assert!(young.exists(), "a folder made a moment ago may be a new task's worktree being set up");
+    assert!(theirs.exists() && own.exists(), "tasks' worktrees stay, the other build's too");
+
+    let sizes = fixture.manager.task_sizes().await.unwrap();
+    let kept = sizes.iter().find(|size| size.path == theirs.display().to_string()).expect("the other build's folder is listed");
+    assert_eq!((kept.title.as_str(), kept.kept_by.as_deref()), ("Their task", Some("Vixen's debug build")));
+    let leftover = sizes.iter().find(|size| size.path == changed.display().to_string()).expect("the folder with changes is listed");
+    assert_eq!((leftover.title.as_str(), leftover.kept_by.as_deref()), ("changed", None));
+
+    let refused = fixture.manager.delete_leftover_folder(&theirs).await.unwrap_err();
+    assert!(refused.contains("“Their task” in Vixen's debug build"), "{refused}");
+    let own_refused = fixture.manager.delete_leftover_folder(&own).await.unwrap_err();
+    assert!(own_refused.contains("Delete the task instead"), "{own_refused}");
+    fixture.manager.delete_leftover_folder(&changed).await.unwrap();
+    assert!(!changed.exists() && git::has_branch(&fixture.test.repo, "vixen/changed"), "deleted on request, its branch kept");
+    assert!(!git::run(&fixture.test.repo, &["worktree", "list"]).unwrap().contains("/changed"), "git forgets the worktree too");
 }
 
 #[tokio::test]
@@ -3370,7 +3430,7 @@ in_claude_code_and_over_the_api! {
 #[tokio::test]
 async fn the_engine_hands_research_to_task_subagents_that_only_look() {
     let api = MockApi::start(vec![
-        (200, tool_reply("", "Task", json!({ "description": "Find the readme", "prompt": "What does the README say?" }))),
+        (200, tool_reply("", "Task", json!({ "description": "Find the readme", "prompt": "What does the README say?", "model": "small" }))),
         (200, tool_reply("", "Read", json!({ "file_path": "README.md" }))),
         (200, text_reply("The README says hello.")),
         (200, text_reply("Done: it says hello.")),
@@ -3385,7 +3445,10 @@ async fn the_engine_hands_research_to_task_subagents_that_only_look() {
         request["tools"].as_array().map(|tools| tools.iter().map(|tool| tool["function"]["name"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()).unwrap_or_default()
     };
     assert!(offered(&api.request(0)).contains(&"Task".to_string()));
+    let task = api.request(0)["tools"].as_array().unwrap().iter().find(|tool| tool["function"]["name"] == "Task").cloned().unwrap();
+    assert_eq!(task["function"]["parameters"]["properties"]["model"]["enum"], json!(["m", "small"]), "the agent picks from the provider's models: {task}");
     let sub = api.request(1);
+    assert_eq!((api.request(0)["model"].as_str(), sub["model"].as_str()), (Some("m"), Some("small")), "the subagent runs on the model the agent picked");
     assert!(sub["messages"][0]["content"].as_str().unwrap_or_default().contains("research subagent"), "{sub}");
     assert_eq!(sub["messages"][1]["content"], "What does the README say?");
     let sub_tools = offered(&sub);
@@ -3394,6 +3457,24 @@ async fn the_engine_hands_research_to_task_subagents_that_only_look() {
     let result = back["messages"].as_array().unwrap().iter().find(|message| message["role"] == "tool").unwrap();
     assert_eq!(result["content"], "The README says hello.");
     assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Done: it says hello."));
+}
+
+#[tokio::test]
+async fn task_subagents_stay_on_their_agents_model_when_the_settings_say_so() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "Task", json!({ "prompt": "What does the README say?" }))),
+        (200, text_reply("The README says hello.")),
+        (200, text_reply("Done.")),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-task-same");
+    fixture.manager.set_options(AgentOptions { subagents_pick_model: false, ..api.options() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Look into the readme", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let task = api.request(0)["tools"].as_array().unwrap().iter().find(|tool| tool["function"]["name"] == "Task").cloned().unwrap();
+    assert!(task["function"]["parameters"]["properties"].get("model").is_none(), "no model to pick: {task}");
+    assert_eq!(api.request(1)["model"], "m");
 }
 
 #[tokio::test]
@@ -3731,6 +3812,12 @@ async fn a_claude_code_agent_on_vixens_tools_starts_without_its_own() {
     assert_eq!(written["result"]["isError"], false, "{written}");
     let worktree = fixture.agent(&id).agent.worktree;
     assert_eq!(std::fs::read_to_string(worktree.join("notes.md")).unwrap(), "hi\n");
+
+    std::fs::write(worktree.join("shot.png"), [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
+    let looked = mcp(port, &hub.token_for(&id), "tools/call", json!({"name": "Read", "arguments": {"file_path": "shot.png"}})).await;
+    assert_eq!(looked["result"]["isError"], false, "{looked}");
+    let picture = &looked["result"]["content"][1];
+    assert_eq!((picture["type"].as_str(), picture["mimeType"].as_str()), (Some("image"), Some("image/png")), "Read shows a picture as one: {looked}");
 }
 
 #[tokio::test]
@@ -3771,7 +3858,16 @@ async fn task_runs_a_research_session_that_can_only_look() {
     fixture.wait_for(&id, AgentStatus::Idle).await;
     let cost_before = fixture.agent(&id).agent.cost_usd;
 
-    let answered = mcp(port, &hub.token_for(&id), "tools/call", json!({"name": "Task", "arguments": {"description": "Find routes", "prompt": "Where are the routes?"}})).await;
+    let listed = mcp(port, &hub.token_for(&id), "tools/list", json!({})).await;
+    let task = listed["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "Task").cloned().unwrap();
+    assert_eq!(task["inputSchema"]["properties"]["model"]["enum"], json!(["haiku", "sonnet", "opus"]), "{task}");
+    let wrong = mcp(port, &hub.token_for(&id), "tools/call", json!({"name": "Task", "arguments": {"prompt": "Where?", "model": "gpt-5"}})).await;
+    assert_eq!(wrong["result"]["isError"], true, "{wrong}");
+    assert!(wrong.to_string().contains("haiku, sonnet, opus"), "{wrong}");
+
+    let answered =
+        mcp(port, &hub.token_for(&id), "tools/call", json!({"name": "Task", "arguments": {"description": "Find routes", "prompt": "Where are the routes?", "model": "haiku"}}))
+            .await;
     let text = answered["result"]["content"][0]["text"].as_str().unwrap().to_string();
     assert_eq!(answered["result"]["isError"], false, "{answered}");
     assert!(text.starts_with("Where are the routes? -> "), "{text}");
@@ -3783,6 +3879,7 @@ async fn task_runs_a_research_session_that_can_only_look() {
     }
     let research = std::fs::read_to_string(fixture.test.root.join("claude.log.research")).unwrap();
     assert!(research.contains("--allowedTools=mcp__vixen__Read,mcp__vixen__Glob,mcp__vixen__Grep,mcp__vixen__WebFetch"), "{research}");
+    assert!(research.contains("--model haiku"), "research runs on the model the agent picked: {research}");
     assert!((fixture.agent(&id).agent.cost_usd - cost_before - 0.25).abs() < 1e-9, "its cost is the agent's");
 
     let after = mcp(port, &hub.token_for(&id), "tools/list", json!({})).await;
@@ -4615,4 +4712,18 @@ fn an_agent_saved_before_forks_loads_with_no_fork_and_its_checkpoints() {
     let saved: Saved = serde_json::from_str(saved).unwrap();
     assert_eq!((saved.agent.forked_from, saved.agent.session_fork, saved.agent.last_message), (None, None, None));
     assert_eq!(saved.agent.checkpoints, vec![Checkpoint { entry: 0, commit: "c0".into(), after: None }]);
+}
+
+#[tokio::test]
+async fn the_mac_stays_awake_only_while_a_task_works_and_the_setting_is_on() {
+    let fixture = Fixture::new("awake");
+    let id = fixture.manager.create(&fixture.project.id, "Hello").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_options(AgentOptions { keep_awake: true, ..AgentOptions::default() });
+    assert!(!fixture.manager.wants_awake(), "a task that is done lets it sleep");
+
+    fixture.manager.agents.lock().unwrap().get_mut(&id).unwrap().agent.status = AgentStatus::Working;
+    assert!(fixture.manager.wants_awake());
+    fixture.manager.set_options(AgentOptions { keep_awake: false, ..AgentOptions::default() });
+    assert!(!fixture.manager.wants_awake(), "unless the setting is off");
 }

@@ -78,6 +78,20 @@ This applies to code comments, UI copy, error messages and commit messages alike
 - Buttons and menu items use Title Case verbs: `Copy Code`, `Start Now`, `Add project` follows the existing screen.
 - Notices that come from Vixen itself, inside an agent's conversation, start with `[Vixen]`.
 
+### Help text: short but clear [review]
+
+Help lines under settings and fields, hints, empty states, tooltips and dialog text are read at a glance.
+
+- **One short sentence, about ten words at most.** Two only when the second is a limit the user must know: `"While a task works. A closed lid on battery still sleeps."`
+- **Say only what the label and the control don't already say.** Under "Keep the Mac awake", don't repeat "keep the Mac awake".
+- **Leave out how it works inside** (APFS, process names, which provider reports what), the reasons behind a design, and anything the user can't act on.
+- **Leave out the obvious next step.** "Images over 5 MB were left out." needs no "Attach smaller ones."
+- **One example is enough**: `such as <code>.env</code>`, not a list.
+- **Tooltips name the action and its shortcut**: `"Hide the terminal (⌘J)"`.
+
+Too long: `"As each provider reports it. On a Claude plan, Claude Code’s part is what the API would charge; Codex and Gemini report nothing."`
+Short but clear: `"Claude plans show API prices. Codex and Gemini don’t report spending."`
+
 ### Commits [review]
 
 - **Subject:** imperative, at most about 60 characters, no full stop. Say what the user gets, not which file changed. Write "Queue tasks: start one after another merges", not "Update queue.rs".

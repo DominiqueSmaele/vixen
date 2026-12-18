@@ -231,6 +231,9 @@ const preferences: Preferences = {
     max_agents: '',
     agent_budget: '',
     watch_pull_requests: true,
+    keep_awake: true,
+    subagent_model: '',
+    clear_leftover_folders: true,
     editor: 'Visual Studio Code',
     terminal: 'Terminal',
     sound: '',
@@ -278,6 +281,8 @@ const state = {
     providers: scenario.providers ?? [],
     /** What each agent's pretend shell has been typed since its last Enter. */
     lines: {} as Record<string, string>,
+    /** Leftover folders deleted from Settings › Storage. */
+    deletedFolders: [] as string[],
 };
 
 function setupView(): SetupView {
@@ -397,10 +402,35 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                         path: '/Users/me/.vixen/worktrees/shop/add-a-confirmation-page',
                         archived: false,
                         bytes: 1_610_612_736,
+                        kept_by: null,
                     },
-                    { id: null, title: 'old-checkout', project_id: null, path: '/Users/me/.vixen/worktrees/shop/old-checkout', archived: false, bytes: 52_428_800 },
+                    ...(state.deletedFolders.includes('/Users/me/.vixen/worktrees/shop/old-checkout')
+                        ? []
+                        : [
+                              {
+                                  id: null,
+                                  title: 'old-checkout',
+                                  project_id: null,
+                                  path: '/Users/me/.vixen/worktrees/shop/old-checkout',
+                                  archived: false,
+                                  bytes: 52_428_800,
+                                  kept_by: null,
+                              },
+                          ]),
+                    {
+                        id: null,
+                        title: 'Try the new header',
+                        project_id: null,
+                        path: '/Users/me/.vixen/worktrees/shop/try-the-new-header',
+                        archived: false,
+                        bytes: 1_048_576,
+                        kept_by: "Vixen's debug build",
+                    },
                 ]
             );
+        case 'delete_leftover_folder':
+            state.deletedFolders.push(String(args.path));
+            return null;
         case 'clean_up_archived': {
             const before = Date.now() - Number(args.days) * 86_400_000;
             const old = state.archived.filter((task) => task.archived && Date.parse(task.archived.at) < before);

@@ -31,6 +31,10 @@ own_database: boolean,
  */
 dev_command: string, 
 /**
+ * Clone a Rust project's `target` into each new worktree, so its first build is quick.
+ */
+clone_build_output: boolean, 
+/**
  * What its agents may do without asking, and what they may never do.
  */
 rules: Rules, };

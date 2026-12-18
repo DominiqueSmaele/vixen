@@ -35,6 +35,6 @@ test('agents in a turn, waiting for approval or setting up count as working', ()
 
 test('restarting warns only while agents work, in the right number', () => {
     expect(restartWarning(0)).toBeNull();
-    expect(restartWarning(1)).toBe('1 agent is working; restarting stops its turn. It picks up where it left off when you click Continue.');
-    expect(restartWarning(3)).toBe('3 agents are working; restarting stops their turns. They pick up where they left off when you click Continue.');
+    expect(restartWarning(1)).toBe('1 agent is working. Click Continue after the restart to resume it.');
+    expect(restartWarning(3)).toBe('3 agents are working. Click Continue after the restart to resume them.');
 });

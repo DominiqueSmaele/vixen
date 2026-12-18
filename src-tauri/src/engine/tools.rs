@@ -15,6 +15,8 @@ const MAX_LISTED: usize = 500;
 const DEFAULT_TIMEOUT: u64 = 120;
 const MAX_TIMEOUT: u64 = 600;
 const MAX_PAGE_BYTES: usize = 5 * 1024 * 1024;
+/// The biggest picture Read shows: what one image may weigh in a request to a model.
+const MAX_PICTURE_BYTES: u64 = 5 * 1024 * 1024;
 const WEB_TIMEOUT: Duration = Duration::from_secs(30);
 const SEARCH_RESULTS: usize = 8;
 /// Fewer visible characters than this, with scripts on the page, means the page builds itself.
@@ -52,12 +54,15 @@ pub struct Toolbox {
     pub browser: Option<Arc<crate::browser::Browser>>,
     /// Commands started in the background; they stop when the last copy of the tools goes.
     pub jobs: Arc<super::jobs::Jobs>,
+    /// Where pictures the agent reads are copied, so its conversation keeps them as they were
+    /// even once the file changes or is gone; None shows them from where they are.
+    pub pictures: Option<PathBuf>,
 }
 
 impl Toolbox {
     pub fn new(root: PathBuf, env: Vec<(String, String)>, search: Option<Search>) -> Self {
         let web = reqwest::Client::builder().timeout(WEB_TIMEOUT).user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"), " (coding agent)")).build().unwrap_or_default();
-        Self { root, env, search, web, extras: None, sandbox: None, browser: None, jobs: Arc::default() }
+        Self { root, env, search, web, extras: None, sandbox: None, browser: None, jobs: Arc::default(), pictures: None }
     }
 
     /// Run Bash's commands in a sandbox that keeps their writes inside the worktree.
@@ -79,7 +84,13 @@ impl Toolbox {
             sandbox,
             browser: self.browser.clone(),
             jobs: self.jobs.clone(),
+            pictures: self.pictures.clone(),
         }
+    }
+
+    pub fn with_pictures(mut self, folder: PathBuf) -> Self {
+        self.pictures = Some(folder);
+        self
     }
 
     pub fn with_browser(mut self, browser: Option<Arc<crate::browser::Browser>>) -> Self {
@@ -137,7 +148,7 @@ pub trait Extras: Send + Sync {
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "Read",
-        description: "Read a text file. Lines come back numbered. For long files, read a part with offset (first line, from 1) and limit.",
+        description: "Read a text file, or look at a picture (PNG, JPEG, GIF or WebP). Lines come back numbered. For long files, read a part with offset (first line, from 1) and limit.",
         schema: || {
             json!({"type": "object", "properties": {
                 "file_path": {"type": "string", "description": "Path relative to the project root."},
@@ -158,14 +169,23 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "Edit",
-        description: "Replace text in a file. old_string must appear exactly once (include surrounding lines to make it unique), unless replace_all is true. Read the file first.",
+        description: "Replace text in a file. old_string must appear exactly once (include surrounding lines to make it unique), unless replace_all is true. For several changes to one file, send them together in edits: they apply in order, each to the text the one before left, and if any can't apply the file stays as it was. Read the file first.",
         schema: || {
             json!({"type": "object", "properties": {
                 "file_path": {"type": "string", "description": "Path relative to the project root."},
                 "old_string": {"type": "string", "description": "The exact text to replace."},
                 "new_string": {"type": "string", "description": "The text to put in its place."},
-                "replace_all": {"type": "boolean", "description": "Replace every occurrence."}
-            }, "required": ["file_path", "old_string", "new_string"]})
+                "replace_all": {"type": "boolean", "description": "Replace every occurrence."},
+                "edits": {
+                    "type": "array",
+                    "description": "Several replacements, instead of old_string and new_string.",
+                    "items": {"type": "object", "properties": {
+                        "old_string": {"type": "string"},
+                        "new_string": {"type": "string"},
+                        "replace_all": {"type": "boolean"}
+                    }, "required": ["old_string", "new_string"]}
+                }
+            }, "required": ["file_path"]})
         },
     },
     Tool {
@@ -237,19 +257,36 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
-/// Task, which hands a research question to a subagent that only looks.
-pub fn task_spec() -> Spec {
+/// Task, which hands a research question to a subagent that only looks. `models` are the
+/// ones the agent may pick for it; with none, it runs on the agent's own.
+pub fn task_spec(models: &[String]) -> Spec {
+    let mut properties = json!({
+        "description": { "type": "string", "description": "A few words on what it looks into, shown to the user." },
+        "prompt": { "type": "string", "description": "The question, with everything the subagent needs to know." }
+    });
+    if !models.is_empty() {
+        properties["model"] = json!({
+            "type": "string",
+            "enum": models,
+            "description": "The model that answers; leave it out to use your own. Pick by the question: a small, quick model for finding where things are and what a file says, a bigger one for questions that need careful reasoning."
+        });
+    }
     Spec {
         name: "Task".into(),
-        description: "Hand a research question to a subagent: a fresh conversation on your model that can read, search (Glob, Grep) and look things up on the web, but not change anything. It answers with what it found. Use it to explore a large codebase or several questions at once without filling your own context: several Task calls in one reply run at the same time. Say exactly what to find and what to report back; it can't see this conversation.".into(),
-        schema: json!({
-            "type": "object",
-            "properties": {
-                "description": { "type": "string", "description": "A few words on what it looks into, shown to the user." },
-                "prompt": { "type": "string", "description": "The question, with everything the subagent needs to know." }
-            },
-            "required": ["prompt"]
-        }),
+        description: "Hand a research question to a subagent: a fresh conversation that can read, search (Glob, Grep) and look things up on the web, but not change anything. It answers with what it found. Use it to explore a large codebase or several questions at once without filling your own context: several Task calls in one reply run at the same time. Say exactly what to find and what to report back; it can't see this conversation.".into(),
+        schema: json!({ "type": "object", "properties": properties, "required": ["prompt"] }),
+    }
+}
+
+/// The model a Task call picked from `models`; None when it picked none, to use the agent's own.
+pub fn task_model(input: &Value, models: &[String]) -> Result<Option<String>, String> {
+    let Some(picked) = input["model"].as_str().map(str::trim).filter(|picked| !picked.is_empty()) else { return Ok(None) };
+    if models.iter().any(|model| model == picked) {
+        Ok(Some(picked.to_string()))
+    } else if models.is_empty() {
+        Err("Task runs on your own model here: leave model out.".into())
+    } else {
+        Err(format!("Task can't run on “{picked}”. Pick one of {}, or leave model out to use your own.", models.join(", ")))
     }
 }
 
@@ -917,6 +954,7 @@ pub async fn run(name: &str, input: &Value, toolbox: &Toolbox) -> Outcome {
     let text = |key: &str| input[key].as_str().map(str::to_string);
     let result = match name {
         "Read" => match text("file_path") {
+            Some(path) if super::Attachment::from_path(Path::new(&path)).is_some() => return picture(root, &path, toolbox.pictures.as_deref()),
             Some(path) => read(root, &path, input["offset"].as_u64(), input["limit"].as_u64()),
             None => Err("file_path is required.".to_string()),
         },
@@ -924,9 +962,10 @@ pub async fn run(name: &str, input: &Value, toolbox: &Toolbox) -> Outcome {
             (Some(path), Some(content)) => write(root, &path, &content),
             _ => Err("file_path and content are required.".to_string()),
         },
-        "Edit" => match (text("file_path"), text("old_string"), text("new_string")) {
-            (Some(path), Some(old), Some(new)) => edit(root, &path, &old, &new, input["replace_all"].as_bool().unwrap_or(false)),
-            _ => Err("file_path, old_string and new_string are required.".to_string()),
+        "Edit" => match (text("file_path"), replacements(input)) {
+            (Some(path), Ok(replacements)) => edit(root, &path, &replacements),
+            (None, _) => Err("file_path is required.".to_string()),
+            (_, Err(error)) => Err(error),
         },
         "Glob" => match text("pattern") {
             Some(pattern) => glob(root, &pattern).await,
@@ -1017,6 +1056,30 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     if real.starts_with(&root) { Ok(real) } else { Err(format!("{path} is outside the project. Tools only work inside the agent's worktree.")) }
 }
 
+/// A picture in the project, shown to the model as one; copied into `pictures` when given.
+fn picture(root: &Path, path: &str, pictures: Option<&Path>) -> Outcome {
+    let shown = (|| {
+        let file = resolve(root, path)?;
+        let size = std::fs::metadata(&file).map_err(|e| format!("Couldn't read {path}: {e}"))?.len();
+        if size > MAX_PICTURE_BYTES {
+            return Err(format!(
+                "{path} is too big to show (about {} MB; the most is 5 MB). Make a smaller copy, for example with `sips -Z 1600 {path} --out /tmp/smaller.png`, and read that.",
+                size.div_ceil(1024 * 1024)
+            ));
+        }
+        let Some(folder) = pictures else { return super::Attachment::from_path(&file).ok_or_else(|| format!("{path} isn't a picture Vixen can show.")) };
+        let name = file.file_name().and_then(|name| name.to_str()).unwrap_or("picture");
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or_default();
+        let copy = folder.join(format!("read-{stamp}-{name}"));
+        std::fs::create_dir_all(folder).and_then(|()| std::fs::copy(&file, &copy)).map_err(|e| format!("Vixen couldn't keep a copy of {path} to show: {e}"))?;
+        super::Attachment::from_path(&copy).ok_or_else(|| format!("{path} isn't a picture Vixen can show."))
+    })();
+    match shown {
+        Ok(image) => Outcome { output: format!("{path} is a picture; here it is."), is_error: false, image: Some(image) },
+        Err(error) => fail(error),
+    }
+}
+
 fn read(root: &Path, path: &str, offset: Option<u64>, limit: Option<u64>) -> Result<String, String> {
     let file = resolve(root, path)?;
     if file.is_dir() {
@@ -1054,20 +1117,47 @@ fn write(root: &Path, path: &str, content: &str) -> Result<String, String> {
     Ok(format!("{} {path} ({} lines).", if existed { "Replaced" } else { "Created" }, content.lines().count()))
 }
 
-fn edit(root: &Path, path: &str, old: &str, new: &str, replace_all: bool) -> Result<String, String> {
-    let file = resolve(root, path)?;
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("Couldn't read {path}: {e}"))?;
-    if old.is_empty() {
-        return Err("old_string is empty. Use Write to create a file.".into());
-    }
-    let count = text.matches(old).count();
-    let changed = match (count, replace_all) {
-        (0, _) => return Err(format!("old_string isn't in {path}. Read the file and copy the text exactly, spaces included.")),
-        (1, _) | (_, true) => text.replace(old, new),
-        (n, false) => return Err(format!("old_string appears {n} times in {path}. Add surrounding lines to make it unique, or set replace_all.")),
+/// One change Edit makes: `old` replaced by `new`, everywhere when `all`.
+struct Replacement {
+    old: String,
+    new: String,
+    all: bool,
+}
+
+/// The changes an Edit call asks for: its `edits`, or its one `old_string` and `new_string`.
+fn replacements(input: &Value) -> Result<Vec<Replacement>, String> {
+    let one = |item: &Value| match (item["old_string"].as_str(), item["new_string"].as_str()) {
+        (Some(old), Some(new)) => Some(Replacement { old: old.to_string(), new: new.to_string(), all: item["replace_all"].as_bool().unwrap_or(false) }),
+        _ => None,
     };
-    std::fs::write(&file, changed).map_err(|e| format!("Couldn't write {path}: {e}"))?;
-    Ok(format!("Edited {path} ({} {}).", count, if count == 1 { "replacement" } else { "replacements" }))
+    match input["edits"].as_array().filter(|edits| !edits.is_empty()) {
+        Some(edits) => edits.iter().map(one).collect::<Option<Vec<_>>>().ok_or_else(|| "Each of edits needs old_string and new_string.".to_string()),
+        None => one(input).map(|replacement| vec![replacement]).ok_or_else(|| "old_string and new_string are required, or edits for several replacements.".to_string()),
+    }
+}
+
+/// Make the replacements in order, each in the text the one before left. Nothing is written
+/// unless they all apply.
+fn edit(root: &Path, path: &str, replacements: &[Replacement]) -> Result<String, String> {
+    let file = resolve(root, path)?;
+    let mut text = std::fs::read_to_string(&file).map_err(|e| format!("Couldn't read {path}: {e}"))?;
+    let mut total = 0;
+    for (index, Replacement { old, new, all }) in replacements.iter().enumerate() {
+        let which = if replacements.len() > 1 { format!("Edit {} of {}: ", index + 1, replacements.len()) } else { String::new() };
+        let unchanged = if replacements.len() > 1 { format!(" Nothing was changed; send all {} again.", replacements.len()) } else { String::new() };
+        if old.is_empty() {
+            return Err(format!("{which}old_string is empty. Use Write to create a file.{unchanged}"));
+        }
+        let count = text.matches(old.as_str()).count();
+        text = match (count, all) {
+            (0, _) => return Err(format!("{which}old_string isn't in {path}. Read the file and copy the text exactly, spaces included.{unchanged}")),
+            (1, _) | (_, true) => text.replace(old.as_str(), new),
+            (n, false) => return Err(format!("{which}old_string appears {n} times in {path}. Add surrounding lines to make it unique, or set replace_all.{unchanged}")),
+        };
+        total += count;
+    }
+    std::fs::write(&file, text).map_err(|e| format!("Couldn't write {path}: {e}"))?;
+    Ok(format!("Edited {path} ({total} {}).", if total == 1 { "replacement" } else { "replacements" }))
 }
 
 /// Whether `path` matches a glob: `*` and `?` within a folder, `**` across folders.
@@ -1461,6 +1551,54 @@ mod tests {
         }
         std::os::unix::fs::symlink("/etc", root.join("sneaky")).unwrap();
         assert!(resolve(&root, "sneaky/passwd").is_err(), "symlinks out are refused");
+    }
+
+    #[tokio::test]
+    async fn read_shows_a_picture_from_a_copy_that_outlives_the_file() {
+        let root = project("pictures");
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d];
+        std::fs::write(root.join("shot.PNG"), png).unwrap();
+        let kept = root.join("kept");
+        let read = run("Read", &json!({"file_path": "shot.PNG"}), &tools(&root).with_pictures(kept.clone())).await;
+        assert!(!read.is_error, "{}", read.output);
+        let image = read.image.expect("the picture comes with the answer");
+        assert_eq!(image.media_type, "image/png");
+        assert!(image.path.starts_with(&kept), "a copy is shown: {}", image.path.display());
+        std::fs::remove_file(root.join("shot.PNG")).unwrap();
+        assert!(image.base64().is_some(), "the conversation keeps the picture once the file is gone");
+
+        let in_place = run("Read", &json!({"file_path": "shot.PNG"}), &tools(&root)).await;
+        assert!(in_place.is_error && in_place.output.contains("shot.PNG"), "{}", in_place.output);
+
+        std::fs::File::create(root.join("huge.jpg")).unwrap().set_len(MAX_PICTURE_BYTES + 1).unwrap();
+        let huge = run("Read", &json!({"file_path": "huge.jpg"}), &tools(&root)).await;
+        assert!(huge.is_error && huge.image.is_none() && huge.output.contains("smaller copy"), "{}", huge.output);
+
+        let text = run("Read", &json!({"file_path": "README.md"}), &tools(&root)).await;
+        assert!(text.image.is_none() && text.output.contains("# Demo"), "{}", text.output);
+    }
+
+    #[tokio::test]
+    async fn edit_makes_several_replacements_in_one_call_or_none_at_all() {
+        let root = project("several-edits");
+        std::fs::write(root.join("app.txt"), "name = one\ncolor = red\nsize = small\n").unwrap();
+        let both = json!({"file_path": "app.txt", "edits": [
+            {"old_string": "one", "new_string": "two"},
+            {"old_string": "name = two", "new_string": "title = two"},
+            {"old_string": "e", "new_string": "E", "replace_all": true}
+        ]});
+        let edited = run("Edit", &both, &tools(&root)).await;
+        assert!(!edited.is_error, "{}", edited.output);
+        assert_eq!(std::fs::read_to_string(root.join("app.txt")).unwrap(), "titlE = two\ncolor = rEd\nsizE = small\n", "each edit sees the one before");
+
+        let before = std::fs::read_to_string(root.join("app.txt")).unwrap();
+        let half = json!({"file_path": "app.txt", "edits": [{"old_string": "two", "new_string": "three"}, {"old_string": "blue", "new_string": "green"}]});
+        let refused = run("Edit", &half, &tools(&root)).await;
+        assert!(refused.is_error && refused.output.starts_with("Edit 2 of 2: old_string isn't in app.txt") && refused.output.contains("Nothing was changed"), "{}", refused.output);
+        assert_eq!(std::fs::read_to_string(root.join("app.txt")).unwrap(), before, "the first edit wasn't kept either");
+
+        let incomplete = run("Edit", &json!({"file_path": "app.txt", "edits": [{"old_string": "two"}]}), &tools(&root)).await;
+        assert!(incomplete.is_error && incomplete.output.contains("needs old_string and new_string"), "{}", incomplete.output);
     }
 
     #[tokio::test]

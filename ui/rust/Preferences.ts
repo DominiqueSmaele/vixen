@@ -49,7 +49,19 @@ agent_budget: string,
 /**
  * Tell agents about failed checks and comments on their pull requests.
  */
-watch_pull_requests: boolean, editor: string, terminal: string, sound: string, 
+watch_pull_requests: boolean, 
+/**
+ * Keep the Mac from going to sleep while a task works.
+ */
+keep_awake: boolean, 
+/**
+ * Which model Task subagents run on: one of `SUBAGENT_MODELS`, empty for the agent's pick.
+ */
+subagent_model: string, 
+/**
+ * Delete folders under the worktree root that no task owns, when nothing in them would be lost.
+ */
+clear_leftover_folders: boolean, editor: string, terminal: string, sound: string, 
 /**
  * Show a macOS banner when an agent needs you and Vixen is in the background.
  */

@@ -98,8 +98,8 @@ type AgentState = {
     /** How much more an agent that reached its spending limit may spend, from the Settings page. */
     budgetStep: number;
     templates: Template[];
-    /** When each working agent's current step began (`Agents.stepStart`), for the time the status line counts. */
-    steps: Record<string, { key: string; since: number }>;
+    /** The step each working agent's status line and card show, and since when (`Agents.steadyActivity`). */
+    shown: Record<string, Agents.ShownActivity>;
     /** What each working agent is doing, as the task list says it under the title. */
     activities: Record<string, string>;
 };
@@ -163,7 +163,7 @@ const agentState: AgentState = {
     baseChoice: null,
     budgetStep: 5,
     templates: [],
-    steps: {},
+    shown: {},
     activities: {},
 };
 
@@ -419,7 +419,7 @@ function renderAgentMain(): void {
             <div class="empty">
                 <div class="empty-icon">${agentIcons.bot}</div>
                 <div class="empty-title">Run coding agents side by side</div>
-                <div>Add a git project. Every task gets its own agent, worktree and branch.</div>
+                <div>Add a git project to start.</div>
                 <button class="button button-primary empty-action" data-action="add-project">${agentIcons.folderPlus} Add a project</button>
             </div>`;
         return;
@@ -516,7 +516,7 @@ function renderTerminalPanel(agent: AgentView, { focus = false }: { focus?: bool
         <header class="terminal-head">
             ${agentIcons.terminal}<span class="terminal-title">Terminal</span>
             <span class="terminal-path mono" title="${escapeHtml(agent.worktree)}">${escapeHtml(folder)}</span>
-            <button class="icon-button" data-action="toggle-terminal" title="Hide the terminal (⌘J). Its shell keeps running.">${agentIcons.cross}</button>
+            <button class="icon-button" data-action="toggle-terminal" title="Hide the terminal (⌘J)">${agentIcons.cross}</button>
         </header>
         ${
             state === 'ready'
@@ -550,7 +550,7 @@ function forkedFromHtml(agent: AgentView): string {
 }
 
 function composerHtml(agent: AgentView): string {
-    const placeholder = isBusy(agent) ? 'Add to this task. The agent reads it as soon as it can…' : 'Ask a follow-up…';
+    const placeholder = isBusy(agent) ? 'Add to this task…' : 'Ask a follow-up…';
     return `
         <form class="composer" id="agent-composer">
             ${attachmentsHtml(agent.id)}
@@ -579,12 +579,13 @@ function statusLineHtml(agent: AgentView): string {
                     : archivedFirst
                       ? `Waits for “${escapeHtml(archivedFirst.title)}”, which is archived`
                       : 'The task it waited for was discarded'
-                : 'Starts when another agent finishes: you limit how many work at once';
+                : 'Starts when another agent finishes';
             return `<div class="status-line">${agentIcons.clock} ${why}<button class="link-button" data-action="start-now">Start now</button></div>`;
         }
         case 'working': {
-            const doing = currentActivity(agent);
-            const count = tools ? `<span class="status-count">· ${tools} tool ${tools === 1 ? 'call' : 'calls'}</span>` : '';
+            const doing = shownActivity(agent, agentState.transcripts[agent.id] ?? []);
+            // Always drawn, empty before the first call, so the line keeps its shape as it changes.
+            const count = `<span class="status-count">${tools ? `· ${tools} tool ${tools === 1 ? 'call' : 'calls'}` : ''}</span>`;
             return `<div class="status-line"><span class="spinner"></span><span class="status-activity">${doing ? activityHtml(doing) : 'Working…'}</span><span class="status-elapsed" id="status-elapsed"></span>${count}<button class="link-button" data-action="stop">Stop</button></div>`;
         }
         case 'needs_you':
@@ -613,9 +614,9 @@ function sidePanelHtml(agent: AgentView): string {
             <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="Show ${escapeHtml(agent.worktree)} in Finder">${agentIcons.folder}<span class="panel-name">${escapeHtml(project?.name ?? '')}</span></button>
             ${menuRowHtml('open-in', agentIcons.editor, 'Open in…', !ready)}
             <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
-            <button class="panel-row" data-action="run-again" title="Start a new agent with this task's first message and choices, to change before it starts">${agentIcons.repeat}<span>Run again</span></button>
-            ${agent.role === 'reviewer' ? '' : `<button class="panel-row" data-action="fork" ${Agents.canFork(agent) ? '' : 'disabled'} title="Start a new task from this one's files and conversation as they are now. This task stays as it is.">${agentIcons.fork}<span>Fork</span></button>`}
-            ${looking ? `<div class="panel-row static" title="The agent reads your project as it is. It gets its own worktree and branch the first time it changes something.">${agentIcons.branch}<span>No worktree yet</span></div>` : ''}
+            <button class="panel-row" data-action="run-again" title="Start again with this task's first message">${agentIcons.repeat}<span>Run again</span></button>
+            ${agent.role === 'reviewer' ? '' : `<button class="panel-row" data-action="fork" ${Agents.canFork(agent) ? '' : 'disabled'} title="A new task from this one as it is now">${agentIcons.fork}<span>Fork</span></button>`}
+            ${looking ? `<div class="panel-row static" title="Gets its own worktree once it changes something">${agentIcons.branch}<span>No worktree yet</span></div>` : ''}
         </div>
         ${appSectionHtml(agent, ready)}
         ${standingHtml(agent)}
@@ -811,22 +812,22 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                 <label class="field">
                     <span class="field-label">Files to copy</span>
                     <textarea class="input mono" id="ps-files" rows="2" spellcheck="false">${lines(settings.copy_files)}</textarea>
-                    <span class="field-help">Untracked files from the main checkout into each worktree, one per line, such as <code>.env</code>.</span>
+                    <span class="field-help">Copied into each new worktree, one per line, such as <code>.env</code>.</span>
                 </label>
                 <label class="field">
                     <span class="field-label">Folders to copy</span>
                     <textarea class="input mono" id="ps-folders" rows="2" spellcheck="false">${lines(settings.copy_folders)}</textarea>
-                    <span class="field-help">Installed dependencies, copied as instant APFS clones: <code>vendor</code>, <code>node_modules</code>, <code>.venv</code>…</span>
+                    <span class="field-help">Cloned into each new worktree, such as <code>node_modules</code>.</span>
                 </label>
                 <label class="field">
                     <span class="field-label">Setup script</span>
                     <textarea class="input mono" id="ps-script" rows="4" spellcheck="false" placeholder="npm install&#10;npm run db:migrate">${escapeHtml(settings.setup_script)}</textarea>
-                    <span class="field-help">Runs with bash in each new worktree before the agent starts. <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> are set. ${repoScript ? "The project's own <code>.vixen/setup.sh</code> runs after it." : "A <code>.vixen/setup.sh</code> in the project's folder runs too."}</span>
+                    <span class="field-help">Runs in each new worktree before the agent starts, with <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> set. ${repoScript ? 'Then <code>.vixen/setup.sh</code> runs.' : 'So does a <code>.vixen/setup.sh</code>.'}</span>
                 </label>
                 <label class="field">
                     <span class="field-label">Teardown script</span>
                     <textarea class="input mono" id="ps-teardown" rows="2" spellcheck="false" placeholder="docker compose down">${escapeHtml(settings.teardown_script)}</textarea>
-                    <span class="field-help">Runs in the worktree, with the same variables, before it's archived, discarded or merged away. ${repoTeardown ? "The project's own <code>.vixen/teardown.sh</code> runs after it." : "A <code>.vixen/teardown.sh</code> in the project's folder runs too."}</span>
+                    <span class="field-help">Runs before a worktree is removed. ${repoTeardown ? 'Then <code>.vixen/teardown.sh</code> runs.' : 'So does a <code>.vixen/teardown.sh</code>.'}</span>
                 </label>
                 <label class="field">
                     <span class="field-label">Dev command</span>
@@ -836,17 +837,22 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                 <label class="field">
                     <span class="field-label">Always allow</span>
                     <textarea class="input mono" id="ps-allow" rows="2" spellcheck="false" placeholder="Bash(npm test:*)&#10;WebFetch(domain:docs.rs)">${lines(settings.rules?.allow ?? [])}</textarea>
-                    <span class="field-help">Calls that run without asking, whatever the agent's mode. One rule per line, written like Claude Code's: <code>Bash(npm test:*)</code>, <code>Edit(src/**)</code>, <code>WebFetch(domain:github.com)</code>, or a tool's name alone.</span>
+                    <span class="field-help">Run without asking. One per line, such as <code>Bash(npm test:*)</code> or <code>Edit(src/**)</code>.</span>
                 </label>
                 <label class="field">
                     <span class="field-label">Never allow</span>
                     <textarea class="input mono" id="ps-deny" rows="2" spellcheck="false" placeholder="Bash(git push:*)&#10;Read(.env)">${lines(settings.rules?.deny ?? [])}</textarea>
-                    <span class="field-help">Calls that never run, even if allowed above; the agent is told why. They apply straight away, also to agents that are running.</span>
+                    <span class="field-help">Never run, even if allowed above.</span>
+                </label>
+                <label class="field-check">
+                    <input type="checkbox" id="ps-build" ${(settings.clone_build_output ?? true) ? 'checked' : ''}>
+                    <span><span class="field-label">Copy build output</span>
+                    <span class="field-help">Clone a Rust project's <code>target</code>, so first builds are quick.</span></span>
                 </label>
                 <label class="field-check">
                     <input type="checkbox" id="ps-db" ${settings.own_database ? 'checked' : ''}>
                     <span><span class="field-label">Own database for each agent</span>
-                    <span class="field-help">Vixen creates one on its local MySQL or PostgreSQL, points the worktree's <code>.env</code> at it and drops it when the agent is merged or discarded.</span></span>
+                    <span class="field-help">Created on local MySQL or PostgreSQL, dropped when the task ends.</span></span>
                 </label>
             </div>`,
         actions: [
@@ -869,11 +875,12 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             teardown_script: $<HTMLTextAreaElement>('#ps-teardown')?.value ?? '',
             dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
             own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
+            clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
             rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
         },
     });
     agentState.projects = Agents.upsertById(agentState.projects, saved);
-    toast('Saved. The rules apply straight away; the other settings to new agents.');
+    toast('Saved. Rules apply now, the rest to new agents.');
 }
 
 function renderSidePanel(): void {
@@ -961,7 +968,7 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
 /** The models the menu lists, each with ⌘ and its place for the first nine. */
 function modelListHtml(models: Agents.MenuModel[], groups: Settings.ChoiceGroup[], value: string, query: string): string {
     if (!models.length) {
-        return `<div class="model-none">${query.trim() ? `No model matches “${escapeHtml(query)}”.` : 'Add a provider in Settings to pick from more models.'}</div>`;
+        return `<div class="model-none">${query.trim() ? `No model matches “${escapeHtml(query)}”.` : 'Add a provider in Settings for more models.'}</div>`;
     }
     const runs = modelRuns();
     const check = '<svg class="option-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
@@ -1372,12 +1379,12 @@ function renderNewTask(main: HTMLElement): void {
                 <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a GitHub or Linear issue link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
                     <div class="composer-options">
-                        <button type="button" class="plus-button" data-action="composer-more" aria-haspopup="menu" title="Attach images, use a template, lead a team, or start after another task">${agentIcons.plus}</button>
+                        <button type="button" class="plus-button" data-action="composer-more" aria-haspopup="menu" title="Images, templates, teams and more">${agentIcons.plus}</button>
                         <span id="chips-slot" class="composer-chips">${composerChipsHtml(project)}</span>
                     </div>
                     <div class="composer-actions">
                         <span id="model-slot">${modelPickerHtml(null)}</span>
-                        <button class="send-button" type="submit" title="Start (Enter). Shift+Enter starts a new line; ⌘N opens another new task.">${agentIcons.send}</button>
+                        <button class="send-button" type="submit" title="Start (Enter)">${agentIcons.send}</button>
                     </div>
                 </div>
             </form>
@@ -1505,8 +1512,8 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                         ${images.length ? `<div class="message-images">${images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>` : ''}
                         <div class="bubble">${escapeHtml(entry.text)}</div>
                     </div>
-                    ${Agents.canForkFrom(agent, index) ? `<button class="message-restore" data-fork-from="${index}" aria-label="Fork From Here" title="Fork From Here: start a new task from the files and conversation as they were before this message, with this message to change and send">${agentIcons.fork}</button>` : ''}
-                    ${Agents.canRestore(agent, index) ? `<button class="message-restore" data-restore="${index}" aria-label="Restore Files" title="Restore Files: put the files back to how they were before this message">${agentIcons.undo}</button>` : ''}
+                    ${Agents.canForkFrom(agent, index) ? `<button class="message-restore" data-fork-from="${index}" aria-label="Fork From Here" title="Fork From Here: a new task from just before this message">${agentIcons.fork}</button>` : ''}
+                    ${Agents.canRestore(agent, index) ? `<button class="message-restore" data-restore="${index}" aria-label="Restore Files" title="Restore Files: back to before this message">${agentIcons.undo}</button>` : ''}
                 </div>`;
         }
         case 'assistant':
@@ -1706,11 +1713,33 @@ function renderTranscript(jumpToBottom = false): void {
     }
 }
 
-/** What the selected agent is doing, noting when that step began. */
-function currentActivity(agent: AgentView): Agents.Activity | null {
-    const doing = Agents.activity(agentState.transcripts[agent.id] ?? [], agent.status);
-    if (doing) agentState.steps[agent.id] = Agents.stepStart(agentState.steps[agent.id], doing.key, Date.now());
-    return doing;
+/** Timers that look again once a step that just began has lasted long enough to show, by agent. */
+const activityChecks = new Map<string, ReturnType<typeof setTimeout>>();
+
+/**
+ * What an agent is doing, as its status line and card say it: a new step only once it has
+ * lasted a moment, so quick tool calls don't flash by.
+ */
+function shownActivity(agent: AgentView, entries: Entry[]): Agents.Activity | null {
+    const doing = Agents.activity(entries, agent.status);
+    if (!doing) {
+        delete agentState.shown[agent.id];
+        return null;
+    }
+    const shown = Agents.steadyActivity(agentState.shown[agent.id], doing, Date.now());
+    agentState.shown[agent.id] = shown;
+    if (shown.next && !activityChecks.has(agent.id)) {
+        const wait = Math.max(0, shown.next.since + Agents.STEADY_MS - Date.now()) + 20;
+        activityChecks.set(
+            agent.id,
+            setTimeout(() => {
+                activityChecks.delete(agent.id);
+                noteActivity(agent.id, null);
+                if (selectedAgent()?.id === agent.id) renderStatusLine();
+            }, wait),
+        );
+    }
+    return shown.activity;
 }
 
 /** "Running `npm test`…": the part of a tool call it quotes in code style. */
@@ -1726,7 +1755,7 @@ function renderStatusLine(): void {
     if (line && agent) {
         const html = statusLineHtml(agent);
         if (html !== shownStatusLine || !line.firstElementChild) {
-            line.innerHTML = html;
+            if (!changeStatusWords(line, html)) line.innerHTML = html;
             shownStatusLine = html;
         }
         showStepTime();
@@ -1734,11 +1763,25 @@ function renderStatusLine(): void {
     keepStepTimer();
 }
 
+/**
+ * Change only the words of a working agent's status line, so its spinner keeps turning
+ * rather than starting over. False when the line isn't one to change that way.
+ */
+function changeStatusWords(line: HTMLElement, html: string): boolean {
+    const wanted = elementFrom(html);
+    const [activity, count] = [line.querySelector('.status-activity'), line.querySelector('.status-count')];
+    const [newActivity, newCount] = [wanted.querySelector('.status-activity'), wanted.querySelector('.status-count')];
+    if (!activity || !newActivity || !count || !newCount) return false;
+    activity.innerHTML = newActivity.innerHTML;
+    count.textContent = newCount.textContent;
+    return true;
+}
+
 /** The time the current step has taken, next to what the agent is doing. */
 function showStepTime(): void {
     const agent = selectedAgent();
     const elapsed = $('#status-elapsed');
-    const step = agent ? agentState.steps[agent.id] : undefined;
+    const step = agent ? agentState.shown[agent.id] : undefined;
     if (elapsed) elapsed.textContent = step ? Agents.formatDuration(Date.now() - step.since) : '';
 }
 
@@ -1761,7 +1804,7 @@ function noteActivity(agentId: string, latest: Entry | null, redraw = true): voi
     const agent = agentState.agents.find((candidate) => candidate.id === agentId);
     if (!agent) return;
     // Without its conversation loaded, the latest entry tells enough for one line.
-    const doing = Agents.activity(agentState.transcripts[agentId] ?? (latest ? [latest] : []), agent.status);
+    const doing = shownActivity(agent, agentState.transcripts[agentId] ?? (latest ? [latest] : []));
     const text = doing ? Agents.activityText(doing) : '';
     if (agentState.activities[agentId] === text || !redraw) {
         agentState.activities[agentId] = text;
@@ -1798,10 +1841,7 @@ function renderDiff(): void {
 
     switch (Agents.changesView(agent, files, error)) {
         case 'looking':
-            body.innerHTML = empty(
-                'No changes yet',
-                'The agent only reads your project so far. It gets its own worktree the first time it changes something, and its changes show up here.',
-            );
+            body.innerHTML = empty('No changes yet', 'No changes yet. The agent gets a worktree once it changes something.');
             return;
         case 'preparing':
             body.innerHTML = '<div class="task-empty"><span class="spinner"></span> Setting up the agent’s worktree…</div>';
@@ -1813,7 +1853,7 @@ function renderDiff(): void {
             body.innerHTML = '<div class="task-empty"><span class="spinner"></span> Loading changes…</div>';
             return;
         case 'empty':
-            body.innerHTML = empty('No changes yet', 'Changes the agent makes in its worktree show up here.');
+            body.innerHTML = empty('No changes yet', 'No changes yet.');
             return;
         case 'files':
             break;
@@ -2010,7 +2050,7 @@ async function removeProject(id: string | undefined): Promise<void> {
     if (!project) return;
     const result = await showDialog({
         title: `Remove ${project.name}?`,
-        body: 'Vixen forgets the project. Nothing in the folder is changed.',
+        body: 'The folder itself isn’t touched.',
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Remove', value: 'remove', className: 'button-danger' },
@@ -2867,7 +2907,7 @@ async function listenToAgents(): Promise<void> {
             renderSidePanel();
             renderTranscript();
             const input = $<HTMLTextAreaElement>('#agent-input');
-            if (input) input.placeholder = isBusy(payload) ? 'Add to this task. The agent reads it as soon as it can…' : 'Ask a follow-up…';
+            if (input) input.placeholder = isBusy(payload) ? 'Add to this task…' : 'Ask a follow-up…';
         }
         if (finished || (!previous?.base_commit && payload.base_commit)) void loadDiff();
         if (!previous?.base_commit && payload.base_commit) renderTerminalPanel(payload);

@@ -175,6 +175,10 @@ pub struct Setup {
     pub search: Option<tools::Search>,
     /// Where the conversation is saved between runs.
     pub history_file: PathBuf,
+    /// Where copies of the pictures the agent reads are kept, for its conversation.
+    pub pictures: PathBuf,
+    /// The models Task may put a subagent on; none keeps subagents on the agent's own.
+    pub subagent_models: Vec<String>,
     /// Vixen's own tools for this agent.
     pub extras: Option<Arc<dyn tools::Extras>>,
     /// Vixen's headless browser, for web pages built by their scripts.
@@ -489,6 +493,7 @@ impl Engine {
         let toolbox = tools::Toolbox::new(setup.root.clone(), setup.env.clone(), setup.search.clone())
             .with_extras(setup.extras.clone())
             .with_browser(setup.browser.clone())
+            .with_pictures(setup.pictures.clone())
             .sandboxed(setup.sandbox);
         Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0, text_tools: false, told_unpriced: false }
     }
@@ -571,7 +576,7 @@ impl Engine {
                 tools.retain(|tool| !matches!(tool.name.as_str(), "Write" | "Edit"));
             }
             if !text_tools {
-                tools.push(tools::task_spec());
+                tools.push(tools::task_spec(&self.setup.subagent_models));
             }
             if self.planning() {
                 tools.push(plan::exit_plan_spec());
@@ -726,14 +731,23 @@ impl Engine {
         !stopped
     }
 
-    /// Run a Task call: a fresh conversation on the same model, with tools that only look,
-    /// which answers with what it found. Comes with what it used.
+    /// Run a Task call: a fresh conversation on the model it picked (the agent's own if none),
+    /// with tools that only look, which answers with what it found. Comes with what it used.
     async fn subtask(&self, call: &Call) -> (tools::Outcome, Tokens, f64) {
         let prompt = call.input["prompt"].as_str().unwrap_or_default().trim().to_string();
         if prompt.is_empty() {
             return (tools::fail("prompt is required: say what to find out."), Tokens::default(), 0.0);
         }
+        let picked = match tools::task_model(&call.input, &self.setup.subagent_models) {
+            Ok(picked) => picked,
+            Err(error) => return (tools::fail(error), Tokens::default(), 0.0),
+        };
         let mut client = self.client.clone();
+        if let Some(model) = picked.filter(|model| *model != client.model) {
+            client.model = model;
+            // The effort was picked for the agent's model; another may not take it.
+            client.effort = None;
+        }
         let native = client.searches() && self.setup.permission_mode != "default";
         let specs: Vec<tools::Spec> = self
             .toolbox
