@@ -531,6 +531,26 @@ test('the terminal opens with ⌘J, runs what is typed, and starts again after i
     expect((await page.calls('open_terminal')).length).toBe(2);
 });
 
+test('the shell hears the terminal’s size when the window changes while it starts', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    await page.eval(`window.vixenFake.hold('open_terminal')`);
+    await page.press('j', { meta: true });
+    await page.waitFor(`window.vixenFake.callsOf('open_terminal').length === 1`, 'the shell to be starting');
+    const [opened] = await page.calls('open_terminal');
+    const wide = (await page.box('#terminal-panel .xterm-screen')).width;
+
+    await page.resize(1000, 600);
+    await page.waitFor(`document.querySelector('#terminal-panel .xterm-screen').getBoundingClientRect().width < ${wide}`, 'the screen to fit the smaller window');
+    await page.eval(`window.vixenFake.release('open_terminal')`);
+    await page.waitFor(`window.vixenFake.callsOf('resize_terminal').length > 0`, 'the shell to hear the new size');
+
+    const told = (await page.calls('resize_terminal')).at(-1) ?? {};
+    const narrow = (await page.box('#terminal-panel .xterm-screen')).width;
+    expect(Number(told.cols)).toBe(Math.round((Number(opened.cols) * narrow) / wide));
+    expect(Number(told.rows)).toBeLessThan(Number(opened.rows));
+});
+
 test('the terminal of a task that only reads waits for its worktree, then opens', async () => {
     const page = await open();
     await openTask(page, 'looking');
@@ -1608,6 +1628,101 @@ test('Fork From Here and Restore Files are small icons beside a message, named b
     }
     expect(await page.eval<string>(`document.querySelector('[data-fork-from="0"]').getAttribute('aria-label')`)).toBe('Fork From Here');
     expect(await page.eval<string>(`document.querySelector('[data-restore="0"]').title`)).toContain('Restore Files');
+});
+
+/** Catch what the page puts on the clipboard in `window.copied`. */
+async function catchClipboard(page: Page): Promise<void> {
+    await page.eval(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.copied = text; } } })`);
+}
+
+test('each message and reply has a Copy button that copies it and shows a check mark', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await catchClipboard(page);
+
+    await page.hover('.message-assistant[data-entry="2"]');
+    const reply = '.message-assistant [data-copy-entry="2"]';
+    await page.waitFor(`getComputedStyle(document.querySelector('${reply}')).opacity === '1'`, 'Copy to show on the reply');
+    expect((await page.box(reply)).width, 'an icon, not a word').toBeLessThanOrEqual(24);
+    expect(await page.eval<string>(`document.querySelector('${reply}').getAttribute('aria-label')`)).toBe('Copy Reply');
+    await page.click(reply);
+    await page.waitFor(`window.copied === 'I added a **confirmation page** at \`/confirm\` and linked it from the signup mail.'`, 'the reply as Markdown');
+    expect(await page.eval<boolean>(`document.querySelector('${reply}').classList.contains('copied')`), 'a check mark says it copied').toBe(true);
+    expect(await page.text('#toasts'), 'without a toast as well').toBe('');
+
+    await page.hover('.message-user[data-entry="0"]');
+    await page.click('.message-user [data-copy-entry="0"]');
+    await page.waitFor(`window.copied === 'Add a confirmation page after signing up.'`, 'the message as typed');
+    await page.waitFor(`!document.querySelector('${reply}').classList.contains('copied')`, 'the check mark to go again');
+});
+
+test('discarding a task shows it being discarded until its worktree is gone', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.eval(`window.vixenFake.hold('discard_agent')`);
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Discard');
+    await page.clickText('#dialog-actions button', 'Discard');
+
+    const card = '.task-card[data-agent="ready"]';
+    await page.waitFor(`document.querySelector('${card}')?.classList.contains('removing')`, 'the card to show it is going');
+    expect(await page.text(card)).toContain('Discarding');
+    expect(await page.text('#status-line')).toContain('Discarding');
+    expect(await page.text('[data-panel-menu="finish"]')).toContain('Discarding');
+    expect(await page.eval<boolean>(`document.querySelector('[data-panel-menu="finish"]').disabled`), 'nothing else to do with it meanwhile').toBe(true);
+
+    await page.eval(`window.vixenFake.release('discard_agent')`);
+    await page.waitFor(`!document.querySelector('${card}')`, 'the task to go');
+    await page.waitFor(`document.querySelector('#toasts')?.innerText.includes('Agent discarded')`, 'the toast');
+    expect(await page.calls('discard_agent')).toEqual([{ id: 'ready' }]);
+});
+
+test('deleting an archived task shows it being deleted until it is gone', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Archive…');
+    await page.clickText('#dialog-actions button', 'Archive');
+    await page.waitFor(`document.querySelector('#archived-bar')`, 'the task to be archived');
+
+    await page.eval(`window.vixenFake.hold('discard_agent')`);
+    await page.click('#archived-bar [data-action="delete-archived"]');
+    await page.clickText('#dialog-actions button', 'Delete');
+    await page.waitFor(`document.querySelector('#archived-bar')?.innerText.includes('Deleting')`, 'the bar to say it is being deleted');
+    expect(await page.eval<boolean[]>(`[...document.querySelectorAll('#archived-bar button')].map((button) => button.disabled)`), 'Delete and Restore wait').toEqual([true, true]);
+    expect(await page.text('.archived-card[data-archived="ready"]')).toContain('Deleting');
+
+    await page.eval(`window.vixenFake.release('discard_agent')`);
+    await page.waitFor(`!document.querySelector('#archived-bar') && !document.querySelector('.archived-card')`, 'the task to go');
+    await page.waitFor(`document.querySelector('#toasts')?.innerText.includes('Task deleted')`, 'the toast');
+});
+
+test('Commit and Commit and Push need no message, and a pull request’s title and description are written for it', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Commit');
+    await page.waitFor(`window.vixenFake.callsOf('commit_agent').length === 1`, 'the commit');
+    expect(await page.calls('commit_agent')).toEqual([{ id: 'ready', message: '' }]);
+    await page.waitFor(`document.querySelector('#toasts')?.innerText.includes('Committed “Add the confirmation page”')`, 'what was committed');
+
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Commit and Push');
+    await page.waitFor(`window.vixenFake.callsOf('push_agent').length === 1`, 'the push');
+    expect(await page.calls('push_agent')).toEqual([{ id: 'ready', message: '' }]);
+
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Open Pull Request');
+    await page.waitFor(
+        `document.querySelector('#dialog-body textarea')?.value === 'Add a confirmation page\\n\\nIt links from the signup mail.'`,
+        'the written title and description',
+    );
+    expect(await page.calls('write_commit_message')).toEqual([{ id: 'ready', wholeBranch: true }]);
+    expect(await page.eval<boolean>(`document.querySelector('#dialog-body textarea').disabled`), 'and it can be changed').toBe(false);
+    await page.clickText('#dialog-actions button', 'Open pull request');
+    await page.waitFor(`window.vixenFake.callsOf('open_pull_request').length === 1`, 'the pull request');
+    expect(await page.calls('open_pull_request')).toEqual([{ id: 'ready', message: 'Add a confirmation page\n\nIt links from the signup mail.' }]);
 });
 
 test('a command that asks to leave the sandbox says so on its permission card', async () => {

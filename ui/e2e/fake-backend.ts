@@ -407,6 +407,8 @@ function setupView(): SetupView {
 }
 
 const calls: Call[] = [];
+/** Commands a test holds back, as slow ones are in Rust, with the calls waiting on each. */
+const held = new Map<string, (() => void)[]>();
 const unhandled: string[] = [];
 const handlers = new Map<string, Set<Handler>>();
 
@@ -466,6 +468,8 @@ const quiet = new Set([
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
     calls.push({ command, args });
+    const waiting = held.get(command);
+    if (waiting) await new Promise<void>((done) => waiting.push(done));
     const id = typeof args.id === 'string' ? args.id : '';
     switch (command) {
         case 'list_projects':
@@ -549,6 +553,16 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             state.archived = state.archived.filter((candidate) => candidate.id !== id);
             emit('agent-removed', { id });
             return null;
+        case 'write_commit_message':
+            return args.wholeBranch ? 'Add a confirmation page\n\nIt links from the signup mail.' : 'Add the confirmation page';
+        case 'commit_agent':
+            return 'Committed “Add the confirmation page” on vixen/add-a-confirmation-page-after-signing-up.';
+        case 'push_agent':
+            return 'Committed “Add the confirmation page” and pushed vixen/add-a-confirmation-page-after-signing-up to origin.';
+        case 'merge_agent':
+            return 'Merged into main and pushed.';
+        case 'open_pull_request':
+            return 'https://github.com/acme/shop/pull/7';
         case 'list_templates':
             return [];
         case 'list_mails':
@@ -738,6 +752,14 @@ if (!page.__TAURI__) {
         emit,
         /** The calls of one command, oldest first. */
         callsOf: (command: string) => calls.filter((call) => call.command === command),
+        /** Keep calls of `command` from finishing until `release`, as a slow one in Rust. */
+        hold: (command: string) => {
+            held.set(command, held.get(command) ?? []);
+        },
+        release: (command: string) => {
+            for (const done of held.get(command) ?? []) done();
+            held.delete(command);
+        },
     };
     if (!page.vixenScenario) showPreviewNotice();
 }

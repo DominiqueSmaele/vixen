@@ -707,3 +707,19 @@ test('toggling plan mode goes into Plan, and back to the mode the agent would ot
     expect(logic.togglePlan('plan', 'acceptEdits')).toBe('acceptEdits');
     expect(logic.togglePlan('plan', 'plan')).toBe('auto');
 });
+
+test('a message’s Copy button copies the user’s words or the agent’s Markdown, and nothing else', () => {
+    expect(logic.copyableText({ kind: 'user', text: 'Fix the **login**' })).toBe('Fix the **login**');
+    expect(logic.copyableText({ kind: 'assistant', text: 'Done: `npm test` passes.' })).toBe('Done: `npm test` passes.');
+    expect(logic.copyableText({ kind: 'assistant', text: '  ' })).toBeNull();
+    expect(logic.copyableText({ kind: 'notice', text: 'Merged.', is_error: false })).toBeNull();
+    expect(logic.copyableText(undefined)).toBeNull();
+});
+
+test('discarding a lead takes its workers and theirs along, and nothing else', () => {
+    const agents = [agent({ id: 'lead' }), agent({ id: 'worker', parent_id: 'lead' }), agent({ id: 'reviewer', parent_id: 'worker' }), agent({ id: 'other' })];
+    expect(logic.goingWith(agents, 'lead')).toEqual(['lead', 'worker', 'reviewer']);
+    expect(logic.goingWith(agents, 'other')).toEqual(['other']);
+    expect(logic.removingLabel(true)).toBe('Deleting');
+    expect(logic.removingLabel(false)).toBe('Discarding');
+});

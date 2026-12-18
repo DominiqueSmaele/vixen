@@ -769,6 +769,24 @@ async fn open_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, me
     manager.open_pull_request(&id, &message).await
 }
 
+/// Commit the agent's work on its branch; an empty message is written from the changes.
+#[tauri::command]
+async fn commit_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
+    manager.commit(&id, &message).await
+}
+
+/// Commit the agent's work and push its branch; an empty message is written from the changes.
+#[tauri::command]
+async fn push_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
+    manager.push(&id, &message).await
+}
+
+/// A commit message a model writes for the agent's work, to show before it's used.
+#[tauri::command]
+async fn write_commit_message(manager: State<'_, Arc<AgentManager>>, id: String, whole_branch: bool) -> Result<String, String> {
+    manager.write_commit_message(&id, whole_branch).await
+}
+
 #[tauri::command]
 async fn discard_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Option<String>, String> {
     manager.discard(&id).await
@@ -1641,6 +1659,9 @@ fn main() {
             remove_browser,
             agent_diff,
             merge_agent,
+            commit_agent,
+            push_agent,
+            write_commit_message,
             discard_agent,
             list_archived,
             archive_agent,

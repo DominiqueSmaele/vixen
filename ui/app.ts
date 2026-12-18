@@ -160,7 +160,8 @@ function toast(message: string, kind: 'success' | 'error' = 'success'): void {
     );
 }
 
-async function copyText(text: string): Promise<void> {
+/** Put `text` on the clipboard and say so, unless `quiet`: a button that shows it was copied itself. */
+async function copyText(text: string, { quiet = false }: { quiet?: boolean } = {}): Promise<void> {
     try {
         await navigator.clipboard.writeText(text);
     } catch {
@@ -171,7 +172,7 @@ async function copyText(text: string): Promise<void> {
         document.execCommand('copy');
         area.remove();
     }
-    toast('Copied to clipboard');
+    if (!quiet) toast('Copied to clipboard');
 }
 
 function envBlock(lines: EnvLine[]): string {
@@ -337,16 +338,22 @@ type DialogAction = { label: string; value: string | null; className?: string };
 /** The button chosen, and what the field held. Null when the dialog was cancelled. */
 type DialogResult = { action: string; value: string | undefined } | null;
 
-/** A modal dialog with a message, an optional field (input properties, or a few rows with `multiline`) and buttons. */
+/**
+ * A modal dialog with a message, an optional field (input properties, or a few rows with
+ * `multiline`) and buttons. With `filling`, the field waits for that text, such as a message
+ * a model writes, and takes it unless something was typed; confirming sooner leaves it empty.
+ */
 function showDialog({
     title,
     body,
     input,
+    filling,
     actions,
 }: {
     title: string;
     body?: string;
-    input?: Partial<HTMLInputElement> & { multiline?: boolean };
+    input?: Partial<HTMLInputElement> & { multiline?: boolean; waiting?: string };
+    filling?: Promise<string>;
     actions: DialogAction[];
 }): Promise<DialogResult> {
     return new Promise((resolve) => {
@@ -357,7 +364,7 @@ function showDialog({
         let field: HTMLInputElement | HTMLTextAreaElement | null = null;
         if (input) {
             // multiline: a few rows; Enter still confirms, Shift+Enter adds a line.
-            const { multiline, ...props } = input;
+            const { multiline, waiting, ...props } = input;
             if (multiline) {
                 const area = document.createElement('textarea');
                 area.rows = 4;
@@ -368,6 +375,7 @@ function showDialog({
             field.className = multiline ? 'input dialog-textarea' : 'input';
             Object.assign(field, props);
             need('#dialog-body').appendChild(field);
+            if (filling) fillWhenWritten(field, filling, waiting ?? 'Writing…', () => !dialog.hidden);
         }
 
         const close = (value: DialogResult) => {
@@ -398,9 +406,33 @@ function showDialog({
 
         dialog.hidden = false;
         document.addEventListener('keydown', onKey);
-        (field ?? need('#dialog-actions').querySelector<HTMLButtonElement>('button:last-of-type'))?.focus();
-        field?.select();
+        const typeable = field && !field.disabled ? field : null;
+        (typeable ?? need('#dialog-actions').querySelector<HTMLButtonElement>('button:last-of-type'))?.focus();
+        typeable?.select();
     });
+}
+
+/** Keep a dialog's field waiting, saying `waiting`, until `text` comes; then put it in and let it be edited. */
+function fillWhenWritten(field: HTMLInputElement | HTMLTextAreaElement, text: Promise<string>, waiting: string, open: () => boolean): void {
+    const placeholder = field.placeholder;
+    field.disabled = true;
+    field.placeholder = waiting;
+    field.classList.add('writing');
+    void text
+        .catch(() => '')
+        .then((written) => {
+            // A later dialog has its own field: this one is gone.
+            if (!field.isConnected) return;
+            if (!field.value) field.value = written;
+            field.disabled = false;
+            field.placeholder = placeholder;
+            field.classList.remove('writing');
+            if (open()) {
+                field.focus();
+                field.setSelectionRange(0, 0);
+                field.scrollTop = 0;
+            }
+        });
 }
 
 // ---- Navigation -------------------------------------------------------------

@@ -186,6 +186,11 @@ export class Page {
         throw new Error(`Waited in vain for ${what}. The page: ${seen}. Errors: ${this.errors.join('; ') || 'none'}`);
     }
 
+    /** Make the window `width` by `height`, as a person dragging its corner would. */
+    async resize(width: number, height: number): Promise<void> {
+        await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    }
+
     async box(selector: string): Promise<Box> {
         const box = await this.eval<Box | null>(
             `(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()`,

@@ -21,6 +21,9 @@ type Session = {
     shell: 'idle' | 'starting' | 'running' | 'ended';
     /** Output that arrived while the shell was starting, written after what it printed before. */
     early: string[];
+    /** The size the shell was last told. A change while it starts is told once it runs, or
+     *  programs that draw to the width, such as progress bars, overflow the screen. */
+    told: { cols: number; rows: number } | null;
 };
 
 const sessions = new Map<string, Session>();
@@ -48,7 +51,7 @@ function sessionFor(agentId: string): Session {
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    const session: Session = { term, fit, host, shell: 'idle', early: [] };
+    const session: Session = { term, fit, host, shell: 'idle', early: [], told: null };
     term.onData((data) => {
         if (session.shell === 'ended') {
             // Any key starts a new shell once the last one has ended.
@@ -58,9 +61,7 @@ function sessionFor(agentId: string): Session {
         // Typing never shows an error toast: a shell that just ended says so on its screen.
         invoke('write_terminal', { id: agentId, data }).catch(() => {});
     });
-    term.onResize(({ cols, rows }) => {
-        if (session.shell === 'running') invoke('resize_terminal', { id: agentId, cols, rows }).catch(() => {});
-    });
+    term.onResize(() => tellSize(agentId, session));
     sessions.set(agentId, session);
     return session;
 }
@@ -71,8 +72,11 @@ async function start(agentId: string, session: Session): Promise<void> {
     session.early = [];
     fitNow(session);
     try {
-        const shown = await call<string>('open_terminal', { id: agentId, cols: session.term.cols, rows: session.term.rows });
+        const { cols, rows } = session.term;
+        const shown = await call<string>('open_terminal', { id: agentId, cols, rows });
         session.shell = 'running';
+        session.told = { cols, rows };
+        tellSize(agentId, session);
         if (shown) session.term.write(shown);
         for (const data of session.early) session.term.write(data);
     } catch {
@@ -80,6 +84,14 @@ async function start(agentId: string, session: Session): Promise<void> {
         session.shell = 'idle';
     }
     session.early = [];
+}
+
+/** Tell a running shell the screen's size, if it hasn't heard it yet. */
+function tellSize(agentId: string, session: Session): void {
+    const { cols, rows } = session.term;
+    if (session.shell !== 'running' || (session.told?.cols === cols && session.told.rows === rows)) return;
+    session.told = { cols, rows };
+    invoke('resize_terminal', { id: agentId, cols, rows }).catch(() => {});
 }
 
 function fitNow(session: Session): void {
@@ -102,6 +114,7 @@ function mountTerminal(agentId: string, slot: HTMLElement, { focus = false }: { 
     if (!session.term.element) session.term.open(session.host);
     resizes.observe(session.host);
     fitNow(session);
+    tellSize(agentId, session);
     if (session.shell === 'idle') void start(agentId, session);
     if (focus) session.term.focus();
 }
