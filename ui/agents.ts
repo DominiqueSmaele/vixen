@@ -102,6 +102,8 @@ type AgentState = {
     shown: Record<string, Agents.ShownActivity>;
     /** What each working agent is doing, as the task list says it under the title. */
     activities: Record<string, string>;
+    /** Tasks Vixen is discarding or deleting: their worktrees and branches take a moment to go. */
+    removing: Set<string>;
 };
 
 const agentState: AgentState = {
@@ -165,6 +167,7 @@ const agentState: AgentState = {
     templates: [],
     shown: {},
     activities: {},
+    removing: new Set(),
 };
 
 /** What the conversation shows block by block, so an update replaces only the blocks that changed. */
@@ -175,6 +178,8 @@ let shownStatusLine = '';
 let stepTimer: ReturnType<typeof setInterval> | null = null;
 /** Assistant messages as HTML, by entry: only the one being written changes. */
 const markdownCache = new WeakMap<Entry, string>();
+/** How long a message's Copy button shows a check mark once it copied. */
+const COPIED_FOR_MS = 1500;
 
 /** Each tool's icon in the conversation, by the tool's name. */
 const toolIcons: Record<string, string> = {
@@ -223,6 +228,7 @@ const agentIcons = {
     diff: '<svg viewBox="0 0 24 24"><path d="M12 4v6M9 7h6M9 17h6"/><rect x="4" y="2" width="16" height="20" rx="3"/></svg>',
     panel: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>',
     check: '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>',
+    copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>',
     checkCircle: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>',
     cross: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
     alert: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>',
@@ -279,7 +285,13 @@ function badgeHtml(name: string): string {
 
 // ---- Task list -------------------------------------------------------------------
 
+/** A task being discarded or deleted, as its card and status line show it. */
+function removingHtml(archived: boolean): string {
+    return `<span class="card-status busy"><span class="spinner"></span> ${Agents.removingLabel(archived)}</span>`;
+}
+
 function cardStatus(agent: AgentView): string {
+    if (agentState.removing.has(agent.id)) return removingHtml(false);
     if (agent.status === 'needs_you') return `<span class="card-status attention">${agentIcons.alert} Needs you</span>`;
     if (agent.status === 'failed') return `<span class="card-status error">${agentIcons.alert} Failed</span>`;
     if (agent.status === 'preparing') return '<span class="card-status busy"><span class="spinner"></span> Setting up</span>';
@@ -293,7 +305,7 @@ function taskCard(agent: AgentView): string {
     const project = projectOf(agent);
     const role = Agents.roleLabel(agent);
     return `
-        <button class="task-card ${agent.id === agentState.selectedAgentId ? 'selected' : ''}" data-agent="${escapeHtml(agent.id)}">
+        <button class="task-card ${agent.id === agentState.selectedAgentId ? 'selected' : ''} ${agentState.removing.has(agent.id) ? 'removing' : ''}" data-agent="${escapeHtml(agent.id)}">
             <span class="task-line">
                 ${badgeHtml(project?.name ?? '?')}
                 <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
@@ -320,7 +332,7 @@ function overlapHint(agent: AgentView): string {
 function childCard(agent: AgentView): string {
     const role = Agents.roleLabel(agent);
     return `
-        <button class="task-card task-child ${agent.id === agentState.selectedAgentId ? 'selected' : ''}" data-agent="${escapeHtml(agent.id)}">
+        <button class="task-card task-child ${agent.id === agentState.selectedAgentId ? 'selected' : ''} ${agentState.removing.has(agent.id) ? 'removing' : ''}" data-agent="${escapeHtml(agent.id)}">
             <span class="task-line">
                 <span class="child-corner">${agentIcons.corner}</span>
                 <span class="task-title">${escapeHtml(agent.title)}</span>
@@ -392,11 +404,13 @@ function archiveGroupHtml(): string {
 function archivedCard(task: ArchivedTask): string {
     const project = projectOf(task);
     const snippet = Archive.matchSnippet(task, agentState.search);
-    const status = Archive.canRestore(task)
-        ? `<span class="card-status">${escapeHtml(relativeTime(task.archived?.at ?? task.updated_at))}</span>`
-        : `<span class="card-status error" title="Its branch is gone">${agentIcons.alert} No branch</span>`;
+    const status = agentState.removing.has(task.id)
+        ? removingHtml(true)
+        : Archive.canRestore(task)
+          ? `<span class="card-status">${escapeHtml(relativeTime(task.archived?.at ?? task.updated_at))}</span>`
+          : `<span class="card-status error" title="Its branch is gone">${agentIcons.alert} No branch</span>`;
     return `
-        <button class="task-card archived-card ${task.id === agentState.selectedAgentId ? 'selected' : ''}" data-archived="${escapeHtml(task.id)}">
+        <button class="task-card archived-card ${task.id === agentState.selectedAgentId ? 'selected' : ''} ${agentState.removing.has(task.id) ? 'removing' : ''}" data-archived="${escapeHtml(task.id)}">
             <span class="task-line">
                 ${badgeHtml(project?.name ?? '?')}
                 <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
@@ -479,7 +493,6 @@ function renderAgentMain(): void {
 /** An archived task: its conversation to read, and Restore or Delete. */
 function renderArchivedMain(main: HTMLElement, task: ArchivedTask): void {
     const project = projectOf(task);
-    const restorable = Archive.canRestore(task);
     main.innerHTML = `
         <header class="topbar" data-tauri-drag-region>
             <div class="crumbs" data-tauri-drag-region>
@@ -494,16 +507,22 @@ function renderArchivedMain(main: HTMLElement, task: ArchivedTask): void {
             <div class="agent-column">
                 <div class="agent-stage"><div class="agent-body" id="agent-body"></div></div>
                 <div class="composer-dock">
-                    <div class="archived-bar" id="archived-bar">
-                        ${agentIcons.archive}
-                        <span class="archived-note">${escapeHtml(Archive.archivedNote(task))}</span>
-                        <button type="button" class="button" data-action="delete-archived">${agentIcons.trash} Delete…</button>
-                        <button type="button" class="button button-primary" data-action="restore" ${restorable ? '' : 'disabled'}>${agentIcons.undo} Restore</button>
-                    </div>
+                    <div class="archived-bar" id="archived-bar">${archivedBarHtml(task)}</div>
                 </div>
             </div>
         </div>`;
     renderTranscript(true);
+}
+
+/** What an archived task's bar says, and its Delete and Restore, or that it's being deleted. */
+function archivedBarHtml(task: ArchivedTask): string {
+    const deleting = agentState.removing.has(task.id);
+    const restorable = Archive.canRestore(task) && !deleting;
+    return `
+        ${agentIcons.archive}
+        <span class="archived-note">${escapeHtml(deleting ? 'Deleting its branch and conversation…' : Archive.archivedNote(task))}</span>
+        <button type="button" class="button" data-action="delete-archived" ${deleting ? 'disabled' : ''}>${deleting ? '<span class="spinner"></span> Deleting…' : `${agentIcons.trash} Delete…`}</button>
+        <button type="button" class="button button-primary" data-action="restore" ${restorable ? '' : 'disabled'}>${agentIcons.undo} Restore</button>`;
 }
 
 /** The terminal column: the agent's shell, once its worktree exists. */
@@ -566,6 +585,10 @@ function composerHtml(agent: AgentView): string {
 }
 
 function statusLineHtml(agent: AgentView): string {
+    if (agentState.removing.has(agent.id)) {
+        const what = agent.role === 'reviewer' ? 'Discarding the review…' : 'Discarding: stopping the agent and removing its worktree and branch…';
+        return `<div class="status-line"><span class="spinner"></span> ${what}</div>`;
+    }
     const tools = (agentState.transcripts[agent.id] ?? []).filter((entry) => entry.kind === 'tool').length;
     switch (agent.status) {
         case 'preparing':
@@ -647,6 +670,9 @@ function menuRowHtml(menu: string, icon: string, label: string, disabled = false
 
 /** The row that finishes the agent's work: commit and merge, or send a review. */
 function finishRowHtml(agent: AgentView, finish: boolean): string {
+    if (agentState.removing.has(agent.id)) {
+        return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.trash}<span>${agent.role === 'reviewer' ? 'Review' : 'Commit'}</span><span class="panel-value"><span class="spinner"></span> Discarding…</span></button>`;
+    }
     if (agent.role === 'reviewer') return menuRowHtml('finish', agentIcons.send, 'Review', false, finish ? '<span class="panel-value">Ready</span>' : '');
     return menuRowHtml('finish', agentIcons.merge, 'Commit', false, finish ? '' : '<span class="panel-value">After it finishes</span>');
 }
@@ -677,6 +703,7 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                 return [{ label: 'Send Review to Agent', disabled: !(finish && parent), run: run('send-review') }, ContextMenu.SEPARATOR, discard('Discard Review')];
             if (agent.role === 'worker') {
                 return [
+                    { label: 'Commit', disabled: !finish, run: run('commit') },
                     { label: 'Commit and Merge into Lead', disabled: !(finish && parent), run: run('merge') },
                     { label: 'Review Changes', disabled: !finish, run: run('review') },
                     ContextMenu.SEPARATOR,
@@ -684,8 +711,10 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                 ];
             }
             return [
-                { label: 'Commit, Merge and Push', disabled: !finish, run: run('merge') },
+                { label: 'Commit', disabled: !finish, run: run('commit') },
+                { label: 'Commit and Push', disabled: !finish, run: run('push') },
                 { label: agent.pull_request ? 'Commit and Push to Pull Request' : 'Commit, Push and Open Pull Request', disabled: !finish, run: run('pull-request') },
+                { label: 'Commit, Merge and Push', disabled: !finish, run: run('merge') },
                 { label: 'Review Changes', disabled: !finish, run: run('review') },
                 ContextMenu.SEPARATOR,
                 archive,
@@ -1512,6 +1541,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                         ${images.length ? `<div class="message-images">${images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>` : ''}
                         <div class="bubble">${escapeHtml(entry.text)}</div>
                     </div>
+                    ${copyButtonHtml(index, 'Copy Message')}
                     ${Agents.canForkFrom(agent, index) ? `<button class="message-restore" data-fork-from="${index}" aria-label="Fork From Here" title="Fork From Here: a new task from just before this message">${agentIcons.fork}</button>` : ''}
                     ${Agents.canRestore(agent, index) ? `<button class="message-restore" data-restore="${index}" aria-label="Restore Files" title="Restore Files: back to before this message">${agentIcons.undo}</button>` : ''}
                 </div>`;
@@ -1519,7 +1549,11 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
         case 'assistant':
             // A reply being written can be empty for a moment (a retried request).
             if (!entry.text.trim()) return '';
-            return `<div class="block message-assistant markdown" data-entry="${index}">${markdownOf(entry)}</div>`;
+            return `
+                <div class="block message-assistant" data-entry="${index}">
+                    <div class="markdown">${markdownOf(entry)}</div>
+                    <div class="message-actions">${copyButtonHtml(index, 'Copy Reply')}</div>
+                </div>`;
         case 'thinking': {
             // A thought still going on is the status line's "Thinking…"; it shows once it ends.
             const entries = agentState.transcripts[agent.id] ?? [];
@@ -1556,6 +1590,28 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
         default:
             return '';
     }
+}
+
+/** The Copy button of a message, shown when the pointer is on the message. */
+function copyButtonHtml(index: number, label: string): string {
+    return `<button type="button" class="message-restore message-copy" data-copy-entry="${index}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${agentIcons.copy}</button>`;
+}
+
+/** Copy a message and show on its button, for a moment, that it was copied. */
+function copyMessage(button: HTMLElement): void {
+    const text = Agents.copyableText(shownEntry(Number(button.dataset.copyEntry)) ?? undefined);
+    if (text === null) return;
+    void copyText(text, { quiet: true }).then(() => {
+        const label = button.getAttribute('aria-label') ?? 'Copy';
+        button.classList.add('copied');
+        button.innerHTML = agentIcons.check;
+        button.title = 'Copied';
+        setTimeout(() => {
+            button.classList.remove('copied');
+            button.innerHTML = agentIcons.copy;
+            button.title = label;
+        }, COPIED_FOR_MS);
+    });
 }
 
 /** Where a plan's unsent choices are kept: per agent and plan, so a re-render keeps them. */
@@ -2172,26 +2228,51 @@ function loadImages(root: ParentNode): void {
     });
 }
 
+/**
+ * The commit message a model writes for the agent's work, for a dialog to show while the user
+ * reads it; with `wholeBranch`, a pull request's title and description. Empty if it couldn't,
+ * and Vixen writes one again as it commits.
+ */
+function writeCommitMessage(agent: AgentView, wholeBranch: boolean): Promise<string> {
+    return call<string>('write_commit_message', { id: agent.id, wholeBranch }).catch(() => '');
+}
+
+/** Commit the agent's work on its branch, and with `push` push the branch, with a message written from the changes. */
+async function commitAgent(push: boolean): Promise<void> {
+    const agent = selectedAgent();
+    if (!agent || !Agents.canFinish(agent)) return;
+    showRowBusy('finish', push ? 'Pushing…' : 'Committing…');
+    try {
+        // An empty message is written from the changes.
+        toast(push ? await call<string>('push_agent', { id: agent.id, message: '' }) : await call<string>('commit_agent', { id: agent.id, message: '' }));
+    } finally {
+        renderSidePanel();
+    }
+}
+
 async function mergeAgent(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const worker = agent.role === 'worker';
+    const written = writeCommitMessage(agent, false);
     const result = await showDialog({
         title: worker ? 'Commit & merge into lead' : 'Commit, merge & push',
         body: worker
             ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into its lead's branch <code>${escapeHtml(agent.base_branch)}</code>, and removes the worktree.</p>`
             : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, puts it on top of <code>${escapeHtml(agent.base_branch)}</code>, pushes, and removes the worktree.</p>`,
-        input: { value: agent.title, placeholder: 'Commit message' },
+        input: { value: '', placeholder: 'Commit message', waiting: 'Writing the commit message from the changes…', multiline: true },
+        filling: written,
         actions: [
             { label: 'Cancel', value: null },
             { label: worker ? 'Commit & merge' : 'Commit, merge & push', value: 'merge', className: 'button-primary' },
         ],
     });
-    if (!result?.value?.trim()) return;
+    if (!result) return;
 
     showRowBusy('finish', 'Merging…');
     try {
-        toast(await call<string>('merge_agent', { id: agent.id, message: result.value }));
+        const message = result.value?.trim() || (await written);
+        toast(await call<string>('merge_agent', { id: agent.id, message }));
     } catch {
         renderSidePanel();
     }
@@ -2297,22 +2378,30 @@ async function openPullRequest(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const pushing = !!agent.pull_request;
+    const written = writeCommitMessage(agent, !pushing);
     const result = await showDialog({
         title: pushing ? 'Commit & push to the pull request' : 'Open a pull request',
         body: pushing
             ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code> and pushes it to the open pull request. The worktree stays.</p>`
-            : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, pushes the branch and opens a pull request into <code>${escapeHtml(agent.base_branch)}</code> with GitHub's <code>gh</code> tool. The worktree stays, so the agent can work on review comments.</p><p class="dialog-text dialog-note">The first line becomes the pull request's title, the rest its description.</p>`,
-        input: { value: pushing ? '' : agent.title, placeholder: 'Commit message', multiline: !pushing },
+            : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, pushes the branch and opens a pull request into <code>${escapeHtml(agent.base_branch)}</code> with GitHub's <code>gh</code> tool. The worktree stays, so the agent can work on review comments.</p><p class="dialog-text dialog-note">The title and description are written from the changes: the first line is the title, the rest the description. Change them if you like.</p>`,
+        input: {
+            value: '',
+            placeholder: pushing ? 'Commit message' : 'Title, then the description',
+            waiting: pushing ? 'Writing the commit message from the changes…' : 'Writing the title and description from the changes…',
+            multiline: true,
+        },
+        filling: written,
         actions: [
             { label: 'Cancel', value: null },
             { label: pushing ? 'Commit & push' : 'Open pull request', value: 'pull-request', className: 'button-primary' },
         ],
     });
-    if (!result?.value?.trim()) return;
+    if (!result) return;
 
     showRowBusy('finish', pushing ? 'Pushing…' : 'Opening…');
     try {
-        const url = await call<string>('open_pull_request', { id: agent.id, message: result.value });
+        const message = result.value?.trim() || (await written);
+        const url = await call<string>('open_pull_request', { id: agent.id, message });
         toast(pushing ? 'Pushed to the pull request' : 'Pull request opened');
         if (!pushing) call('open_url', { url }).catch(() => {});
     } catch {
@@ -2328,7 +2417,7 @@ function childNote(agent: AgentView): string {
 
 async function discardAgent(): Promise<void> {
     const agent = selectedAgent();
-    if (!agent) return;
+    if (!agent || agentState.removing.has(agent.id)) return;
     const result = await showDialog({
         title: agent.role === 'reviewer' ? 'Discard this review?' : 'Discard this agent?',
         body:
@@ -2341,8 +2430,36 @@ async function discardAgent(): Promise<void> {
         ],
     });
     if (!result) return;
-    const warning = await call<string | null>('discard_agent', { id: agent.id });
-    toast(warning ? `Agent discarded. ${warning}` : 'Agent discarded');
+    await whileRemoving(Agents.goingWith(agentState.agents, agent.id), async () => {
+        const warning = await call<string | null>('discard_agent', { id: agent.id });
+        toast(warning ? `Agent discarded. ${warning}` : 'Agent discarded');
+    });
+}
+
+/**
+ * Show the tasks in `ids` as being discarded or deleted while `remove` runs: stopping an
+ * agent, its teardown and removing its worktree can take a few seconds, and until then they
+ * stay on screen. They come back as they were if it fails.
+ */
+async function whileRemoving(ids: string[], remove: () => Promise<void>): Promise<void> {
+    const shown = () => {
+        renderTaskList();
+        const selected = agentState.selectedAgentId;
+        if (!selected || !ids.includes(selected)) return;
+        const archived = selectedArchived();
+        const bar = $('#archived-bar');
+        if (archived && bar) bar.innerHTML = archivedBarHtml(archived);
+        renderStatusLine();
+        renderSidePanel();
+    };
+    for (const id of ids) agentState.removing.add(id);
+    shown();
+    try {
+        await remove();
+    } finally {
+        for (const id of ids) agentState.removing.delete(id);
+        shown();
+    }
 }
 
 async function archiveAgent(): Promise<void> {
@@ -2375,7 +2492,7 @@ async function restoreArchived(task: ArchivedTask | null): Promise<void> {
 }
 
 async function deleteArchived(task: ArchivedTask | null): Promise<void> {
-    if (!task) return;
+    if (!task || agentState.removing.has(task.id)) return;
     const result = await showDialog({
         title: 'Delete this task?',
         body: `<p class="dialog-text">Its branch <code>${escapeHtml(task.branch)}</code>, every change on it and its conversation are deleted. This can't be undone.</p>`,
@@ -2385,8 +2502,10 @@ async function deleteArchived(task: ArchivedTask | null): Promise<void> {
         ],
     });
     if (!result) return;
-    await call('discard_agent', { id: task.id });
-    toast('Task deleted');
+    await whileRemoving([task.id], async () => {
+        await call('discard_agent', { id: task.id });
+        toast('Task deleted');
+    });
 }
 
 async function reviewAgent(agent: AgentView): Promise<void> {
@@ -2413,6 +2532,12 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'pull-request':
             void openPullRequest();
+            break;
+        case 'commit':
+            commitAgent(false).catch(() => {});
+            break;
+        case 'push':
+            commitAgent(true).catch(() => {});
             break;
         case 'discard':
             discardAgent().catch(() => {});
@@ -2567,6 +2692,11 @@ function bindAgentEvents(): void {
         const target = closest<HTMLButtonElement>(event, 'button');
         if (!target || target.disabled) return;
         const agent = selectedAgent();
+
+        if (target.dataset.copyEntry !== undefined) {
+            copyMessage(target);
+            return;
+        }
 
         if (target.dataset.agentProjectMenu) {
             agentState.projectQuery = '';
@@ -3013,6 +3143,13 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
         { label: 'Stop', hidden: !busy, run: () => call('stop_agent', { id: agent.id }) },
         { label: 'Review Changes', hidden: agent.role === 'reviewer', disabled: !finish, run: () => reviewAgent(agent).catch(() => {}) },
         { label: 'Send Review to Agent', hidden: agent.role !== 'reviewer', disabled: !finish, run: () => call('send_review', { id: agent.id }).catch(() => {}) },
+        { label: 'Commit', hidden: agent.role === 'reviewer', disabled: !finish, run: () => withAgent(agent.id, () => commitAgent(false).catch(() => {})) },
+        {
+            label: 'Commit & Push',
+            hidden: agent.role === 'reviewer' || agent.role === 'worker',
+            disabled: !finish,
+            run: () => withAgent(agent.id, () => commitAgent(true).catch(() => {})),
+        },
         {
             label: agent.role === 'worker' ? 'Commit & Merge into Lead…' : 'Commit, Merge & Push…',
             hidden: agent.role === 'reviewer',
@@ -3061,8 +3198,13 @@ ContextMenu.register('[data-choose-project]', (chip) => {
 
 /** The transcript entry a chat message shows. */
 function entryOf(block: HTMLElement): Entry | null {
-    const agent = selectedAgent();
-    return (agent ? agentState.transcripts[agent.id]?.[Number(block.dataset.entry)] : null) ?? null;
+    return shownEntry(Number(block.dataset.entry));
+}
+
+/** An entry of the conversation on screen, an archived task's too. */
+function shownEntry(index: number): Entry | null {
+    const id = agentState.selectedAgentId;
+    return (id ? agentState.transcripts[id]?.[index] : null) ?? null;
 }
 
 ContextMenu.register('.message-assistant pre', (pre) => [{ label: 'Copy Code', run: () => copyText(pre.innerText.replace(/\n$/, '')) }]);

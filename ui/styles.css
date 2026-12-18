@@ -3043,6 +3043,13 @@ svg.provider-icon.plain {
     background: var(--surface-3);
 }
 
+/* A task being discarded or deleted fades while Vixen clears its worktree away. */
+.task-card.removing .task-title,
+.task-card.removing .task-branch,
+.task-card.removing .project-badge {
+    opacity: 0.5;
+}
+
 .task-line {
     display: flex;
     align-items: center;
@@ -3490,6 +3497,23 @@ svg.provider-icon.plain {
 .message-restore:hover {
     background: var(--surface-3);
     color: var(--text);
+}
+
+/* Copy sits under the agent's reply, on hover too, and says it copied with a check mark. */
+.message-actions {
+    display: flex;
+    height: 22px;
+    margin: 2px 0 -8px -4px;
+}
+
+.message-assistant:hover .message-restore,
+.message-restore.copied {
+    opacity: 1;
+}
+
+.message-restore.copied,
+.message-restore.copied:hover {
+    color: var(--green);
 }
 
 .bubble {
@@ -4883,6 +4907,11 @@ button.panel-row:hover {
 .dialog-note {
     color: var(--faint);
     font-size: 12px;
+}
+
+/* A field waiting for the message a model writes. */
+.input.writing::placeholder {
+    color: var(--accent-text);
 }
 
 a.panel-row {

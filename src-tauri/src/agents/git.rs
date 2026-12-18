@@ -1,6 +1,7 @@
 //! The git plumbing behind agents: one worktree and branch per agent, a diff
 //! against where it started, and commit → rebase → fast-forward → push to finish.
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -129,15 +130,68 @@ pub fn fetch_in_background(repo: &Path) {
     }
     let repo = repo.to_path_buf();
     std::thread::spawn(move || {
-        let _ = Command::new("git")
-            .args(["fetch", "--all", "--prune", "--quiet"])
-            .current_dir(&repo)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            // Never wait on a passphrase or a new host's fingerprint: there's no one to answer.
-            .env("GIT_SSH_COMMAND", std::env::var("GIT_SSH_COMMAND").unwrap_or_else(|_| "ssh -o BatchMode=yes".into()))
-            .stdin(std::process::Stdio::null())
-            .output();
+        let _ = fetch_command(&repo, &["--all", "--prune"]).output();
     });
+}
+
+/// How long fetching a branch before an agent starts from it may take. Past it the agent
+/// starts from what was fetched before: being offline mustn't keep it waiting.
+const FETCH_BRANCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A quiet `git fetch` that never waits on someone to answer it.
+fn fetch_command(repo: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("fetch")
+        .args(args)
+        .arg("--quiet")
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // Never wait on a passphrase or a new host's fingerprint: there's no one to answer.
+        .env("GIT_SSH_COMMAND", std::env::var("GIT_SSH_COMMAND").unwrap_or_else(|_| "ssh -o BatchMode=yes -o ConnectTimeout=10".into()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    command
+}
+
+/// The remote branch `branch` follows, such as origin/main: its upstream, or else origin's
+/// branch of the same name. None when there's neither.
+pub fn remote_of(repo: &Path, branch: &str) -> Option<String> {
+    let upstream = run(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", &format!("{branch}@{{upstream}}")]).ok();
+    let upstream = upstream.map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
+    upstream.or_else(|| {
+        let origin = format!("origin/{branch}");
+        run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{origin}")]).is_ok().then_some(origin)
+    })
+}
+
+/// Fetch one remote branch, such as origin/main, giving up quietly after a while.
+pub fn fetch_branch(repo: &Path, remote_branch: &str) {
+    let Some((remote, branch)) = remote_branch.split_once('/') else { return };
+    let Ok(mut child) = fetch_command(repo, &[remote, branch]).spawn() else { return };
+    let deadline = std::time::Instant::now() + FETCH_BRANCH_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    crate::process::signal_group(child.id(), libc::SIGKILL);
+    let _ = child.wait();
+}
+
+/// Where a new agent's branch off `branch` starts: what is pushed to the remote branch it
+/// follows when the local branch is only behind it, as main is once pull requests are merged
+/// on GitHub and nobody pulled yet. Local commits that aren't pushed are never left out: a
+/// branch with any starts from itself.
+pub fn freshest_start(repo: &Path, branch: &str) -> String {
+    let Some(remote) = remote_of(repo, branch) else { return branch.to_string() };
+    fetch_branch(repo, &remote);
+    let behind = run(repo, &["rev-list", "--count", &format!("{branch}..{remote}")]).ok().and_then(|count| count.trim().parse::<u32>().ok()).unwrap_or(0);
+    let only_behind = behind > 0 && run(repo, &["merge-base", "--is-ancestor", branch, &remote]).is_ok();
+    if only_behind { remote } else { branch.to_string() }
 }
 
 /// The branch the main checkout is on; agents branch off it and merge back into it.
@@ -162,6 +216,15 @@ pub fn diff(worktree: &Path, base_commit: &str) -> Result<String, String> {
     run(worktree, &["diff", "--find-renames", "--no-color", base_commit])
 }
 
+/// The changes since `from`, new files included, for a model to describe: the list of files
+/// changed with their counts of lines, and the patch.
+pub fn described_changes(worktree: &Path, from: &str) -> Result<(String, String), String> {
+    run(worktree, &["add", "--all", "--intent-to-add"])?;
+    let files = run(worktree, &["diff", "--stat=120", "--find-renames", "--no-color", from])?;
+    let patch = run(worktree, &["diff", "--find-renames", "--no-color", from])?;
+    Ok((files, patch))
+}
+
 /// The files the agent changed since `base_commit`, new ones included.
 /// Only reads: it takes no lock, so it can run while the agent or a merge uses git.
 pub fn changed_files(worktree: &Path, base_commit: &str) -> Result<Vec<String>, String> {
@@ -182,16 +245,23 @@ pub struct Standing {
 }
 
 pub fn standing(worktree: &Path, base_commit: &str, base_branch: &str) -> Result<Standing, String> {
-    let merge_base = run(worktree, &["--no-optional-locks", "merge-base", "HEAD", base_branch])?.trim().to_string();
-    // The branch took in its base since (a rebase or merge): count from there.
-    let from = if !merge_base.is_empty() && merge_base != base_commit && run(worktree, &["merge-base", "--is-ancestor", base_commit, &merge_base]).is_ok() {
-        merge_base.as_str()
-    } else {
-        base_commit
-    };
-    let behind = run(worktree, &["rev-list", "--count", &format!("{from}..{base_branch}")])?.trim().parse().unwrap_or(0);
-    let files = run(worktree, &["diff", "--name-only", "--no-renames", from, base_branch])?;
-    Ok(Standing { merge_base: from.to_string(), behind, base_files: files.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect() })
+    // The branch took in its base since (a rebase or merge), or what is pushed to the remote
+    // branch its base follows, such as pull requests merged on GitHub: count from there, as
+    // those commits aren't the agent's work.
+    let mut from = base_commit.to_string();
+    let shared = run(worktree, &["--no-optional-locks", "merge-base", "HEAD", base_branch])?;
+    let remote_shared = remote_of(worktree, base_branch).and_then(|remote| run(worktree, &["--no-optional-locks", "merge-base", "HEAD", &remote]).ok());
+    for shared in std::iter::once(shared).chain(remote_shared) {
+        let shared = shared.trim();
+        if !shared.is_empty() && shared != from && run(worktree, &["--no-optional-locks", "merge-base", "--is-ancestor", &from, shared]).is_ok() {
+            from = shared.to_string();
+        }
+    }
+    let behind = run(worktree, &["--no-optional-locks", "rev-list", "--count", &format!("{from}..{base_branch}")])?.trim().parse().unwrap_or(0);
+    // Three dots: only what the base branch changed since they parted, also when the branch
+    // is ahead of the local base branch.
+    let files = run(worktree, &["--no-optional-locks", "diff", "--name-only", "--no-renames", &format!("{from}...{base_branch}")])?;
+    Ok(Standing { merge_base: from, behind, base_files: files.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect() })
 }
 
 /// Put the worktree's work, committed or not, on top of `base_branch`. Uncommitted work is

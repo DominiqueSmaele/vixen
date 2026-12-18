@@ -933,3 +933,25 @@ export {
 export function projectTitle(name: string): string {
     return name.charAt(0).toLocaleUpperCase() + name.slice(1);
 }
+
+// ---- Copying and removing -------------------------------------------------
+
+/** What a message's Copy button puts on the clipboard: the user's words, or the agent's reply as Markdown. Null for anything else. */
+export function copyableText(entry: Entry | undefined): string | null {
+    if (entry?.kind !== 'user' && entry?.kind !== 'assistant') return null;
+    return entry.text.trim() ? entry.text : null;
+}
+
+/** The tasks that go when `id` is discarded or deleted: it, and the agents it started, theirs too. */
+export function goingWith(agents: Pick<AgentView, 'id' | 'parent_id'>[], id: string): string[] {
+    const going = [id];
+    for (let at = 0; at < going.length; at++) {
+        for (const agent of agents) if (agent.parent_id === going[at] && !going.includes(agent.id)) going.push(agent.id);
+    }
+    return going;
+}
+
+/** How a task being removed shows while Vixen clears it away: what is said, by whether it's archived. */
+export function removingLabel(archived: boolean): string {
+    return archived ? 'Deleting' : 'Discarding';
+}

@@ -9,6 +9,7 @@ pub mod awake;
 mod checkpoint;
 pub mod cli;
 mod codex;
+mod commit;
 pub mod diff;
 pub mod disk;
 pub mod environment;
@@ -462,6 +463,9 @@ pub struct AgentManager {
     usage: Mutex<Option<Usage>>,
     /// What agents spent, by day, project and provider.
     spending: Mutex<spending::Ledger>,
+    /// Held while `spending.json` is written, so the last write holds the latest totals. Taken
+    /// before `spending`, never after it.
+    spending_file: Mutex<()>,
     /// Agents' apps running for a preview. Never locked while `agents` is wanted.
     dev: Mutex<HashMap<String, DevServer>>,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
@@ -680,6 +684,7 @@ impl AgentManager {
             options: Mutex::new(AgentOptions::default()),
             usage: Mutex::new(usage),
             spending: Mutex::new(ledger),
+            spending_file: Mutex::new(()),
             dev: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
@@ -742,13 +747,19 @@ impl AgentManager {
         }
         let provider = self.options.lock().unwrap().provider_of(choice);
         let today = crate::clock::today();
-        let (json, week) = {
+        let week = {
             let mut ledger = self.spending.lock().unwrap();
             ledger.add(&today, project_id, &provider, cost_usd);
-            (serde_json::to_string(&*ledger), ledger.week(&today))
+            ledger.week(&today)
         };
-        if let Ok(json) = json {
-            write_atomically(&self.data_dir.join(SPENDING_FILE), &json);
+        {
+            // Two agents finishing at once: whichever writes last writes both their spending,
+            // not an older total it read before the other added its own.
+            let _writing = self.spending_file.lock().unwrap();
+            let json = serde_json::to_string(&*self.spending.lock().unwrap());
+            if let Ok(json) = json {
+                write_atomically(&self.data_dir.join(SPENDING_FILE), &json);
+            }
         }
         self.host.emit("spending-changed", json!(week));
     }
@@ -1244,12 +1255,9 @@ impl AgentManager {
 
     /// Commit everything, push the agent's branch and open a pull request into its base
     /// branch on GitHub, or push to the one it already has. The worktree stays, so the agent
-    /// can keep working on review comments. Returns the pull request's address.
+    /// can keep working on review comments. Returns the pull request's address. Without a
+    /// `message`, a model writes the pull request's title and description.
     pub async fn open_pull_request(&self, id: &str, message: &str) -> Result<String, String> {
-        let message = message.trim().to_string();
-        if message.is_empty() {
-            return Err("Write a commit message.".into());
-        }
         let (agent, project) = self.finishable(id)?;
         match agent.role {
             Role::Reviewer => return Err("A reviewer changes nothing, so there's nothing to open a pull request for.".into()),
@@ -1259,6 +1267,9 @@ impl AgentManager {
         if !git::has_remote(&project.path) {
             return Err("This project has no remote called origin to push to.".into());
         }
+        // An empty message is written from the changes: from the whole branch for a new pull
+        // request, whose title and description it becomes.
+        let message = self.message_or_written(&agent, message, agent.pull_request.is_none()).await;
         let launch = self.launch.clone();
         let existing = agent.pull_request.clone();
         let had_one = existing.is_some();
@@ -1374,24 +1385,23 @@ impl AgentManager {
         Ok(diff::parse(&raw))
     }
 
-    /// Commit everything, put it on top of the base branch, push, and clean up.
+    /// Commit everything with `message`, or one written for it when it's empty, put it on top
+    /// of the base branch, push, and clean up.
     pub async fn merge(&self, id: &str, message: &str) -> Result<String, String> {
-        let message = message.trim();
-        if message.is_empty() {
-            return Err("Write a commit message.".into());
-        }
         let (agent, project) = self.finishable(id)?;
-        match agent.role {
-            Role::Reviewer => return Err("A reviewer changes nothing, so there's nothing to merge.".into()),
-            Role::Worker => return self.merge_into_parent(id, message).await,
-            _ => {}
+        if agent.role == Role::Reviewer {
+            return Err("A reviewer changes nothing, so there's nothing to merge.".into());
+        }
+        // An empty message is written from the changes.
+        let message = self.message_or_written(&agent, message, false).await;
+        if agent.role == Role::Worker {
+            return self.merge_into_parent(id, &message).await;
         }
         self.clear_children_for_merge(id).await?;
         self.kill(id);
         self.stop_dev_server(id);
         self.close_terminal(id);
 
-        let message = message.to_string();
         let repo = project.path.clone();
         let merging = agent.clone();
         let merged = tokio::task::spawn_blocking(move || -> Result<String, String> {
@@ -1733,21 +1743,26 @@ impl AgentManager {
     /// Ask a small, fast model for a short title: Claude Code's Haiku for Claude Code agents,
     /// the agent's own model for the others. None if it couldn't.
     async fn name_task(&self, id: &str, prompt: &str) -> Option<String> {
+        let answer = self.ask_small_model(id, NAMING_SYSTEM, &naming_question(prompt)).await?;
+        clean_title(&answer)
+    }
+
+    /// Ask a small, fast model one question about the agent's work: Claude Code's Haiku for
+    /// Claude Code agents, the agent's own model for the others. None if it couldn't answer.
+    async fn ask_small_model(&self, id: &str, system: &str, question: &str) -> Option<String> {
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone()).ok()?;
-        let question = naming_question(prompt);
         let picked = {
             let options = self.options.lock().unwrap();
             let (endpoint, model, _) = options.resolve(choice.as_ref());
             endpoint.cloned().zip(model)
         };
-        let answer = if let Some((endpoint, model)) = picked {
-            engine::ask_once(endpoint, model, NAMING_SYSTEM, &question).await.ok()?
+        if let Some((endpoint, model)) = picked {
+            engine::ask_once(endpoint, model, system, question).await.ok()
         } else {
             let launch = self.launch.clone();
             let launch = tokio::task::spawn_blocking(move || launch.wait().clone()).await.ok()?;
-            ask_claude_once(&launch, &self.data_dir, NAMING_SYSTEM, &question).await?
-        };
-        clean_title(&answer)
+            ask_claude_once(&launch, &self.data_dir, system, question).await
+        }
     }
 
     /// Before the worktree exists: take the model's title, and a branch and folder named after it.
@@ -1812,27 +1827,38 @@ impl AgentManager {
     /// with the files of its source's snapshot.
     async fn prepare_worktree(&self, id: &str, project: &Project, branch_from: archive::Branch, fork: Option<fork::Start>) -> Result<(), String> {
         let on_its_branch = branch_from != archive::Branch::New;
-        let (worktree, branch, base) = self.with_agent(id, |saved| {
-            (saved.agent.worktree.clone(), saved.agent.branch.clone(), saved.agent.start_from.clone().unwrap_or_else(|| saved.agent.base_branch.clone()))
+        let (worktree, branch, base, picked) = self.with_agent(id, |saved| {
+            let agent = &saved.agent;
+            (agent.worktree.clone(), agent.branch.clone(), agent.start_from.clone().unwrap_or_else(|| agent.base_branch.clone()), agent.start_from.is_some())
         })?;
         let repo = project.path.clone();
         let settings = project.settings.clone();
         let target = worktree.clone();
-        let (commit, copied, put_back) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, Option<Entry>), String> {
-            let (commit, put_back) = match (branch_from, fork) {
+        let (commit, copied, notice) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, Option<Entry>), String> {
+            let (commit, notice) = match (branch_from, fork) {
                 (archive::Branch::Existing { work }, _) => (git::add_worktree(&repo, &target, &branch)?, work.map(|work| archive::put_back_work(&target, &work))),
                 (archive::Branch::New, Some(fork)) => {
                     fork::create_worktree(&repo, &target, &branch, &fork.snapshot)?;
                     (fork.base_commit, None)
                 }
-                (archive::Branch::New, None) => (git::create_worktree(&repo, &target, &branch, &base)?, None),
+                // A remote branch picked by name starts from it as it is; a lead's branch is
+                // Vixen's own. Otherwise what was merged on the remote isn't left out.
+                (archive::Branch::New, None) if picked || base.starts_with(BRANCH_PREFIX) => (git::create_worktree(&repo, &target, &branch, &base)?, None),
+                (archive::Branch::New, None) => {
+                    let start = git::freshest_start(&repo, &base);
+                    let note = (start != base).then(|| Entry::Notice {
+                        text: format!("Started from {start}, which has commits your local {base} doesn't have yet. Pull {base} to get them in your own checkout too."),
+                        is_error: false,
+                    });
+                    (git::create_worktree(&repo, &target, &branch, &start)?, note)
+                }
             };
             let copied = setup::copy(&repo, &target, &settings)?;
-            Ok((commit, copied, put_back))
+            Ok((commit, copied, notice))
         })
         .await
         .map_err(|e| e.to_string())??;
-        if let Some(notice) = put_back
+        if let Some(notice) = notice
             && let Ok(index) = self.update(id, |saved| saved.transcript.push(notice))
         {
             self.emit_entry(id, index);

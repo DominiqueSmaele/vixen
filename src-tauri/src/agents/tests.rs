@@ -8,10 +8,18 @@ use std::time::Duration;
 
 mod cli_agents;
 
+/// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
+/// such as the engine's pause before it asks again, and a busy machine runs them slower.
+const WAIT_LIMIT: Duration = Duration::from_secs(10);
+
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 # Naming a task: a one-off question, answered only for prompts that ask for it.
 case "$*" in *"--output-format json"*)
   case "$*" in
+    *"You write git commit messages"*)
+      # Writing a commit message: in a code block, as models sometimes do.
+      echo "$@" >> "$FAKE_CLAUDE_LOG.commit"
+      printf '%s\n' '{"type":"result","is_error":false,"result":"```\nAdd made.txt.\n\nThe task needed the file to exist.\n```"}' ;;
     *name-this*) echo '{"type":"result","is_error":false,"result":"\"Mail filter: ignore case.\""}' ;;
     *name-late*) sleep 4; echo '{"type":"result","is_error":false,"result":"Late but fitting name"}' ;;
     *"research subagent"*)
@@ -223,7 +231,8 @@ impl Fixture {
     }
 
     async fn wait_for(&self, id: &str, status: AgentStatus) -> AgentView {
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
+        while std::time::Instant::now() < deadline {
             let view = self.agent(id);
             if view.agent.status == status {
                 return view;
@@ -234,7 +243,8 @@ impl Fixture {
     }
 
     async fn wait_until(&self, mut condition: impl FnMut() -> bool) {
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
+        while std::time::Instant::now() < deadline {
             if condition() {
                 return;
             }
@@ -376,6 +386,84 @@ async fn an_agent_can_start_from_another_branch() {
     let first = fixture.wait_for(&first.agent.id, AgentStatus::Idle).await;
     assert!(!first.agent.worktree.join("feature.txt").exists(), "main doesn't have feature's work");
     assert_eq!(git::current_branch(&repo).unwrap(), "feature", "the project's checkout is never switched");
+}
+
+#[tokio::test]
+async fn a_new_agent_starts_from_what_was_merged_on_origin_when_the_local_main_lags_behind() {
+    let fixture = Fixture::new("fresh-base");
+    let repo = fixture.project.path.clone();
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["push", "-q", "--set-upstream", "origin", "main"]).unwrap();
+    // A pull request merged on GitHub: origin's main moves on, and this checkout hasn't even fetched it.
+    let elsewhere = fixture.test.root.join("elsewhere");
+    git::run(&fixture.test.root, &["clone", "-q", remote.to_str().unwrap(), elsewhere.to_str().unwrap()]).unwrap();
+    std::fs::write(elsewhere.join("merged.txt"), "merged\n").unwrap();
+    git::run(&elsewhere, &["add", "merged.txt"]).unwrap();
+    git::run(&elsewhere, &["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "commit", "-q", "-m", "Merged on GitHub"]).unwrap();
+    git::run(&elsewhere, &["push", "-q", "origin", "main"]).unwrap();
+
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.agent.base_branch, "main", "it still merges into the local main");
+    assert!(view.agent.worktree.join("merged.txt").is_file(), "it starts from origin's main");
+    assert!(!repo.join("merged.txt").exists(), "and the project's checkout is left alone");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Started from origin/main"));
+    let changed: Vec<String> = fixture.manager.diff(&id).await.unwrap().into_iter().map(|file| file.path).collect();
+    assert_eq!(changed, ["made.txt"], "what was merged on origin isn't counted as the agent's work");
+
+    assert_eq!(fixture.manager.merge(&id, "Add made.txt").await.unwrap(), "Merged into main and pushed.", "merging and pushing fast-forward origin");
+    assert_eq!(git::run(&remote, &["log", "--format=%s", "-2", "main"]).unwrap().lines().collect::<Vec<_>>(), ["Add made.txt", "Merged on GitHub"]);
+}
+
+#[tokio::test]
+async fn a_branch_moved_onto_what_was_merged_on_origin_counts_only_its_own_changes() {
+    let fixture = Fixture::new("moved-onto-origin");
+    let repo = fixture.project.path.clone();
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["push", "-q", "--set-upstream", "origin", "main"]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+
+    // Pull requests merged on GitHub meanwhile, which the branch then takes in; the local main stays behind.
+    let elsewhere = fixture.test.root.join("elsewhere");
+    git::run(&fixture.test.root, &["clone", "-q", remote.to_str().unwrap(), elsewhere.to_str().unwrap()]).unwrap();
+    for file in ["one.txt", "two.txt"] {
+        std::fs::write(elsewhere.join(file), "merged\n").unwrap();
+        git::run(&elsewhere, &["add", file]).unwrap();
+        git::run(&elsewhere, &["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "commit", "-q", "-m", file]).unwrap();
+    }
+    git::run(&elsewhere, &["push", "-q", "origin", "main"]).unwrap();
+    git::run(&repo, &["fetch", "-q", "origin"]).unwrap();
+    git::run(&worktree, &["merge", "-q", "--ff-only", "origin/main"]).unwrap();
+
+    fixture.manager.measure(&id).await.unwrap();
+    let changed: Vec<String> = fixture.manager.diff(&id).await.unwrap().into_iter().map(|file| file.path).collect();
+    assert_eq!(changed, ["made.txt"], "what was merged on origin isn't counted as the agent's work");
+    let view = fixture.agent(&id);
+    assert_eq!(view.agent.changed_files, ["made.txt"]);
+    assert_eq!((view.agent.behind, view.agent.base_files.len()), (0, 0), "and the local main being older isn't news to warn about");
+}
+
+#[tokio::test]
+async fn a_new_agent_keeps_local_commits_that_are_not_pushed_yet() {
+    let fixture = Fixture::new("fresh-base-local");
+    let repo = fixture.project.path.clone();
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["push", "-q", "--set-upstream", "origin", "main"]).unwrap();
+    std::fs::write(repo.join("local.txt"), "local\n").unwrap();
+    git::run(&repo, &["add", "local.txt"]).unwrap();
+    git::run(&repo, &["commit", "-q", "-m", "Not pushed yet"]).unwrap();
+
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(view.agent.worktree.join("local.txt").is_file(), "it starts from the local main, which is ahead");
+    assert!(!entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Started from origin"));
 }
 
 #[tokio::test]
@@ -1582,6 +1670,76 @@ async fn opens_a_pull_request_and_keeps_the_worktree_for_more_work() {
 }
 
 #[tokio::test]
+async fn commit_writes_its_own_message_from_the_changes_and_keeps_the_worktree() {
+    let fixture = Fixture::new("commit-written");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(fixture.manager.commit(&id, "").await.unwrap(), format!("Committed “Add made.txt” on {}.", view.agent.branch));
+    assert_eq!(git::run(&view.agent.worktree, &["log", "-1", "--format=%B"]).unwrap().trim(), "Add made.txt\n\nThe task needed the file to exist.");
+    let asked = std::fs::read_to_string(fixture.test.root.join("claude.log.commit")).unwrap();
+    assert!(asked.contains("please-write a file") && asked.contains("Wrote made.txt") && asked.contains("+made"), "the task, the reply and the patch: {asked}");
+    assert!(view.agent.worktree.is_dir(), "the worktree stays");
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::Idle, "and so does the agent");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Committed “Add made.txt”"));
+
+    let again = fixture.manager.commit(&id, "").await.unwrap_err();
+    assert!(again.contains("nothing new to commit"), "{again}");
+    assert_eq!(std::fs::read_to_string(fixture.test.root.join("claude.log.commit")).unwrap().matches("--system-prompt").count(), 1, "nothing to describe, so no model is asked");
+
+    std::fs::write(view.agent.worktree.join("more.txt"), "more\n").unwrap();
+    assert_eq!(fixture.manager.commit(&id, "Add more.txt").await.unwrap(), format!("Committed “Add more.txt” on {}.", view.agent.branch), "a message given is used as it is");
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn push_commits_with_a_written_message_and_pushes_the_branch_without_a_pull_request() {
+    let fixture = Fixture::new("push-written");
+    let gh_log = fake_gh(&fixture);
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(fixture.manager.push(&id, "").await.unwrap_err().contains("no remote"));
+
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let summary = fixture.manager.push(&id, "").await.unwrap();
+    assert_eq!(summary, format!("Committed “Add made.txt” and pushed {} to origin.", view.agent.branch));
+    assert_eq!(git::run(&remote, &["log", "-1", "--format=%s", &view.agent.branch]).unwrap().trim(), "Add made.txt");
+    assert!(!gh_log.exists(), "no pull request");
+    assert!(fixture.manager.views().iter().find(|found| found.agent.id == id).unwrap().agent.pull_request.is_none());
+    assert_eq!(fixture.manager.push(&id, "").await.unwrap(), format!("Pushed {} to origin.", view.agent.branch), "pushing again pushes what's committed");
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_pull_request_takes_its_title_and_description_from_a_written_message() {
+    let fixture = Fixture::new("pull-request-written");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let gh_log = fake_gh(&fixture);
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let branch = fixture.wait_for(&id, AgentStatus::Idle).await.agent.branch;
+
+    let written = fixture.manager.write_commit_message(&id, true).await.unwrap();
+    assert_eq!(written, "Add made.txt\n\nThe task needed the file to exist.", "the message to show before it's used");
+    fixture.manager.open_pull_request(&id, "").await.unwrap();
+    let asked = std::fs::read_to_string(&gh_log).unwrap();
+    assert_eq!(asked.trim(), format!("pr|create|--base|main|--head|{branch}|--title|Add made.txt|--body|The task needed the file to exist.|"));
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn merging_without_a_message_commits_with_a_written_one() {
+    let fixture = Fixture::new("merge-written");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.merge(&id, "  ").await.unwrap();
+    assert_eq!(git::run(&fixture.test.repo, &["log", "-1", "--format=%s"]).unwrap().trim(), "Add made.txt");
+}
+
+#[tokio::test]
 async fn a_pull_request_needs_a_remote_and_something_to_review() {
     let fixture = Fixture::new("pull-request-refused");
     fake_gh(&fixture);
@@ -1892,6 +2050,8 @@ async fn what_agents_spend_adds_up_by_project_and_provider_for_the_week_and_is_k
     let second = fixture.manager.create(&fixture.project.id, "Fix the footer").unwrap().agent.id;
     fixture.wait_for(&first, AgentStatus::Idle).await;
     fixture.wait_for(&second, AgentStatus::Idle).await;
+    // Spending is recorded just after a turn's end shows.
+    fixture.wait_until(|| (fixture.manager.spending().total_usd - 0.02).abs() < 1e-9).await;
 
     let week = fixture.manager.spending();
     assert!((week.total_usd - 0.02).abs() < 1e-9, "both turns: {week:?}");
