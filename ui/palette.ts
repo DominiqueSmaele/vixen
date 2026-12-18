@@ -9,6 +9,7 @@ import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
 import { openSetup } from './setup.ts';
 import { showShortcuts } from './shortcuts.ts';
+import { openUsageHistory } from './usage.ts';
 
 const paletteState = {
     mode: 'main' as 'main' | 'add',
@@ -190,6 +191,7 @@ async function choose(target: Target): Promise<void> {
             if (target.action === 'new-task') showNewTask();
             else if (target.action === 'setup') void openSetup();
             else if (target.action === 'shortcuts') showShortcuts();
+            else if (target.action === 'usage-history') void openUsageHistory();
             else setView(target.action);
             return;
         case 'project':

@@ -19,6 +19,7 @@ import * as SettingsLogic from './settings-logic.ts';
 import { openBrowser } from './browse.ts';
 import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
+import { openUsageHistory } from './usage.ts';
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -349,15 +350,19 @@ function showDialog({
     input,
     filling,
     actions,
+    wide = false,
 }: {
     title: string;
     body?: string;
+    /** Room for a chart or a table rather than a sentence. */
+    wide?: boolean;
     input?: Partial<HTMLInputElement> & { multiline?: boolean; waiting?: string };
     filling?: Promise<string>;
     actions: DialogAction[];
 }): Promise<DialogResult> {
     return new Promise((resolve) => {
         const dialog = need('#dialog');
+        dialog.querySelector('.dialog')?.classList.toggle('wide', wide);
         need('#dialog-title').textContent = title;
         need('#dialog-body').innerHTML = body ?? '';
 
@@ -1013,6 +1018,11 @@ function bindEvents() {
     // Only the buttons that name a view switch to it; the usage ring opens its card instead.
     document.querySelectorAll<HTMLElement>('.nav-item[data-view]').forEach((item) => item.addEventListener('click', () => setView(item.dataset.view ?? '')));
     need('#usage-ring').addEventListener('click', () => toggleUsageCard());
+    need('#usage-card').addEventListener('click', (event) => {
+        if (!closest(event, '[data-usage-history]')) return;
+        toggleUsageCard(false);
+        void openUsageHistory();
+    });
     document.addEventListener('mousedown', (event) => {
         if (!need('#usage-card').hidden && !closest(event, '#usage')) toggleUsageCard(false);
     });
@@ -1220,8 +1230,7 @@ function renderUsage() {
     const usage = need('#usage');
     const meters = SettingsLogic.usageMeters(state.usage, Date.now() / 1000);
     const ring = SettingsLogic.usageRing(meters);
-    const projects = Object.fromEntries(agentState.projects.map((project) => [project.id, projectTitle(project.name)]));
-    const providers = { [SettingsLogic.CLAUDE_CODE]: 'Claude Code', ...Object.fromEntries(agentState.modelGroups.map((group) => [group.provider, group.label])) };
+    const { projects, providers } = spendingNames();
     const spent = SettingsLogic.spendingSummary(state.spending, projects, providers);
     usage.hidden = !ring && !spent;
     if (!ring && !spent) return;
@@ -1264,7 +1273,16 @@ function renderUsage() {
                <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>
            </div>`
         : '';
-    need('#usage-card').innerHTML = plan + spending;
+    const history = `<button type="button" class="link-button usage-history-link" data-usage-history>Usage history…</button>`;
+    need('#usage-card').innerHTML = plan + spending + history;
+}
+
+/** Projects and providers by id, named as the user knows them, for what was spent. */
+function spendingNames(): { projects: Record<string, string>; providers: Record<string, string> } {
+    return {
+        projects: Object.fromEntries(agentState.projects.map((project) => [project.id, projectTitle(project.name)])),
+        providers: { [SettingsLogic.CLAUDE_CODE]: 'Claude Code', ...Object.fromEntries(agentState.modelGroups.map((group) => [group.provider, group.label])) },
+    };
 }
 
 function toggleUsageCard(open = need('#usage-card').hidden): void {
@@ -1414,6 +1432,7 @@ export {
     renderSmtp,
     setView,
     showDialog,
+    spendingNames,
     stackEnvHtml,
     state,
     toast,

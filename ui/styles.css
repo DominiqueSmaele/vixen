@@ -2773,6 +2773,99 @@ svg.provider-icon.plain {
     font-variant-numeric: tabular-nums;
 }
 
+.usage-history-link {
+    align-self: flex-start;
+    font-size: 12px;
+}
+
+.dialog.wide {
+    width: min(640px, calc(100vw - 48px));
+}
+
+/* The usage history: a chart of each day's spending over the breakdowns. */
+.input.usage-range {
+    width: auto;
+    margin-bottom: 14px;
+}
+
+.usage-history {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 260px;
+}
+
+.usage-history-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.usage-history-total {
+    color: var(--text);
+    font-size: 22px;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+}
+
+.usage-history-merges {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.usage-chart {
+    display: flex;
+    align-items: stretch;
+    gap: 1px;
+    height: 96px;
+    padding-bottom: 1px;
+    border-bottom: 1px solid var(--border);
+}
+
+.usage-chart-bar {
+    display: flex;
+    flex: 1;
+    align-items: flex-end;
+    min-width: 0;
+}
+
+.usage-chart-bar span {
+    width: 100%;
+    border-radius: 2px 2px 0 0;
+    background: var(--accent);
+}
+
+.usage-chart-bar:hover span {
+    opacity: 0.75;
+}
+
+.usage-chart-axis {
+    display: flex;
+    justify-content: space-between;
+    color: var(--muted);
+    font-size: 11px;
+}
+
+.usage-history-columns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+    max-height: 260px;
+    overflow-y: auto;
+}
+
+.usage-history-columns > div {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.spending-detail {
+    color: var(--muted);
+}
+
 .usage-ring svg.usage-coin {
     fill: none;
     stroke: currentColor;

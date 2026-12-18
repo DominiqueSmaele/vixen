@@ -242,7 +242,7 @@ impl AgentManager {
                     saved.agent.merge_when_ready.on = false;
                 });
                 self.say(id, &format!("Merged the pull request on its own: {url}"), false);
-                self.restack(&agent, true);
+                self.ended(&agent, true);
                 self.host.notify(&agent.title, "Its pull request was merged on its own.");
                 // Its work is in: the worktree, app and database go, the conversation stays.
                 let _ = self.archive(id).await;

@@ -442,6 +442,34 @@ test('the usage card adds up the week’s spending by project and provider, even
     await page.waitFor(`document.querySelector('#usage-spending')?.innerText.includes('$13.00')`, 'a new turn’s cost to add up');
 });
 
+test('the usage history charts each day, lists the costliest tasks and models, says how often tasks were merged, and changes its range', async () => {
+    const page = await open();
+    await page.click('#usage-ring');
+    await page.click('[data-usage-history]');
+    await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 30`, 'a bar for each of the last 30 days');
+    expect(await page.visible('#usage-card'), 'the card makes way').toBe(false);
+    expect(await page.text('#dialog-title')).toBe('Usage history');
+    expect(await page.text('#usage-history-total')).toBe('$465.00');
+    expect(await page.text('#usage-history')).toContain('Merged 3 of 4 finished tasks (75%)');
+    const rows = await page.eval<string[]>(`[...document.querySelectorAll('#usage-history .spending-row')].map((row) => row.innerText.replace(/\\s+/g, ' ').trim())`);
+    expect(rows).toEqual([
+        'Add a confirmation page Shop · Merged $3.00',
+        'Try a new font Shop · Discarded $1.00',
+        'Shop $465.00',
+        'Claude Code $465.00',
+        'claude-opus-5-5 $464.00',
+        'Claude Code default $1.00',
+    ]);
+    expect(await page.eval<string>(`document.querySelector('#usage-chart .usage-chart-bar:last-child span').style.height`), 'the costliest day is the tallest').toBe('100%');
+    expect(await page.clipped('.dialog')).toEqual([]);
+
+    await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '365'; range.dispatchEvent(new Event('change')); })()`);
+    await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 53`, 'a bar a week for a year');
+    expect((await page.calls('usage_history')).map((call) => call.days)).toEqual([30, 365]);
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
+});
+
 test('opening the usage card keeps the window’s content', async () => {
     const page = await open();
     const before = await page.text('#agent-main');

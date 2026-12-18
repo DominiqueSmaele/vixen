@@ -796,6 +796,12 @@ fn spending(manager: State<Arc<AgentManager>>) -> agents::spending::Spending {
     manager.spending()
 }
 
+/// The spending of the last `days` days and how its tasks ended, for the usage history.
+#[tauri::command]
+fn usage_history(manager: State<Arc<AgentManager>>, days: i64) -> agents::spending::History {
+    manager.usage_history(days)
+}
+
 #[tauri::command]
 fn claude_usage(manager: State<Arc<AgentManager>>) -> Option<agents::stream::Usage> {
     manager.usage()
@@ -1708,6 +1714,7 @@ fn main() {
             mark_agent_seen,
             claude_usage,
             spending,
+            usage_history,
             set_agent_effort,
             set_agent_model,
             project_branches,

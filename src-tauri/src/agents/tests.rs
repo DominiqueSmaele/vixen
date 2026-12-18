@@ -2338,6 +2338,30 @@ async fn what_agents_spend_adds_up_by_project_and_provider_for_the_week_and_is_k
 }
 
 #[tokio::test]
+async fn the_usage_history_has_each_tasks_cost_and_counts_the_merged_and_the_thrown_away_over_a_restart() {
+    let fixture = Fixture::new("usage-history");
+    let merged = fixture.manager.create(&fixture.project.id, "please-write the mail filter").unwrap().agent.id;
+    let discarded = fixture.manager.create(&fixture.project.id, "please-write the footer").unwrap().agent.id;
+    fixture.wait_for(&merged, AgentStatus::Idle).await;
+    fixture.wait_for(&discarded, AgentStatus::Idle).await;
+    fixture.wait_until(|| fixture.manager.usage_history(7).tasks.len() == 2).await;
+    fixture.manager.merge(&merged, "Filter mail").await.unwrap();
+    fixture.manager.discard(&discarded).await.unwrap();
+
+    let history = fixture.manager.usage_history(7);
+    assert_eq!(history.days.len(), 7);
+    assert!((history.days[6].cost_usd - history.total_usd).abs() < 1e-9 && history.total_usd > 0.0, "all spent today: {history:?}");
+    assert_eq!(history.models.iter().map(|share| share.id.as_str()).collect::<Vec<_>>(), ["claude_code/"]);
+    let ended: HashMap<&str, Option<spending::Outcome>> = history.tasks.iter().map(|task| (task.id.as_str(), task.outcome)).collect();
+    assert_eq!(ended, HashMap::from([(merged.as_str(), Some(spending::Outcome::Merged)), (discarded.as_str(), Some(spending::Outcome::Discarded))]));
+    assert!(history.tasks.iter().all(|task| !task.title.is_empty()), "{history:?}");
+    assert_eq!((history.merged, history.discarded), (1, 1));
+
+    let again = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    assert_eq!(again.usage_history(7), history, "read back from spending.json");
+}
+
+#[tokio::test]
 async fn storage_shows_what_each_task_takes_and_clean_up_deletes_only_tasks_archived_long_ago() {
     let fixture = Fixture::new("disk");
     let live = fixture.manager.create(&fixture.project.id, "please-write a big file").unwrap().agent.id;

@@ -262,7 +262,7 @@ impl AgentManager {
                 self.emit_entry(&lead.id, index);
                 self.release(id).await;
                 self.followers_go(id);
-                self.restack(&worker, true);
+                self.ended(&worker, true);
                 self.forget(id);
                 self.refresh_project(&project.id);
                 Ok(summary)

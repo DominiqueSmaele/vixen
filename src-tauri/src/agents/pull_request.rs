@@ -182,7 +182,7 @@ impl AgentManager {
                 if state == "MERGED"
                     && let Ok(agent) = self.agent(&id)
                 {
-                    self.restack(&agent, true);
+                    self.ended(&agent, true);
                 }
             }
             if self.merge_if_green(&id, &url, &view).await {

@@ -10,7 +10,7 @@ import { keysOf } from './shortcuts-logic.ts';
 
 /** What choosing an item does. */
 export type Target =
-    | { kind: 'action'; action: 'new-task' | 'add-project' | 'mail' | 'webhooks' | 'services' | 'settings' | 'setup' | 'shortcuts' }
+    | { kind: 'action'; action: 'new-task' | 'add-project' | 'mail' | 'webhooks' | 'services' | 'settings' | 'setup' | 'shortcuts' | 'usage-history' }
     | { kind: 'project'; id: string }
     | { kind: 'task'; id: string }
     | { kind: 'entry'; id: string; entry: number }
@@ -47,6 +47,14 @@ const actions: Item[] = [
     { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: keysOf('services'), target: { kind: 'action', action: 'services' } },
     { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: keysOf('settings'), target: { kind: 'action', action: 'settings' } },
     { key: 'setup', group: 'Actions', label: 'Open Setup', hint: 'Agents, projects and tools on this Mac', shortcut: '', target: { kind: 'action', action: 'setup' } },
+    {
+        key: 'usage-history',
+        group: 'Actions',
+        label: 'Usage history',
+        hint: 'Spending by day, project, model and task',
+        shortcut: '',
+        target: { kind: 'action', action: 'usage-history' },
+    },
     { key: 'shortcuts', group: 'Actions', label: 'Keyboard shortcuts', hint: '', shortcut: keysOf('shortcuts'), target: { kind: 'action', action: 'shortcuts' } },
 ];
 

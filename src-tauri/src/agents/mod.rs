@@ -760,28 +760,67 @@ impl AgentManager {
         self.spending.lock().unwrap().week(&crate::clock::today())
     }
 
-    /// Date what an agent just spent: on its project and the provider it ran on.
-    fn record_spending(&self, project_id: &str, choice: Option<&ModelChoice>, cost_usd: f64) {
+    /// The spending of the last `days` days and how its tasks ended, for the usage history.
+    pub fn usage_history(&self, days: i64) -> spending::History {
+        self.spending.lock().unwrap().history(&crate::clock::today(), days)
+    }
+
+    /// Date what an agent just spent: on its task, its project and the provider and model it ran on.
+    fn record_spending(&self, id: &str, project_id: &str, choice: Option<&ModelChoice>, cost_usd: f64) {
         if cost_usd <= 0.0 {
             return;
         }
         let provider = self.options.lock().unwrap().provider_of(choice);
+        let model = choice.map(|choice| choice.model.clone()).unwrap_or_default();
+        // A worker's or reviewer's spending is its task's.
+        let (task_id, title) = self.task_of(id);
         let today = crate::clock::today();
         let week = {
             let mut ledger = self.spending.lock().unwrap();
-            ledger.add(&today, project_id, &provider, cost_usd);
+            ledger.add(&today, &spending::Turn { project_id, provider: &provider, model: &model, task_id: &task_id, title: &title, cost_usd });
             ledger.week(&today)
         };
-        {
-            // Two agents finishing at once: whichever writes last writes both their spending,
-            // not an older total it read before the other added its own.
-            let _writing = self.spending_file.lock().unwrap();
-            let json = serde_json::to_string(&*self.spending.lock().unwrap());
-            if let Ok(json) = json {
-                write_atomically(&self.data_dir.join(SPENDING_FILE), &json);
-            }
-        }
+        self.save_spending();
         self.host.emit("spending-changed", json!(week));
+    }
+
+    /// The task an agent works for, its own or its lead's: its id and title.
+    fn task_of(&self, id: &str) -> (String, String) {
+        let agent = self.agent(id).ok();
+        let top = agent.as_ref().and_then(|agent| agent.parent_id.as_deref()).and_then(|parent| self.agent(parent).ok()).or(agent);
+        top.map(|agent| (agent.id, agent.title)).unwrap_or_else(|| (id.to_string(), String::new()))
+    }
+
+    /// `agent` left: merged, or thrown away. The usage history counts it, and the tasks built
+    /// on it move onto its base branch.
+    fn ended(&self, agent: &Agent, merged: bool) {
+        self.record_ending(agent, merged);
+        self.restack(agent, merged);
+    }
+
+    /// Note how a task ended, for the usage history: merged, or thrown away. Workers and
+    /// reviewers are part of their task, and a task that only looked had nothing to merge.
+    fn record_ending(&self, agent: &Agent, merged: bool) {
+        if agent.parent_id.is_some() || agent.role == Role::Reviewer || agent.looking {
+            return;
+        }
+        // Merged on GitHub, then thrown away here: it was merged.
+        if !merged && agent.pull_request_watch.state == "MERGED" {
+            return;
+        }
+        let outcome = if merged { spending::Outcome::Merged } else { spending::Outcome::Discarded };
+        self.spending.lock().unwrap().end(&crate::clock::today(), &agent.id, &agent.title, &agent.project_id, outcome);
+        self.save_spending();
+    }
+
+    fn save_spending(&self) {
+        // Two agents finishing at once: whichever writes last writes both their spending,
+        // not an older total it read before the other added its own.
+        let _writing = self.spending_file.lock().unwrap();
+        let json = serde_json::to_string(&*self.spending.lock().unwrap());
+        if let Ok(json) = json {
+            write_atomically(&self.data_dir.join(SPENDING_FILE), &json);
+        }
     }
 
     /// The Claude Code binary, once the login shell has been read.
@@ -1491,7 +1530,7 @@ impl AgentManager {
             Ok(summary) => {
                 self.release(id).await;
                 self.followers_go(id);
-                self.restack(&agent, true);
+                self.ended(&agent, true);
                 self.forget(id);
                 self.refresh_project(&project.id);
                 Ok(summary)
@@ -1535,7 +1574,7 @@ impl AgentManager {
         self.release(id).await;
         self.followers_held(id);
         if let Ok(gone) = self.agent(id) {
-            self.restack(&gone, false);
+            self.ended(&gone, false);
         }
         self.forget(id);
         Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
@@ -2479,7 +2518,7 @@ impl AgentManager {
             self.host.notify(&title, &body);
         }
         if let Some((project_id, choice, cost)) = spent {
-            self.record_spending(&project_id, choice.as_ref(), cost);
+            self.record_spending(id, &project_id, choice.as_ref(), cost);
         }
         if let Some(command) = check {
             self.refresh_standing(id);
@@ -2814,7 +2853,7 @@ impl AgentManager {
             (saved.agent.project_id.clone(), saved.agent.choice.clone())
         }) {
             self.emit_agent(id);
-            self.record_spending(&project_id, choice.as_ref(), cost);
+            self.record_spending(id, &project_id, choice.as_ref(), cost);
         }
         let text = answer["result"].as_str().unwrap_or_default().trim().to_string();
         if answer["is_error"] == true {

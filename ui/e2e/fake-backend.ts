@@ -625,6 +625,32 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         }
         case 'mail_server_status':
             return { port: 2525, running: true, error: null };
+        case 'usage_history': {
+            // Each day costs a dollar more than the one before, ending today.
+            const count = Number(args.days);
+            const days = Array.from({ length: count }, (_, index) => ({
+                day: `2026-${String(1 + Math.floor(index / 28)).padStart(2, '0')}-${String(1 + (index % 28)).padStart(2, '0')}`,
+                cost_usd: index + 1,
+            }));
+            const total = days.reduce((sum, day) => sum + day.cost_usd, 0);
+            return {
+                since: days[0]?.day ?? '',
+                days,
+                total_usd: total,
+                projects: [{ id: 'shop', cost_usd: total }],
+                providers: [{ id: 'claude_code', cost_usd: total }],
+                models: [
+                    { id: 'claude_code/claude-opus-5-5', cost_usd: total - 1 },
+                    { id: 'claude_code/', cost_usd: 1 },
+                ],
+                tasks: [
+                    { id: 'ready', title: 'Add a confirmation page', project_id: 'shop', cost_usd: 3, outcome: 'merged' },
+                    { id: 'gone', title: 'Try a new font', project_id: 'shop', cost_usd: 1, outcome: 'discarded' },
+                ],
+                merged: 3,
+                discarded: 1,
+            };
+        }
         case 'spending':
             return scenario.spending ?? { since: '2026-12-12', total_usd: 0.45, projects: [{ id: 'shop', cost_usd: 0.45 }], providers: [{ id: 'claude_code', cost_usd: 0.45 }] };
         case 'claude_usage':
