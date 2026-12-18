@@ -75,6 +75,14 @@ banners: boolean,
  */
 mail_notifications: boolean, 
 /**
+ * Also notify on the phone, through `ntfy` or `pushover`; empty doesn't.
+ */
+phone: string, 
+/**
+ * When the phone hears: empty is only while the user is away from the Mac, `always` is always.
+ */
+phone_when: string, 
+/**
  * Send reports of crashes and errors, without code, prompts or keys, to the people making Vixen.
  */
 error_reports: boolean, 

@@ -46,6 +46,8 @@ export type Scenario = {
     /** Redis is installed and running, and so is MongoDB, both with data to browse. */
     browsable?: boolean;
     preferences?: Partial<Preferences>;
+    /** What the phone's service answers a test with: null is that it arrived. */
+    phoneRefuses?: string | null;
     /** Projects besides the shop, which the scenario's tasks are in. */
     projects?: Project[];
     /** The providers set up in Settings, and what Vixen knows of their kinds. */
@@ -349,6 +351,8 @@ const preferences: Preferences = {
     sound: '',
     banners: true,
     mail_notifications: true,
+    phone: '',
+    phone_when: '',
     error_reports: true,
     check_for_updates: true,
 };
@@ -371,6 +375,7 @@ function settingsView(): SettingsView {
         templates: [],
         schedules: state.schedules,
         linear_key_hint: '',
+        phone: state.phone,
         browser: { version: null, downloading: null, error: null },
         mail_api: 'http://127.0.0.1:2580/api/mails',
         relay: { host: '', port: 587, security: 'starttls', username: '', from: '', last_to: '' },
@@ -395,6 +400,7 @@ const state = {
     /** Leftover folders deleted from Settings › Storage. */
     deletedFolders: [] as string[],
     schedules: scenario.schedules ?? [],
+    phone: { hint: '', error: '' },
 };
 
 function setupView(): SetupView {
@@ -625,6 +631,16 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         }
         case 'mail_server_status':
             return { port: 2525, running: true, error: null };
+        case 'set_phone_address': {
+            const address = String(args.address).trim();
+            if (address.includes(' ')) throw 'A topic’s name is letters, digits, - and _, up to 64 of them.';
+            state.phone = { hint: address ? `ntfy.sh/…${address.slice(-3)}` : '', error: '' };
+            return state.phone;
+        }
+        case 'test_phone':
+            state.phone = { ...state.phone, error: scenario.phoneRefuses ?? '' };
+            if (scenario.phoneRefuses) throw scenario.phoneRefuses;
+            return state.phone;
         case 'usage_history': {
             // Each day costs a dollar more than the one before, ending today.
             const count = Number(args.days);

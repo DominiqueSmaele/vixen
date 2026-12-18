@@ -640,6 +640,36 @@ test('error reports can be turned off in Settings', async () => {
     expect(saved.preferences.error_reports).toBe(false);
 });
 
+test('notifications reach a phone through ntfy once its topic is saved, and a test that doesn’t arrive says why', async () => {
+    const page = await open({ phoneRefuses: 'ntfy refused the notification (403 Forbidden).' });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="notifications"]');
+    expect(await page.text('#phone-row')).toContain('Also notify on your phone with the ntfy or Pushover app.');
+    await page.click('[data-dropdown="phone"]');
+    await page.click('.dropdown.open [data-pref="phone"][data-value="ntfy"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.phone === 'ntfy')`, 'ntfy to be chosen');
+    await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('Subscribe to a hard-to-guess topic')`, 'how to set it up');
+    expect(await page.visible('[data-test-phone]'), 'nothing to test before a topic').toBe(false);
+
+    await page.click('[data-phone-form="ntfy"] input[name="address"]');
+    await page.type('vixen-x7Q');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('Sends to ntfy.sh/…x7Q.')`, 'where it sends');
+    expect((await page.calls('set_phone_address')).at(-1)).toEqual({ service: 'ntfy', address: 'vixen-x7Q', token: '' });
+    await page.waitFor(`!document.querySelector('.toast')`, 'the toast to go');
+
+    await page.click('[data-test-phone]');
+    await page.waitFor(
+        `document.querySelector('#phone-row')?.innerText.includes('The last one didn’t arrive: ntfy refused the notification (403 Forbidden).')`,
+        'why it didn’t arrive',
+    );
+
+    await page.click('[data-dropdown="phone_when"]');
+    await page.click('.dropdown.open [data-pref="phone_when"][data-value="always"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.phone_when === 'always')`, 'always to be saved');
+    expect(await page.clipped('#view-settings')).toEqual([]);
+});
+
 test('keeping the Mac awake while tasks work is on until turned off in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

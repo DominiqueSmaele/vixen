@@ -9,6 +9,7 @@ mod instance;
 mod mail;
 mod mail_check;
 mod mail_relay;
+mod phone;
 mod process;
 mod providers;
 mod pty;
@@ -75,7 +76,76 @@ fn window_is_in_front(app: &AppHandle) -> bool {
 }
 
 fn notify(app: &AppHandle, title: &str, body: &str) {
-    settings::run_notification(settings::notification(window_is_in_front(app), &preferences(app), title, body, &fun_sounds(app)));
+    let preferences = preferences(app);
+    settings::run_notification(settings::notification(window_is_in_front(app), &preferences, title, body, &fun_sounds(app)));
+    notify_phone(app, &preferences, title, body);
+}
+
+/// Send the notification to the phone too, when Settings says so: by default only while the
+/// user is away from the Mac.
+fn notify_phone(app: &AppHandle, preferences: &Preferences, title: &str, body: &str) {
+    if preferences.phone.is_empty() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let Ok(request) = phone::request(&preferences.phone, |account| state.key_of(account), title, body) else { return };
+    let away_only = preferences.phone_when.is_empty();
+    tauri::async_runtime::spawn(async move {
+        if away_only && !tokio::task::spawn_blocking(phone::is_away).await.unwrap_or(true) {
+            return;
+        }
+        // Settings shows why it didn't get there.
+        let _ = phone::send_noted(request).await;
+    });
+}
+
+/// Where phone notifications go, as far as Settings may show it, and why the last didn't get there.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct PhoneView {
+    hint: String,
+    error: String,
+}
+
+fn phone_view(app: &AppHandle) -> PhoneView {
+    let state = app.state::<AppState>();
+    PhoneView { hint: phone::hint(&preferences(app).phone, |account| state.key_of(account)), error: phone::last_error() }
+}
+
+/// Save where phone notifications go in the Keychain: ntfy's topic, or Pushover's user key and
+/// app token. An empty address removes what's saved for the service.
+#[tauri::command]
+fn set_phone_address(app: AppHandle, service: String, address: String, token: String) -> Result<PhoneView, String> {
+    let saved: Vec<(&str, Option<String>)> = match service.as_str() {
+        "ntfy" if address.trim().is_empty() => vec![(phone::NTFY_TOPIC, None)],
+        "ntfy" => {
+            let (server, topic) = phone::ntfy_address(&address)?;
+            vec![(phone::NTFY_TOPIC, Some(format!("{server}/{topic}")))]
+        }
+        "pushover" if address.trim().is_empty() => vec![(phone::PUSHOVER_USER, None), (phone::PUSHOVER_TOKEN, None)],
+        "pushover" => vec![(phone::PUSHOVER_USER, Some(phone::pushover_key(&address, "user key")?)), (phone::PUSHOVER_TOKEN, Some(phone::pushover_key(&token, "app token")?))],
+        _ => return Err(format!("Unknown phone notification service: {service}")),
+    };
+    let state = app.state::<AppState>();
+    for (account, secret) in saved {
+        match &secret {
+            Some(secret) => secrets::set(account, secret)?,
+            None => secrets::delete(account),
+        }
+        state.keys.lock().unwrap().insert(account.to_string(), secret);
+    }
+    Ok(phone_view(&app))
+}
+
+/// Send a notification to the phone now, whether or not the user is away, to see it arrive.
+#[tauri::command]
+async fn test_phone(app: AppHandle) -> Result<PhoneView, String> {
+    let request = {
+        let state = app.state::<AppState>();
+        phone::request(&preferences(&app).phone, |account| state.key_of(account), "Vixen", "Notifications from Vixen reach this phone.")?
+    };
+    phone::send_noted(request).await?;
+    Ok(phone_view(&app))
 }
 
 /// Where Vixen's own sounds are: in the app bundle's resources.
@@ -950,6 +1020,8 @@ struct SettingsView {
     schedules: Vec<schedules::ScheduleView>,
     /// The end of the saved Linear API key; empty when there's none.
     linear_key_hint: String,
+    /// Where phone notifications go.
+    phone: PhoneView,
     /// The browser agents use to try their app.
     browser: browser::BrowserStatus,
     /// Where test suites read caught mail; empty until the hub listens.
@@ -1025,6 +1097,7 @@ fn get_settings(
         templates,
         schedules,
         linear_key_hint: state.key_of(config::LINEAR_ACCOUNT).map(|key| providers::key_hint(&key)).unwrap_or_default(),
+        phone: phone_view(&app),
         browser: browser.status(),
         mail_api: match hub.port() {
             0 => String::new(),
@@ -1702,6 +1775,8 @@ fn main() {
             raise_budget,
             attachment_data,
             set_linear_key,
+            set_phone_address,
+            test_phone,
             list_templates,
             save_template,
             delete_template,

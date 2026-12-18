@@ -266,6 +266,12 @@ pub struct Preferences {
     pub banners: bool,
     /// Also notify when a mail is caught.
     pub mail_notifications: bool,
+    /// Also notify on the phone, through `ntfy` or `pushover`; empty doesn't.
+    #[serde(default)]
+    pub phone: String,
+    /// When the phone hears: empty is only while the user is away from the Mac, `always` is always.
+    #[serde(default)]
+    pub phone_when: String,
     /// Send reports of crashes and errors, without code, prompts or keys, to the people making Vixen.
     #[serde(default = "yes")]
     pub error_reports: bool,
@@ -299,6 +305,8 @@ impl Default for Preferences {
             sound: "Glass".into(),
             banners: true,
             mail_notifications: false,
+            phone: String::new(),
+            phone_when: String::new(),
             error_reports: true,
             check_for_updates: true,
         }
@@ -338,6 +346,8 @@ impl Preferences {
         check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
+        check(&self.phone, crate::phone::SERVICES, "phone notification service")?;
+        check(&self.phone_when, crate::phone::WHEN, "time to notify the phone")?;
         if !is_fun_sound(&self.sound) {
             check(&self.sound, SOUNDS, "sound")?;
         }
@@ -434,6 +444,7 @@ mod tests {
         assert!(preferences.code_map, "and the code map on");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert!(preferences.check_for_updates, "and Vixen looking for updates");
+        assert_eq!((preferences.phone.as_str(), preferences.phone_when.as_str()), ("", ""), "and nothing sent to a phone");
         assert_eq!(preferences.sound, "Glass");
     }
 

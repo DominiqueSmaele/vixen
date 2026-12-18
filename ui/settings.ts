@@ -9,6 +9,7 @@ import type { CliView } from './rust/CliView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
+import type { PhoneView } from './rust/PhoneView.ts';
 import type { Preferences } from './rust/Preferences.ts';
 import type { Provider } from './rust/Provider.ts';
 import type { ProvidersView } from './rust/ProvidersView.ts';
@@ -474,8 +475,57 @@ function notificationsSectionHtml(view: SettingsView): string {
                      ${soundMenuHtml(view)}
                  </div>`,
             ) +
-            rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)),
+            rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)) +
+            phoneRowsHtml(view),
     );
+}
+
+/** The phone: which app it hears through, where to, and when. */
+function phoneRowsHtml(view: SettingsView): string {
+    const service = view.preferences.phone;
+    const phone = view.phone;
+    const row = rowHtml('Phone', escapeHtml(Settings.phoneHelp(service, phone)), dropdownHtml('phone', service, Settings.phoneServices));
+    if (!service) return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ');
+    const saved = !!phone.hint;
+    const fields =
+        service === 'ntfy'
+            ? `<input type="text" class="input input-key" name="address" placeholder="${saved ? 'Replace topic' : 'Topic, or its address'}" autocomplete="off" spellcheck="false">`
+            : `<input type="password" class="input input-key" name="address" placeholder="User key" autocomplete="off" spellcheck="false">
+               <input type="password" class="input input-key" name="token" placeholder="App token" autocomplete="off" spellcheck="false">`;
+    const address = rowHtml(
+        service === 'ntfy' ? 'Topic' : 'Keys',
+        service === 'ntfy' ? 'Anyone who knows the topic can read it, so make it hard to guess.' : 'Kept in the Keychain.',
+        `<form class="inline-form" data-phone-form="${escapeHtml(service)}">
+             ${fields}
+             <button class="button" type="submit">Save</button>
+             ${saved ? `<button class="button button-ghost" type="button" data-remove-phone="${escapeHtml(service)}">Remove</button>` : ''}
+         </form>`,
+    );
+    const when = rowHtml(
+        'When',
+        'Away means this Mac went unused for five minutes.',
+        `<div class="control-group">
+             ${saved ? '<button class="button button-ghost" type="button" data-test-phone>Send Test</button>' : ''}
+             ${dropdownHtml('phone_when', view.preferences.phone_when, Settings.phoneWhen)}
+         </div>`,
+    );
+    return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ') + address + when;
+}
+
+async function savePhoneAddress(service: string, address: string, token: string): Promise<void> {
+    loaded().phone = await call<PhoneView>('set_phone_address', { service, address, token });
+    renderSettings();
+    if (address) toast('Saved in the Keychain');
+}
+
+async function testPhone(): Promise<void> {
+    try {
+        loaded().phone = await invoke<PhoneView>('test_phone');
+        toast('Sent. Check your phone.');
+    } catch (error) {
+        loaded().phone = { ...loaded().phone, error: String(error) };
+    }
+    renderSettings();
 }
 
 function mailSectionHtml(): string {
@@ -1312,6 +1362,8 @@ function bindSettingsEvents() {
         if (data.refreshModels) return refreshModels(data.refreshModels);
         if (data.removeKey) return removeProviderKey(data.removeKey).catch(() => {});
         if (data.removeSearchKey) return saveSearchKey(data.removeSearchKey, '').catch(() => {});
+        if (data.removePhone) return savePhoneAddress(data.removePhone, '', '').catch(() => {});
+        if (data.testPhone !== undefined) return testPhone();
         if (data.removeLinearKey !== undefined) return saveLinearKey('').catch(() => {});
         if (data.removeProvider) return removeProvider(data.removeProvider).catch(() => {});
         if (data.openUrl) return call('open_url', { url: data.openUrl }).catch(() => {});
@@ -1355,6 +1407,7 @@ function bindSettingsEvents() {
         if (form.id === 'relay-form') saveRelay(form).catch(() => {});
         if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, field('key')).catch(() => {});
         if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
+        if (form.dataset.phoneForm && field('address').trim()) savePhoneAddress(form.dataset.phoneForm, field('address'), field('token')).catch(() => {});
         if (form.dataset.linearKeyForm !== undefined && key) saveLinearKey(key).catch(() => {});
         if (form.dataset.modelForm) addCustomModel(form.dataset.modelForm, field('model'));
     });

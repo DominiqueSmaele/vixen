@@ -5,6 +5,7 @@ import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
 import type { ModelChoice } from './rust/ModelChoice.ts';
+import type { PhoneView } from './rust/PhoneView.ts';
 import type { Provider } from './rust/Provider.ts';
 import type { Relay } from './rust/Relay.ts';
 import type { Runtime } from './rust/Runtime.ts';
@@ -116,6 +117,27 @@ function webSearchHelp(chosen: string, services: SearchService[]): string {
     if (!service) return 'Pick a service to let agents search the web.';
     if (!service.key_hint) return `Paste your ${service.name} key to turn search on.`;
     return `Agents search with ${service.name}.`;
+}
+
+/** Where notifications can also go: the phone apps Vixen sends through. */
+const phoneServices = [
+    { value: '', label: 'Off' },
+    { value: 'ntfy', label: 'ntfy' },
+    { value: 'pushover', label: 'Pushover' },
+];
+
+/** When the phone hears of agents. */
+const phoneWhen = [
+    { value: '', label: 'When you’re away' },
+    { value: 'always', label: 'Always' },
+];
+
+/** What the phone row says: how to set it up, where it sends, or why the last one didn't arrive. */
+function phoneHelp(service: string, phone: PhoneView): string {
+    if (!service) return 'Also notify on your phone with the ntfy or Pushover app.';
+    if (phone.error) return `The last one didn’t arrive: ${phone.error}`;
+    if (!phone.hint) return service === 'ntfy' ? 'Subscribe to a hard-to-guess topic in ntfy, then save it below.' : 'Save your user key and an app token from pushover.net below.';
+    return `Sends to ${phone.hint}.`;
 }
 
 /** What the browser row says: downloading, failed, installed, or not there yet. */
@@ -541,6 +563,9 @@ export {
     efforts,
     webSearchOptions,
     webSearchHelp,
+    phoneServices,
+    phoneWhen,
+    phoneHelp,
     browserHelp,
     browserAction,
     effortHelp,

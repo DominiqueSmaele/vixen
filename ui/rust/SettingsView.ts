@@ -2,6 +2,7 @@
 import type { BrowserStatus } from "./BrowserStatus.ts";
 import type { CliView } from "./CliView.ts";
 import type { Kind } from "./Kind.ts";
+import type { PhoneView } from "./PhoneView.ts";
 import type { Preferences } from "./Preferences.ts";
 import type { Provider } from "./Provider.ts";
 import type { Relay } from "./Relay.ts";
@@ -23,6 +24,10 @@ clis: Array<CliView>, worktree_root: string, data_dir: string, version: string, 
  * The end of the saved Linear API key; empty when there's none.
  */
 linear_key_hint: string, 
+/**
+ * Where phone notifications go.
+ */
+phone: PhoneView, 
 /**
  * The browser agents use to try their app.
  */

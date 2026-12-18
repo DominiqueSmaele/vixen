@@ -458,3 +458,12 @@ test('the week’s spending reads by project and provider, by the names the user
     expect(logic.spendingSummary({ ...spending, total_usd: 0, projects: [], providers: [] }, {}, {}), 'nothing spent shows nothing').toBeNull();
     expect(logic.spendingSummary(null, {}, {})).toBeNull();
 });
+
+test('the phone row says how to set it up, where it sends, and why the last one didn’t arrive', () => {
+    const none = { hint: '', error: '' };
+    expect(logic.phoneHelp('', none)).toBe('Also notify on your phone with the ntfy or Pushover app.');
+    expect(logic.phoneHelp('ntfy', none)).toContain('hard-to-guess topic');
+    expect(logic.phoneHelp('pushover', none)).toContain('pushover.net');
+    expect(logic.phoneHelp('ntfy', { hint: 'ntfy.sh/…x7Q', error: '' })).toBe('Sends to ntfy.sh/…x7Q.');
+    expect(logic.phoneHelp('ntfy', { hint: 'ntfy.sh/…x7Q', error: 'Couldn’t reach ntfy.' })).toBe('The last one didn’t arrive: Couldn’t reach ntfy.');
+});
