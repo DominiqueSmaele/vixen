@@ -138,4 +138,9 @@ check: CheckState,
 /**
  * Merged on its own once ready.
  */
-merge_when_ready: MergeWhenReady, created_at: Stamp, updated_at: Stamp, };
+merge_when_ready: MergeWhenReady, 
+/**
+ * The open task it builds on: it started from that task's branch, which is its base until
+ * that task is merged.
+ */
+stacked_on: string | null, created_at: Stamp, updated_at: Stamp, };

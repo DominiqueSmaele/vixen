@@ -695,6 +695,18 @@ function followable(agents: AgentView[], projectId: string): AgentView[] {
     return agents.filter((agent) => agent.project_id === projectId && !agent.parent_id && agent.role !== 'reviewer');
 }
 
+/** Tasks of a project a new task can build on: started by the user, with changes, between turns. */
+function stackable(agents: AgentView[], projectId: string): AgentView[] {
+    return agents.filter(
+        (agent) =>
+            agent.project_id === projectId &&
+            (agent.role === 'solo' || agent.role === 'lead') &&
+            !!agent.base_commit &&
+            !agent.looking &&
+            (agent.status === 'idle' || agent.status === 'failed'),
+    );
+}
+
 /** The short label a card shows for what an agent is, if anything. */
 function roleLabel(agent: Pick<AgentView, 'role'> | null | undefined): string {
     const labels: Record<string, string> = { lead: 'Lead', worker: 'Worker', reviewer: 'Review' };
@@ -920,6 +932,7 @@ export {
     sidebarLayout,
     roleLabel,
     followable,
+    stackable,
     overlaps,
     baseClashes,
     fileList,

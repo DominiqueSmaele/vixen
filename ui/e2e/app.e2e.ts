@@ -1545,6 +1545,24 @@ test('⌘K finds a task as you type and opens it with Enter', async () => {
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Explain how checkout works')`, 'the task to open');
 });
 
+test('a new task is built on top of another from its Commit menu, says so on a chip, and its panel names the task below', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'New Task on Top…');
+    await page.waitFor(`document.querySelector('.composer-chip[data-action="unstack"]')?.innerText.includes('On Add a confirmation page')`, 'a chip to name the task below');
+    expect(await page.clipped('.composer')).toEqual([]);
+    await page.click('#new-agent-input');
+    await page.type('Send the confirmation mail too');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the task to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ projectId: 'shop', stackedOn: 'ready' });
+
+    await page.waitFor(`document.querySelector('[data-open-agent="ready"]')?.innerText.includes('Builds on')`, 'its panel to name the task below');
+    await page.click('[data-open-agent="ready"]');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task below to open');
+});
+
 test('the Commit menu switches merging when ready on, after a review, and the row says what it waits for', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');

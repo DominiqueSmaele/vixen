@@ -24,6 +24,7 @@ mod queue;
 pub mod setup;
 pub mod shell_env;
 pub mod spending;
+mod stack;
 pub mod stream;
 mod sync;
 pub mod team;
@@ -299,6 +300,10 @@ pub struct Agent {
     /// Merged on its own once ready.
     #[serde(default)]
     pub merge_when_ready: auto_merge::MergeWhenReady,
+    /// The open task it builds on: it started from that task's branch, which is its base until
+    /// that task is merged.
+    #[serde(default)]
+    pub stacked_on: Option<String>,
     pub created_at: Stamp,
     pub updated_at: Stamp,
 }
@@ -365,6 +370,8 @@ pub struct Picks {
     pub lead: bool,
     /// Start only once this agent is merged.
     pub after: Option<String>,
+    /// Build on this task's work: start from its branch and merge into it while it's open.
+    pub stacked_on: Option<String>,
     /// Images attached to the task.
     pub images: Vec<Upload>,
 }
@@ -929,7 +936,14 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, images } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images } = picks;
+        // Built on another task: its branch, with its work so far committed, is where this one starts.
+        let below = match stacked_on.filter(|id| !id.is_empty()) {
+            Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
+            _ => None,
+        };
+        let base_branch = below.as_ref().map(|below| below.branch.clone()).or(base_branch);
+        let stacked_on = below.map(|below| below.id);
         if let Some(after) = &after {
             let first = self.agent(after).map_err(|_| "The task it should follow no longer exists.".to_string())?;
             if first.project_id != project_id || first.role == Role::Reviewer {
@@ -1009,6 +1023,7 @@ impl AgentManager {
             closes: None,
             check: check::CheckState::default(),
             merge_when_ready: auto_merge::MergeWhenReady::default(),
+            stacked_on,
             created_at: now,
             updated_at: now,
         };
@@ -1294,8 +1309,12 @@ impl AgentManager {
         let launch = self.launch.clone();
         let existing = agent.pull_request.clone();
         let had_one = existing.is_some();
+        let below = self.below(&agent);
         let outcome = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let launch = launch.wait();
+            if let Some(below) = &below {
+                stack::push_below(below)?;
+            }
             git::commit_all(&agent.worktree, &message)?;
             if git::commits_ahead(&agent.worktree, &agent.base_branch, &agent.branch)? == 0 {
                 return Err(format!("There's nothing on this branch that {} doesn't have yet.", agent.base_branch));
@@ -1421,6 +1440,9 @@ impl AgentManager {
         if agent.role == Role::Worker {
             return self.merge_into_parent(id, &message).await;
         }
+        if let Some(below) = self.below(&agent) {
+            return self.merge_into(id, &below, &message).await;
+        }
         self.clear_children_for_merge(id).await?;
         self.kill(id);
         self.stop_dev_server(id);
@@ -1448,9 +1470,10 @@ impl AgentManager {
                 // Only once the work is safely merged: teardown may throw away what's in the worktree.
                 let teardown = self.run_teardown_scripts(id).await;
                 let repo = project.path.clone();
+                let leaving = agent.clone();
                 tokio::task::spawn_blocking(move || {
-                    git::drop_checkpoints(&repo, &agent.id);
-                    git::remove_worktree(&repo, &agent.worktree, &agent.branch)
+                    git::drop_checkpoints(&repo, &leaving.id);
+                    git::remove_worktree(&repo, &leaving.worktree, &leaving.branch)
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -1466,6 +1489,7 @@ impl AgentManager {
             Ok(summary) => {
                 self.release(id).await;
                 self.followers_go(id);
+                self.restack(&agent, true);
                 self.forget(id);
                 self.refresh_project(&project.id);
                 Ok(summary)
@@ -1508,6 +1532,9 @@ impl AgentManager {
         }
         self.release(id).await;
         self.followers_held(id);
+        if let Ok(gone) = self.agent(id) {
+            self.restack(&gone, false);
+        }
         self.forget(id);
         Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
     }

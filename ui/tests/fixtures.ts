@@ -56,6 +56,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         closes: null,
         check: { failures: 0 },
         merge_when_ready: { on: false, review: false, rounds: 0, reviewer: null },
+        stacked_on: null,
         created_at: '2026-12-15T09:00:00+01:00',
         updated_at: '2026-12-15T09:00:00+01:00',
         ...fields,

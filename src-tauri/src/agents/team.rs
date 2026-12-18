@@ -90,6 +90,7 @@ impl AgentManager {
             base_branch: Some(lead.branch.clone()),
             lead: false,
             after: None,
+            stacked_on: None,
             images: Vec::new(),
         };
         let role = if reviewer { Role::Reviewer } else { Role::Worker };
@@ -177,6 +178,7 @@ impl AgentManager {
             closes: None,
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
+            stacked_on: None,
             created_at: now,
             updated_at: now,
         };
@@ -213,6 +215,13 @@ impl AgentManager {
     pub(super) async fn merge_into_parent(&self, id: &str, message: &str) -> Result<String, String> {
         let worker = self.agent(id)?;
         let lead = self.agent(worker.parent_id.as_deref().ok_or("This worker has no lead.")?).map_err(|_| "Its lead is gone.".to_string())?;
+        self.merge_into(id, &lead, message).await
+    }
+
+    /// Commit an agent's work and merge its branch into another agent's, in that agent's worktree:
+    /// a worker's into its lead's, a stacked task's into the one it builds on.
+    pub(super) async fn merge_into(&self, id: &str, lead: &Agent, message: &str) -> Result<String, String> {
+        let worker = self.agent(id)?;
         let project = self.project(&worker.project_id)?;
         self.clear_children_for_merge(id).await?;
         self.kill(id);
@@ -253,6 +262,7 @@ impl AgentManager {
                 self.emit_entry(&lead.id, index);
                 self.release(id).await;
                 self.followers_go(id);
+                self.restack(&worker, true);
                 self.forget(id);
                 self.refresh_project(&project.id);
                 Ok(summary)

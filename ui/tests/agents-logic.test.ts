@@ -735,6 +735,17 @@ test('scrolling up stops following new text, and scrolling back to the bottom fo
     expect(logic.followsAfterScroll(true, 800, 900, 200), 'Vixen scrolling down keeps following').toBe(true);
 });
 
+test('a new task builds only on a task of its project that changed something and is between turns', () => {
+    const tasks = [
+        agent({ id: 'done', project_id: 'shop', base_commit: 'abc', status: 'idle' }),
+        agent({ id: 'busy', project_id: 'shop', base_commit: 'abc', status: 'working' }),
+        agent({ id: 'looking', project_id: 'shop', base_commit: '', looking: true, status: 'idle' }),
+        agent({ id: 'worker', project_id: 'shop', base_commit: 'abc', role: 'worker', parent_id: 'done', status: 'idle' }),
+        agent({ id: 'elsewhere', project_id: 'blog', base_commit: 'abc', status: 'idle' }),
+    ];
+    expect(logic.stackable(tasks, 'shop').map((task) => task.id)).toEqual(['done']);
+});
+
 test('the Commit row says what a task that merges on its own waits for', () => {
     const wish = { on: true, review: false, rounds: 0, reviewer: null };
     expect(logic.mergeWhenReadyLabel(agent())).toBeNull();

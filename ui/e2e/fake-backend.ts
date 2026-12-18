@@ -647,6 +647,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                 project_id: String(args.projectId),
                 title: String(args.prompt),
                 status: args.after ? 'queued' : 'preparing',
+                stacked_on: typeof args.stackedOn === 'string' ? args.stackedOn : null,
             });
             state.agents = [...state.agents, created];
             return created;

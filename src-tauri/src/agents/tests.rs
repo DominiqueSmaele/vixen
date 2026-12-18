@@ -1256,8 +1256,16 @@ fn last_start(log: &str) -> String {
 #[tokio::test]
 async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
     let fixture = Fixture::new("switch");
-    let picks =
-        Picks { choice: Some(claude_code("sonnet")), effort: None, permission_mode: Some("default".into()), base_branch: None, lead: false, after: None, images: Vec::new() };
+    let picks = Picks {
+        choice: Some(claude_code("sonnet")),
+        effort: None,
+        permission_mode: Some("default".into()),
+        base_branch: None,
+        lead: false,
+        after: None,
+        stacked_on: None,
+        images: Vec::new(),
+    };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
 
     let id = fixture.manager.create_picked(&fixture.project.id, "Tidy up", picks).unwrap().agent.id;
@@ -1953,6 +1961,75 @@ async fn merging_a_pull_request_when_ready_needs_pull_requests_watched() {
     fixture.wait_until(|| !fixture.manager.agent(&id).unwrap().merge_when_ready.on).await;
     assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Turn on watching pull requests in Settings."));
     assert!(fixture.manager.agent(&id).unwrap().pull_request.is_none(), "nothing pushed");
+}
+
+fn stacked_on(id: &str) -> Picks {
+    Picks { stacked_on: Some(id.to_string()), ..Picks::default() }
+}
+
+#[tokio::test]
+async fn a_stacked_task_starts_from_the_work_below_and_merges_into_it_while_it_is_open() {
+    let fixture = Fixture::new("stack-into");
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let below_view = fixture.wait_for(&below, AgentStatus::Idle).await;
+
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let above_view = fixture.wait_for(&above, AgentStatus::Idle).await;
+    assert_eq!(above_view.agent.base_branch, below_view.agent.branch, "it starts from the branch below");
+    assert_eq!(std::fs::read_to_string(above_view.agent.worktree.join("made.txt")).unwrap(), "made\n", "with the work below, committed first");
+    assert!(entry_texts(&fixture.manager.transcript(&below).unwrap()).contains("Vixen committed the work so far"));
+
+    std::fs::write(above_view.agent.worktree.join("more.txt"), "more\n").unwrap();
+    fixture.manager.merge(&above, "Add more").await.unwrap();
+    assert!(below_view.agent.worktree.join("more.txt").is_file(), "merged into the task below");
+    assert!(!fixture.test.repo.join("more.txt").exists(), "not into main");
+}
+
+#[tokio::test]
+async fn a_stacked_task_builds_on_main_once_the_task_below_is_merged_and_then_merges_there() {
+    let fixture = Fixture::new("stack-restack");
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let above_view = fixture.wait_for(&above, AgentStatus::Idle).await;
+    std::fs::write(above_view.agent.worktree.join("more.txt"), "more\n").unwrap();
+
+    fixture.manager.merge(&below, "Add made.txt").await.unwrap();
+    let moved = fixture.manager.agent(&above).unwrap();
+    assert_eq!((moved.base_branch.as_str(), moved.stacked_on.as_deref()), ("main", None));
+    assert!(entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("was merged, so this task builds on main now."));
+
+    fixture.manager.merge(&above, "Add more").await.unwrap();
+    assert!(fixture.test.repo.join("made.txt").is_file() && fixture.test.repo.join("more.txt").is_file());
+}
+
+#[tokio::test]
+async fn a_stacked_tasks_pull_request_is_opened_against_the_branch_below_which_is_pushed_first() {
+    let fixture = Fixture::new("stack-pull-request");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let gh_log = fake_gh(&fixture);
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let below_branch = fixture.wait_for(&below, AgentStatus::Idle).await.agent.branch;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let above_view = fixture.wait_for(&above, AgentStatus::Idle).await;
+    std::fs::write(above_view.agent.worktree.join("more.txt"), "more\n").unwrap();
+
+    fixture.manager.open_pull_request(&above, "Add more\n\nOn top of made.txt.").await.unwrap();
+    assert!(git::run(&remote, &["rev-parse", "--verify", &below_branch]).is_ok(), "the branch below was pushed");
+    let asked = std::fs::read_to_string(&gh_log).unwrap();
+    assert!(asked.contains(&format!("pr|create|--base|{below_branch}|")), "{asked}");
+}
+
+#[tokio::test]
+async fn a_task_can_only_build_on_one_that_changed_something_and_has_finished_its_turn() {
+    let fixture = Fixture::new("stack-refused");
+    let looking = fixture.manager.create(&fixture.project.id, "please-ask").unwrap().agent.id;
+    fixture.wait_for(&looking, AgentStatus::NeedsYou).await;
+    let refused = fixture.manager.create_picked(&fixture.project.id, "Build on it", stacked_on(&looking)).unwrap_err();
+    assert!(refused.contains("still working"), "{refused}");
+    assert!(fixture.manager.create_picked(&fixture.project.id, "Build on it", stacked_on("gone")).unwrap_err().contains("no longer exists"));
 }
 
 #[tokio::test]
@@ -2730,6 +2807,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 closes: None,
                 check: check::CheckState::default(),
                 merge_when_ready: auto_merge::MergeWhenReady::default(),
+                stacked_on: None,
                 parent_id: None,
                 forked_from: None,
                 session_fork: None,

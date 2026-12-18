@@ -559,11 +559,12 @@ fn create_agent(
     base_branch: Option<String>,
     lead: Option<bool>,
     after: Option<String>,
+    stacked_on: Option<String>,
     images: Option<Vec<agents::Upload>>,
 ) -> Result<AgentView, String> {
     let after = after.filter(|id| !id.is_empty());
     let images = images.unwrap_or_default();
-    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, images })
+    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images })
 }
 
 /// Merge the task on its own once it's ready, with or without a reviewer's approval first.

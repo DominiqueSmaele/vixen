@@ -178,6 +178,12 @@ impl AgentManager {
             };
             if changed {
                 self.emit_agent(&id);
+                // Merged on GitHub: the tasks that built on it build on its base branch now.
+                if state == "MERGED"
+                    && let Ok(agent) = self.agent(&id)
+                {
+                    self.restack(&agent, true);
+                }
             }
             if self.merge_if_green(&id, &url, &view).await {
                 continue;
