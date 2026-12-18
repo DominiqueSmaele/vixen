@@ -942,6 +942,26 @@ export function copyableText(entry: Entry | undefined): string | null {
     return entry.text.trim() ? entry.text : null;
 }
 
+/** Whether an agent's reply is still being written: the last entry while it works. It gets its Copy button once it ends. */
+export function isLiveReply(entries: Entry[], index: number, status: AgentView['status']): boolean {
+    return entries[index]?.kind === 'assistant' && index === entries.length - 1 && status === 'working';
+}
+
+// ---- Following the conversation -------------------------------------------
+
+/** How close to the bottom, in pixels, counts as reading the newest text. */
+export const AT_BOTTOM_PX = 24;
+
+/**
+ * Whether the conversation keeps scrolling to new text after the reader scrolled from `previousTop`
+ * to `top`: scrolling up stops it, and coming back down to the bottom starts it again.
+ */
+export function followsAfterScroll(following: boolean, previousTop: number, top: number, fromBottom: number): boolean {
+    if (fromBottom <= AT_BOTTOM_PX) return true;
+    if (top < previousTop) return false;
+    return following;
+}
+
 /** The tasks that go when `id` is discarded or deleted: it, and the agents it started, theirs too. */
 export function goingWith(agents: Pick<AgentView, 'id' | 'parent_id'>[], id: string): string[] {
     const going = [id];

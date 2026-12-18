@@ -1193,6 +1193,46 @@ test('a working agent says what it is doing in the status line alone, and its th
     expect(await page.visible('.task-card[data-agent="busy"] .task-activity')).toBe(false);
 });
 
+test('while the agent writes, the reader can scroll up and stay there, and its reply gets Copy once done', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Explain the cart', status: 'working', running: true });
+    const long = Array.from({ length: 60 }, (_, line) => `Line ${line} of what came before.`).join('\n\n');
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Explain the cart.' },
+        { kind: 'assistant', text: long },
+        { kind: 'user', text: 'And the checkout?' },
+        { kind: 'assistant', text: 'The checkout' },
+    ];
+    const page = await open({ agents: [busy], transcripts: { busy: transcript } }, { width: 1000, height: 600 });
+    await openTask(page, 'busy');
+    const fromBottom = `(() => { const body = document.querySelector('#agent-body'); return body.scrollHeight - body.scrollTop - body.clientHeight; })()`;
+    await page.waitFor(`${fromBottom} < 2`, 'the conversation to open at its newest words');
+    expect(await page.eval<number>(`document.querySelectorAll('.message-assistant:last-child .message-copy').length`), 'no Copy on the reply being written').toBe(0);
+
+    // Scroll the conversation the way the reader does: a wheel turn, then the scroll it makes.
+    const scrollTo = (top: string, deltaY: number) =>
+        page.eval(`new Promise((done) => {
+            const body = document.querySelector('#agent-body');
+            body.addEventListener('scroll', () => done(true), { once: true });
+            body.dispatchEvent(new WheelEvent('wheel', { deltaY: ${deltaY}, bubbles: true }));
+            body.scrollTop = ${top};
+        })`);
+    // A small scroll up, well inside where Vixen used to pull the reader back.
+    await scrollTo('body.scrollTop - 40', -40);
+    for (const [index, text] of ['The checkout takes', 'The checkout takes the cart', 'The checkout takes the cart and pays.'].entries()) {
+        await page.emit('agent-entry', { agent_id: 'busy', index: 3, entry: { kind: 'assistant', text } });
+        await page.waitFor(`document.querySelector('.message-assistant:last-child')?.innerText.includes(${JSON.stringify(text)})`, `words ${index} to show`);
+    }
+    expect(await page.eval<number>(fromBottom), 'the reader stays where they scrolled').toBeGreaterThan(30);
+
+    // Back at the bottom, it follows again.
+    await scrollTo('body.scrollHeight', 40);
+    await page.emit('agent-entry', { agent_id: 'busy', index: 3, entry: { kind: 'assistant', text: `The checkout takes the cart and pays.\n\n${long}` } });
+    await page.waitFor(`${fromBottom} < 2`, 'the conversation to follow the new words');
+
+    await page.emit('agent-changed', { ...busy, status: 'idle', running: false });
+    await page.waitFor(`document.querySelectorAll('.message-assistant:last-child .message-copy').length === 1`, 'the finished reply to get its Copy button');
+});
+
 test('a plan reads as Markdown and is approved in the mode picked, edited, or sent back with what should change', async () => {
     const planning = agent({
         id: 'planning',

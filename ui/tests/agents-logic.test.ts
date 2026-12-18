@@ -716,6 +716,24 @@ test('a message’s Copy button copies the user’s words or the agent’s Markd
     expect(logic.copyableText(undefined)).toBeNull();
 });
 
+test('a reply still being written gets no Copy button until the agent stops', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Hi' },
+        { kind: 'assistant', text: 'Writ' },
+    ];
+    expect(logic.isLiveReply(entries, 1, 'working')).toBe(true);
+    expect(logic.isLiveReply(entries, 1, 'idle')).toBe(false);
+    expect(logic.isLiveReply([...entries, { kind: 'notice', text: 'Done.', is_error: false }], 1, 'working')).toBe(false);
+    expect(logic.isLiveReply(entries, 0, 'working')).toBe(false);
+});
+
+test('scrolling up stops following new text, and scrolling back to the bottom follows again', () => {
+    expect(logic.followsAfterScroll(true, 900, 880, 40), 'a small scroll up is enough').toBe(false);
+    expect(logic.followsAfterScroll(false, 500, 600, 300), 'scrolling down but not to the bottom').toBe(false);
+    expect(logic.followsAfterScroll(false, 500, 880, logic.AT_BOTTOM_PX), 'back at the bottom').toBe(true);
+    expect(logic.followsAfterScroll(true, 800, 900, 200), 'Vixen scrolling down keeps following').toBe(true);
+});
+
 test('discarding a lead takes its workers and theirs along, and nothing else', () => {
     const agents = [agent({ id: 'lead' }), agent({ id: 'worker', parent_id: 'lead' }), agent({ id: 'reviewer', parent_id: 'worker' }), agent({ id: 'other' })];
     expect(logic.goingWith(agents, 'lead')).toEqual(['lead', 'worker', 'reviewer']);

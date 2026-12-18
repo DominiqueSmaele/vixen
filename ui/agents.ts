@@ -1552,7 +1552,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
             return `
                 <div class="block message-assistant" data-entry="${index}">
                     <div class="markdown">${markdownOf(entry)}</div>
-                    <div class="message-actions">${copyButtonHtml(index, 'Copy Reply')}</div>
+                    <div class="message-actions">${Agents.isLiveReply(agentState.transcripts[agent.id] ?? [], index, agent.status) ? '' : copyButtonHtml(index, 'Copy Reply')}</div>
                 </div>`;
         case 'thinking': {
             // A thought still going on is the status line's "Thinking…"; it shows once it ends.
@@ -1734,7 +1734,8 @@ function renderTranscript(jumpToBottom = false): void {
     if (!body || !agent || agentState.view !== 'chat') return;
 
     const entries = agentState.transcripts[agent.id] ?? [];
-    const stick = jumpToBottom || body.scrollHeight - body.scrollTop - body.clientHeight < 120;
+    if (jumpToBottom) following.on = true;
+    const stick = following.on;
     const previousScroll = body.scrollTop;
     const blocks = Agents.groupEntries(entries).map((block) => {
         const html = block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent) : entryHtml(entries[block.index], block.index, agent);
@@ -1760,6 +1761,7 @@ function renderTranscript(jumpToBottom = false): void {
     }
     shownTranscript.blocks = blocks;
     body.scrollTop = stick ? body.scrollHeight : previousScroll;
+    following.top = body.scrollTop;
     loadImages(body);
     if (planBox) {
         const again = body.querySelector<HTMLTextAreaElement>(planBox);
@@ -1767,6 +1769,18 @@ function renderTranscript(jumpToBottom = false): void {
         again?.focus();
         again?.setSelectionRange(caret[0], caret[1]);
     }
+}
+
+/**
+ * Whether the conversation scrolls to new text, and where it was last: the reader scrolling up
+ * stops it, so they can read back while the agent writes.
+ */
+const following = { on: true, top: 0 };
+
+function noteScroll(body: HTMLElement): void {
+    if (agentState.view !== 'chat') return;
+    following.on = Agents.followsAfterScroll(following.on, following.top, body.scrollTop, body.scrollHeight - body.scrollTop - body.clientHeight);
+    following.top = body.scrollTop;
 }
 
 /** Timers that look again once a step that just began has lasted long enough to show, by agent. */
@@ -2662,6 +2676,24 @@ function bindAgentEvents(): void {
     });
 
     const main = need('#agent-main');
+
+    // Scroll doesn't bubble, so it's caught on the way down; the wheel stops following at once,
+    // before a reply's next words can pull the reader back.
+    main.addEventListener(
+        'scroll',
+        (event) => {
+            if (event.target instanceof HTMLElement && event.target.id === 'agent-body') noteScroll(event.target);
+        },
+        { capture: true, passive: true },
+    );
+    main.addEventListener(
+        'wheel',
+        (event) => {
+            const body = $('#agent-body');
+            if (event.deltaY < 0 && event.target instanceof Node && body?.contains(event.target) && body.scrollTop > 0) following.on = false;
+        },
+        { passive: true },
+    );
 
     main.addEventListener('click', (event) => {
         const parent = closest(event, '.crumb-link[data-agent], [data-open-agent]');
