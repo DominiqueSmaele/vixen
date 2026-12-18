@@ -3323,6 +3323,24 @@ svg.provider-icon.plain {
     margin-top: 6px;
 }
 
+/* A place ⌘K found in the conversation, lit up for a moment. */
+.transcript > .found {
+    border-radius: 10px;
+    animation: found 2.4s ease-out;
+}
+
+@keyframes found {
+    0%,
+    40% {
+        background: var(--accent-soft);
+        box-shadow: 0 0 0 6px var(--accent-soft);
+    }
+    100% {
+        background: transparent;
+        box-shadow: 0 0 0 6px transparent;
+    }
+}
+
 .message-user-body {
     display: flex;
     flex-direction: column;

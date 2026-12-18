@@ -2213,6 +2213,32 @@ async fn a_setup_script_only_the_agent_wrote_never_runs_when_the_task_is_restore
     assert!(!log.exists(), "but the project has no setup script, so none ran");
 }
 
+#[tokio::test]
+async fn conversations_are_searched_for_what_was_said_and_what_tools_were_used_on_archived_tasks_too() {
+    let fixture = Fixture::new("search-conversations");
+    let billing = fixture.manager.create(&fixture.project.id, "please-write the Billing migration").unwrap().agent.id;
+    fixture.wait_for(&billing, AgentStatus::Idle).await;
+    let listing = fixture.manager.create(&fixture.project.id, "please-use-vixen to look around").unwrap().agent.id;
+    fixture.wait_for(&listing, AgentStatus::NeedsYou).await;
+    fixture.manager.archive(&billing).await.unwrap();
+
+    let found = fixture.manager.search_conversations("billing  MIGRATION");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].id.as_str(), found[0].who.as_str()), (billing.as_str(), "user"));
+    assert!(found[0].snippet.contains("the Billing migration"), "{}", found[0].snippet);
+    let transcript = fixture.manager.transcript(&billing).unwrap();
+    assert!(matches!(&transcript[found[0].entry], Entry::User { text, .. } if text.contains("Billing")));
+
+    let replied = fixture.manager.search_conversations("wrote made.txt");
+    assert!(replied.iter().any(|hit| hit.id == billing && hit.who == "assistant"), "{replied:?}");
+
+    let ran = fixture.manager.search_conversations("ls");
+    assert!(ran.iter().any(|hit| hit.id == listing && hit.who == "Bash" && hit.snippet == "ls"), "{ran:?}");
+
+    assert!(fixture.manager.search_conversations("billing checkout").is_empty(), "every word must be in one place");
+    assert!(fixture.manager.search_conversations(" l ").is_empty(), "one letter finds too much");
+}
+
 // ---- The archive -------------------------------------------------------------------
 
 /// A task that wrote made.txt without committing it, in a project with a setup step and

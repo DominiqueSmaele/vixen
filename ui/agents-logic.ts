@@ -309,6 +309,18 @@ function groupEntries(entries: Entry[]): Block[] {
     return blocks;
 }
 
+/**
+ * Where entry `index` shows in the conversation: the position of its block, and the first entry
+ * of its group of tool calls when it's in one. Null when there's no such entry.
+ */
+function blockOf(entries: Entry[], index: number): { position: number; group: number | null } | null {
+    const blocks = groupEntries(entries);
+    const position = blocks.findIndex((block) => (block.kind === 'entry' ? block.index === index : block.indices.includes(index)));
+    const block = blocks[position];
+    if (!block) return null;
+    return { position, group: block.kind === 'tools' ? (block.indices[0] ?? null) : null };
+}
+
 // ---- What an agent is doing -------------------------------------------------
 
 /**
@@ -919,6 +931,7 @@ export {
     describeInput,
     leavesSandbox,
     groupEntries,
+    blockOf,
     activity,
     activityText,
     steadyActivity,

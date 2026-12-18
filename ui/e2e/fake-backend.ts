@@ -485,6 +485,16 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return state.agents;
         case 'list_archived':
             return state.archived;
+        case 'search_conversations': {
+            const words = String(args.query).toLowerCase().split(/\s+/).filter(Boolean);
+            return Object.entries(state.transcripts).flatMap(([task, entries]) =>
+                entries.flatMap((entry, index) => {
+                    const said = entry.kind === 'user' || entry.kind === 'assistant' ? entry.text : entry.kind === 'tool' ? entry.summary : null;
+                    if (said === null || !words.every((word) => said.toLowerCase().includes(word))) return [];
+                    return [{ id: task, entry: index, who: entry.kind === 'tool' ? entry.name : entry.kind, snippet: said }];
+                }),
+            );
+        }
         case 'take_screenshot':
             return true;
         case 'attachment_data':

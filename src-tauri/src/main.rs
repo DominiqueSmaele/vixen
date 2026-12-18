@@ -850,6 +850,12 @@ fn list_archived(manager: State<Arc<AgentManager>>) -> Vec<agents::ArchivedTask>
     manager.archived()
 }
 
+/// The places in conversations that mention every word of `query`, for ⌘K.
+#[tauri::command]
+fn search_conversations(manager: State<Arc<AgentManager>>, query: String) -> Vec<agents::ConversationHit> {
+    manager.search_conversations(&query)
+}
+
 #[tauri::command]
 async fn archive_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Option<String>, String> {
     manager.archive(&id).await
@@ -1732,6 +1738,7 @@ fn main() {
             write_commit_message,
             discard_agent,
             list_archived,
+            search_conversations,
             archive_agent,
             restore_agent,
             task_sizes,

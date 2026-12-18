@@ -2165,6 +2165,25 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
     $<HTMLTextAreaElement>('#agent-input')?.focus();
 }
 
+/** Open a task's conversation at one of its entries, opening its group of tool calls if it's in one. */
+async function showEntry(id: string, entry: number): Promise<void> {
+    await selectAgent(id);
+    if (agentState.selectedAgentId !== id) return;
+    const found = Agents.blockOf(agentState.transcripts[id] ?? [], entry);
+    if (!found) return;
+    if (found.group !== null) {
+        agentState.expanded.add(`${id}:g${found.group}`);
+        renderTranscript();
+    }
+    const block = $('#agent-body .transcript')?.children[found.position];
+    if (!(block instanceof HTMLElement)) return;
+    following.on = false;
+    block.scrollIntoView({ block: 'center' });
+    // Taken off first and put back on the next frame, so the same place shown twice lights up again.
+    block.classList.remove('found');
+    requestAnimationFrame(() => block.classList.add('found'));
+}
+
 function showNewTask(projectId?: string | null): void {
     setView('agents');
     agentState.selectedAgentId = null;
@@ -3395,4 +3414,4 @@ ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
         : [];
 });
 
-export { addProjectAt, agentState, initAgents, selectAgent, showNewTask, takeProject };
+export { addProjectAt, agentState, initAgents, selectAgent, showEntry, showNewTask, takeProject };

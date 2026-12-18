@@ -1545,6 +1545,22 @@ test('⌘K finds a task as you type and opens it with Enter', async () => {
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Explain how checkout works')`, 'the task to open');
 });
 
+test('⌘K finds what was said or done inside conversations and opens the task right there', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.waitFor(`document.activeElement?.id === 'palette-input'`, 'the palette to take the keyboard');
+    await page.type('server.js');
+    await page.waitFor(`[...document.querySelectorAll('.palette-group')].some((group) => group.innerText === 'In conversations')`, 'places in conversations');
+    const found = await page.eval<string[]>(`[...document.querySelectorAll('.palette-item')].map((item) => item.innerText.replace(/\\s+/g, ' '))`);
+    expect(found).toEqual([
+        'Add a confirmation page after signing up Edit: server.js',
+        'Explain how checkout works Agent: Checkout totals the cart in `cart.js` and charges in `server.js`.',
+    ]);
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task to open');
+    await page.waitFor(`document.querySelector('.transcript > .found.tool-group.open')`, 'its tool calls to open, lit up');
+});
+
 test('a new task is built on top of another from its Commit menu, says so on a chip, and its panel names the task below', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');

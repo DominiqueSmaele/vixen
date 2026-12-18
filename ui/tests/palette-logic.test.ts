@@ -93,3 +93,19 @@ test('⌘K finds archived tasks once something is typed, after the tasks in the 
     expect(items.map((item) => item.label)).toEqual(['Fix the checkout total', 'Explain how checkout works', 'Old checkout experiment']);
     expect(items.at(-1)).toMatchObject({ group: 'Archived', hint: 'shop · vixen/old-checkout', target: { kind: 'task', id: 'old' } });
 });
+
+test('⌘K lists the places in conversations a search found last, saying who said it, and skips tasks it doesn’t know', () => {
+    const archived = [archivedTask({ id: 'old', project_id: 'shop', title: 'Old checkout experiment' })];
+    const hits = [
+        { id: agents[0]!.id, entry: 4, who: 'Edit', snippet: 'database/migrations/billing.sql' },
+        { id: 'old', entry: 0, who: 'user', snippet: 'Change the billing migration' },
+        { id: 'gone', entry: 1, who: 'assistant', snippet: 'billing' },
+    ];
+    const items = Palette.mainItems(projects, agents, 'billing', archived, hits);
+    expect(items.map((item) => [item.group, item.label, item.hint])).toEqual([
+        ['In conversations', agents[0]!.title, 'Edit: database/migrations/billing.sql'],
+        ['In conversations', 'Old checkout experiment', 'You: Change the billing migration'],
+    ]);
+    expect(items[1]?.target).toEqual({ kind: 'entry', id: 'old', entry: 0 });
+    expect(Palette.speaker('assistant')).toBe('Agent');
+});

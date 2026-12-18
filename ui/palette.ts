@@ -2,8 +2,9 @@
 // picking one Claude Code worked in or typing its path.
 
 import { call, escapeHtml, invoke, need, setView } from './app.ts';
-import { addProjectAt, agentState, selectAgent, showNewTask } from './agents.ts';
+import { addProjectAt, agentState, selectAgent, showEntry, showNewTask } from './agents.ts';
 import { type Item, Palette, type Target } from './palette-logic.ts';
+import type { ConversationHit } from './rust/ConversationHit.ts';
 import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
 import { openSetup } from './setup.ts';
@@ -21,7 +22,14 @@ const paletteState = {
     foldersFor: '',
     /** Why the typed path can't be listed. */
     problem: '',
+    /** The places in conversations that mention the query, and which query they're for. */
+    hits: [] as ConversationHit[],
+    hitsFor: '',
 };
+
+/** How long typing pauses before conversations are searched. */
+const SEARCH_PAUSE_MS = 150;
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
 function root(): HTMLElement {
     return need('#palette');
@@ -32,11 +40,14 @@ function input(): HTMLInputElement {
 }
 
 function placeholder(): string {
-    return paletteState.mode === 'add' ? 'Pick a project, or type a path such as ~/code/shop' : 'Search tasks, start one, or go somewhere…';
+    return paletteState.mode === 'add' ? 'Pick a project, or type a path such as ~/code/shop' : 'Search tasks and conversations, or go somewhere…';
 }
 
 function computeItems(): Item[] {
-    if (paletteState.mode === 'main') return Palette.mainItems(agentState.projects, agentState.agents, paletteState.query, agentState.archived);
+    if (paletteState.mode === 'main') {
+        const hits = paletteState.hitsFor === paletteState.query.trim() ? paletteState.hits : [];
+        return Palette.mainItems(agentState.projects, agentState.agents, paletteState.query, agentState.archived, hits);
+    }
     return Palette.addItems(paletteState.found ?? [], paletteState.query, paletteState.folders);
 }
 
@@ -96,6 +107,8 @@ function openPalette(mode: 'main' | 'add' = 'main'): void {
     paletteState.query = '';
     paletteState.index = 0;
     paletteState.problem = '';
+    paletteState.hits = [];
+    paletteState.hitsFor = '';
     root().hidden = false;
     render();
     if (mode === 'add') void loadFound();
@@ -132,6 +145,23 @@ async function loadFolders(): Promise<void> {
     if (!root().hidden) renderList();
 }
 
+/** Search the conversations for the query once typing pauses. */
+function searchConversations(): void {
+    clearTimeout(searchTimer);
+    const query = paletteState.query.trim();
+    if (!query || query === paletteState.hitsFor) return;
+    searchTimer = setTimeout(() => {
+        void invoke<ConversationHit[]>('search_conversations', { query })
+            .catch(() => [] as ConversationHit[])
+            .then((hits) => {
+                if (paletteState.query.trim() !== query || root().hidden || paletteState.mode !== 'main') return;
+                paletteState.hits = hits;
+                paletteState.hitsFor = query;
+                renderList();
+            });
+    }, SEARCH_PAUSE_MS);
+}
+
 function setQuery(query: string): void {
     paletteState.query = query;
     paletteState.index = 0;
@@ -141,6 +171,7 @@ function setQuery(query: string): void {
     } else {
         paletteState.problem = '';
     }
+    if (paletteState.mode === 'main') searchConversations();
     renderList();
 }
 
@@ -169,6 +200,10 @@ async function choose(target: Target): Promise<void> {
             closePalette();
             setView('agents');
             void selectAgent(target.id);
+            return;
+        case 'entry':
+            closePalette();
+            await showEntry(target.id, target.entry);
             return;
         case 'found':
             closePalette();

@@ -223,6 +223,14 @@ test('collapses consecutive tool calls into one block', () => {
     expect(logic.toolNames(entries, [1, 2, 3])).toBe('Read, Edit');
 });
 
+test('an entry is found in its own block, or in its group of tool calls', () => {
+    const entries: Entry[] = [{ kind: 'user', text: 'Look around' }, tool('Read'), tool('Edit'), { kind: 'assistant', text: 'Done' }];
+    expect(logic.blockOf(entries, 0)).toStrictEqual({ position: 0, group: null });
+    expect(logic.blockOf(entries, 2)).toStrictEqual({ position: 1, group: 1 });
+    expect(logic.blockOf(entries, 3)).toStrictEqual({ position: 2, group: null });
+    expect(logic.blockOf(entries, 9)).toBeNull();
+});
+
 test('thoughts among tool calls join their block, and a thought among messages stands alone', () => {
     const entries: Entry[] = [
         { kind: 'user', text: 'Fix it' },
