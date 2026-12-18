@@ -122,7 +122,7 @@ async function restore(name: string, snapshot: string): Promise<void> {
     const taken = drawer.databases.find((database) => database.name === name)?.snapshots.find((candidate) => candidate.id === snapshot)?.taken_at;
     const confirmed = await showDialog({
         title: `Restore ${name}?`,
-        body: `${escapeHtml(name)} goes back to how it was ${escapeHtml(taken ? relativeTime(taken) : 'then')}. What's in it now is replaced. Take a snapshot first to keep it.`,
+        body: `${escapeHtml(name)} goes back to how it was ${escapeHtml(taken ? relativeTime(taken) : 'then')}. Its current data is replaced.`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Restore', value: 'restore', className: 'button-danger' },
@@ -136,7 +136,7 @@ async function restore(name: string, snapshot: string): Promise<void> {
 async function drop(name: string): Promise<void> {
     const confirmed = await showDialog({
         title: `Delete ${name}?`,
-        body: `The database and everything in it is removed. Its snapshots are kept, so you can restore it.`,
+        body: `Its snapshots are kept.`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Delete', value: 'delete', className: 'button-danger' },

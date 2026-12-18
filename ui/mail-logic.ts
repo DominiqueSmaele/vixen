@@ -66,7 +66,7 @@ function hasSkippedOneTime(checks: LinkCheck[] | undefined): boolean {
 /** One sentence above the mail-app findings. */
 function issueSummary(issues: Issue[], hasHtml: boolean): string {
     if (!hasHtml) return 'A plain-text mail looks the same in every mail app.';
-    if (!issues.length) return 'Vixen found none of the well-known problems in Gmail, Outlook and Apple Mail. Send it to a real inbox to be sure.';
+    if (!issues.length) return 'No known problems in Gmail, Outlook or Apple Mail.';
     return issues.length === 1 ? '1 thing some mail apps show differently:' : `${issues.length} things some mail apps show differently:`;
 }
 
@@ -75,8 +75,8 @@ type Scheme = 'light' | 'apple' | 'gmail';
 
 const SCHEMES: { id: Scheme; label: string; help: string }[] = [
     { id: 'light', label: 'Light', help: 'As written, in light mode' },
-    { id: 'apple', label: 'Apple Mail', help: 'Apple Mail in dark mode: a dark page, light text where the mail sets no colour, and its prefers-color-scheme: dark styles' },
-    { id: 'gmail', label: 'Gmail', help: 'Gmail’s app in dark mode: every colour inverted, pictures left alone, dark styles ignored' },
+    { id: 'apple', label: 'Apple Mail', help: 'Apple Mail in dark mode: dark page, light text, your dark styles' },
+    { id: 'gmail', label: 'Gmail', help: 'Gmail’s app in dark mode: colours inverted, dark styles ignored' },
 ];
 
 // The mail's own `prefers-color-scheme` queries, made to say what the app being imitated would.

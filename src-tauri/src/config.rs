@@ -144,6 +144,8 @@ pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 pub const MAX_AGENTS: &[&str] = &["", "1", "2", "3", "4", "5", "6", "8", "10"];
 /// What one agent may spend, in US dollars, before it stops and asks. Empty is no limit.
 pub const BUDGETS: &[&str] = &["", "1", "5", "20", "50"];
+/// Which model a Task subagent runs on: picked by the agent for each, or the agent's own.
+pub const SUBAGENT_MODELS: &[&str] = &["", "same"];
 /// Web search services for agents in Vixen's engine; empty is off.
 pub const WEB_SEARCH: &[&str] = &["", "brave", "tavily"];
 
@@ -237,6 +239,15 @@ pub struct Preferences {
     /// Tell agents about failed checks and comments on their pull requests.
     #[serde(default = "yes")]
     pub watch_pull_requests: bool,
+    /// Keep the Mac from going to sleep while a task works.
+    #[serde(default = "yes")]
+    pub keep_awake: bool,
+    /// Which model Task subagents run on: one of `SUBAGENT_MODELS`, empty for the agent's pick.
+    #[serde(default)]
+    pub subagent_model: String,
+    /// Delete folders under the worktree root that no task owns, when nothing in them would be lost.
+    #[serde(default = "yes")]
+    pub clear_leftover_folders: bool,
     pub editor: String,
     pub terminal: String,
     pub sound: String,
@@ -268,6 +279,9 @@ impl Default for Preferences {
             max_agents: String::new(),
             agent_budget: String::new(),
             watch_pull_requests: true,
+            keep_awake: true,
+            subagent_model: String::new(),
+            clear_leftover_folders: true,
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             sound: "Glass".into(),
@@ -309,6 +323,7 @@ impl Preferences {
         check(&self.web_search, WEB_SEARCH, "web search")?;
         check(&self.max_agents, MAX_AGENTS, "number of agents")?;
         check(&self.agent_budget, BUDGETS, "spending limit")?;
+        check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
         if !is_fun_sound(&self.sound) {
@@ -401,6 +416,9 @@ mod tests {
         assert!(preferences.worktree_when_needed, "and worktrees only when needed");
         assert_eq!(preferences.agent_budget, "", "and no spending limit");
         assert!(preferences.watch_pull_requests, "and pull requests watched");
+        assert!(preferences.keep_awake, "and the Mac kept awake while tasks work");
+        assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
+        assert!(preferences.clear_leftover_folders, "and leftover folders cleared");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert!(preferences.check_for_updates, "and Vixen looking for updates");
         assert_eq!(preferences.sound, "Glass");

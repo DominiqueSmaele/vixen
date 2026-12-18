@@ -3905,6 +3905,11 @@ button.panel-row:hover {
     font-variant-numeric: tabular-nums;
 }
 
+/* Kept in the line before the first call, so it can fill in without redrawing the line. */
+.status-count:empty {
+    display: none;
+}
+
 .status-line.attention {
     color: var(--amber);
 }

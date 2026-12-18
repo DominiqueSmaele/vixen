@@ -119,7 +119,7 @@ function projectsHtml(): string {
             <span class="setup-mark">${strokeIcon('folder')}</span>
             <div class="setup-text">
                 <div class="setup-name">Bring in your projects ${addedLine}</div>
-                <div class="setup-status tone-optional"><span>Vixen reads Claude Code’s session history to find the git projects you worked in. Nothing leaves this Mac.</span></div>
+                <div class="setup-status tone-optional"><span>From Claude Code’s history. Nothing leaves this Mac.</span></div>
             </div>
             ${
                 setupState.found === null
@@ -164,7 +164,7 @@ function renderSetup(): void {
             ${projectsHtml()}
             ${toolsHtml(view)}
             <footer class="setup-foot">
-                <span class="setup-foot-hint">Vixen sends crash reports without your code, prompts or keys. This and everything here can be changed in Settings.</span>
+                <span class="setup-foot-hint">Crash reports never include code, prompts or keys. Change this in Settings.</span>
                 <button class="button button-primary setup-start" type="button" data-setup-action="start" title="Start (Enter)">Start</button>
             </footer>
         </div>`;

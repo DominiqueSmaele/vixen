@@ -708,6 +708,8 @@ pub struct Endpoint {
     /// The chat endpoint; for Gemini, the base the model is added to.
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// The models the user turned on for this provider: the ones a Task subagent may run on.
+    pub models: Vec<String>,
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -723,7 +725,14 @@ pub fn endpoint(provider: &Provider, key: Option<&str>) -> Option<Endpoint> {
     if kind.builtin {
         return None;
     }
-    Some(Endpoint { api: kind.api, kind: kind.id, name: provider.name.clone(), url: format!("{}{}", provider.base_url(), kind.chat_path), headers: auth_headers(kind, key) })
+    Some(Endpoint {
+        api: kind.api,
+        kind: kind.id,
+        name: provider.name.clone(),
+        url: format!("{}{}", provider.base_url(), kind.chat_path),
+        headers: auth_headers(kind, key),
+        models: provider.models.clone(),
+    })
 }
 
 #[cfg(test)]

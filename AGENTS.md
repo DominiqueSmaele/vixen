@@ -66,6 +66,7 @@ Debug builds (`cargo tauri dev`, `npm run test:app`) keep their data in `~/Libra
   - Call Rust through `call()`.
   - Logic you can test without a browser belongs in a `*-logic.ts` file, with a test.
 - **Text the user reads** (errors, buttons, notices): plain full sentences that say what to do next.
+- **Help text is short but clear**: one sentence of about ten words, saying only what the label doesn't. No internals, no obvious next steps. See STYLE.md, "Help text".
 - **Commits:** one feature per commit. The subject is imperative and says what the user gets; the body says why.
 - **Don't push, open pull requests, or run `npm run test:claude`, `npm run test:api`, `npm run test:codex` or `npm run test:gemini` unless the user asks.**
 - **New dependencies need a reason** in the commit body, and must pass `cargo deny check`.

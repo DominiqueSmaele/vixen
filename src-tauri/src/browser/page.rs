@@ -20,6 +20,9 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(300);
 /// How long an action waits for the requests or navigation it started to show up.
 const REACTION: Duration = Duration::from_millis(150);
+/// How long a request may stay unanswered before Vixen stops waiting for it: a long poll or
+/// a hung request would otherwise hold up every later open and click for the whole timeout.
+const STUCK: Duration = Duration::from_secs(5);
 /// JPEG quality of screenshots: sharp enough to read text, small enough for a model.
 const SCREENSHOT_QUALITY: u8 = 80;
 /// The most log lines kept between reads.
@@ -52,13 +55,26 @@ struct Activity {
     loads: u64,
     navigations: u64,
     loading: bool,
-    /// Requests still waiting for an answer, by id, with their address.
-    requests: HashMap<String, String>,
-    /// When the last request in flight finished.
+    /// Requests still waiting for an answer, by id.
+    requests: HashMap<String, Request>,
+    /// When the last request finished.
     quiet_since: Instant,
 }
 
+/// A request the page is waiting on.
+struct Request {
+    url: String,
+    /// The document that sent it; a request a page left behind when it navigated never finishes.
+    loader: String,
+    started: Instant,
+}
+
 impl Activity {
+    /// Whether a request the page still waits on started recently enough to wait for.
+    fn waiting(&self) -> bool {
+        self.requests.values().any(|request| request.started.elapsed() < STUCK)
+    }
+
     fn note(&mut self, line: String, error: bool) {
         if self.log.len() >= MAX_LOG {
             self.log.pop_front();
@@ -164,8 +180,8 @@ impl Page {
         (activity.navigations, activity.loads)
     }
 
-    /// Wait until a navigation that started after `before` has loaded and no request is in
-    /// flight for a moment, or `limit` has passed.
+    /// Wait until a navigation that started after `before` has loaded and no recent request is
+    /// in flight for a moment, or `limit` has passed.
     async fn settle(&self, before: (u64, u64), limit: Duration) {
         let started = Instant::now();
         loop {
@@ -173,7 +189,7 @@ impl Page {
             let settled = {
                 let activity = self.activity.lock().unwrap();
                 let navigating = activity.navigations > before.0 && (activity.loading || activity.loads == before.1);
-                !navigating && activity.requests.is_empty() && activity.quiet_since.elapsed() >= QUIET
+                !navigating && !activity.waiting() && activity.quiet_since.elapsed() >= QUIET
             };
             if settled || started.elapsed() >= limit {
                 return;
@@ -354,16 +370,22 @@ fn record(activity: &mut Activity, main_frame: &str, event: &Event) {
             activity.navigations += 1;
         }
         "Page.frameStoppedLoading" if params["frameId"] == main_frame => activity.loading = false,
+        // A new document: what the old one was still loading is never answered.
+        "Page.frameNavigated" if params["frame"]["id"] == main_frame => {
+            let loader = text(&params["frame"]["loaderId"]);
+            activity.requests.retain(|_, request| request.loader == loader);
+        }
         "Page.loadEventFired" => activity.loads += 1,
         "Network.requestWillBeSent" => {
             // These stay open on purpose; waiting for them would never end.
             if !matches!(params["type"].as_str(), Some("EventSource" | "WebSocket" | "Ping")) {
-                activity.requests.insert(text(&params["requestId"]), text(&params["request"]["url"]));
+                let request = Request { url: text(&params["request"]["url"]), loader: text(&params["loaderId"]), started: Instant::now() };
+                activity.requests.insert(text(&params["requestId"]), request);
             }
         }
         "Network.loadingFinished" => finish_request(activity, &text(&params["requestId"])),
         "Network.loadingFailed" => {
-            let url = activity.requests.get(&text(&params["requestId"])).cloned().unwrap_or_default();
+            let url = activity.requests.get(&text(&params["requestId"])).map(|request| request.url.clone()).unwrap_or_default();
             finish_request(activity, &text(&params["requestId"]));
             if !params["canceled"].as_bool().unwrap_or(false) && !url.is_empty() {
                 activity.note(format!("[request failed] {url}: {}", text(&params["errorText"])), true);
@@ -402,7 +424,7 @@ fn record(activity: &mut Activity, main_frame: &str, event: &Event) {
 }
 
 fn finish_request(activity: &mut Activity, id: &str) {
-    if activity.requests.remove(id).is_some() && activity.requests.is_empty() {
+    if activity.requests.remove(id).is_some() {
         activity.quiet_since = Instant::now();
     }
 }
@@ -516,6 +538,31 @@ mod tests {
         }
         assert_eq!((seen.log.len(), seen.dropped), (MAX_LOG, 5));
         assert_eq!(seen.log.front().map(String::as_str), Some("line 5"));
+    }
+
+    #[test]
+    fn requests_a_page_left_behind_or_that_never_answer_stop_holding_up_actions() {
+        let mut seen = activity();
+        let sent = |id: &str, loader: &str| {
+            event("Network.requestWillBeSent", json!({"requestId": id, "loaderId": loader, "request": {"url": format!("http://localhost:8000/{id}")}, "type": "Fetch"}))
+        };
+        record(&mut seen, "main", &sent("poll", "first"));
+        assert!(seen.waiting(), "a request just sent is waited for");
+
+        // The page reloads: the new document's own request counts, the old page's never will.
+        record(&mut seen, "main", &sent("document", "second"));
+        record(&mut seen, "main", &event("Page.frameNavigated", json!({"frame": {"id": "iframe", "loaderId": "third"}})));
+        assert_eq!(seen.requests.len(), 2, "a frame inside the page navigating keeps the page's requests");
+        record(&mut seen, "main", &event("Page.frameNavigated", json!({"frame": {"id": "main", "loaderId": "second"}})));
+        assert_eq!(seen.requests.keys().collect::<Vec<_>>(), ["document"]);
+        record(&mut seen, "main", &event("Network.responseReceived", json!({"requestId": "document", "response": {"status": 200, "url": "http://localhost:8000/"}})));
+        assert!(!seen.waiting());
+
+        // A request that hangs is waited for a few seconds, not on every later action.
+        record(&mut seen, "main", &sent("hung", "second"));
+        let long_ago = Instant::now().checked_sub(STUCK + Duration::from_secs(1)).expect("the clock has run longer than that");
+        seen.requests.get_mut("hung").expect("it was sent").started = long_ago;
+        assert!(!seen.waiting(), "a request unanswered for longer than STUCK isn't waited for");
     }
 
     #[test]

@@ -127,12 +127,12 @@ test('the web search row says what agents can do with the chosen service', () =>
 
 test('the browser row says what is happening and offers the one button that makes sense', () => {
     const status = (fields: Partial<BrowserStatus>): BrowserStatus => ({ version: null, downloading: null, error: null, ...fields });
-    expect(logic.browserHelp(status({}))).toMatch(/first time they need it/);
+    expect(logic.browserHelp(status({}))).toMatch(/on first use/);
     expect(logic.browserAction(status({}))).toStrictEqual({ action: 'install', label: 'Download' });
     expect(logic.browserHelp(status({ downloading: 42 }))).toBe('Downloading… 42%');
     expect(logic.browserAction(status({ downloading: 0 }))).toBeNull();
     expect(logic.browserHelp(status({ error: 'The browser download stopped.' }))).toBe('The browser download stopped.');
-    expect(logic.browserHelp(status({ version: '159.0.8154.107' }))).toMatch(/headless Chrome 159\.0\.8154\.107/);
+    expect(logic.browserHelp(status({ version: '159.0.8154.107' }))).toBe('Headless Chrome 159.0.8154.107.');
     expect(logic.browserAction(status({ version: '159.0.8154.107' }))).toStrictEqual({ action: 'remove', label: 'Remove' });
 });
 
@@ -382,8 +382,14 @@ test('the usage ring shows the session, in the most worrying tone of either wind
 
 test('the spending limit offers a few amounts and says what each does', () => {
     expect(logic.agentBudgets.map((option) => option.label)).toStrictEqual(['No limit', '$1', '$5', '$20', '$50']);
-    expect(logic.agentBudgetHelp('5')).toMatch(/stops at \$5/);
+    expect(logic.agentBudgetHelp('5')).toBe('Stops at $5 and asks to go on.');
     expect(logic.agentBudgetHelp('')).toBe('No limit.');
+});
+
+test('subagents run on the model their agent picks, or on its own, as the user chooses', () => {
+    expect(logic.subagentModels.map((option) => option.value)).toStrictEqual(['', 'same']);
+    expect(logic.subagentModelHelp('')).toMatch(/picks/);
+    expect(logic.subagentModelHelp('same')).toMatch(/agent’s model/);
 });
 
 test('a template shows as one short line of its prompt', () => {
@@ -394,7 +400,7 @@ test('a template shows as one short line of its prompt', () => {
 test('the outgoing server picks the usual port unless one was typed and says how it sends', () => {
     expect([logic.relayPort('tls', null), logic.relayPort('starttls', 465), logic.relayPort('tls', 2587)]).toStrictEqual([465, 587, 2587]);
     const relay = { host: '', port: 0, security: '', username: '', from: '', last_to: '' };
-    expect(logic.relayHelp(relay, false)).toContain('Set up a mail server');
+    expect(logic.relayHelp(relay, false)).toContain('Add a mail server');
     const gmail = { ...relay, host: 'smtp.gmail.com', port: 587, security: 'starttls', username: 'me@gmail.com' };
     expect(logic.relayHelp(gmail, true)).toBe('Sends through smtp.gmail.com:587 with STARTTLS as me@gmail.com.');
     expect(logic.relayHelp(gmail, false)).toBe('Sends through smtp.gmail.com:587 with STARTTLS as me@gmail.com, with no password saved.');
@@ -412,18 +418,20 @@ test('effort grows a level at a time from the model’s own choice to Max', () =
     expect(['', 'low', 'medium', 'high', 'xhigh', 'max', 'unknown'].map(logic.effortLevel)).toEqual([0, 1, 2, 3, 4, 5, 0]);
 });
 
-test('storage names each task by its project and says what a folder no task owns is', () => {
+test('storage names each task by its project, says what a folder no task here owns is, and offers to delete only leftovers', () => {
     const sizes = [
-        { id: 'a', title: 'Fix the cart', project_id: 'shop', path: '/w/shop/fix-the-cart', archived: false, bytes: 3000 },
-        { id: null, title: 'old-task', project_id: null, path: '/w/shop/old-task', archived: false, bytes: 2000 },
-        { id: 'b', title: 'Earlier work', project_id: 'shop', path: '/w/shop/earlier', archived: true, bytes: 1000 },
+        { id: 'a', title: 'Fix the cart', project_id: 'shop', path: '/w/shop/fix-the-cart', archived: false, bytes: 3000, kept_by: null },
+        { id: null, title: 'old-task', project_id: null, path: '/w/shop/old-task', archived: false, bytes: 2000, kept_by: null },
+        { id: null, title: 'Try the header', project_id: null, path: '/w/shop/try-the-header', archived: false, bytes: 1500, kept_by: "Vixen's debug build" },
+        { id: 'b', title: 'Earlier work', project_id: 'shop', path: '/w/shop/earlier', archived: true, bytes: 1000, kept_by: null },
     ];
     const { rows, total } = logic.storageRows(sizes, [project({ id: 'shop', name: 'shop' })]);
-    expect(total).toBe(6000);
-    expect(rows.map((row) => [row.title, row.detail, row.reveal])).toEqual([
-        ['Fix the cart', 'shop', { id: 'a' }],
-        ['old-task', 'Left in the worktrees by a task that is gone', { path: '/w/shop/old-task' }],
-        ['Earlier work', 'shop · Archived: screenshots only', null],
+    expect(total).toBe(7500);
+    expect(rows.map((row) => [row.title, row.detail, row.reveal, row.leftover])).toEqual([
+        ['Fix the cart', 'shop', { id: 'a' }, null],
+        ['old-task', 'Left by a deleted task, with uncommitted changes', { path: '/w/shop/old-task' }, '/w/shop/old-task'],
+        ['Try the header', "A task in Vixen's debug build", { path: '/w/shop/try-the-header' }, null],
+        ['Earlier work', 'shop · Archived: screenshots only', null, null],
     ]);
     expect(logic.CLEAN_UP_DAYS).toBe(30);
 });

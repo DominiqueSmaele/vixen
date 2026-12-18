@@ -16,6 +16,11 @@ const FILES: &[&str] = &[".env", ".env.testing"];
 /// checkout's classes instead of the agent's.
 const FOLDERS: &[&str] = &["vendor", "node_modules", "public/build"];
 
+/// The file cargo puts in a folder of build output, which tells Vixen it is one.
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+/// Folders never looked into for a Rust project: they hold no `Cargo.toml` of the project's own.
+const NOT_PROJECTS: &[&str] = &["node_modules", "vendor", "target"];
+
 /// A setup script in the project's folder, run in every new worktree. The project's own copy
 /// runs, never the worktree's, which its agent may have changed.
 pub const REPO_SCRIPT: &str = ".vixen/setup.sh";
@@ -47,6 +52,8 @@ pub struct ProjectSettings {
     pub own_database: bool,
     /// How to run the app for a preview; empty guesses from the project's files.
     pub dev_command: String,
+    /// Clone a Rust project's `target` into each new worktree, so its first build is quick.
+    pub clone_build_output: bool,
     /// What its agents may do without asking, and what they may never do.
     pub rules: Rules,
 }
@@ -60,6 +67,7 @@ impl Default for ProjectSettings {
             teardown_script: String::new(),
             own_database: true,
             dev_command: String::new(),
+            clone_build_output: true,
             rules: Rules::default(),
         }
     }
@@ -105,7 +113,59 @@ pub fn copy(project: &Path, worktree: &Path, settings: &ProjectSettings) -> Resu
         }
     }
 
+    let outputs = if settings.clone_build_output { build_outputs(project) } else { Vec::new() };
+    for output in outputs {
+        let target = worktree.join(&output);
+        // Only for a crate the branch has too; and a folder the settings copy, or one the
+        // worktree has already, is left as it is.
+        if target.exists() || !target.with_file_name("Cargo.toml").is_file() {
+            continue;
+        }
+        let source = project.join(&output);
+        // `cp -c` quietly copies where it can't clone, so one file is cloned first to find out.
+        let Some(workspace) = clone_workspace(worktree).filter(|workspace| clones(&source.join(CACHE_TAG), workspace)) else { continue };
+        let _ = std::fs::remove_file(&workspace);
+        std::thread::spawn(move || clone_build_output(&source, &target, &workspace));
+        copied.push(format!("{} (in the background)", output.display()));
+    }
+
     Ok(copied)
+}
+
+/// The project's Rust build output, relative to it: `target` beside a `Cargo.toml`, in the
+/// project's folder or one below it (such as `src-tauri`), as cargo tagged it.
+fn build_outputs(project: &Path) -> Vec<PathBuf> {
+    let mut places = vec![PathBuf::new()];
+    let below = std::fs::read_dir(project).into_iter().flatten().flatten().filter(|entry| entry.path().is_dir()).map(|entry| entry.file_name());
+    places.extend(below.filter(|name| !name.to_string_lossy().starts_with('.') && !NOT_PROJECTS.contains(&name.to_string_lossy().as_ref())).map(PathBuf::from));
+    places.sort();
+    places
+        .into_iter()
+        .filter(|place| project.join(place).join("Cargo.toml").is_file() && project.join(place).join("target").join(CACHE_TAG).is_file())
+        .map(|place| place.join("target"))
+        .collect()
+}
+
+/// Where a clone is made before it moves into the worktree: in the worktree's own folder
+/// inside the repository's `.git`, which git never lists and removes with the worktree.
+fn clone_workspace(worktree: &Path) -> Option<PathBuf> {
+    let git_dir = super::git::run(worktree, &["rev-parse", "--path-format=absolute", "--git-dir"]).ok()?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or_default();
+    Some(Path::new(git_dir.trim()).join(format!("vixen-build-output-{stamp}")))
+}
+
+/// Give a new worktree the project's build output, so its first build compiles only what
+/// differs. An APFS clone, with each file's time kept: cargo compares those times with the
+/// sources', so a copy dated now would pass for a build of the worktree's own code. Made
+/// aside and moved in whole, so a half-made one never counts as built; if a build has made
+/// the folder meanwhile, the clone is dropped. Only started where clones work: a full copy
+/// of build output takes many gigabytes.
+fn clone_build_output(source: &Path, target: &Path, workspace: &Path) {
+    let _ = std::fs::remove_dir_all(workspace);
+    let cloned = Command::new("/bin/cp").arg("-Rcp").arg(source).arg(workspace).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+    if !cloned || std::fs::rename(workspace, target).is_err() {
+        let _ = std::fs::remove_dir_all(workspace);
+    }
 }
 
 /// What a setup script did.
@@ -210,7 +270,18 @@ pub async fn run_script(script: &str, file: Option<&str>, worktree: &Path, env: 
     }
 }
 
+/// Whether `from` can be cloned as `to`: both on one APFS volume. Leaves the clone at `to`.
+fn clones(from: &Path, to: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(from), Ok(to)) = (std::ffi::CString::new(from.as_os_str().as_bytes()), std::ffi::CString::new(to.as_os_str().as_bytes())) else {
+        return false;
+    };
+    // Both are valid C strings that live through the call.
+    unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) == 0 }
+}
+
 /// `cp -c` makes an APFS clone: instant and taking no extra disk space until a file changes.
+/// `-p` keeps each file's time, which build tools compare with their sources'.
 fn clone_folder(source: &Path, target: &Path) -> Result<(), String> {
     let attempt = |flags: &str| {
         Command::new("/bin/cp")
@@ -222,9 +293,9 @@ fn clone_folder(source: &Path, target: &Path) -> Result<(), String> {
             .and_then(|output| if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).trim().to_string()) })
     };
 
-    attempt("-Rc").or_else(|_| {
+    attempt("-Rcp").or_else(|_| {
         let _ = std::fs::remove_dir_all(target);
-        attempt("-R")
+        attempt("-Rp")
     })
 }
 
@@ -264,6 +335,7 @@ mod tests {
         assert_eq!(settings.rules, Rules::default());
         assert!(!settings.own_database);
         assert_eq!(settings.teardown_script, "", "and without a teardown script");
+        assert!(settings.clone_build_output, "and with build output cloned");
     }
 
     #[tokio::test]
@@ -355,6 +427,74 @@ mod tests {
         let failed = run_script("echo nope >&2; exit 4", None, &dir, &env, SCRIPT_TIMEOUT).await;
         assert!(!failed.ok && failed.output.contains("nope") && failed.output.contains("Exit code 4"), "{}", failed.output);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rust_projects_last_build_is_cloned_in_whole_with_its_times_kept() {
+        let root = std::env::temp_dir().join(format!("vixen-setup-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (project, worktree) = (root.join("project"), root.join("worktree"));
+        let long_ago = std::time::SystemTime::now() - Duration::from_hours(5);
+        let built = |folder: &str, tagged: bool| {
+            let target = project.join(folder).join("target");
+            std::fs::create_dir_all(target.join("debug")).unwrap();
+            std::fs::write(project.join(folder).join("Cargo.toml"), "[package]").unwrap();
+            if tagged {
+                std::fs::write(target.join(CACHE_TAG), "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+            }
+            let file = target.join("debug/libapp.rlib");
+            std::fs::write(&file, "compiled").unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(long_ago).unwrap();
+        };
+        built("", true);
+        built("src-tauri", true);
+        built("node_modules/some-crate", true);
+        built("untagged", false);
+        std::fs::create_dir_all(project.join("loose/target")).unwrap();
+        std::fs::create_dir_all(worktree.join("src-tauri")).unwrap();
+        std::fs::write(worktree.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(worktree.join("src-tauri/Cargo.toml"), "[package]").unwrap();
+        super::super::git::run(&worktree, &["init", "-q"]).unwrap();
+
+        let copied = copy(&project, &worktree, &ProjectSettings::default()).unwrap();
+        // node_modules is copied as it always is, but no build output is looked for inside.
+        assert_eq!(copied, vec!["node_modules", "target (in the background)", "src-tauri/target (in the background)"]);
+
+        let arrived = |path: &Path| {
+            (0..400).any(|_| {
+                path.is_file() || {
+                    std::thread::sleep(Duration::from_millis(25));
+                    false
+                }
+            })
+        };
+        for folder in ["target", "src-tauri/target"] {
+            let file = worktree.join(folder).join("debug/libapp.rlib");
+            assert!(arrived(&file), "{folder} arrives");
+            assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), long_ago, "{folder} keeps its times, so cargo can tell what is out of date");
+        }
+        assert!(!worktree.join("untagged/target").exists() && !worktree.join("loose/target").exists());
+        let workspace_left =
+            |worktree: &Path| std::fs::read_dir(worktree.join(".git")).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("vixen-build-output"));
+        assert!(!workspace_left(&worktree), "nothing is left in .git once the clones are in");
+
+        // A build that made its own output meanwhile keeps it, and the clone goes.
+        std::fs::remove_dir_all(worktree.join("target")).unwrap();
+        std::fs::create_dir_all(worktree.join("target/debug")).unwrap();
+        std::fs::write(worktree.join("target/debug/own"), "").unwrap();
+        clone_build_output(&project.join("target"), &worktree.join("target"), &clone_workspace(&worktree).unwrap());
+        assert!(worktree.join("target/debug/own").is_file() && !worktree.join("target/debug/libapp.rlib").exists());
+        assert!(!workspace_left(&worktree));
+
+        // And a worktree with its own output gets no clone.
+        assert!(copy(&project, &worktree, &ProjectSettings::default()).unwrap().is_empty());
+
+        // Nor does one of a project that turned it off.
+        std::fs::remove_dir_all(worktree.join("target")).unwrap();
+        let off = ProjectSettings { clone_build_output: false, ..ProjectSettings::default() };
+        assert!(copy(&project, &worktree, &off).unwrap().is_empty());
+        assert!(!worktree.join("target").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

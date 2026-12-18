@@ -57,7 +57,7 @@ test('inboxes are named by project with apps that did not sign in last', () => {
 test('the mail apps tab says what it found and what to do when it found nothing', () => {
     const issue = { title: 'Web fonts', detail: 'Gmail shows a fallback font.' };
     expect(logic.issueSummary([], false)).toBe('A plain-text mail looks the same in every mail app.');
-    expect(logic.issueSummary([], true)).toContain('Send it to a real inbox to be sure.');
+    expect(logic.issueSummary([], true)).toBe('No known problems in Gmail, Outlook or Apple Mail.');
     expect(logic.issueSummary([issue], true)).toBe('1 thing some mail apps show differently:');
     expect(logic.issueSummary([issue, issue], true)).toBe('2 things some mail apps show differently:');
 });

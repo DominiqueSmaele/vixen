@@ -400,7 +400,7 @@ test('the model and project menus stay inside a short window', async () => {
 test('effort is picked in the model menu and named next to the model', async () => {
     const page = await open();
     await page.click('#model-slot [data-agent-model-menu]');
-    expect(await page.text('.model-none'), 'with no provider set up, where to add one').toBe('Add a provider in Settings to pick from more models.');
+    expect(await page.text('.model-none'), 'with no provider set up, where to add one').toBe('Add a provider in Settings for more models.');
     await page.press('Escape');
     expect(await page.eval<number>(`document.querySelectorAll('.effort-picker').length`), 'no separate effort picker').toBe(0);
     await page.click('#model-slot [data-agent-model-menu]');
@@ -592,6 +592,30 @@ test('error reports can be turned off in Settings', async () => {
     expect(saved.preferences.error_reports).toBe(false);
 });
 
+test('keeping the Mac awake while tasks work is on until turned off in Settings', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="keep_awake"]').getAttribute('aria-checked')`)).toBe('true');
+    await page.click('[data-toggle-pref="keep_awake"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the setting to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { keep_awake: boolean } };
+    expect(saved.preferences.keep_awake).toBe(false);
+});
+
+test('the subagent model and clearing leftover folders can be changed in Settings', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('[data-dropdown="subagent_model"]');
+    await page.click('.dropdown.open [data-pref="subagent_model"][data-value="same"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.subagent_model === 'same')`, 'the subagent model to be saved');
+
+    await page.click('[data-section="storage"]');
+    await page.click('[data-toggle-pref="clear_leftover_folders"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.clear_leftover_folders === false)`, 'clearing to be turned off');
+});
+
 test('a downloaded update shows a notice in the sidebar that restarts at once while no agent works', async () => {
     const page = await open();
     expect(await page.visible('#update-notice'), 'no notice before an update').toBe(false);
@@ -615,7 +639,7 @@ test('restarting to update while agents work asks first, and Cancel keeps them w
 
     await page.clickText('#update-notice button', 'Restart to Update');
     await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the warning');
-    expect(await page.text('#dialog-body')).toBe('2 agents are working; restarting stops their turns. They pick up where they left off when you click Continue.');
+    expect(await page.text('#dialog-body')).toBe('2 agents are working. Click Continue after the restart to resume them.');
     await page.clickText('#dialog button', 'Cancel');
     await page.waitFor(`document.querySelector('#dialog').hidden`, 'the warning to close');
     expect(await page.calls('install_update'), 'Cancel restarts nothing').toEqual([]);
@@ -898,14 +922,25 @@ test('storage shows what each task takes, and cleans up only tasks archived over
     await page.click('[data-section="storage"]');
     await page.waitFor(`document.querySelector('#storage-sizes')?.innerText.includes('1.5 GB')`, 'the sizes to be measured');
     const rows = await page.eval<string[]>(`[...document.querySelectorAll('#storage-sizes .storage-row .settings-label')].map((label) => label.innerText)`);
-    expect(rows, 'largest first').toEqual(['Add a confirmation page after signing up', 'old-checkout']);
+    expect(rows, 'largest first').toEqual(['Add a confirmation page after signing up', 'old-checkout', 'Try the new header']);
     expect(await page.text('#storage-sizes')).toContain('All tasks: 1.5 GB');
     expect(await page.text('#storage-sizes')).toContain('50.0 MB');
-    expect(await page.text('#storage-sizes')).toContain('Left in the worktrees by a task that is gone');
+    expect(await page.text('#storage-sizes')).toContain('Left by a deleted task, with uncommitted changes');
+    expect(await page.text('#storage-sizes')).toContain("A task in Vixen's debug build");
     await page.click('[data-reveal-path]');
     expect((await page.calls('reveal_folder')).at(-1)).toEqual({ which: 'worktree', path: '/Users/me/.vixen/worktrees/shop/old-checkout' });
 
-    expect(await page.text('#settings')).toContain('1 archived task was put away more than 30 days ago');
+    // Only the leftover can be deleted, after asking; the debug build's task keeps its folder.
+    expect(await page.eval<number>(`document.querySelectorAll('[data-delete-leftover]').length`)).toBe(1);
+    await page.click('[data-delete-leftover]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'to be asked first');
+    expect(await page.text('#dialog')).toContain('Delete “old-checkout”?');
+    await page.clickText('#dialog button', 'Delete');
+    await page.waitFor(`window.vixenFake.callsOf('delete_leftover_folder').length === 1`, 'the folder to be deleted');
+    expect((await page.calls('delete_leftover_folder'))[0]).toEqual({ path: '/Users/me/.vixen/worktrees/shop/old-checkout' });
+    await page.waitFor(`!document.querySelector('#storage-sizes')?.innerText.includes('old-checkout')`, 'the folder to leave the list');
+
+    expect(await page.text('#settings')).toContain('1 archived task is older than 30 days');
     await page.click('[data-clean-up]');
     await page.waitFor(`!document.querySelector('#dialog').hidden`, 'to be asked first');
     expect(await page.text('#dialog')).toContain('Delete 1 archived task?');
@@ -970,6 +1005,45 @@ test('Redis shows its databases 0 to 15 with the task each belongs to, their key
     await page.waitFor(`document.querySelector('#browse-page')?.innerText === '51–100 of 120'`, 'the next page');
     expect(await page.text('#browse-view .browse-document')).toContain('"number": 51');
     expect((await page.calls('mongo_documents')).at(-1)).toEqual({ id: 'mongodb', db: 'shop', collection: 'orders', skip: 50 });
+});
+
+test('a quick tool call never flashes in the status line, and a long one shows once it has lasted', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Fix the cart', branch: 'vixen/fix-the-cart', base_commit: 'abc123', status: 'working', running: true });
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Fix the cart.' },
+        { kind: 'thinking', text: '', duration_ms: 0, live: true },
+    ];
+    const page = await open({ agents: [busy], transcripts: { busy: transcript } }, { width: 1000, height: 700 });
+    await openTask(page, 'busy');
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Thinking…'`, 'the status line to say it thinks');
+    // Everything the line and the card say from now on, and whether the spinner is ever drawn again.
+    await page.eval(`(() => {
+        window.said = [];
+        const note = () => window.said.push(document.querySelector('.status-activity')?.innerText + ' | ' + document.querySelector('.task-card[data-agent="busy"] .task-activity')?.innerText);
+        new MutationObserver(note).observe(document.querySelector('#status-line'), { childList: true, subtree: true, characterData: true });
+        new MutationObserver(note).observe(document.querySelector('.task-list'), { childList: true, subtree: true, characterData: true });
+        document.querySelector('#status-line .spinner').dataset.marker = 'kept';
+    })()`);
+
+    const read: Entry = { kind: 'tool', id: 't1', name: 'Read', summary: 'cart.ts', input: { file_path: 'cart.ts' }, output: null, is_error: false };
+    await page.emit('agent-entry', { agent_id: 'busy', index: 1, entry: { kind: 'thinking', text: '', duration_ms: 2_000, live: false } });
+    await page.emit('agent-entry', { agent_id: 'busy', index: 2, entry: { kind: 'assistant', text: 'Now the cart:' } });
+    await page.emit('agent-entry', { agent_id: 'busy', index: 3, entry: read });
+    await page.emit('agent-entry', { agent_id: 'busy', index: 3, entry: { ...read, output: 'export const cart = [];' } });
+    await page.emit('agent-entry', { agent_id: 'busy', index: 4, entry: { kind: 'thinking', text: '', duration_ms: 0, live: true } });
+    await sleep(800);
+    const said = await page.eval<string[]>('window.said');
+    expect(
+        said.filter((line) => /Reading|Writing/.test(line)),
+        'a call that answered at once, and a few words between calls, never show',
+    ).toEqual([]);
+
+    const tests: Entry = { kind: 'tool', id: 't2', name: 'Bash', summary: 'npm test', input: { command: 'npm test' }, output: null, is_error: false };
+    await page.emit('agent-entry', { agent_id: 'busy', index: 4, entry: { kind: 'thinking', text: '', duration_ms: 1_000, live: false } });
+    await page.emit('agent-entry', { agent_id: 'busy', index: 5, entry: tests });
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Running npm test…'`, 'a call that goes on to show');
+    await page.waitFor(`document.querySelector('.task-card[data-agent="busy"] .task-activity')?.innerText === 'Running npm test…'`, 'the card to say it too');
+    expect(await page.eval<string>(`document.querySelector('#status-line .spinner').dataset.marker`), 'the spinner keeps turning').toBe('kept');
 });
 
 test('a working agent says what it is doing in the status line alone, and its thoughts open to their text', async () => {
@@ -1268,7 +1342,7 @@ test('an archived task waits under Archived, a search finds it by what was said,
 
     await page.waitFor(`!document.querySelector('.task-card[data-agent="ready"]')`, 'the task to leave the list');
     await page.waitFor(`document.querySelector('#archived-bar')`, 'the open task to show as archived');
-    expect(await page.text('#archived-bar')).toContain('The branch vixen/add-a-confirmation-page-after-signing-up and its conversation are kept.');
+    expect(await page.text('#archived-bar')).toContain('Its branch vixen/add-a-confirmation-page-after-signing-up and conversation are kept.');
     expect(await page.text('#agent-body'), 'its conversation stays readable').toContain('confirmation page');
     expect(await page.visible('#agent-input'), 'no composer while archived').toBe(false);
     expect(await page.clipped('#agent-main')).toEqual([]);

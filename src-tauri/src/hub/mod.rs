@@ -7,6 +7,7 @@ mod mail_api;
 pub mod team;
 mod tools;
 mod worktree;
+pub use worktree::research_models;
 
 use crate::agents::{AgentManager, AgentTools};
 use crate::engine::rules::Ruling;

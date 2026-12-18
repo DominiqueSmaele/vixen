@@ -51,14 +51,12 @@ test('a search hit in the conversation shows the words around it', () => {
 test('a task whose branch is gone cannot be restored, unless it never had a worktree', () => {
     const gone = archivedTask({ branch: 'vixen/gone', branch_exists: false });
     expect(Archive.canRestore(gone)).toBe(false);
-    expect(Archive.archivedNote(gone)).toBe("The branch vixen/gone is gone, so it can't have a worktree again. Delete the task once you no longer need its conversation.");
+    expect(Archive.archivedNote(gone)).toBe("Its branch vixen/gone is gone, so it can't be restored.");
     const waited = archivedTask({ base_commit: '', branch_exists: false, status: 'queued' });
     expect(Archive.canRestore(waited)).toBe(true);
     expect(Archive.archivedNote(waited)).toBe('Its conversation is kept. Restore it to carry on.');
     expect(Archive.canRestore(archivedTask())).toBe(true);
-    expect(Archive.archivedNote(archivedTask({ branch: 'vixen/kept' }))).toBe(
-        'The branch vixen/kept and its conversation are kept. Restore it for a fresh worktree on that branch.',
-    );
+    expect(Archive.archivedNote(archivedTask({ branch: 'vixen/kept' }))).toBe('Its branch vixen/kept and conversation are kept.');
 });
 
 test('an archived task is drawn as an agent that runs nothing', () => {

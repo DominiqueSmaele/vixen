@@ -5,6 +5,7 @@
 
 mod archive;
 mod attachments;
+pub mod awake;
 mod checkpoint;
 pub mod cli;
 mod codex;
@@ -109,8 +110,11 @@ pub struct VixenTools {
     pub permission_mode: String,
     /// A reviewer: it gets no Write or Edit.
     pub read_only: bool,
-    /// The model Task's research sessions run on; None is Claude Code's default.
+    /// The agent's own model, which Task's research sessions run on unless it picks another;
+    /// None is Claude Code's default.
     pub model: Option<String>,
+    /// The models Task's research sessions may be put on; none leaves them on `model`.
+    pub subagent_models: Vec<String>,
     /// The agent is only looking: the tools work in the project's own folder, and Vixen sets
     /// up its worktree before the first call that changes something.
     pub looking: bool,
@@ -119,7 +123,14 @@ pub struct VixenTools {
 impl VixenTools {
     /// The same tools, in the agent's new worktree.
     fn moved_to(&self, worktree: PathBuf) -> Self {
-        Self { toolbox: self.toolbox.moved_to(worktree), permission_mode: self.permission_mode.clone(), read_only: self.read_only, model: self.model.clone(), looking: false }
+        Self {
+            toolbox: self.toolbox.moved_to(worktree),
+            permission_mode: self.permission_mode.clone(),
+            read_only: self.read_only,
+            model: self.model.clone(),
+            subagent_models: self.subagent_models.clone(),
+            looking: false,
+        }
     }
 }
 
@@ -498,6 +509,12 @@ pub struct AgentOptions {
     pub budget_usd: Option<f64>,
     /// Tell agents about failed checks and comments on their pull requests.
     pub watch_pull_requests: bool,
+    /// Keep the Mac from going to sleep while a task works.
+    pub keep_awake: bool,
+    /// An agent picks the model of each Task subagent; otherwise they run on its own.
+    pub subagents_pick_model: bool,
+    /// Delete folders no task owns, when nothing in them would be lost.
+    pub clear_leftover_folders: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
 }
@@ -518,6 +535,9 @@ impl Default for AgentOptions {
             worktree_when_needed: false,
             budget_usd: None,
             watch_pull_requests: false,
+            keep_awake: false,
+            subagents_pick_model: true,
+            clear_leftover_folders: true,
             linear: None,
         }
     }
@@ -1994,10 +2014,12 @@ impl AgentManager {
             Arc::new(VixenTools {
                 toolbox: Toolbox::new(root.clone(), launch.env.clone(), options.search.clone())
                     .with_browser(tools.as_ref().and_then(|tools| tools.browser()))
+                    .with_pictures(self.attachments_dir(id))
                     .sandboxed(options.sandbox),
                 permission_mode: permission_mode.clone(),
                 read_only: role == Role::Reviewer,
                 model: model.clone(),
+                subagent_models: if options.subagents_pick_model { crate::hub::research_models() } else { Vec::new() },
                 looking,
             })
         });
@@ -2019,6 +2041,8 @@ impl AgentManager {
                 env: launch.env.clone(),
                 search: options.search.clone(),
                 history_file: self.history_file(id),
+                pictures: self.attachments_dir(id),
+                subagent_models: if options.subagents_pick_model { endpoint.models.clone() } else { Vec::new() },
                 extras: tools.as_ref().and_then(|tools| tools.extras(id)),
                 browser: tools.as_ref().and_then(|tools| tools.browser()),
                 read_only: role == Role::Reviewer,

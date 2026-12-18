@@ -216,9 +216,9 @@ function generalSectionHtml(view: SettingsView): string {
         sectionHtml(
             'General',
             rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
-                rowHtml('Open at login', 'Start Vixen in the menu bar when you log in.', toggleHtml('open_at_login', view.open_at_login)) +
+                rowHtml('Open at login', 'Start Vixen in the menu bar.', toggleHtml('open_at_login', view.open_at_login)) +
                 rowHtml('Keyboard shortcuts', 'Press ⌘/ anywhere to see them.', '<button class="button" type="button" data-show-shortcuts>Show</button>') +
-                rowHtml('Setup', 'See which agents, projects and tools Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),
+                rowHtml('Setup', 'See what Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),
         ) +
         sectionHtml(
             'Apps',
@@ -227,20 +227,10 @@ function generalSectionHtml(view: SettingsView): string {
         ) +
         sectionHtml(
             'Updates',
-            rowHtml(
-                'Check automatically',
-                'Look for a new Vixen every few hours and download it in the background.',
-                toggleHtml('check_for_updates', view.preferences.check_for_updates ?? true),
-            ) + versionRowHtml(view),
+            rowHtml('Check automatically', 'Download new versions in the background.', toggleHtml('check_for_updates', view.preferences.check_for_updates ?? true)) +
+                versionRowHtml(view),
         ) +
-        sectionHtml(
-            'Privacy',
-            rowHtml(
-                'Error reports',
-                'Send crashes and errors to Vixen’s makers, without code, prompts or keys.',
-                toggleHtml('error_reports', view.preferences.error_reports ?? true),
-            ),
-        )
+        sectionHtml('Privacy', rowHtml('Error reports', 'Without code, prompts or keys.', toggleHtml('error_reports', view.preferences.error_reports ?? true)))
     );
 }
 
@@ -284,7 +274,13 @@ function agentsSectionHtml(view: SettingsView): string {
                     ? 'New agents start on this model.'
                     : `New agents start on this model. <button class="link-button" data-section-link="providers">Add a provider</button> for more.`,
                 defaultModelHtml(view),
-            ) + rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts)),
+            ) +
+                rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts)) +
+                rowHtml(
+                    'Subagent model',
+                    escapeHtml(Settings.subagentModelHelp(preferences.subagent_model ?? '')),
+                    dropdownHtml('subagent_model', preferences.subagent_model ?? '', Settings.subagentModels),
+                ),
         ) +
         sectionHtml(
             'Permissions',
@@ -316,7 +312,8 @@ function agentsSectionHtml(view: SettingsView): string {
                     'Spending limit',
                     escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
                     dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
-                ),
+                ) +
+                rowHtml('Keep the Mac awake', 'While a task works. A closed lid on battery still sleeps.', toggleHtml('keep_awake', preferences.keep_awake ?? true)),
         ) +
         sectionHtml(
             'Instructions',
@@ -347,7 +344,7 @@ function toolsSectionHtml(view: SettingsView): string {
             'Integrations',
             rowHtml(
                 'GitHub pull requests',
-                'Tell agents about failed checks and comments on their pull requests.',
+                'Tell agents about failed checks and review comments.',
                 toggleHtml('watch_pull_requests', view.preferences.watch_pull_requests ?? true),
             ) +
                 rowHtml(
@@ -469,7 +466,7 @@ function mailSectionHtml(): string {
         ) +
             rowHtml(
                 'SMTP port',
-                'Send your apps’ mail to 127.0.0.1 on this port. Use the project’s name as the username to give it its own inbox.',
+                'Send your app’s mail to 127.0.0.1 on this port. A project name as username gets its own inbox.',
                 `<form class="inline-form" id="smtp-port-form">
                      <input type="text" inputmode="numeric" class="input input-port" id="smtp-port" value="${escapeHtml(state.smtp?.port ?? '')}" spellcheck="false">
                      <button class="button" type="submit">Apply</button>
@@ -477,7 +474,7 @@ function mailSectionHtml(): string {
             ) +
             rowHtml(
                 'Test API',
-                'Your tests read caught mail here: add <span class="mono">/latest?to=…</span> or <span class="mono">/wait?to=…</span>.',
+                'For tests: <span class="mono">/latest?to=…</span> or <span class="mono">/wait?to=…</span>.',
                 settingsState.view?.mail_api
                     ? `<span class="mono settings-path" title="${escapeHtml(settingsState.view.mail_api)}">${escapeHtml(settingsState.view.mail_api)}</span>
                        <button class="button button-ghost" type="button" data-copy="${escapeHtml(settingsState.view.mail_api)}">Copy</button>`
@@ -489,7 +486,7 @@ function mailSectionHtml(): string {
         `<div class="settings-row settings-row-stack">
              <div class="settings-text">
                  <div class="settings-label">Mail settings for your app's <code>.env</code></div>
-                 <div class="settings-help">Pick your stack to copy the lines that send its mail to Vixen.</div>
+                 <div class="settings-help">Copy the mail settings for your stack.</div>
              </div>
              ${stackEnvHtml('mail')}
          </div>`,
@@ -569,7 +566,13 @@ function storageSectionHtml(view: SettingsView): string {
             'Worktrees',
             `<span class="mono">${escapeHtml(view.worktree_root)}</span>`,
             `<button class="button" data-reveal="worktrees">${settingsIcons.folder} Show</button>`,
-        ) + rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`),
+        ) +
+            rowHtml(
+                'Delete leftover folders',
+                'Remove folders no task owns, unless they hold uncommitted work.',
+                toggleHtml('clear_leftover_folders', view.preferences.clear_leftover_folders ?? true),
+            ) +
+            rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`),
     );
     return folders + taskSizesHtml() + cleanUpHtml();
 }
@@ -587,16 +590,16 @@ function taskSizesHtml(): string {
             const reveal = row.reveal
                 ? `<button class="icon-button" type="button" title="Show in Finder" aria-label="Show ${escapeHtml(row.title)} in Finder" ${'id' in row.reveal ? `data-reveal-task="${escapeHtml(row.reveal.id)}"` : `data-reveal-path="${escapeHtml(row.reveal.path)}"`}>${settingsIcons.folder}</button>`
                 : '';
-            return rowHtml(escapeHtml(row.title), escapeHtml(row.detail), `<span class="storage-size">${escapeHtml(sizeText(row.bytes))}</span>${reveal}`, 'storage-row');
+            const remove = row.leftover
+                ? `<button class="icon-button danger" type="button" title="Delete" aria-label="Delete ${escapeHtml(row.title)}" data-delete-leftover="${escapeHtml(row.leftover)}">${settingsIcons.trash}</button>`
+                : '';
+            return rowHtml(escapeHtml(row.title), escapeHtml(row.detail), `<span class="storage-size">${escapeHtml(sizeText(row.bytes))}</span>${reveal}${remove}`, 'storage-row');
         })
         .join('');
     return sectionHtml(
         'Space per task',
-        rowHtml(
-            `All tasks: ${escapeHtml(sizeText(total))}`,
-            'Copied dependency folders, such as <code>node_modules</code>, are APFS clones: they share space with the project until they change, so the disk may lose less than this.',
-            measure,
-        ) + (list || rowHtml('No task takes space', 'Tasks only take space while they have a worktree.', '')),
+        rowHtml(`All tasks: ${escapeHtml(sizeText(total))}`, 'Cloned folders count only what changed.', measure) +
+            (list || rowHtml('No task takes space', 'Tasks only take space while they have a worktree.', '')),
         'storage-sizes',
     );
 }
@@ -605,7 +608,7 @@ function taskSizesHtml(): string {
 function cleanUpHtml(): string {
     const old = Archive.archivedBefore(agentState.archived, Settings.CLEAN_UP_DAYS, Date.now()).length;
     const help = old
-        ? `${old} archived ${old === 1 ? 'task was' : 'tasks were'} put away more than ${Settings.CLEAN_UP_DAYS} days ago. Cleaning up deletes ${old === 1 ? 'its branch' : 'their branches'}, conversations and screenshots.`
+        ? `${old} archived ${old === 1 ? 'task is' : 'tasks are'} older than ${Settings.CLEAN_UP_DAYS} days. Cleaning up deletes ${old === 1 ? 'its branch' : 'their branches'} and conversations.`
         : `No archived task is older than ${Settings.CLEAN_UP_DAYS} days.`;
     return sectionHtml(
         'Clean up',
@@ -627,6 +630,26 @@ async function measureTasks(): Promise<void> {
     } finally {
         settingsState.measuring = false;
         if (settingsState.section === 'storage') renderSettings();
+    }
+}
+
+/** Delete a folder a gone task left behind, after asking: its uncommitted changes go with it. */
+async function deleteLeftover(path: string): Promise<void> {
+    const name = path.split('/').pop() ?? path;
+    const result = await showDialog({
+        title: `Delete “${name}”?`,
+        body: `<p class="dialog-text">No task works in this folder any more, but it holds changes that were never committed. They're deleted with it; its branch and the commits on it stay. This can't be undone.</p>`,
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Delete', value: 'delete', className: 'button-danger' },
+        ],
+    });
+    if (!result) return;
+    try {
+        await call('delete_leftover_folder', { path });
+        toast(`Deleted “${name}”.`, 'success');
+    } finally {
+        void measureTasks();
     }
 }
 
@@ -747,7 +770,7 @@ function providerBodyHtml(provider: Provider, kind: KindInfo): string {
                </form>`,
           )
         : '';
-    const agentsHelp = kind.builtin ? `Agents run in ${kind.name}, signed in as it is.` : 'Agents run on these models in Vixen’s engine. Models need tool calling.';
+    const agentsHelp = kind.builtin ? `Agents run in ${kind.name}, signed in as it is.` : 'Models need tool calling.';
 
     return `
         <div class="provider-body ${settingsState.entering.provider === provider.id ? 'entering' : ''}">
@@ -787,12 +810,12 @@ function modelsHeaderHtml(provider: Provider, kind: KindInfo): string {
     const refreshing = settingsState.refreshing === provider.id;
     const source = kind.builtin
         ? kind.id === 'claude_code'
-            ? 'Claude Code’s model aliases, which always point at the latest models. Add a full model id to pin a version.'
-            : `${escapeHtml(kind.name)}’s common models. Add any other model id it knows.`
+            ? 'Aliases for the latest models. Add a full id to pin a version.'
+            : `Common models. Add any other id.`
         : provider.refreshed_at
           ? `Listed by the provider. Last refreshed: ${escapeHtml(relativeTime(provider.refreshed_at))}.`
           : Settings.needsKey(kind)
-            ? 'Vixen’s built-in list. Refresh to load every model and version your key can use.'
+            ? 'Built-in list. Refresh to load every model your key can use.'
             : 'Refresh to list the models this server has.';
     return `
         <div class="models-head">
@@ -1265,6 +1288,7 @@ function bindSettingsEvents() {
         if (data.revealPath) void call('reveal_folder', { which: 'worktree', path: data.revealPath });
         if (button.hasAttribute('data-measure')) void measureTasks();
         if (button.hasAttribute('data-clean-up')) void cleanUpArchived();
+        if (data.deleteLeftover) void deleteLeftover(data.deleteLeftover);
         if (data.relaySecurity) pickRelaySecurity(data.relaySecurity);
         if (data.action === 'preview-sound') void call('play_sound', { name: loaded().preferences.sound });
     });

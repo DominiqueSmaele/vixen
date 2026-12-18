@@ -383,9 +383,30 @@ function activityText(activity: Activity): string {
     return activity.detail.endsWith('…') ? `${activity.verb} ${activity.detail}` : `${activity.verb} ${activity.detail}…`;
 }
 
-/** When the current step began: kept while the step goes on, `now` once another begins. */
-function stepStart(previous: { key: string; since: number } | undefined, key: string, now: number): { key: string; since: number } {
-    return previous?.key === key ? previous : { key, since: now };
+/**
+ * How long a new step must go on before the status line and the task list show it. Most tool
+ * calls answer in a few milliseconds: shown at once, each would flash by between two
+ * "Thinking…" lines.
+ */
+const STEADY_MS = 500;
+
+/** The step shown for a working agent and since when, with a step that began but hasn't lasted long enough yet. */
+export type ShownActivity = { activity: Activity; since: number; next: { activity: Activity; since: number } | null };
+
+/**
+ * What to show now that the agent does `current`, after showing `previous`. A step that reads
+ * the same goes on counting from the first one's time, and waiting for the user shows at once.
+ */
+function steadyActivity(previous: ShownActivity | undefined, current: Activity, now: number): ShownActivity {
+    if (!previous || current.kind === 'waiting' || previous.activity.kind === 'waiting') {
+        return { activity: current, since: previous?.activity.key === current.key ? previous.since : now, next: null };
+    }
+    if (current.key === previous.activity.key || activityText(current) === activityText(previous.activity)) {
+        return { activity: current, since: previous.since, next: null };
+    }
+    const began = previous.next?.activity.key === current.key ? previous.next.since : now;
+    if (now - began >= STEADY_MS) return { activity: current, since: began, next: null };
+    return { activity: previous.activity, since: previous.since, next: { activity: current, since: began } };
 }
 
 /** What the row of a thought that ended says: how long it took. */
@@ -404,8 +425,8 @@ function attachable<T extends { type: string; size: number }>(files: T[], alread
     const take = small.slice(0, Math.max(0, MAX_IMAGES - already));
     let problem: string | null = null;
     if (images.length < files.length) problem = 'Only PNG, JPEG, GIF and WebP images can be attached.';
-    else if (small.length < images.length) problem = 'Images larger than 5 MB were left out. Crop them, or attach smaller ones.';
-    else if (take.length < small.length) problem = `A message can carry up to ${MAX_IMAGES} images. Send the rest with the next one.`;
+    else if (small.length < images.length) problem = 'Images over 5 MB were left out.';
+    else if (take.length < small.length) problem = `Up to ${MAX_IMAGES} images per message. Send the rest next.`;
     return { take, problem };
 }
 
@@ -465,9 +486,7 @@ function templateMenu(templates: Template[], typed: string, use: (template: Temp
     if (!templates.length) {
         return [
             {
-                label: typed.trim()
-                    ? 'Templates are prompts you reuse. Save what you typed as one, and start later agents from it here.'
-                    : 'Templates are prompts you reuse. Type one in the box, save it here, and start later agents from it.',
+                label: typed.trim() ? 'Save what you typed to reuse it later.' : 'Type a prompt, then save it here to reuse it.',
                 note: true,
             },
             '-',
@@ -889,7 +908,8 @@ export {
     groupEntries,
     activity,
     activityText,
-    stepStart,
+    steadyActivity,
+    STEADY_MS,
     thoughtLabel,
     toolNames,
     toolLabel,

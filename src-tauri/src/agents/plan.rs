@@ -100,6 +100,7 @@ impl VixenTools {
             permission_mode: mode.to_string(),
             read_only: self.read_only,
             model: self.model.clone(),
+            subagent_models: self.subagent_models.clone(),
             looking: self.looking,
         }
     }

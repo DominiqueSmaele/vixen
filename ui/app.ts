@@ -528,7 +528,7 @@ function renderMailDetail() {
             <div class="empty" data-tauri-drag-region>
                 <div class="empty-icon">${icons.mail}</div>
                 <div class="empty-title">${noMail ? 'Waiting for mail' : 'No mail selected'}</div>
-                <div>${noMail ? 'Point your app at Vixen and every mail it sends shows up here.' : 'Choose a mail from the list to read it.'}</div>
+                <div>${noMail ? 'Mail your app sends shows up here.' : 'Choose a mail from the list to read it.'}</div>
                 ${noMail ? stackEnvHtml('mail') : ''}
             </div>`;
         return;
@@ -712,7 +712,7 @@ async function releaseSelectedMail(): Promise<void> {
     if (!relay.host) {
         const setUp = await showDialog({
             title: 'Set up a mail server first',
-            body: 'Vixen needs a mail server to send this mail through. Add one in Settings > Mail.',
+            body: 'Add a mail server in Settings > Mail to send this.',
             actions: [
                 { label: 'Cancel', value: null },
                 { label: 'Open Settings', value: 'open' },
@@ -723,7 +723,7 @@ async function releaseSelectedMail(): Promise<void> {
     }
     const result = await showDialog({
         title: 'Send to a real inbox',
-        body: `Vixen sends this mail as it is through ${escapeHtml(relay.host)}. Separate several addresses with commas.`,
+        body: `Sent as is through ${escapeHtml(relay.host)}. Separate addresses with commas.`,
         input: { value: relay.last_to, placeholder: 'you@example.com', spellcheck: false },
         actions: [
             { label: 'Cancel', value: null },
@@ -906,7 +906,7 @@ async function removeVersion(id: string): Promise<void> {
     if (!service) return;
     const choice = await showDialog({
         title: `Remove ${service.name}?`,
-        body: 'It leaves the Services page; Homebrew keeps it installed. Keep its data to pick up where you left off if you add it again.',
+        body: 'Homebrew keeps it installed. Keep its data to pick up where you left off.',
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Delete Data', value: 'delete', className: 'button-danger' },
@@ -939,7 +939,7 @@ async function openLogs(id: string): Promise<void> {
     const service = serviceById(id);
     if (!service) return;
     const lines = await call<string[]>('service_logs', { id });
-    openLogDrawer({ key: id, title: `${service.name} log`, subtitle: service.data_dir, lines, empty: 'Nothing logged yet. Start the service to see its output.' });
+    openLogDrawer({ key: id, title: `${service.name} log`, subtitle: service.data_dir, lines, empty: 'Nothing logged yet.' });
 }
 
 /** Show lines in the log drawer; `appendLog` adds to it while `key` is what it shows. */
@@ -1229,7 +1229,7 @@ function renderUsage() {
                <div class="usage-text usage-card-title"><span>Spent in the last 7 days</span><span>${escapeHtml(spent.total)}</span></div>
                ${shares('By project', spent.projects)}
                ${shares('By provider', spent.providers)}
-               <div class="usage-note">As each provider reports it. On a Claude plan, Claude Code’s part is what the API would charge; Codex and Gemini report nothing.</div>
+               <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>
            </div>`
         : '';
     need('#usage-card').innerHTML = plan + spending;

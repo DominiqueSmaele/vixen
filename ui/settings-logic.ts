@@ -48,7 +48,7 @@ const appearances = [
 const CLAUDE_CODE = 'claude_code';
 
 const permissionModes = [
-    { value: 'plan', label: 'Plan', help: 'Proposes a plan first; nothing changes until you approve it.' },
+    { value: 'plan', label: 'Plan', help: 'Nothing changes until you approve a plan.' },
     { value: 'auto', label: 'Auto', help: 'Only risky actions ask first.' },
     { value: 'acceptEdits', label: 'Accept edits', help: 'Edits go through; commands ask first.' },
     { value: 'default', label: 'Ask first', help: 'Every edit and command asks first.' },
@@ -60,7 +60,7 @@ const claudeCodeTools = [
     {
         value: 'vixen',
         label: 'Vixen’s',
-        help: 'Claude Code uses Vixen’s tools, like agents on other providers.',
+        help: 'Claude Code uses Vixen’s tools.',
     },
 ];
 
@@ -89,7 +89,16 @@ function templatePreview(text: string): string {
 const agentBudgets = [{ value: '', label: 'No limit' }, ...['1', '5', '20', '50'].map((value) => ({ value, label: `$${value}` }))];
 
 function agentBudgetHelp(value: string): string {
-    return value ? `An agent stops at $${value} and asks before going on.` : 'No limit.';
+    return value ? `Stops at $${value} and asks to go on.` : 'No limit.';
+}
+
+const subagentModels = [
+    { value: '', label: 'Agent decides' },
+    { value: 'same', label: 'Same as the agent' },
+];
+
+function subagentModelHelp(value: string): string {
+    return value === 'same' ? 'Subagents use the agent’s model.' : 'The agent picks a model per subagent.';
 }
 
 function maxAgentsHelp(value: string): string {
@@ -113,8 +122,8 @@ function webSearchHelp(chosen: string, services: SearchService[]): string {
 function browserHelp(status: BrowserStatus): string {
     if (status.downloading !== null) return `Downloading… ${status.downloading}%`;
     if (status.error) return status.error;
-    if (status.version) return `Agents try their app in headless Chrome ${status.version}.`;
-    return 'Agents download headless Chrome (about 100 MB) the first time they need it.';
+    if (status.version) return `Headless Chrome ${status.version}.`;
+    return 'Downloads headless Chrome (about 100 MB) on first use.';
 }
 
 /** The browser row's button: none while it downloads. */
@@ -446,7 +455,7 @@ function relayPort(security: string, current: number | null): number {
 
 /** One sentence on where caught mail can be sent on to. */
 function relayHelp(relay: Relay, passwordSaved: boolean): string {
-    if (!relay.host) return 'Set up a mail server to send a caught mail on to a real inbox. Vixen only sends the mails you pick.';
+    if (!relay.host) return 'Add a mail server to send caught mail on to a real inbox.';
     const how = relay.security === 'none' ? 'without encryption' : `with ${relay.security === 'tls' ? 'TLS' : 'STARTTLS'}`;
     const who = relay.username ? ` as ${relay.username}${passwordSaved ? '' : ', with no password saved'}` : '';
     return `Sends through ${relay.host}:${relay.port} ${how}${who}.`;
@@ -460,8 +469,11 @@ function isView(view: string | undefined): view is string {
     return VIEWS.includes(view ?? '');
 }
 
-/** One row of Settings › Storage: a task, or a folder no task owns, and how to show it. */
-type StorageRow = { key: string; title: string; detail: string; bytes: number; reveal: { id: string } | { path: string } | null };
+/**
+ * One row of Settings › Storage: a task, or a folder no task owns, how to show it, and the
+ * folder Delete removes when it's one left over.
+ */
+type StorageRow = { key: string; title: string; detail: string; bytes: number; reveal: { id: string } | { path: string } | null; leftover: string | null };
 
 /** How old an archived task is before Clean Up deletes it. */
 const CLEAN_UP_DAYS = 30;
@@ -470,10 +482,24 @@ const CLEAN_UP_DAYS = 30;
 function storageRows(sizes: TaskSize[], projects: Project[]): { rows: StorageRow[]; total: number } {
     const rows = sizes.map((size): StorageRow => {
         const project = projects.find((candidate) => candidate.id === size.project_id)?.name;
-        if (!size.id) return { key: size.path, title: size.title, detail: 'Left in the worktrees by a task that is gone', bytes: size.bytes, reveal: { path: size.path } };
+        if (!size.id && size.kept_by)
+            return { key: size.path, title: size.title, detail: `A task in ${size.kept_by}`, bytes: size.bytes, reveal: { path: size.path }, leftover: null };
+        if (!size.id) {
+            // Vixen removes leftovers by itself when nothing in them would be lost: these hold changes.
+            const detail = 'Left by a deleted task, with uncommitted changes';
+            return { key: size.path, title: size.title, detail, bytes: size.bytes, reveal: { path: size.path }, leftover: size.path };
+        }
         // An archived task has no worktree: what's left is the screenshots in its conversation.
-        if (size.archived) return { key: size.id, title: size.title, detail: [project, 'Archived: screenshots only'].filter(Boolean).join(' · '), bytes: size.bytes, reveal: null };
-        return { key: size.id, title: size.title, detail: project ?? '', bytes: size.bytes, reveal: { id: size.id } };
+        if (size.archived)
+            return {
+                key: size.id,
+                title: size.title,
+                detail: [project, 'Archived: screenshots only'].filter(Boolean).join(' · '),
+                bytes: size.bytes,
+                reveal: null,
+                leftover: null,
+            };
+        return { key: size.id, title: size.title, detail: project ?? '', bytes: size.bytes, reveal: { id: size.id }, leftover: null };
     });
     return { rows, total: sizes.reduce((sum, size) => sum + size.bytes, 0) };
 }
@@ -527,6 +553,8 @@ export {
     claudeCodeToolsHelp,
     maxAgents,
     maxAgentsHelp,
+    subagentModels,
+    subagentModelHelp,
     agentBudgets,
     agentBudgetHelp,
     templatePreview,

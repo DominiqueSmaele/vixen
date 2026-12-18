@@ -71,7 +71,16 @@ export function project(fields: Partial<Project> = {}): Project {
         name: 'project',
         path: '/code/project',
         base_branch: 'main',
-        settings: { copy_files: [], copy_folders: [], setup_script: '', teardown_script: '', own_database: false, dev_command: '', rules: { allow: [], deny: [] } },
+        settings: {
+            copy_files: [],
+            copy_folders: [],
+            setup_script: '',
+            teardown_script: '',
+            own_database: false,
+            dev_command: '',
+            clone_build_output: true,
+            rules: { allow: [], deny: [] },
+        },
         ...fields,
     };
 }
