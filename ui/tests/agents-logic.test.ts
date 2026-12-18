@@ -735,6 +735,17 @@ test('scrolling up stops following new text, and scrolling back to the bottom fo
     expect(logic.followsAfterScroll(true, 800, 900, 200), 'Vixen scrolling down keeps following').toBe(true);
 });
 
+test('the Commit row says what a task that merges on its own waits for', () => {
+    const wish = { on: true, review: false, rounds: 0, reviewer: null };
+    expect(logic.mergeWhenReadyLabel(agent())).toBeNull();
+    expect(logic.mergeWhenReadyLabel(agent({ merge_when_ready: wish }))).toBe('Merges when ready');
+    expect(logic.mergeWhenReadyLabel(agent({ merge_when_ready: { ...wish, review: true } }))).toBe('Merges after review');
+    expect(logic.mergeWhenReadyLabel(agent({ merge_when_ready: { ...wish, review: true, reviewer: 'r1' } }))).toBe('Being reviewed');
+    expect(logic.mergeWhenReadyLabel(agent({ merge_when_ready: wish, pull_request: 'https://github.com/acme/app/pull/7' }))).toBe('Merges when green');
+    expect(logic.mergesWhenReady(agent({ merge_when_ready: { ...wish, review: true } }), true)).toBe(true);
+    expect(logic.mergesWhenReady(agent({ merge_when_ready: { ...wish, review: true } }), false)).toBe(false);
+});
+
 test('discarding a lead takes its workers and theirs along, and nothing else', () => {
     const agents = [agent({ id: 'lead' }), agent({ id: 'worker', parent_id: 'lead' }), agent({ id: 'reviewer', parent_id: 'worker' }), agent({ id: 'other' })];
     expect(logic.goingWith(agents, 'lead')).toEqual(['lead', 'worker', 'reviewer']);

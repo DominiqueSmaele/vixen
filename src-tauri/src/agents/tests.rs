@@ -135,6 +135,17 @@ while IFS= read -r line; do
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"'"$planning"'","input":{"plan":"1. Add shout()."}}]},"parent_tool_use_id":null}'
       echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"'"$planning"'","input":{"plan":"1. Add shout()."}}}'
       ;;
+    *"Review the changes on this branch"*)
+      # A reviewer approves once the author made approve.txt, after a first review.
+      if [ -f approve.txt ]; then verdict="Looks right.\\n\\nVerdict: ready to merge"; else verdict="made.txt needs a second line.\\n\\nVerdict: needs changes"; fi
+      printf '%s\n' '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"'"$verdict"'"}]},"parent_tool_use_id":null}'
+      echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
+      ;;
+    *"A reviewer looked at your changes"*)
+      echo approved > approve.txt
+      echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Fixed what the review asked."}]},"parent_tool_use_id":null}'
+      echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
+      ;;
     *usage-report*)
       echo '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.4,"resetsAt":1797339600,"status":"allowed"}}},"session_id":"sess-1"}'
       echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
@@ -1867,6 +1878,84 @@ async fn stopping_a_running_check_ends_the_turn_and_a_message_takes_its_place() 
 }
 
 #[tokio::test]
+async fn a_task_that_merges_when_ready_is_merged_once_its_check_passes() {
+    let fixture = Fixture::new("merge-when-ready");
+    with_check(&fixture, "test -f made.txt", 3);
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fixture.manager.agent(&id).is_ok(), "nothing changed yet, so nothing is merged");
+
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).is_err()).await;
+    assert_eq!(std::fs::read_to_string(fixture.test.repo.join("made.txt")).unwrap(), "made\n", "merged into main");
+    assert!(fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body.starts_with("Merged on its own.")));
+}
+
+#[tokio::test]
+async fn a_task_that_merges_after_a_review_sends_the_review_back_until_a_reviewer_approves() {
+    let fixture = Fixture::new("merge-after-review");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, true).unwrap();
+
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).is_err()).await;
+    assert!(fixture.test.repo.join("approve.txt").is_file(), "merged with the fix the first review asked for");
+    let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert_eq!(sent.matches("Review the changes on this branch").count(), 2, "a second review after the fix: {sent}");
+    assert_eq!(sent.matches("A reviewer looked at your changes").count(), 1);
+    assert!(fixture.manager.views().is_empty(), "its reviewers went with it");
+}
+
+#[tokio::test]
+async fn a_task_with_a_remote_gets_a_pull_request_that_is_merged_once_its_checks_pass() {
+    let fixture = Fixture::new("merge-pull-request");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let root = merging_gh(&fixture);
+    let pr = |rollup: Value| json!({"state": "OPEN", "headRefOid": "abc", "reviews": [], "comments": [], "reviewDecision": "", "statusCheckRollup": rollup});
+    std::fs::write(root.join("pr.json"), pr(json!([{"name": "tests", "status": "IN_PROGRESS", "conclusion": ""}])).to_string()).unwrap();
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+    let agent = fixture.manager.agent(&id).unwrap();
+    assert!(agent.pull_request.is_some(), "a pull request was opened");
+    assert!(git::run(&remote, &["rev-parse", "--verify", &agent.branch]).is_ok(), "the branch was pushed");
+
+    fixture.manager.check_pull_requests().await;
+    assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"), "not while a check runs");
+
+    std::fs::write(root.join("pr.json"), pr(json!([{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}])).to_string()).unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert!(std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge https://github.com/acme/app/pull/7 --merge"), "merged once green");
+    fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.archived.is_some())).await;
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Merged the pull request on its own"));
+}
+
+#[tokio::test]
+async fn merging_a_pull_request_when_ready_needs_pull_requests_watched() {
+    let fixture = Fixture::new("merge-unwatched");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until(|| !fixture.manager.agent(&id).unwrap().merge_when_ready.on).await;
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Turn on watching pull requests in Settings."));
+    assert!(fixture.manager.agent(&id).unwrap().pull_request.is_none(), "nothing pushed");
+}
+
+#[tokio::test]
 async fn gives_each_agent_its_own_app_database_and_setup() {
     let fixture = Fixture::new("environment");
     std::fs::write(fixture.test.repo.join(".env"), "APP_KEY=x\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=shop\nMAIL_HOST=127.0.0.1\nMAIL_PORT=2525\n").unwrap();
@@ -2640,6 +2729,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 pull_request_watch: pull_request::Watch::default(),
                 closes: None,
                 check: check::CheckState::default(),
+                merge_when_ready: auto_merge::MergeWhenReady::default(),
                 parent_id: None,
                 forked_from: None,
                 session_fork: None,
@@ -4562,6 +4652,20 @@ fn watching_gh(fixture: &Fixture) -> PathBuf {
     std::fs::create_dir_all(&bin).unwrap();
     let script =
         format!("#!/bin/sh\necho \"$1 $2\" >> '{root}/gh.log'\ncase \"$1\" in\n  pr) cat '{root}/pr.json' ;;\n  api) cat '{root}/inline.json' ;;\nesac\n", root = root.display());
+    std::fs::write(bin.join("gh"), script).unwrap();
+    std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    root
+}
+
+/// A `gh` that opens pull request #7, describes it as `pr.json` says and merges it, logging what it was asked.
+fn merging_gh(fixture: &Fixture) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let (bin, root) = (fixture.test.root.join("bin"), fixture.test.root.clone());
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{root}/gh.log'\ncase \"$1 $2\" in\n  'pr create') echo 'https://github.com/acme/app/pull/7' ;;\n  'pr view') cat '{root}/pr.json' ;;\n  'pr merge') ;;\n  api*) cat '{root}/inline.json' ;;\nesac\n",
+        root = root.display()
+    );
     std::fs::write(bin.join("gh"), script).unwrap();
     std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
     root

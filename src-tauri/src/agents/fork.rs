@@ -177,6 +177,7 @@ impl AgentManager {
             // The issue is the source's to close.
             closes: None,
             check: super::check::CheckState::default(),
+            merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             created_at: now,
             updated_at: now,
         };

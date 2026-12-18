@@ -131,10 +131,14 @@ impl AgentManager {
         let tries =
             self.with_agent(id, |saved| saved.agent.project_id.clone()).ok().and_then(|project| self.project(&project).ok()).map_or(3, |project| project.settings.check_tries);
         match outcome {
-            Outcome::Unchanged => self.finish_turn(id, None, "Finished. Ready for review."),
+            Outcome::Unchanged => {
+                self.finish_turn(id, None, "Finished. Ready for review.");
+                self.ready(id);
+            }
             Outcome::Passed => {
                 let _ = self.change(id, true, |saved| saved.agent.check.failures = 0);
                 self.finish_turn(id, None, "Finished. The check passes.");
+                self.ready(id);
             }
             Outcome::Stopped { superseded: true } => {}
             Outcome::Stopped { superseded: false } => self.finish_turn(id, Some(("The check was stopped.".into(), false)), "The check was stopped."),

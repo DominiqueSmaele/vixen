@@ -1545,6 +1545,28 @@ test('⌘K finds a task as you type and opens it with Enter', async () => {
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Explain how checkout works')`, 'the task to open');
 });
 
+test('the Commit menu switches merging when ready on, after a review, and the row says what it waits for', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Merge When Ready, After a Review');
+    await page.waitFor(`window.vixenFake.callsOf('set_merge_when_ready').length === 1`, 'merging when ready to be switched on');
+    const [asked] = await page.calls('set_merge_when_ready');
+    expect(asked).toMatchObject({ id: 'ready', on: true, review: true });
+
+    const ready = await page.eval<Record<string, unknown>>(`window.__TAURI__.core.invoke('list_agents').then((agents) => agents.find((agent) => agent.id === 'ready'))`);
+    await page.emit('agent-changed', { ...ready, merge_when_ready: { on: true, review: true, rounds: 0, reviewer: null } });
+    await page.waitFor(`document.querySelector('[data-panel-menu="finish"]')?.innerText.includes('Merges after review')`, 'the row to say it waits for a review');
+    await page.click('[data-panel-menu="finish"]');
+    await page.waitFor(
+        `[...document.querySelectorAll('.context-item')].some((item) => item.innerText.includes('After a Review') && item.getAttribute('aria-checked') === 'true')`,
+        'the menu to tick it',
+    );
+    await page.clickText('.context-item', 'Merge When Ready, After a Review');
+    await page.waitFor(`window.vixenFake.callsOf('set_merge_when_ready').length === 2`, 'a second pick to switch it off');
+    expect((await page.calls('set_merge_when_ready'))[1]).toMatchObject({ on: false, review: true });
+});
+
 test('an archived task waits under Archived, a search finds it by what was said, and Restore brings it back', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');

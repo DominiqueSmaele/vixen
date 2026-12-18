@@ -5,6 +5,7 @@
 
 mod archive;
 mod attachments;
+pub mod auto_merge;
 pub mod awake;
 pub mod check;
 mod checkpoint;
@@ -295,6 +296,9 @@ pub struct Agent {
     /// How it fares with its project's check.
     #[serde(default)]
     pub check: check::CheckState,
+    /// Merged on its own once ready.
+    #[serde(default)]
+    pub merge_when_ready: auto_merge::MergeWhenReady,
     pub created_at: Stamp,
     pub updated_at: Stamp,
 }
@@ -1004,6 +1008,7 @@ impl AgentManager {
             pull_request_watch: pull_request::Watch::default(),
             closes: None,
             check: check::CheckState::default(),
+            merge_when_ready: auto_merge::MergeWhenReady::default(),
             created_at: now,
             updated_at: now,
         };
@@ -2454,6 +2459,9 @@ impl AgentManager {
             self.report_after_turn(id);
             self.refresh_standing(id);
             self.start_queued();
+            if matches!(event, Event::TurnEnded { is_error: false, .. }) && self.with_agent(id, |saved| saved.agent.status == AgentStatus::Idle).unwrap_or(false) {
+                self.ready(id);
+            }
         }
     }
 

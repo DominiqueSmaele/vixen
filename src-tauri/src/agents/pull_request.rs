@@ -106,6 +106,31 @@ pub fn gh(launch: &Launch) -> Result<PathBuf, String> {
         .ok_or_else(|| "Pull requests need GitHub's gh tool. Install it with `brew install gh`, then sign in with `gh auth login`.".to_string())
 }
 
+/// Merge the pull request at `url` on GitHub: as a merge commit, or squashed or rebased where the
+/// repository only allows those. Its branch stays: deleting it would touch the worktree's checkout.
+pub fn merge(launch: &Launch, url: &str) -> Result<(), String> {
+    let gh = gh(launch)?;
+    let mut refused = String::new();
+    for method in ["--merge", "--squash", "--rebase"] {
+        let output = std::process::Command::new(&gh)
+            .args(["pr", "merge", url, method])
+            .env_clear()
+            .envs(launch.env.clone())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Couldn't run gh: {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        refused = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        // Only a method the repository doesn't allow is worth another try.
+        if !refused.to_lowercase().contains("not allowed") {
+            break;
+        }
+    }
+    Err(refused)
+}
+
 /// Ask `gh` about the pull request at `url`, as JSON.
 fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
     let gh = gh(launch)?;
@@ -116,7 +141,7 @@ fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
         }
         serde_json::from_slice(&output.stdout).map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))
     };
-    let view = run(&["pr", "view", url, "--json", "state,headRefOid,statusCheckRollup,reviews,comments"])?;
+    let view = run(&["pr", "view", url, "--json", "state,headRefOid,statusCheckRollup,reviews,comments,reviewDecision"])?;
     // https://github.com/OWNER/REPO/pull/N → repos/OWNER/REPO/pulls/N/comments
     let parts: Vec<&str> = url.trim_end_matches('/').rsplit('/').take(4).collect();
     let inline = match parts.as_slice() {
@@ -153,6 +178,9 @@ impl AgentManager {
             };
             if changed {
                 self.emit_agent(&id);
+            }
+            if self.merge_if_green(&id, &url, &view).await {
+                continue;
             }
             let Some(message) = message else { continue };
             if let Err(error) = self.send(&id, &message) {

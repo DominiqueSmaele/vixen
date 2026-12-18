@@ -943,6 +943,21 @@ export function copyableText(entry: Entry | undefined): string | null {
     return entry.text.trim() ? entry.text : null;
 }
 
+/** Whether the task merges on its own once ready, the given way: after a review or without one. */
+export function mergesWhenReady(agent: Pick<AgentView, 'merge_when_ready'>, review: boolean): boolean {
+    const wish = agent.merge_when_ready;
+    return !!wish?.on && wish.review === review;
+}
+
+/** What the Commit row says while the task merges on its own: what it waits for. Null when it doesn't. */
+export function mergeWhenReadyLabel(agent: Pick<AgentView, 'merge_when_ready' | 'pull_request'>): string | null {
+    const wish = agent.merge_when_ready;
+    if (!wish?.on) return null;
+    if (wish.reviewer) return 'Being reviewed';
+    if (agent.pull_request) return 'Merges when green';
+    return wish.review ? 'Merges after review' : 'Merges when ready';
+}
+
 /** A message the project's check sent the agent starts with this. */
 export const CHECK_PREFIX = '[Check] ';
 

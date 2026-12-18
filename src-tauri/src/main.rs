@@ -566,6 +566,12 @@ fn create_agent(
     manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, images })
 }
 
+/// Merge the task on its own once it's ready, with or without a reviewer's approval first.
+#[tauri::command]
+fn set_merge_when_ready(manager: State<Arc<AgentManager>>, id: String, on: bool, review: bool) -> Result<(), String> {
+    manager.set_merge_when_ready(&id, on, review)
+}
+
 #[tauri::command]
 fn start_agent_now(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.start_now(&id)
@@ -1686,6 +1692,7 @@ fn main() {
             list_templates,
             save_template,
             delete_template,
+            set_merge_when_ready,
             list_schedules,
             save_schedule,
             delete_schedule,

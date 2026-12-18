@@ -176,6 +176,7 @@ impl AgentManager {
             pull_request_watch: super::pull_request::Watch::default(),
             closes: None,
             check: super::check::CheckState::default(),
+            merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             created_at: now,
             updated_at: now,
         };
@@ -323,7 +324,7 @@ impl AgentManager {
                 "\n\nYou are a code reviewer, working in the worktree of the agent “{}”. Review its changes: everything that differs from commit {} (see `git diff {}` and `git status` for new files). \
                  You can't edit files, and must not change anything another way either (no git commits, no formatting runs): the author works here too. You may run tests and read code. \
                  Report problems ranked by how much they matter, each with file and line, why it's a problem and a concrete fix. Look for bugs, missed cases, security holes, missing tests and code that doesn't fit the project's style. \
-                 Skip nitpicks unless asked. End by saying plainly whether it's ready to merge.",
+                 Skip nitpicks unless asked. End with a last line of its own: `Verdict: ready to merge` or `Verdict: needs changes`.",
                 parent.as_ref().map(|author| author.title.as_str()).unwrap_or("?"),
                 agent.base_commit,
                 agent.base_commit,

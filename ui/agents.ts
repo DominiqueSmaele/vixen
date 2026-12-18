@@ -675,6 +675,8 @@ function finishRowHtml(agent: AgentView, finish: boolean): string {
         return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.trash}<span>${agent.role === 'reviewer' ? 'Review' : 'Commit'}</span><span class="panel-value"><span class="spinner"></span> Discarding…</span></button>`;
     }
     if (agent.role === 'reviewer') return menuRowHtml('finish', agentIcons.send, 'Review', false, finish ? '<span class="panel-value">Ready</span>' : '');
+    const auto = Agents.mergeWhenReadyLabel(agent);
+    if (auto) return menuRowHtml('finish', agentIcons.merge, 'Commit', false, `<span class="panel-value merge-when-ready">${escapeHtml(auto)}</span>`);
     return menuRowHtml('finish', agentIcons.merge, 'Commit', false, finish ? '' : '<span class="panel-value">After it finishes</span>');
 }
 
@@ -718,12 +720,25 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                 { label: 'Commit, Merge and Push', disabled: !finish, run: run('merge') },
                 { label: 'Review Changes', disabled: !finish, run: run('review') },
                 ContextMenu.SEPARATOR,
+                { label: 'Merge When Ready', checked: Agents.mergesWhenReady(agent, false), run: () => setMergeWhenReady(agent, false) },
+                { label: 'Merge When Ready, After a Review', checked: Agents.mergesWhenReady(agent, true), run: () => setMergeWhenReady(agent, true) },
+                ContextMenu.SEPARATOR,
                 archive,
                 discard('Discard'),
             ];
         default:
             return [];
     }
+}
+
+/** Switch merging when ready on with or without a review, or off when that's what it does already. */
+function setMergeWhenReady(agent: AgentView, review: boolean): void {
+    const on = !Agents.mergesWhenReady(agent, review);
+    call('set_merge_when_ready', { id: agent.id, on, review })
+        .then(() => {
+            if (on) toast(review ? 'Merges once a reviewer approves and the checks pass.' : 'Merges once its checks pass.');
+        })
+        .catch(() => {});
 }
 
 /** Show on a menu row that its action is under way; the panel's next render clears it. */
@@ -3072,7 +3087,10 @@ async function listenToAgents(): Promise<void> {
         renderTaskList();
 
         // What any agent changed can make or end an overlap with the one shown.
-        const standingMoved = String(previous?.changed_files) !== String(payload.changed_files) || previous?.behind !== payload.behind;
+        const standingMoved =
+            String(previous?.changed_files) !== String(payload.changed_files) ||
+            previous?.behind !== payload.behind ||
+            Agents.mergeWhenReadyLabel(previous ?? payload) !== Agents.mergeWhenReadyLabel(payload);
         if (payload.id !== agentState.selectedAgentId) {
             if (standingMoved) renderSidePanel();
             return;

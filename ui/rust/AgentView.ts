@@ -5,6 +5,7 @@ import type { Archived } from "./Archived.ts";
 import type { CheckState } from "./CheckState.ts";
 import type { Checkpoint } from "./Checkpoint.ts";
 import type { ForkedFrom } from "./ForkedFrom.ts";
+import type { MergeWhenReady } from "./MergeWhenReady.ts";
 import type { ModelChoice } from "./ModelChoice.ts";
 import type { Role } from "./Role.ts";
 import type { Runtime } from "./Runtime.ts";
@@ -133,4 +134,8 @@ closes: string | null,
 /**
  * How it fares with its project's check.
  */
-check: CheckState, created_at: Stamp, updated_at: Stamp, };
+check: CheckState, 
+/**
+ * Merged on its own once ready.
+ */
+merge_when_ready: MergeWhenReady, created_at: Stamp, updated_at: Stamp, };

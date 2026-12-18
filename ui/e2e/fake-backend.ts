@@ -470,6 +470,7 @@ const quiet = new Set([
     'install_update',
     'reveal_folder',
     'open_agent_in',
+    'set_merge_when_ready',
 ]);
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
