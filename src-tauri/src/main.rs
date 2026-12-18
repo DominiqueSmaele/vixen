@@ -19,6 +19,7 @@ mod settings;
 mod setup;
 mod smtp;
 mod updates;
+mod webhooks;
 
 use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
 use config::{Config, Preferences};
@@ -188,6 +189,142 @@ async fn set_smtp_port(app: AppHandle, state: State<'_, AppState>, port: u16) ->
     Ok(app.state::<MailServer>().status.lock().unwrap().clone())
 }
 
+// ---- Webhooks ---------------------------------------------------------------
+
+/// Bridges the webhook catcher to the settings, the Keychain, the agents and the window.
+struct TauriWebhooks {
+    app: AppHandle,
+}
+
+impl webhooks::Host for TauriWebhooks {
+    // try_state throughout: the catcher may ask while Vixen is still starting or already closing.
+    fn settings(&self) -> webhooks::TunnelSettings {
+        self.app.try_state::<AppState>().map(|state| state.config.lock().unwrap().webhooks.clone()).unwrap_or_default()
+    }
+
+    fn key(&self, provider: webhooks::Provider) -> Option<String> {
+        let account = provider.key_account()?;
+        self.app.try_state::<AppState>()?.key_of(account)
+    }
+
+    fn find_program(&self, name: &str) -> Option<PathBuf> {
+        let home = self.app.path().home_dir().unwrap_or_default();
+        // Where Homebrew, Composer and Herd (which comes with Expose) put programs, for a login
+        // shell whose PATH lacks them.
+        let fallbacks = [
+            PathBuf::from("/opt/homebrew/bin").join(name),
+            PathBuf::from("/usr/local/bin").join(name),
+            home.join(".composer/vendor/bin").join(name),
+            home.join(".config/composer/vendor/bin").join(name),
+            home.join("Library/Application Support/Herd/bin").join(name),
+        ];
+        self.app.try_state::<Arc<AgentManager>>().and_then(|agents| agents.cli_path(name)).or_else(|| fallbacks.into_iter().find(|path| webhooks::tunnel::runnable(path)))
+    }
+
+    fn program_env(&self) -> Vec<(String, String)> {
+        self.app.try_state::<Arc<AgentManager>>().map_or_else(|| std::env::vars().collect(), |agents| agents.login_env())
+    }
+
+    fn targets(&self) -> Vec<webhooks::Target> {
+        self.app.try_state::<Arc<AgentManager>>().map(|agents| agents.webhook_targets()).unwrap_or_default()
+    }
+
+    fn changed(&self, status: &webhooks::WebhookStatus) {
+        let _ = self.app.emit("webhooks-changed", status);
+    }
+
+    fn received(&self, webhook: &webhooks::WebhookSummary) {
+        let _ = self.app.emit("webhook-received", webhook);
+    }
+}
+
+#[tauri::command]
+fn webhook_status(webhooks: State<Arc<webhooks::Webhooks>>) -> webhooks::WebhookStatus {
+    webhooks.status()
+}
+
+/// Switch the tunnel on or off. On waits until it has a public address.
+#[tauri::command]
+async fn switch_webhooks(webhooks: State<'_, Arc<webhooks::Webhooks>>, on: bool) -> Result<webhooks::WebhookStatus, String> {
+    if on {
+        webhooks.switch_on().await
+    } else {
+        webhooks.switch_off();
+        Ok(webhooks.status())
+    }
+}
+
+/// Save Settings > Webhooks. An ngrok key of None keeps the saved one; "" removes it. Expose
+/// has no key here: it uses the token `expose token` saved.
+#[tauri::command]
+fn save_webhook_settings(
+    state: State<AppState>,
+    webhooks: State<Arc<webhooks::Webhooks>>,
+    settings: webhooks::TunnelSettings,
+    ngrok_key: Option<String>,
+) -> Result<webhooks::WebhookStatus, String> {
+    if let (Some(account), Some(key)) = (webhooks::Provider::Ngrok.key_account(), ngrok_key) {
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            secrets::delete(account);
+        } else {
+            secrets::set(account, &key).map_err(|error| format!("Couldn't save the ngrok key: {error}"))?;
+        }
+        state.keys.lock().unwrap().insert(account.to_string(), (!key.is_empty()).then_some(key));
+    }
+    {
+        let mut config = state.config.lock().unwrap();
+        config.webhooks = settings;
+        config.save();
+    }
+    Ok(webhooks.status())
+}
+
+/// Install a tunnel's program with Homebrew.
+#[tauri::command]
+async fn install_tunnel(webhooks: State<'_, Arc<webhooks::Webhooks>>, provider: webhooks::Provider) -> Result<webhooks::WebhookStatus, String> {
+    let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.exists())
+        .ok_or("Homebrew was not found. Install it from https://brew.sh first.")?;
+    webhooks.install(&brew, provider).await
+}
+
+/// Give an app a new webhook address, so the old one stops working.
+#[tauri::command]
+fn renew_webhook_address(webhooks: State<Arc<webhooks::Webhooks>>, target: String) -> webhooks::WebhookStatus {
+    webhooks.renew(&target);
+    webhooks.status()
+}
+
+#[tauri::command]
+fn list_webhooks(webhooks: State<Arc<webhooks::Webhooks>>) -> Vec<webhooks::WebhookSummary> {
+    webhooks.store.list()
+}
+
+#[tauri::command]
+fn get_webhook(webhooks: State<Arc<webhooks::Webhooks>>, id: String) -> Result<webhooks::WebhookDetail, String> {
+    webhooks.store.detail(&id)
+}
+
+#[tauri::command]
+fn delete_webhook(webhooks: State<Arc<webhooks::Webhooks>>, id: String) {
+    webhooks.store.delete(&id);
+}
+
+/// Delete the webhooks of one project, or all with None.
+#[tauri::command]
+fn clear_webhooks(webhooks: State<Arc<webhooks::Webhooks>>, project: Option<String>) -> usize {
+    webhooks.store.delete_where(|webhook| project.as_ref().is_none_or(|project| &webhook.project == project))
+}
+
+/// Send a caught webhook to its app again; it arrives as a new one.
+#[tauri::command]
+async fn replay_webhook(webhooks: State<'_, Arc<webhooks::Webhooks>>, id: String) -> Result<webhooks::WebhookSummary, String> {
+    webhooks.replay(&id).await
+}
+
 // ---- Services ---------------------------------------------------------------
 
 #[tauri::command]
@@ -328,6 +465,10 @@ impl agents::Host for TauriHost {
             let id = manager.id_on_port(database.port).ok_or("No Vixen service listens on that port.")?;
             manager.drop_database(&id, &database.name).await
         })
+    }
+
+    fn webhook_url(&self, agent_id: &str) -> Option<String> {
+        self.app.try_state::<Arc<webhooks::Webhooks>>()?.url_for(&format!("agent:{agent_id}"))
     }
 }
 
@@ -1167,9 +1308,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Vixen", true, None::<&str>)?;
     let agents = MenuItem::with_id(app, "agents", "Agents", true, None::<&str>)?;
     let mail = MenuItem::with_id(app, "mail", "Mail", true, None::<&str>)?;
+    let webhooks = MenuItem::with_id(app, "webhooks", "Webhooks", true, None::<&str>)?;
     let services = MenuItem::with_id(app, "services", "Services", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Vixen", true, Some("CmdOrCtrl+Q"))?;
-    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &services, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &webhooks, &services, &PredefinedMenuItem::separator(app)?, &quit])?;
 
     TrayIconBuilder::with_id("main")
         .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
@@ -1178,7 +1320,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "quit" => app.exit(0),
-            "agents" | "mail" | "services" => {
+            "agents" | "mail" | "webhooks" | "services" => {
                 show_main_window(app);
                 let _ = app.emit("navigate", event.id.as_ref());
             }
@@ -1293,6 +1435,9 @@ fn main() {
                     reports::error("Vixen's hub couldn't start", &error.to_string());
                 }
             });
+            let caught = webhooks::Webhooks::new(&data_dir.join("webhooks"), Arc::new(TauriWebhooks { app: app.handle().clone() }), webhooks::DEFAULT_PORT);
+            hub.set_webhooks(caught.clone());
+            app.manage(caught);
             app.manage(hub);
             app.manage(agents);
 
@@ -1340,6 +1485,16 @@ fn main() {
             save_attachment,
             mail_server_status,
             set_smtp_port,
+            webhook_status,
+            switch_webhooks,
+            save_webhook_settings,
+            install_tunnel,
+            renew_webhook_address,
+            list_webhooks,
+            get_webhook,
+            delete_webhook,
+            clear_webhooks,
+            replay_webhook,
             list_services,
             start_service,
             stop_service,
@@ -1436,6 +1591,7 @@ fn main() {
         RunEvent::Exit => {
             app.state::<Arc<AgentManager>>().stop_all();
             app.state::<Arc<browser::Browser>>().stop_now();
+            app.state::<Arc<webhooks::Webhooks>>().switch_off();
             app.state::<Arc<ServiceManager>>().stop_all_blocking();
         }
         _ => {}

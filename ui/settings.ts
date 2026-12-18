@@ -22,6 +22,7 @@ import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
 import { checkResult } from './updates-logic.ts';
 import { restartToUpdate, updateState } from './updates.ts';
+import { webhooksSectionHtml } from './webhooks.ts';
 
 type SettingsState = {
     view: SettingsView | null;
@@ -89,6 +90,8 @@ const settingsIcons = {
             '<svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9Z"/><path d="M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8Z"/></svg>',
         notifications: '<svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15Z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>',
         mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>',
+        webhooks:
+            '<svg viewBox="0 0 24 24"><path d="M9 17a3 3 0 1 1-4.5-2.6L8 8.5"/><path d="M15 17h-6"/><path d="M12 4.5a3 3 0 1 1 3.4 4.8L19 15.5"/><circle cx="18" cy="17" r="3"/></svg>',
         storage:
             '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
     },
@@ -788,6 +791,8 @@ function sectionContentHtml(view: SettingsView): string {
             return notificationsSectionHtml(view);
         case 'mail':
             return mailSectionHtml();
+        case 'webhooks':
+            return webhooksSectionHtml(view.mail_api);
         case 'storage':
             return storageSectionHtml(view);
         default:

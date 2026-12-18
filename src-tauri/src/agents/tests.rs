@@ -147,9 +147,14 @@ struct RecordingHost {
     databases: Arc<Mutex<Vec<String>>>,
     /// The port of the test's own mail catcher; 2525 when it has none.
     smtp: std::sync::OnceLock<u16>,
+    /// The webhook address agents get; None while the tunnel is off.
+    webhook: Mutex<Option<String>>,
 }
 
 impl Host for RecordingHost {
+    fn webhook_url(&self, _agent_id: &str) -> Option<String> {
+        self.webhook.lock().unwrap().clone()
+    }
     fn emit(&self, event: &str, payload: Value) {
         self.events.lock().unwrap().push((event.to_string(), payload));
     }
@@ -4555,4 +4560,49 @@ fn an_agent_saved_before_forks_loads_with_no_fork_and_its_checkpoints() {
     let saved: Saved = serde_json::from_str(saved).unwrap();
     assert_eq!((saved.agent.forked_from, saved.agent.session_fork, saved.agent.last_message), (None, None, None));
     assert_eq!(saved.agent.checkpoints, vec![Checkpoint { entry: 0, commit: "c0".into(), after: None }]);
+}
+
+#[tokio::test]
+async fn an_agent_never_inherits_the_projects_own_webhook_address() {
+    let fixture = Fixture::new("webhook-env");
+    let project_url = "https://old.trycloudflare.com/0123456789abcdef0123456789abcdef";
+    std::fs::write(fixture.test.repo.join(".env"), format!("APP_ENV=local\n{}={project_url}\n", crate::webhooks::ENV_KEY)).unwrap();
+
+    let off = fixture.manager.create(&fixture.project.id, "While the tunnel is off").unwrap();
+    let off = fixture.wait_for(&off.agent.id, AgentStatus::Idle).await;
+    let env = std::fs::read_to_string(off.agent.worktree.join(".env")).unwrap();
+    assert!(env.contains(&format!("{}=\n", crate::webhooks::ENV_KEY)) && !env.contains(project_url), "emptied, not the user's checkout's: {env}");
+
+    let agent_url = "https://new.trycloudflare.com/fedcba9876543210fedcba9876543210";
+    *fixture.host.webhook.lock().unwrap() = Some(agent_url.into());
+    let on = fixture.manager.create(&fixture.project.id, "While the tunnel is on").unwrap();
+    let on = fixture.wait_for(&on.agent.id, AgentStatus::Idle).await;
+    let env = std::fs::read_to_string(on.agent.worktree.join(".env")).unwrap();
+    assert!(env.contains(&format!("{}={agent_url}", crate::webhooks::ENV_KEY)), "{env}");
+    assert!(
+        on.agent.env.changed.iter().all(|(key, _)| key != crate::webhooks::ENV_KEY),
+        "an address that changes with each tunnel isn't recorded as set once: {:?}",
+        on.agent.env.changed
+    );
+}
+
+#[test]
+fn an_agent_with_an_app_hears_about_webhooks_even_while_the_tunnel_is_off() {
+    let off = AgentEnv { port: Some(8101), ..AgentEnv::default() };
+    let prompt = environment_prompt(&off);
+    assert!(prompt.contains("Webhooks") && prompt.contains(crate::webhooks::ENV_KEY) && prompt.contains("webhook_wait"), "{prompt}");
+    assert!(!prompt.contains("keep them"), "no keys were set: {prompt}");
+
+    // Saved before the address stopped being recorded: it's no key to keep.
+    let saved_earlier = AgentEnv {
+        port: Some(8101),
+        changed: vec![("APP_URL".into(), "http://127.0.0.1:8101".into()), (crate::webhooks::ENV_KEY.into(), "https://x.trycloudflare.com/abc".into())],
+        ..AgentEnv::default()
+    };
+    let prompt = environment_prompt(&saved_earlier);
+    assert!(prompt.contains("Webhooks") && prompt.contains("keep them: APP_URL."), "{prompt}");
+    assert!(!prompt.contains("trycloudflare"), "{prompt}");
+    let only_the_address = AgentEnv { port: Some(8101), changed: vec![(crate::webhooks::ENV_KEY.into(), "https://x.trycloudflare.com/abc".into())], ..AgentEnv::default() };
+    assert!(!environment_prompt(&only_the_address).contains("keep them"));
+    assert!(!environment_prompt(&AgentEnv::default()).contains("Webhooks"), "an agent without an app of its own gets no webhooks");
 }

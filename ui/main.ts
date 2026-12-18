@@ -12,6 +12,7 @@ import { initSettings } from './settings.ts';
 import { initSetup } from './setup.ts';
 import { initTerminals } from './terminal.ts';
 import { initUpdates } from './updates.ts';
+import { initWebhooks } from './webhooks.ts';
 
 installErrorReports();
 installContextMenu();
@@ -24,4 +25,5 @@ void initSetup();
 initPalette();
 void initTerminals();
 void initUpdates();
+void initWebhooks();
 initDatabases();

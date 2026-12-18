@@ -424,7 +424,7 @@ test('opening the usage card keeps the window’s content', async () => {
 
 test('each button in the sidebar footer shows its view', async () => {
     const page = await open();
-    for (const view of ['mail', 'services', 'settings']) {
+    for (const view of ['mail', 'webhooks', 'services', 'settings']) {
         await page.click(`.nav-item[data-view="${view}"]`);
         await page.waitFor(`document.querySelector('#view-${view}.active')`, `the ${view} view`);
         expect((await page.text(`#view-${view}`)).length, view).toBeGreaterThan(20);
@@ -619,6 +619,70 @@ test('a caught mail opens with its message and its links', async () => {
     expect(await page.clipped('#view-mail')).toEqual([]);
 });
 
+test('the Webhooks view switches the tunnel on, gives each app its address, and shows a caught Mollie webhook with the app’s answer', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="webhooks"]');
+    await page.waitFor(`document.querySelector('#view-webhooks.active')`, 'the Webhooks view');
+    expect(await page.text('#webhook-detail')).toContain('Catch webhooks');
+    expect(await page.text('#webhooks-tunnel')).toContain('Off · Cloudflare Tunnel');
+
+    await page.click('#webhooks-switch');
+    await page.waitFor(`document.querySelector('#webhook-detail')?.innerText.includes('trycloudflare.com/0e1d2c3b')`, 'the agent’s address');
+    expect(await page.calls('switch_webhooks')).toEqual([{ on: true }]);
+    expect(await page.text('#webhooks-tunnel')).toContain('On through Cloudflare Tunnel');
+    expect(await page.text('#webhook-detail')).toContain('Your checkout');
+    expect(await page.text('#webhook-detail')).toContain('/webhooks/mollie');
+    expect(await page.visible('#nav-webhooks-on'), 'the sidebar shows the tunnel is on').toBe(true);
+    expect(await page.clipped('#view-webhooks'), 'addresses').toEqual([]);
+
+    await page.rightClick('[data-webhook-target="agent:ready"]');
+    await page.clickText('.context-menu button', 'New Address');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the question');
+    expect(await page.text('#dialog-body')).toContain('The old address stops working.');
+    await page.clickText('#dialog button', 'New Address');
+    await page.waitFor(`window.vixenFake.callsOf('renew_webhook_address').length === 1`, 'the new address');
+    expect(await page.calls('renew_webhook_address')).toEqual([{ target: 'agent:ready' }]);
+
+    expect(await page.text('[data-webhook-id="w0"]')).toContain('No answer');
+    await page.click('[data-webhook-id="w1"]');
+    await page.waitFor(`document.querySelector('#webhook-detail')?.innerText.includes('tr_WDqYK6vllg')`, 'the request’s fields');
+    expect(await page.text('#webhook-detail')).toContain('Mollie HTTP client');
+    await page.click('[data-webhook-tab="response"]');
+    expect(await page.text('#webhook-detail')).toContain('Payment tr_WDqYK6vllg is paid.');
+    expect(await page.clipped('#view-webhooks'), 'a webhook').toEqual([]);
+
+    await page.click('[data-webhook-replay="w1"]');
+    await page.waitFor(`window.vixenFake.callsOf('replay_webhook').length > 0`, 'the replay');
+    expect(await page.calls('replay_webhook')).toEqual([{ id: 'w1' }]);
+});
+
+test('Settings picks ngrok as the tunnel and saves its key in the Keychain', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="webhooks"]');
+    await page.waitFor(`document.querySelector('#settings-webhooks')`, 'the Webhooks section');
+    expect(await page.text('#settings-webhooks')).toContain('/opt/homebrew/bin/cloudflared');
+    await page.click('[data-tunnel-provider="ngrok"]');
+    await page.waitFor(`document.querySelector('[data-install-tunnel="ngrok"]')`, 'ngrok’s Install button');
+    expect(await page.text('#settings-webhooks')).toContain('brew install ngrok');
+    await page.click('#tunnel-form input[name="ngrok_key"]');
+    await page.type('2abcSECRET');
+    await page.click('#tunnel-form input[name="ngrok_domain"]');
+    await page.type('shop.ngrok-free.app');
+    await page.click('#tunnel-form button[type="submit"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_webhook_settings').length > 1`, 'the save');
+    const saves = await page.calls('save_webhook_settings');
+    expect(saves.at(-1)).toEqual({
+        settings: { provider: 'ngrok', ngrok_domain: 'shop.ngrok-free.app', expose_subdomain: '', expose_domain: '' },
+        ngrokKey: '2abcSECRET',
+    });
+
+    await page.click('[data-tunnel-provider="expose"]');
+    await page.waitFor(`document.querySelector('#tunnel-form input[name="expose_subdomain"]')`, 'Expose’s fields');
+    expect(await page.eval<number>(`document.querySelectorAll('#tunnel-form input[type="password"]').length`), 'Vixen asks for no Expose key').toBe(0);
+    expect(await page.text('#settings-webhooks')).toContain('expose token');
+});
+
 for (const scheme of ['light', 'dark'] as const) {
     test(`in ${scheme} mode the text of every view can be read`, async () => {
         const page = await open({}, { scheme });
@@ -628,11 +692,15 @@ for (const scheme of ['light', 'dark'] as const) {
         await openTask(page, 'ready');
         await page.waitFor(`document.querySelector('.side-panel .panel-row')`);
         expect(await page.hardToRead(), 'open task').toEqual([]);
-        for (const view of ['mail', 'services', 'settings']) {
+        for (const view of ['mail', 'webhooks', 'services', 'settings']) {
             await page.click(`.nav-item[data-view="${view}"]`);
             await page.waitFor(`document.querySelector('#view-${view}.active')`, `the ${view} view`);
             expect(await page.hardToRead(`#view-${view}`), view).toEqual([]);
         }
+        await page.click('.nav-item[data-view="webhooks"]');
+        await page.click('[data-webhook-id="w1"]');
+        await page.waitFor(`document.querySelector('#view-webhooks')?.innerText.includes('tr_WDqYK6vllg')`);
+        expect(await page.hardToRead('#view-webhooks'), 'an open webhook').toEqual([]);
         await page.click('.nav-item[data-view="mail"]');
         await page.click('.mail-item[data-id="m1"]');
         await page.waitFor(`document.querySelector('#view-mail')?.innerText.includes('Confirm your email address')`);

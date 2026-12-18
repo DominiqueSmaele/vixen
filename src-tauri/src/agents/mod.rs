@@ -72,6 +72,10 @@ pub trait Host: Send + Sync + 'static {
     fn drop_database(&self, _database: &Database) -> BoxFuture<'static, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+    /// The public address webhooks reach the agent's app at, while Vixen's tunnel is on.
+    fn webhook_url(&self, _agent_id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Vixen's own tools (mail, services, other agents), offered to agents of both runtimes.
@@ -689,6 +693,12 @@ impl AgentManager {
     /// The PATH agents and their commands get, once the login shell has been read.
     pub fn agent_path(&self) -> Option<String> {
         self.launch.get().and_then(|launch| launch.env.iter().find(|(key, _)| key == "PATH").map(|(_, path)| path.clone()))
+    }
+
+    /// The login shell's environment, for programs Vixen runs on the user's behalf; Vixen's
+    /// own until the shell has been read.
+    pub fn login_env(&self) -> Vec<(String, String)> {
+        self.launch.get().map_or_else(|| std::env::vars().collect(), |launch| launch.env.clone())
     }
 
     pub fn worktree_root(&self) -> &Path {
@@ -1569,6 +1579,44 @@ impl AgentManager {
         }
     }
 
+    /// The apps webhooks can be sent to: each project's own checkout, at the address its
+    /// `.env` gives, and each agent whose worktree has an app of its own.
+    pub fn webhook_targets(&self) -> Vec<crate::webhooks::Target> {
+        let projects = self.projects();
+        let mut targets: Vec<crate::webhooks::Target> = projects
+            .iter()
+            .map(|project| {
+                let env_file = project.path.join(".env");
+                let app_url = std::fs::read_to_string(&env_file)
+                    .map_err(|_| "It has no .env, so Vixen doesn't know where its app answers.".to_string())
+                    .and_then(|text| environment::local_app_url(&text));
+                crate::webhooks::Target {
+                    id: format!("project:{}", project.id),
+                    label: project.name.clone(),
+                    project: project.name.clone(),
+                    app_url,
+                    env_file: Some(env_file),
+                    add_key: false,
+                }
+            })
+            .collect();
+        let mut agents: Vec<Agent> = self.agents.lock().unwrap().values().filter(|saved| saved.agent.archived.is_none()).map(|saved| saved.agent.clone()).collect();
+        agents.sort_by_key(|agent| agent.created_at);
+        for agent in agents {
+            let Some(url) = agent.env.url() else { continue };
+            let project = projects.iter().find(|project| project.id == agent.project_id).map(|project| project.name.clone()).unwrap_or_default();
+            targets.push(crate::webhooks::Target {
+                id: format!("agent:{}", agent.id),
+                label: agent.title,
+                project,
+                app_url: Ok(url),
+                env_file: Some(agent.worktree.join(".env")),
+                add_key: true,
+            });
+        }
+        targets
+    }
+
     pub fn worktree_of(&self, id: &str) -> Result<PathBuf, String> {
         self.with_agent(id, |saved| saved.agent.worktree.clone())
     }
@@ -1790,13 +1838,23 @@ impl AgentManager {
                 }
             }
         }
+        // Apps that take webhooks read their address from here; Vixen keeps it up to date while
+        // the tunnel is on. The .env copied from the project's checkout may hold the project's
+        // own address, which would send the agent's webhooks to the user's app: it's emptied.
+        let webhook_url = env.port.and_then(|_| self.host.webhook_url(id));
+        let inherited = environment::parse(&text).into_iter().any(|(key, value)| key == crate::webhooks::ENV_KEY && !value.is_empty());
+        if webhook_url.is_some() || inherited {
+            plan.changes.push((crate::webhooks::ENV_KEY.to_string(), webhook_url.unwrap_or_default()));
+        }
         env.mail_user = plan.mail_user;
         env.redis_db = plan.redis_db;
         if !plan.changes.is_empty() {
             if let Err(error) = std::fs::write(&env_file, environment::apply(&text, &plan.changes)) {
                 problems.push(format!("Couldn't change the worktree's .env: {error}"));
             } else {
-                env.changed = plan.changes;
+                // The webhook address changes with every tunnel start, so it isn't recorded
+                // as something set once: the environment tool shows the current one.
+                env.changed = plan.changes.into_iter().filter(|(key, _)| key != crate::webhooks::ENV_KEY).collect();
             }
         }
         (env, problems)
@@ -2767,8 +2825,17 @@ fn environment_prompt(env: &AgentEnv) -> String {
     if let Some(user) = &env.mail_user {
         lines.push(format!("- Mail the app sends is caught by Vixen and tagged with the SMTP username `{user}`."));
     }
-    if !env.changed.is_empty() {
-        let keys: Vec<&str> = env.changed.iter().map(|(key, _)| key.as_str()).collect();
+    // Also when the tunnel is off now: the user can switch it on later in the turn.
+    if env.port.is_some() {
+        lines.push(format!(
+            "- Webhooks (from Mollie, Stripe and the like) reach this app through Vixen while the user has Vixen's tunnel on: its public address is then in `{}` in the .env, followed by the app's own path, such as `/webhooks/mollie`, and Vixen keeps it up to date. The environment tool says whether the tunnel is on; see what came in with webhook_list and webhook_wait.",
+            crate::webhooks::ENV_KEY
+        ));
+    }
+    // The webhook address changes with each tunnel, so it's never one to keep; agents saved
+    // before it stopped being recorded may still list it.
+    let keys: Vec<&str> = env.changed.iter().map(|(key, _)| key.as_str()).filter(|key| *key != crate::webhooks::ENV_KEY).collect();
+    if !keys.is_empty() {
         lines.push(format!("- Vixen set these keys in this worktree's .env for that; keep them: {}.", keys.join(", ")));
     }
     if lines.is_empty() {

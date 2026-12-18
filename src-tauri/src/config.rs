@@ -48,6 +48,9 @@ pub struct Config {
     /// The server caught mail is sent on through, when the user asks.
     #[serde(default)]
     pub relay: crate::mail_relay::Relay,
+    /// The tunnel webhooks reach Vixen through. Its keys are in the Keychain.
+    #[serde(default)]
+    pub webhooks: crate::webhooks::TunnelSettings,
     /// The setup page's Start was pressed, so it doesn't open on its own again.
     #[serde(default)]
     pub setup_done: bool,
@@ -105,6 +108,7 @@ impl Config {
             providers: Vec::new(),
             templates: Vec::new(),
             relay: crate::mail_relay::Relay::default(),
+            webhooks: crate::webhooks::TunnelSettings::default(),
             setup_done: false,
             path: PathBuf::new(),
         });

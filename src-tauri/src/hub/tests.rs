@@ -103,6 +103,16 @@ async fn refuses_strangers_and_browsers() {
     assert_eq!(from_page.status().as_u16(), 403);
     let rebound = client.get(format!("http://127.0.0.1:{port}/")).header("host", "evil.example").send().await.unwrap();
     assert_eq!(rebound.status().as_u16(), 403);
+    for origin in ["http://localhost.evil.com", "http://127.0.0.1.evil.com:8080", "http://localhost:80@evil.com"] {
+        let lookalike = client.post(format!("http://127.0.0.1:{port}/api/webhooks/1-0/replay")).header("origin", origin).send().await.unwrap();
+        assert_eq!(lookalike.status().as_u16(), 403, "{origin} only starts like this Mac");
+    }
+    let lookalike_host = client.get(format!("http://127.0.0.1:{port}/")).header("host", format!("localhost.evil.com:{port}")).send().await.unwrap();
+    assert_eq!(lookalike_host.status().as_u16(), 403);
+    for origin in ["http://localhost:1420", "http://127.0.0.1", "http://[::1]:1420"] {
+        let ours = client.get(format!("http://127.0.0.1:{port}/")).header("origin", origin).send().await.unwrap();
+        assert_eq!(ours.status().as_u16(), 200, "{origin} is this Mac");
+    }
 }
 
 #[tokio::test]
@@ -323,4 +333,99 @@ async fn real_claude_calls_vixens_tools() {
     let answer: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     assert!(answer["num_turns"].as_u64().unwrap_or(0) >= 2, "it called a tool: {text}");
     assert!(answer["result"].as_str().unwrap_or_default().contains("mysql"), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// A webhook catcher whose one app is agent-1's, answering at `app_url`.
+struct OneApp(String);
+
+impl crate::webhooks::Host for OneApp {
+    fn settings(&self) -> crate::webhooks::TunnelSettings {
+        crate::webhooks::TunnelSettings::default()
+    }
+    fn key(&self, _provider: crate::webhooks::Provider) -> Option<String> {
+        None
+    }
+    fn find_program(&self, _name: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn program_env(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    fn targets(&self) -> Vec<crate::webhooks::Target> {
+        vec![crate::webhooks::Target {
+            id: "agent:agent-1".into(),
+            label: "Fix checkout".into(),
+            project: "Shop".into(),
+            app_url: Ok(self.0.clone()),
+            env_file: None,
+            add_key: true,
+        }]
+    }
+    fn changed(&self, _status: &crate::webhooks::WebhookStatus) {}
+    fn received(&self, _webhook: &crate::webhooks::WebhookSummary) {}
+}
+
+#[tokio::test]
+async fn agents_and_test_suites_read_wait_for_and_replay_the_webhooks_their_app_got() {
+    let (hub, port, client) = started("webhooks").await;
+    let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_url = format!("http://127.0.0.1:{}", app.local_addr().unwrap().port());
+    tokio::spawn(http::serve(app, |_request: Request| async { Response::text(200, "paid") }));
+    let webhooks = crate::webhooks::Webhooks::new(&mail_dir("webhooks-data"), Arc::new(OneApp(app_url)), 0);
+    hub.set_webhooks(webhooks.clone());
+    let caught = |target: &str, path: &str| crate::webhooks::store::Caught {
+        target: target.into(),
+        target_label: "Fix checkout".into(),
+        project: "Shop".into(),
+        method: "POST".into(),
+        path: path.into(),
+        headers: vec![("content-type".into(), "application/x-www-form-urlencoded".into())],
+        body: b"id=tr_WDqYK6vllg".to_vec(),
+        answer: Err("Nothing answers at http://127.0.0.1:8101. Start the app, then replay the webhook.".into()),
+        duration_ms: 3,
+        replay_of: None,
+    };
+    let mine = webhooks.store.add(caught("agent:agent-1", "/webhooks/mollie")).unwrap();
+    webhooks.store.add(caught("agent:agent-2", "/webhooks/stripe")).unwrap();
+
+    let listed = tools::call(&hub, "agent-1", "webhook_list", &json!({})).await;
+    assert!(listed.output.starts_with("1 webhook newest first:") && listed.output.contains("POST /webhooks/mollie"), "only its own app's: {}", listed.output);
+    assert!(listed.output.contains("not delivered: Nothing answers"), "{}", listed.output);
+    let everything = tools::call(&hub, "agent-1", "webhook_list", &json!({"all": true})).await;
+    assert!(everything.output.contains("/webhooks/stripe"), "{}", everything.output);
+
+    let read = tools::call(&hub, "agent-1", "webhook_read", &json!({"id": mine.id})).await;
+    assert!(read.output.contains("content-type: application/x-www-form-urlencoded\n\nid=tr_WDqYK6vllg"), "{}", read.output);
+
+    let replayed = tools::call(&hub, "agent-1", "webhook_replay", &json!({"id": mine.id})).await;
+    assert!(!replayed.is_error, "{}", replayed.output);
+    assert!(
+        replayed.output.contains(&format!("A replay of: {}", mine.id)) && replayed.output.contains("The app answered 200") && replayed.output.contains("paid"),
+        "{}",
+        replayed.output
+    );
+    let waited = tools::call(&hub, "agent-1", "webhook_wait", &json!({"timeout_seconds": 1})).await;
+    assert!(waited.output.contains("POST /webhooks/mollie"), "the replay arrived a moment ago: {}", waited.output);
+    assert_eq!(tools::decide("default", "webhook_list", &json!({})), Decision::Allow);
+    assert_eq!(tools::decide("default", "webhook_replay", &json!({})), Decision::Ask);
+
+    let api = |path: &str| format!("http://127.0.0.1:{port}/api/webhooks{path}");
+    let listed: Value = client.get(api("?path=mollie")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(listed.as_array().map(Vec::len), Some(2), "the webhook and its replay: {listed}");
+    assert_eq!(listed[0]["status"], 200);
+    let latest: Value = client.get(api("/latest?target=agent:agent-2")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(latest["body"], "id=tr_WDqYK6vllg");
+    assert_eq!(latest["summary"]["path"], "/webhooks/stripe");
+    let replay = client.post(api(&format!("/{}/replay", mine.id))).send().await.unwrap();
+    assert_eq!(replay.status().as_u16(), 200);
+    let deleted: Value = client.delete(api("?project=Shop")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(deleted["deleted"], 4);
+}
+
+#[test]
+fn the_environment_tool_never_shows_a_recorded_webhook_address_as_set_by_vixen() {
+    let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+    let saved_earlier = [pair("APP_URL", "http://127.0.0.1:8101"), pair(crate::webhooks::ENV_KEY, "https://old.trycloudflare.com/abc")];
+    assert_eq!(tools::set_by_vixen(&saved_earlier).as_deref(), Some("Set in .env by Vixen: APP_URL=http://127.0.0.1:8101"));
+    assert_eq!(tools::set_by_vixen(&[pair(crate::webhooks::ENV_KEY, "https://old.trycloudflare.com/abc")]), None);
 }

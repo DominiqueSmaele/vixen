@@ -217,6 +217,7 @@ const sections = [
     { id: 'providers', label: 'AI providers' },
     { id: 'notifications', label: 'Notifications' },
     { id: 'mail', label: 'Mail' },
+    { id: 'webhooks', label: 'Webhooks' },
     { id: 'storage', label: 'Storage' },
 ];
 
@@ -447,7 +448,7 @@ function relayHelp(relay: Relay, passwordSaved: boolean): string {
 }
 
 /** The app's views, one per button in the sidebar's footer. */
-const VIEWS = ['agents', 'mail', 'services', 'settings'];
+const VIEWS = ['agents', 'mail', 'webhooks', 'services', 'settings'];
 
 /** Whether `view` is one of the app's views. Anything else would hide them all. */
 function isView(view: string | undefined): view is string {
