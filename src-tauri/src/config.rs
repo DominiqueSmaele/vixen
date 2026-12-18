@@ -45,6 +45,9 @@ pub struct Config {
     /// Prompts saved to start agents with.
     #[serde(default)]
     pub templates: Vec<Template>,
+    /// Tasks that start on their own, on a schedule.
+    #[serde(default)]
+    pub schedules: Vec<crate::schedules::Schedule>,
     /// The server caught mail is sent on through, when the user asks.
     #[serde(default)]
     pub relay: crate::mail_relay::Relay,
@@ -107,6 +110,7 @@ impl Config {
             preferences: Preferences::default(),
             providers: Vec::new(),
             templates: Vec::new(),
+            schedules: Vec::new(),
             relay: crate::mail_relay::Relay::default(),
             webhooks: crate::webhooks::TunnelSettings::default(),
             setup_done: false,

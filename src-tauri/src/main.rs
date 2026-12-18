@@ -14,6 +14,7 @@ mod providers;
 mod pty;
 mod real_path;
 mod reports;
+mod schedules;
 mod screenshot;
 mod secrets;
 mod services;
@@ -702,6 +703,50 @@ fn delete_template(state: State<AppState>, name: String) -> Vec<config::Template
     config.templates.clone()
 }
 
+fn schedule_views(config: &Config) -> Vec<schedules::ScheduleView> {
+    let now = jiff::ZonedDateTime::now();
+    config.schedules.iter().map(|schedule| schedule.view(&now)).collect()
+}
+
+#[tauri::command]
+fn list_schedules(state: State<AppState>) -> Vec<schedules::ScheduleView> {
+    schedule_views(&state.config.lock().unwrap())
+}
+
+#[tauri::command]
+fn save_schedule(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>, schedule: schedules::ScheduleInput) -> Result<Vec<schedules::ScheduleView>, String> {
+    if !manager.projects().iter().any(|project| project.id == schedule.project_id) {
+        return Err("Pick a project for the schedule.".into());
+    }
+    let mut config = state.config.lock().unwrap();
+    schedules::save(&mut config.schedules, schedule)?;
+    config.save();
+    // The composer makes schedules too: Settings shows them at once.
+    let _ = app.emit("schedules-changed", ());
+    Ok(schedule_views(&config))
+}
+
+#[tauri::command]
+fn delete_schedule(state: State<AppState>, id: String) -> Vec<schedules::ScheduleView> {
+    let mut config = state.config.lock().unwrap();
+    config.schedules.retain(|schedule| schedule.id != id);
+    config.save();
+    schedule_views(&config)
+}
+
+/// Start a schedule's task now, as if its time had come.
+#[tauri::command]
+fn run_schedule_now(state: State<AppState>, manager: State<Arc<AgentManager>>, id: String) -> Result<AgentView, String> {
+    let schedule = state.config.lock().unwrap().schedules.iter().find(|schedule| schedule.id == id).cloned().ok_or("That schedule is gone.")?;
+    let started = manager.create_picked(&schedule.project_id, &schedule.prompt, Picks::default());
+    let mut config = state.config.lock().unwrap();
+    if let Some(saved) = config.schedules.iter_mut().find(|saved| saved.id == id) {
+        schedules::note_run(saved, started.as_ref().map(|view| view.agent.id.clone()).map_err(Clone::clone));
+    }
+    config.save();
+    started
+}
+
 #[tauri::command]
 fn raise_budget(manager: State<Arc<AgentManager>>, id: String, more: f64) -> Result<(), String> {
     manager.raise_budget(&id, more)
@@ -883,6 +928,7 @@ struct SettingsView {
     data_dir: String,
     version: String,
     templates: Vec<config::Template>,
+    schedules: Vec<schedules::ScheduleView>,
     /// The end of the saved Linear API key; empty when there's none.
     linear_key_hint: String,
     /// The browser agents use to try their app.
@@ -932,9 +978,9 @@ fn get_settings(
 ) -> Result<SettingsView, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     let roots = settings::application_roots(&home);
-    let (preferences, providers, templates) = {
+    let (preferences, providers, templates, schedules) = {
         let config = state.config.lock().unwrap();
-        (config.preferences.clone(), config.providers.clone(), config.templates.clone())
+        (config.preferences.clone(), config.providers.clone(), config.templates.clone(), schedule_views(&config))
     };
     // Keep the chosen app in the list even if it was uninstalled since.
     let with_chosen = |mut apps: Vec<String>, chosen: &str| {
@@ -958,6 +1004,7 @@ fn get_settings(
         version: app.package_info().version.to_string(),
         preferences,
         templates,
+        schedules,
         linear_key_hint: state.key_of(config::LINEAR_ACCOUNT).map(|key| providers::key_hint(&key)).unwrap_or_default(),
         browser: browser.status(),
         mail_api: match hub.port() {
@@ -1512,6 +1559,15 @@ fn main() {
             agents.refresh_all();
             agents.watch_pull_requests();
             agents.keep_awake();
+            let starter = agents.clone();
+            let told = app.handle().clone();
+            schedules::watch(
+                config.clone(),
+                move |schedule| starter.create_picked(&schedule.project_id, &schedule.prompt, Picks::default()).map(|view| view.agent.id),
+                move || {
+                    let _ = told.emit("schedules-changed", ());
+                },
+            );
             let tidy = agents.clone();
             tauri::async_runtime::spawn(async move {
                 tidy.clear_leftover_folders().await;
@@ -1630,6 +1686,10 @@ fn main() {
             list_templates,
             save_template,
             delete_template,
+            list_schedules,
+            save_schedule,
+            delete_schedule,
+            run_schedule_now,
             stop_agent,
             mark_agent_seen,
             claude_usage,

@@ -15,6 +15,8 @@ import type { MailSummary } from '../rust/MailSummary.ts';
 import type { Preferences } from '../rust/Preferences.ts';
 import type { Project } from '../rust/Project.ts';
 import type { Provider } from '../rust/Provider.ts';
+import type { ScheduleInput } from '../rust/ScheduleInput.ts';
+import type { ScheduleView } from '../rust/ScheduleView.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { SetupView } from '../rust/SetupView.ts';
@@ -61,6 +63,8 @@ export type Scenario = {
     update?: Partial<UpdateStatus>;
     /** The newer version Check Now finds; none by default. */
     updateFound?: string;
+    /** Tasks that start on their own. */
+    schedules?: ScheduleView[];
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -365,6 +369,7 @@ function settingsView(): SettingsView {
         data_dir: '/Users/me/Library/Application Support/be.vulpo.vixen',
         version: '0.0.0-test',
         templates: [],
+        schedules: state.schedules,
         linear_key_hint: '',
         browser: { version: null, downloading: null, error: null },
         mail_api: 'http://127.0.0.1:2580/api/mails',
@@ -389,6 +394,7 @@ const state = {
     lines: {} as Record<string, string>,
     /** Leftover folders deleted from Settings › Storage. */
     deletedFolders: [] as string[],
+    schedules: scenario.schedules ?? [],
 };
 
 function setupView(): SetupView {
@@ -727,6 +733,32 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return scenario.updateFound ?? null;
         case 'refresh_provider_models':
             return { providers: state.providers, preferences: state.preferences };
+        case 'list_schedules':
+            return state.schedules;
+        case 'save_schedule': {
+            const input = args.schedule as ScheduleInput;
+            const id = input.id || `schedule-${state.schedules.length + 1}`;
+            const kept = state.schedules.find((schedule) => schedule.id === id);
+            const saved: ScheduleView = {
+                created_at: '2026-12-18T10:00:00+01:00',
+                last_run: null,
+                last_error: null,
+                last_agent: null,
+                ...kept,
+                ...input,
+                id,
+                next_run: input.on ? '2026-12-19T09:00:00+01:00' : null,
+            };
+            state.schedules = [...state.schedules.filter((schedule) => schedule.id !== id), saved];
+            return state.schedules;
+        }
+        case 'delete_schedule':
+            state.schedules = state.schedules.filter((schedule) => schedule.id !== args.id);
+            return state.schedules;
+        case 'run_schedule_now': {
+            const schedule = state.schedules.find((candidate) => candidate.id === args.id);
+            return agent({ id: 'scheduled', project_id: schedule?.project_id ?? 'shop', title: schedule?.name ?? 'Scheduled' });
+        }
         case 'project_settings': {
             const project = state.projects.find((candidate) => candidate.id === args.projectId);
             return { settings: project?.settings, repo_script: false, repo_teardown: false };

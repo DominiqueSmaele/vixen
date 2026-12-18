@@ -1,0 +1,59 @@
+/**
+ * Schedules as the Settings page says them: how often each starts and when next, in words.
+ */
+
+import type { Repeat } from './rust/Repeat.ts';
+import type { ScheduleInput } from './rust/ScheduleInput.ts';
+import type { ScheduleView } from './rust/ScheduleView.ts';
+
+export const REPEATS: { value: Repeat; label: string }[] = [
+    { value: 'hourly', label: 'Every hour' },
+    { value: 'daily', label: 'Every day' },
+    { value: 'weekdays', label: 'Every weekday' },
+    { value: 'weekly', label: 'Every week' },
+];
+
+/** The days of the week as the schedule numbers them, Monday first. */
+export const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+/** "Every weekday at 09:00", "Every hour at :15", "Every Friday at 17:00". */
+export function describeRepeat(schedule: Pick<ScheduleView, 'repeat' | 'time' | 'weekday'>): string {
+    const time = schedule.time;
+    switch (schedule.repeat) {
+        case 'hourly':
+            return `Every hour at :${time.split(':')[1] ?? '00'}`;
+        case 'daily':
+            return `Every day at ${time}`;
+        case 'weekdays':
+            return `Every weekday at ${time}`;
+        case 'weekly':
+            return `Every ${WEEKDAYS[schedule.weekday - 1] ?? 'Monday'} at ${time}`;
+    }
+}
+
+/** A moment to come, by how far off it is: "today at 09:00", "tomorrow at 09:00", "Monday at 09:00", "28 Dec at 09:00". */
+export function whenText(iso: string, now: Date): string {
+    const at = new Date(iso);
+    const time = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+    const day = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+    const days = Math.round((day(at) - day(now)) / 86_400_000);
+    if (days === 0) return `today at ${time}`;
+    if (days === 1) return `tomorrow at ${time}`;
+    if (days > 1 && days < 7) return `${WEEKDAYS[(at.getDay() + 6) % 7]} at ${time}`;
+    return `${at.getDate()} ${at.toLocaleString('en-GB', { month: 'short' })} at ${time}`;
+}
+
+/** The line under a schedule's name: how often, for which project, and what comes next. */
+export function scheduleSummary(schedule: ScheduleView, projectName: string | null, now: Date): string {
+    const parts = [describeRepeat(schedule), projectName ?? 'project removed'];
+    if (schedule.last_error) parts.push(`last run failed: ${schedule.last_error}`);
+    else if (schedule.next_run) parts.push(`next ${whenText(schedule.next_run, now)}`);
+    else if (!schedule.on) parts.push('off');
+    return parts.join(' · ');
+}
+
+/** A new schedule's fields: the prompt typed in the composer, daily at nine. */
+export function draftSchedule(projectId: string, prompt: string): ScheduleInput {
+    const name = prompt.trim().split('\n')[0]?.slice(0, 60) ?? '';
+    return { id: '', name, project_id: projectId, prompt: prompt.trim(), repeat: 'daily', time: '09:00', weekday: 1, on: true };
+}

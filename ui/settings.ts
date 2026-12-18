@@ -15,6 +15,10 @@ import type { ProvidersView } from './rust/ProvidersView.ts';
 import type { SearchService } from './rust/SearchService.ts';
 import type { SettingsView } from './rust/SettingsView.ts';
 import type { Template } from './rust/Template.ts';
+import type { AgentView } from './rust/AgentView.ts';
+import type { ScheduleView } from './rust/ScheduleView.ts';
+import { draftSchedule } from './schedules-logic.ts';
+import { bindScheduleDialog, editSchedule, inputOf, schedulesHtml } from './schedules.ts';
 import type { TaskSize } from './rust/TaskSize.ts';
 import type { CleanUp } from './rust/CleanUp.ts';
 import { Archive } from './archive-logic.ts';
@@ -265,6 +269,20 @@ function templatesHtml(templates: Template[]): string {
         .join('');
 }
 
+/** Show the schedules as saved now. */
+function takeSchedules(schedules: ScheduleView[]): void {
+    if (!settingsState.view) return;
+    settingsState.view.schedules = schedules;
+    // Only its own section: a schedule that ran on its own mustn't take the caret from a field.
+    const section = $('#settings-schedules');
+    if (section) section.outerHTML = sectionHtml('Schedules', schedulesHtml(schedules, agentState.projects), 'settings-schedules');
+}
+
+/** Schedules ran on their own: show when they ran and when they next start. */
+async function refreshSchedules(): Promise<void> {
+    if (settingsState.view) takeSchedules(await invoke<ScheduleView[]>('list_schedules'));
+}
+
 function agentsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
     const usable = view.providers.some((provider) => provider.id !== Settings.CLAUDE_CODE);
@@ -328,7 +346,8 @@ function agentsSectionHtml(view: SettingsView): string {
                  </div>
                  <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
              </div>` + templatesHtml(view.templates ?? []),
-        )
+        ) +
+        sectionHtml('Schedules', schedulesHtml(view.schedules ?? [], agentState.projects), 'settings-schedules')
     );
 }
 
@@ -1244,6 +1263,30 @@ function bindSettingsEvents() {
             void savePreference(data.pref, data.value ?? '');
             return;
         }
+        if (data.scheduleNew !== undefined || data.scheduleEdit) {
+            const shown = loaded().schedules.find((schedule) => schedule.id === data.scheduleEdit);
+            const input = shown ? inputOf(shown) : draftSchedule(agentState.projects[0]?.id ?? '', '');
+            void editSchedule(input, agentState.projects)
+                .then((schedules) => {
+                    if (schedules) takeSchedules(schedules);
+                })
+                .catch(() => {});
+            return;
+        }
+        if (data.scheduleToggle) {
+            const shown = loaded().schedules.find((schedule) => schedule.id === data.scheduleToggle);
+            if (shown) void call<ScheduleView[]>('save_schedule', { schedule: { ...inputOf(shown), on: !shown.on } }).then(takeSchedules);
+            return;
+        }
+        if (data.scheduleRun) {
+            void call<AgentView>('run_schedule_now', { id: data.scheduleRun })
+                .then(async (started) => {
+                    toast(`Started “${started.title}”.`);
+                    takeSchedules(await call<ScheduleView[]>('list_schedules'));
+                })
+                .catch(() => {});
+            return;
+        }
         if (data.deleteTemplate) {
             void call<Template[]>('delete_template', { name: data.deleteTemplate }).then((templates) => {
                 loaded().templates = templates;
@@ -1410,6 +1453,8 @@ async function initSettings(): Promise<void> {
         if (settingsState.section === 'general') renderSettings();
     });
     await listen<BrowserStatus>('browser-changed', ({ payload }) => showBrowserStatus(payload));
+    await listen('schedules-changed', () => void refreshSchedules().catch(() => {}));
+    bindScheduleDialog();
     settingsState.view = await invoke<SettingsView>('get_settings');
     renderSettings();
     announceProviders();

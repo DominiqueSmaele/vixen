@@ -1,0 +1,389 @@
+//! Tasks that start on their own, on a schedule: a prompt for a project, every hour, day,
+//! weekday or week at a time of the user's. A run missed while the Mac slept or Vixen was
+//! closed starts once, when Vixen next looks.
+
+use std::sync::{Arc, Mutex};
+
+use jiff::civil::{Date, Weekday};
+use jiff::{ToSpan, ZonedDateTime};
+use serde::{Deserialize, Serialize};
+
+use crate::clock::Stamp;
+use crate::config::Config;
+
+/// How often Vixen looks for schedules that are due.
+pub const INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a schedule starts its task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Repeat {
+    /// Every hour, at the minute of `time`.
+    Hourly,
+    Daily,
+    /// Monday to Friday.
+    Weekdays,
+    /// Once a week, on `weekday`.
+    Weekly,
+}
+
+/// A task that starts on its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct Schedule {
+    pub id: String,
+    pub name: String,
+    pub project_id: String,
+    pub prompt: String,
+    pub repeat: Repeat,
+    /// The local time it starts at, as `09:00`; only the minutes count for hourly ones.
+    pub time: String,
+    /// The day a weekly one starts on: 1 for Monday to 7 for Sunday.
+    pub weekday: u8,
+    /// Switched on; one that's off waits until it's switched on again.
+    pub on: bool,
+    pub created_at: Stamp,
+    #[serde(default)]
+    pub last_run: Option<Stamp>,
+    /// Why its last run didn't start, such as a project that's gone.
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// The task its last run started.
+    #[serde(default)]
+    pub last_agent: Option<String>,
+}
+
+/// A schedule as the screen shows it: with when it next starts.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct ScheduleView {
+    #[serde(flatten)]
+    pub schedule: Schedule,
+    pub next_run: Option<Stamp>,
+}
+
+/// What the user wrote for a new or changed schedule; an empty id makes a new one.
+#[derive(Debug, Clone, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct ScheduleInput {
+    pub id: String,
+    pub name: String,
+    pub project_id: String,
+    pub prompt: String,
+    pub repeat: Repeat,
+    pub time: String,
+    pub weekday: u8,
+    pub on: bool,
+}
+
+/// The hour and minute of a time written as `09:00`.
+fn hour_minute(time: &str) -> Option<(i8, i8)> {
+    let (hour, minute) = time.trim().split_once(':')?;
+    let (hour, minute) = (hour.parse::<i8>().ok()?, minute.parse::<i8>().ok()?);
+    ((0..24).contains(&hour) && (0..60).contains(&minute)).then_some((hour, minute))
+}
+
+fn weekday_of(number: u8) -> Weekday {
+    Weekday::from_monday_one_offset(i8::try_from(number).unwrap_or(1)).unwrap_or(Weekday::Monday)
+}
+
+impl Schedule {
+    /// Whether it starts on `date`, for the schedules that start once a day at most.
+    fn runs_on(&self, date: Date) -> bool {
+        match self.repeat {
+            Repeat::Hourly | Repeat::Daily => true,
+            Repeat::Weekdays => !matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday),
+            Repeat::Weekly => date.weekday() == weekday_of(self.weekday),
+        }
+    }
+
+    /// The moments it starts at around `now`, latest first going back or earliest first going on.
+    fn moments(&self, now: &ZonedDateTime, forward: bool) -> Vec<ZonedDateTime> {
+        let Some((hour, minute)) = hour_minute(&self.time) else { return Vec::new() };
+        if self.repeat == Repeat::Hourly {
+            let Ok(this_hour) = now.with().minute(minute).second(0).subsec_nanosecond(0).build() else { return Vec::new() };
+            let hours: [i64; 3] = if forward { [-1, 0, 1] } else { [1, 0, -1] };
+            return hours.iter().filter_map(|&hours| this_hour.checked_add(hours.hours()).ok()).collect();
+        }
+        let days: Vec<i64> = if forward { (-1..=8).collect() } else { (-8..=1).rev().collect() };
+        days.into_iter()
+            .filter_map(|days| now.date().checked_add(days.days()).ok())
+            .filter(|date| self.runs_on(*date))
+            .filter_map(|date| date.at(hour, minute, 0, 0).to_zoned_datetime(now.time_zone().clone()).ok())
+            .collect()
+    }
+
+    /// The last moment it should have started, up to `now`.
+    pub fn latest_due(&self, now: &ZonedDateTime) -> Option<ZonedDateTime> {
+        self.moments(now, false).into_iter().find(|moment| moment <= now)
+    }
+
+    /// When it starts next, after `now`; None while it's off.
+    pub fn next_run(&self, now: &ZonedDateTime) -> Option<ZonedDateTime> {
+        if !self.on {
+            return None;
+        }
+        self.moments(now, true).into_iter().find(|moment| moment > now)
+    }
+
+    /// Whether it should start now: on, and a moment it should have started at has passed since
+    /// it was made and since it last ran.
+    pub fn is_due(&self, now: &ZonedDateTime) -> bool {
+        let Some(due) = self.latest_due(now).map(|due| due.timestamp().as_millisecond()) else { return false };
+        let since = self.last_run.map_or(self.created_at.millis(), |last| last.millis().max(self.created_at.millis()));
+        self.on && due > since
+    }
+
+    pub fn view(&self, now: &ZonedDateTime) -> ScheduleView {
+        ScheduleView { schedule: self.clone(), next_run: self.next_run(now).and_then(|next| Stamp::from_millis(next.timestamp().as_millisecond())) }
+    }
+}
+
+impl ScheduleInput {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() || self.name.trim().chars().count() > 60 {
+            return Err("Give the schedule a name of up to 60 characters.".into());
+        }
+        if self.prompt.trim().is_empty() || self.prompt.len() > 20_000 {
+            return Err("A schedule needs a prompt, of up to 20,000 characters.".into());
+        }
+        if hour_minute(&self.time).is_none() {
+            return Err("Write the time as hours and minutes, such as 09:00.".into());
+        }
+        if !(1..=7).contains(&self.weekday) {
+            return Err("Pick the day of the week it starts on.".into());
+        }
+        Ok(())
+    }
+}
+
+/// Add or change a schedule from what the user wrote. A changed one keeps when it last ran.
+pub fn save(schedules: &mut Vec<Schedule>, input: ScheduleInput) -> Result<String, String> {
+    input.validate()?;
+    let id = if input.id.is_empty() { new_id() } else { input.id.clone() };
+    let existing = schedules.iter().position(|schedule| schedule.id == id);
+    if existing.is_none() && !input.id.is_empty() {
+        return Err("That schedule is gone. Close this and make it again.".into());
+    }
+    let kept = existing.map(|index| schedules[index].clone());
+    // Switched on again, it starts from now: what it missed while off is left alone.
+    let created_at = match &kept {
+        Some(old) if old.on || !input.on => old.created_at,
+        _ => Stamp::now(),
+    };
+    let schedule = Schedule {
+        id: id.clone(),
+        name: input.name.trim().to_string(),
+        project_id: input.project_id,
+        prompt: input.prompt.trim().to_string(),
+        repeat: input.repeat,
+        time: input.time.trim().to_string(),
+        weekday: input.weekday,
+        on: input.on,
+        created_at,
+        last_run: kept.as_ref().and_then(|old| old.last_run),
+        last_error: kept.as_ref().and_then(|old| old.last_error.clone()),
+        last_agent: kept.and_then(|old| old.last_agent),
+    };
+    match existing {
+        Some(index) => schedules[index] = schedule,
+        None => schedules.push(schedule),
+    }
+    schedules.sort_by_key(|schedule| schedule.name.to_lowercase());
+    Ok(id)
+}
+
+/// Note a run of the schedule: the task it started, or why it couldn't.
+pub fn note_run(schedule: &mut Schedule, started: Result<String, String>) {
+    schedule.last_run = Some(Stamp::now());
+    match started {
+        Ok(agent) => {
+            schedule.last_agent = Some(agent);
+            schedule.last_error = None;
+        }
+        Err(error) => schedule.last_error = Some(error),
+    }
+}
+
+/// Start the schedules that are due with `start`, which starts a task for a project and prompt
+/// and gives its id, and save when they ran. True when any ran. The config isn't held while
+/// tasks start, so a schedule removed meanwhile stays removed.
+pub fn run_due(config: &Mutex<Config>, now: &ZonedDateTime, mut start: impl FnMut(&Schedule) -> Result<String, String>) -> bool {
+    let due: Vec<Schedule> = config.lock().unwrap().schedules.iter().filter(|schedule| schedule.is_due(now)).cloned().collect();
+    if due.is_empty() {
+        return false;
+    }
+    let results: Vec<(String, Result<String, String>)> = due.iter().map(|schedule| (schedule.id.clone(), start(schedule))).collect();
+    let mut saved = config.lock().unwrap();
+    for (id, started) in results {
+        if let Some(schedule) = saved.schedules.iter_mut().find(|schedule| schedule.id == id) {
+            note_run(schedule, started);
+        }
+    }
+    saved.save();
+    true
+}
+
+/// Look for due schedules every `INTERVAL` for as long as Vixen runs, starting their tasks with
+/// `start` and calling `changed` after a run, so the screen can show it.
+pub fn watch(config: Arc<Mutex<Config>>, start: impl Fn(&Schedule) -> Result<String, String> + Send + 'static, changed: impl Fn() + Send + 'static) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(INTERVAL).await;
+            if run_due(&config, &ZonedDateTime::now(), &start) {
+                changed();
+            }
+        }
+    });
+}
+
+fn new_id() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or_default();
+    format!("schedule-{nanos:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> ZonedDateTime {
+        format!("{text}[Europe/Brussels]").parse().unwrap()
+    }
+
+    fn schedule(repeat: Repeat, time: &str) -> Schedule {
+        Schedule {
+            id: "s".into(),
+            name: "Nightly".into(),
+            project_id: "shop".into(),
+            prompt: "Update the dependencies".into(),
+            repeat,
+            time: time.into(),
+            weekday: 1,
+            on: true,
+            created_at: Stamp::from_millis(at("2026-12-01T00:00").timestamp().as_millisecond()).unwrap(),
+            last_run: None,
+            last_error: None,
+            last_agent: None,
+        }
+    }
+
+    fn config_with(schedules: Vec<Schedule>) -> Mutex<Config> {
+        let mut config = Config::load(&std::env::temp_dir().join("vixen-no-such-folder").join("config.json"));
+        config.schedules = schedules;
+        Mutex::new(config)
+    }
+
+    fn stamp(text: &str) -> Stamp {
+        Stamp::from_millis(at(text).timestamp().as_millisecond()).unwrap()
+    }
+
+    #[test]
+    fn a_daily_schedule_is_due_once_its_time_has_passed_today_and_not_again_after_it_ran() {
+        let mut daily = schedule(Repeat::Daily, "09:00");
+        daily.last_run = Some(stamp("2026-12-17T09:00:20"));
+        assert!(!daily.is_due(&at("2026-12-18T08:59")), "not yet");
+        assert!(daily.is_due(&at("2026-12-18T09:00")));
+        daily.last_run = Some(stamp("2026-12-18T09:00:10"));
+        assert!(!daily.is_due(&at("2026-12-18T17:00")), "it ran");
+        assert_eq!(daily.next_run(&at("2026-12-18T17:00")), Some(at("2026-12-19T09:00")));
+    }
+
+    #[test]
+    fn a_run_missed_while_vixen_was_closed_starts_once_when_it_looks_again() {
+        let mut daily = schedule(Repeat::Daily, "09:00");
+        daily.last_run = Some(stamp("2026-12-14T09:00:05"));
+        let now = at("2026-12-18T13:00");
+        assert_eq!(daily.latest_due(&now), Some(at("2026-12-18T09:00")));
+        let config = config_with(vec![daily]);
+        let mut started = Vec::new();
+        // `note_run` dates the run now, which is after the pretend `now`.
+        assert!(run_due(&config, &now, |due| {
+            started.push(due.prompt.clone());
+            Ok("agent-1".into())
+        }));
+        assert_eq!(started, ["Update the dependencies"], "once, not once per missed day");
+        assert!(!run_due(&config, &now, |_| Ok("agent-2".into())));
+        assert_eq!(config.lock().unwrap().schedules[0].last_agent.as_deref(), Some("agent-1"));
+    }
+
+    #[test]
+    fn a_new_schedule_waits_for_its_first_time_rather_than_starting_at_once() {
+        let mut daily = schedule(Repeat::Daily, "09:00");
+        daily.created_at = stamp("2026-12-18T10:00");
+        assert!(!daily.is_due(&at("2026-12-18T10:00:30")));
+        assert!(daily.is_due(&at("2026-12-19T09:00:30")));
+    }
+
+    #[test]
+    fn weekday_and_weekly_schedules_skip_the_other_days() {
+        let workdays = schedule(Repeat::Weekdays, "08:30");
+        // Friday 18 December 2026, then the weekend.
+        assert_eq!(workdays.next_run(&at("2026-12-18T09:00")), Some(at("2026-12-21T08:30")), "Monday after the weekend");
+        assert_eq!(workdays.latest_due(&at("2026-12-20T12:00")), Some(at("2026-12-18T08:30")), "Sunday looks back to Friday");
+
+        let mut weekly = schedule(Repeat::Weekly, "17:00");
+        weekly.weekday = 5;
+        assert_eq!(weekly.next_run(&at("2026-12-18T16:00")), Some(at("2026-12-18T17:00")));
+        assert_eq!(weekly.next_run(&at("2026-12-18T17:00")), Some(at("2026-12-25T17:00")));
+    }
+
+    #[test]
+    fn an_hourly_schedule_starts_at_its_minute_every_hour() {
+        let hourly = schedule(Repeat::Hourly, "00:15");
+        assert_eq!(hourly.latest_due(&at("2026-12-18T10:20")), Some(at("2026-12-18T10:15")));
+        assert_eq!(hourly.latest_due(&at("2026-12-18T10:10")), Some(at("2026-12-18T09:15")));
+        assert_eq!(hourly.next_run(&at("2026-12-18T10:15")), Some(at("2026-12-18T11:15")));
+    }
+
+    #[test]
+    fn a_schedule_that_is_off_never_starts_and_switched_on_ignores_what_it_missed() {
+        let mut schedules = vec![schedule(Repeat::Daily, "09:00")];
+        let input = |on: bool| ScheduleInput {
+            id: "s".into(),
+            name: "Nightly".into(),
+            project_id: "shop".into(),
+            prompt: "Update the dependencies".into(),
+            repeat: Repeat::Daily,
+            time: "09:00".into(),
+            weekday: 1,
+            on,
+        };
+        save(&mut schedules, input(false)).unwrap();
+        assert!(!schedules[0].is_due(&at("2026-12-18T12:00")));
+        assert_eq!(schedules[0].next_run(&at("2026-12-18T12:00")), None);
+        save(&mut schedules, input(true)).unwrap();
+        assert!(!schedules[0].is_due(&ZonedDateTime::now()), "today's 9:00 passed while it was off");
+    }
+
+    #[test]
+    fn a_failed_start_is_kept_to_show_and_a_bad_schedule_is_refused() {
+        let config = config_with(vec![schedule(Repeat::Daily, "09:00")]);
+        run_due(&config, &at("2026-12-18T09:01"), |_| Err("That project is gone.".into()));
+        let mut schedules = config.lock().unwrap().schedules.clone();
+        assert_eq!(schedules[0].last_error.as_deref(), Some("That project is gone."));
+
+        let mut input = ScheduleInput {
+            id: String::new(),
+            name: "Lint".into(),
+            project_id: "shop".into(),
+            prompt: "Fix lint".into(),
+            repeat: Repeat::Daily,
+            time: "25:00".into(),
+            weekday: 1,
+            on: true,
+        };
+        assert!(save(&mut schedules, input.clone()).unwrap_err().contains("09:00"));
+        input.time = "7:05".into();
+        let id = save(&mut schedules, input).unwrap();
+        assert_eq!(schedules.len(), 2);
+        assert_eq!(schedules[0].id, id, "sorted by name");
+    }
+
+    #[test]
+    fn schedules_read_what_they_write() {
+        let saved = schedule(Repeat::Weekly, "09:00");
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(json.contains(r#""repeat":"weekly""#), "{json}");
+        assert_eq!(serde_json::from_str::<Schedule>(&json).unwrap(), saved);
+    }
+}

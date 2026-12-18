@@ -636,6 +636,58 @@ test('the subagent model and clearing leftover folders can be changed in Setting
     await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.clear_leftover_folders === false)`, 'clearing to be turned off');
 });
 
+test('a schedule is made in Settings, switched off, run at once and removed', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('[data-schedule-new]');
+    await page.waitFor(`!!document.querySelector('#sch-name')`, 'the schedule dialog');
+    expect(await page.visible('#sch-weekday-field'), 'no day to pick for a daily one').toBe(false);
+    await page.eval(`(() => {
+        document.querySelector('#sch-name').value = 'Weekly tidy';
+        document.querySelector('#sch-prompt').value = 'Update the dependencies and fix what breaks.';
+        const repeat = document.querySelector('#sch-repeat');
+        repeat.value = 'weekly';
+        repeat.dispatchEvent(new Event('change', { bubbles: true }));
+        document.querySelector('#sch-time').value = '17:30';
+    })()`);
+    expect(await page.visible('#sch-weekday-field'), 'a weekly one picks its day').toBe(true);
+    await page.eval(`document.querySelector('#sch-weekday').value = '5'`);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog button', 'Add Schedule');
+    await page.waitFor(`document.querySelector('#settings-schedules')?.innerText.includes('Weekly tidy')`, 'the schedule to show');
+    const [saved] = await page.calls('save_schedule');
+    expect(saved.schedule).toMatchObject({ id: '', name: 'Weekly tidy', project_id: 'shop', repeat: 'weekly', weekday: 5, time: '17:30', on: true });
+    expect(await page.text('#settings-schedules')).toContain('Every Friday at 17:30 · shop · next');
+
+    await page.click('[data-schedule-toggle="schedule-1"]');
+    await page.waitFor(`document.querySelector('#settings-schedules')?.innerText.includes('· off')`, 'the schedule to be off');
+    await page.click('[data-schedule-run="schedule-1"]');
+    await page.waitFor(`window.vixenFake.callsOf('run_schedule_now').length === 1`, 'it to run now');
+    await page.waitFor(`document.querySelector('.toast')?.innerText.includes('Started “Weekly tidy”')`, 'a toast to name the task');
+    await page.waitFor(`!document.querySelector('.toast')`, 'the toast to go');
+
+    await page.click('[data-schedule-edit="schedule-1"]');
+    await page.waitFor(`document.querySelector('#sch-name')?.value === 'Weekly tidy'`, 'the dialog to open on it');
+    await page.clickText('#dialog button', 'Remove');
+    await page.waitFor(`!document.querySelector('#settings-schedules')?.innerText.includes('Weekly tidy')`, 'the schedule to go');
+});
+
+test('the composer’s + menu makes a schedule from what is typed', async () => {
+    const page = await open();
+    await page.click('#new-agent-input');
+    await page.type('Triage failing tests');
+    await page.click('[data-action="composer-more"]');
+    await page.clickText('.context-menu button', 'Schedule…');
+    await page.waitFor(`document.querySelector('#sch-name')?.value === 'Triage failing tests'`, 'the dialog to take what was typed');
+    expect(await page.eval<string>(`document.querySelector('#sch-prompt').value`)).toBe('Triage failing tests');
+    await page.clickText('#dialog button', 'Add Schedule');
+    await page.waitFor(`document.querySelector('#new-agent-input').value === ''`, 'the composer to empty');
+    await page.waitFor(`document.querySelector('.toast')?.innerText.includes('Scheduled every day at 09:00.')`, 'a toast to say when it runs');
+    const [saved] = await page.calls('save_schedule');
+    expect(saved.schedule).toMatchObject({ name: 'Triage failing tests', project_id: 'shop', repeat: 'daily', time: '09:00' });
+});
+
 test('a downloaded update shows a notice in the sidebar that restarts at once while no agent works', async () => {
     const page = await open();
     expect(await page.visible('#update-notice'), 'no notice before an update').toBe(false);

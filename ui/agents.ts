@@ -6,6 +6,7 @@ import * as Agents from './agents-logic.ts';
 import { Archive } from './archive-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
+import { scheduleFromComposer } from './schedules.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
 import { showShortcuts } from './shortcuts.ts';
 import type { MenuEntry } from './context-menu.ts';
@@ -1300,10 +1301,23 @@ function openComposerMore(button: HTMLElement | null): void {
     ContextMenu.open(box.left, box.bottom + 4, [
         { label: 'Attach images…', run: () => pickImages(form) },
         { label: 'Templates…', run: () => openTemplates(button) },
+        { label: 'Schedule…', disabled: !newTaskProject(), run: () => void scheduleTyped().catch(() => {}) },
         ContextMenu.SEPARATOR,
         { label: 'Lead a team', checked: agentState.leadChoice, run: () => handleAction('toggle-lead', null) },
         { label: 'Start after another task…', hidden: followable.length === 0, run: () => openStartAfter(button, followable) },
     ]);
+}
+
+/** Make a schedule from what's typed in the composer, for the project picked there. */
+async function scheduleTyped(): Promise<void> {
+    const project = newTaskProject();
+    if (!project) return;
+    const input = $<HTMLTextAreaElement>('#new-agent-input');
+    const saved = await scheduleFromComposer(project.id, input?.value ?? '', agentState.projects);
+    if (saved && input) {
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
 }
 
 function openStartAfter(button: HTMLElement, followable: AgentView[]): void {

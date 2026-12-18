@@ -5047,6 +5047,29 @@ a.panel-row {
     line-height: 1.45;
 }
 
+/* Fields side by side, such as a schedule's repeat, day and time. */
+.field-row {
+    display: flex;
+    gap: 10px;
+}
+
+.field-row > .field {
+    flex: 1;
+    min-width: 0;
+}
+
+.field-row > .field[hidden] {
+    display: none;
+}
+
+.schedule-actions {
+    gap: 8px;
+}
+
+.settings-help.error-text {
+    color: var(--red);
+}
+
 .field textarea.input {
     height: auto;
     padding: 7px 9px;
