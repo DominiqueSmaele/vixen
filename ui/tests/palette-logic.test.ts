@@ -15,6 +15,7 @@ test('before anything is typed ⌘K offers actions, a new task per project and t
         'New task',
         'Add project…',
         'Open Mail',
+        'Open Webhooks',
         'Open Services',
         'Open Settings',
         'Open Setup',

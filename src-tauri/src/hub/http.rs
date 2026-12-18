@@ -14,6 +14,8 @@ const IDLE: Duration = Duration::from_secs(120);
 #[derive(Debug, Default)]
 pub struct Request {
     pub method: String,
+    /// The path and query as they were sent, not decoded: what a forwarded request keeps.
+    pub target: String,
     pub path: String,
     pub query: Vec<(String, String)>,
     /// Names in lower case.
@@ -34,6 +36,7 @@ impl Request {
 #[derive(Debug)]
 pub struct Response {
     pub status: u16,
+    /// Empty when `headers` give it, as they do for an answer passed on from an app.
     pub content_type: &'static str,
     pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
@@ -59,16 +62,25 @@ where
     H: Fn(Request) -> F + Clone + Send + Sync + 'static,
     F: Future<Output = Response> + Send,
 {
+    serve_limited(listener, MAX_BODY, handler).await;
+}
+
+/// `serve`, turning away bodies bigger than `max_body` bytes with a 413.
+pub async fn serve_limited<H, F>(listener: TcpListener, max_body: usize, handler: H)
+where
+    H: Fn(Request) -> F + Clone + Send + Sync + 'static,
+    F: Future<Output = Response> + Send,
+{
     loop {
         let Ok((stream, _)) = listener.accept().await else { continue };
         let handler = handler.clone();
         tokio::spawn(async move {
-            let _ = connection(stream, handler).await;
+            let _ = connection(stream, max_body, handler).await;
         });
     }
 }
 
-async fn connection<H, F>(stream: TcpStream, handler: H) -> std::io::Result<()>
+async fn connection<H, F>(stream: TcpStream, max_body: usize, handler: H) -> std::io::Result<()>
 where
     H: Fn(Request) -> F,
     F: Future<Output = Response>,
@@ -76,11 +88,12 @@ where
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     loop {
-        let request = match tokio::time::timeout(IDLE, read_request(&mut reader)).await {
+        let request = match tokio::time::timeout(IDLE, read_request(&mut reader, max_body)).await {
             Ok(Ok(Some(request))) => request,
             Ok(Ok(None)) | Err(_) => return Ok(()),
             Ok(Err(error)) => {
-                write_response(&mut writer, &Response::text(400, error.to_string()), false).await?;
+                let status = if error.kind() == std::io::ErrorKind::FileTooLarge { 413 } else { 400 };
+                write_response(&mut writer, &Response::text(status, error.to_string()), false).await?;
                 return Ok(());
             }
         };
@@ -93,8 +106,9 @@ where
     }
 }
 
-async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Result<Option<Request>> {
+async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R, max_body: usize) -> std::io::Result<Option<Request>> {
     let invalid = |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string());
+    let too_big = || std::io::Error::new(std::io::ErrorKind::FileTooLarge, "The request body is too big.");
     let mut head = Vec::new();
     loop {
         let mut line = Vec::new();
@@ -120,6 +134,7 @@ async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Re
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let mut request = Request {
         method,
+        target: target.clone(),
         path: percent_decode(path),
         query: query
             .split('&')
@@ -136,8 +151,8 @@ async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Re
             let mut size = String::new();
             reader.read_line(&mut size).await?;
             let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or_default(), 16).map_err(|_| invalid("Bad chunk size."))?;
-            if request.body.len() + size > MAX_BODY {
-                return Err(invalid("The request body is too big."));
+            if request.body.len() + size > max_body {
+                return Err(too_big());
             }
             let mut chunk = vec![0; size + 2];
             reader.read_exact(&mut chunk).await?;
@@ -155,8 +170,8 @@ async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Re
         }
     } else if let Some(length) = request.header("content-length") {
         let length: usize = length.parse().map_err(|_| invalid("Bad content length."))?;
-        if length > MAX_BODY {
-            return Err(invalid("The request body is too big."));
+        if length > max_body {
+            return Err(too_big());
         }
         request.body = vec![0; length];
         reader.read_exact(&mut request.body).await?;
@@ -165,13 +180,10 @@ async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Re
 }
 
 async fn write_response<W: AsyncWriteExt + Unpin>(writer: &mut W, response: &Response, keep_alive: bool) -> std::io::Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\ncache-control: no-store\r\n",
-        response.status,
-        reason(response.status),
-        response.content_type,
-        response.body.len()
-    );
+    let mut head = format!("HTTP/1.1 {} {}\r\ncontent-length: {}\r\ncache-control: no-store\r\n", response.status, reason(response.status), response.body.len());
+    if !response.content_type.is_empty() {
+        head.push_str(&format!("content-type: {}\r\n", response.content_type));
+    }
     for (key, value) in &response.headers {
         head.push_str(&format!("{key}: {value}\r\n"));
     }
@@ -184,15 +196,36 @@ async fn write_response<W: AsyncWriteExt + Unpin>(writer: &mut W, response: &Res
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         202 => "Accepted",
         204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        410 => "Gone",
+        413 => "Content Too Large",
+        419 => "Page Expired",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
-        _ => "Internal Server Error",
+        // An app's own status, passed on: any phrase of its class will do.
+        _ => match status / 100 {
+            1 => "Informational",
+            2 => "Success",
+            3 => "Redirection",
+            4 => "Client Error",
+            _ => "Internal Server Error",
+        },
     }
 }
 

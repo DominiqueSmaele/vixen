@@ -4,6 +4,7 @@
 use super::{Hub, browser, team, worktree};
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
 use crate::mail::MailSummary;
+use crate::webhooks::WebhookSummary;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -62,6 +63,42 @@ const DEFS: &[Def] = &[
         name: "mail_clear",
         description: "Delete the mail this worktree's app sent (or, with all, every caught mail), to start a check from an empty inbox.",
         schema: || json!({"type": "object", "properties": {"all": {"type": "boolean", "description": "Delete every app's mail, not only this one's."}}}),
+        read_only: false,
+    },
+    Def {
+        name: "webhook_list",
+        description: "List the newest webhooks Vixen caught (from Mollie, Stripe and the like) with the status this worktree's app answered. By default only those sent to this worktree's app; set all to see every app's.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Only webhooks whose path contains this, such as /webhooks/mollie."},
+                "all": {"type": "boolean", "description": "Include webhooks sent to other apps."},
+                "limit": {"type": "integer", "description": "At most this many (default 20)."}
+            }})
+        },
+        read_only: true,
+    },
+    Def {
+        name: "webhook_read",
+        description: "Read one caught webhook: the request as it came (method, path, headers, body) and what the app answered (status, headers, the start of its body).",
+        schema: || json!({"type": "object", "properties": {"id": {"type": "string", "description": "The webhook's id from webhook_list."}}, "required": ["id"]}),
+        read_only: true,
+    },
+    Def {
+        name: "webhook_wait",
+        description: "Wait for a webhook to this worktree's app and read it: the first that arrived in the last minute and no wait returned yet, or else the next to arrive. Call it right after the action that makes the provider send one, such as paying in a test checkout. Gives up after timeout_seconds.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Only webhooks whose path contains this."},
+                "all": {"type": "boolean", "description": "Also webhooks to other apps."},
+                "timeout_seconds": {"type": "integer", "description": "How long to wait (default 30, at most 120)."}
+            }})
+        },
+        read_only: true,
+    },
+    Def {
+        name: "webhook_replay",
+        description: "Send a caught webhook to its app again, exactly as it came, for example after fixing the code that handles it. Returns the app's new answer.",
+        schema: || json!({"type": "object", "properties": {"id": {"type": "string", "description": "The webhook's id from webhook_list."}}, "required": ["id"]}),
         read_only: false,
     },
     Def {
@@ -147,6 +184,7 @@ pub fn instructions(hub: &Hub, agent: &str) -> String {
      - Mail the app sends is caught by Vixen, never delivered. Check it with mail_list, mail_read and mail_wait, for example to follow a verification or password reset link while testing.\n\
      - services lists Vixen's local MySQL, PostgreSQL, Redis and so on; service_start starts one if the app needs it.\n\
      - dev_server runs this worktree's app on its own port, so you can check pages with WebFetch or curl.\n\
+     - Webhooks from services such as Mollie or Stripe reach the app through Vixen's tunnel, when the user has it switched on. webhook_list, webhook_read and webhook_wait show what came in and how the app answered; webhook_replay sends one again.\n\
      - environment says how this worktree's app is set up."
     )
 }
@@ -178,6 +216,20 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
         },
         "mail_wait" => mail_wait(hub, agent, input).await,
         "mail_clear" => Ok(mail_clear(hub, agent, input["all"].as_bool().unwrap_or(false))),
+        "webhook_list" => webhook_list(hub, agent, input),
+        "webhook_read" => match text("id") {
+            Some(id) => webhook_read(hub, &id),
+            None => Err("id is required.".to_string()),
+        },
+        "webhook_wait" => webhook_wait(hub, agent, input).await,
+        "webhook_replay" => match (text("id"), hub.webhooks()) {
+            (Some(id), Some(webhooks)) => match webhooks.replay(&id).await {
+                Ok(webhook) => webhook_read(hub, &webhook.id),
+                Err(error) => Err(error),
+            },
+            (None, _) => Err("id is required.".to_string()),
+            (_, None) => Err(NO_WEBHOOKS.to_string()),
+        },
         "services" => Ok(services(hub)),
         "service_start" => match text("service") {
             Some(id) => hub.services.start(&id).await.map(|()| format!("{id} is running.")),
@@ -213,6 +265,14 @@ fn mail_user(hub: &Hub, agent: &str) -> Option<String> {
     hub.agents()?.agent(agent).ok()?.env.mail_user
 }
 
+/// The line about what Vixen set in the agent's `.env`, if anything. The webhook address
+/// changes with each tunnel, so only the current one, on its own line, is shown, even for
+/// agents saved while it was still recorded here.
+pub(super) fn set_by_vixen(changed: &[(String, String)]) -> Option<String> {
+    let set: Vec<String> = changed.iter().filter(|(key, _)| key != crate::webhooks::ENV_KEY).map(|(key, value)| format!("{key}={value}")).collect();
+    (!set.is_empty()).then(|| format!("Set in .env by Vixen: {}", set.join(", ")))
+}
+
 fn environment(hub: &Hub, agent: &str) -> String {
     let mut lines = Vec::new();
     match hub.agents().and_then(|agents| agents.agent(agent).ok()) {
@@ -230,9 +290,17 @@ fn environment(hub: &Hub, agent: &str) -> String {
             if let Some(user) = &env.mail_user {
                 lines.push(format!("Mail: caught by Vixen, tagged with SMTP username {user}"));
             }
-            if !env.changed.is_empty() {
-                lines.push(format!("Set in .env by Vixen: {}", env.changed.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join(", ")));
+            if let Some(webhooks) = hub.webhooks().filter(|_| env.port.is_some()) {
+                let (public, local) = webhooks.target_urls(&format!("agent:{agent}"));
+                match public {
+                    Some(url) => lines.push(format!("Webhooks: providers reach this app at {url}/<the app's path>; it's in the .env as {}", crate::webhooks::ENV_KEY)),
+                    None => lines.push("Webhooks: Vixen's tunnel is off; the user switches it on in Vixen's Webhooks view.".into()),
+                }
+                if let Some(local) = local {
+                    lines.push(format!("Webhooks on this Mac: {local}/<the app's path> reaches the app through Vixen's catcher, without the tunnel"));
+                }
             }
+            lines.extend(set_by_vixen(&env.changed));
             if let Some(dev) = hub.agents().and_then(|agents| agents.dev_server(agent).ok()) {
                 lines.push(format!(
                     "Dev server: {}{}",
@@ -330,6 +398,83 @@ fn mail_clear(hub: &Hub, agent: &str, all: bool) -> String {
         hub.mail.delete(id);
     }
     format!("Deleted {} {}.", doomed.len(), if doomed.len() == 1 { "mail" } else { "mails" })
+}
+
+const NO_WEBHOOKS: &str = "Vixen's webhook catcher isn't running.";
+
+fn webhook_matches(webhook: &WebhookSummary, target: Option<&str>, path: Option<&str>) -> bool {
+    target.is_none_or(|target| webhook.target == target) && path.is_none_or(|path| webhook.path.contains(path))
+}
+
+/// The target this agent's webhooks go to, unless all are wanted.
+fn webhook_target(agent: &str, input: &Value) -> Option<String> {
+    (!input["all"].as_bool().unwrap_or(false)).then(|| format!("agent:{agent}"))
+}
+
+fn webhook_line(webhook: &WebhookSummary) -> String {
+    let answer = match (webhook.status, &webhook.error) {
+        (Some(status), _) => format!("answered {status} in {} ms", webhook.duration_ms),
+        (None, Some(error)) => format!("not delivered: {error}"),
+        (None, None) => "not delivered".into(),
+    };
+    format!(
+        "{}  {}  {} {}  to {}  {answer}",
+        webhook.id,
+        webhook.received_at.get(..19).unwrap_or(&webhook.received_at).replace('T', " "),
+        webhook.method,
+        webhook.path,
+        webhook.target_label
+    )
+}
+
+fn webhook_list(hub: &Hub, agent: &str, input: &Value) -> Result<String, String> {
+    let webhooks = hub.webhooks().ok_or(NO_WEBHOOKS)?;
+    let target = webhook_target(agent, input);
+    let limit = input["limit"].as_u64().and_then(|limit| usize::try_from(limit).ok()).unwrap_or(MAIL_LIST_LIMIT).clamp(1, 200);
+    let found: Vec<WebhookSummary> = webhooks.store.list().into_iter().filter(|webhook| webhook_matches(webhook, target.as_deref(), input["path"].as_str())).take(limit).collect();
+    if found.is_empty() {
+        return Ok(if target.is_some() { "No caught webhooks for this worktree's app. Set all to see other apps' webhooks.".into() } else { "No caught webhooks.".into() });
+    }
+    let mut out = format!("{} newest first:\n", if found.len() == 1 { "1 webhook".to_string() } else { format!("{} webhooks", found.len()) });
+    out.push_str(&found.iter().map(webhook_line).collect::<Vec<_>>().join("\n"));
+    Ok(out)
+}
+
+fn webhook_read(hub: &Hub, id: &str) -> Result<String, String> {
+    let detail = hub.webhooks().ok_or(NO_WEBHOOKS)?.store.detail(id)?;
+    let summary = &detail.summary;
+    let headers = |list: &[(String, String)]| list.iter().map(|(name, value)| format!("{name}: {value}")).collect::<Vec<_>>().join("\n");
+    let mut out = format!("{} {}\nFor: {}\nReceived: {}\n", summary.method, summary.path, summary.target_label, summary.received_at);
+    if let Some(original) = &summary.replay_of {
+        out.push_str(&format!("A replay of: {original}\n"));
+    }
+    out.push_str(&format!("\n{}\n\n{}\n", headers(&detail.headers), if detail.body.is_empty() { "(no body)" } else { detail.body.as_str() }));
+    match (summary.status, &summary.error) {
+        (Some(status), _) => out.push_str(&format!(
+            "\nThe app answered {status} in {} ms:\n{}\n\n{}\n",
+            summary.duration_ms,
+            headers(&detail.response_headers),
+            if detail.response_body.is_empty() { "(no body)" } else { detail.response_body.as_str() }
+        )),
+        (None, Some(error)) => out.push_str(&format!("\nNot delivered: {error}\n")),
+        (None, None) => {}
+    }
+    Ok(out)
+}
+
+async fn webhook_wait(hub: &Hub, agent: &str, input: &Value) -> Result<String, String> {
+    let webhooks = hub.webhooks().ok_or(NO_WEBHOOKS)?;
+    let target = webhook_target(agent, input);
+    let timeout = input["timeout_seconds"].as_u64().unwrap_or(30).clamp(1, MAX_WAIT);
+    let path = input["path"].as_str().map(str::to_string);
+    match webhooks.wait(Duration::from_secs(timeout), |webhook| webhook_matches(webhook, target.as_deref(), path.as_deref())).await {
+        Some(webhook) => webhook_read(hub, &webhook.id),
+        None => Err(format!(
+            "No matching webhook arrived within {}.{}",
+            super::seconds(timeout),
+            if webhooks.is_on() { "" } else { " Vixen's tunnel is off, so none can come from outside; ask the user to switch it on in Vixen's Webhooks view." }
+        )),
+    }
 }
 
 fn services(hub: &Hub) -> String {

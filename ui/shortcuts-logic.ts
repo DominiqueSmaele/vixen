@@ -7,6 +7,7 @@ export type Action =
     | 'agents'
     | 'mail'
     | 'services'
+    | 'webhooks'
     | 'settings'
     | 'next-task'
     | 'previous-task'
@@ -24,7 +25,7 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'new-task', keys: '⌘N', label: 'New task' },
     { action: 'palette', keys: '⌘K', label: 'Start, open or find anything' },
     { action: 'focus-message', keys: '⌘L', label: 'Write a message' },
-    { action: 'find-task', keys: '⌘F', label: 'Search tasks (in Mail: search mail)' },
+    { action: 'find-task', keys: '⌘F', label: 'Search tasks (in Mail and Webhooks: search them)' },
     { action: 'previous-task', keys: '⌥⌘↑', label: 'Previous task' },
     { action: 'next-task', keys: '⌥⌘↓', label: 'Next task' },
     { action: 'stop', keys: '⌘.', label: 'Stop the agent' },
@@ -33,6 +34,7 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'agents', keys: '⌘1', label: 'Tasks' },
     { action: 'mail', keys: '⌘2', label: 'Mail' },
     { action: 'services', keys: '⌘3', label: 'Services' },
+    { action: 'webhooks', keys: '⌘4', label: 'Webhooks' },
     { action: 'settings', keys: '⌘,', label: 'Settings' },
     { action: 'shortcuts', keys: '⌘/', label: 'Keyboard shortcuts' },
 ];
@@ -71,6 +73,7 @@ export function actionFor(press: Press): Action | null {
         '1': 'agents',
         '2': 'mail',
         '3': 'services',
+        '4': 'webhooks',
         ',': 'settings',
         '/': 'shortcuts',
     };

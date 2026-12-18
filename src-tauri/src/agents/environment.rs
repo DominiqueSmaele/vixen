@@ -249,6 +249,18 @@ pub fn plan(inputs: &Inputs) -> Plan {
     plan
 }
 
+/// Where the app of a `.env` answers on this Mac: its first address key, such as `APP_URL`.
+/// An error says why there's none, or that it isn't on this Mac.
+pub fn local_app_url(text: &str) -> Result<String, String> {
+    let vars = parse(text);
+    let (key, value) = first(&vars, URL_KEYS).filter(|(_, value)| !value.is_empty()).ok_or("Its .env has no APP_URL, so Vixen doesn't know where its app answers.")?;
+    let (_, url) = parse_url(value).ok_or_else(|| format!("Its {key} isn't an address Vixen can read."))?;
+    if !is_local(url.host_str().unwrap_or_default()) {
+        return Err(format!("Its {key} ({value}) isn't on this Mac, so Vixen doesn't send webhooks there."));
+    }
+    Ok(value.trim_end_matches('/').to_string())
+}
+
 /// `KEY=value` pairs of a `.env`, quotes taken off.
 pub fn parse(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -457,6 +469,14 @@ mod tests {
         let long = LARAVEL.replace("DB_DATABASE=shop", &format!("DB_DATABASE={}", "x".repeat(60)));
         let plan = plan(&Inputs { slug: &"very-long-task-name-".repeat(4), ..inputs(&long) });
         assert!(plan.database.unwrap().name.len() <= 63);
+    }
+
+    #[test]
+    fn finds_where_a_projects_own_app_answers_on_this_mac() {
+        assert_eq!(local_app_url("APP_URL=https://gloed.test/\n"), Ok("https://gloed.test".into()));
+        assert_eq!(local_app_url("NEXTAUTH_URL=http://localhost:3000\n"), Ok("http://localhost:3000".into()));
+        assert!(local_app_url("APP_URL=https://shop.example.com\n").unwrap_err().contains("isn't on this Mac"));
+        assert!(local_app_url("DB_DATABASE=shop\n").unwrap_err().contains("no APP_URL"));
     }
 
     #[test]
