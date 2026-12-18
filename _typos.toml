@@ -3,6 +3,8 @@
 [default.extend-words]
 # SMTP's greeting command.
 HELO = "HELO"
+# ngrok's log level for errors.
+eror = "eror"
 
 [files]
 extend-exclude = ["src-tauri/Cargo.lock", "src-tauri/gen/", "src-tauri/icons/"]

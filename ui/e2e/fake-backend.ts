@@ -22,6 +22,9 @@ import type { UpdateStatus } from '../rust/UpdateStatus.ts';
 import type { Usage } from '../rust/Usage.ts';
 import type { TaskSize } from '../rust/TaskSize.ts';
 import type { Spending } from '../rust/Spending.ts';
+import type { WebhookDetail } from '../rust/WebhookDetail.ts';
+import type { WebhookStatus } from '../rust/WebhookStatus.ts';
+import type { WebhookSummary } from '../rust/WebhookSummary.ts';
 import { agent, fileDiff, project, provider } from '../tests/fixtures.ts';
 
 type Handler = (event: { payload: unknown }) => void;
@@ -157,6 +160,108 @@ const mailDetail: MailDetail = {
     issues: [],
 };
 
+const webhooks: WebhookSummary[] = [
+    {
+        id: 'w1',
+        received_at: new Date(Date.now() - 60_000).toISOString(),
+        target: 'agent:ready',
+        target_label: 'Add a confirmation page after signing up',
+        project: 'shop',
+        method: 'POST',
+        path: '/webhooks/mollie',
+        content_type: 'application/x-www-form-urlencoded',
+        size: 16,
+        status: 200,
+        error: null,
+        duration_ms: 48,
+        replay_of: null,
+    },
+    {
+        id: 'w0',
+        received_at: new Date(Date.now() - 600_000).toISOString(),
+        target: 'project:shop',
+        target_label: 'shop',
+        project: 'shop',
+        method: 'POST',
+        path: '/stripe/webhook',
+        content_type: 'application/json',
+        size: 60,
+        status: null,
+        error: 'Nothing answers at https://shop.test. Start the app, then replay the webhook.',
+        duration_ms: 3,
+        replay_of: null,
+    },
+];
+
+const webhookDetail: WebhookDetail = {
+    summary: webhooks[0],
+    headers: [
+        ['content-type', 'application/x-www-form-urlencoded'],
+        ['user-agent', 'Mollie HTTP client'],
+    ],
+    body: 'id=tr_WDqYK6vllg',
+    response_headers: [['content-type', 'text/plain']],
+    response_body: 'Payment tr_WDqYK6vllg is paid.',
+};
+
+/** The tunnel, off until a test switches it on. */
+const tunnel = { on: false, settings: { provider: 'cloudflared', ngrok_domain: '', expose_subdomain: '', expose_domain: '' } as WebhookStatus['settings'] };
+
+function webhookStatus(): WebhookStatus {
+    const url = tunnel.on ? 'https://dense-quiet-river-fox.trycloudflare.com' : null;
+    return {
+        state: tunnel.on ? 'on' : 'off',
+        provider: tunnel.settings.provider,
+        url,
+        error: null,
+        port: 2590,
+        targets: [
+            {
+                id: 'project:shop',
+                label: 'shop',
+                project: 'shop',
+                is_agent: false,
+                url: url && `${url}/5b2f0c1e9a7d4e3f8c6b1a2d3e4f5a6b`,
+                local_url: 'http://127.0.0.1:2590/5b2f0c1e9a7d4e3f8c6b1a2d3e4f5a6b',
+                app_url: 'https://shop.test',
+                problem: null,
+            },
+            {
+                id: 'agent:ready',
+                label: 'Add a confirmation page after signing up',
+                project: 'shop',
+                is_agent: true,
+                url: url && `${url}/0e1d2c3b4a5968778695a4b3c2d1e0f1`,
+                local_url: 'http://127.0.0.1:2590/0e1d2c3b4a5968778695a4b3c2d1e0f1',
+                app_url: 'http://127.0.0.1:8101',
+                problem: null,
+            },
+        ],
+        providers: [
+            {
+                id: 'cloudflared',
+                name: 'Cloudflare Tunnel',
+                path: '/opt/homebrew/bin/cloudflared',
+                install_help: 'Install it with `brew install cloudflared`.',
+                installable: true,
+                has_key: false,
+                needs_key: false,
+            },
+            { id: 'ngrok', name: 'ngrok', path: null, install_help: 'Install it with `brew install ngrok`.', installable: true, has_key: false, needs_key: true },
+            {
+                id: 'expose',
+                name: 'Expose',
+                path: '/Users/me/Library/Application Support/Herd/bin/expose',
+                install_help: 'Herd comes with it.',
+                installable: false,
+                has_key: false,
+                needs_key: false,
+            },
+        ],
+        settings: tunnel.settings,
+    };
+}
+
 function service(fields: Partial<ServiceView> & Pick<ServiceView, 'id' | 'name' | 'port'>): ServiceView {
     return {
         kind: fields.id,
@@ -234,6 +339,7 @@ const preferences: Preferences = {
     keep_awake: true,
     subagent_model: '',
     clear_leftover_folders: true,
+    code_map: true,
     editor: 'Visual Studio Code',
     terminal: 'Terminal',
     sound: '',
@@ -492,6 +598,26 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return scenario.spending ?? { since: '2026-12-12', total_usd: 0.45, projects: [{ id: 'shop', cost_usd: 0.45 }], providers: [{ id: 'claude_code', cost_usd: 0.45 }] };
         case 'claude_usage':
             return state.usage;
+        case 'webhook_status':
+            return webhookStatus();
+        case 'list_webhooks':
+            return webhooks;
+        case 'get_webhook':
+            return { ...webhookDetail, summary: webhooks.find((webhook) => webhook.id === args.id) ?? webhooks[0] };
+        case 'switch_webhooks':
+            tunnel.on = Boolean(args.on);
+            emit('webhooks-changed', webhookStatus());
+            return webhookStatus();
+        case 'save_webhook_settings':
+            tunnel.settings = args.settings as WebhookStatus['settings'];
+            return webhookStatus();
+        case 'replay_webhook':
+            return { ...webhooks[0], id: 'w2', replay_of: String(args.id) };
+        case 'renew_webhook_address':
+            return webhookStatus();
+        case 'delete_webhook':
+        case 'clear_webhooks':
+            return null;
         case 'get_settings':
             return settingsView();
         case 'create_agent': {

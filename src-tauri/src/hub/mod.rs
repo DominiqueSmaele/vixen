@@ -2,10 +2,12 @@
 //! Code reaches them as an MCP server; agents in Vixen's engine call the same tools directly.
 
 mod browser;
+mod code;
 pub mod http;
 mod mail_api;
 pub mod team;
 mod tools;
+mod webhook_api;
 mod worktree;
 pub use worktree::research_models;
 
@@ -43,6 +45,8 @@ pub struct Hub {
     agents: OnceLock<Weak<AgentManager>>,
     /// The headless browser agents try their app in.
     browser: OnceLock<Arc<crate::browser::Browser>>,
+    /// The webhooks Vixen caught for apps on this Mac.
+    webhooks: OnceLock<Arc<crate::webhooks::Webhooks>>,
     /// Each caller's secret for the MCP endpoint, so one agent can't act as another.
     tokens: Mutex<HashMap<String, Caller>>,
     port: AtomicU16,
@@ -76,6 +80,7 @@ impl Hub {
             services,
             agents: OnceLock::new(),
             browser: OnceLock::new(),
+            webhooks: OnceLock::new(),
             tokens: Mutex::new(HashMap::new()),
             port: AtomicU16::new(0),
             mail_events,
@@ -97,6 +102,14 @@ impl Hub {
         self.browser.get()
     }
 
+    pub fn set_webhooks(&self, webhooks: Arc<crate::webhooks::Webhooks>) {
+        let _ = self.webhooks.set(webhooks);
+    }
+
+    pub fn webhooks(&self) -> Option<&Arc<crate::webhooks::Webhooks>> {
+        self.webhooks.get()
+    }
+
     /// The window's page has loaded: it asks for the tasks first.
     pub fn ui_loaded(&self) {
         self.ui_loaded.store(true, Ordering::Relaxed);
@@ -111,6 +124,7 @@ impl Hub {
             "version": env!("CARGO_PKG_VERSION"),
             "mcp": "/mcp",
             "mails": "/api/mails",
+            "webhooks": "/api/webhooks",
             "claude_code": agents.as_ref().and_then(|agents| agents.claude_path()).map(|path| path.display().to_string()),
             "agent_path": agents.as_ref().and_then(|agents| agents.agent_path()),
             "projects": agents.as_ref().map_or(0, |agents| agents.projects().len()),
@@ -189,9 +203,8 @@ impl Hub {
 
     async fn handle(self: Arc<Self>, request: Request) -> Response {
         // A web page in the user's browser must never reach the hub, even by DNS rebinding.
-        let host = request.header("host").unwrap_or_default();
-        let local_host = host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]");
-        let origin_ok = request.header("origin").is_none_or(|origin| origin.starts_with("http://127.0.0.1") || origin.starts_with("http://localhost"));
+        let local_host = is_local_authority(request.header("host").unwrap_or_default());
+        let origin_ok = request.header("origin").is_none_or(|origin| origin.strip_prefix("http://").is_some_and(is_local_authority));
         if !local_host || !origin_ok {
             return Response::text(403, "Vixen's hub only answers programs on this Mac.");
         }
@@ -200,7 +213,10 @@ impl Hub {
             "/" => Response::json(200, &self.status()),
             _ => match mail_api::answer(&self, &request).await {
                 Some(response) => response,
-                None => Response::text(404, "Not found"),
+                None => match webhook_api::answer(&self, &request).await {
+                    Some(response) => response,
+                    None => Response::text(404, "Not found"),
+                },
             },
         }
     }
@@ -301,7 +317,7 @@ impl Hub {
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": SERVER_NAME, "title": "Vixen", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app, a headless browser to try it in, and its fellow agents."
+                "instructions": "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app, a headless browser to try it in, a map of the project's code, and its fellow agents."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(
@@ -331,7 +347,12 @@ impl Hub {
         if !caller.research {
             return tools::specs(self, &caller.agent);
         }
-        self.agents().and_then(|agents| agents.vixen_tools(&caller.agent)).map(|vixen| worktree::research_specs(&vixen)).unwrap_or_default()
+        let mut specs = self.agents().and_then(|agents| agents.vixen_tools(&caller.agent)).map(|vixen| worktree::research_specs(&vixen)).unwrap_or_default();
+        // The code map only looks, and finding things is what a research session is for.
+        if code::offered(self) {
+            specs.extend(code::specs());
+        }
+        specs
     }
 
     /// Run a call as its own task, so a cancellation or the agent stopping can end it:
@@ -343,7 +364,7 @@ impl Hub {
             if let Some(refusal) = hub.agents().and_then(|agents| agents.refusal(&caller_now.agent, &name, &arguments)) {
                 return fail(refusal);
             }
-            if !caller_now.research {
+            if !caller_now.research || (code::is_code_tool(&name) && code::offered(&hub)) {
                 return tools::call(&hub, &caller_now.agent, &name, &arguments).await;
             }
             match hub.agents().and_then(|agents| agents.vixen_tools(&caller_now.agent)) {
@@ -446,12 +467,27 @@ impl Extras for EngineTools {
     }
 }
 
+/// Whether `authority` (`host` or `host:port`, from a Host header or an origin) is this Mac.
+/// The host is compared whole: `localhost.evil.com` is a web page's, however it begins.
+fn is_local_authority(authority: &str) -> bool {
+    // `[::1]:2580` or `localhost:2580`, each with or without its port.
+    let (host, rest) = match authority.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some(split) => split,
+            None => return false,
+        },
+        None => authority.find(':').map_or((authority, ""), |at| authority.split_at(at)),
+    };
+    let port_ok = rest.is_empty() || rest.strip_prefix(':').is_some_and(|port| port.parse::<u16>().is_ok());
+    port_ok && matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
 /// A number of seconds, as a person would write it.
 pub(crate) fn seconds(count: u64) -> String {
     if count == 1 { "1 second".into() } else { format!("{count} seconds") }
 }
 
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     let mut bytes = [0u8; 24];
     if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
         use std::io::Read;

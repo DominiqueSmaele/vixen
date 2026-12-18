@@ -1,0 +1,643 @@
+//! The languages the code map reads, and what it takes from one file: its definitions
+//! (functions, types, methods, constants, with their lines, how they're declared and the first
+//! line of their doc comment), what it imports, and what the file says it is for. Each language
+//! is a tree-sitter grammar and two queries on it, one for definitions and one for imports.
+
+use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
+
+/// The longest declaration kept for a definition; longer ones are cut with an ellipsis.
+const MAX_SIGNATURE: usize = 200;
+/// The longest doc line kept for a definition or a file.
+const MAX_DOC: usize = 160;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lang {
+    Rust,
+    TypeScript,
+    Tsx,
+    JavaScript,
+    Php,
+    Python,
+    Go,
+}
+
+/// Every language the code map reads, in the order the map lists them.
+pub const LANGS: [Lang; 7] = [Lang::Rust, Lang::TypeScript, Lang::Tsx, Lang::JavaScript, Lang::Php, Lang::Python, Lang::Go];
+
+impl Lang {
+    /// The language of a file, by its name; None for one the code map doesn't read.
+    pub fn of(path: &str) -> Option<Self> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        // Blade templates are HTML with directives: the PHP grammar finds nothing in them.
+        if name.ends_with(".blade.php") {
+            return None;
+        }
+        match name.rsplit_once('.')?.1 {
+            "rs" => Some(Self::Rust),
+            "ts" | "mts" | "cts" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
+            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "php" => Some(Self::Php),
+            "py" | "pyi" => Some(Self::Python),
+            "go" => Some(Self::Go),
+            _ => None,
+        }
+    }
+
+    /// Its name, as people write it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::TypeScript => "TypeScript",
+            Self::Tsx => "TSX",
+            Self::JavaScript => "JavaScript",
+            Self::Php => "PHP",
+            Self::Python => "Python",
+            Self::Go => "Go",
+        }
+    }
+
+    fn grammar(self) -> Language {
+        match self {
+            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+            Self::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+            Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
+        }
+    }
+
+    fn sources(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Rust => (RUST_DEFINITIONS, RUST_IMPORTS),
+            Self::TypeScript | Self::Tsx => (TYPESCRIPT_DEFINITIONS, SCRIPT_IMPORTS),
+            Self::JavaScript => (JAVASCRIPT_DEFINITIONS, SCRIPT_IMPORTS),
+            Self::Php => (PHP_DEFINITIONS, PHP_IMPORTS),
+            Self::Python => (PYTHON_DEFINITIONS, PYTHON_IMPORTS),
+            Self::Go => (GO_DEFINITIONS, GO_IMPORTS),
+        }
+    }
+
+    /// The language's two queries, compiled the first time they're needed.
+    fn queries(self) -> &'static Queries {
+        static COMPILED: [OnceLock<Queries>; 7] = [const { OnceLock::new() }; 7];
+        let slot = LANGS.iter().position(|lang| *lang == self).unwrap_or_default();
+        COMPILED[slot].get_or_init(|| {
+            let grammar = self.grammar();
+            let (definitions, imports) = self.sources();
+            // The queries are fixed text, checked by the tests for every language.
+            Queries {
+                definitions: Query::new(&grammar, definitions).expect("the definitions query fits its grammar"),
+                imports: Query::new(&grammar, imports).expect("the imports query fits its grammar"),
+            }
+        })
+    }
+
+    /// Parse `source`; None only if tree-sitter gave up, which it does for no input it's given.
+    pub fn parse(self, source: &str) -> Option<Tree> {
+        let mut parser = Parser::new();
+        parser.set_language(&self.grammar()).ok()?;
+        parser.parse(source, None)
+    }
+}
+
+struct Queries {
+    definitions: Query,
+    imports: Query,
+}
+
+/// What a definition is. A function inside a type, an `impl` or a trait is a method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Function,
+    Method,
+    Class,
+    Struct,
+    Enum,
+    Interface,
+    Trait,
+    Type,
+    Module,
+    Constant,
+    Macro,
+    Impl,
+}
+
+/// Every kind, for the tools' schemas.
+pub const KINDS: [&str; 12] = ["function", "method", "class", "struct", "enum", "interface", "trait", "type", "module", "constant", "macro", "impl"];
+
+impl Kind {
+    /// The kind a query capture or a tool's input names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "function" => Self::Function,
+            "method" => Self::Method,
+            "class" => Self::Class,
+            "struct" => Self::Struct,
+            "enum" => Self::Enum,
+            "interface" => Self::Interface,
+            "trait" => Self::Trait,
+            "type" => Self::Type,
+            "module" => Self::Module,
+            "constant" => Self::Constant,
+            "macro" => Self::Macro,
+            "impl" => Self::Impl,
+            _ => return None,
+        })
+    }
+
+    /// Its name in the tools' input and output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Function => "function",
+            Self::Method => "method",
+            Self::Class => "class",
+            Self::Struct => "struct",
+            Self::Enum => "enum",
+            Self::Interface => "interface",
+            Self::Trait => "trait",
+            Self::Type => "type",
+            Self::Module => "module",
+            Self::Constant => "constant",
+            Self::Macro => "macro",
+            Self::Impl => "impl",
+        }
+    }
+
+    /// Types and their kin: what a file is mostly about.
+    pub fn is_type(self) -> bool {
+        matches!(self, Self::Class | Self::Struct | Self::Enum | Self::Interface | Self::Trait | Self::Type | Self::Impl)
+    }
+
+    /// Whatever is defined in it is one of its members, not a definition of the file's own.
+    fn holds_members(self) -> bool {
+        matches!(self, Self::Class | Self::Struct | Self::Enum | Self::Interface | Self::Trait | Self::Impl)
+    }
+
+    fn is_function(self) -> bool {
+        matches!(self, Self::Function | Self::Method)
+    }
+}
+
+/// One definition in a file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Symbol {
+    pub name: String,
+    pub kind: Kind,
+    /// Its first and last line, counting from 1.
+    pub start: u32,
+    pub end: u32,
+    /// The line its name is on, which comes after any attributes or decorators.
+    #[serde(default)]
+    pub name_line: u32,
+    /// How it's declared: its text up to its body, on one line, shortened.
+    pub signature: String,
+    /// The first line of its doc comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// The definition it's inside, as an index into the file's symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u32>,
+}
+
+/// What the code map knows about one file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileSymbols {
+    pub lang: Lang,
+    pub lines: u32,
+    /// Bigger than the map reads: nothing in it is known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub too_big: bool,
+    /// What the file says it is for: the first line of its opening comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// In the order they appear, outer definitions before what's inside them.
+    #[serde(default)]
+    pub symbols: Vec<Symbol>,
+    /// What it imports, as written (a Rust `mod x;` is `self::x`), without duplicates.
+    #[serde(default)]
+    pub imports: Vec<String>,
+}
+
+/// Read one file's definitions, imports and opening comment.
+pub fn read(lang: Lang, source: &str) -> FileSymbols {
+    let lines = u32::try_from(source.lines().count()).unwrap_or(u32::MAX);
+    let Some(tree) = lang.parse(source) else {
+        return FileSymbols { lang, lines, too_big: false, about: None, symbols: Vec::new(), imports: Vec::new() };
+    };
+    let root = tree.root_node();
+    FileSymbols { lang, lines, too_big: false, about: about(lang, root, source), symbols: definitions(lang, root, source), imports: imports(lang, root, source) }
+}
+
+/// Whether the text from `start` to `end` is a name in code: not inside a comment or a
+/// string, and not a PHP `$variable`, which only shares the name.
+pub fn is_name_at(tree: &Tree, start: usize, end: usize) -> bool {
+    tree.root_node().descendant_for_byte_range(start, end).is_some_and(|node| {
+        node.start_byte() == start
+            && node.end_byte() == end
+            && (node.kind() == "name" || node.kind().ends_with("identifier"))
+            && node.parent().is_none_or(|parent| parent.kind() != "variable_name")
+    })
+}
+
+/// A definition found by the query, before it knows what it's inside.
+struct Found<'tree> {
+    node: Node<'tree>,
+    name: String,
+    /// The line its name is on, counting from 0.
+    name_row: usize,
+    kind: Kind,
+    /// The query pattern that found it: where two find the same node, the first one wins.
+    pattern: usize,
+}
+
+fn definitions(lang: Lang, root: Node, source: &str) -> Vec<Symbol> {
+    let query = &lang.queries().definitions;
+    let names = query.capture_names();
+    let mut found: Vec<Found> = Vec::new();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, root, source.as_bytes());
+    while let Some(found_match) = matches.next() {
+        let (mut node, mut name, mut kind, mut name_row) = (None, None, None, 0);
+        for capture in found_match.captures() {
+            let capture_name = names.get(usize::try_from(capture.index).unwrap_or(usize::MAX)).copied().unwrap_or_default();
+            if capture_name == "name" {
+                name = capture.node.utf8_text(source.as_bytes()).ok().map(str::to_string);
+                name_row = capture.node.start_position().row;
+            } else if let Some(captured) = Kind::from_name(capture_name) {
+                (node, kind) = (Some(capture.node), Some(captured));
+            }
+        }
+        if let (Some(node), Some(name), Some(kind)) = (node, name, kind) {
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            found.push(Found { node, name, name_row, kind, pattern: found_match.pattern_index });
+        }
+    }
+    // Outer definitions first, so each one's container comes before it.
+    found.sort_by_key(|item| (item.node.start_byte(), std::cmp::Reverse(item.node.end_byte()), item.pattern));
+    found.dedup_by(|later, earlier| later.node.id() == earlier.node.id());
+
+    let mut symbols: Vec<Symbol> = Vec::new();
+    // The definitions the current one may be inside, outermost first, as indexes into `symbols`.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    for item in found {
+        let (start, end) = (item.node.start_byte(), item.node.end_byte());
+        while open.last().is_some_and(|&(_, open_end)| start >= open_end) {
+            open.pop();
+        }
+        let parent = open.last().map(|&(index, _)| index);
+        // What's defined inside a function is its own business, not part of the file's outline.
+        if parent.is_some_and(|index| symbols[index].kind.is_function()) {
+            continue;
+        }
+        let kind = match (item.kind, parent) {
+            (Kind::Function, Some(index)) if symbols[index].kind.holds_members() => Kind::Method,
+            (kind, _) => kind,
+        };
+        open.push((symbols.len(), end));
+        symbols.push(Symbol {
+            name: item.name,
+            kind,
+            start: line_number(item.node.start_position().row),
+            name_line: line_number(item.name_row),
+            end: line_number(item.node.end_position().row),
+            signature: signature(item.node, source),
+            doc: doc(lang, item.node, source),
+            parent: parent.and_then(|index| u32::try_from(index).ok()),
+        });
+    }
+    symbols
+}
+
+fn imports(lang: Lang, root: Node, source: &str) -> Vec<String> {
+    let query = &lang.queries().imports;
+    let mut imports: Vec<String> = Vec::new();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, root, source.as_bytes());
+    while let Some(found_match) = matches.next() {
+        for capture in found_match.captures().iter().filter(|capture| query.capture_names().get(usize::try_from(capture.index).unwrap_or(usize::MAX)) == Some(&"import")) {
+            let Ok(text) = capture.node.utf8_text(source.as_bytes()) else { continue };
+            let text = text.trim().trim_matches(['"', '\'', '`']);
+            let written = if capture.node.kind() == "identifier" && lang == Lang::Rust { vec![format!("self::{text}")] } else { expand(lang, text) };
+            for import in written {
+                if !import.is_empty() && !imports.contains(&import) {
+                    imports.push(import);
+                }
+            }
+        }
+    }
+    imports
+}
+
+/// One import as the separate paths it names: Rust's `a::{b, c::d}` is `a::b` and `a::c::d`,
+/// and PHP's `use A\{B, C as D};` is `A\B` and `A\C`.
+fn expand(lang: Lang, text: &str) -> Vec<String> {
+    let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match lang {
+        Lang::Rust => {}
+        Lang::Php => {
+            let statement = text.trim_end_matches(';').trim();
+            let statement = statement.strip_prefix("use ").unwrap_or(statement).trim();
+            let statement = statement.strip_prefix("function ").or_else(|| statement.strip_prefix("const ")).unwrap_or(statement);
+            text = statement.trim_start_matches('\\').to_string();
+        }
+        _ => return vec![text],
+    }
+    // A brace group adds each of its parts to what comes before it; outside one, commas
+    // separate whole imports, as in PHP's `use A, B;`.
+    let (prefix, inner) = match text.find('{') {
+        Some(open) => (&text[..open], text[open + 1..].trim_end().strip_suffix('}').unwrap_or(&text[open + 1..])),
+        None if text.contains(',') => ("", text.as_str()),
+        // `a::b as c` names `a::b`.
+        None => return vec![text.split(" as ").next().unwrap_or_default().replace(' ', "")],
+    };
+    let mut parts = Vec::new();
+    let (mut depth, mut from) = (0usize, 0usize);
+    for (at, character) in inner.char_indices() {
+        match character {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&inner[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&inner[from..]);
+    let prefix = prefix.trim();
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .flat_map(|part| if lang == Lang::Php { expand_php_part(prefix, part) } else { expand(lang, &format!("{prefix}{part}")) })
+        .map(|path| path.strip_suffix("::self").map(str::to_string).unwrap_or(path))
+        .collect()
+}
+
+fn expand_php_part(prefix: &str, part: &str) -> Vec<String> {
+    let name = part.split(" as ").next().unwrap_or_default().trim().trim_start_matches('\\');
+    vec![format!("{prefix}{name}")]
+}
+
+fn line_number(row: usize) -> u32 {
+    u32::try_from(row + 1).unwrap_or(u32::MAX)
+}
+
+/// How a definition is declared: its text up to its body, else its first line, on one line.
+fn signature(node: Node, source: &str) -> String {
+    // PHP attributes and TypeScript decorators are part of a class's node; the declaration follows them.
+    let mut cursor = node.walk();
+    let declared = node
+        .children(&mut cursor)
+        .find(|child| !matches!(child.kind(), "attribute_list" | "decorator" | "attribute_item" | "comment"))
+        .map_or(node.start_byte(), |child| child.start_byte());
+    let text = if let Some(body) = node.child_by_field_name("body").filter(|body| body.start_byte() > declared) {
+        &source[declared..body.start_byte()]
+    } else {
+        // From the declaration around it, so `export const x = …` keeps its `export const`.
+        let mut start = node;
+        while let Some(parent) = start.parent().filter(|parent| WRAPPERS.contains(&parent.kind()) && parent.start_position().row == node.start_position().row) {
+            start = parent;
+        }
+        let line_end = source[node.start_byte()..].find('\n').map_or(source.len(), |at| node.start_byte() + at);
+        &source[start.start_byte()..line_end.min(node.end_byte().max(start.end_byte()))]
+    };
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    shorten(text.trim_end_matches(['{', ' ', ';']).trim(), MAX_SIGNATURE)
+}
+
+/// Nodes that wrap a definition without being one: its doc comment is above them.
+const WRAPPERS: &[&str] = &["export_statement", "lexical_declaration", "variable_declaration", "type_declaration", "const_declaration", "decorated_definition"];
+
+/// The first line of the comment just above a definition (past its attributes and
+/// decorators), or of a Python docstring.
+fn doc(lang: Lang, node: Node, source: &str) -> Option<String> {
+    if lang == Lang::Python {
+        return node.child_by_field_name("body").and_then(|body| docstring(body, source));
+    }
+    let mut above = node.prev_named_sibling();
+    let mut next_row = node.start_position().row;
+    // Rust attributes and decorators sit between a definition and its comment.
+    while let Some(sibling) = above.filter(|sibling| matches!(sibling.kind(), "attribute_item" | "decorator" | "attribute_list")) {
+        next_row = sibling.start_position().row;
+        above = sibling.prev_named_sibling();
+    }
+    if above.is_none()
+        && let Some(parent) = node.parent().filter(|parent| WRAPPERS.contains(&parent.kind()))
+    {
+        return doc(lang, parent, source);
+    }
+    // The comment lines right above it, with no blank line between: a comment further up is
+    // about something else. `//!` and `/*!` are about the file.
+    let mut comments = Vec::new();
+    while let Some(comment) = above.filter(|sibling| sibling.kind().contains("comment") && last_row(*sibling) + 1 == next_row) {
+        let text = comment.utf8_text(source.as_bytes()).unwrap_or_default().trim_end();
+        if text.starts_with("//!") || text.starts_with("/*!") {
+            break;
+        }
+        comments.push(text);
+        // A block comment is a doc on its own; line comments run together.
+        if text.starts_with("/*") {
+            break;
+        }
+        next_row = comment.start_position().row;
+        above = comment.prev_named_sibling();
+    }
+    comments.reverse();
+    summary(&comments.join("\n"))
+}
+
+/// The last line a node is on: a Rust line comment ends at the start of the next line.
+fn last_row(node: Node) -> usize {
+    let end = node.end_position();
+    if end.column == 0 && end.row > node.start_position().row { end.row - 1 } else { end.row }
+}
+
+fn docstring(body: Node, source: &str) -> Option<String> {
+    let first = body.named_child(0)?;
+    let string = if first.kind() == "expression_statement" { first.named_child(0)? } else { first };
+    (string.kind() == "string").then(|| summary(string.utf8_text(source.as_bytes()).ok()?)).flatten()
+}
+
+/// What a file says it's for: its opening comment (Rust's `//!`), or a Python module's docstring.
+fn about(lang: Lang, root: Node, source: &str) -> Option<String> {
+    let mut cursor = root.walk();
+    let mut comments = String::new();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            // PHP's opening tag comes before the comment.
+            "php_tag" | "text" => {}
+            kind if kind.contains("comment") => {
+                let text = child.utf8_text(source.as_bytes()).unwrap_or_default().trim_end();
+                // In Rust only `//!` is about the file; `///` is about what follows it.
+                let about_file = lang != Lang::Rust || text.starts_with("//!") || text.starts_with("/*!");
+                // A licence or a note to a tool comes first in some files; the summary may follow.
+                if about_file && summary(text).is_some() {
+                    comments.push_str(text);
+                    comments.push('\n');
+                } else if !comments.is_empty() {
+                    break;
+                }
+            }
+            "expression_statement" if lang == Lang::Python && comments.is_empty() => return docstring(root, source),
+            _ => break,
+        }
+    }
+    summary(&comments)
+}
+
+/// The first sentence of a comment or docstring, without its markers: its first paragraph up
+/// to the first full stop. None for a licence or a note to a tool.
+fn summary(comment: &str) -> Option<String> {
+    let mut paragraph = Vec::new();
+    for line in comment.lines().map(strip_marker) {
+        if line.is_empty() || line.starts_with('@') {
+            if paragraph.is_empty() {
+                continue;
+            }
+            break;
+        }
+        paragraph.push(line);
+    }
+    let text = paragraph.join(" ");
+    let sentence = match text.find(". ") {
+        Some(at) => &text[..=at],
+        None => text.as_str(),
+    };
+    (sentence.chars().any(char::is_alphanumeric) && !is_noise(sentence)).then(|| shorten(sentence, MAX_DOC))
+}
+
+fn strip_marker(line: &str) -> &str {
+    let mut line = line.trim();
+    for marker in ["//!", "///", "//", "/**", "/*!", "/*", "*/", "#", "\"\"\"", "'''", "*"] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            line = rest.trim();
+        }
+    }
+    for marker in ["*/", "\"\"\"", "'''"] {
+        if let Some(rest) = line.strip_suffix(marker) {
+            line = rest.trim();
+        }
+    }
+    line
+}
+
+/// A licence notice or a note to a tool, not a summary of what's below it.
+fn is_noise(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    ["copyright", "license", "licence", "eslint", "prettier", "@ts-", "@flow", "@generated", "spdx", "-*-", "noqa", "type: ignore"].iter().any(|word| lower.contains(word))
+}
+
+/// At most `max` characters, with an ellipsis where it was cut.
+pub fn shorten(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", text[..at].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+// The queries. Each definition pattern captures the definition's node with its kind's name
+// (@function, @struct, …) and its name with @name; each import pattern captures @import.
+
+const RUST_DEFINITIONS: &str = r"
+(function_item name: (identifier) @name) @function
+(function_signature_item name: (identifier) @name) @function
+(struct_item name: (type_identifier) @name) @struct
+(union_item name: (type_identifier) @name) @struct
+(enum_item name: (type_identifier) @name) @enum
+(trait_item name: (type_identifier) @name) @trait
+(type_item name: (type_identifier) @name) @type
+(mod_item name: (identifier) @name) @module
+(const_item name: (identifier) @name) @constant
+(static_item name: (identifier) @name) @constant
+(macro_definition name: (identifier) @name) @macro
+(impl_item type: (_) @name) @impl
+";
+
+const RUST_IMPORTS: &str = r"
+(use_declaration argument: (_) @import)
+(mod_item name: (identifier) @import !body)
+";
+
+const JAVASCRIPT_DEFINITIONS: &str = r"
+(function_declaration name: (identifier) @name) @function
+(generator_function_declaration name: (identifier) @name) @function
+(class_declaration name: (identifier) @name) @class
+(method_definition name: (_) @name) @method
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @function
+(program (lexical_declaration (variable_declarator name: (identifier) @name) @constant))
+(program (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @name) @constant)))
+";
+
+const TYPESCRIPT_DEFINITIONS: &str = r"
+(function_declaration name: (identifier) @name) @function
+(generator_function_declaration name: (identifier) @name) @function
+(function_signature name: (identifier) @name) @function
+(class_declaration name: (type_identifier) @name) @class
+(abstract_class_declaration name: (type_identifier) @name) @class
+(method_definition name: (_) @name) @method
+(method_signature name: (_) @name) @method
+(abstract_method_signature name: (_) @name) @method
+(interface_declaration name: (type_identifier) @name) @interface
+(type_alias_declaration name: (type_identifier) @name) @type
+(enum_declaration name: (identifier) @name) @enum
+(internal_module name: (_) @name) @module
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @function
+(program (lexical_declaration (variable_declarator name: (identifier) @name) @constant))
+(program (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @name) @constant)))
+";
+
+const SCRIPT_IMPORTS: &str = r#"
+(import_statement source: (string (string_fragment) @import))
+(export_statement source: (string (string_fragment) @import))
+(call_expression function: (identifier) @function arguments: (arguments . (string (string_fragment) @import)) (#eq? @function "require"))
+(call_expression function: (import) arguments: (arguments . (string (string_fragment) @import)))
+"#;
+
+const PHP_DEFINITIONS: &str = r"
+(namespace_definition name: (namespace_name) @name) @module
+(class_declaration name: (name) @name) @class
+(interface_declaration name: (name) @name) @interface
+(trait_declaration name: (name) @name) @trait
+(enum_declaration name: (name) @name) @enum
+(function_definition name: (name) @name) @function
+(method_declaration name: (name) @name) @method
+(const_declaration (const_element (name) @name)) @constant
+";
+
+const PHP_IMPORTS: &str = r"
+(namespace_use_declaration) @import
+";
+
+const PYTHON_DEFINITIONS: &str = r"
+(class_definition name: (identifier) @name) @class
+(function_definition name: (identifier) @name) @function
+(module (expression_statement (assignment left: (identifier) @name) @constant))
+";
+
+const PYTHON_IMPORTS: &str = r"
+(import_statement name: (dotted_name) @import)
+(import_statement name: (aliased_import name: (dotted_name) @import))
+(import_from_statement module_name: (_) @import)
+";
+
+const GO_DEFINITIONS: &str = r"
+(function_declaration name: (identifier) @name) @function
+(method_declaration name: (field_identifier) @name) @method
+(type_spec name: (type_identifier) @name type: (struct_type)) @struct
+(type_spec name: (type_identifier) @name type: (interface_type)) @interface
+(type_spec name: (type_identifier) @name) @type
+(type_alias name: (type_identifier) @name) @type
+(source_file (const_declaration (const_spec name: (identifier) @name) @constant))
+";
+
+const GO_IMPORTS: &str = r"
+(import_spec path: (_) @import)
+";

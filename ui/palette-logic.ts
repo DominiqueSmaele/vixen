@@ -9,7 +9,7 @@ import { keysOf } from './shortcuts-logic.ts';
 
 /** What choosing an item does. */
 export type Target =
-    | { kind: 'action'; action: 'new-task' | 'add-project' | 'mail' | 'services' | 'settings' | 'setup' | 'shortcuts' }
+    | { kind: 'action'; action: 'new-task' | 'add-project' | 'mail' | 'webhooks' | 'services' | 'settings' | 'setup' | 'shortcuts' }
     | { kind: 'project'; id: string }
     | { kind: 'task'; id: string }
     | { kind: 'found'; path: string }
@@ -34,6 +34,14 @@ const actions: Item[] = [
         target: { kind: 'action', action: 'add-project' },
     },
     { key: 'mail', group: 'Actions', label: 'Open Mail', hint: '', shortcut: keysOf('mail'), target: { kind: 'action', action: 'mail' } },
+    {
+        key: 'webhooks',
+        group: 'Actions',
+        label: 'Open Webhooks',
+        hint: 'Mollie, Stripe and other webhooks to your apps',
+        shortcut: keysOf('webhooks'),
+        target: { kind: 'action', action: 'webhooks' },
+    },
     { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: keysOf('services'), target: { kind: 'action', action: 'services' } },
     { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: keysOf('settings'), target: { kind: 'action', action: 'settings' } },
     { key: 'setup', group: 'Actions', label: 'Open Setup', hint: 'Agents, projects and tools on this Mac', shortcut: '', target: { kind: 'action', action: 'setup' } },

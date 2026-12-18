@@ -1,0 +1,579 @@
+//! The code map over real git repositories: what it reads in each language, what it shares
+//! between a project and its worktrees, what it saves, and the answer to each lookup.
+
+use super::languages::{self, Kind, Lang};
+use super::*;
+use crate::agents::git::{self, tests::TestRepo};
+use std::time::Duration;
+
+const LIB: &str = "//! The shop: carts and orders.
+
+mod cart;
+
+use crate::cart::Cart;
+
+/// The most items one cart holds.
+pub const MAX_ITEMS: usize = 50;
+
+/// An order a customer placed.
+#[derive(Debug)]
+pub struct Order {
+    pub total: u32,
+}
+
+impl Order {
+    /// What it costs, VAT included.
+    pub fn total_with_vat(&self) -> u32 {
+        self.total * 121 / 100
+    }
+}
+
+pub fn checkout(cart: &Cart) -> Order {
+    // A comment that says checkout isn't a use of it.
+    let label = \"checkout\";
+    Order { total: cart.total() }
+}
+";
+
+const CART: &str = "//! Carts.
+
+/// What a customer is about to buy.
+pub struct Cart {
+    items: Vec<u32>,
+}
+
+impl Cart {
+    pub fn total(&self) -> u32 {
+        self.items.iter().sum()
+    }
+}
+";
+
+/// A project with a small Rust crate, committed, and an ignored build folder.
+fn project(name: &str) -> TestRepo {
+    let test = TestRepo::new(&format!("code-map-{name}"));
+    std::fs::create_dir_all(test.repo.join("src")).unwrap();
+    std::fs::create_dir_all(test.repo.join("target")).unwrap();
+    std::fs::write(test.repo.join("src/lib.rs"), LIB).unwrap();
+    std::fs::write(test.repo.join("src/cart.rs"), CART).unwrap();
+    std::fs::write(test.repo.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(test.repo.join("target/generated.rs"), "pub fn generated() {}\n").unwrap();
+    git::run(&test.repo, &["add", "."]).unwrap();
+    git::run(&test.repo, &["commit", "--quiet", "-m", "Shop"]).unwrap();
+    test
+}
+
+fn paths(snapshot: &Snapshot) -> Vec<&str> {
+    snapshot.files.iter().map(|file| file.path.as_str()).collect()
+}
+
+#[test]
+fn reads_definitions_docs_and_imports_in_rust() {
+    let file = languages::read(Lang::Rust, LIB);
+    assert_eq!(file.about.as_deref(), Some("The shop: carts and orders."));
+    assert_eq!(file.imports, ["self::cart", "crate::cart::Cart"]);
+    let found: Vec<(&str, Kind, u32, u32)> = file.symbols.iter().map(|symbol| (symbol.name.as_str(), symbol.kind, symbol.start, symbol.end)).collect();
+    assert_eq!(
+        found,
+        [
+            ("cart", Kind::Module, 3, 3),
+            ("MAX_ITEMS", Kind::Constant, 8, 8),
+            ("Order", Kind::Struct, 12, 14),
+            ("Order", Kind::Impl, 16, 21),
+            ("total_with_vat", Kind::Method, 18, 20),
+            ("checkout", Kind::Function, 23, 27),
+        ]
+    );
+    let order = &file.symbols[2];
+    assert_eq!(order.doc.as_deref(), Some("An order a customer placed."), "the doc above its attributes");
+    assert_eq!(order.signature, "pub struct Order");
+    let method = &file.symbols[4];
+    assert_eq!(method.signature, "pub fn total_with_vat(&self) -> u32");
+    assert_eq!(method.parent, Some(3), "inside its impl");
+    assert_eq!(file.symbols[5].doc, None, "the comment inside it isn't its doc");
+}
+
+#[test]
+fn reads_definitions_docs_and_imports_in_php() {
+    let file = languages::read(
+        Lang::Php,
+        "<?php\n\n/**\n * Orders placed in the webshop.\n */\n\nnamespace App\\Models;\n\nuse App\\Enums\\OrderStatus;\nuse App\\Models\\Concerns\\{HasUuid, Searchable as Search};\n\n/**\n * An order a customer placed.\n *\n * @property int $id\n */\n#[ObservedBy(OrderObserver::class)]\nclass Order extends Model\n{\n    /** The customer who placed it. */\n    public function customer(): BelongsTo\n    {\n        return $this->belongsTo(Customer::class);\n    }\n}\n",
+    );
+    assert_eq!(file.about.as_deref(), Some("Orders placed in the webshop."));
+    assert_eq!(file.imports, ["App\\Enums\\OrderStatus", "App\\Models\\Concerns\\HasUuid", "App\\Models\\Concerns\\Searchable"]);
+    let class = file.symbols.iter().find(|symbol| symbol.name == "Order").unwrap();
+    assert_eq!((class.kind, class.signature.as_str(), class.doc.as_deref()), (Kind::Class, "class Order extends Model", Some("An order a customer placed.")));
+    let method = file.symbols.iter().find(|symbol| symbol.name == "customer").unwrap();
+    assert_eq!((method.kind, method.doc.as_deref()), (Kind::Method, Some("The customer who placed it.")));
+}
+
+#[test]
+fn reads_definitions_docs_and_imports_in_typescript_and_javascript() {
+    let source = "// The admin app's entry point.\nimport { api } from './lib/api';\nexport { Button } from '@/components/Button';\n\n/** A shop's settings. */\nexport interface Settings { name: string }\n\nexport type Id = string;\n\n/** Load everything. */\nexport const fetchAll = async (id: Id): Promise<void> => {\n    const inner = () => 1;\n};\n\nexport class Store {\n    /** Load it. */\n    async load(): Promise<void> {}\n}\n\nexport const VERSION = '1';\n";
+    let file = languages::read(Lang::TypeScript, source);
+    assert_eq!(file.about.as_deref(), Some("The admin app's entry point."));
+    assert_eq!(file.imports, ["./lib/api", "@/components/Button"]);
+    let found: Vec<(&str, Kind)> = file.symbols.iter().map(|symbol| (symbol.name.as_str(), symbol.kind)).collect();
+    assert_eq!(
+        found,
+        [("Settings", Kind::Interface), ("Id", Kind::Type), ("fetchAll", Kind::Function), ("Store", Kind::Class), ("load", Kind::Method), ("VERSION", Kind::Constant)]
+    );
+    assert_eq!(file.symbols[2].doc.as_deref(), Some("Load everything."), "the doc above the export");
+    assert_eq!(file.symbols[5].signature, "export const VERSION = '1'");
+
+    let tsx = languages::read(Lang::Tsx, "export function App() { return <div />; }\n");
+    assert_eq!(tsx.symbols[0].name, "App");
+    let script = languages::read(Lang::JavaScript, "const lib = require('./lib');\nclass Cart { add() {} }\n");
+    assert_eq!(script.imports, ["./lib"]);
+    assert_eq!(script.symbols.iter().map(|symbol| symbol.name.as_str()).collect::<Vec<_>>(), ["lib", "Cart", "add"]);
+}
+
+#[test]
+fn reads_definitions_docs_and_imports_in_python_and_go() {
+    let python = languages::read(
+        Lang::Python,
+        "\"\"\"Shop helpers.\n\nMore.\n\"\"\"\nimport os\nfrom .utils import slugify\n\nMAX = 3\n\nclass Cart(Base):\n    \"\"\"A shopping cart. It holds items.\"\"\"\n\n    def add(self, item):\n        def inner():\n            pass\n        return inner\n",
+    );
+    assert_eq!(python.about.as_deref(), Some("Shop helpers."));
+    assert_eq!(python.imports, ["os", ".utils"]);
+    let found: Vec<(&str, Kind)> = python.symbols.iter().map(|symbol| (symbol.name.as_str(), symbol.kind)).collect();
+    assert_eq!(found, [("MAX", Kind::Constant), ("Cart", Kind::Class), ("add", Kind::Method)], "what's inside a function is left out");
+    assert_eq!(python.symbols[1].doc.as_deref(), Some("A shopping cart."));
+
+    let go = languages::read(
+        Lang::Go,
+        "// Package shop serves the storefront.\npackage shop\n\nimport (\n\t\"fmt\"\n\t\"example.com/shop/cart\"\n)\n\n// Cart holds items.\ntype Cart struct {\n\tItems []string\n}\n\n// Add puts an item in.\nfunc (c *Cart) Add(item string) {\n\tfmt.Println(item)\n}\n",
+    );
+    assert_eq!(go.about.as_deref(), Some("Package shop serves the storefront."));
+    assert_eq!(go.imports, ["fmt", "example.com/shop/cart"]);
+    assert_eq!((go.symbols[0].kind, go.symbols[0].doc.as_deref()), (Kind::Struct, Some("Cart holds items.")));
+    assert_eq!((go.symbols[1].kind, go.symbols[1].signature.as_str()), (Kind::Method, "func (c *Cart) Add(item string)"));
+}
+
+#[test]
+fn a_summary_runs_over_wrapped_lines_up_to_its_first_full_stop() {
+    let rust = languages::read(
+        Lang::Rust,
+        "//! The hub: a small HTTP server that gives\n//! agents tools. More about it.\n//!\n//! A second paragraph.\n\n/// Where the hub listens unless\n/// that port is taken.\nconst PORT: u16 = 2580;\n",
+    );
+    assert_eq!(rust.about.as_deref(), Some("The hub: a small HTTP server that gives agents tools."));
+    assert_eq!(rust.symbols[0].doc.as_deref(), Some("Where the hub listens unless that port is taken."));
+    let script = languages::read(Lang::JavaScript, "// Licensed under the MIT license.\n\n// The admin app's\n// entry point.\nimport x from './x';\n");
+    assert_eq!(script.about.as_deref(), Some("The admin app's entry point."), "past the licence");
+}
+
+#[test]
+fn knows_each_language_by_its_files_and_leaves_templates_out() {
+    assert_eq!(Lang::of("src/main.rs"), Some(Lang::Rust));
+    assert_eq!(Lang::of("ui/app.tsx"), Some(Lang::Tsx));
+    assert_eq!(Lang::of("vite.config.mjs"), Some(Lang::JavaScript));
+    assert_eq!(Lang::of("app/Models/Order.php"), Some(Lang::Php));
+    assert_eq!(Lang::of("resources/views/order.blade.php"), None);
+    assert_eq!(Lang::of("README.md"), None);
+    assert_eq!(Lang::of("Makefile"), None);
+}
+
+#[tokio::test]
+async fn maps_committed_changed_and_new_files_but_not_ignored_or_deleted_ones() {
+    let test = project("files");
+    let maps = CodeMaps::new(test.root.join("maps"));
+    let first = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(paths(&first), ["src/cart.rs", "src/lib.rs"], "readme.md isn't code and target/ is ignored");
+
+    std::fs::write(test.repo.join("src/cart.rs"), format!("{CART}\npub fn empty() -> Cart {{ Cart {{ items: Vec::new() }} }}\n")).unwrap();
+    std::fs::write(test.repo.join("src/payment.rs"), "pub struct Payment;\n").unwrap();
+    std::fs::remove_file(test.repo.join("src/lib.rs")).unwrap();
+    let later = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(paths(&later), ["src/cart.rs", "src/payment.rs"]);
+    assert_eq!(later.fresh, 2, "only the changed and the new file are read");
+    assert!(later.files[0].symbols.symbols.iter().any(|symbol| symbol.name == "empty"), "the uncommitted change is in the map");
+}
+
+#[tokio::test]
+async fn a_worktree_shares_its_projects_map_and_only_new_content_is_read() {
+    let test = project("worktree");
+    let maps = CodeMaps::new(test.root.join("maps"));
+    assert_eq!(maps.snapshot("shop", &test.repo).await.unwrap().fresh, 2);
+
+    let worktree = test.worktree("agent");
+    git::create_worktree(&test.repo, &worktree, "vixen/agent", "main").unwrap();
+    let shared = maps.snapshot("shop", &worktree).await.unwrap();
+    assert_eq!((shared.fresh, paths(&shared)), (0, vec!["src/cart.rs", "src/lib.rs"]), "the same content is known already");
+
+    std::fs::write(worktree.join("src/lib.rs"), format!("{LIB}\npub fn refund() {{}}\n")).unwrap();
+    let changed = maps.snapshot("shop", &worktree).await.unwrap();
+    assert_eq!(changed.fresh, 1);
+    let project = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(project.fresh, 0);
+    assert!(!project.files[1].symbols.symbols.iter().any(|symbol| symbol.name == "refund"), "the project's own folder doesn't see the worktree's change");
+}
+
+#[tokio::test]
+async fn a_saved_map_is_used_after_a_restart_and_one_in_another_format_is_read_again() {
+    let test = project("saved");
+    let folder = test.root.join("maps");
+    assert_eq!(CodeMaps::new(folder.clone()).snapshot("shop", &test.repo).await.unwrap().fresh, 2);
+    assert!(folder.join("shop.json").is_file());
+    assert_eq!(CodeMaps::new(folder.clone()).snapshot("shop", &test.repo).await.unwrap().fresh, 0, "Vixen restarted");
+
+    std::fs::write(folder.join("shop.json"), r#"{"format": 0, "files": {}}"#).unwrap();
+    assert_eq!(CodeMaps::new(folder.clone()).snapshot("shop", &test.repo).await.unwrap().fresh, 2);
+    std::fs::write(folder.join("shop.json"), "not json").unwrap();
+    assert_eq!(CodeMaps::new(folder).snapshot("shop", &test.repo).await.unwrap().fresh, 2, "a damaged map is made again");
+}
+
+#[tokio::test]
+async fn hashing_new_files_runs_no_filter_the_repository_sets_and_keeps_what_it_read() {
+    let test = project("filters");
+    let ran = test.root.join("filter-ran");
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&test.repo).status().unwrap().success());
+    git(&["config", "filter.mark.clean", &format!("touch '{}'; cat", ran.display())]);
+    std::fs::write(test.repo.join(".gitattributes"), "src/shipping.rs filter=mark\n").unwrap();
+    std::fs::write(test.repo.join("src/shipping.rs"), "pub fn ship() {}\n").unwrap();
+    let folder = test.root.join("maps");
+    let first = CodeMaps::new(folder.clone()).snapshot("shop", &test.repo).await.unwrap();
+    assert!(paths(&first).contains(&"src/shipping.rs"));
+    assert!(!ran.exists(), "the clean filter ran");
+    assert_eq!(CodeMaps::new(folder).snapshot("shop", &test.repo).await.unwrap().fresh, 0, "the new file was kept");
+}
+
+#[tokio::test]
+async fn a_folder_outside_git_gets_a_message_that_says_why() {
+    let folder = std::env::temp_dir().join(format!("vixen-code-map-no-git-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let error = CodeMaps::new(folder.join("maps")).snapshot("loose", &folder).await.err().unwrap();
+    assert!(error.starts_with("Vixen's code map needs the project to be a git repository"), "{error}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn the_map_lists_folders_and_files_with_what_they_are_for() {
+    let test = project("map");
+    std::fs::create_dir_all(test.repo.join("ui/views")).unwrap();
+    std::fs::write(test.repo.join("ui/index.ts"), "// The window's code.\nexport function start() {}\n").unwrap();
+    std::fs::write(test.repo.join("ui/views/cart.ts"), "export class CartView {}\n").unwrap();
+    let maps = CodeMaps::new(test.root.join("maps"));
+    let first = lookup::map(&maps.snapshot("shop", &test.repo).await.unwrap(), "").unwrap();
+    assert!(first.starts_with("The project: 4 files (Rust 2, TypeScript 2)\nVixen read 4 files just now;"), "{first}");
+    let snapshot = maps.snapshot("shop", &test.repo).await.unwrap();
+
+    let whole = lookup::map(&snapshot, "").unwrap();
+    assert!(whole.starts_with("The project: 4 files (Rust 2, TypeScript 2)\n\nFolders:"), "{whole}");
+    assert!(whole.contains("src/ (2 files): The shop: carts and orders.\n"), "a folder says what its lib.rs says: {whole}");
+    assert!(whole.contains("ui/ (2 files): The window's code.\n  views/ (1 file)\n"), "{whole}");
+
+    let src = lookup::map(&snapshot, "./src/").unwrap();
+    assert!(src.contains("lib.rs: The shop: carts and orders.\n  struct Order, constant MAX_ITEMS, function checkout\n"), "types first, no modules or impls: {src}");
+    assert!(src.contains("cart.rs: Carts.\n  struct Cart\n"), "{src}");
+    let absolute = lookup::map(&snapshot, &test.repo.join("src").display().to_string()).unwrap();
+    assert_eq!(absolute, src, "the folder's own path works too");
+
+    assert!(lookup::map(&snapshot, "src/lib.rs").unwrap().starts_with("src/lib.rs (Rust, 27 lines)"), "a file's map is its outline");
+    let missing = lookup::map(&snapshot, "docs").unwrap_err();
+    assert!(missing.starts_with("The code map has nothing at docs."), "{missing}");
+}
+
+#[tokio::test]
+async fn a_php_class_is_one_line_in_the_map_and_a_variable_of_the_same_name_is_no_use_of_it() {
+    let test = TestRepo::new("code-map-php");
+    std::fs::create_dir_all(test.repo.join("app/Models")).unwrap();
+    std::fs::write(
+        test.repo.join("app/Models/Order.php"),
+        "<?php\n\nnamespace App\\Models;\n\n/** An order a customer placed. */\nclass Order\n{\n    public function customerName(): string\n    {\n        return 'Ann';\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        test.repo.join("app/Receipt.php"),
+        "<?php\n\nnamespace App;\n\nuse App\\Models\\Order;\n\nfunction receipt(Order $order): string\n{\n    $customerName = $order->customerName();\n    return $customerName;\n}\n",
+    )
+    .unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    let models = lookup::map(&snapshot, "app/Models").unwrap();
+    assert!(models.contains("\nOrder.php: class Order // An order a customer placed.\n"), "{models}");
+    let uses = lookup::references(&snapshot, "customerName", "").unwrap();
+    assert!(uses.starts_with("“customerName” is used once in 1 file") && uses.contains("  9 (in function receipt): $customerName = $order->customerName();"), "{uses}");
+    assert_eq!(
+        lookup::related(&snapshot, "app/Receipt.php").unwrap(),
+        "app/Receipt.php imports from 1 file in the project:\n  app/Models/Order.php (Order)\nNo file in the project imports it."
+    );
+}
+
+#[tokio::test]
+async fn an_outline_nests_definitions_with_their_lines_and_docs() {
+    let test = project("outline");
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    let outline = lookup::outline(&snapshot, "src/lib.rs").unwrap();
+    assert_eq!(
+        outline,
+        "src/lib.rs (Rust, 27 lines): The shop: carts and orders.\n\
+         3 mod cart\n\
+         8 pub const MAX_ITEMS: usize = 50 // The most items one cart holds.\n\
+         12-14 pub struct Order // An order a customer placed.\n\
+         16-21 impl Order\n  18-20 pub fn total_with_vat(&self) -> u32 // What it costs, VAT included.\n\
+         23-27 pub fn checkout(cart: &Cart) -> Order\n"
+    );
+}
+
+#[tokio::test]
+async fn symbols_are_found_by_name_part_of_one_their_type_or_their_kind() {
+    let test = project("symbols");
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    let total = lookup::symbols(&snapshot, "total", None).unwrap();
+    assert_eq!(
+        total, "src/cart.rs:9-11 pub fn total(&self) -> u32 (in impl Cart)\nsrc/lib.rs:18-20 pub fn total_with_vat(&self) -> u32 (in impl Order) // What it costs, VAT included.\n",
+        "the exact name first"
+    );
+    assert!(lookup::symbols(&snapshot, "Order::total", None).unwrap().starts_with("src/lib.rs:18-20 pub fn total_with_vat"), "only Order's");
+    assert_eq!(lookup::symbols(&snapshot, "order", Some(Kind::Struct)).unwrap(), "src/lib.rs:12-14 pub struct Order // An order a customer placed.\n");
+    assert!(lookup::symbols(&snapshot, "refund", None).unwrap().starts_with("Nothing named like “refund” is defined"));
+}
+
+#[tokio::test]
+async fn references_leave_out_comments_strings_and_definitions() {
+    let test = project("references");
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    let total = lookup::references(&snapshot, "total", "").unwrap();
+    assert_eq!(
+        total,
+        "“total” is used 3 times in 1 file (comments, strings and its definitions left out):\nsrc/lib.rs\n  13 (in struct Order): pub total: u32,\n  19 (in method total_with_vat): self.total * 121 / 100\n  26 (in function checkout): Order { total: cart.total() }\n"
+    );
+    let checkout = lookup::references(&snapshot, "checkout", "").unwrap();
+    assert!(checkout.starts_with("“checkout” isn't used in code"), "{checkout}");
+    assert!(lookup::references(&snapshot, "Cart", "src/cart.rs").unwrap().contains("in 1 file"), "only where it was asked");
+    assert!(lookup::references(&snapshot, "a b", "").is_err());
+}
+
+#[tokio::test]
+async fn references_leave_out_a_definition_with_an_attribute_or_decorator_above_its_name() {
+    let test = TestRepo::new("code-map-attributes");
+    std::fs::create_dir_all(test.repo.join("app")).unwrap();
+    std::fs::write(test.repo.join("app/Invoice.php"), "<?php\n\nnamespace App;\n\n#[Entity]\nclass Invoice\n{\n}\n\nfunction bill(): Invoice\n{\n    return new Invoice();\n}\n")
+        .unwrap();
+    std::fs::write(test.repo.join("app/widget.ts"), "@Component({ selector: 'widget' })\nexport class Widget {}\n\nexport const made = new Widget();\n").unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    let invoice = lookup::references(&snapshot, "Invoice", "").unwrap();
+    assert!(invoice.starts_with("“Invoice” is used 2 times in 1 file") && !invoice.contains("  6 "), "{invoice}");
+    let widget = lookup::references(&snapshot, "Widget", "").unwrap();
+    assert!(widget.starts_with("“Widget” is used once in 1 file") && widget.contains("  4 ") && !widget.contains("  2 "), "{widget}");
+}
+
+#[tokio::test]
+async fn related_lists_what_a_file_imports_and_what_imports_it() {
+    let test = project("related");
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(lookup::related(&snapshot, "src/lib.rs").unwrap(), "src/lib.rs imports from 1 file in the project:\n  src/cart.rs (cart, Cart)\nNo file in the project imports it.");
+    assert_eq!(lookup::related(&snapshot, "src/cart.rs").unwrap(), "src/cart.rs imports nothing.\nImported by 1 file:\n  src/lib.rs");
+}
+
+#[tokio::test]
+async fn a_link_to_a_file_outside_the_project_is_never_read_tracked_or_not() {
+    let test = project("links");
+    let secret = test.root.join("credentials.py");
+    std::fs::write(&secret, "aws_secret_access_key = \"AKIA-NEVER-SHOWN\"\n").unwrap();
+    let outside = test.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keys.py"), "aws_secret_access_key = \"AKIA-NEVER-SHOWN\"\n").unwrap();
+    // Making a link doesn't read what it points to, so an agent in the sandbox can make one.
+    std::os::unix::fs::symlink(&secret, test.repo.join("x.py")).unwrap();
+    std::fs::remove_file(test.repo.join("src/cart.rs")).unwrap();
+    std::os::unix::fs::symlink(&secret, test.repo.join("src/cart.rs")).unwrap();
+    std::os::unix::fs::symlink(&outside, test.repo.join("linked")).unwrap();
+
+    let folder = test.root.join("maps");
+    let snapshot = CodeMaps::new(folder.clone()).snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(paths(&snapshot), ["src/lib.rs"]);
+    let answers = [
+        lookup::map(&snapshot, "").unwrap_or_else(|error| error),
+        lookup::outline(&snapshot, "x.py").unwrap_or_else(|error| error),
+        lookup::outline(&snapshot, "src/cart.rs").unwrap_or_else(|error| error),
+        lookup::symbols(&snapshot, "aws_secret_access_key", None).unwrap_or_else(|error| error),
+        lookup::references(&snapshot, "aws_secret_access_key", "").unwrap_or_else(|error| error),
+    ];
+    for answer in answers {
+        assert!(!answer.contains("AKIA"), "{answer}");
+    }
+    assert!(!std::fs::read_to_string(folder.join("shop.json")).unwrap().contains("AKIA"), "nor is it saved");
+
+    // A file the snapshot listed that became a link since isn't read by references either.
+    let listed = CodeMaps::new(test.root.join("maps-2")).snapshot("shop", &test.repo).await.unwrap();
+    std::fs::remove_file(test.repo.join("src/lib.rs")).unwrap();
+    std::os::unix::fs::symlink(&secret, test.repo.join("src/lib.rs")).unwrap();
+    assert!(!lookup::references(&listed, "aws_secret_access_key", "").unwrap().contains("AKIA"));
+
+    // Nor is one whose folder became a link to a folder outside with a file of that name.
+    std::fs::rename(test.repo.join("src"), test.root.join("src-moved")).unwrap();
+    std::fs::rename(&outside, test.root.join("src-outside")).unwrap();
+    std::fs::rename(test.root.join("src-outside/keys.py"), test.root.join("src-outside/lib.rs")).unwrap();
+    std::os::unix::fs::symlink(test.root.join("src-outside"), test.repo.join("src")).unwrap();
+    let root = test.repo.canonicalize().unwrap();
+    assert!(matches!(crate::code_map::read_inside(&test.repo, &root, "src/lib.rs"), crate::code_map::Content::Unreadable));
+    assert!(!lookup::references(&listed, "aws_secret_access_key", "").unwrap().contains("AKIA"));
+}
+
+#[tokio::test]
+async fn an_empty_file_says_so_and_one_too_big_is_left_out_of_every_lookup() {
+    let test = project("sizes");
+    std::fs::write(test.repo.join("src/empty.rs"), "").unwrap();
+    let big = format!("pub fn checkout_twice() {{ checkout(); }}\n{}", "// padding padding padding padding padding padding padding\n".repeat(10_000));
+    std::fs::write(test.repo.join("src/big.rs"), big).unwrap();
+    let maps = CodeMaps::new(test.root.join("maps"));
+    let snapshot = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(snapshot.fresh, 3, "the big file isn't read");
+
+    assert_eq!(lookup::outline(&snapshot, "src/empty.rs").unwrap(), "src/empty.rs (Rust, 0 lines)\nIt's empty.\n");
+    assert_eq!(lookup::outline(&snapshot, "src/big.rs").unwrap(), "src/big.rs (Rust, 0 lines)\nThe code map leaves out files this big. Read the part you need.\n");
+    let uses = lookup::references(&snapshot, "checkout", "").unwrap();
+    assert!(uses.starts_with("“checkout” isn't used in code"), "the big file's use isn't read: {uses}");
+    assert_eq!(maps.snapshot("shop", &test.repo).await.unwrap().fresh, 0, "and it isn't counted as read again");
+}
+
+#[tokio::test]
+async fn a_project_with_more_files_than_the_map_holds_says_how_many_are_left_out() {
+    let test = project("limit");
+    let maps = CodeMaps { folder: test.root.join("maps"), projects: Mutex::default(), max_files: 1, unload_after: UNLOAD_AFTER };
+    let snapshot = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!((paths(&snapshot), snapshot.left_out), (vec!["src/cart.rs"], 1), "the first in path order");
+    let map = lookup::map(&snapshot, "").unwrap();
+    assert!(map.contains("The project has more files than the code map holds, so it leaves out the last 1 file in path order.\n"), "{map}");
+}
+
+#[tokio::test]
+async fn staged_changes_and_files_in_a_merge_conflict_are_mapped_as_they_are_on_disk() {
+    let test = project("staged");
+    std::fs::write(test.repo.join("src/cart.rs"), format!("{CART}\npub fn empty() {{}}\n")).unwrap();
+    git::run(&test.repo, &["add", "src/cart.rs"]).unwrap();
+    let maps = CodeMaps::new(test.root.join("maps"));
+    let staged = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert!(staged.files[0].symbols.symbols.iter().any(|symbol| symbol.name == "empty"), "staged, not committed");
+
+    git::run(&test.repo, &["commit", "--quiet", "-am", "Empty"]).unwrap();
+    git::run(&test.repo, &["checkout", "--quiet", "-b", "other", "HEAD~1"]).unwrap();
+    std::fs::write(test.repo.join("src/cart.rs"), format!("{CART}\npub fn full() {{}}\n")).unwrap();
+    git::run(&test.repo, &["commit", "--quiet", "-am", "Full"]).unwrap();
+    git::run(&test.repo, &["checkout", "--quiet", "main"]).unwrap();
+    assert!(git::run(&test.repo, &["merge", "--quiet", "other"]).is_err(), "the two sides conflict");
+    let conflicted = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(paths(&conflicted), ["src/cart.rs", "src/lib.rs"], "once, though git has a stage per side");
+    let cart = &conflicted.files[0].symbols;
+    assert!(cart.symbols.iter().any(|symbol| symbol.name == "Cart"), "read from disk, markers and all: {cart:?}");
+}
+
+#[test]
+fn what_was_read_is_kept_under_its_key_only_if_git_names_that_content() {
+    let test = project("keys");
+    let root = test.repo.canonicalize().unwrap();
+    let hash = git::run(&test.repo, &["hash-object", "src/cart.rs"]).unwrap().trim().to_string();
+    assert_eq!(blob_hash(CART.as_bytes()), hash, "git's own name for it");
+
+    let read = read_file(&test.repo, &root, "src/cart.rs", &format!("{hash} Rust"), Lang::Rust);
+    assert!(read.matches_key && read.symbols.is_some());
+    // The file changed after git hashed it: what was read is used once, not kept.
+    let changed = read_file(&test.repo, &root, "src/cart.rs", "0123456789012345678901234567890123456789 Rust", Lang::Rust);
+    assert!(!changed.matches_key && changed.symbols.is_some());
+    // Gone since git listed it: left out, not kept as empty.
+    let gone = read_file(&test.repo, &root, "src/gone.rs", &format!("{hash} Rust"), Lang::Rust);
+    assert!(gone.symbols.is_none() && !gone.matches_key);
+}
+
+#[test]
+fn a_map_is_saved_once_enough_is_new_or_enough_time_has_passed() {
+    assert!(save_due(1, None), "a map never saved");
+    assert!(!save_due(0, None));
+    assert!(!save_due(1, Some(Duration::from_secs(5))), "one edit right after a save");
+    assert!(save_due(1, Some(SAVE_INTERVAL)));
+    assert!(save_due(SAVE_AFTER_FILES, Some(Duration::from_secs(5))));
+}
+
+#[tokio::test]
+async fn an_edit_doesnt_save_the_map_again_and_a_removed_worktrees_files_are_dropped() {
+    let test = project("pruning");
+    let maps = CodeMaps::new(test.root.join("maps"));
+    let saved = test.root.join("maps/shop.json");
+    maps.snapshot("shop", &test.repo).await.unwrap();
+    let first = std::fs::read_to_string(&saved).unwrap();
+
+    let worktree = test.worktree("agent");
+    git::create_worktree(&test.repo, &worktree, "vixen/agent", "main").unwrap();
+    std::fs::write(worktree.join("src/lib.rs"), format!("{LIB}\npub fn refund() {{}}\n")).unwrap();
+    assert_eq!(maps.snapshot("shop", &worktree).await.unwrap().fresh, 1);
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), first, "one edit right after a save waits");
+
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+    let knows_refund = |store: &Store| store.files.values().any(|file| file.symbols.iter().any(|symbol| symbol.name == "refund"));
+    assert!(knows_refund(&*slot.store.lock().await));
+    git::run(&test.repo, &["worktree", "remove", "--force", &worktree.display().to_string()]).unwrap();
+    // Long enough since the last save that this lookup saves what it reads.
+    slot.store.lock().await.saved_at = Instant::now().checked_sub(SAVE_INTERVAL);
+    std::fs::write(test.repo.join("src/cart.rs"), format!("{CART}\npub fn empty() {{}}\n")).unwrap();
+    maps.snapshot("shop", &test.repo).await.unwrap();
+    assert!(!knows_refund(&*slot.store.lock().await), "the discarded worktree's version is gone from memory");
+    let now = std::fs::read_to_string(&saved).unwrap();
+    assert!(now.contains("\"empty\"") && !now.contains("\"refund\""), "and from the saved map: {now}");
+}
+
+#[tokio::test]
+async fn a_project_removed_during_a_lookup_doesnt_get_its_map_back() {
+    let test = project("forget");
+    let maps = CodeMaps::new(test.root.join("maps"));
+    maps.snapshot("shop", &test.repo).await.unwrap();
+    let saved = maps.saved("shop");
+    assert!(saved.is_file());
+
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+    // A lookup that was already running, about to save.
+    let mut store = slot.store.lock().await;
+    maps.forget("shop");
+    store.unsaved = 1;
+    store.save(&saved, &slot.forgotten);
+    assert!(!saved.exists());
+}
+
+#[tokio::test]
+async fn thousands_of_new_files_are_hashed_without_git_and_vixen_waiting_on_each_other() {
+    let test = project("many");
+    let folder = test.repo.join("generated");
+    std::fs::create_dir_all(&folder).unwrap();
+    // More than a pipe holds of git's answers, written before any is read.
+    for index in 0..15_000 {
+        std::fs::write(folder.join(format!("file_{index}.rs")), format!("pub fn f{index}() {{}}\n")).unwrap();
+    }
+    let maps = CodeMaps::new(test.root.join("maps"));
+    let snapshot = tokio::time::timeout(Duration::from_secs(120), maps.snapshot("shop", &test.repo)).await.expect("the map doesn't hang").unwrap();
+    assert_eq!(snapshot.files.len(), 15_002);
+    assert!(lookup::symbols(&snapshot, "f14999", None).unwrap().starts_with("generated/file_14999.rs:1 pub fn f14999()"));
+}
+
+#[tokio::test]
+async fn a_map_no_lookup_used_for_a_while_leaves_memory_and_comes_back_from_disk() {
+    let test = project("unload");
+    let maps = CodeMaps { folder: test.root.join("maps"), projects: Mutex::default(), max_files: MAX_FILES, unload_after: Duration::ZERO };
+    maps.snapshot("shop", &test.repo).await.unwrap();
+    // Read just now and not saved yet: an edit right after the first save.
+    std::fs::write(test.repo.join("src/cart.rs"), format!("{CART}\npub fn empty() {{}}\n")).unwrap();
+    assert_eq!(maps.snapshot("shop", &test.repo).await.unwrap().fresh, 1);
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+
+    {
+        // A lookup that is using the map keeps it.
+        let _busy = slot.store.lock().await;
+        maps.unload_idle();
+    }
+    assert!(slot.store.lock().await.loaded);
+    maps.unload_idle();
+    let store = slot.store.lock().await;
+    assert!(!store.loaded && store.files.is_empty(), "nothing held");
+    drop(store);
+    assert!(std::fs::read_to_string(test.root.join("maps/shop.json")).unwrap().contains("\"empty\""), "what was new is saved first");
+    assert_eq!(maps.snapshot("shop", &test.repo).await.unwrap().fresh, 0, "read back from disk, not parsed again");
+}
+
+#[tokio::test]
+async fn a_broken_repository_or_a_folder_thats_gone_says_what_happened() {
+    let test = project("broken");
+    let maps = CodeMaps::new(test.root.join("maps"));
+    std::fs::write(test.repo.join(".git/index"), "not an index").unwrap();
+    let broken = maps.snapshot("shop", &test.repo).await.err().unwrap();
+    assert!(broken.starts_with("Vixen's code map couldn't list this folder's files. Git said:"), "it is a repository: {broken}");
+    let gone = maps.snapshot("shop", &test.root.join("worktrees/discarded")).await.err().unwrap();
+    assert!(gone.starts_with("Vixen's code map can't find ") && gone.ends_with("the folder is gone."), "{gone}");
+}

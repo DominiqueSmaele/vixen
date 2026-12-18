@@ -2784,6 +2784,7 @@ function bindAgentEvents(): void {
             case 'agents':
             case 'mail':
             case 'services':
+            case 'webhooks':
             case 'settings':
                 setView(action);
                 break;
@@ -2808,7 +2809,7 @@ function bindAgentEvents(): void {
                 break;
             }
             case 'find-task':
-                // Mail has its own search on ⌘F.
+                // Mail and Webhooks have their own search on ⌘F.
                 if (state.view !== 'agents') return;
                 need<HTMLInputElement>('#task-search').select();
                 break;

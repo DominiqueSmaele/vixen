@@ -48,6 +48,9 @@ pub struct Config {
     /// The server caught mail is sent on through, when the user asks.
     #[serde(default)]
     pub relay: crate::mail_relay::Relay,
+    /// The tunnel webhooks reach Vixen through. Its keys are in the Keychain.
+    #[serde(default)]
+    pub webhooks: crate::webhooks::TunnelSettings,
     /// The setup page's Start was pressed, so it doesn't open on its own again.
     #[serde(default)]
     pub setup_done: bool,
@@ -105,6 +108,7 @@ impl Config {
             providers: Vec::new(),
             templates: Vec::new(),
             relay: crate::mail_relay::Relay::default(),
+            webhooks: crate::webhooks::TunnelSettings::default(),
             setup_done: false,
             path: PathBuf::new(),
         });
@@ -248,6 +252,9 @@ pub struct Preferences {
     /// Delete folders under the worktree root that no task owns, when nothing in them would be lost.
     #[serde(default = "yes")]
     pub clear_leftover_folders: bool,
+    /// Agents look up the project's code in Vixen's code map instead of reading whole files.
+    #[serde(default = "yes")]
+    pub code_map: bool,
     pub editor: String,
     pub terminal: String,
     pub sound: String,
@@ -282,6 +289,7 @@ impl Default for Preferences {
             keep_awake: true,
             subagent_model: String::new(),
             clear_leftover_folders: true,
+            code_map: true,
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             sound: "Glass".into(),
@@ -419,6 +427,7 @@ mod tests {
         assert!(preferences.keep_awake, "and the Mac kept awake while tasks work");
         assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
         assert!(preferences.clear_leftover_folders, "and leftover folders cleared");
+        assert!(preferences.code_map, "and the code map on");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert!(preferences.check_for_updates, "and Vixen looking for updates");
         assert_eq!(preferences.sound, "Glass");

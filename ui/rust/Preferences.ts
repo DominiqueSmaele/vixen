@@ -61,7 +61,11 @@ subagent_model: string,
 /**
  * Delete folders under the worktree root that no task owns, when nothing in them would be lost.
  */
-clear_leftover_folders: boolean, editor: string, terminal: string, sound: string, 
+clear_leftover_folders: boolean, 
+/**
+ * Agents look up the project's code in Vixen's code map instead of reading whole files.
+ */
+code_map: boolean, editor: string, terminal: string, sound: string, 
 /**
  * Show a macOS banner when an agent needs you and Vixen is in the background.
  */

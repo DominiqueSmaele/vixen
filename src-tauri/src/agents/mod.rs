@@ -55,6 +55,8 @@ const STDERR_LINES: usize = 30;
 const DEV_LOG_LINES: usize = 500;
 /// How long a preview waits for the app to start listening.
 const DEV_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often Vixen lets go of project code maps that no lookup has used for a while.
+const CODE_MAP_CHECK: std::time::Duration = std::time::Duration::from_mins(5);
 /// How long a Claude Code process left by a Vixen that crashed gets to stop before it's killed.
 const LEFTOVER_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -74,6 +76,10 @@ pub trait Host: Send + Sync + 'static {
     /// Drop a database Vixen made for an agent.
     fn drop_database(&self, _database: &Database) -> BoxFuture<'static, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+    /// The public address webhooks reach the agent's app at, while Vixen's tunnel is on.
+    fn webhook_url(&self, _agent_id: &str) -> Option<String> {
+        None
     }
 }
 
@@ -463,6 +469,8 @@ pub struct AgentManager {
     /// One setup at a time per agent that is only looking, while its first changes come in.
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
+    /// Each project's map of its code, which agents look things up in.
+    code_maps: crate::code_map::CodeMaps,
     /// Itself, for work it starts from places that only borrow it.
     this: Weak<AgentManager>,
 }
@@ -515,6 +523,8 @@ pub struct AgentOptions {
     pub subagents_pick_model: bool,
     /// Delete folders no task owns, when nothing in them would be lost.
     pub clear_leftover_folders: bool,
+    /// Agents get the code map's tools, and Vixen keeps a map of each project's code.
+    pub code_map: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
 }
@@ -538,6 +548,7 @@ impl Default for AgentOptions {
             keep_awake: false,
             subagents_pick_model: true,
             clear_leftover_folders: true,
+            code_map: true,
             linear: None,
         }
     }
@@ -649,6 +660,7 @@ impl AgentManager {
 
         let usage = std::fs::read_to_string(data_dir_usage(&data_dir)).ok().and_then(|json| serde_json::from_str(&json).ok());
         let ledger = std::fs::read_to_string(data_dir.join(SPENDING_FILE)).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let launch_slot = Arc::new(OnceLock::new());
         let slot = launch_slot.clone();
         std::thread::spawn(move || {
@@ -672,6 +684,7 @@ impl AgentManager {
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
             tools: OnceLock::new(),
+            code_maps,
         })
     }
 
@@ -682,7 +695,12 @@ impl AgentManager {
 
     /// Used from the next time an agent's process starts; a running process keeps its settings.
     pub fn set_options(&self, options: AgentOptions) {
-        *self.options.lock().unwrap() = options;
+        let turned_off = !options.code_map;
+        let was_on = std::mem::replace(&mut *self.options.lock().unwrap(), options).code_map;
+        // Turned off, the code map keeps nothing about the projects' code.
+        if was_on && turned_off {
+            self.code_maps.forget_all();
+        }
         // A higher limit makes room for waiting tasks.
         self.start_queued();
     }
@@ -751,6 +769,12 @@ impl AgentManager {
         self.launch.get().and_then(|launch| launch.env.iter().find(|(key, _)| key == "PATH").map(|(_, path)| path.clone()))
     }
 
+    /// The login shell's environment, for programs Vixen runs on the user's behalf; Vixen's
+    /// own until the shell has been read.
+    pub fn login_env(&self) -> Vec<(String, String)> {
+        self.launch.get().map_or_else(|| std::env::vars().collect(), |launch| launch.env.clone())
+    }
+
     pub fn worktree_root(&self) -> &Path {
         &self.worktree_root
     }
@@ -790,6 +814,8 @@ impl AgentManager {
         let mut projects = self.projects.lock().unwrap();
         projects.retain(|project| project.id != id);
         self.save_projects(&projects);
+        drop(projects);
+        self.code_maps.forget(id);
         Ok(())
     }
 
@@ -1629,6 +1655,44 @@ impl AgentManager {
         }
     }
 
+    /// The apps webhooks can be sent to: each project's own checkout, at the address its
+    /// `.env` gives, and each agent whose worktree has an app of its own.
+    pub fn webhook_targets(&self) -> Vec<crate::webhooks::Target> {
+        let projects = self.projects();
+        let mut targets: Vec<crate::webhooks::Target> = projects
+            .iter()
+            .map(|project| {
+                let env_file = project.path.join(".env");
+                let app_url = std::fs::read_to_string(&env_file)
+                    .map_err(|_| "It has no .env, so Vixen doesn't know where its app answers.".to_string())
+                    .and_then(|text| environment::local_app_url(&text));
+                crate::webhooks::Target {
+                    id: format!("project:{}", project.id),
+                    label: project.name.clone(),
+                    project: project.name.clone(),
+                    app_url,
+                    env_file: Some(env_file),
+                    add_key: false,
+                }
+            })
+            .collect();
+        let mut agents: Vec<Agent> = self.agents.lock().unwrap().values().filter(|saved| saved.agent.archived.is_none()).map(|saved| saved.agent.clone()).collect();
+        agents.sort_by_key(|agent| agent.created_at);
+        for agent in agents {
+            let Some(url) = agent.env.url() else { continue };
+            let project = projects.iter().find(|project| project.id == agent.project_id).map(|project| project.name.clone()).unwrap_or_default();
+            targets.push(crate::webhooks::Target {
+                id: format!("agent:{}", agent.id),
+                label: agent.title,
+                project,
+                app_url: Ok(url),
+                env_file: Some(agent.worktree.join(".env")),
+                add_key: true,
+            });
+        }
+        targets
+    }
+
     pub fn worktree_of(&self, id: &str) -> Result<PathBuf, String> {
         self.with_agent(id, |saved| saved.agent.worktree.clone())
     }
@@ -1850,13 +1914,23 @@ impl AgentManager {
                 }
             }
         }
+        // Apps that take webhooks read their address from here; Vixen keeps it up to date while
+        // the tunnel is on. The .env copied from the project's checkout may hold the project's
+        // own address, which would send the agent's webhooks to the user's app: it's emptied.
+        let webhook_url = env.port.and_then(|_| self.host.webhook_url(id));
+        let inherited = environment::parse(&text).into_iter().any(|(key, value)| key == crate::webhooks::ENV_KEY && !value.is_empty());
+        if webhook_url.is_some() || inherited {
+            plan.changes.push((crate::webhooks::ENV_KEY.to_string(), webhook_url.unwrap_or_default()));
+        }
         env.mail_user = plan.mail_user;
         env.redis_db = plan.redis_db;
         if !plan.changes.is_empty() {
             if let Err(error) = std::fs::write(&env_file, environment::apply(&text, &plan.changes)) {
                 problems.push(format!("Couldn't change the worktree's .env: {error}"));
             } else {
-                env.changed = plan.changes;
+                // The webhook address changes with every tunnel start, so it isn't recorded
+                // as something set once: the environment tool shows the current one.
+                env.changed = plan.changes.into_iter().filter(|(key, _)| key != crate::webhooks::ENV_KEY).collect();
             }
         }
         (env, problems)
@@ -2396,6 +2470,42 @@ impl AgentManager {
         self.rules_for(id).map(|(_, folder)| folder).ok_or_else(|| "That agent no longer exists.".to_string())
     }
 
+    /// Whether agents get the code map's tools.
+    pub fn code_map_on(&self) -> bool {
+        self.options.lock().unwrap().code_map
+    }
+
+    /// Let go of project maps no lookup has used for a while, for as long as Vixen runs.
+    pub fn unload_idle_code_maps(self: &Arc<Self>) {
+        let manager = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(CODE_MAP_CHECK).await;
+                let Some(manager) = manager.upgrade() else { break };
+                let _ = tauri::async_runtime::spawn_blocking(move || manager.code_maps.unload_idle()).await;
+            }
+        });
+    }
+
+    /// The code agent `id` works on as Vixen's code map knows it, brought up to date with the
+    /// folder it works in. Files the project's rules never let it read or search are left out,
+    /// so no lookup shows or quotes what's in them.
+    pub async fn code_snapshot(&self, id: &str) -> Result<crate::code_map::Snapshot, String> {
+        if !self.code_map_on() {
+            return Err("The code map is off. Turn it on in Settings, under Tasks.".into());
+        }
+        let project_id = self.with_agent(id, |saved| saved.agent.project_id.clone())?;
+        let (rules, folder) = self.rules_for(id).ok_or("That agent no longer exists.")?;
+        let mut snapshot = self.code_maps.snapshot(&project_id, &folder).await?;
+        if !rules.deny.is_empty() {
+            let denied = |tool: &str, input: Value| matches!(rules.decide(tool, &input, &folder), Some(Ruling::Deny(_)));
+            snapshot.files.retain(|file| {
+                !denied("Read", json!({ "file_path": file.path })) && !denied("Grep", json!({ "path": file.path })) && !denied("Glob", json!({ "path": file.path }))
+            });
+        }
+        Ok(snapshot)
+    }
+
     /// Answer what Claude Code asks about an agent that is only looking, or that started so
     /// on Claude Code's own tools, and what another coding CLI asks: Vixen answers by the
     /// agent's permission mode. True if answered; false leaves it to the usual answers.
@@ -2838,8 +2948,17 @@ fn environment_prompt(env: &AgentEnv) -> String {
     if let Some(user) = &env.mail_user {
         lines.push(format!("- Mail the app sends is caught by Vixen and tagged with the SMTP username `{user}`."));
     }
-    if !env.changed.is_empty() {
-        let keys: Vec<&str> = env.changed.iter().map(|(key, _)| key.as_str()).collect();
+    // Also when the tunnel is off now: the user can switch it on later in the turn.
+    if env.port.is_some() {
+        lines.push(format!(
+            "- Webhooks (from Mollie, Stripe and the like) reach this app through Vixen while the user has Vixen's tunnel on: its public address is then in `{}` in the .env, followed by the app's own path, such as `/webhooks/mollie`, and Vixen keeps it up to date. The environment tool says whether the tunnel is on; see what came in with webhook_list and webhook_wait.",
+            crate::webhooks::ENV_KEY
+        ));
+    }
+    // The webhook address changes with each tunnel, so it's never one to keep; agents saved
+    // before it stopped being recorded may still list it.
+    let keys: Vec<&str> = env.changed.iter().map(|(key, _)| key.as_str()).filter(|key| *key != crate::webhooks::ENV_KEY).collect();
+    if !keys.is_empty() {
         lines.push(format!("- Vixen set these keys in this worktree's .env for that; keep them: {}.", keys.join(", ")));
     }
     if lines.is_empty() {
