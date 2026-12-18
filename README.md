@@ -42,6 +42,7 @@
 - **Teams:** a lead agent splits work between workers, and a reviewer checks it before it's merged. Vixen warns you when two agents touch the same files, and tasks can wait in a queue to start after another one merges.
 - **Safe by default:** commands run in a sandbox that keeps writes inside the worktree. You set per-project allow and never rules, every turn is a checkpoint you can restore, and each agent has a spending limit.
 - **Review the change** with inline comments that go back to the agent, then commit, merge or open a pull request. Vixen tells the agent about failed checks and review comments on its pull request.
+- **A map of your code:** agents look up a project's folders, a file's outline, where something is defined and who uses it, instead of reading whole files. The map is kept per project, shared by all its worktrees, and stays up to date with each agent's changes. It reads Rust, TypeScript, JavaScript, PHP, Python and Go.
 - **Built in:** a terminal in the agent's worktree (<kbd>⌘</kbd> <kbd>J</kbd>), a headless browser for agents to try their app, and a palette to find any task (<kbd>⌘</kbd> <kbd>K</kbd>).
 
 ### ✉️ A mail catcher

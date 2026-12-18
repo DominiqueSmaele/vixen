@@ -252,6 +252,9 @@ pub struct Preferences {
     /// Delete folders under the worktree root that no task owns, when nothing in them would be lost.
     #[serde(default = "yes")]
     pub clear_leftover_folders: bool,
+    /// Agents look up the project's code in Vixen's code map instead of reading whole files.
+    #[serde(default = "yes")]
+    pub code_map: bool,
     pub editor: String,
     pub terminal: String,
     pub sound: String,
@@ -286,6 +289,7 @@ impl Default for Preferences {
             keep_awake: true,
             subagent_model: String::new(),
             clear_leftover_folders: true,
+            code_map: true,
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             sound: "Glass".into(),
@@ -423,6 +427,7 @@ mod tests {
         assert!(preferences.keep_awake, "and the Mac kept awake while tasks work");
         assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
         assert!(preferences.clear_leftover_folders, "and leftover folders cleared");
+        assert!(preferences.code_map, "and the code map on");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert!(preferences.check_for_updates, "and Vixen looking for updates");
         assert_eq!(preferences.sound, "Glass");

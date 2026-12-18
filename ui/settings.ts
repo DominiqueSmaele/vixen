@@ -306,6 +306,7 @@ function agentsSectionHtml(view: SettingsView): string {
                 'Set up a worktree only once an agent changes something.',
                 toggleHtml('worktree_when_needed', preferences.worktree_when_needed ?? true),
             ) +
+                rowHtml('Code map', 'Agents look up your code instead of reading whole files.', toggleHtml('code_map', preferences.code_map ?? true)) +
                 rowHtml(
                     'Agents at once',
                     escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)),

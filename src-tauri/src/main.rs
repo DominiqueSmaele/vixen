@@ -1,6 +1,7 @@
 mod agents;
 mod browser;
 mod clock;
+mod code_map;
 mod config;
 mod engine;
 mod hub;
@@ -11,6 +12,7 @@ mod mail_relay;
 mod process;
 mod providers;
 mod pty;
+mod real_path;
 mod reports;
 mod screenshot;
 mod secrets;
@@ -1496,6 +1498,7 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 tidy.clear_leftover_folders().await;
             });
+            agents.unload_idle_code_maps();
             let started = hub.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = started.start(hub_port(std::env::var("VIXEN_HUB_PORT").ok().as_deref())).await {

@@ -339,6 +339,7 @@ const preferences: Preferences = {
     keep_awake: true,
     subagent_model: '',
     clear_leftover_folders: true,
+    code_map: true,
     editor: 'Visual Studio Code',
     terminal: 'Terminal',
     sound: '',

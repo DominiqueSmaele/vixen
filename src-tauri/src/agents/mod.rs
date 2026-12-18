@@ -55,6 +55,8 @@ const STDERR_LINES: usize = 30;
 const DEV_LOG_LINES: usize = 500;
 /// How long a preview waits for the app to start listening.
 const DEV_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often Vixen lets go of project code maps that no lookup has used for a while.
+const CODE_MAP_CHECK: std::time::Duration = std::time::Duration::from_mins(5);
 /// How long a Claude Code process left by a Vixen that crashed gets to stop before it's killed.
 const LEFTOVER_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -467,6 +469,8 @@ pub struct AgentManager {
     /// One setup at a time per agent that is only looking, while its first changes come in.
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
+    /// Each project's map of its code, which agents look things up in.
+    code_maps: crate::code_map::CodeMaps,
     /// Itself, for work it starts from places that only borrow it.
     this: Weak<AgentManager>,
 }
@@ -519,6 +523,8 @@ pub struct AgentOptions {
     pub subagents_pick_model: bool,
     /// Delete folders no task owns, when nothing in them would be lost.
     pub clear_leftover_folders: bool,
+    /// Agents get the code map's tools, and Vixen keeps a map of each project's code.
+    pub code_map: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
 }
@@ -542,6 +548,7 @@ impl Default for AgentOptions {
             keep_awake: false,
             subagents_pick_model: true,
             clear_leftover_folders: true,
+            code_map: true,
             linear: None,
         }
     }
@@ -653,6 +660,7 @@ impl AgentManager {
 
         let usage = std::fs::read_to_string(data_dir_usage(&data_dir)).ok().and_then(|json| serde_json::from_str(&json).ok());
         let ledger = std::fs::read_to_string(data_dir.join(SPENDING_FILE)).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let launch_slot = Arc::new(OnceLock::new());
         let slot = launch_slot.clone();
         std::thread::spawn(move || {
@@ -676,6 +684,7 @@ impl AgentManager {
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
             tools: OnceLock::new(),
+            code_maps,
         })
     }
 
@@ -686,7 +695,12 @@ impl AgentManager {
 
     /// Used from the next time an agent's process starts; a running process keeps its settings.
     pub fn set_options(&self, options: AgentOptions) {
-        *self.options.lock().unwrap() = options;
+        let turned_off = !options.code_map;
+        let was_on = std::mem::replace(&mut *self.options.lock().unwrap(), options).code_map;
+        // Turned off, the code map keeps nothing about the projects' code.
+        if was_on && turned_off {
+            self.code_maps.forget_all();
+        }
         // A higher limit makes room for waiting tasks.
         self.start_queued();
     }
@@ -800,6 +814,8 @@ impl AgentManager {
         let mut projects = self.projects.lock().unwrap();
         projects.retain(|project| project.id != id);
         self.save_projects(&projects);
+        drop(projects);
+        self.code_maps.forget(id);
         Ok(())
     }
 
@@ -2452,6 +2468,42 @@ impl AgentManager {
     /// The folder an agent works in: the project's own while it is only looking, then its worktree.
     fn workplace(&self, id: &str) -> Result<PathBuf, String> {
         self.rules_for(id).map(|(_, folder)| folder).ok_or_else(|| "That agent no longer exists.".to_string())
+    }
+
+    /// Whether agents get the code map's tools.
+    pub fn code_map_on(&self) -> bool {
+        self.options.lock().unwrap().code_map
+    }
+
+    /// Let go of project maps no lookup has used for a while, for as long as Vixen runs.
+    pub fn unload_idle_code_maps(self: &Arc<Self>) {
+        let manager = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(CODE_MAP_CHECK).await;
+                let Some(manager) = manager.upgrade() else { break };
+                let _ = tauri::async_runtime::spawn_blocking(move || manager.code_maps.unload_idle()).await;
+            }
+        });
+    }
+
+    /// The code agent `id` works on as Vixen's code map knows it, brought up to date with the
+    /// folder it works in. Files the project's rules never let it read or search are left out,
+    /// so no lookup shows or quotes what's in them.
+    pub async fn code_snapshot(&self, id: &str) -> Result<crate::code_map::Snapshot, String> {
+        if !self.code_map_on() {
+            return Err("The code map is off. Turn it on in Settings, under Tasks.".into());
+        }
+        let project_id = self.with_agent(id, |saved| saved.agent.project_id.clone())?;
+        let (rules, folder) = self.rules_for(id).ok_or("That agent no longer exists.")?;
+        let mut snapshot = self.code_maps.snapshot(&project_id, &folder).await?;
+        if !rules.deny.is_empty() {
+            let denied = |tool: &str, input: Value| matches!(rules.decide(tool, &input, &folder), Some(Ruling::Deny(_)));
+            snapshot.files.retain(|file| {
+                !denied("Read", json!({ "file_path": file.path })) && !denied("Grep", json!({ "path": file.path })) && !denied("Glob", json!({ "path": file.path }))
+            });
+        }
+        Ok(snapshot)
     }
 
     /// Answer what Claude Code asks about an agent that is only looking, or that started so
