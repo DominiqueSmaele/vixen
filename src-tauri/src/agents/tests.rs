@@ -3337,6 +3337,35 @@ async fn the_engine_hands_research_to_task_subagents_that_only_look() {
 }
 
 #[tokio::test]
+async fn an_engine_task_subagent_looks_things_up_in_the_code_map() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "Task", json!({ "description": "Find the cart", "prompt": "Where is Cart defined?" }))),
+        (200, tool_reply("", "code_symbols", json!({ "name": "Cart" }))),
+        (200, text_reply("In shop.rs.")),
+        (200, text_reply("Done: it's in shop.rs.")),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-task-code-map");
+    std::fs::write(fixture.test.repo.join("shop.rs"), "pub struct Cart;\n").unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Cart"]).unwrap();
+    with_hub(&fixture, false).await;
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Find the cart", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let sub = api.request(1);
+    let sub_tools: Vec<&str> = sub["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap_or_default()).collect();
+    for name in ["code_map", "code_outline", "code_symbols", "code_references", "code_related"] {
+        assert!(sub_tools.contains(&name), "{name} in {sub_tools:?}");
+    }
+    assert!(!sub_tools.iter().any(|name| ["Bash", "Edit", "mail_clear", "dev_server"].contains(name)), "it still only looks: {sub_tools:?}");
+    let answered = api.request(2);
+    let result = answered["messages"].as_array().unwrap().iter().find(|message| message["role"] == "tool").unwrap();
+    assert_eq!(result["content"], "shop.rs:1 pub struct Cart\n");
+}
+
+#[tokio::test]
 async fn several_task_calls_run_side_by_side() {
     let two = json!({ "choices": [{ "message": { "role": "assistant", "content": "", "tool_calls": [
         { "id": "a", "type": "function", "function": { "name": "Task", "arguments": json!({ "prompt": "First question" }).to_string() } },
@@ -3687,6 +3716,94 @@ async fn a_claude_code_agent_on_its_own_tools_gets_only_vixens_extras() {
 }
 
 #[tokio::test]
+async fn with_the_code_map_off_agents_get_none_of_its_tools_and_no_map_is_kept() {
+    let fixture = Fixture::new("code-map-off");
+    std::fs::write(fixture.test.repo.join("shop.rs"), "pub struct Cart;\n").unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Cart"]).unwrap();
+    let (hub, port) = with_hub(&fixture, true).await;
+    fixture.manager.set_options(AgentOptions { vixen_tools: true, code_map: false, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let token = hub.token_for(&id);
+
+    let names = tool_names(port, &token).await;
+    assert!(names.iter().any(|name| name == "Read") && !names.iter().any(|name| name.starts_with("code_")), "{names:?}");
+    assert!(!fixture.log().contains("code_map, code_outline"), "nor is the agent told about them");
+    let refused = mcp(port, &token, "tools/call", json!({"name": "code_map", "arguments": {}})).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let answered = mcp(port, &token, "tools/call", json!({"name": "Task", "arguments": {"description": "Look", "prompt": "Where is Cart?"}})).await;
+    let text = answered["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("name:Read") && !text.contains("name:code_"), "nor do its research sessions: {text}");
+    assert!(!std::fs::read_to_string(fixture.test.root.join("claude.log.research")).unwrap().contains("code_map"));
+    assert!(!fixture.test.root.join("data/code_maps").exists(), "no map is made");
+
+    fixture.manager.set_options(AgentOptions { vixen_tools: true, ..AgentOptions::default() });
+    assert!(tool_names(port, &token).await.iter().any(|name| name == "code_map"), "on again, the tools are back");
+    let mapped = mcp(port, &token, "tools/call", json!({"name": "code_map", "arguments": {}})).await;
+    assert!(mapped["result"]["content"][0]["text"].as_str().unwrap().contains("shop.rs"), "{mapped}");
+    assert!(fixture.test.root.join("data/code_maps").read_dir().unwrap().next().is_some(), "the map is kept");
+
+    fixture.manager.set_options(AgentOptions { vixen_tools: true, code_map: false, ..AgentOptions::default() });
+    assert!(!fixture.test.root.join("data/code_maps").exists(), "turned off, the kept map is deleted");
+}
+
+#[tokio::test]
+async fn an_agent_looks_up_the_code_in_its_own_worktree_without_asking() {
+    let fixture = Fixture::new("code-map");
+    std::fs::write(fixture.test.repo.join("shop.rs"), "/// What a customer is about to buy.\npub struct Cart;\n").unwrap();
+    std::fs::create_dir_all(fixture.test.repo.join("config")).unwrap();
+    std::fs::write(fixture.test.repo.join("config/secret.rs"), "pub const KEY: &str = \"hunter2\";\npub fn cart_key(cart: Cart) {}\n").unwrap();
+    std::fs::create_dir_all(fixture.test.repo.join("private")).unwrap();
+    std::fs::write(fixture.test.repo.join("private/notes.rs"), "pub fn notes_cart(cart: Cart) {}\n").unwrap();
+    std::fs::write(fixture.test.repo.join("hidden.rs"), "pub fn hidden_cart(cart: Cart) {}\n").unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Cart"]).unwrap();
+    let (hub, port) = with_hub(&fixture, false).await;
+    let mut settings = fixture.project.settings.clone();
+    settings.rules = Rules { allow: vec![], deny: vec!["Read(config/secret.rs)".into(), "Grep(private/**)".into(), "Glob(hidden.rs)".into()] };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let token = hub.token_for(&id);
+
+    let start = last_start(&fixture.log());
+    for name in ["code_map", "code_outline", "code_symbols", "code_references", "code_related"] {
+        assert!(tool_names(port, &token).await.iter().any(|known| known == name), "{name}");
+        assert!(start.contains(&format!("mcp__vixen__{name}")), "{name} runs without asking: {start}");
+    }
+    assert!(fixture.log().contains("code_map, code_outline, code_symbols, code_references and code_related look things up"), "the agent is told about them");
+
+    // A change the agent hasn't committed, in its worktree and not in the project's folder.
+    let worktree = fixture.agent(&id).agent.worktree;
+    std::fs::write(worktree.join("shop.rs"), "/// What a customer is about to buy.\npub struct Cart;\n\npub fn checkout(cart: Cart) {}\n").unwrap();
+    let found = mcp(port, &token, "tools/call", json!({"name": "code_symbols", "arguments": {"name": "checkout"}})).await;
+    assert_eq!(found["result"]["isError"], false, "{found}");
+    assert_eq!(found["result"]["content"][0]["text"], "shop.rs:4 pub fn checkout(cart: Cart)\n");
+    let outline = mcp(port, &token, "tools/call", json!({"name": "code_outline", "arguments": {"path": "shop.rs"}})).await;
+    assert_eq!(outline["result"]["content"][0]["text"], "shop.rs (Rust, 4 lines)\n2 pub struct Cart // What a customer is about to buy.\n4 pub fn checkout(cart: Cart)\n");
+    let used = mcp(port, &token, "tools/call", json!({"name": "code_references", "arguments": {"name": "Cart"}})).await;
+    let used = used["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(used.contains("  4 (in function checkout): pub fn checkout(cart: Cart) {}"), "{used}");
+    for never in ["secret", "notes", "hidden"] {
+        assert!(!used.contains(never), "a file the project's rules never let it read or search isn't quoted: {used}");
+    }
+    let whole = mcp(port, &token, "tools/call", json!({"name": "code_map", "arguments": {}})).await;
+    let whole = whole["result"]["content"][0]["text"].as_str().unwrap();
+    for never in ["config", "private", "hidden"] {
+        assert!(!whole.contains(never), "nor listed: {whole}");
+    }
+    let outline = mcp(port, &token, "tools/call", json!({"name": "code_outline", "arguments": {"path": "config/secret.rs"}})).await;
+    assert_eq!(outline["result"]["isError"], true, "nor outlined: {outline}");
+
+    let saved = fixture.test.root.join("data/code_maps").join(format!("{}.json", fixture.project.id));
+    assert!(saved.is_file(), "the map is kept for the next task");
+    fixture.manager.discard(&id).await.unwrap();
+    fixture.manager.remove_project(&fixture.project.id).unwrap();
+    assert!(!saved.exists(), "a removed project's map goes with it");
+}
+
+#[tokio::test]
 async fn vixen_answers_what_the_permission_mode_allows_and_asks_the_user_the_rest() {
     let fixture = Fixture::new("vixen-decides");
     with_hub(&fixture, true).await;
@@ -3715,7 +3832,7 @@ async fn task_runs_a_research_session_that_can_only_look() {
     let text = answered["result"]["content"][0]["text"].as_str().unwrap().to_string();
     assert_eq!(answered["result"]["isError"], false, "{answered}");
     assert!(text.starts_with("Where are the routes? -> "), "{text}");
-    for name in ["name:Read", "name:Glob", "name:Grep", "name:WebFetch"] {
+    for name in ["name:Read", "name:Glob", "name:Grep", "name:WebFetch", "name:code_map", "name:code_symbols"] {
         assert!(text.contains(name), "{name}: {text}");
     }
     for name in ["Write", "Edit", "Bash", "Task", "mail_list"] {
@@ -3723,6 +3840,7 @@ async fn task_runs_a_research_session_that_can_only_look() {
     }
     let research = std::fs::read_to_string(fixture.test.root.join("claude.log.research")).unwrap();
     assert!(research.contains("--allowedTools=mcp__vixen__Read,mcp__vixen__Glob,mcp__vixen__Grep,mcp__vixen__WebFetch"), "{research}");
+    assert!(research.contains(",mcp__vixen__code_map,"), "the code map runs without asking: {research}");
     assert!((fixture.agent(&id).agent.cost_usd - cost_before - 0.25).abs() < 1e-9, "its cost is the agent's");
 
     let after = mcp(port, &hub.token_for(&id), "tools/list", json!({})).await;

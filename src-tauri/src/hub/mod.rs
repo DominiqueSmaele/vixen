@@ -2,6 +2,7 @@
 //! Code reaches them as an MCP server; agents in Vixen's engine call the same tools directly.
 
 mod browser;
+mod code;
 pub mod http;
 mod mail_api;
 pub mod team;
@@ -300,7 +301,7 @@ impl Hub {
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": SERVER_NAME, "title": "Vixen", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app, a headless browser to try it in, and its fellow agents."
+                "instructions": "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app, a headless browser to try it in, a map of the project's code, and its fellow agents."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(
@@ -330,7 +331,12 @@ impl Hub {
         if !caller.research {
             return tools::specs(self, &caller.agent);
         }
-        self.agents().and_then(|agents| agents.vixen_tools(&caller.agent)).map(|vixen| worktree::research_specs(&vixen)).unwrap_or_default()
+        let mut specs = self.agents().and_then(|agents| agents.vixen_tools(&caller.agent)).map(|vixen| worktree::research_specs(&vixen)).unwrap_or_default();
+        // The code map only looks, and finding things is what a research session is for.
+        if code::offered(self) {
+            specs.extend(code::specs());
+        }
+        specs
     }
 
     /// Run a call as its own task, so a cancellation or the agent stopping can end it:
@@ -342,7 +348,7 @@ impl Hub {
             if let Some(refusal) = hub.agents().and_then(|agents| agents.refusal(&caller_now.agent, &name, &arguments)) {
                 return fail(refusal);
             }
-            if !caller_now.research {
+            if !caller_now.research || (code::is_code_tool(&name) && code::offered(&hub)) {
                 return tools::call(&hub, &caller_now.agent, &name, &arguments).await;
             }
             match hub.agents().and_then(|agents| agents.vixen_tools(&caller_now.agent)) {

@@ -1,0 +1,102 @@
+//! The code map's tools: an agent's lookups in Vixen's index of the code it works on (see
+//! `crate::code_map`). They only look, so they run without asking in every mode, and a
+//! research subagent gets them too.
+
+use super::Hub;
+use super::team::Def;
+use crate::code_map::languages::{KINDS, Kind};
+use crate::code_map::lookup;
+use serde_json::{Value, json};
+
+pub const DEFS: &[Def] = &[
+    Def {
+        name: "code_map",
+        description: "Vixen's map of the project's code, without reading it: its folders and files, what each is for, and the types and functions each file defines. Start here in a project you don't know, then narrow down with path. It's up to date with your worktree, uncommitted changes included.",
+        schema: || json!({"type": "object", "properties": {"path": {"type": "string", "description": "A folder (or file) relative to the project root; leave it out for the whole project."}}}),
+        read_only: true,
+    },
+    Def {
+        name: "code_outline",
+        description: "The outline of a file from Vixen's code map: each type, function, method and constant with its line range, how it's declared and the first line of its doc comment. Use it instead of reading a long file, then Read only the lines you need.",
+        schema: || json!({"type": "object", "properties": {"path": {"type": "string", "description": "The file, relative to the project root."}}, "required": ["path"]}),
+        read_only: true,
+    },
+    Def {
+        name: "code_symbols",
+        description: "Find where types, functions, methods or constants are defined, by name or part of one, from Vixen's code map: each with its file, lines and declaration. Type::method finds a method of one type. Quicker and more precise than Grep for “where is X defined”.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "name": {"type": "string", "description": "The name, part of it, or Type::name."},
+                "kind": {"type": "string", "enum": KINDS, "description": "Only definitions of this kind."}
+            }, "required": ["name"]})
+        },
+        read_only: true,
+    },
+    Def {
+        name: "code_references",
+        description: "Where a name (a function, type, method or constant) is used in the project's code, each line with the function or type it's in. Leaves out comments, strings and the definitions themselves. Use it to see who calls something before changing it.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "name": {"type": "string", "description": "One name, such as save_settings or AgentManager."},
+                "path": {"type": "string", "description": "Only uses in this folder or file."}
+            }, "required": ["name"]})
+        },
+        read_only: true,
+    },
+    Def {
+        name: "code_related",
+        description: "What a file imports, resolved to the project's files (and the packages from outside it), and which of the project's files import it.",
+        schema: || json!({"type": "object", "properties": {"path": {"type": "string", "description": "The file, relative to the project root."}}, "required": ["path"]}),
+        read_only: true,
+    },
+];
+
+/// Whether agents get these tools: the code map is on in Settings.
+pub fn offered(hub: &Hub) -> bool {
+    hub.agents().is_some_and(|agents| agents.code_map_on())
+}
+
+pub fn is_code_tool(name: &str) -> bool {
+    DEFS.iter().any(|def| def.name == name)
+}
+
+pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<String, String> {
+    let Some(agents) = hub.agents() else {
+        return Err("Vixen's agents aren't available.".into());
+    };
+    let text = |key: &str| input[key].as_str().map(str::trim).unwrap_or_default().to_string();
+    let snapshot = agents.code_snapshot(agent).await?;
+    match name {
+        "code_map" => lookup::map(&snapshot, &text("path")),
+        "code_outline" => match text("path") {
+            path if path.is_empty() => Err("path is required: the file to outline.".into()),
+            path => lookup::outline(&snapshot, &path),
+        },
+        "code_symbols" => {
+            let kind = match text("kind") {
+                kind if kind.is_empty() => None,
+                kind => Some(Kind::from_name(&kind).ok_or_else(|| format!("kind is one of {}.", KINDS.join(", ")))?),
+            };
+            lookup::symbols(&snapshot, &text("name"), kind)
+        }
+        // These read files, or resolve every file's imports, which is no work for the async runtime's threads.
+        "code_references" => {
+            let (name, path) = (text("name"), text("path"));
+            off_runtime(move || lookup::references(&snapshot, &name, &path)).await
+        }
+        "code_related" => match text("path") {
+            path if path.is_empty() => Err("path is required: the file whose imports to show.".into()),
+            path => off_runtime(move || lookup::related(&snapshot, &path)).await,
+        },
+        _ => Err(format!("There is no Vixen tool called {name}.")),
+    }
+}
+
+async fn off_runtime(lookup: impl FnOnce() -> Result<String, String> + Send + 'static) -> Result<String, String> {
+    tokio::task::spawn_blocking(lookup).await.map_err(|_| "The lookup stopped before it finished.".to_string())?
+}
+
+/// The code map's tools as a model is told about them.
+pub fn specs() -> Vec<crate::engine::tools::Spec> {
+    DEFS.iter().map(|def| crate::engine::tools::Spec { name: def.name.into(), description: def.description.into(), schema: (def.schema)() }).collect()
+}

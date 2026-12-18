@@ -87,7 +87,8 @@ async fn research(hub: &Hub, agent: &str, vixen: &VixenTools, input: &Value) -> 
         return fail("Vixen's agents aren't available.");
     };
     let token = hub.research_token(agent);
-    let allowed: Vec<String> = research_specs(vixen).iter().map(|spec| format!("mcp__{}__{}", super::SERVER_NAME, spec.name)).collect();
+    let code = if super::code::offered(hub) { super::code::specs() } else { Vec::new() };
+    let allowed: Vec<String> = research_specs(vixen).iter().chain(&code).map(|spec| format!("mcp__{}__{}", super::SERVER_NAME, spec.name)).collect();
     let answer = agents.research(agent, &hub.mcp_config(&token), &allowed, vixen.model.as_deref(), prompt).await;
     hub.revoke(&token);
     match answer {

@@ -216,6 +216,9 @@ pub struct Preferences {
     /// Tell agents about failed checks and comments on their pull requests.
     #[serde(default = "yes")]
     pub watch_pull_requests: bool,
+    /// Agents look up the project's code in Vixen's code map instead of reading whole files.
+    #[serde(default = "yes")]
+    pub code_map: bool,
     pub editor: String,
     pub terminal: String,
     pub sound: String,
@@ -247,6 +250,7 @@ impl Default for Preferences {
             max_agents: String::new(),
             agent_budget: String::new(),
             watch_pull_requests: true,
+            code_map: true,
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             sound: "Glass".into(),
@@ -380,6 +384,7 @@ mod tests {
         assert!(preferences.worktree_when_needed, "and worktrees only when needed");
         assert_eq!(preferences.agent_budget, "", "and no spending limit");
         assert!(preferences.watch_pull_requests, "and pull requests watched");
+        assert!(preferences.code_map, "and the code map on");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert!(preferences.check_for_updates, "and Vixen looking for updates");
         assert_eq!(preferences.sound, "Glass");

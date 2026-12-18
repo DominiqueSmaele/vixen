@@ -44,6 +44,7 @@ Debug builds (`cargo tauri dev`, `npm run test:app`) keep their data in `~/Libra
 | `src-tauri/src/engine/` | Vixen's own agent engine: provider wire formats, streaming, tools |
 | `src-tauri/src/browser/` | The headless Chrome agents try their app in: download, the pipe to it, tabs, page outlines |
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
+| `src-tauri/src/code_map/` | The code map agents look things up in (`code_*` tools in `hub/code.rs`): tree-sitter grammars and queries per language, saved per project |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
 | `src-tauri/src/services.rs` | Homebrew services |
 | `src-tauri/src/updates.rs` | Vixen updating itself from `updates/latest.json`, which `scripts/release.sh` writes |

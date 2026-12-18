@@ -36,6 +36,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         instructions: preferences.instructions.clone(),
         max_agents: preferences.max_agents.parse().ok().filter(|limit| *limit > 0),
         watch_pull_requests: preferences.watch_pull_requests,
+        code_map: preferences.code_map,
         linear: key_of(config::LINEAR_ACCOUNT).map(|key| crate::agents::tickets::Linear { key, url: crate::agents::tickets::LINEAR_API.into() }),
         budget_usd: preferences.agent_budget.parse().ok().filter(|limit: &f64| *limit > 0.0),
         endpoints,

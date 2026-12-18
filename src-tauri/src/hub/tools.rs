@@ -1,7 +1,8 @@
-//! The tools Vixen gives its agents: the mail it caught, the services it runs, and the
-//! agent's own app. Engine agents call them directly; Claude Code agents through MCP.
+//! The tools Vixen gives its agents: the mail it caught, the services it runs, the agent's
+//! own app, and the map of its code. Engine agents call them directly; Claude Code agents
+//! through MCP.
 
-use super::{Hub, browser, team, worktree};
+use super::{Hub, browser, code, team, worktree};
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
 use crate::mail::MailSummary;
 use serde_json::{Value, json};
@@ -109,6 +110,9 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
         specs.push(crate::engine::plan::exit_plan_spec());
     }
     specs.extend(DEFS.iter().map(|def| Spec { name: def.name.into(), description: def.description.into(), schema: (def.schema)() }));
+    if code::offered(hub) {
+        specs.extend(code::specs());
+    }
     if browser::offered(hub) {
         specs.extend(browser::specs());
     }
@@ -120,6 +124,7 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
 
 pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
     DEFS.iter().any(|def| def.name == name)
+        || (code::is_code_tool(name) && code::offered(hub))
         || (browser::is_browser_tool(name) && browser::offered(hub))
         || (team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent))
 }
@@ -129,6 +134,7 @@ pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
     let read_only = DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || team::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || browser::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
+        || code::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")));
     if read_only || !matches!(mode, "default" | crate::engine::plan::PLAN) { Decision::Allow } else { Decision::Ask }
 }
@@ -136,13 +142,18 @@ pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
 /// For the agent's system prompt.
 pub fn instructions(hub: &Hub, agent: &str) -> String {
     let team = if team::offered(hub, agent) { "\n- agent_spawn, agent_list, agent_wait, agent_read, agent_send, agent_merge and agent_discard run your team." } else { "" };
+    let code = if code::offered(hub) {
+        "\n- code_map, code_outline, code_symbols, code_references and code_related look things up in Vixen's map of the project's code, kept up to date with your worktree. Find your way with them before reading whole files: an outline and the few lines you need cost far less than a long file."
+    } else {
+        ""
+    };
     let browser = if browser::offered(hub) {
         "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_type, browser_select and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait."
     } else {
         ""
     };
     format!(
-        "{}{browser}{team}",
+        "{}{code}{browser}{team}",
         "\n\nVixen's own tools (for Claude Code they are the `vixen` MCP server):\n\
      - Mail the app sends is caught by Vixen, never delivered. Check it with mail_list, mail_read and mail_wait, for example to follow a verification or password reset link while testing.\n\
      - services lists Vixen's local MySQL, PostgreSQL, Redis and so on; service_start starts one if the app needs it.\n\
@@ -195,6 +206,7 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
             _ => Err("service and name are required.".to_string()),
         },
         "dev_server" => dev_server(hub, agent, text("action").as_deref().unwrap_or("status")).await,
+        _ if code::is_code_tool(name) && code::offered(hub) => code::call(hub, agent, name, input).await,
         _ if browser::is_browser_tool(name) && browser::offered(hub) => browser::call(hub, agent, name, input).await,
         _ if team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent) => match hub.agents() {
             Some(agents) => team::call(&agents, agent, name, input).await,

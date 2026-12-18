@@ -49,7 +49,11 @@ agent_budget: string,
 /**
  * Tell agents about failed checks and comments on their pull requests.
  */
-watch_pull_requests: boolean, editor: string, terminal: string, sound: string, 
+watch_pull_requests: boolean, 
+/**
+ * Agents look up the project's code in Vixen's code map instead of reading whole files.
+ */
+code_map: boolean, editor: string, terminal: string, sound: string, 
 /**
  * Show a macOS banner when an agent needs you and Vixen is in the background.
  */

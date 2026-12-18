@@ -187,6 +187,7 @@ const preferences: Preferences = {
     max_agents: '',
     agent_budget: '',
     watch_pull_requests: true,
+    code_map: true,
     editor: '',
     terminal: '',
     sound: '',
