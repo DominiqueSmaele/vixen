@@ -20,6 +20,7 @@ import { openBrowser } from './browse.ts';
 import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
 import { openUsageHistory } from './usage.ts';
+import { closeCodeGraph } from './graph.ts';
 import { Usage as UsageLogic } from './usage-logic.ts';
 
 const { invoke } = window.__TAURI__.core;
@@ -445,6 +446,8 @@ function fillWhenWritten(field: HTMLInputElement | HTMLTextAreaElement, text: Pr
 
 function setView(view: string): void {
     if (!SettingsLogic.isView(view)) return;
+    // The code map covers the whole window: what changes behind it is shown.
+    closeCodeGraph();
     state.view = view;
     document.querySelectorAll<HTMLElement>('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
     document.querySelectorAll('.view').forEach((section) => section.classList.toggle('active', section.id === `view-${view}`));

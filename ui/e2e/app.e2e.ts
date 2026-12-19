@@ -1688,8 +1688,42 @@ test('a project’s code map opens as a graph from ⌘K, finds a file, and lists
 
     await page.click('#graph-definitions');
     await page.waitFor(`document.querySelector('#graph-panel').hidden`, 'the graph drawn again, with definitions');
+    // A click on the graph keeps the keyboard there: Escape still closes it.
+    await page.click('.code-graph-title');
     await page.press('Escape');
     await page.waitFor(`document.querySelector('#code-graph').hidden`, 'the graph to close');
+});
+
+test('a task chosen from ⌘K over the code map closes the map, so the task shows', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.type('code map shop');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Code map of shop')`, 'the code map in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#graph-stats')?.innerText === '8 files · 7 imports'`, 'the graph to load');
+
+    await page.press('k', { meta: true });
+    await page.type('Add a confirmation page');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Add a confirmation page')`, 'the task in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#code-graph').hidden`, 'the graph to close');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task to show');
+});
+
+test('a code map closed before it fails to load stays closed without an error', async () => {
+    const page = await open({ codeGraphError: 'The code map of shop is still being made. Try again in a moment.' });
+    await page.eval(`window.vixenFake.hold('code_graph')`);
+    // From the project's own menu, which nothing waits on, so an error would go unhandled.
+    await page.click('[data-agent-project-menu]');
+    await page.rightClick('#project-menu-list [data-choose-project="shop"]');
+    await page.clickText('.context-item', 'Code Map');
+    await page.waitFor(`window.vixenFake.callsOf('code_graph').length === 1`, 'the graph to be asked for');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#code-graph').hidden`, 'the graph to close');
+    await page.eval(`window.vixenFake.release('code_graph')`);
+    // The failure arrives after the close: nothing to show, and nothing thrown.
+    await page.waitFor(`document.querySelector('#code-graph').innerHTML === ''`, 'the graph to stay empty');
+    expect(page.errors).toEqual([]);
 });
 
 test('a new task is built on top of another from its Commit menu, says so on a chip, and its panel names the task below', async () => {

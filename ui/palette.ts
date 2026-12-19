@@ -11,7 +11,7 @@ import type { FoundProject } from './rust/FoundProject.ts';
 import { openSetup } from './setup.ts';
 import { showShortcuts } from './shortcuts.ts';
 import { openUsageHistory } from './usage.ts';
-import { openCodeGraph } from './graph.ts';
+import { closeCodeGraph, openCodeGraph } from './graph.ts';
 
 const paletteState = {
     mode: 'main' as 'main' | 'add',
@@ -178,6 +178,12 @@ function setQuery(query: string): void {
     renderList();
 }
 
+/** Close the palette for what was chosen, and the code map, so the change behind it shows. */
+function leave(): void {
+    closePalette();
+    closeCodeGraph();
+}
+
 async function choose(target: Target): Promise<void> {
     switch (target.kind) {
         case 'action':
@@ -189,7 +195,7 @@ async function choose(target: Target): Promise<void> {
                 void loadFound();
                 return;
             }
-            closePalette();
+            leave();
             if (target.action === 'new-task') showNewTask();
             else if (target.action === 'setup') void openSetup();
             else if (target.action === 'shortcuts') showShortcuts();
@@ -197,11 +203,11 @@ async function choose(target: Target): Promise<void> {
             else setView(target.action);
             return;
         case 'project':
-            closePalette();
+            leave();
             showNewTask(target.id);
             return;
         case 'task':
-            closePalette();
+            leave();
             setView('agents');
             void selectAgent(target.id);
             return;
@@ -210,11 +216,11 @@ async function choose(target: Target): Promise<void> {
             await openCodeGraph(target.id, projectTitle(target.name));
             return;
         case 'entry':
-            closePalette();
+            leave();
             await showEntry(target.id, target.entry);
             return;
         case 'found':
-            closePalette();
+            leave();
             await addProjectAt(target.path);
             return;
         case 'folder':
@@ -223,11 +229,11 @@ async function choose(target: Target): Promise<void> {
                 setQuery(`${Palette.splitPath(paletteState.query).dir}${target.path.split('/').at(-1) ?? ''}/`);
                 return;
             }
-            closePalette();
+            leave();
             await addProjectAt(target.path);
             return;
         case 'choose-folder': {
-            closePalette();
+            leave();
             const path = await call<string | null>('choose_project_folder');
             if (path) await addProjectAt(path);
         }

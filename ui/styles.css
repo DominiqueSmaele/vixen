@@ -6471,6 +6471,11 @@ button.crumb-fork:hover span {
     animation: fade 0.18s var(--ease);
 }
 
+/* It takes the keyboard when clicked, so Escape reaches it; the outline would frame the whole window. */
+.code-graph:focus {
+    outline: none;
+}
+
 .code-graph[hidden] {
     display: none;
 }

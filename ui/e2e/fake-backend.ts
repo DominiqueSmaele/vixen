@@ -67,6 +67,8 @@ export type Scenario = {
     updateFound?: string;
     /** Tasks that start on their own. */
     schedules?: ScheduleView[];
+    /** Why the code map can't be drawn; drawn by default. */
+    codeGraphError?: string;
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -632,6 +634,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'mail_server_status':
             return { port: 2525, running: true, error: null };
         case 'code_graph': {
+            if (scenario.codeGraphError) throw scenario.codeGraphError;
             // A small shop: its entry point imports the rest, which share the money helpers.
             const paths = [
                 'src/main.ts',

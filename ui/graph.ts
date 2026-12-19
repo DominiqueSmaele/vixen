@@ -27,6 +27,8 @@ const graphState = {
     /** Zoomed by the user: the camera no longer keeps the whole graph in view by itself. */
     zoomed: false,
     frame: 0,
+    /** Counts each opening and closing: an answer for an earlier one is left alone. */
+    request: 0,
 };
 
 /** How much the layout cools each frame. */
@@ -262,6 +264,8 @@ function bindCanvas(): void {
     if (!view) return;
     view.addEventListener('mousedown', (event) => {
         graphState.drag = { x: event.clientX, y: event.clientY, moved: false };
+        // Keys go to the graph, so Escape still closes it after a drag.
+        root().focus({ preventScroll: true });
     });
     view.addEventListener(
         'wheel',
@@ -344,6 +348,7 @@ function bindOnce(): void {
 /** Open the code map of a project as a graph. */
 async function openCodeGraph(projectId: string, projectName: string): Promise<void> {
     cancelAnimationFrame(graphState.frame);
+    const request = ++graphState.request;
     Object.assign(graphState, { projectId, projectName, code: null, graph: null, error: '', selected: null, near: null, hovered: null, heat: 0 });
     const box = root();
     box.innerHTML = shell();
@@ -355,17 +360,19 @@ async function openCodeGraph(projectId: string, projectName: string): Promise<vo
     graphState.frame = requestAnimationFrame(tick);
     try {
         const code = await invoke<CodeGraph>('code_graph', { projectId });
-        if (graphState.projectId !== projectId || box.hidden) return;
+        if (request !== graphState.request || box.hidden) return;
         graphState.code = code;
         build();
     } catch (error) {
-        if (graphState.projectId !== projectId) return;
+        if (request !== graphState.request || box.hidden) return;
         graphState.error = String(error);
         renderChrome();
     }
 }
 
 function closeCodeGraph(): void {
+    if (root().hidden) return;
+    graphState.request++;
     cancelAnimationFrame(graphState.frame);
     const box = root();
     box.hidden = true;
