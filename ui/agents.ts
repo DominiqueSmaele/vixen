@@ -730,7 +730,7 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                 { label: 'Commit', disabled: !finish, run: run('commit') },
                 { label: 'Commit and Push', disabled: !finish, run: run('push') },
                 { label: agent.pull_request ? 'Commit and Push to Pull Request' : 'Commit, Push and Open Pull Request', disabled: !finish, run: run('pull-request') },
-                { label: Agents.mergeWording(agent, agentState.agents).menu, disabled: !finish, run: run('merge') },
+                { label: Agents.mergeWording(agent, agentState.agents)?.menu ?? '', hidden: !Agents.mergeWording(agent, agentState.agents), disabled: !finish, run: run('merge') },
                 { label: 'Review Changes', disabled: !finish, run: run('review') },
                 ContextMenu.SEPARATOR,
                 { label: 'New Task on Top…', disabled: !Agents.stackable([agent], agent.project_id).length, run: run('new-task-on-top') },
@@ -2378,12 +2378,11 @@ async function mergeAgent(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const wording = Agents.mergeWording(agent, agentState.agents);
+    if (!wording) return;
     const written = writeCommitMessage(agent, false);
     const result = await showDialog({
         title: wording.title,
-        body: wording.pushes
-            ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, puts it on top of <code>${escapeHtml(agent.base_branch)}</code>, pushes, and removes the worktree.</p>`
-            : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into ${escapeHtml(wording.into)} (<code>${escapeHtml(agent.base_branch)}</code>), and removes the worktree.</p>`,
+        body: `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into ${escapeHtml(wording.into)} (<code>${escapeHtml(agent.base_branch)}</code>), and removes the worktree.</p>`,
         input: { value: '', placeholder: 'Commit message', waiting: 'Writing the commit message from the changes…', multiline: true },
         filling: written,
         actions: [
@@ -3303,8 +3302,8 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
             run: () => withAgent(agent.id, () => commitAgent(true).catch(() => {})),
         },
         {
-            label: `${Agents.mergeWording(agent, agentState.agents).menu}…`,
-            hidden: agent.role === 'reviewer',
+            label: `${Agents.mergeWording(agent, agentState.agents)?.menu ?? ''}…`,
+            hidden: !Agents.mergeWording(agent, agentState.agents),
             disabled: !finish,
             run: () => withAgent(agent.id, mergeAgent),
         },

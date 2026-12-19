@@ -743,12 +743,15 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'get_settings':
             return settingsView();
         case 'create_agent': {
+            // As Rust does: a stacked task starts from the branch of the task below.
+            const below = state.agents.find((candidate) => candidate.id === args.stackedOn);
             const created = agent({
                 id: `new-${state.agents.length}`,
                 project_id: String(args.projectId),
                 title: String(args.prompt),
                 status: args.after ? 'queued' : 'preparing',
-                stacked_on: typeof args.stackedOn === 'string' ? args.stackedOn : null,
+                stacked_on: below?.id ?? null,
+                ...(below ? { base_branch: below.branch } : {}),
             });
             state.agents = [...state.agents, created];
             return created;

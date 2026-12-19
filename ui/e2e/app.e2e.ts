@@ -1696,6 +1696,7 @@ test('a new task is built on top of another from its Commit menu, says so on a c
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');
     await page.click('[data-panel-menu="finish"]');
+    expect(await page.text('.context-menu'), 'a task of its own isn’t merged from the menu').not.toContain('Merge into');
     await page.clickText('.context-item', 'New Task on Top…');
     await page.waitFor(`document.querySelector('.composer-chip[data-action="unstack"]')?.innerText.includes('On Add a confirmation page')`, 'a chip to name the task below');
     expect(await page.clipped('.composer')).toEqual([]);
@@ -1706,6 +1707,9 @@ test('a new task is built on top of another from its Commit menu, says so on a c
     expect((await page.calls('create_agent'))[0]).toMatchObject({ projectId: 'shop', stackedOn: 'ready' });
 
     await page.waitFor(`document.querySelector('[data-open-agent="ready"]')?.innerText.includes('Builds on')`, 'its panel to name the task below');
+    await page.click('[data-panel-menu="finish"]');
+    expect(await page.text('.context-menu'), 'a stacked task merges into the task below').toContain('Commit & Merge into the Task Below');
+    await page.press('Escape');
     await page.click('[data-open-agent="ready"]');
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task below to open');
 });
