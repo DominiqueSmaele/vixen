@@ -227,11 +227,15 @@ pub fn run_due(config: &Mutex<Config>, now: &ZonedDateTime, mut start: impl FnMu
 
 /// Look for due schedules every `INTERVAL` for as long as Vixen runs, starting their tasks with
 /// `start` and calling `changed` after a run, so the screen can show it.
-pub fn watch(config: Arc<Mutex<Config>>, start: impl Fn(&Schedule) -> Result<String, String> + Send + 'static, changed: impl Fn() + Send + 'static) {
+pub fn watch(config: Arc<Mutex<Config>>, start: impl Fn(&Schedule) -> Result<String, String> + Send + Sync + 'static, changed: impl Fn() + Send + 'static) {
+    let start = Arc::new(start);
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(INTERVAL).await;
-            if run_due(&config, &ZonedDateTime::now(), &start) {
+            // Starting tasks runs git and saves files: off the async threads, as several may be
+            // due at once when the Mac wakes.
+            let (config, start) = (config.clone(), start.clone());
+            if tokio::task::spawn_blocking(move || run_due(&config, &ZonedDateTime::now(), &*start)).await.unwrap_or(false) {
                 changed();
             }
         }
