@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import type { ScheduleView } from '../rust/ScheduleView.ts';
-import { describeRepeat, draftSchedule, projectChoices, scheduleSummary, whenText } from '../schedules-logic.ts';
+import { describeRepeat, draftSchedule, projectChoices, scheduleProblem, scheduleSummary, whenText } from '../schedules-logic.ts';
 
 function schedule(fields: Partial<ScheduleView> = {}): ScheduleView {
     return {
@@ -67,4 +67,16 @@ test('a schedule whose project was removed says so instead of picking another pr
         ['Blog', true],
     ]);
     expect(projectChoices('gone', projects)[0]).toEqual({ value: '', label: 'Project removed', selected: true, disabled: true });
+});
+
+test('a schedule is refused here for what Vixen would refuse it for, so the dialog can ask again', () => {
+    const good = { ...draftSchedule('shop', 'Update the dependencies.'), name: 'Dependencies' };
+    expect(scheduleProblem(good, ['shop'])).toBeNull();
+    expect(scheduleProblem({ ...good, name: '  ' }, ['shop'])).toContain('name');
+    expect(scheduleProblem({ ...good, name: 'x'.repeat(61) }, ['shop'])).toContain('60 characters');
+    expect(scheduleProblem(good, ['blog'])).toBe('Pick a project for the schedule.');
+    expect(scheduleProblem({ ...good, prompt: '' }, ['shop'])).toContain('prompt');
+    expect(scheduleProblem({ ...good, time: '24:00' }, ['shop'])).toContain('09:00');
+    expect(scheduleProblem({ ...good, time: '9:05' }, ['shop'])).toBeNull();
+    expect(scheduleProblem({ ...good, weekday: 0 }, ['shop'])).toContain('day of the week');
 });

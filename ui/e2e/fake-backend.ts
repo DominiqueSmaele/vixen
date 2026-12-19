@@ -67,6 +67,8 @@ export type Scenario = {
     updateFound?: string;
     /** Tasks that start on their own. */
     schedules?: ScheduleView[];
+    /** No projects at all, not even shop. */
+    noProjects?: boolean;
     /** Why the code map can't be drawn; drawn by default. */
     codeGraphError?: string;
 };
@@ -395,7 +397,7 @@ const state = {
             ? { session: { utilization: 0.12, resets_at: now + 2580, status: 'allowed' }, weekly: { utilization: 0.4, resets_at: now + 4 * 86400, status: 'allowed' } }
             : scenario.usage,
     preferences: { ...preferences, ...scenario.preferences },
-    projects: [shop, ...(scenario.projects ?? [])],
+    projects: scenario.noProjects ? [] : [shop, ...(scenario.projects ?? [])],
     providers: scenario.providers ?? [],
     /** What each agent's pretend shell has been typed since its last Enter. */
     lines: {} as Record<string, string>,

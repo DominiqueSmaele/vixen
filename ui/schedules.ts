@@ -7,7 +7,7 @@ import { $, call, escapeHtml, showDialog, toast } from './app.ts';
 import type { Project } from './rust/Project.ts';
 import type { ScheduleInput } from './rust/ScheduleInput.ts';
 import type { ScheduleView } from './rust/ScheduleView.ts';
-import { REPEATS, WEEKDAYS, describeRepeat, draftSchedule, projectChoices, scheduleSummary } from './schedules-logic.ts';
+import { REPEATS, WEEKDAYS, describeRepeat, draftSchedule, projectChoices, scheduleProblem, scheduleSummary } from './schedules-logic.ts';
 
 /** The Settings rows: each schedule with its switch and buttons, then one to add another. */
 export function schedulesHtml(schedules: ScheduleView[], projects: Project[]): string {
@@ -31,9 +31,9 @@ export function schedulesHtml(schedules: ScheduleView[], projects: Project[]): s
         <div class="settings-row">
             <div class="settings-text">
                 <div class="settings-label">${schedules.length ? 'Another schedule' : 'Schedules'}</div>
-                <div class="settings-help">Start a task from a prompt every hour, day or week.</div>
+                <div class="settings-help">${projects.length ? 'Start a task from a prompt every hour, day or week.' : 'Add a project first, to schedule tasks in it.'}</div>
             </div>
-            <div class="settings-control"><button class="button" type="button" data-schedule-new>New Schedule</button></div>
+            <div class="settings-control"><button class="button" type="button" data-schedule-new ${projects.length ? '' : 'disabled title="Add a project first."'}>New Schedule</button></div>
         </div>`;
     return rows.join('') + add;
 }
@@ -107,9 +107,13 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
         weekday: Number(value('#sch-weekday') || 1),
         time: value('#sch-time') || '09:00',
     };
-    // Its project was removed: ask again, with what was typed, until another is picked.
-    if (!projects.some((project) => project.id === saved.project_id)) {
-        toast('Pick a project for the schedule.');
+    // Refused: ask again, with what was typed, until it can be saved.
+    const problem = scheduleProblem(
+        saved,
+        projects.map((project) => project.id),
+    );
+    if (problem) {
+        toast(problem, 'error');
         return editSchedule(saved, projects);
     }
     return call<ScheduleView[]>('save_schedule', { schedule: saved });

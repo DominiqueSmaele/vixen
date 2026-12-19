@@ -758,7 +758,7 @@ test('a schedule whose project was removed is only saved once another project is
     expect(await page.eval<string>(`document.querySelector('#sch-project').selectedOptions[0].textContent`)).toBe('Project removed');
 
     await page.clickText('#dialog button', 'Save');
-    await page.waitFor(`document.querySelector('.toast')?.innerText.includes('Pick a project for the schedule.')`, 'a toast to ask for a project');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Pick a project for the schedule.')`, 'a toast to ask for a project');
     await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open again');
     expect(await page.calls('save_schedule')).toEqual([]);
 
@@ -767,6 +767,36 @@ test('a schedule whose project was removed is only saved once another project is
     await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'it to save');
     const [saved] = await page.calls('save_schedule');
     expect(saved.schedule).toMatchObject({ id: 'schedule-1', project_id: 'shop' });
+    // Seen as expected: the check after each test is for errors nobody expected.
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((shown) => shown.remove())`);
+});
+
+test('a schedule that can’t be saved yet keeps what was typed and asks again', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('[data-schedule-new]');
+    await page.waitFor(`!!document.querySelector('#sch-prompt')`, 'the schedule dialog');
+    await page.eval(`document.querySelector('#sch-prompt').value = 'Update the dependencies and fix what breaks.'`);
+    await page.clickText('#dialog button', 'Add Schedule');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Give the schedule a name')`, 'a toast to ask for a name');
+    await page.waitFor(`document.querySelector('#sch-prompt')?.value === 'Update the dependencies and fix what breaks.'`, 'the dialog again, with the prompt');
+    expect(await page.calls('save_schedule')).toEqual([]);
+
+    await page.eval(`document.querySelector('#sch-name').value = 'Dependencies'`);
+    await page.clickText('#dialog button', 'Add Schedule');
+    await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'it to save');
+    // Seen as expected: the check after each test is for errors nobody expected.
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((shown) => shown.remove())`);
+});
+
+test('without projects there is nothing to schedule in', async () => {
+    const page = await open({ noProjects: true });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.waitFor(`!!document.querySelector('[data-schedule-new]')`, 'the schedules');
+    expect(await page.eval<boolean>(`document.querySelector('[data-schedule-new]').disabled`)).toBe(true);
+    expect(await page.text('#settings-schedules')).toContain('Add a project first, to schedule tasks in it.');
 });
 
 test('the composer’s + menu makes a schedule from what is typed', async () => {
