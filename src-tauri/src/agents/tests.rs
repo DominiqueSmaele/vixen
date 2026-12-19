@@ -5581,6 +5581,20 @@ async fn a_working_task_can_be_forked_from_one_of_its_messages_but_not_from_now(
 }
 
 #[tokio::test]
+async fn a_worker_reviewers_spending_is_filed_under_the_task_at_the_top() {
+    let fixture = Fixture::new("spending-top");
+    let ids: Vec<String> =
+        ["Lead the cart", "Work on the cart", "Review the cart"].iter().map(|prompt| fixture.manager.create(&fixture.project.id, prompt).unwrap().agent.id).collect();
+    for id in &ids {
+        fixture.wait_for(id, AgentStatus::Idle).await;
+    }
+    fixture.manager.update(&ids[1], |saved| saved.agent.parent_id = Some(ids[0].clone())).unwrap();
+    fixture.manager.update(&ids[2], |saved| saved.agent.parent_id = Some(ids[1].clone())).unwrap();
+    assert_eq!(fixture.manager.task_of(&ids[2]), (ids[0].clone(), "Lead the cart".to_string()));
+    assert_eq!(fixture.manager.task_of(&ids[0]).0, ids[0]);
+}
+
+#[tokio::test]
 async fn a_fork_of_a_worker_is_a_task_of_its_own_that_stays_when_the_lead_is_discarded() {
     let fixture = Fixture::new("fork-worker");
     let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;

@@ -796,11 +796,18 @@ impl AgentManager {
         self.host.emit("spending-changed", json!(week));
     }
 
-    /// The task an agent works for, its own or its lead's: its id and title.
+    /// The task an agent works for: its own, or the one at the top of the agents that started
+    /// it, such as the lead of a worker whose reviewer this is. Its id and title.
     fn task_of(&self, id: &str) -> (String, String) {
-        let agent = self.agent(id).ok();
-        let top = agent.as_ref().and_then(|agent| agent.parent_id.as_deref()).and_then(|parent| self.agent(parent).ok()).or(agent);
-        top.map(|agent| (agent.id, agent.title)).unwrap_or_else(|| (id.to_string(), String::new()))
+        let Ok(mut top) = self.agent(id) else { return (id.to_string(), String::new()) };
+        // A few levels at most; the limit only guards against a loop in saved data.
+        for _ in 0..8 {
+            match top.parent_id.as_deref().and_then(|parent| self.agent(parent).ok()) {
+                Some(parent) => top = parent,
+                None => break,
+            }
+        }
+        (top.id, top.title)
     }
 
     /// `agent` left: merged, or thrown away. The usage history counts it, and the tasks built
