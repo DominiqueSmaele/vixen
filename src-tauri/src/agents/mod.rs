@@ -2577,6 +2577,8 @@ impl AgentManager {
             self.start_queued();
             if matches!(event, Event::TurnEnded { is_error: false, .. }) && self.with_agent(id, |saved| saved.agent.status == AgentStatus::Idle).unwrap_or(false) {
                 self.ready(id);
+            } else if matches!(event, Event::TurnEnded { is_error: true, .. }) {
+                self.review_failed(id);
             }
         }
     }
@@ -2628,6 +2630,7 @@ impl AgentManager {
             if let Ok(title) = self.with_agent(id, |saved| saved.agent.title.clone()) {
                 self.host.notify(&title, "The agent failed.");
             }
+            self.review_failed(id);
             self.report_after_turn(id);
             self.start_queued();
         }

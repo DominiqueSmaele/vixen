@@ -136,6 +136,9 @@ while IFS= read -r line; do
       echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"'"$planning"'","input":{"plan":"1. Add shout()."}}}'
       ;;
     *"Review the changes on this branch"*)
+      # Held while ../hold-review is there, next to the worktrees; crashes when ../crash-review is.
+      while [ -f ../hold-review ]; do sleep 0.05; done
+      if [ -f ../crash-review ]; then echo "review broke" >&2; exit 3; fi
       # A reviewer approves once the author made approve.txt, after a first review.
       if [ -f approve.txt ]; then verdict="Looks right.\\n\\nVerdict: ready to merge"; else verdict="made.txt needs a second line.\\n\\nVerdict: needs changes"; fi
       printf '%s\n' '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"'"$verdict"'"}]},"parent_tool_use_id":null}'
@@ -1948,6 +1951,54 @@ async fn merging_when_ready_takes_one_step_at_a_time_so_it_starts_one_reviewer()
     tokio::join!(fixture.manager.advance(&id), fixture.manager.advance(&id));
     let reviewers = fixture.manager.children(&id).into_iter().filter(|child| child.role == Role::Reviewer).count();
     assert_eq!(reviewers, 1);
+}
+
+#[tokio::test]
+async fn an_approval_covers_only_the_changes_the_reviewer_was_given() {
+    let fixture = Fixture::new("merge-review-covers");
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("approve.txt"), "approved\n").unwrap();
+    let hold = worktree.parent().unwrap().join("hold-review");
+    std::fs::write(&hold, "").unwrap();
+    fixture.manager.set_merge_when_ready(&id, true, true).unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).unwrap().merge_when_ready.reviewer.is_some()).await;
+
+    // Changed while the reviewer looks: its approval doesn't cover this.
+    std::fs::write(worktree.join("later.txt"), "later\n").unwrap();
+    std::fs::remove_file(&hold).unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).is_err()).await;
+    let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert_eq!(sent.matches("Review the changes on this branch").count(), 2, "a second review for the later change: {sent}");
+    assert!(fixture.test.repo.join("later.txt").is_file());
+}
+
+#[tokio::test]
+async fn a_reviewer_that_fails_leaves_the_merge_to_the_user_with_a_word() {
+    let fixture = Fixture::new("merge-review-fails");
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.parent().unwrap().join("crash-review"), "").unwrap();
+    fixture.manager.set_merge_when_ready(&id, true, true).unwrap();
+    fixture.wait_until(|| !fixture.manager.agent(&id).unwrap().merge_when_ready.on).await;
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("The reviewer stopped with an error. Merging is over to you."));
+}
+
+#[tokio::test]
+async fn a_reviewer_waiting_for_room_to_start_is_still_looking_so_no_second_one_starts() {
+    let fixture = Fixture::new("merge-review-queued");
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let reviewer = fixture.manager.review(&id).unwrap().agent.id;
+    fixture.wait_for(&reviewer, AgentStatus::Idle).await;
+    fixture.manager.update(&reviewer, |saved| saved.agent.status = AgentStatus::Queued).unwrap();
+    fixture
+        .manager
+        .update(&id, |saved| saved.agent.merge_when_ready = auto_merge::MergeWhenReady { on: true, review: true, reviewer: Some(reviewer.clone()), ..Default::default() })
+        .unwrap();
+
+    fixture.manager.advance(&id).await;
+    assert_eq!(fixture.manager.children(&id).into_iter().filter(|child| child.role == Role::Reviewer).count(), 1);
 }
 
 #[tokio::test]

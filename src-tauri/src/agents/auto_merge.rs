@@ -26,6 +26,9 @@ pub struct MergeWhenReady {
     /// The files a reviewer approved (`git::fingerprint`).
     #[ts(skip)]
     pub approved: Option<String>,
+    /// The files the reviewer looking now was given: what its approval covers.
+    #[ts(skip)]
+    pub reviewing: Option<String>,
     /// The files last pushed to its pull request.
     #[ts(skip)]
     pub pushed: Option<String>,
@@ -150,13 +153,18 @@ impl AgentManager {
                 .reviewer
                 .as_deref()
                 .and_then(|reviewer| self.agent(reviewer).ok())
-                .is_some_and(|reviewer| matches!(reviewer.status, AgentStatus::Working | AgentStatus::Preparing));
+                // Waiting for room to start, or on a question, it's still looking.
+                .is_some_and(|reviewer| !matches!(reviewer.status, AgentStatus::Idle | AgentStatus::Failed));
             if looking {
                 return;
             }
             match self.review(id) {
                 Ok(reviewer) => {
-                    let _ = self.update(id, |saved| saved.agent.merge_when_ready.reviewer = Some(reviewer.agent.id.clone()));
+                    let _ = self.update(id, |saved| {
+                        let wish = &mut saved.agent.merge_when_ready;
+                        wish.reviewer = Some(reviewer.agent.id.clone());
+                        wish.reviewing = Some(files);
+                    });
                     self.say(id, "A reviewer looks at the changes before Vixen merges them.", false);
                 }
                 Err(error) => self.give_up(id, &format!("Vixen couldn't start a reviewer: {error}")),
@@ -202,11 +210,10 @@ impl AgentManager {
         }
         let said = self.last_message(reviewer).unwrap_or_default();
         if verdict(&said) == Some(true) {
-            let worktree = task.worktree.clone();
-            let files = tokio::task::spawn_blocking(move || git::fingerprint(&worktree).ok()).await.ok().flatten();
+            // Only what it was given: changes made while it looked need a review of their own.
             let _ = self.update(&author, |saved| {
                 let wish = &mut saved.agent.merge_when_ready;
-                wish.approved = files;
+                wish.approved = wish.reviewing.take();
                 wish.reviewer = None;
             });
             self.say(&author, "The reviewer approved the changes.", false);
@@ -218,6 +225,7 @@ impl AgentManager {
                 let wish = &mut saved.agent.merge_when_ready;
                 wish.rounds += 1;
                 wish.reviewer = None;
+                wish.reviewing = None;
                 wish.rounds
             })
             .unwrap_or(MAX_ROUNDS);
@@ -227,6 +235,21 @@ impl AgentManager {
         }
         if let Err(error) = self.send_review(reviewer) {
             self.give_up(&author, &format!("Vixen couldn't pass the review on: {error}"));
+        }
+    }
+
+    /// A reviewer's turn ended with an error, or it stopped: a task waiting on it to merge
+    /// would wait for ever, so merging is left to the user.
+    pub(super) fn review_failed(&self, reviewer: &str) {
+        let Ok(review) = self.agent(reviewer) else { return };
+        let Some(author) = review.parent_id.as_deref().filter(|_| review.role == Role::Reviewer) else { return };
+        let waiting = self.with_agent(author, |saved| saved.agent.merge_when_ready.on && saved.agent.merge_when_ready.reviewer.as_deref() == Some(reviewer)).unwrap_or(false);
+        if waiting {
+            let _ = self.update(author, |saved| {
+                saved.agent.merge_when_ready.reviewer = None;
+                saved.agent.merge_when_ready.reviewing = None;
+            });
+            self.give_up(author, "The reviewer stopped with an error. Merging is over to you.");
         }
     }
 
