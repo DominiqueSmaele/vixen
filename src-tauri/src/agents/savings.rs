@@ -1,8 +1,8 @@
 //! What the code map saved: the files agents didn't read because a lookup told them enough.
 //! An outline stands in for reading its file, a search for definitions for reading the files
 //! they're in. Reading such a file in full after all takes the credit back, and reading part
-//! of it takes back that part. At each turn's end what was saved is priced at what the turn's
-//! tokens cost on average, so it shows in dollars where the provider says what it charges.
+//! of it takes back that part. At each turn's end what was saved is priced as input to the
+//! agent's model, so it shows in dollars where Vixen knows what that model charges.
 
 use super::{AgentManager, Value};
 use std::collections::{HashMap, HashSet};
@@ -71,11 +71,12 @@ impl Savings {
         }
     }
 
-    /// The tokens saved since the last time, priced at `cost_usd` for `tokens` of the turn.
-    pub fn settle(&mut self, tokens: u64, cost_usd: f64) -> (i64, f64) {
+    /// The tokens saved since the last time, priced at `per_token` dollars each where the model's
+    /// input price is known. Not the turn's average: that includes output, which costs far more.
+    pub fn settle(&mut self, per_token: Option<f64>) -> (i64, f64) {
         let saved = std::mem::take(&mut self.pending);
         #[expect(clippy::cast_precision_loss, reason = "token counts stay far below 2^52")]
-        let cost = if tokens > 0 && cost_usd.is_finite() { saved as f64 * cost_usd / tokens as f64 } else { 0.0 };
+        let cost = per_token.filter(|price| price.is_finite()).map_or(0.0, |price| saved as f64 * price);
         (saved, cost)
     }
 }
@@ -104,11 +105,12 @@ impl AgentManager {
         self.code_savings.lock().unwrap().entry(id.to_string()).or_default().read(&relative, limit);
     }
 
-    /// At a turn's end: what the code map saved agent `id` since the last, priced at what
-    /// the turn's tokens cost on average.
-    pub(super) fn settle_savings(&self, id: &str, project_id: &str, tokens: u64, cost_usd: f64) {
+    /// At a turn's end: what the code map saved agent `id` since the last, priced as input to
+    /// `model`.
+    pub(super) fn settle_savings(&self, id: &str, project_id: &str, model: &str) {
+        let per_token = crate::engine::prices::input_per_token(model);
         let (saved, cost) = match self.code_savings.lock().unwrap().get_mut(id) {
-            Some(savings) => savings.settle(tokens, cost_usd),
+            Some(savings) => savings.settle(per_token),
             None => return,
         };
         if saved != 0 {
@@ -129,11 +131,11 @@ mod tests {
     fn a_lookup_saves_the_files_it_stands_in_for_less_its_own_answer() {
         let mut savings = Savings::default();
         savings.lookup(&[file("src/cart.rs", 40_000, 1000), file("src/money.rs", 8_000, 200)], 2_000);
-        assert_eq!(savings.settle(1, 0.0).0, 11_500, "12,000 tokens of files, 500 of answer");
+        assert_eq!(savings.settle(None).0, 11_500, "12,000 tokens of files, 500 of answer");
         savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 400);
-        assert_eq!(savings.settle(1, 0.0).0, 0, "a file is only saved once");
+        assert_eq!(savings.settle(None).0, 0, "a file is only saved once");
         savings.lookup(&[file("tiny.rs", 100, 5)], 2_000);
-        assert_eq!(savings.settle(1, 0.0).0, 0, "an answer longer than the file saves nothing");
+        assert_eq!(savings.settle(None).0, 0, "an answer longer than the file saves nothing");
     }
 
     #[test]
@@ -141,22 +143,22 @@ mod tests {
         let mut savings = Savings::default();
         savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0);
         savings.read("src/cart.rs", Some(50));
-        assert_eq!(savings.settle(1, 0.0).0, 10_000 - 500, "fifty lines of forty bytes read");
+        assert_eq!(savings.settle(None).0, 10_000 - 500, "fifty lines of forty bytes read");
         savings.read("src/cart.rs", None);
-        assert_eq!(savings.settle(1, 0.0).0, -9_500, "the rest read too: nothing was saved");
+        assert_eq!(savings.settle(None).0, -9_500, "the rest read too: nothing was saved");
         savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0);
-        assert_eq!(savings.settle(1, 0.0).0, 0, "an outline of a file it has read saves nothing");
+        assert_eq!(savings.settle(None).0, 0, "an outline of a file it has read saves nothing");
     }
 
     #[test]
-    fn what_was_saved_is_priced_at_the_turns_average_per_token() {
+    fn what_was_saved_is_priced_as_input_to_the_model() {
         let mut savings = Savings::default();
         savings.lookup(&[file("a.rs", 40_000, 100)], 0);
-        let (tokens, cost) = savings.settle(200_000, 0.50);
+        let (tokens, cost) = savings.settle(crate::engine::prices::input_per_token("claude-opus-5-5"));
         assert_eq!(tokens, 10_000);
-        assert!((cost - 0.025).abs() < 1e-12, "{cost}");
-        assert_eq!(savings.settle(200_000, 0.50), (0, 0.0), "and only once");
+        assert!((cost - 0.04).abs() < 1e-12, "ten thousand tokens at $4 a million: {cost}");
+        assert_eq!(savings.settle(Some(0.000_004)), (0, 0.0), "and only once");
         savings.lookup(&[file("b.rs", 400, 10)], 0);
-        assert_eq!(savings.settle(0, 0.0), (100, 0.0), "a turn that cost nothing prices it at nothing");
+        assert_eq!(savings.settle(crate::engine::prices::input_per_token("some-other-model")), (100, 0.0), "a model whose price isn't known shows tokens only");
     }
 }

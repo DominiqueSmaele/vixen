@@ -18,9 +18,10 @@ const NAMES_PER_FILE: usize = 10;
 /// The most definitions an outline shows.
 const MAX_OUTLINE: usize = 300;
 /// The most definitions a search shows.
-/// The most files one search for definitions stands in for reading.
-const STANDS_IN_FOR_FILES: usize = 3;
 const MAX_FOUND: usize = 40;
+/// The files one search for definitions stands in for reading: the best match's only, the one
+/// the agent would have opened. Crediting every match's file would count reads it never needed.
+const STANDS_IN_FOR_FILES: usize = 1;
 /// The most uses `references` shows.
 const MAX_REFERENCES: usize = 80;
 /// The longest line of code `references` quotes.

@@ -234,7 +234,7 @@ impl Hub {
     }
 
     /// A token for one of an agent's research sessions; revoke it when the session ends.
-    fn research_token(&self, agent_id: &str) -> String {
+    pub(crate) fn research_token(&self, agent_id: &str) -> String {
         let token = random_token();
         self.tokens.lock().unwrap().insert(token.clone(), Caller { agent: agent_id.to_string(), research: true });
         token
@@ -364,8 +364,14 @@ impl Hub {
             if let Some(refusal) = hub.agents().and_then(|agents| agents.refusal(&caller_now.agent, &name, &arguments)) {
                 return fail(refusal);
             }
-            if !caller_now.research || (code::is_code_tool(&name) && code::offered(&hub)) {
+            if !caller_now.research {
                 return tools::call(&hub, &caller_now.agent, &name, &arguments).await;
+            }
+            if code::is_code_tool(&name) && code::offered(&hub) {
+                return match code::call(&hub, &caller_now.agent, &name, &arguments, false).await {
+                    Ok(text) => crate::engine::tools::ok(text),
+                    Err(text) => fail(text),
+                };
             }
             match hub.agents().and_then(|agents| agents.vixen_tools(&caller_now.agent)) {
                 Some(vixen) => worktree::call_for_research(&vixen, &name, &arguments).await,

@@ -320,7 +320,7 @@ async fn a_lookup_stands_in_for_reading_the_file_it_describes_or_the_files_its_d
     let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
     assert_eq!(lookup::stands_in_for(&snapshot, "code_outline", "./src/lib.rs", "", None), ["src/lib.rs"]);
     assert_eq!(lookup::stands_in_for(&snapshot, "code_related", "src/cart.rs", "", None), ["src/cart.rs"]);
-    assert_eq!(lookup::stands_in_for(&snapshot, "code_symbols", "", "total", None), ["src/cart.rs", "src/lib.rs"], "the best match's file first");
+    assert_eq!(lookup::stands_in_for(&snapshot, "code_symbols", "", "total", None), ["src/cart.rs"], "only the best match's file: the one it would have opened");
     assert_eq!(lookup::stands_in_for(&snapshot, "code_symbols", "", "Order", Some(Kind::Struct)), ["src/lib.rs"]);
     assert!(lookup::stands_in_for(&snapshot, "code_outline", "src", "", None).is_empty(), "an outline of a folder is its map");
     assert!(lookup::stands_in_for(&snapshot, "code_map", "", "", None).is_empty());

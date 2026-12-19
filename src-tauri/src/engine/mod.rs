@@ -4,7 +4,7 @@
 
 mod jobs;
 pub mod plan;
-mod prices;
+pub mod prices;
 pub mod rules;
 pub mod sandbox;
 mod sse;

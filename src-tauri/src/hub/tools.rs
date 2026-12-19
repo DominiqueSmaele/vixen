@@ -258,7 +258,7 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
             _ => Err("service and name are required.".to_string()),
         },
         "dev_server" => dev_server(hub, agent, text("action").as_deref().unwrap_or("status")).await,
-        _ if code::is_code_tool(name) && code::offered(hub) => code::call(hub, agent, name, input).await,
+        _ if code::is_code_tool(name) && code::offered(hub) => code::call(hub, agent, name, input, true).await,
         _ if browser::is_browser_tool(name) && browser::offered(hub) => browser::call(hub, agent, name, input).await,
         _ if team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent) => match hub.agents() {
             Some(agents) => team::call(&agents, agent, name, input).await,

@@ -4660,13 +4660,37 @@ async fn an_outline_in_place_of_reading_a_file_counts_as_saved_until_the_agent_r
     let file = std::fs::metadata(fixture.agent(&id).agent.worktree.join("big.rs")).unwrap().len();
     let expected = i64::try_from((file / 4).saturating_sub(u64::try_from(answer).unwrap() / 4)).unwrap();
     assert_eq!(saved.tokens, expected, "the file less the outline; the map of the folder saves nothing");
-    assert!((saved.cost_usd - f64::from(i32::try_from(expected).unwrap()) / 1_000_000.0).abs() < 1e-9, "at the turn's dollar per million tokens: {saved:?}");
+    let model = fixture.agent(&id).agent.model.unwrap_or_default();
+    let per_token = crate::engine::prices::input_per_token(&model).expect("a Claude model");
+    assert!((saved.cost_usd - f64::from(i32::try_from(expected).unwrap()) * per_token).abs() < 1e-9, "at {model}'s input price, not the turn's: {saved:?}");
     assert_eq!(fixture.manager.spending().code_map, saved, "the usage card has it too");
 
     let worktree = fixture.agent(&id).agent.worktree;
     fixture.manager.handle_event(&id, Event::ToolUse { id: "r1".into(), name: "mcp__vixen__Read".into(), input: json!({"file_path": worktree.join("big.rs")}) });
     fixture.manager.handle_event(&id, turn(1.0));
     assert_eq!(fixture.manager.usage_history(7).code_map, spending::CodeMapSaved::default(), "read in full after all, nothing was saved");
+}
+
+#[tokio::test]
+async fn a_research_subagents_lookups_count_toward_no_savings() {
+    let fixture = Fixture::new("code-map-saved-research");
+    let body: String = (0..400).map(|line| format!("pub fn step_{line}(total: u32) -> u32 {{ total + {line} }}\n")).collect();
+    std::fs::write(fixture.test.repo.join("big.rs"), body).unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Steps"]).unwrap();
+    let (hub, port) = with_hub(&fixture, false).await;
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    // Its own reads never reach the agent's tally, so a lookup's credit could never be taken back.
+    let research = hub.research_token(&id);
+    let outline = mcp(port, &research, "tools/call", json!({"name": "code_outline", "arguments": {"path": "big.rs"}})).await;
+    assert_eq!(outline["result"]["isError"], false, "it may still look things up: {outline}");
+    fixture.manager.handle_event(
+        &id,
+        Event::TurnEnded { is_error: false, cost_usd: 1.0, tokens: Tokens { input: 0, cache_read: 1_000_000, cache_write: 0, output: 0 }, duration_ms: 1, summary: String::new() },
+    );
+    assert_eq!(fixture.manager.usage_history(7).code_map, spending::CodeMapSaved::default());
 }
 
 #[tokio::test]

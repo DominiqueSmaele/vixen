@@ -2522,7 +2522,8 @@ impl AgentManager {
                     saved.agent.cost_usd += cost_usd;
                     saved.agent.tokens += *tokens;
                     spent = Some((saved.agent.project_id.clone(), saved.agent.choice.clone(), *cost_usd));
-                    turn = Some((saved.agent.project_id.clone(), tokens.input + tokens.cache_read + tokens.cache_write + tokens.output, *cost_usd));
+                    let model = saved.agent.model.clone().or_else(|| saved.agent.choice.as_ref().map(|choice| choice.model.clone())).unwrap_or_default();
+                    turn = Some((saved.agent.project_id.clone(), model));
                     if saved.transcript.pending_permissions() > 0 {
                         check = None;
                     }
@@ -2565,8 +2566,8 @@ impl AgentManager {
         if let Some((project_id, choice, cost)) = spent {
             self.record_spending(id, &project_id, choice.as_ref(), cost);
         }
-        if let Some((project_id, tokens, cost)) = turn {
-            self.settle_savings(id, &project_id, tokens, cost);
+        if let Some((project_id, model)) = turn {
+            self.settle_savings(id, &project_id, &model);
         }
         if let Some(command) = check {
             self.refresh_standing(id);

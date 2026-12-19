@@ -56,6 +56,15 @@ pub fn cost(kind: &str, model: &str, tokens: &Tokens) -> Option<f64> {
     )
 }
 
+/// What a model charges for a token of input, in US dollars, where Vixen knows its list price:
+/// what a file read into its context would have cost. Matched by the model id alone, so a Claude
+/// model through Claude Code or another provider counts too.
+pub fn input_per_token(model: &str) -> Option<f64> {
+    let model = model.to_ascii_lowercase();
+    let price = ANTHROPIC.iter().find(|(markers, _)| markers.iter().any(|marker| model.contains(marker)))?.1;
+    Some(price.input / 1_000_000.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

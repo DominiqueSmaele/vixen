@@ -60,7 +60,9 @@ pub fn is_code_tool(name: &str) -> bool {
     DEFS.iter().any(|def| def.name == name)
 }
 
-pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<String, String> {
+/// Answer a lookup. `credit` counts what it saved toward the code map's savings: not for a
+/// research subagent, whose reads never reach its agent's tally to take credit back.
+pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value, credit: bool) -> Result<String, String> {
     let Some(agents) = hub.agents() else {
         return Err("Vixen's agents aren't available.".into());
     };
@@ -93,7 +95,9 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<S
         },
         _ => Err(format!("There is no Vixen tool called {name}.")),
     };
-    if let Ok(found) = &answer {
+    if let Ok(found) = &answer
+        && credit
+    {
         agents.credit_lookup(agent, &stands_in, found.chars().count());
     }
     answer
