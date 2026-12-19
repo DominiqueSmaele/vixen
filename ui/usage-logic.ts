@@ -49,7 +49,8 @@ function bars(history: History): Bar[] {
     const weekly = history.days.length > DAILY_BARS;
     const grouped: { day: string; cost: number; weekly: boolean }[] = [];
     history.days.forEach((day, index) => {
-        if (!weekly || index % 7 === 0) grouped.push({ day: day.day, cost: 0, weekly });
+        // Weeks count back from today, so the newest bar is a whole week and only the oldest may be short.
+        if (!weekly || index === 0 || (history.days.length - index) % 7 === 0) grouped.push({ day: day.day, cost: 0, weekly });
         const last = grouped.at(-1);
         if (last) last.cost += day.cost_usd;
     });
