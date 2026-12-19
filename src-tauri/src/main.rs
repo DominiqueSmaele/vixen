@@ -936,8 +936,10 @@ async fn code_graph(manager: State<'_, Arc<AgentManager>>, project_id: String) -
 
 /// The places in conversations that mention every word of `query`, for ⌘K.
 #[tauri::command]
-fn search_conversations(manager: State<Arc<AgentManager>>, query: String) -> Vec<agents::ConversationHit> {
-    manager.search_conversations(&query)
+async fn search_conversations(manager: State<'_, Arc<AgentManager>>, query: String) -> Result<Vec<agents::ConversationHit>, String> {
+    // Off the main thread: long conversations take a while to read through.
+    let manager = manager.inner().clone();
+    tokio::task::spawn_blocking(move || manager.search_conversations(&query)).await.map_err(|e| format!("Searching the conversations failed: {e}"))
 }
 
 #[tauri::command]

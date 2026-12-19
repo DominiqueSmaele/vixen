@@ -34,27 +34,37 @@ impl AgentManager {
         if words.iter().map(|word| word.chars().count()).sum::<usize>() < SHORTEST {
             return Vec::new();
         }
-        let agents = self.agents.lock().unwrap();
-        let mut tasks: Vec<_> = agents
+        // The newest task first; each conversation is searched under its own short lock, so
+        // agents writing meanwhile aren't held up for the whole search.
+        let mut tasks: Vec<_> = self
+            .agents
+            .lock()
+            .unwrap()
             .values()
             // An archived worker or reviewer comes back with its task; it can't be opened alone.
             .filter(|saved| !(saved.agent.archived.is_some() && saved.agent.parent_id.is_some()))
+            .map(|saved| (saved.agent.created_at, saved.agent.id.clone()))
             .collect();
-        tasks.sort_by_key(|saved| std::cmp::Reverse(saved.agent.created_at));
+        tasks.sort_by_key(|(created_at, _)| std::cmp::Reverse(*created_at));
         let mut hits = Vec::new();
-        for saved in tasks {
-            let mut found = 0;
-            for (index, entry) in saved.transcript.entries.iter().enumerate() {
-                let Some((who, text)) = searchable(entry) else { continue };
-                let Some(snippet) = snippet(text, &words) else { continue };
-                hits.push(ConversationHit { id: saved.agent.id.clone(), entry: index, who, snippet });
-                found += 1;
-                if hits.len() >= MOST {
-                    return hits;
-                }
-                if found >= MOST_PER_TASK {
-                    break;
-                }
+        for (_, id) in tasks {
+            let room = (MOST - hits.len()).min(MOST_PER_TASK);
+            let found = self.with_agent(&id, |saved| {
+                saved
+                    .transcript
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| {
+                        let (who, text) = searchable(entry)?;
+                        Some(ConversationHit { id: id.clone(), entry: index, who, snippet: snippet(text, &words)? })
+                    })
+                    .take(room)
+                    .collect::<Vec<_>>()
+            });
+            hits.extend(found.unwrap_or_default());
+            if hits.len() >= MOST {
+                break;
             }
         }
         hits
