@@ -1916,6 +1916,41 @@ async fn a_check_that_ends_leaves_the_stop_of_the_check_after_it_alone() {
 }
 
 #[tokio::test]
+async fn switching_merging_when_ready_on_again_keeps_the_reviewer_and_the_push() {
+    let fixture = Fixture::new("merge-on-again");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, true).unwrap();
+    fixture
+        .manager
+        .update(&id, |saved| {
+            saved.agent.merge_when_ready.reviewer = Some("reviewer".into());
+            saved.agent.merge_when_ready.pushed = Some("files".into());
+        })
+        .unwrap();
+
+    fixture.manager.set_merge_when_ready(&id, true, true).unwrap();
+    let wish = fixture.manager.agent(&id).unwrap().merge_when_ready;
+    assert_eq!((wish.reviewer.as_deref(), wish.pushed.as_deref()), (Some("reviewer"), Some("files")));
+
+    fixture.manager.set_merge_when_ready(&id, false, true).unwrap();
+    let wish = fixture.manager.agent(&id).unwrap().merge_when_ready;
+    assert!(!wish.on && wish.reviewer.is_none() && wish.pushed.is_none(), "switched off, it starts over");
+}
+
+#[tokio::test]
+async fn merging_when_ready_takes_one_step_at_a_time_so_it_starts_one_reviewer() {
+    let fixture = Fixture::new("merge-one-step");
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.update(&id, |saved| saved.agent.merge_when_ready = auto_merge::MergeWhenReady { on: true, review: true, ..Default::default() }).unwrap();
+
+    tokio::join!(fixture.manager.advance(&id), fixture.manager.advance(&id));
+    let reviewers = fixture.manager.children(&id).into_iter().filter(|child| child.role == Role::Reviewer).count();
+    assert_eq!(reviewers, 1);
+}
+
+#[tokio::test]
 async fn a_task_that_merges_when_ready_is_merged_once_its_check_passes() {
     let fixture = Fixture::new("merge-when-ready");
     with_check(&fixture, "test -f made.txt", 3);

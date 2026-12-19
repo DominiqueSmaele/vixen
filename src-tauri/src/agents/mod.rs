@@ -495,6 +495,8 @@ pub struct AgentManager {
     /// Checks running after agents' turns, each stopped by sending whether it was superseded,
     /// with its generation, so a finished check never takes a newer one's stop.
     checks: Mutex<HashMap<String, (u64, tokio::sync::oneshot::Sender<bool>)>>,
+    /// Tasks that merging when ready is moving on now: one step at a time each.
+    advancing: Mutex<std::collections::HashSet<String>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
@@ -713,6 +715,7 @@ impl AgentManager {
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
+            advancing: Mutex::new(std::collections::HashSet::new()),
             tools: OnceLock::new(),
             code_maps,
         })

@@ -81,7 +81,14 @@ impl AgentManager {
         }
         self.update(id, |saved| {
             let wish = &mut saved.agent.merge_when_ready;
-            *wish = MergeWhenReady { on, review, ..MergeWhenReady::default() };
+            if on {
+                // Switched on again: a reviewer looking or a pull request pushed still counts.
+                wish.on = true;
+                wish.review = review;
+                wish.rounds = 0;
+            } else {
+                *wish = MergeWhenReady { review, ..MergeWhenReady::default() };
+            }
         })?;
         self.emit_agent(id);
         if on {
@@ -104,7 +111,16 @@ impl AgentManager {
     }
 
     /// The next step to a merge: a review, a push to the pull request, or the merge itself.
-    async fn advance(self: &Arc<Self>, id: &str) {
+    pub(super) async fn advance(self: &Arc<Self>, id: &str) {
+        // One step at a time: a second would start another reviewer, or merge twice.
+        if !self.advancing.lock().unwrap().insert(id.to_string()) {
+            return;
+        }
+        Box::pin(self.advance_once(id)).await;
+        self.advancing.lock().unwrap().remove(id);
+    }
+
+    async fn advance_once(self: &Arc<Self>, id: &str) {
         let Ok(agent) = self.agent(id) else { return };
         let wish = agent.merge_when_ready.clone();
         if !wish.on || agent.status != AgentStatus::Idle || agent.archived.is_some() || agent.looking || agent.base_commit.is_empty() || agent.check.failures > 0 {
