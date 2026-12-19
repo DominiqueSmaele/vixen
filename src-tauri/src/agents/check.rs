@@ -69,11 +69,17 @@ impl AgentManager {
     pub(super) fn check_after_turn(&self, id: &str, command: String) {
         let Some(this) = self.this.upgrade() else { return };
         let (stop, stopped) = tokio::sync::oneshot::channel::<bool>();
-        self.checks.lock().unwrap().insert(id.to_string(), stop);
+        let generation = super::new_token();
+        self.checks.lock().unwrap().insert(id.to_string(), (generation, stop));
         let id = id.to_string();
         tauri::async_runtime::spawn(async move {
             let outcome = this.run_check(&id, &command, stopped).await;
-            this.checks.lock().unwrap().remove(&id);
+            // Only its own stop: a newer check may run by now.
+            let mut checks = this.checks.lock().unwrap();
+            if checks.get(&id).is_some_and(|(running, _)| *running == generation) {
+                checks.remove(&id);
+            }
+            drop(checks);
             this.after_check(&id, &command, outcome);
         });
     }
@@ -81,7 +87,7 @@ impl AgentManager {
     /// Stop the agent's check, if one runs: by the user, or `superseded` by something that takes
     /// the turn over, such as their message. False when none runs.
     pub(super) fn stop_check(&self, id: &str, superseded: bool) -> bool {
-        self.checks.lock().unwrap().remove(id).is_some_and(|stop| stop.send(superseded).is_ok())
+        self.checks.lock().unwrap().remove(id).is_some_and(|(_, stop)| stop.send(superseded).is_ok())
     }
 
     async fn run_check(&self, id: &str, command: &str, stopped: tokio::sync::oneshot::Receiver<bool>) -> Outcome {

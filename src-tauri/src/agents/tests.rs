@@ -1886,6 +1886,36 @@ async fn stopping_a_running_check_ends_the_turn_and_a_message_takes_its_place() 
 }
 
 #[tokio::test]
+async fn quitting_stops_a_running_check() {
+    let fixture = Fixture::new("check-quit");
+    with_check(&fixture, "echo $$ > check.pid; exec sleep 30", 3);
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let pid_file = fixture.wait_for(&id, AgentStatus::Working).await.agent.worktree.join("check.pid");
+    fixture.wait_until(|| std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n'))).await;
+    let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+
+    fixture.manager.stop_all();
+    // SAFETY: signal 0 only asks whether the process is there.
+    fixture.wait_until(|| unsafe { libc::kill(pid, 0) } != 0).await;
+}
+
+#[tokio::test]
+async fn a_check_that_ends_leaves_the_stop_of_the_check_after_it_alone() {
+    let fixture = Fixture::new("check-generation");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    std::fs::write(fixture.agent(&id).agent.worktree.join("changed.txt"), "changed\n").unwrap();
+
+    // The second check takes the first's place, which ends as stopped.
+    fixture.manager.check_after_turn(&id, "sleep 30".into());
+    fixture.manager.check_after_turn(&id, "sleep 30".into());
+    fixture.wait_until(|| checks(&fixture.manager.transcript(&id).unwrap()).len() == 1).await;
+    // Room for the first to clean up after itself, which must leave the second's stop.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fixture.manager.stop_check(&id, false), "the running check can still be stopped");
+}
+
+#[tokio::test]
 async fn a_task_that_merges_when_ready_is_merged_once_its_check_passes() {
     let fixture = Fixture::new("merge-when-ready");
     with_check(&fixture, "test -f made.txt", 3);

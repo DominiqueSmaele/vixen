@@ -492,8 +492,9 @@ pub struct AgentManager {
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     /// One setup at a time per agent that is only looking, while its first changes come in.
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Checks running after agents' turns, each stopped by sending whether it was superseded.
-    checks: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+    /// Checks running after agents' turns, each stopped by sending whether it was superseded,
+    /// with its generation, so a finished check never takes a newer one's stop.
+    checks: Mutex<HashMap<String, (u64, tokio::sync::oneshot::Sender<bool>)>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
@@ -1828,6 +1829,10 @@ impl AgentManager {
         let terminals: Vec<String> = self.terminals.lock().unwrap().keys().cloned().collect();
         for id in terminals {
             self.close_terminal(&id);
+        }
+        let checks: Vec<String> = self.checks.lock().unwrap().keys().cloned().collect();
+        for id in checks {
+            self.stop_check(&id, true);
         }
     }
 
