@@ -66,7 +66,10 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<S
     };
     let text = |key: &str| input[key].as_str().map(str::trim).unwrap_or_default().to_string();
     let snapshot = agents.code_snapshot(agent).await?;
-    match name {
+    // What the agent would have read without this lookup, for what the code map saves.
+    let kind = Kind::from_name(&text("kind"));
+    let stands_in = lookup::stands_in_for(&snapshot, name, &text("path"), &text("name"), kind);
+    let answer = match name {
         "code_map" => lookup::map(&snapshot, &text("path")),
         "code_outline" => match text("path") {
             path if path.is_empty() => Err("path is required: the file to outline.".into()),
@@ -89,7 +92,11 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<S
             path => off_runtime(move || lookup::related(&snapshot, &path)).await,
         },
         _ => Err(format!("There is no Vixen tool called {name}.")),
+    };
+    if let Ok(found) = &answer {
+        agents.credit_lookup(agent, &stands_in, found.chars().count());
     }
+    answer
 }
 
 async fn off_runtime(lookup: impl FnOnce() -> Result<String, String> + Send + 'static) -> Result<String, String> {

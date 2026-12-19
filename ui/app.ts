@@ -20,6 +20,7 @@ import { openBrowser } from './browse.ts';
 import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
 import { openUsageHistory } from './usage.ts';
+import { Usage as UsageLogic } from './usage-logic.ts';
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -1232,6 +1233,7 @@ function renderUsage() {
     const ring = SettingsLogic.usageRing(meters);
     const { projects, providers } = spendingNames();
     const spent = SettingsLogic.spendingSummary(state.spending, projects, providers);
+    const saved = UsageLogic.savedText(state.spending?.code_map);
     usage.hidden = !ring && !spent;
     if (!ring && !spent) return;
     const button = need('#usage-ring');
@@ -1270,6 +1272,7 @@ function renderUsage() {
                <div class="usage-text usage-card-title"><span>Spent in the last 7 days</span><span>${escapeHtml(spent.total)}</span></div>
                ${shares('By project', spent.projects)}
                ${shares('By provider', spent.providers)}
+               ${saved ? `<div class="usage-saved" title="Files agents didn’t read because a code map lookup told them enough.">${escapeHtml(saved)}</div>` : ''}
                <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>
            </div>`
         : '';

@@ -426,6 +426,7 @@ test('the usage card adds up the week’s spending by project and provider, even
             { id: 'claude_code', cost_usd: 8 },
             { id: 'openrouter', cost_usd: 4.5 },
         ],
+        code_map: { tokens: 1_234_000, cost_usd: 3.4 },
     };
     const page = await open({ usage: null, spending, projects: [project({ id: 'blog', name: 'blog', path: '/Users/me/code/blog' })] });
     await page.waitFor(`!document.querySelector('#usage').hidden`, 'the card’s button, with spending alone');
@@ -435,6 +436,7 @@ test('the usage card adds up the week’s spending by project and provider, even
     expect(rows).toEqual(['Shop $10.00', 'Blog $2.50', 'Claude Code $8.00', 'openrouter $4.50']);
     expect(await page.text('#usage-spending')).toContain('Spent in the last 7 days');
     expect(await page.text('#usage-spending')).toContain('$12.50');
+    expect(await page.text('#usage-spending')).toContain('The code map saved about 1.2M tokens, about $3.40.');
     expect(await page.text('#usage-card'), 'no plan to show').not.toContain('This session');
     expect(await page.clipped('#usage-card')).toEqual([]);
 
@@ -451,6 +453,7 @@ test('the usage history charts each day, lists the costliest tasks and models, s
     expect(await page.text('#dialog-title')).toBe('Usage history');
     expect(await page.text('#usage-history-total')).toBe('$465.00');
     expect(await page.text('#usage-history')).toContain('Merged 3 of 4 finished tasks (75%)');
+    expect(await page.text('#usage-history-saved')).toBe('The code map saved about 2.5M tokens, about $6.25.');
     const rows = await page.eval<string[]>(`[...document.querySelectorAll('#usage-history .spending-row')].map((row) => row.innerText.replace(/\\s+/g, ' ').trim())`);
     expect(rows).toEqual([
         'Add a confirmation page Shop · Merged $3.00',

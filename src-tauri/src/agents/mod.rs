@@ -21,6 +21,7 @@ pub mod git;
 mod plan;
 pub mod pull_request;
 mod queue;
+mod savings;
 mod search;
 pub mod setup;
 pub mod shell_env;
@@ -483,6 +484,8 @@ pub struct AgentManager {
     /// Held while `spending.json` is written, so the last write holds the latest totals. Taken
     /// before `spending`, never after it.
     spending_file: Mutex<()>,
+    /// What the code map saved each agent while Vixen runs. Never held while taking `agents`.
+    code_savings: Mutex<HashMap<String, savings::Savings>>,
     /// Agents' apps running for a preview. Never locked while `agents` is wanted.
     dev: Mutex<HashMap<String, DevServer>>,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
@@ -704,6 +707,7 @@ impl AgentManager {
             usage: Mutex::new(usage),
             spending: Mutex::new(ledger),
             spending_file: Mutex::new(()),
+            code_savings: Mutex::new(HashMap::new()),
             dev: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
@@ -811,6 +815,18 @@ impl AgentManager {
         let outcome = if merged { spending::Outcome::Merged } else { spending::Outcome::Discarded };
         self.spending.lock().unwrap().end(&crate::clock::today(), &agent.id, &agent.title, &agent.project_id, outcome);
         self.save_spending();
+    }
+
+    /// Date what the code map saved an agent in `project_id`, and tell the usage card.
+    fn record_saving(&self, project_id: &str, tokens: i64, cost_usd: f64) {
+        let today = crate::clock::today();
+        let week = {
+            let mut ledger = self.spending.lock().unwrap();
+            ledger.add_saved(&today, project_id, tokens, cost_usd);
+            ledger.week(&today)
+        };
+        self.save_spending();
+        self.host.emit("spending-changed", json!(week));
     }
 
     fn save_spending(&self) {
@@ -2443,6 +2459,12 @@ impl AgentManager {
     fn record_event(&self, id: &str, event: Event) {
         let mut notification = None;
         let mut spent = None;
+        let mut turn = None;
+        if let Event::ToolUse { name, input, .. } = &event
+            && name.strip_prefix("mcp__vixen__").unwrap_or(name) == "Read"
+        {
+            self.note_read(id, input);
+        }
         // Text still being written changes many times a second; only the finished text is saved.
         // So is a message's id: the events that come with it save it.
         let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Message { .. });
@@ -2478,6 +2500,7 @@ impl AgentManager {
                     saved.agent.cost_usd += cost_usd;
                     saved.agent.tokens += *tokens;
                     spent = Some((saved.agent.project_id.clone(), saved.agent.choice.clone(), *cost_usd));
+                    turn = Some((saved.agent.project_id.clone(), tokens.input + tokens.cache_read + tokens.cache_write + tokens.output, *cost_usd));
                     if saved.transcript.pending_permissions() > 0 {
                         check = None;
                     }
@@ -2519,6 +2542,9 @@ impl AgentManager {
         }
         if let Some((project_id, choice, cost)) = spent {
             self.record_spending(id, &project_id, choice.as_ref(), cost);
+        }
+        if let Some((project_id, tokens, cost)) = turn {
+            self.settle_savings(id, &project_id, tokens, cost);
         }
         if let Some(command) = check {
             self.refresh_standing(id);
@@ -2926,6 +2952,7 @@ impl AgentManager {
     fn forget(&self, id: &str) {
         self.close_terminal(id);
         self.agents.lock().unwrap().remove(id);
+        self.code_savings.lock().unwrap().remove(id);
         self.start_queued();
         let _ = std::fs::remove_file(self.agent_file(id));
         let _ = std::fs::remove_file(self.history_file(id));

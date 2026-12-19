@@ -42,6 +42,7 @@ function historyHtml(summary: Summary): string {
             <div>${rowsHtml('Costliest tasks', summary.tasks)}</div>
             <div>${rowsHtml('By project', summary.projects)}${rowsHtml('By provider', summary.providers)}${rowsHtml('By model', summary.models)}</div>
         </div>
+        ${summary.saved ? `<div class="usage-saved" id="usage-history-saved" title="Files agents didn’t read because a code map lookup told them enough.">${escapeHtml(summary.saved)}</div>` : ''}
         <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>`;
 }
 

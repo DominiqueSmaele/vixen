@@ -1,7 +1,8 @@
 // The usage history: what was spent over a stretch of days, by day, project, provider, model
 // and task, and how often tasks were merged. No DOM here.
 
-import { formatCost } from './agents-logic.ts';
+import { formatCost, formatTokens } from './agents-logic.ts';
+import type { CodeMapSaved } from './rust/CodeMapSaved.ts';
 import type { History } from './rust/History.ts';
 import type { Share } from './rust/Share.ts';
 
@@ -31,6 +32,8 @@ type Summary = {
     tasks: Row[];
     /** How often finished tasks were merged, or null when none finished. */
     merges: string | null;
+    /** What the code map saved, or null when it saved nothing. */
+    saved: string | null;
 };
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -74,6 +77,13 @@ function mergeRate(merged: number, discarded: number): string | null {
     return `Merged ${merged} of ${finished} finished ${finished === 1 ? 'task' : 'tasks'} (${Math.round((merged / finished) * 100)}%)`;
 }
 
+/** "The code map saved about 1.2M tokens, about $3.40.", or null when it saved nothing. */
+function savedText(saved: CodeMapSaved | null | undefined): string | null {
+    if (!saved || saved.tokens <= 0) return null;
+    const cost = saved.cost_usd >= 0.01 ? `, about ${formatCost(saved.cost_usd)}` : '';
+    return `The code map saved about ${formatTokens(saved.tokens)} tokens${cost}.`;
+}
+
 /**
  * The history as the dialog shows it, named as the user knows things. A project or provider
  * that's gone keeps its line, by its id.
@@ -99,8 +109,9 @@ function summary(history: History, projects: Record<string, string>, providers: 
             percent: highest > 0 ? Math.round((task.cost_usd / highest) * 100) : 0,
         })),
         merges: mergeRate(history.merged, history.discarded),
+        saved: savedText(history.code_map),
     };
 }
 
 export type { Bar, Row, Summary };
-export const Usage = { RANGES, bars, dayLabel, mergeRate, modelLabel, summary };
+export const Usage = { RANGES, bars, dayLabel, mergeRate, modelLabel, savedText, summary };

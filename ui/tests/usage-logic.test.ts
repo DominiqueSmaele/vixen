@@ -3,7 +3,19 @@ import type { History } from '../rust/History.ts';
 import { Usage } from '../usage-logic.ts';
 
 function history(fields: Partial<History> = {}): History {
-    return { since: '2026-12-16', days: [], total_usd: 0, projects: [], providers: [], models: [], tasks: [], merged: 0, discarded: 0, ...fields };
+    return {
+        since: '2026-12-16',
+        days: [],
+        total_usd: 0,
+        projects: [],
+        providers: [],
+        models: [],
+        tasks: [],
+        merged: 0,
+        discarded: 0,
+        code_map: { tokens: 0, cost_usd: 0 },
+        ...fields,
+    };
 }
 
 const days = (costs: number[]) => costs.map((cost_usd, index) => ({ day: `2026-12-${String(index + 1).padStart(2, '0')}`, cost_usd }));
@@ -69,4 +81,12 @@ test('the summary names projects, providers and tasks as the user knows them, an
         ['Untitled task', 'Shop', 50],
     ]);
     expect(summary.merges).toBe('Merged 1 of 1 finished task (100%)');
+});
+
+test('what the code map saved reads as tokens and dollars, and not at all when it saved nothing', () => {
+    expect(Usage.savedText({ tokens: 1_234_000, cost_usd: 3.4 })).toBe('The code map saved about 1.2M tokens, about $3.40.');
+    expect(Usage.savedText({ tokens: 48_000, cost_usd: 0.001 }), 'too little to price').toBe('The code map saved about 48k tokens.');
+    expect(Usage.savedText({ tokens: 0, cost_usd: 0 })).toBeNull();
+    expect(Usage.savedText(null)).toBeNull();
+    expect(Usage.summary(history({ code_map: { tokens: 5000, cost_usd: 0 } }), {}, {}).saved).toBe('The code map saved about 5k tokens.');
 });

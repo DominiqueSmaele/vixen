@@ -445,6 +445,7 @@ test('the week’s spending reads by project and provider, by the names the user
             { id: 'gone', cost_usd: 1 },
         ],
         providers: [{ id: 'claude_code', cost_usd: 4 }],
+        code_map: { tokens: 0, cost_usd: 0 },
     };
     const summary = logic.spendingSummary(spending, { shop: 'Shop' }, { claude_code: 'Claude Code' });
     expect(summary).toEqual({

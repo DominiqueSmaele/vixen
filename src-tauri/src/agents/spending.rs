@@ -55,6 +55,15 @@ pub struct TaskRecord {
     pub ended_on: Option<String>,
 }
 
+/// What the code map saved on one day, in one project: tokens agents didn't read, and their price.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedDay {
+    pub day: String,
+    pub project_id: String,
+    pub tokens: i64,
+    pub cost_usd: f64,
+}
+
 /// Every day's spending Vixen still keeps, saved as `spending.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ledger {
@@ -62,6 +71,17 @@ pub struct Ledger {
     pub days: Vec<Spent>,
     #[serde(default)]
     pub tasks: Vec<TaskRecord>,
+    #[serde(default)]
+    pub code_map: Vec<SavedDay>,
+}
+
+/// What the code map saved over some days: tokens agents didn't have to read, and about what they'd have cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct CodeMapSaved {
+    #[ts(type = "number")]
+    pub tokens: i64,
+    pub cost_usd: f64,
 }
 
 /// What a turn cost, and whose it was.
@@ -92,6 +112,7 @@ pub struct Spending {
     pub total_usd: f64,
     pub projects: Vec<Share>,
     pub providers: Vec<Share>,
+    pub code_map: CodeMapSaved,
 }
 
 /// What one day cost.
@@ -130,6 +151,7 @@ pub struct History {
     /// Tasks that ended in these days: merged, or thrown away.
     pub merged: u32,
     pub discarded: u32,
+    pub code_map: CodeMapSaved,
 }
 
 fn date(day: &str) -> Option<Date> {
@@ -182,6 +204,30 @@ impl Ledger {
         self.forget_old(today);
     }
 
+    /// Add what the code map saved an agent today: negative when it read what a lookup stood in for after all.
+    pub fn add_saved(&mut self, today: &str, project_id: &str, tokens: i64, cost_usd: f64) {
+        if tokens == 0 {
+            return;
+        }
+        let cost_usd = if cost_usd.is_finite() { cost_usd } else { 0.0 };
+        if let Some(saved) = self.code_map.iter_mut().find(|saved| saved.day == today && saved.project_id == project_id) {
+            saved.tokens += tokens;
+            saved.cost_usd += cost_usd;
+        } else {
+            self.code_map.push(SavedDay { day: today.into(), project_id: project_id.into(), tokens, cost_usd });
+        }
+        self.forget_old(today);
+    }
+
+    /// What the code map saved from `days` ago to today. A stretch where agents read more than
+    /// lookups stood in for saved nothing, rather than less than nothing.
+    fn saved(&self, today: &str, days: i64) -> CodeMapSaved {
+        let since = first_day(today, days);
+        let counted = self.code_map.iter().filter(|saved| since.zip(date(&saved.day)).is_some_and(|(since, day)| day >= since && saved.day.as_str() <= today));
+        let (tokens, cost_usd) = counted.fold((0, 0.0), |(tokens, cost), saved| (tokens + saved.tokens, cost + saved.cost_usd));
+        if tokens <= 0 { CodeMapSaved::default() } else { CodeMapSaved { tokens, cost_usd: cost_usd.max(0.0) } }
+    }
+
     /// The task's record, made if it has none, as busy today.
     fn task(&mut self, today: &str, id: &str, title: &str, project_id: &str) -> &mut TaskRecord {
         let at = if let Some(at) = self.tasks.iter().position(|task| task.id == id) {
@@ -210,6 +256,7 @@ impl Ledger {
         if let Some(oldest) = first_day(today, KEEP_DAYS) {
             self.days.retain(|spent| date(&spent.day).is_some_and(|day| day >= oldest));
             self.tasks.retain(|task| date(&task.last_day).is_some_and(|day| day >= oldest));
+            self.code_map.retain(|saved| date(&saved.day).is_some_and(|day| day >= oldest));
         }
         if self.tasks.len() > KEEP_TASKS {
             self.tasks.sort_by(|a, b| b.last_day.cmp(&a.last_day));
@@ -232,6 +279,7 @@ impl Ledger {
             total_usd: counted.iter().map(|spent| spent.cost_usd).sum(),
             projects: shares(&counted, |spent| spent.project_id.clone()),
             providers: shares(&counted, |spent| spent.provider.clone()),
+            code_map: self.saved(today, WEEK_DAYS),
         }
     }
 
@@ -271,6 +319,7 @@ impl Ledger {
                 .collect(),
             merged: ended(Outcome::Merged),
             discarded: ended(Outcome::Discarded),
+            code_map: self.saved(today, days),
         }
     }
 }
@@ -350,5 +399,24 @@ mod tests {
         assert_eq!(read.days[0].model, "");
         assert!(read.tasks.is_empty());
         assert_eq!(read.history("2026-12-18", 7).models, [Share { id: "claude_code/".into(), cost_usd: 0.25 }]);
+    }
+
+    #[test]
+    fn what_the_code_map_saved_adds_up_by_day_and_never_below_nothing() {
+        let mut ledger = Ledger::default();
+        ledger.add_saved("2026-12-18", "shop", 12_000, 0.03);
+        ledger.add_saved("2026-12-18", "shop", -2_000, -0.005);
+        ledger.add_saved("2026-12-10", "blog", 50_000, 0.10);
+        ledger.add_saved("2026-12-18", "blog", 0, 1.0);
+        assert_eq!(ledger.code_map.len(), 2, "nothing saved adds no line");
+        let week = ledger.week("2026-12-18").code_map;
+        assert_eq!(week.tokens, 10_000);
+        assert!((week.cost_usd - 0.025).abs() < 1e-12);
+        assert_eq!(ledger.history("2026-12-18", 30).code_map.tokens, 60_000);
+
+        let mut worse = Ledger::default();
+        worse.add_saved("2026-12-18", "shop", -5_000, -0.01);
+        assert_eq!(worse.week("2026-12-18").code_map, CodeMapSaved::default());
+        assert!(serde_json::from_str::<Ledger>(r#"{"days":[]}"#).unwrap().code_map.is_empty(), "a ledger saved before reads back with nothing saved");
     }
 }

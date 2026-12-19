@@ -4381,6 +4381,43 @@ async fn a_projects_code_graph_has_its_files_and_imports_and_needs_the_code_map_
 }
 
 #[tokio::test]
+async fn an_outline_in_place_of_reading_a_file_counts_as_saved_until_the_agent_reads_it_after_all() {
+    let fixture = Fixture::new("code-map-saved");
+    let body: String = (0..400).map(|line| format!("pub fn step_{line}(total: u32) -> u32 {{ total + {line} }}\n")).collect();
+    std::fs::write(fixture.test.repo.join("big.rs"), format!("//! Many steps.\n{body}")).unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Steps"]).unwrap();
+    let (hub, port) = with_hub(&fixture, false).await;
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let token = hub.token_for(&id);
+    let turn = |cost_usd: f64| Event::TurnEnded {
+        is_error: false,
+        cost_usd,
+        tokens: Tokens { input: 0, cache_read: 1_000_000, cache_write: 0, output: 0 },
+        duration_ms: 1,
+        summary: String::new(),
+    };
+
+    let outline = mcp(port, &token, "tools/call", json!({"name": "code_outline", "arguments": {"path": "big.rs"}})).await;
+    assert_eq!(outline["result"]["isError"], false, "{outline}");
+    let answer = outline["result"]["content"][0]["text"].as_str().unwrap().chars().count();
+    mcp(port, &token, "tools/call", json!({"name": "code_map", "arguments": {}})).await;
+    fixture.manager.handle_event(&id, turn(1.0));
+    let saved = fixture.manager.usage_history(7).code_map;
+    let file = std::fs::metadata(fixture.agent(&id).agent.worktree.join("big.rs")).unwrap().len();
+    let expected = i64::try_from((file / 4).saturating_sub(u64::try_from(answer).unwrap() / 4)).unwrap();
+    assert_eq!(saved.tokens, expected, "the file less the outline; the map of the folder saves nothing");
+    assert!((saved.cost_usd - f64::from(i32::try_from(expected).unwrap()) / 1_000_000.0).abs() < 1e-9, "at the turn's dollar per million tokens: {saved:?}");
+    assert_eq!(fixture.manager.spending().code_map, saved, "the usage card has it too");
+
+    let worktree = fixture.agent(&id).agent.worktree;
+    fixture.manager.handle_event(&id, Event::ToolUse { id: "r1".into(), name: "mcp__vixen__Read".into(), input: json!({"file_path": worktree.join("big.rs")}) });
+    fixture.manager.handle_event(&id, turn(1.0));
+    assert_eq!(fixture.manager.usage_history(7).code_map, spending::CodeMapSaved::default(), "read in full after all, nothing was saved");
+}
+
+#[tokio::test]
 async fn an_agent_looks_up_the_code_in_its_own_worktree_without_asking() {
     let fixture = Fixture::new("code-map");
     std::fs::write(fixture.test.repo.join("shop.rs"), "/// What a customer is about to buy.\npub struct Cart;\n").unwrap();

@@ -705,10 +705,19 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                 ],
                 merged: 3,
                 discarded: 1,
+                code_map: { tokens: 2_500_000, cost_usd: 6.25 },
             };
         }
         case 'spending':
-            return scenario.spending ?? { since: '2026-12-12', total_usd: 0.45, projects: [{ id: 'shop', cost_usd: 0.45 }], providers: [{ id: 'claude_code', cost_usd: 0.45 }] };
+            return (
+                scenario.spending ?? {
+                    since: '2026-12-12',
+                    total_usd: 0.45,
+                    projects: [{ id: 'shop', cost_usd: 0.45 }],
+                    providers: [{ id: 'claude_code', cost_usd: 0.45 }],
+                    code_map: { tokens: 1_234_000, cost_usd: 3.4 },
+                }
+            );
         case 'claude_usage':
             return state.usage;
         case 'webhook_status':

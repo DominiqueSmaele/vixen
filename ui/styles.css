@@ -2773,6 +2773,12 @@ svg.provider-icon.plain {
     font-variant-numeric: tabular-nums;
 }
 
+/* What the code map saved, under what was spent. */
+.usage-saved {
+    color: var(--green);
+    font-size: 12px;
+}
+
 .usage-history-link {
     align-self: flex-start;
     font-size: 12px;
