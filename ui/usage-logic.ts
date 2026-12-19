@@ -47,17 +47,21 @@ function dayLabel(day: string): string {
 /** A day for each bar, or a week for each once there are too many days to draw. */
 function bars(history: History): Bar[] {
     const weekly = history.days.length > DAILY_BARS;
-    const grouped: { day: string; cost: number; weekly: boolean }[] = [];
+    const grouped: { day: string; cost: number; days: number }[] = [];
     history.days.forEach((day, index) => {
         // Weeks count back from today, so the newest bar is a whole week and only the oldest may be short.
-        if (!weekly || index === 0 || (history.days.length - index) % 7 === 0) grouped.push({ day: day.day, cost: 0, weekly });
+        if (!weekly || index === 0 || (history.days.length - index) % 7 === 0) grouped.push({ day: day.day, cost: 0, days: 0 });
         const last = grouped.at(-1);
-        if (last) last.cost += day.cost_usd;
+        if (last) {
+            last.cost += day.cost_usd;
+            last.days += 1;
+        }
     });
     const highest = Math.max(...grouped.map((bar) => bar.cost), 0);
     return grouped.map((bar) => ({
         day: bar.day,
-        label: `${bar.weekly ? 'Week of ' : ''}${dayLabel(bar.day)}`,
+        // Only a whole week is one: the oldest bar may hold a few days, or one.
+        label: bar.days === 7 ? `Week of ${dayLabel(bar.day)}` : bar.days > 1 ? `${bar.days} days from ${dayLabel(bar.day)}` : dayLabel(bar.day),
         cost: formatCost(bar.cost),
         percent: highest > 0 ? Math.round((bar.cost / highest) * 100) : 0,
     }));

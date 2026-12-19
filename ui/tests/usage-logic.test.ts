@@ -38,6 +38,9 @@ test('past ninety days the chart has a bar per week', () => {
     expect(bars[0]).toMatchObject({ cost: '$1.00', percent: 14 });
     expect(bars.at(-1)?.day).toBe('2026-01-01+358');
     expect(bars.at(-1)?.label.startsWith('Week of')).toBe(true);
+    expect(bars[0]?.label.startsWith('Week of'), 'the oldest bar holds one day, not a week').toBe(false);
+    const short = Usage.bars(history({ days: long.slice(0, 94) }));
+    expect(short[0]?.label.startsWith('3 days from'), `${short[0]?.label}`).toBe(true);
 });
 
 test('a model is named by itself, or as its provider’s default', () => {
