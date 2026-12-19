@@ -284,13 +284,23 @@ pub fn standing(worktree: &Path, base_commit: &str, base_branch: &str) -> Result
 /// committed for the rebase and uncommitted again after. On a conflict nothing changes and
 /// the error names the files.
 pub fn rebase_onto(worktree: &Path, base_branch: &str) -> Result<String, String> {
+    replay(worktree, base_branch, &["rebase", base_branch])
+}
+
+/// Like `rebase_onto`, leaving out the commits `upstream` has: they belonged to a task that was
+/// thrown away. Only what came after them goes on top of `base_branch`.
+pub fn rebase_without(worktree: &Path, base_branch: &str, upstream: &str) -> Result<String, String> {
+    replay(worktree, base_branch, &["rebase", "--onto", base_branch, upstream])
+}
+
+fn replay(worktree: &Path, base_branch: &str, rebase: &[&str]) -> Result<String, String> {
     let parked = commit_all(worktree, "Vixen: work in progress")?;
     let unpark = || {
         if parked {
             let _ = run(worktree, &["reset", "--mixed", "--quiet", "HEAD~1"]);
         }
     };
-    if let Err(error) = run(worktree, &["rebase", base_branch]) {
+    if let Err(error) = run(worktree, rebase) {
         let conflicted = run(worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
         let _ = run(worktree, &["rebase", "--abort"]);
         unpark();

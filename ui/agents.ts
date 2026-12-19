@@ -730,7 +730,7 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                 { label: 'Commit', disabled: !finish, run: run('commit') },
                 { label: 'Commit and Push', disabled: !finish, run: run('push') },
                 { label: agent.pull_request ? 'Commit and Push to Pull Request' : 'Commit, Push and Open Pull Request', disabled: !finish, run: run('pull-request') },
-                { label: 'Commit, Merge and Push', disabled: !finish, run: run('merge') },
+                { label: Agents.mergeWording(agent, agentState.agents).menu, disabled: !finish, run: run('merge') },
                 { label: 'Review Changes', disabled: !finish, run: run('review') },
                 ContextMenu.SEPARATOR,
                 { label: 'New Task on Top…', disabled: !Agents.stackable([agent], agent.project_id).length, run: run('new-task-on-top') },
@@ -2377,18 +2377,18 @@ async function commitAgent(push: boolean): Promise<void> {
 async function mergeAgent(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
-    const worker = agent.role === 'worker';
+    const wording = Agents.mergeWording(agent, agentState.agents);
     const written = writeCommitMessage(agent, false);
     const result = await showDialog({
-        title: worker ? 'Commit & merge into lead' : 'Commit, merge & push',
-        body: worker
-            ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into its lead's branch <code>${escapeHtml(agent.base_branch)}</code>, and removes the worktree.</p>`
-            : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, puts it on top of <code>${escapeHtml(agent.base_branch)}</code>, pushes, and removes the worktree.</p>`,
+        title: wording.title,
+        body: wording.pushes
+            ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, puts it on top of <code>${escapeHtml(agent.base_branch)}</code>, pushes, and removes the worktree.</p>`
+            : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into ${escapeHtml(wording.into)} (<code>${escapeHtml(agent.base_branch)}</code>), and removes the worktree.</p>`,
         input: { value: '', placeholder: 'Commit message', waiting: 'Writing the commit message from the changes…', multiline: true },
         filling: written,
         actions: [
             { label: 'Cancel', value: null },
-            { label: worker ? 'Commit & merge' : 'Commit, merge & push', value: 'merge', className: 'button-primary' },
+            { label: wording.button, value: 'merge', className: 'button-primary' },
         ],
     });
     if (!result) return;
@@ -3303,7 +3303,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
             run: () => withAgent(agent.id, () => commitAgent(true).catch(() => {})),
         },
         {
-            label: agent.role === 'worker' ? 'Commit & Merge into Lead…' : 'Commit, Merge & Push…',
+            label: `${Agents.mergeWording(agent, agentState.agents).menu}…`,
             hidden: agent.role === 'reviewer',
             disabled: !finish,
             run: () => withAgent(agent.id, mergeAgent),

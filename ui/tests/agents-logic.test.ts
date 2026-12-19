@@ -772,3 +772,17 @@ test('discarding a lead takes its workers and theirs along, and nothing else', (
     expect(logic.removingLabel(true)).toBe('Deleting');
     expect(logic.removingLabel(false)).toBe('Discarding');
 });
+
+test('merging names where the work goes: the base branch, the task below, or the lead', () => {
+    const below = agent({ id: 'below', title: 'Add login', branch: 'vixen/add-login' });
+    const plain = logic.mergeWording(agent({ base_branch: 'main' }), [below]);
+    expect(plain.menu).toBe('Commit, Merge into main & Push');
+    expect(plain.pushes).toBe(true);
+    const stacked = logic.mergeWording(agent({ stacked_on: 'below', base_branch: 'vixen/add-login' }), [below]);
+    expect(stacked.menu).toBe('Commit & Merge into the Task Below');
+    expect(stacked.into).toBe('“Add login”, which it builds on');
+    expect(stacked.pushes).toBe(false);
+    // The task below was merged since: it merges into its base branch again.
+    expect(logic.mergeWording(agent({ stacked_on: 'below', base_branch: 'main' }), [below]).into).toBe('main');
+    expect(logic.mergeWording(agent({ role: 'worker' }), [below]).menu).toBe('Commit & Merge into Lead');
+});

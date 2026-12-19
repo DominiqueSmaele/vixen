@@ -1023,3 +1023,32 @@ export function goingWith(agents: Pick<AgentView, 'id' | 'parent_id'>[], id: str
 export function removingLabel(archived: boolean): string {
     return archived ? 'Deleting' : 'Discarding';
 }
+
+/** Where “merge” puts a task's work: its lead's branch, the branch of the task it builds on, or its base branch, pushed. */
+export interface MergeWording {
+    /** The finish menus' item. */
+    menu: string;
+    title: string;
+    button: string;
+    /** Into what, as a sentence's end, such as “the task it builds on, “Add login””. */
+    into: string;
+    pushes: boolean;
+}
+
+export function mergeWording(agent: Pick<AgentView, 'role' | 'stacked_on' | 'base_branch'>, agents: Pick<AgentView, 'id' | 'title' | 'branch'>[]): MergeWording {
+    if (agent.role === 'worker') {
+        return { menu: 'Commit & Merge into Lead', title: 'Commit & merge into lead', button: 'Commit & merge', into: "its lead's branch", pushes: false };
+    }
+    const below = agent.stacked_on ? agents.find((candidate) => candidate.id === agent.stacked_on && candidate.branch === agent.base_branch) : undefined;
+    if (below) {
+        return {
+            menu: 'Commit & Merge into the Task Below',
+            title: 'Commit & merge into the task below',
+            button: 'Commit & merge',
+            into: `“${below.title}”, which it builds on`,
+            pushes: false,
+        };
+    }
+    const base = agent.base_branch;
+    return { menu: `Commit, Merge into ${base} & Push`, title: `Commit, merge into ${base} & push`, button: 'Commit, merge & push', into: base, pushes: true };
+}

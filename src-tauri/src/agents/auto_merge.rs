@@ -105,8 +105,12 @@ impl AgentManager {
         let id = id.to_string();
         if agent.role == Role::Reviewer {
             tauri::async_runtime::spawn(async move { this.reviewed(&id).await });
-        } else if agent.merge_when_ready.on {
-            tauri::async_runtime::spawn(async move { this.advance(&id).await });
+        } else if agent.merge_when_ready.on || !agent.restack.is_empty() {
+            tauri::async_runtime::spawn(async move {
+                // Its stack changed while it worked: its branch changes first.
+                this.settle_when_idle(&id).await;
+                this.advance(&id).await;
+            });
         }
     }
 
@@ -258,6 +262,7 @@ impl AgentManager {
                     saved.agent.merge_when_ready.on = false;
                 });
                 self.say(id, &format!("Merged the pull request on its own: {url}"), false);
+                self.landed(&agent);
                 self.ended(&agent, true);
                 self.host.notify(&agent.title, "Its pull request was merged on its own.");
                 // Its work is in: the worktree, app and database go, the conversation stays.

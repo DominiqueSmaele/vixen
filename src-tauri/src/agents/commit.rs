@@ -108,7 +108,7 @@ impl AgentManager {
     }
 
     /// Add a line from Vixen to the conversation, which only the user sees.
-    fn note(&self, id: &str, text: String, is_error: bool) -> Result<(), String> {
+    pub(super) fn note(&self, id: &str, text: String, is_error: bool) -> Result<(), String> {
         let index = self.update(id, |saved| saved.transcript.push(Entry::Notice { text, is_error }))?;
         self.emit_entry(id, index);
         Ok(())

@@ -307,6 +307,10 @@ pub struct Agent {
     /// that task is merged.
     #[serde(default)]
     pub stacked_on: Option<String>,
+    /// How its branch has to change since its stack changed, once it isn't working.
+    #[serde(default)]
+    #[ts(skip)]
+    pub restack: stack::Owed,
     pub created_at: Stamp,
     pub updated_at: Stamp,
 }
@@ -1004,7 +1008,6 @@ impl AgentManager {
             _ => None,
         };
         let base_branch = below.as_ref().map(|below| below.branch.clone()).or(base_branch);
-        let stacked_on = below.map(|below| below.id);
         if let Some(after) = &after {
             let first = self.agent(after).map_err(|_| "The task it should follow no longer exists.".to_string())?;
             if first.project_id != project_id || first.role == Role::Reviewer {
@@ -1036,6 +1039,11 @@ impl AgentManager {
             Some(branch) => return Err(format!("There's no branch '{branch}' in {}.", project.name)),
             None => (default_base(&local, git::current_branch(&project.path).ok().as_deref(), &project), None),
         };
+        // Only now that nothing else refuses the task: committing changes the task below.
+        if let Some(below) = &below {
+            self.commit_below(below)?;
+        }
+        let stacked_on = below.map(|below| below.id);
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None);
         let starts_now = after.is_none() && self.has_room();
@@ -1085,6 +1093,7 @@ impl AgentManager {
             check: check::CheckState::default(),
             merge_when_ready: auto_merge::MergeWhenReady::default(),
             stacked_on,
+            restack: stack::Owed::default(),
             created_at: now,
             updated_at: now,
         };
@@ -1364,13 +1373,15 @@ impl AgentManager {
         if !git::has_remote(&project.path) {
             return Err("This project has no remote called origin to push to.".into());
         }
+        self.settle_before_finishing(&agent).await?;
+        let agent = self.agent(id)?;
         // An empty message is written from the changes: from the whole branch for a new pull
         // request, whose title and description it becomes.
         let message = self.message_or_written(&agent, message, agent.pull_request.is_none()).await;
         let launch = self.launch.clone();
         let existing = agent.pull_request.clone();
         let had_one = existing.is_some();
-        let below = self.below(&agent);
+        let below = self.idle_below(&agent)?;
         let outcome = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let launch = launch.wait();
             if let Some(below) = &below {
@@ -1496,12 +1507,15 @@ impl AgentManager {
         if agent.role == Role::Reviewer {
             return Err("A reviewer changes nothing, so there's nothing to merge.".into());
         }
+        let below = if agent.role == Role::Worker { None } else { self.idle_below(&agent)? };
+        self.settle_before_finishing(&agent).await?;
+        let agent = self.agent(id)?;
         // An empty message is written from the changes.
         let message = self.message_or_written(&agent, message, false).await;
         if agent.role == Role::Worker {
             return self.merge_into_parent(id, &message).await;
         }
-        if let Some(below) = self.below(&agent) {
+        if let Some(below) = below {
             return self.merge_into(id, &below, &message).await;
         }
         self.clear_children_for_merge(id).await?;

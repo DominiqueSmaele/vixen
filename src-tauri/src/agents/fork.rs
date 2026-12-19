@@ -179,6 +179,7 @@ impl AgentManager {
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             stacked_on: None,
+            restack: super::stack::Owed::default(),
             created_at: now,
             updated_at: now,
         };
