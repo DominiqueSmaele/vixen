@@ -166,9 +166,10 @@ pub fn save(schedules: &mut Vec<Schedule>, input: ScheduleInput) -> Result<Strin
         return Err("That schedule is gone. Close this and make it again.".into());
     }
     let kept = existing.map(|index| schedules[index].clone());
-    // Switched on again, it starts from now: what it missed while off is left alone.
+    // Switched on again, or moved to other times, it starts from now: what it missed while off,
+    // or a moment of the new times that passed before they were picked, is left alone.
     let created_at = match &kept {
-        Some(old) if old.on || !input.on => old.created_at,
+        Some(old) if (old.on || !input.on) && old.repeat == input.repeat && old.time == input.time.trim() && old.weekday == input.weekday => old.created_at,
         _ => Stamp::now(),
     };
     let schedule = Schedule {
@@ -353,6 +354,29 @@ mod tests {
         assert_eq!(schedules[0].next_run(&at("2026-12-18T12:00")), None);
         save(&mut schedules, input(true)).unwrap();
         assert!(!schedules[0].is_due(&ZonedDateTime::now()), "today's 9:00 passed while it was off");
+    }
+
+    #[test]
+    fn a_schedule_moved_to_a_time_that_already_passed_today_waits_for_it_tomorrow() {
+        let now = ZonedDateTime::now();
+        let mut ran = schedule(Repeat::Daily, "09:00");
+        ran.last_run = Stamp::from_millis(now.timestamp().as_millisecond() - 10 * 60 * 1000);
+        let mut schedules = vec![ran];
+        let earlier = now.checked_sub(5.minutes()).unwrap().strftime("%H:%M").to_string();
+        let moved = |repeat: Repeat, time: &str| ScheduleInput {
+            id: "s".into(),
+            name: "Nightly".into(),
+            project_id: "shop".into(),
+            prompt: "Update the dependencies".into(),
+            repeat,
+            time: time.into(),
+            weekday: 1,
+            on: true,
+        };
+        save(&mut schedules, moved(Repeat::Daily, &earlier)).unwrap();
+        assert!(!schedules[0].is_due(&now), "its new time passed before it was picked");
+        save(&mut schedules, moved(Repeat::Hourly, &earlier)).unwrap();
+        assert!(!schedules[0].is_due(&now), "nor once it repeats more often");
     }
 
     #[test]
