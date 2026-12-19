@@ -1325,7 +1325,10 @@ function bindSettingsEvents() {
         }
         if (data.scheduleToggle) {
             const shown = loaded().schedules.find((schedule) => schedule.id === data.scheduleToggle);
-            if (shown) void call<ScheduleView[]>('save_schedule', { schedule: { ...inputOf(shown), on: !shown.on } }).then(takeSchedules);
+            if (shown)
+                void call<ScheduleView[]>('save_schedule', { schedule: { ...inputOf(shown), on: !shown.on } })
+                    .then(takeSchedules)
+                    .catch(() => {});
             return;
         }
         if (data.scheduleRun) {

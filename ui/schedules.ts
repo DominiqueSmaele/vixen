@@ -7,7 +7,7 @@ import { $, call, escapeHtml, showDialog, toast } from './app.ts';
 import type { Project } from './rust/Project.ts';
 import type { ScheduleInput } from './rust/ScheduleInput.ts';
 import type { ScheduleView } from './rust/ScheduleView.ts';
-import { REPEATS, WEEKDAYS, describeRepeat, draftSchedule, scheduleSummary } from './schedules-logic.ts';
+import { REPEATS, WEEKDAYS, describeRepeat, draftSchedule, projectChoices, scheduleSummary } from './schedules-logic.ts';
 
 /** The Settings rows: each schedule with its switch and buttons, then one to add another. */
 export function schedulesHtml(schedules: ScheduleView[], projects: Project[]): string {
@@ -60,7 +60,12 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
                 </label>
                 <label class="field">
                     <span class="field-label">Project</span>
-                    <select class="input" id="sch-project">${projects.map((project) => option(project.id, project.name, project.id === input.project_id)).join('')}</select>
+                    <select class="input" id="sch-project">${projectChoices(input.project_id, projects)
+                        .map(
+                            (choice) =>
+                                `<option value="${escapeHtml(choice.value)}" ${choice.selected ? 'selected' : ''} ${choice.disabled ? 'disabled' : ''}>${escapeHtml(choice.label)}</option>`,
+                        )
+                        .join('')}</select>
                 </label>
                 <label class="field">
                     <span class="field-label">Prompt</span>
@@ -102,6 +107,11 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
         weekday: Number(value('#sch-weekday') || 1),
         time: value('#sch-time') || '09:00',
     };
+    // Its project was removed: ask again, with what was typed, until another is picked.
+    if (!projects.some((project) => project.id === saved.project_id)) {
+        toast('Pick a project for the schedule.');
+        return editSchedule(saved, projects);
+    }
     return call<ScheduleView[]>('save_schedule', { schedule: saved });
 }
 

@@ -57,3 +57,10 @@ export function draftSchedule(projectId: string, prompt: string): ScheduleInput 
     const name = prompt.trim().split('\n')[0]?.slice(0, 60) ?? '';
     return { id: '', name, project_id: projectId, prompt: prompt.trim(), repeat: 'daily', time: '09:00', weekday: 1, on: true };
 }
+
+/** The dialog's project choices. A project that was removed shows as such, so it can't be saved until another is picked. */
+export function projectChoices(projectId: string, projects: { id: string; name: string }[]): { value: string; label: string; selected: boolean; disabled: boolean }[] {
+    const choices = projects.map((project) => ({ value: project.id, label: project.name, selected: project.id === projectId, disabled: false }));
+    if (projects.some((project) => project.id === projectId)) return choices;
+    return [{ value: '', label: 'Project removed', selected: true, disabled: true }, ...choices];
+}

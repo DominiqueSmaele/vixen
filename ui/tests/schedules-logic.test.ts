@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import type { ScheduleView } from '../rust/ScheduleView.ts';
-import { describeRepeat, draftSchedule, scheduleSummary, whenText } from '../schedules-logic.ts';
+import { describeRepeat, draftSchedule, projectChoices, scheduleSummary, whenText } from '../schedules-logic.ts';
 
 function schedule(fields: Partial<ScheduleView> = {}): ScheduleView {
     return {
@@ -55,4 +55,16 @@ test('a schedule made from the composer takes its first line as the name', () =>
         weekday: 1,
         on: true,
     });
+});
+
+test('a schedule whose project was removed says so instead of picking another project', () => {
+    const projects = [
+        { id: 'shop', name: 'Shop' },
+        { id: 'blog', name: 'Blog' },
+    ];
+    expect(projectChoices('blog', projects).map((choice) => [choice.label, choice.selected])).toEqual([
+        ['Shop', false],
+        ['Blog', true],
+    ]);
+    expect(projectChoices('gone', projects)[0]).toEqual({ value: '', label: 'Project removed', selected: true, disabled: true });
 });

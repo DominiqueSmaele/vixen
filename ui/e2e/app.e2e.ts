@@ -734,6 +734,41 @@ test('a schedule is made in Settings, switched off, run at once and removed', as
     await page.waitFor(`!document.querySelector('#settings-schedules')?.innerText.includes('Weekly tidy')`, 'the schedule to go');
 });
 
+test('a schedule whose project was removed is only saved once another project is picked', async () => {
+    const orphan = {
+        id: 'schedule-1',
+        name: 'Nightly tidy',
+        project_id: 'gone',
+        prompt: 'Tidy up.',
+        repeat: 'daily' as const,
+        time: '09:00',
+        weekday: 1,
+        on: true,
+        created_at: '2026-12-18T10:00:00+01:00',
+        next_run: '2026-12-19T09:00:00+01:00',
+        last_run: null,
+        last_error: null,
+        last_agent: null,
+    };
+    const page = await open({ schedules: [orphan] });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('[data-schedule-edit="schedule-1"]');
+    await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open on it');
+    expect(await page.eval<string>(`document.querySelector('#sch-project').selectedOptions[0].textContent`)).toBe('Project removed');
+
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`document.querySelector('.toast')?.innerText.includes('Pick a project for the schedule.')`, 'a toast to ask for a project');
+    await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open again');
+    expect(await page.calls('save_schedule')).toEqual([]);
+
+    await page.eval(`document.querySelector('#sch-project').value = 'shop'`);
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'it to save');
+    const [saved] = await page.calls('save_schedule');
+    expect(saved.schedule).toMatchObject({ id: 'schedule-1', project_id: 'shop' });
+});
+
 test('the composer’s + menu makes a schedule from what is typed', async () => {
     const page = await open();
     await page.click('#new-agent-input');

@@ -804,10 +804,12 @@ fn save_schedule(app: AppHandle, state: State<AppState>, manager: State<Arc<Agen
 }
 
 #[tauri::command]
-fn delete_schedule(state: State<AppState>, id: String) -> Vec<schedules::ScheduleView> {
+fn delete_schedule(app: AppHandle, state: State<AppState>, id: String) -> Vec<schedules::ScheduleView> {
     let mut config = state.config.lock().unwrap();
     config.schedules.retain(|schedule| schedule.id != id);
     config.save();
+    // Removed from the composer's dialog too: Settings shows it at once.
+    let _ = app.emit("schedules-changed", ());
     schedule_views(&config)
 }
 
