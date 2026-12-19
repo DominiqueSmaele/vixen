@@ -123,6 +123,24 @@ impl AgentManager {
         }
     }
 
+    /// The open tasks built on task `id`.
+    pub(super) fn above(&self, id: &str) -> Vec<String> {
+        self.agents.lock().unwrap().values().filter(|saved| saved.agent.stacked_on.as_deref() == Some(id)).map(|saved| saved.agent.id.clone()).collect()
+    }
+
+    /// `below` was squashed or rebased on GitHub, as its repository only allows that: the tasks
+    /// that were built on it still have its commits as they were, which its base doesn't.
+    pub(super) fn squashed_below(&self, above: &[String], below: &Agent) {
+        let text = format!(
+            "“{}” was squashed on GitHub, so this branch still has its original commits. Update this task from {} before opening or merging its pull request, so they don't show again.",
+            below.title, below.base_branch
+        );
+        for id in above {
+            let _ = self.note(id, text.clone(), false);
+            self.emit_agent(id);
+        }
+    }
+
     /// `agent`'s pull request was merged on GitHub, into the branch of the task it builds on:
     /// that task's worktree takes the work in, or else merging it would leave it out.
     pub(super) fn landed(&self, agent: &Agent) {

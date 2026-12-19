@@ -108,7 +108,8 @@ pub fn gh(launch: &Launch) -> Result<PathBuf, String> {
 
 /// Merge the pull request at `url` on GitHub: as a merge commit, or squashed or rebased where the
 /// repository only allows those. Its branch stays: deleting it would touch the worktree's checkout.
-pub fn merge(launch: &Launch, url: &str) -> Result<(), String> {
+/// True when its commits went in as they are, false when they were squashed or rebased.
+pub fn merge(launch: &Launch, url: &str) -> Result<bool, String> {
     let gh = gh(launch)?;
     let mut refused = String::new();
     for method in ["--merge", "--squash", "--rebase"] {
@@ -120,7 +121,7 @@ pub fn merge(launch: &Launch, url: &str) -> Result<(), String> {
             .output()
             .map_err(|e| format!("Couldn't run gh: {e}"))?;
         if output.status.success() {
-            return Ok(());
+            return Ok(method == "--merge");
         }
         refused = String::from_utf8_lossy(&output.stderr).trim().to_string();
         // Only a method the repository doesn't allow is worth another try.

@@ -279,14 +279,18 @@ impl AgentManager {
         let target = url.to_string();
         let merged = tokio::task::spawn_blocking(move || pull_request::merge(launch.wait(), &target)).await.map_err(|e| e.to_string()).and_then(|merged| merged);
         match merged {
-            Ok(()) => {
+            Ok(kept) => {
                 let _ = self.update(id, |saved| {
                     saved.agent.pull_request_watch.state = "MERGED".into();
                     saved.agent.merge_when_ready.on = false;
                 });
                 self.say(id, &format!("Merged the pull request on its own: {url}"), false);
+                let above = self.above(id);
                 self.landed(&agent);
                 self.ended(&agent, true);
+                if !kept {
+                    self.squashed_below(&above, &agent);
+                }
                 self.host.notify(&agent.title, "Its pull request was merged on its own.");
                 // Its work is in: the worktree, app and database go, the conversation stays.
                 let _ = self.archive(id).await;

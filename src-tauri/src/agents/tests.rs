@@ -2079,6 +2079,35 @@ async fn merging_a_pull_request_when_ready_needs_pull_requests_watched() {
     assert!(fixture.manager.agent(&id).unwrap().pull_request.is_none(), "nothing pushed");
 }
 
+#[tokio::test]
+async fn tasks_built_on_one_squashed_on_github_hear_that_their_branch_still_has_its_commits() {
+    let fixture = Fixture::new("merge-squashed");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("squash-only"), "").unwrap();
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    std::fs::write(
+        root.join("pr.json"),
+        json!({"state": "OPEN", "headRefOid": "abc", "reviews": [], "comments": [], "reviewDecision": "", "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]})
+            .to_string(),
+    )
+    .unwrap();
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let below = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&below, true, false).unwrap();
+    fixture.manager.send(&below, "please-write").unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&below).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    fixture.wait_for(&above, AgentStatus::Idle).await;
+
+    fixture.manager.check_pull_requests().await;
+    assert!(std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge https://github.com/acme/app/pull/7 --squash"), "squashed, as the repository only allows");
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("was squashed on GitHub, so this branch still has its original commits")).await;
+}
+
 fn stacked_on(id: &str) -> Picks {
     Picks { stacked_on: Some(id.to_string()), ..Picks::default() }
 }
@@ -5118,13 +5147,14 @@ fn watching_gh(fixture: &Fixture) -> PathBuf {
     root
 }
 
-/// A `gh` that opens pull request #7, describes it as `pr.json` says and merges it, logging what it was asked.
+/// A `gh` that opens pull request #7, describes it as `pr.json` says and merges it, logging what it
+/// was asked. With `squash-only` next to it, it refuses merge commits as such a repository does.
 fn merging_gh(fixture: &Fixture) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let (bin, root) = (fixture.test.root.join("bin"), fixture.test.root.clone());
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        "#!/bin/sh\necho \"$*\" >> '{root}/gh.log'\ncase \"$1 $2\" in\n  'pr create') echo 'https://github.com/acme/app/pull/7' ;;\n  'pr view') cat '{root}/pr.json' ;;\n  'pr merge') ;;\n  api*) cat '{root}/inline.json' ;;\nesac\n",
+        "#!/bin/sh\necho \"$*\" >> '{root}/gh.log'\ncase \"$1 $2\" in\n  'pr create') echo 'https://github.com/acme/app/pull/7' ;;\n  'pr view') cat '{root}/pr.json' ;;\n  'pr merge') if [ -f '{root}/squash-only' ] && [ \"$4\" = --merge ]; then echo 'Merge commits are not allowed on this repository' >&2; exit 1; fi ;;\n  api*) cat '{root}/inline.json' ;;\nesac\n",
         root = root.display()
     );
     std::fs::write(bin.join("gh"), script).unwrap();
