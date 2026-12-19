@@ -45,11 +45,38 @@ pub fn ntfy_address(address: &str) -> Result<(String, String), String> {
     if host.is_empty() || host.contains('/') {
         return Err("Give the topic's whole address, such as https://ntfy.sh/your-topic, or only its name.".into());
     }
+    // Unencrypted, anyone on the way reads the topic: only a server on this Mac may go without.
+    if server.starts_with("http://") && !is_loopback(host_name(host)) {
+        return Err("Use an https:// address: over http:// anyone on the network can read the topic.".into());
+    }
     if topic.is_empty() || topic.len() > 64 || !topic.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err("A topic's name is letters, digits, - and _, up to 64 of them.".into());
     }
     Ok((server, topic.to_string()))
 }
+
+/// The host of `user:password@host:port`, without the sign-in or the port.
+fn host_name(host: &str) -> &str {
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    if host.starts_with('[') { host.split_once(']').map_or(host, |(name, _)| name).trim_start_matches('[') } else { host.split_once(':').map_or(host, |(name, _)| name) }
+}
+
+fn is_loopback(name: &str) -> bool {
+    name.eq_ignore_ascii_case("localhost") || name == "::1" || name.starts_with("127.")
+}
+
+/// `text` cut to `most` characters, as a service refuses longer ones.
+fn cut(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(most - 1).collect();
+    format!("{kept}…")
+}
+
+/// Pushover refuses titles and messages longer than these.
+const PUSHOVER_TITLE: usize = 250;
+const PUSHOVER_MESSAGE: usize = 1024;
 
 /// Pushover's user keys and app tokens are 30 letters and digits.
 pub fn pushover_key(key: &str, what: &str) -> Result<String, String> {
@@ -73,6 +100,7 @@ pub fn request(service: &str, secret: impl Fn(&str) -> Option<String>, title: &s
             let (Some(user), Some(token)) = (secret(PUSHOVER_USER), secret(PUSHOVER_TOKEN)) else {
                 return Err("Save your Pushover user key and app token in Settings.".into());
             };
+            let (title, body) = (cut(title, PUSHOVER_TITLE), cut(body, PUSHOVER_MESSAGE));
             Ok(Request { service: "Pushover", url: PUSHOVER.into(), body: json!({ "token": token, "user": user, "title": title, "message": body }) })
         }
         _ => Err("Choose ntfy or Pushover in Settings to get notifications on your phone.".into()),
@@ -88,7 +116,11 @@ pub fn hint(service: &str, secret: impl Fn(&str) -> Option<String>) -> String {
     match service {
         "ntfy" => secret(NTFY_TOPIC)
             .and_then(|address| ntfy_address(&address).ok())
-            .map(|(server, topic)| format!("{}/…{}", server.split_once("://").map_or(server.as_str(), |(_, host)| host), tail(&topic)))
+            // Never a password in the address: only the host shows.
+            .map(|(server, topic)| {
+                let host = server.split_once("://").map_or(server.as_str(), |(_, host)| host);
+                format!("{}/…{}", host.rsplit_once('@').map_or(host, |(_, host)| host), tail(&topic))
+            })
             .unwrap_or_default(),
         "pushover" => match (secret(PUSHOVER_USER), secret(PUSHOVER_TOKEN)) {
             (Some(user), Some(_)) => format!("user key …{}", tail(&user)),
@@ -159,6 +191,24 @@ mod tests {
     }
 
     #[test]
+    fn an_ntfy_address_without_https_is_only_for_a_server_on_this_mac() {
+        assert!(ntfy_address("http://localhost/t").is_ok());
+        assert!(ntfy_address("http://[::1]:80/t").is_ok());
+        assert!(ntfy_address("http://me:secret@127.0.0.1:8080/t").is_ok());
+        assert!(ntfy_address("http://push.example.com/t").unwrap_err().contains("https://"));
+        assert!(ntfy_address("http://localhost@push.example.com/t").is_err(), "the host, not the sign-in, counts");
+    }
+
+    #[test]
+    fn pushover_gets_a_title_and_message_short_enough_to_take() {
+        let (user, token) = ("u".repeat(30), "a".repeat(30));
+        let sent = request("pushover", secrets(&[(PUSHOVER_USER, &user), (PUSHOVER_TOKEN, &token)]), &"t".repeat(300), &"é".repeat(2000)).unwrap();
+        let (title, message) = (sent.body["title"].as_str().unwrap(), sent.body["message"].as_str().unwrap());
+        assert_eq!((title.chars().count(), message.chars().count()), (PUSHOVER_TITLE, PUSHOVER_MESSAGE));
+        assert!(title.ends_with('…') && message.ends_with('…'));
+    }
+
+    #[test]
     fn a_notification_goes_to_ntfys_server_with_its_topic_and_to_pushover_with_its_keys() {
         let ntfy = request("ntfy", secrets(&[(NTFY_TOPIC, "https://ntfy.sh/vixen-x7Q")]), "Fix the cart", "Needs you").unwrap();
         assert_eq!(ntfy, Request { service: "ntfy", url: "https://ntfy.sh".into(), body: json!({ "topic": "vixen-x7Q", "title": "Fix the cart", "message": "Needs you" }) });
@@ -174,6 +224,7 @@ mod tests {
     #[test]
     fn settings_show_where_notifications_go_without_the_secret() {
         assert_eq!(hint("ntfy", secrets(&[(NTFY_TOPIC, "vixen-x7Q")])), "ntfy.sh/…x7Q");
+        assert_eq!(hint("ntfy", secrets(&[(NTFY_TOPIC, "https://me:hunter2@push.example.com/alerts")])), "push.example.com/…rts", "no password");
         assert_eq!(hint("pushover", secrets(&[(PUSHOVER_USER, "abcdefghijklmnopqrstuvwxyz1234"), (PUSHOVER_TOKEN, "x")])), "user key …234");
         assert_eq!(hint("pushover", secrets(&[(PUSHOVER_USER, "abc")])), "", "half set up shows nothing");
         assert_eq!(hint("", secrets(&[(NTFY_TOPIC, "t")])), "");
