@@ -1619,6 +1619,41 @@ test('⌘K finds what was said or done inside conversations and opens the task r
     await page.waitFor(`document.querySelector('.transcript > .found.tool-group.open')`, 'its tool calls to open, lit up');
 });
 
+test('a project’s code map opens as a graph from ⌘K, finds a file, and lists what it imports and what imports it', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.type('code map shop');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Code map of shop')`, 'the code map in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#graph-stats')?.innerText === '8 files · 7 imports'`, 'the graph to load');
+    expect((await page.calls('code_graph'))[0]).toEqual({ projectId: 'shop' });
+    expect(await page.text('.code-graph-title')).toContain('Shop');
+    expect(await page.text('#graph-legend'), 'coloured by folder').toContain('src/cart');
+    // Something is drawn: the canvas isn't empty.
+    await page.waitFor(
+        `(() => { const canvas = document.querySelector('#graph-canvas'); const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data; for (let at = 3; at < data.length; at += 4) if (data[at] > 0) return true; return false; })()`,
+        'dots and lines on the canvas',
+    );
+
+    await page.type('cart/cart');
+    await page.waitFor(`!document.querySelector('#graph-panel').hidden`, 'the file found');
+    const panel = await page.text('#graph-panel');
+    expect(panel).toContain('src/cart/cart.ts');
+    expect(panel).toContain('What a customer is about to buy.');
+    expect(panel).toContain('Imports 2');
+    expect(panel).toContain('Imported by 2');
+    expect(panel).toContain('Defines 2');
+    await page.clickText('.code-graph-link', 'src/money.ts');
+    await page.waitFor(`document.querySelector('.code-graph-path')?.innerText === 'src/money.ts'`, 'the imported file to be shown');
+    expect(await page.text('#graph-panel')).toContain('Imported by 2');
+    expect(await page.clipped('#code-graph')).toEqual([]);
+
+    await page.click('#graph-definitions');
+    await page.waitFor(`document.querySelector('#graph-panel').hidden`, 'the graph drawn again, with definitions');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#code-graph').hidden`, 'the graph to close');
+});
+
 test('a new task is built on top of another from its Commit menu, says so on a chip, and its panel names the task below', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');

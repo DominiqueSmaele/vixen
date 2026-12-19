@@ -3,6 +3,7 @@
 
 import { call, escapeHtml, invoke, need, setView } from './app.ts';
 import { addProjectAt, agentState, selectAgent, showEntry, showNewTask } from './agents.ts';
+import { projectTitle } from './agents-logic.ts';
 import { type Item, Palette, type Target } from './palette-logic.ts';
 import type { ConversationHit } from './rust/ConversationHit.ts';
 import type { Folder } from './rust/Folder.ts';
@@ -10,6 +11,7 @@ import type { FoundProject } from './rust/FoundProject.ts';
 import { openSetup } from './setup.ts';
 import { showShortcuts } from './shortcuts.ts';
 import { openUsageHistory } from './usage.ts';
+import { openCodeGraph } from './graph.ts';
 
 const paletteState = {
     mode: 'main' as 'main' | 'add',
@@ -202,6 +204,10 @@ async function choose(target: Target): Promise<void> {
             closePalette();
             setView('agents');
             void selectAgent(target.id);
+            return;
+        case 'code-map':
+            closePalette();
+            await openCodeGraph(target.id, projectTitle(target.name));
             return;
         case 'entry':
             closePalette();

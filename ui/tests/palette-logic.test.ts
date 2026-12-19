@@ -34,7 +34,7 @@ test('typing keeps the items with every word, best matches of each group first',
     const labels = (query: string) => Palette.mainItems(projects, agents, query).map((item) => item.label);
     expect(labels('checkout')).toEqual(['Fix the checkout total', 'Explain how checkout works']);
     expect(labels('explain checkout')).toEqual(['Explain how checkout works']);
-    expect(labels('blog')).toEqual(['New task in blog', 'Add an RSS feed']);
+    expect(labels('blog')).toEqual(['New task in blog', 'Code map of blog', 'Add an RSS feed']);
     expect(labels('set')).toEqual(['Open Settings', 'Open Setup']);
     expect(labels('nothing like this')).toEqual([]);
 });
@@ -109,4 +109,11 @@ test('⌘K lists the places in conversations a search found last, saying who sai
     ]);
     expect(items[1]?.target).toEqual({ kind: 'entry', id: 'old', entry: 0 });
     expect(Palette.speaker('assistant')).toBe('Agent');
+});
+
+test('⌘K offers each project’s code map once something is typed', () => {
+    expect(Palette.mainItems(projects, agents, '').some((item) => item.target.kind === 'code-map')).toBe(false);
+    const items = Palette.mainItems(projects, agents, 'code map shop');
+    expect(items.map((item) => item.label)).toEqual(['Code map of shop']);
+    expect(items[0]?.target).toEqual({ kind: 'code-map', id: 'shop', name: 'shop' });
 });

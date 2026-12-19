@@ -33,6 +33,7 @@ import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
 import { providerIcon } from './provider-icons.ts';
 import { focusTerminal, mountTerminal } from './terminal.ts';
+import { openCodeGraph } from './graph.ts';
 
 /** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
 type Upload = { media_type: string; data: string; url: string };
@@ -3342,6 +3343,7 @@ ContextMenu.register('[data-choose-project]', (chip) => {
         ...openInItems((target) => call('open_project_in', { projectId: project.id, target })),
         { label: 'Copy Path', run: () => copyText(project.path) },
         { label: 'Project Settings…', run: () => editProjectSettings(project.id) },
+        { label: 'Code Map', run: () => void openCodeGraph(project.id, Agents.projectTitle(project.name)) },
         ContextMenu.SEPARATOR,
         { label: hasAgents ? 'Remove from Vixen (has agents)' : 'Remove from Vixen…', danger: true, disabled: hasAgents, run: () => removeProject(project.id) },
     ];

@@ -2623,6 +2623,16 @@ impl AgentManager {
         });
     }
 
+    /// A project's code as a graph, from the code map brought up to date with its folder.
+    pub async fn code_graph(&self, project_id: &str) -> Result<crate::code_map::graph::CodeGraph, String> {
+        if !self.code_map_on() {
+            return Err("The code map is off. Turn it on in Settings, under Tasks.".into());
+        }
+        let folder = self.project(project_id)?.path;
+        let snapshot = self.code_maps.snapshot(project_id, &folder).await?;
+        tauri::async_runtime::spawn_blocking(move || crate::code_map::graph::graph(&snapshot)).await.map_err(|e| e.to_string())
+    }
+
     /// The code agent `id` works on as Vixen's code map knows it, brought up to date with the
     /// folder it works in. Files the project's rules never let it read or search are left out,
     /// so no lookup shows or quotes what's in them.

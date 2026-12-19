@@ -6450,3 +6450,240 @@ button.crumb-fork:hover span {
     width: 13px;
     height: 13px;
 }
+
+/* ---- The code map as a graph ------------------------------------------------- */
+
+/* Always dark: dots and their lines read best on a night sky. */
+.code-graph {
+    position: fixed;
+    inset: 0;
+    z-index: 25;
+    display: flex;
+    flex-direction: column;
+    color: #e6e6ef;
+    background: radial-gradient(ellipse at 50% 40%, #171728 0%, #0a0a12 70%);
+    animation: fade 0.18s var(--ease);
+}
+
+.code-graph[hidden] {
+    display: none;
+}
+
+/* Starts after the window's traffic lights, on their middle line, and moves the window. */
+.code-graph-top {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 12px;
+    height: 48px;
+    padding: 0 14px 0 88px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.code-graph-title {
+    flex-shrink: 0;
+    font-size: 13px;
+    font-weight: 650;
+}
+
+.code-graph-title span {
+    margin-left: 4px;
+    color: #9a9ab0;
+    font-weight: 500;
+}
+
+.input.code-graph-search {
+    width: 240px;
+    height: 28px;
+    border-color: rgba(255, 255, 255, 0.1);
+    color: #e6e6ef;
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.code-graph-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: #c4c4d4;
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.code-graph-stats {
+    flex: 1;
+    overflow: hidden;
+    color: #8a8aa0;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.code-graph .button-ghost {
+    color: #e6e6ef;
+}
+
+.code-graph-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+}
+
+#graph-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+}
+
+.code-graph-message {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 40px;
+    color: #9a9ab0;
+    font-size: 13px;
+    text-align: center;
+    pointer-events: none;
+}
+
+.code-graph-message[hidden] {
+    display: none;
+}
+
+.code-graph-legend {
+    position: absolute;
+    bottom: 14px;
+    left: 16px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    max-width: 60%;
+    color: #b4b4c8;
+    font-size: 11px;
+    pointer-events: none;
+}
+
+.code-graph-group {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.code-graph-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+}
+
+.code-graph-tip {
+    position: absolute;
+    max-width: 360px;
+    padding: 6px 9px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    color: #f0f0f6;
+    background: rgba(20, 20, 32, 0.94);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    font-size: 12px;
+    pointer-events: none;
+}
+
+.code-graph-tip[hidden] {
+    display: none;
+}
+
+.code-graph-tip-about {
+    margin-top: 3px;
+    color: #a8a8bc;
+}
+
+.code-graph-panel {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 300px;
+    padding: 14px;
+    overflow-y: auto;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 12px;
+    background: rgba(18, 18, 30, 0.9);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+    font-size: 12px;
+}
+
+/* Long lists scroll the panel rather than squeeze each other. */
+.code-graph-panel > * {
+    flex-shrink: 0;
+}
+
+.code-graph-panel[hidden] {
+    display: none;
+}
+
+.code-graph-path {
+    color: #f4f4fa;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+.code-graph-meta,
+.code-graph-heading {
+    color: #8a8aa0;
+}
+
+.code-graph-heading {
+    margin-top: 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.code-graph-about {
+    color: #c8c8d8;
+}
+
+.code-graph-panel .link-button {
+    align-self: flex-start;
+}
+
+.code-graph-link {
+    overflow: hidden;
+    padding: 2px 0;
+    border: 0;
+    color: #b9b2ff;
+    background: none;
+    font: inherit;
+    text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.code-graph-link:hover {
+    text-decoration: underline;
+}
+
+.code-graph-definition {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    color: #d4d4e2;
+}
+
+.code-graph-definition span:last-child {
+    flex-shrink: 0;
+    color: #7c7c94;
+}
+
+.code-graph-definition.active span:first-child {
+    color: #fff;
+    font-weight: 600;
+}

@@ -926,6 +926,12 @@ fn list_archived(manager: State<Arc<AgentManager>>) -> Vec<agents::ArchivedTask>
     manager.archived()
 }
 
+/// A project's code as a graph: its files, their definitions, and which import which.
+#[tauri::command]
+async fn code_graph(manager: State<'_, Arc<AgentManager>>, project_id: String) -> Result<code_map::graph::CodeGraph, String> {
+    manager.code_graph(&project_id).await
+}
+
 /// The places in conversations that mention every word of `query`, for ⌘K.
 #[tauri::command]
 fn search_conversations(manager: State<Arc<AgentManager>>, query: String) -> Vec<agents::ConversationHit> {
@@ -1821,6 +1827,7 @@ fn main() {
             discard_agent,
             list_archived,
             search_conversations,
+            code_graph,
             archive_agent,
             restore_agent,
             task_sizes,

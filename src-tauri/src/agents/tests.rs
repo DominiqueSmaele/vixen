@@ -4361,6 +4361,26 @@ async fn with_the_code_map_off_agents_get_none_of_its_tools_and_no_map_is_kept()
 }
 
 #[tokio::test]
+async fn a_projects_code_graph_has_its_files_and_imports_and_needs_the_code_map_on() {
+    let fixture = Fixture::new("code-graph");
+    std::fs::create_dir_all(fixture.test.repo.join("src")).unwrap();
+    std::fs::write(fixture.test.repo.join("src/main.rs"), "//! The shop.\nmod cart;\nuse crate::cart::Cart;\nfn main() {}\n").unwrap();
+    std::fs::write(fixture.test.repo.join("src/cart.rs"), "pub struct Cart;\n").unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Shop"]).unwrap();
+
+    let graph = fixture.manager.code_graph(&fixture.project.id).await.unwrap();
+    let path = |at: u32| graph.files[usize::try_from(at).unwrap()].path.as_str();
+    let main = graph.files.iter().find(|file| file.path == "src/main.rs").unwrap();
+    assert_eq!((main.lang.as_str(), main.about.as_deref()), ("Rust", Some("The shop.")));
+    assert!(graph.imports.iter().any(|import| path(import.from) == "src/main.rs" && path(import.to) == "src/cart.rs" && import.names.contains(&"Cart".to_string())), "{graph:?}");
+    assert!(fixture.manager.code_graph("gone").await.is_err());
+
+    fixture.manager.set_options(AgentOptions { code_map: false, ..AgentOptions::default() });
+    assert!(fixture.manager.code_graph(&fixture.project.id).await.unwrap_err().contains("Turn it on in Settings"));
+}
+
+#[tokio::test]
 async fn an_agent_looks_up_the_code_in_its_own_worktree_without_asking() {
     let fixture = Fixture::new("code-map");
     std::fs::write(fixture.test.repo.join("shop.rs"), "/// What a customer is about to buy.\npub struct Cart;\n").unwrap();

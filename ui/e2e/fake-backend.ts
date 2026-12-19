@@ -631,6 +631,46 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         }
         case 'mail_server_status':
             return { port: 2525, running: true, error: null };
+        case 'code_graph': {
+            // A small shop: its entry point imports the rest, which share the money helpers.
+            const paths = [
+                'src/main.ts',
+                'src/cart/cart.ts',
+                'src/cart/items.ts',
+                'src/checkout/pay.ts',
+                'src/checkout/receipt.ts',
+                'src/money.ts',
+                'tests/cart.test.ts',
+                'docs/build.ts',
+            ];
+            const at = (path: string) => paths.indexOf(path);
+            const imports = [
+                ['src/main.ts', 'src/cart/cart.ts'],
+                ['src/main.ts', 'src/checkout/pay.ts'],
+                ['src/cart/cart.ts', 'src/cart/items.ts'],
+                ['src/cart/cart.ts', 'src/money.ts'],
+                ['src/checkout/pay.ts', 'src/money.ts'],
+                ['src/checkout/pay.ts', 'src/checkout/receipt.ts'],
+                ['tests/cart.test.ts', 'src/cart/cart.ts'],
+            ];
+            return {
+                files: paths.map((path) => ({
+                    path,
+                    lang: 'TypeScript',
+                    lines: 40,
+                    about: path === 'src/cart/cart.ts' ? 'What a customer is about to buy.' : null,
+                    definitions:
+                        path === 'src/cart/cart.ts'
+                            ? [
+                                  { name: 'Cart', kind: 'class', line: 3 },
+                                  { name: 'emptyCart', kind: 'function', line: 20 },
+                              ]
+                            : [],
+                })),
+                imports: imports.map(([from, to]) => ({ from: at(from ?? ''), to: at(to ?? ''), names: [to?.split('/').at(-1)?.replace('.ts', '') ?? ''] })),
+                left_out: 0,
+            };
+        }
         case 'set_phone_address': {
             const address = String(args.address).trim();
             if (address.includes(' ')) throw 'A topic’s name is letters, digits, - and _, up to 64 of them.';
