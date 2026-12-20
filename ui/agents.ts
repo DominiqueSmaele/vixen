@@ -2212,6 +2212,23 @@ function autosize(textarea: HTMLTextAreaElement | null): void {
     textarea.style.overflowY = textarea.scrollHeight > 240 ? 'auto' : 'hidden';
 }
 
+/** For each agent whose conversation is loading, what each load has heard reported since it began. */
+const reportedWhileLoading = new Map<string, Set<Agents.ReportedEntry[]>>();
+
+/** An agent's conversation, with the entries that came while it loaded put in their places. */
+async function loadTranscript(id: string): Promise<Entry[]> {
+    const reported: Agents.ReportedEntry[] = [];
+    const loads = reportedWhileLoading.get(id) ?? new Set();
+    loads.add(reported);
+    reportedWhileLoading.set(id, loads);
+    try {
+        return Agents.replayEntries(await call<Entry[]>('agent_transcript', { id }), reported);
+    } finally {
+        loads.delete(reported);
+        if (!loads.size) reportedWhileLoading.delete(id);
+    }
+}
+
 async function selectAgent(id: string | null | undefined): Promise<void> {
     if (!id) return;
     setView('agents');
@@ -2223,7 +2240,7 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
         agentState.diffError = null;
     }
     renderTaskList();
-    agentState.transcripts[id] = await call<Entry[]>('agent_transcript', { id });
+    agentState.transcripts[id] = await loadTranscript(id);
     noteActivity(id, null);
     if (agentState.selectedAgentId !== id) return;
     renderAgentMain();
@@ -3334,6 +3351,7 @@ async function listenToAgents(): Promise<void> {
     });
 
     await listen<AgentEntry>('agent-entry', ({ payload }) => {
+        for (const reported of reportedWhileLoading.get(payload.agent_id) ?? []) reported.push({ index: payload.index, entry: payload.entry });
         const entries = agentState.transcripts[payload.agent_id];
         if (!entries) {
             // The task list still says what an agent whose conversation isn't loaded is doing.

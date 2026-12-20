@@ -299,6 +299,14 @@ function applyEntry(entries: Entry[], index: number, entry: Entry): Entry[] {
     return next;
 }
 
+/** An entry the backend reported, at its index in the transcript. */
+export type ReportedEntry = { index: number; entry: Entry };
+
+/** A transcript as it was loaded, with the entries reported while it loaded put in their places. */
+function replayEntries(entries: Entry[], reported: ReportedEntry[]): Entry[] {
+    return reported.reduce((next, { index, entry }) => applyEntry(next, index, entry), entries);
+}
+
 function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
     const index = list.findIndex((existing) => existing.id === item.id);
     if (index === -1) return [...list, item];
@@ -396,9 +404,10 @@ function activity(entries: Entry[], status: AgentView['status']): Activity | nul
     if (status !== 'working') return null;
     // The newest call without an answer, among the calls since the last message.
     for (let index = entries.length - 1; index >= 0; index--) {
+        // A transcript may have a gap where an entry hasn't come yet.
         const entry = entries[index];
-        if (entry.kind === 'thinking') continue;
-        if (entry.kind !== 'tool') break;
+        if (entry?.kind === 'thinking') continue;
+        if (entry?.kind !== 'tool') break;
         if (entry.output != null) continue;
         const name = entry.name.replace(/^mcp__vixen__/, '');
         const verb = TOOL_VERBS[name];
@@ -1008,6 +1017,7 @@ export {
     defaultModelLabel,
     changesView,
     applyEntry,
+    replayEntries,
     upsertById,
     describeInput,
     leavesSandbox,

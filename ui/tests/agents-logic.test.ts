@@ -914,3 +914,25 @@ test('only a stacked task or a worker is offered a merge, which names where the 
     expect(logic.mergeWording(agent({ stacked_on: 'below', base_branch: 'main' }), [below])).toBeNull();
     expect(logic.mergeWording(agent({ role: 'worker' }), [below])?.menu).toBe('Commit & Merge into Lead');
 });
+
+test('entries reported while a conversation loads are put in their places once it has loaded', () => {
+    const loaded: Entry[] = [{ kind: 'user', text: 'Fix the cart.' }];
+    const tool: Entry = { kind: 'tool', id: 't1', name: 'Read', summary: 'cart.js', input: {}, output: null, is_error: false };
+    const done: Entry = { ...tool, output: 'Read 40 lines' };
+    const reply: Entry = { kind: 'assistant', text: 'Fixed.' };
+    const replayed = logic.replayEntries(loaded, [
+        { index: 1, entry: tool },
+        { index: 1, entry: done },
+        { index: 2, entry: reply },
+    ]);
+    expect(replayed).toStrictEqual([loaded[0], done, reply]);
+    expect(loaded, 'the loaded transcript is left as it was').toHaveLength(1);
+});
+
+test('what an agent is doing is still told when its conversation has a gap', () => {
+    const entries: Entry[] = [{ kind: 'user', text: 'Fix the cart.' }];
+    const gapped = logic.applyEntry(entries, 2, { kind: 'tool', id: 't2', name: 'Bash', summary: 'npm test', input: {}, output: null, is_error: false });
+    expect(logic.activity(gapped, 'working')?.verb).toBe('Running');
+    const ending = logic.applyEntry(entries, 3, { kind: 'thinking', text: '', duration_ms: 0, live: true });
+    expect(() => logic.activity(ending, 'working')).not.toThrow();
+});

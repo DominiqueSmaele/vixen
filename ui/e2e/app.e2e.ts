@@ -1308,6 +1308,18 @@ test('Fork starts a new task beside its source, and Fork From Here puts the mess
     expect(await page.clipped('#agent-main')).toEqual([]);
 });
 
+test('a reply that arrives while the conversation loads shows once it has loaded', async () => {
+    const page = await open();
+    await page.eval(`window.vixenFake.hold('agent_transcript')`);
+    if (!(await page.visible('.task-card[data-agent="ready"]'))) await page.click('[data-toggle-group="settled"]');
+    await page.click('.task-card[data-agent="ready"]');
+    await page.waitFor(`window.vixenFake.callsOf('agent_transcript').length === 1`, 'the conversation to start loading');
+    await page.emit('agent-entry', { agent_id: 'ready', index: 4, entry: { kind: 'assistant', text: 'I also linked it from the footer.' } });
+    await page.eval(`window.vixenFake.release('agent_transcript')`);
+    await page.waitFor(`document.querySelector('#agent-body .transcript')?.innerText.includes('I also linked it from the footer.')`, 'the reply that came meanwhile');
+    expect(await page.text('#agent-body .transcript')).toContain('confirmation page');
+});
+
 test('a task waiting on a permission question says so and takes the answer', async () => {
     const asking = agent({
         id: 'asking',
