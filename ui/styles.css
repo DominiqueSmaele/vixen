@@ -6581,29 +6581,100 @@ button.crumb-fork:hover span {
     display: none;
 }
 
+/* A column of folders in the bottom left, each a switch; a long list scrolls instead of covering the graph. */
 .code-graph-legend {
     position: absolute;
-    bottom: 14px;
-    left: 16px;
+    bottom: 12px;
+    left: 12px;
     display: flex;
-    flex-wrap: wrap;
-    gap: 6px 14px;
-    max-width: 60%;
-    color: #b4b4c8;
+    flex-direction: column;
+    width: 240px;
+    max-height: calc(100% - 24px);
+    padding: 8px 6px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    color: #c4c4d4;
+    background: rgba(18, 18, 30, 0.82);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
     font-size: 11px;
-    pointer-events: none;
+}
+
+.code-graph-legend[hidden] {
+    display: none;
+}
+
+.code-graph-legend-head {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 18px;
+    padding: 0 6px 4px;
+    color: #8a8aa0;
+    font-weight: 600;
+}
+
+.code-graph-legend-head .link-button {
+    font-size: 11px;
+}
+
+.code-graph-legend-list {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
 }
 
 .code-graph-group {
     display: flex;
+    flex-shrink: 0;
     align-items: center;
-    gap: 5px;
+    gap: 8px;
+    padding: 4px 6px;
+    border: 0;
+    border-radius: 6px;
+    color: inherit;
+    background: none;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
 }
 
+.code-graph-group:hover {
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.code-graph-group.off {
+    color: #6a6a80;
+}
+
+.code-graph-group-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.code-graph-group-count {
+    flex-shrink: 0;
+    color: #7c7c94;
+    font-variant-numeric: tabular-nums;
+}
+
+/* Filled when its folder shows, a ring when it's hidden. */
 .code-graph-dot {
+    flex-shrink: 0;
     width: 8px;
     height: 8px;
+    border: 1.5px solid var(--dot);
     border-radius: 50%;
+    background: var(--dot);
+}
+
+.code-graph-group.off .code-graph-dot {
+    background: none;
 }
 
 .code-graph-tip {

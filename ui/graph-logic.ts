@@ -308,10 +308,11 @@ function project(point: { x: number; y: number; z: number }, camera: Camera, wid
     return { x: width / 2 + x * scale, y: height / 2 + y * scale, scale, depth };
 }
 
-/** Every node on the screen, furthest first, so nearer ones are drawn over them. */
-function shownNodes(nodes: Node[], camera: Camera, width: number, height: number): Shown[] {
+/** Every node on the screen, furthest first, so nearer ones are drawn over them. Nodes in a `hidden` group aren't. */
+function shownNodes(nodes: Node[], camera: Camera, width: number, height: number, hidden: ReadonlySet<number> = new Set()): Shown[] {
     const shown: Shown[] = [];
     nodes.forEach((node, index) => {
+        if (hidden.has(node.group)) return;
         const at = project(node, camera, width, height);
         if (at) shown.push({ index, x: at.x, y: at.y, radius: Math.min(MOST_RADIUS, Math.max(1, node.radius * at.scale)), depth: at.depth });
     });
@@ -374,15 +375,37 @@ function importsOf(code: CodeGraph, file: number): { imports: number[]; importer
     };
 }
 
-/** The node a search finds: a file whose path, or a definition whose name, has every word typed. Files first. */
-function find(graph: Graph, query: string): number | null {
+/** The node a search finds: a file whose path, or a definition whose name, has every word typed. Files first, and none in a `hidden` group. */
+function find(graph: Graph, query: string, hidden: ReadonlySet<number> = new Set()): number | null {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     if (!words.length) return null;
-    const matches = (text: string) => words.every((word) => text.toLowerCase().includes(word));
-    const file = graph.nodes.findIndex((node) => node.kind === 'file' && matches(node.label));
+    const matches = (node: Node) => !hidden.has(node.group) && words.every((word) => node.label.toLowerCase().includes(word));
+    const file = graph.nodes.findIndex((node) => node.kind === 'file' && matches(node));
     if (file >= 0) return file;
-    const definition = graph.nodes.findIndex((node) => node.kind === 'definition' && matches(node.label));
+    const definition = graph.nodes.findIndex((node) => node.kind === 'definition' && matches(node));
     return definition >= 0 ? definition : null;
+}
+
+/** How many files each group holds, by group. */
+function groupSizes(graph: Graph): number[] {
+    const sizes = graph.groups.map(() => 0);
+    for (const node of graph.nodes) if (node.kind === 'file') sizes[node.group] = (sizes[node.group] ?? 0) + 1;
+    return sizes;
+}
+
+/**
+ * The groups hidden after a click on `group` in the legend, out of `count`: a click hides or shows
+ * it; with `only`, it's the one group shown, or everything is again when it already was.
+ */
+function toggleGroup(hidden: ReadonlySet<number>, group: number, count: number, only: boolean): Set<number> {
+    if (only) {
+        const alone = !hidden.has(group) && hidden.size === count - 1;
+        return alone ? new Set() : new Set(Array.from({ length: count }, (_, index) => index).filter((index) => index !== group));
+    }
+    const next = new Set(hidden);
+    if (next.has(group)) next.delete(group);
+    else next.add(group);
+    return next;
 }
 
 /** "412 files · 1,033 imports", with how many were left out. */
@@ -395,4 +418,21 @@ function stats(code: CodeGraph): string {
 }
 
 export type { Camera, Graph, Link, Node, Shown };
-export const GraphLogic = { MOST_NODES, buildGraph, centre, colourOf, find, frame, groupFolders, hit, importsOf, neighbours, project, shownNodes, stats, step };
+export const GraphLogic = {
+    MOST_NODES,
+    buildGraph,
+    centre,
+    colourOf,
+    find,
+    frame,
+    groupFolders,
+    groupSizes,
+    hit,
+    importsOf,
+    neighbours,
+    project,
+    shownNodes,
+    stats,
+    step,
+    toggleGroup,
+};

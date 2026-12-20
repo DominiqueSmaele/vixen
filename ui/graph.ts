@@ -1,6 +1,7 @@
 // The code map as a 3D graph: each file a dot coloured by its folder, imports the lines between
 // them, and with Definitions on, what each file defines around it. Drag to turn it, scroll to
-// zoom, click a file to see what it imports and what imports it.
+// zoom, click a file to see what it imports and what imports it, click a folder in the legend to
+// hide or show it.
 
 import { copyText, escapeHtml, invoke, need } from './app.ts';
 import { type Camera, type Graph, GraphLogic, type Shown } from './graph-logic.ts';
@@ -13,6 +14,8 @@ const graphState = {
     graph: null as Graph | null,
     error: '',
     definitions: false,
+    /** The colour groups switched off in the legend: their nodes aren't drawn. */
+    hidden: new Set<number>(),
     camera: { yaw: 0.6, pitch: -0.35, distance: 400, target: { x: 0, y: 0, z: 0 } } as Required<Camera>,
     /** How much the layout still moves: 1 when it starts, settled near 0. */
     heat: 0,
@@ -37,8 +40,8 @@ const COOLING = 0.985;
 const MOST_NAMES = 14;
 /** How long after being touched the graph starts turning on its own again. */
 const IDLE_MS = 4000;
-/** Sprites of shaded spheres, one per colour, drawn scaled for every node. */
-const sprites = new Map<string, HTMLCanvasElement>();
+/** The edge around each dot: the background's own colour, as in styles.css. */
+const BACKGROUND = '#0e0e18';
 
 function root(): HTMLElement {
     return need('#code-graph');
@@ -48,42 +51,19 @@ function canvas(): HTMLCanvasElement | null {
     return root().querySelector<HTMLCanvasElement>('#graph-canvas');
 }
 
-/** A sphere in `colour`, lit from the top left. */
-function sprite(colour: string): HTMLCanvasElement {
-    const cached = sprites.get(colour);
-    if (cached) return cached;
-    const size = 64;
-    const sphere = document.createElement('canvas');
-    sphere.width = size;
-    sphere.height = size;
-    const context = sphere.getContext('2d');
-    if (context) {
-        const light = context.createRadialGradient(size * 0.36, size * 0.34, size * 0.04, size / 2, size / 2, size / 2);
-        light.addColorStop(0, '#ffffff');
-        light.addColorStop(0.18, colour);
-        light.addColorStop(1, '#05050a');
-        context.fillStyle = light;
-        context.beginPath();
-        context.arc(size / 2, size / 2, size / 2 - 1, 0, Math.PI * 2);
-        context.fill();
-    }
-    sprites.set(colour, sphere);
-    return sphere;
-}
-
 function shell(): string {
     return `
         <div class="code-graph-top" data-tauri-drag-region>
             <div class="code-graph-title" data-tauri-drag-region>Code map <span>${escapeHtml(graphState.projectName)}</span></div>
             <input class="input code-graph-search" id="graph-search" type="text" placeholder="Find a file or definition" autocomplete="off" spellcheck="false">
-            <label class="code-graph-toggle"><input type="checkbox" id="graph-definitions" ${graphState.definitions ? 'checked' : ''}> Definitions</label>
+            <label class="code-graph-toggle" title="Also show the functions, types and constants each file defines."><input type="checkbox" id="graph-definitions" ${graphState.definitions ? 'checked' : ''}> Definitions</label>
             <span class="code-graph-stats" id="graph-stats"></span>
             <button class="button button-ghost" type="button" data-graph-close>Close</button>
         </div>
         <div class="code-graph-stage">
             <canvas id="graph-canvas"></canvas>
             <div class="code-graph-message" id="graph-message"></div>
-            <div class="code-graph-legend" id="graph-legend"></div>
+            <div class="code-graph-legend" id="graph-legend" hidden></div>
             <div class="code-graph-tip" id="graph-tip" hidden></div>
             <aside class="code-graph-panel" id="graph-panel" hidden></aside>
         </div>`;
@@ -95,11 +75,45 @@ function renderChrome(): void {
     message.textContent = graphState.error || (code ? (code.files.length ? '' : 'The code map found no code in this project.') : 'Mapping the code…');
     message.hidden = !message.textContent;
     need('#graph-stats').textContent = code ? GraphLogic.stats(code) : '';
-    const groups = graphState.graph?.groups ?? [];
-    need('#graph-legend').innerHTML = groups
-        .map((group, at) => `<span class="code-graph-group"><span class="code-graph-dot" style="background:${GraphLogic.colourOf(at)}"></span>${escapeHtml(group)}</span>`)
-        .join('');
+    renderLegend();
     renderPanel();
+}
+
+/** The folders the dots are coloured by, each a switch that hides or shows its dots. */
+function renderLegend(): void {
+    const legend = need('#graph-legend');
+    const graph = graphState.graph;
+    legend.hidden = !graph?.groups.length;
+    if (!graph) return;
+    const sizes = GraphLogic.groupSizes(graph);
+    const rows = graph.groups.map((group, at) => {
+        const on = !graphState.hidden.has(at);
+        return `<button type="button" class="code-graph-group ${on ? '' : 'off'}" data-graph-group="${at}" aria-pressed="${on}" title="${escapeHtml(group)}">
+            <span class="code-graph-dot" style="--dot:${GraphLogic.colourOf(at)}"></span>
+            <span class="code-graph-group-name mono">${escapeHtml(group)}</span>
+            <span class="code-graph-group-count">${(sizes[at] ?? 0).toLocaleString('en-US')}</span>
+        </button>`;
+    });
+    legend.innerHTML = `
+        <div class="code-graph-legend-head" title="⌥-click a folder to show only that one.">
+            <span>Folders</span>
+            ${graphState.hidden.size ? '<button type="button" class="link-button" data-graph-all>Show All</button>' : ''}
+        </div>
+        <div class="code-graph-legend-list">${rows.join('')}</div>`;
+}
+
+/** The nodes not hidden by the legend. */
+function visibleNodes(): Graph['nodes'] {
+    return graphState.graph?.nodes.filter((node) => !graphState.hidden.has(node.group)) ?? [];
+}
+
+/** Hide or show the folders after a change in the legend, letting go of a node that's now hidden. */
+function setHidden(hidden: Set<number>): void {
+    graphState.hidden = hidden;
+    const selected = graphState.selected === null ? null : graphState.graph?.nodes[graphState.selected];
+    if (selected && hidden.has(selected.group)) select(null);
+    graphState.hovered = null;
+    renderLegend();
 }
 
 function fileButton(index: number): string {
@@ -136,7 +150,8 @@ function renderPanel(): void {
 function build(): void {
     if (!graphState.code) return;
     graphState.graph = GraphLogic.buildGraph(graphState.code, graphState.definitions);
-    graphState.camera = { ...GraphLogic.frame(graphState.graph.nodes), target: GraphLogic.centre(graphState.graph.nodes) };
+    const visible = visibleNodes();
+    graphState.camera = { ...GraphLogic.frame(visible), target: GraphLogic.centre(visible) };
     graphState.zoomed = false;
     graphState.heat = 1;
     graphState.selected = null;
@@ -150,7 +165,7 @@ function select(index: number | null): void {
     renderPanel();
 }
 
-/** Draw a frame: lines first, then the spheres furthest first, then the names of what's lit up. */
+/** Draw a frame: lines first, then the dots furthest first, then the names of what's lit up. */
 function draw(): void {
     const view = canvas();
     const graph = graphState.graph;
@@ -167,7 +182,7 @@ function draw(): void {
     if (!graph) return;
 
     const camera = graphState.camera;
-    const shown = GraphLogic.shownNodes(graph.nodes, camera, width, height);
+    const shown = GraphLogic.shownNodes(graph.nodes, camera, width, height, graphState.hidden);
     graphState.shown = shown;
     const at: (Shown | undefined)[] = [];
     for (const node of shown) at[node.index] = node;
@@ -186,12 +201,17 @@ function draw(): void {
         context.lineTo(b.x, b.y);
         context.stroke();
     }
+    // Flat dots, each with a thin edge in the background's colour so the ones in front stand apart.
+    context.strokeStyle = BACKGROUND;
     for (const node of shown) {
         const data = graph.nodes[node.index];
         if (!data) continue;
         context.globalAlpha = lit(node.index) ? 1 : 0.15;
-        const size = node.radius * 2;
-        context.drawImage(sprite(GraphLogic.colourOf(data.group)), node.x - node.radius, node.y - node.radius, size, size);
+        context.fillStyle = GraphLogic.colourOf(data.group);
+        context.beginPath();
+        context.arc(node.x, node.y, node.radius, 0, Math.PI * 2);
+        context.fill();
+        if (node.radius > 2.5) context.stroke();
         if (node.index === graphState.selected) {
             context.globalAlpha = 1;
             context.strokeStyle = '#ffffff';
@@ -200,6 +220,7 @@ function draw(): void {
             context.arc(node.x, node.y, node.radius + 3, 0, Math.PI * 2);
             context.stroke();
             context.lineWidth = 1;
+            context.strokeStyle = BACKGROUND;
         }
     }
     // Names: the selected file and what it's linked to, and the one under the pointer.
@@ -228,8 +249,8 @@ function tick(): void {
     }
     const camera = graphState.camera;
     if (!graphState.drag && graphState.hovered === null && Date.now() - graphState.touched > IDLE_MS) camera.yaw += 0.0012;
-    // Keep the whole graph in view as it spreads out, until the user zooms.
-    const fit = graph ? GraphLogic.frame(graph.nodes) : null;
+    // Keep what's shown in view as it spreads out, until the user zooms.
+    const fit = graph ? GraphLogic.frame(visibleNodes()) : null;
     if (fit && !graphState.zoomed) camera.distance += (fit.distance - camera.distance) * 0.05;
     // Glide to the selected node, or back to the middle.
     const middle = fit?.target ?? { x: 0, y: 0, z: 0 };
@@ -336,7 +357,10 @@ function bindOnce(): void {
         const copy = target?.closest<HTMLElement>('[data-graph-copy]')?.dataset.graphCopy;
         if (copy) return void copyText(copy);
         const file = target?.closest<HTMLElement>('[data-graph-file]')?.dataset.graphFile;
-        if (file !== undefined) select(Number(file));
+        if (file !== undefined) return select(Number(file));
+        if (target?.closest('[data-graph-all]')) return setHidden(new Set());
+        const group = target?.closest<HTMLElement>('[data-graph-group]')?.dataset.graphGroup;
+        if (group !== undefined && graphState.graph) setHidden(GraphLogic.toggleGroup(graphState.hidden, Number(group), graphState.graph.groups.length, event.altKey));
     });
     box.addEventListener('change', (event) => {
         if (event.target instanceof HTMLInputElement && event.target.id === 'graph-definitions') {
@@ -346,7 +370,7 @@ function bindOnce(): void {
     });
     box.addEventListener('input', (event) => {
         if (!(event.target instanceof HTMLInputElement) || event.target.id !== 'graph-search' || !graphState.graph) return;
-        const found = GraphLogic.find(graphState.graph, event.target.value);
+        const found = GraphLogic.find(graphState.graph, event.target.value, graphState.hidden);
         if (found !== null || !event.target.value.trim()) select(found);
     });
     box.addEventListener('keydown', (event) => {
@@ -367,7 +391,7 @@ function bindOnce(): void {
 async function openCodeGraph(projectId: string, projectName: string): Promise<void> {
     cancelAnimationFrame(graphState.frame);
     const request = ++graphState.request;
-    Object.assign(graphState, { projectId, projectName, code: null, graph: null, error: '', selected: null, near: null, hovered: null, heat: 0 });
+    Object.assign(graphState, { projectId, projectName, code: null, graph: null, error: '', hidden: new Set<number>(), selected: null, near: null, hovered: null, heat: 0 });
     const box = root();
     box.innerHTML = shell();
     box.hidden = false;
