@@ -717,7 +717,7 @@ impl AgentManager {
         stop_leftover_processes(&data_dir);
 
         let usage = std::fs::read_to_string(data_dir_usage(&data_dir)).ok().and_then(|json| serde_json::from_str(&json).ok());
-        let ledger = std::fs::read_to_string(data_dir.join(SPENDING_FILE)).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        let ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
         let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let launch_slot = Arc::new(OnceLock::new());
         let slot = launch_slot.clone();

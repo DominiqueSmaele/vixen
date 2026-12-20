@@ -106,9 +106,22 @@ fn default_smtp_port() -> u16 {
     DEFAULT_SMTP_PORT
 }
 
+/// What's saved at `path`, if it's there and reads. One that doesn't read is moved aside as
+/// `<name>.unreadable-<time>`, so saving afresh doesn't destroy what someone may yet recover.
+pub(crate) fn read_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let json = std::fs::read_to_string(path).ok()?;
+    if let Ok(saved) = serde_json::from_str(&json) {
+        return Some(saved);
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or_default();
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let _ = std::fs::rename(path, path.with_file_name(format!("{name}.unreadable-{stamp}")));
+    None
+}
+
 impl Config {
     pub fn load(path: &Path) -> Self {
-        let mut config = std::fs::read_to_string(path).ok().and_then(|json| serde_json::from_str::<Config>(&json).ok()).unwrap_or(Config {
+        let mut config = read_or_set_aside::<Config>(path).unwrap_or(Config {
             smtp_port: DEFAULT_SMTP_PORT,
             services: HashMap::new(),
             service_versions: Vec::new(),
@@ -152,7 +165,8 @@ impl Config {
             schedules.extend(self.unread_schedules.iter().cloned());
         }
         if let Ok(json) = serde_json::to_string_pretty(&saved) {
-            let _ = std::fs::write(&self.path, json);
+            // Never half written: a crash mid-write would lose every setting on the next start.
+            crate::agents::write_atomically(&self.path, &json);
         }
     }
 
@@ -390,6 +404,24 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_that_wont_read_is_moved_aside_not_overwritten() {
+        let folder = std::env::temp_dir().join(format!("vixen-config-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("config.json");
+        std::fs::write(&path, r#"{"smtp_port": 2600, "schedules": [ broken"#).unwrap();
+        let config = Config::load(&path);
+        assert_eq!(config.smtp_port, DEFAULT_SMTP_PORT, "it starts from the defaults");
+        config.save();
+        let kept: Vec<String> = std::fs::read_dir(&folder).unwrap().filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        let aside = kept.iter().find(|name| name.starts_with("config.json.unreadable-")).cloned();
+        let old = aside.map(|name| std::fs::read_to_string(folder.join(name)).unwrap());
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(old.as_deref(), Some(r#"{"smtp_port": 2600, "schedules": [ broken"#), "what it had is kept beside it: {kept:?}");
+        assert!(kept.contains(&"config.json".to_string()), "and the new one saved");
+    }
 
     #[test]
     fn debug_builds_keep_their_data_beside_the_installed_apps() {
