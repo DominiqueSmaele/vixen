@@ -62,10 +62,11 @@ pub async fn check_links(client: &reqwest::Client, links: &[String], include_one
 async fn check_link(client: &reqwest::Client, url: &str, include_one_time: bool) -> LinkCheck {
     let result = |state: LinkState, status: Option<u16>, note: &str| LinkCheck { url: url.to_string(), state, status, note: note.to_string() };
     let lower = url.to_ascii_lowercase();
-    if ["mailto:", "tel:", "sms:"].iter().any(|scheme| lower.starts_with(scheme)) {
+    let is_web = lower.starts_with("http://") || lower.starts_with("https://");
+    if !is_web && has_scheme(&lower) {
         return result(LinkState::Skipped, None, "Not a web address.");
     }
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+    if !is_web {
         return result(LinkState::Broken, None, "A relative link: mail apps have no site to open it on. Use the full address.");
     }
     if is_one_time(url) && !include_one_time {
@@ -81,6 +82,12 @@ async fn check_link(client: &reqwest::Client, url: &str, include_one_time: bool)
         Err(error) if error.is_connect() => result(LinkState::Broken, None, "Nothing answers there. Is the app running?"),
         Err(error) => result(LinkState::Broken, None, &format!("It couldn't be opened: {error}.")),
     }
+}
+
+/// Whether `url` starts with a scheme, like `mailto:` or `javascript:`, rather than being relative.
+fn has_scheme(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
 }
 
 /// Something in a mail that some mail apps show differently, or not at all.
@@ -298,6 +305,16 @@ mod tests {
         assert!(is_one_time("https://shop.test:8000?signature=x"));
         assert!(is_one_time("https://shop.test#/verify/abc"));
         assert!(!is_one_time("https://shop.test?page=2"));
+    }
+
+    #[tokio::test]
+    async fn links_that_arent_web_addresses_are_skipped_not_called_relative() {
+        use LinkState::{Broken, Skipped};
+        let links: Vec<String> =
+            ["javascript:void(0)", "cid:logo", "data:text/html,hi", "ftp://files.shop.test/a", "tel:+3212", "orders/12", "/orders/12:edit"].map(String::from).to_vec();
+        let checks = check_links(&reqwest::Client::new(), &links, false).await;
+        let states: Vec<LinkState> = checks.into_iter().map(|check| check.state).collect();
+        assert_eq!(states, [Skipped, Skipped, Skipped, Skipped, Skipped, Broken, Broken]);
     }
 
     #[tokio::test]
