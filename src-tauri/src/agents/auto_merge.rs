@@ -159,8 +159,8 @@ impl AgentManager {
         if !wish.on || agent.status != AgentStatus::Idle || agent.archived.is_some() || agent.looking || agent.base_commit.is_empty() || agent.check.failures > 0 {
             return;
         }
-        // A lead's workers' work isn't in its branch yet.
-        if self.waits_for_workers(&agent) {
+        // Its stack changes its branch first, which said what got in the way if it couldn't.
+        if !agent.restack.is_empty() || self.waits_for_workers(&agent) {
             return;
         }
         let Ok(project) = self.project(&agent.project_id) else { return };
@@ -303,8 +303,9 @@ impl AgentManager {
         if !wish.on || agent.status != AgentStatus::Idle || wish.pushed.is_none() || view["state"] != "OPEN" {
             return false;
         }
-        // A lead's workers' work isn't in its branch yet.
-        if self.waits_for_workers(&agent) {
+        // Until its branch changed as its stack asks, the pull request may still hold a
+        // discarded or squashed task's commits.
+        if !agent.restack.is_empty() || self.is_settling(id) || self.waits_for_workers(&agent) {
             return false;
         }
         let verdict = checks(view, wish.quiet_head.as_deref());

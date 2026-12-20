@@ -2260,6 +2260,38 @@ async fn a_leads_green_pull_request_isnt_merged_on_its_own_while_a_worker_is_ope
 }
 
 #[tokio::test]
+async fn a_stacked_pull_request_isnt_merged_while_the_discarded_task_below_is_still_on_its_branch() {
+    let fixture = Fixture::new("merge-stack-conflict");
+    let remote = with_remote(&fixture);
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    std::fs::write(root.join("pr.json"), json!({"state": "OPEN", "headRefOid": "abc", "reviews": [], "comments": [], "statusCheckRollup": []}).to_string()).unwrap();
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let view = fixture.wait_for(&above, AgentStatus::Idle).await.agent;
+    // Its own work changes the file the task below made: taking that task's commits off conflicts.
+    std::fs::write(view.worktree.join("made.txt"), "changed\n").unwrap();
+    fixture.manager.set_merge_when_ready(&above, true, false).unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+
+    fixture.manager.discard(&below).await.unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.told)).await;
+    assert!(fixture.manager.agent(&above).unwrap().restack.drop.is_some(), "the discarded commits are still on its branch");
+    let head = git::run(&remote, &["rev-parse", &view.branch]).unwrap().trim().to_string();
+    std::fs::write(
+        root.join("pr.json"),
+        json!({"state": "OPEN", "headRefOid": head, "reviews": [], "comments": [], "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]}).to_string(),
+    )
+    .unwrap();
+
+    fixture.manager.check_pull_requests().await;
+    assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"), "the discarded task's work doesn't go in with it");
+    assert!(fixture.manager.agent(&above).unwrap().merge_when_ready.on, "it waits for its branch to change");
+}
+
+#[tokio::test]
 async fn merging_a_pull_request_when_ready_needs_pull_requests_watched() {
     let fixture = Fixture::new("merge-unwatched");
     let remote = fixture.test.root.join("remote.git");
