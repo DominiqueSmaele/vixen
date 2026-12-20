@@ -4,6 +4,7 @@
 //! is a tree-sitter grammar and two queries on it, one for definitions and one for imports.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 
@@ -281,17 +282,21 @@ fn definitions(lang: Lang, root: Node, source: &str) -> Vec<Symbol> {
     }
     // Outer definitions first, so each one's container comes before it.
     found.sort_by_key(|item| (item.node.start_byte(), std::cmp::Reverse(item.node.end_byte()), item.pattern));
-    found.dedup_by(|later, earlier| later.node.id() == earlier.node.id());
+    // One node may define several names, as PHP's `const A = 1, B = 2;` does: each is kept.
+    let mut seen = HashSet::new();
+    found.retain(|item| seen.insert((item.node.id(), item.name.clone())));
 
     let mut symbols: Vec<Symbol> = Vec::new();
-    // The definitions the current one may be inside, outermost first, as indexes into `symbols`.
-    let mut open: Vec<(usize, usize)> = Vec::new();
+    // The definitions the current one may be inside, outermost first: indexes into `symbols`,
+    // with their nodes' ids and ends.
+    let mut open: Vec<(usize, usize, usize)> = Vec::new();
     for item in found {
         let (start, end) = (item.node.start_byte(), item.node.end_byte());
-        while open.last().is_some_and(|&(_, open_end)| start >= open_end) {
+        // Names the same node defines are side by side, not one inside the other.
+        while open.last().is_some_and(|&(_, open_node, open_end)| start >= open_end || open_node == item.node.id()) {
             open.pop();
         }
-        let parent = open.last().map(|&(index, _)| index);
+        let parent = open.last().map(|&(index, ..)| index);
         // What's defined inside a function is its own business, not part of the file's outline.
         if parent.is_some_and(|index| symbols[index].kind.is_function()) {
             continue;
@@ -300,7 +305,7 @@ fn definitions(lang: Lang, root: Node, source: &str) -> Vec<Symbol> {
             (Kind::Function, Some(index)) if symbols[index].kind.holds_members() => Kind::Method,
             (kind, _) => kind,
         };
-        open.push((symbols.len(), end));
+        open.push((symbols.len(), item.node.id(), end));
         symbols.push(Symbol {
             name: item.name,
             kind,
@@ -642,7 +647,7 @@ const GO_DEFINITIONS: &str = r"
 (type_spec name: (type_identifier) @name type: (interface_type)) @interface
 (type_spec name: (type_identifier) @name) @type
 (type_alias name: (type_identifier) @name) @type
-(source_file (const_declaration (const_spec name: (identifier) @name) @constant))
+(source_file (const_declaration (const_spec (identifier) @name) @constant))
 ";
 
 const GO_IMPORTS: &str = r"

@@ -163,6 +163,27 @@ fn a_summary_runs_over_wrapped_lines_up_to_its_first_full_stop() {
 }
 
 #[test]
+fn each_constant_of_a_declaration_that_defines_several_is_listed() {
+    let names = |file: &languages::FileSymbols| file.symbols.iter().map(|symbol| (symbol.name.clone(), symbol.kind, symbol.parent)).collect::<Vec<_>>();
+    let php = languages::read(Lang::Php, "<?php\n\nconst A = 1, B = 2;\n\nclass Order\n{\n    /** Statuses. */\n    public const OPEN = 'open', PAID = 'paid';\n}\n");
+    assert_eq!(
+        names(&php),
+        [
+            ("A".into(), Kind::Constant, None),
+            ("B".into(), Kind::Constant, None),
+            ("Order".into(), Kind::Class, None),
+            ("OPEN".into(), Kind::Constant, Some(2)),
+            ("PAID".into(), Kind::Constant, Some(2)),
+        ],
+        "side by side, neither inside the other"
+    );
+    assert_eq!(php.symbols[4].doc.as_deref(), Some("Statuses."), "the declaration's doc is each one's");
+    let go = languages::read(Lang::Go, "package shop\n\nconst A, B = 1, 2\n\nconst (\n\tC = 3\n\tD, E = 4, 5\n\tF int = C\n)\n");
+    assert_eq!(go.symbols.iter().map(|symbol| symbol.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C", "D", "E", "F"], "not the C its value names");
+    assert!(go.symbols.iter().all(|symbol| symbol.parent.is_none()));
+}
+
+#[test]
 fn a_python_docstring_after_a_licence_comment_is_what_the_file_is_for() {
     let python = languages::read(Lang::Python, "# Copyright 2026 Vulpo. Licensed under the MIT license.\n\n\"\"\"Import the shop's orders.\"\"\"\nimport os\n");
     assert_eq!(python.about.as_deref(), Some("Import the shop's orders."));
