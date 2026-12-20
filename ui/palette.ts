@@ -2,7 +2,7 @@
 // picking one Claude Code worked in or typing its path.
 
 import { call, escapeHtml, invoke, need, setView } from './app.ts';
-import { addProjectAt, agentState, selectAgent, showEntry, showNewTask } from './agents.ts';
+import { addProjectAt, agentState, createProjectAt, newProject, selectAgent, showEntry, showNewTask } from './agents.ts';
 import { projectTitle } from './agents-logic.ts';
 import { type Item, Palette, type Target } from './palette-logic.ts';
 import type { ConversationHit } from './rust/ConversationHit.ts';
@@ -197,6 +197,7 @@ async function choose(target: Target): Promise<void> {
             }
             leave();
             if (target.action === 'new-task') showNewTask();
+            else if (target.action === 'new-project') await newProject();
             else if (target.action === 'setup') void openSetup();
             else if (target.action === 'shortcuts') showShortcuts();
             else if (target.action === 'usage-history') void openUsageHistory();
@@ -232,6 +233,10 @@ async function choose(target: Target): Promise<void> {
             leave();
             await addProjectAt(target.path);
             return;
+        case 'create':
+            closePalette();
+            await createProjectAt(target.path);
+            return;
         case 'choose-folder': {
             leave();
             const path = await call<string | null>('choose_project_folder');
@@ -253,6 +258,8 @@ function bindPaletteEvents(): void {
             renderList();
         } else if (event.key === 'Enter') {
             event.preventDefault();
+            // Kept from the document: a dialog the choice opens would take this Enter as its answer.
+            event.stopPropagation();
             const item = paletteState.items[paletteState.index];
             if (item) void choose(item.target).catch(() => {});
         } else if (event.key === 'Tab' && paletteState.mode === 'add' && Palette.isPath(paletteState.query)) {

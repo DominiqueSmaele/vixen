@@ -277,11 +277,16 @@ function projectOf(agent: Pick<AgentView, 'project_id'> | null): Project | null 
 }
 
 function newTaskProject(): Project | null {
-    return agentState.projects.find((project) => project.id === agentState.newTaskProjectId) ?? agentState.projects[0] ?? null;
+    return Agents.newTaskProject(agentState.projects, agentState.newTaskProjectId);
 }
 
 function isBusy(agent: AgentView): boolean {
     return ['preparing', 'working', 'needs_you'].includes(agent.status);
+}
+
+/** A project's badge; No project's is a speech bubble. */
+function projectBadgeHtml(project: Project): string {
+    return Agents.isScratch(project) ? `<span class="project-badge project-badge-scratch">${agentIcons.chat}</span>` : badgeHtml(project.name);
 }
 
 function badgeHtml(name: string): string {
@@ -313,7 +318,7 @@ function taskCard(agent: AgentView): string {
     return `
         <button class="task-card ${agent.id === agentState.selectedAgentId ? 'selected' : ''} ${agentState.removing.has(agent.id) ? 'removing' : ''}" data-agent="${escapeHtml(agent.id)}">
             <span class="task-line">
-                ${badgeHtml(project?.name ?? '?')}
+                ${project ? projectBadgeHtml(project) : badgeHtml('?')}
                 <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
                 ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
                 ${overlapHint(agent)}
@@ -356,8 +361,8 @@ function renderTaskList(): void {
     const list = need('#task-list');
     const groups = need('#task-groups');
     groups.innerHTML = '';
-    if (agentState.projects.length === 0) {
-        list.innerHTML = `<div class="task-empty">Add a project to start your first agent.<button class="button" data-action="add-project">${agentIcons.folderPlus} Add project</button></div>`;
+    if (Agents.ownProjects(agentState.projects).length === 0 && agentState.agents.length === 0 && agentState.archived.length === 0) {
+        list.innerHTML = `<div class="task-empty">Ask anything, or add a project to work on its code.<button class="button" data-action="add-project">${agentIcons.folderPlus} Add project</button><button class="button" data-action="new-project">${agentIcons.plus} New project</button></div>`;
         return;
     }
     const visible = Agents.filterAgents(agentState.agents, agentState.projects, agentState.search);
@@ -418,7 +423,7 @@ function archivedCard(task: ArchivedTask): string {
     return `
         <button class="task-card archived-card ${task.id === agentState.selectedAgentId ? 'selected' : ''} ${agentState.removing.has(task.id) ? 'removing' : ''}" data-archived="${escapeHtml(task.id)}">
             <span class="task-line">
-                ${badgeHtml(project?.name ?? '?')}
+                ${project ? projectBadgeHtml(project) : badgeHtml('?')}
                 <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
                 ${status}
             </span>
@@ -441,6 +446,7 @@ function renderAgentMain(): void {
                 <div class="empty-title">Run coding agents side by side</div>
                 <div>Add a git project to start.</div>
                 <button class="button button-primary empty-action" data-action="add-project">${agentIcons.folderPlus} Add a project</button>
+                <button class="button empty-action" data-action="new-project">${agentIcons.plus} New project</button>
             </div>`;
         return;
     }
@@ -458,7 +464,7 @@ function renderAgentMain(): void {
     main.innerHTML = `
         <header class="topbar" data-tauri-drag-region>
             <div class="crumbs" data-tauri-drag-region>
-                ${badgeHtml(project?.name ?? '?')}
+                ${project ? projectBadgeHtml(project) : badgeHtml('?')}
                 <span class="crumb-muted">${escapeHtml(project?.name ?? '')}</span>
                 <span class="crumb-separator">/</span>
                 ${parentCrumbHtml(agent)}
@@ -502,7 +508,7 @@ function renderArchivedMain(main: HTMLElement, task: ArchivedTask): void {
     main.innerHTML = `
         <header class="topbar" data-tauri-drag-region>
             <div class="crumbs" data-tauri-drag-region>
-                ${badgeHtml(project?.name ?? '?')}
+                ${project ? projectBadgeHtml(project) : badgeHtml('?')}
                 <span class="crumb-muted">${escapeHtml(project?.name ?? '')}</span>
                 <span class="crumb-separator">/</span>
                 <span class="crumb-title" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>
@@ -642,7 +648,7 @@ function sidePanelHtml(agent: AgentView): string {
         <div class="panel-section">
             <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="Show ${escapeHtml(agent.worktree)} in Finder">${agentIcons.folder}<span class="panel-name">${escapeHtml(project?.name ?? '')}</span></button>
             ${menuRowHtml('open-in', agentIcons.editor, 'Open in…', !ready)}
-            <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
+            ${Agents.isScratch(project) ? '' : `<button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>`}
             <button class="panel-row" data-action="run-again" title="Start again with this task's first message">${agentIcons.repeat}<span>Run again</span></button>
             ${agent.role === 'reviewer' ? '' : `<button class="panel-row" data-action="fork" ${Agents.canFork(agent) ? '' : 'disabled'} title="A new task from this one as it is now">${agentIcons.fork}<span>Fork</span></button>`}
             ${looking ? `<div class="panel-row static" title="Gets its own worktree once it changes something">${agentIcons.branch}<span>No worktree yet</span></div>` : ''}
@@ -700,6 +706,8 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
     const run = (action: string) => () => handleAction(action, agent);
     const discard = (label: string) => ({ label, danger: true, run: run('discard') });
     const archive = { label: 'Archive…', hidden: !!agent.parent_id, run: run('archive') };
+    // No project's repository is Vixen's own, with nowhere to push to.
+    const scratch = Agents.isScratch(projectOf(agent));
     switch (menu) {
         case 'open-in':
             return openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit);
@@ -728,8 +736,13 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
             }
             return [
                 { label: 'Commit', disabled: !finish, run: run('commit') },
-                { label: 'Commit and Push', disabled: !finish, run: run('push') },
-                { label: agent.pull_request ? 'Commit and Push to Pull Request' : 'Commit, Push and Open Pull Request', disabled: !finish, run: run('pull-request') },
+                { label: 'Commit and Push', hidden: scratch, disabled: !finish, run: run('push') },
+                {
+                    label: agent.pull_request ? 'Commit and Push to Pull Request' : 'Commit, Push and Open Pull Request',
+                    hidden: scratch,
+                    disabled: !finish,
+                    run: run('pull-request'),
+                },
                 { label: Agents.mergeWording(agent, agentState.agents)?.menu ?? '', hidden: !Agents.mergeWording(agent, agentState.agents), disabled: !finish, run: run('merge') },
                 { label: 'Review Changes', disabled: !finish, run: run('review') },
                 ContextMenu.SEPARATOR,
@@ -1130,7 +1143,9 @@ function permissionOf(agent: AgentView | null): string {
 /** The permission mode, on the bar only while it isn't the one set in Settings. It's chosen in the model menu. */
 /** "What should we build in shop?", naming the project the new task is for. */
 function newTaskHeadingHtml(project: Project | null): string {
-    return project ? `What should we build in <span class="new-task-project">${escapeHtml(Agents.projectTitle(project.name))}</span>?` : 'What should we work on?';
+    return project && !Agents.isScratch(project)
+        ? `What should we build in <span class="new-task-project">${escapeHtml(Agents.projectTitle(project.name))}</span>?`
+        : 'What should we work on?';
 }
 
 /**
@@ -1243,25 +1258,29 @@ const pickerChevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>'
 /** The new agent's project and the branch it starts from, in one menu that finds either as you type. */
 function projectPickerHtml(project: Project | null): string {
     const open = agentState.openMenu === 'project';
+    const scratch = Agents.isScratch(project);
     const { value } = baseBranches(project);
     // A long project name is cut short, so the branch the agent starts from stays in view.
     const label = project
-        ? `<span class="project-label-name">${escapeHtml(project.name)}</span>${value ? `<span class="project-label-branch"> · ${escapeHtml(value)}</span>` : ''}`
+        ? `<span class="project-label-name">${escapeHtml(project.name)}</span>${value && !scratch ? `<span class="project-label-branch"> · ${escapeHtml(value)}</span>` : ''}`
         : 'Choose a project';
-    const title = project
-        ? `${[project.name, value].filter(Boolean).join(' · ')}: the project, and the branch the agent starts from`
-        : 'The project, and the branch the agent starts from';
+    const title = scratch
+        ? 'A chat about no project in particular. Choose a project to work on its code.'
+        : project
+          ? `${[project.name, value].filter(Boolean).join(' · ')}: the project, and the branch the agent starts from`
+          : 'The project, and the branch the agent starts from';
     return `
         <div class="dropdown model-picker project-picker ${open ? 'open' : ''}">
             <button type="button" class="dropdown-button" data-agent-project-menu="1" aria-haspopup="listbox" aria-expanded="${open}" title="${escapeHtml(title)}">
-                ${project ? badgeHtml(project.name) : ''}<span class="dropdown-button-label">${label}</span>${pickerChevron}
+                ${project ? projectBadgeHtml(project) : ''}<span class="dropdown-button-label">${label}</span>${pickerChevron}
             </button>
             ${
                 open
                     ? `<div class="dropdown-menu dropdown-menu-left project-menu" role="listbox">
                            <input class="project-search" id="project-search" type="text" placeholder="Find a project or branch" value="${escapeHtml(agentState.projectQuery)}" autocomplete="off" spellcheck="false">
                            <div class="project-menu-list" id="project-menu-list">${projectMenuListHtml(project)}</div>
-                           <button type="button" class="dropdown-option add-project-option" data-action="add-project">${agentIcons.plus}<span class="dropdown-option-label">Add project…</span></button>
+                           <button type="button" class="dropdown-option add-project-option" data-action="add-project">${agentIcons.folderPlus}<span class="dropdown-option-label">Add project…</span></button>
+                           <button type="button" class="dropdown-option add-project-option" data-action="new-project">${agentIcons.plus}<span class="dropdown-option-label">New project…</span></button>
                        </div>`
                     : ''
             }
@@ -1274,11 +1293,13 @@ function projectMenuListHtml(project: Project | null): string {
     const projects = Agents.projectMenu(agentState.projects, agentState.agents, query)
         .map((candidate) => {
             const selected = candidate.id === project?.id;
-            const hasAgents = agentState.agents.some((agent) => agent.project_id === candidate.id);
+            const scratch = Agents.isScratch(candidate);
+            const removable = !scratch && !agentState.agents.some((agent) => agent.project_id === candidate.id);
+            const title = scratch ? 'Ask anything, without a project' : candidate.path;
             return `
-                <div class="dropdown-option project-option ${selected ? 'selected' : ''}" role="option" aria-selected="${selected}" data-choose-project="${escapeHtml(candidate.id)}" title="${escapeHtml(candidate.path)}">
-                    ${badgeHtml(candidate.name)}<span class="dropdown-option-label">${escapeHtml(candidate.name)}</span>
-                    ${hasAgents ? '' : `<button type="button" class="chip-remove" data-remove-project="${escapeHtml(candidate.id)}" title="Remove ${escapeHtml(candidate.name)} from Vixen">${agentIcons.cross}</button>`}
+                <div class="dropdown-option project-option ${selected ? 'selected' : ''}" role="option" aria-selected="${selected}" data-choose-project="${escapeHtml(candidate.id)}" title="${escapeHtml(title)}">
+                    ${projectBadgeHtml(candidate)}<span class="dropdown-option-label">${escapeHtml(candidate.name)}</span>
+                    ${!removable ? '' : `<button type="button" class="chip-remove" data-remove-project="${escapeHtml(candidate.id)}" title="Remove ${escapeHtml(candidate.name)} from Vixen">${agentIcons.cross}</button>`}
                     ${selected ? agentIcons.check : ''}
                 </div>`;
         })
@@ -1301,10 +1322,12 @@ function projectMenuListHtml(project: Project | null): string {
         const rows = branchRows(remote.filter((branch) => branch.startsWith(`${name}/`)));
         return rows && `<div class="dropdown-group">${escapeHtml(name)}</div>${rows}`;
     });
+    // No project has no branches to pick from.
+    const branched = project && !Agents.isScratch(project);
     const sections = [
         projects && `<div class="dropdown-group">Projects</div>${projects}`,
-        localRows && project && `<div class="dropdown-group">Local</div>${localRows}`,
-        ...(project ? remoteGroups : []),
+        localRows && branched && `<div class="dropdown-group">Local</div>${localRows}`,
+        ...(branched ? remoteGroups : []),
     ];
     return sections.filter(Boolean).join('') || `<p class="dropdown-empty">No project or branch matches “${escapeHtml(query)}”.</p>`;
 }
@@ -1507,7 +1530,7 @@ function renderNewTask(main: HTMLElement): void {
             </div>
         </div>`;
     autosize($<HTMLTextAreaElement>('#new-agent-input'));
-    void loadBranches(project?.id);
+    if (!Agents.isScratch(project)) void loadBranches(project?.id);
 }
 
 // ---- Transcript ---------------------------------------------------------------------
@@ -2215,12 +2238,43 @@ function takeProject(project: Project): void {
     renderAgentMain();
 }
 
-/** Add the project at `path` and start a new task in it. */
+/**
+ * Add the project at `path` and start a new task in it. A folder that isn't a git repository
+ * yet can be made one, as agents need git.
+ */
 async function addProjectAt(path: string): Promise<void> {
-    const project = await call<Project>('add_project', { path });
+    if (!(await invoke<boolean>('is_git_repository', { path }))) {
+        const name = path.split('/').filter(Boolean).at(-1) ?? path;
+        const result = await showDialog({
+            title: `Make “${name}” a git repository?`,
+            body: '<p class="dialog-text">Agents need git. Vixen runs <code>git init</code> there and commits the files as they are.</p>',
+            actions: [
+                { label: 'Cancel', value: null },
+                { label: 'Make It a Repository', value: 'create', className: 'button-primary' },
+            ],
+        });
+        if (!result) return;
+        await createProjectAt(path);
+        return;
+    }
+    takeAddedProject(await call<Project>('add_project', { path }), 'Added');
+}
+
+/** Make a project at `path`: a new folder, or one without git yet. */
+async function createProjectAt(path: string): Promise<void> {
+    takeAddedProject(await call<Project>('create_project', { path }), 'Created');
+}
+
+/** Name a new project and pick its folder in a macOS dialog, then start a task in it. */
+async function newProject(): Promise<void> {
+    const path = await call<string | null>('choose_new_project_folder');
+    if (path) await createProjectAt(path);
+}
+
+function takeAddedProject(project: Project, verb: 'Added' | 'Created'): void {
     agentState.projects = Agents.upsertById(agentState.projects, project);
     showNewTask(project.id);
-    toast(`Added ${project.name}`);
+    toast(`${verb} ${project.name}`);
 }
 
 async function removeProject(id: string | undefined): Promise<void> {
@@ -2242,7 +2296,11 @@ async function removeProject(id: string | undefined): Promise<void> {
 }
 
 async function startAgent(projectId: string | undefined, prompt: string): Promise<void> {
-    if (!projectId || !prompt.trim()) return;
+    if (!prompt.trim()) return;
+    if (!projectId) {
+        toast('Choose a project below the box first, or No project to just ask.', 'error');
+        return;
+    }
     const images = uploads(`new:${projectId}`);
     const choice = agentState.modelChoice ? Settings.parseChoice(agentState.modelChoice) : null;
     const effort = agentState.effortChoice;
@@ -2645,6 +2703,11 @@ function handleAction(action: string, agent: AgentView | null): void {
     switch (action) {
         case 'add-project':
             openPalette('add');
+            break;
+        case 'new-project':
+            agentState.openMenu = null;
+            renderPickers();
+            newProject().catch(() => {});
             break;
         case 'new-task':
             showNewTask();
@@ -3281,6 +3344,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
     if (!agent) return [];
     const busy = agent.status === 'working' || agent.status === 'needs_you';
     const finish = Agents.canFinish(agent);
+    const scratch = Agents.isScratch(projectOf(agent));
     return [
         { label: 'Open', hidden: agent.id === agentState.selectedAgentId, run: () => selectAgent(agent.id) },
         ContextMenu.SEPARATOR,
@@ -3299,7 +3363,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
         { label: 'Commit', hidden: agent.role === 'reviewer', disabled: !finish, run: () => withAgent(agent.id, () => commitAgent(false).catch(() => {})) },
         {
             label: 'Commit & Push',
-            hidden: agent.role === 'reviewer' || agent.role === 'worker',
+            hidden: agent.role === 'reviewer' || agent.role === 'worker' || scratch,
             disabled: !finish,
             run: () => withAgent(agent.id, () => commitAgent(true).catch(() => {})),
         },
@@ -3311,7 +3375,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
         },
         {
             label: agent.pull_request ? 'Commit & Push to Pull Request…' : 'Commit, Push & Open Pull Request…',
-            hidden: agent.role === 'reviewer' || agent.role === 'worker',
+            hidden: agent.role === 'reviewer' || agent.role === 'worker' || scratch,
             disabled: !finish,
             run: () => withAgent(agent.id, openPullRequest),
         },
@@ -3338,6 +3402,7 @@ ContextMenu.register('[data-choose-project]', (chip) => {
     const project = agentState.projects.find((candidate) => candidate.id === chip.dataset.chooseProject);
     if (!project) return [];
     const hasAgents = agentState.agents.some((agent) => agent.project_id === project.id);
+    if (Agents.isScratch(project)) return [{ label: 'New Chat Without a Project', hidden: newTaskProject()?.id === project.id, run: () => showNewTask(project.id) }];
     return [
         { label: `New Agent in ${project.name}`, hidden: newTaskProject()?.id === project.id, run: () => showNewTask(project.id) },
         ContextMenu.SEPARATOR,
@@ -3417,4 +3482,4 @@ ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
         : [];
 });
 
-export { addProjectAt, agentState, initAgents, selectAgent, showEntry, showNewTask, takeProject };
+export { addProjectAt, createProjectAt, newProject, agentState, initAgents, selectAgent, showEntry, showNewTask, takeProject };

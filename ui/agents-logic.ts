@@ -758,9 +758,25 @@ function projectMenu(projects: Project[], agents: Pick<AgentView, 'project_id' |
     for (const agent of agents) {
         if ((latest.get(agent.project_id) ?? '') < agent.updated_at) latest.set(agent.project_id, agent.updated_at);
     }
+    // No project is matched by its name only: its folder is Vixen's own.
     return projects
-        .filter((project) => matchesWords(`${project.name} ${project.path}`, query))
-        .sort((a, b) => (latest.get(b.id) ?? '').localeCompare(latest.get(a.id) ?? '') || a.name.localeCompare(b.name));
+        .filter((project) => matchesWords(project.scratch ? project.name : `${project.name} ${project.path}`, query))
+        .sort((a, b) => Number(!!b.scratch) - Number(!!a.scratch) || (latest.get(b.id) ?? '').localeCompare(latest.get(a.id) ?? '') || a.name.localeCompare(b.name));
+}
+
+/** Whether this is No project, the scratch project chats about no project in particular run in. */
+function isScratch(project: Pick<Project, 'scratch'> | null | undefined): boolean {
+    return !!project?.scratch;
+}
+
+/** The user's own projects, without No project. */
+function ownProjects(projects: Project[]): Project[] {
+    return projects.filter((project) => !project.scratch);
+}
+
+/** The project a new task is for: the one chosen, else the first of the user's, else No project. */
+function newTaskProject(projects: Project[], chosen: string | null): Project | null {
+    return projects.find((project) => project.id === chosen) ?? ownProjects(projects)[0] ?? projects.find(isScratch) ?? null;
 }
 
 /** Whether `text` contains every word of `query`, ignoring case. An empty query matches. */
@@ -964,6 +980,9 @@ export {
     filterAgents,
     projectBadge,
     projectMenu,
+    isScratch,
+    ownProjects,
+    newTaskProject,
     menuPlacement,
     matchesWords,
 };

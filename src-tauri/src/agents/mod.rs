@@ -19,6 +19,7 @@ mod fork;
 mod gemini;
 pub mod git;
 mod plan;
+mod projects;
 pub mod pull_request;
 mod queue;
 mod review;
@@ -44,6 +45,7 @@ pub use attachments::Upload;
 pub use checkpoint::Checkpoint;
 use environment::{AgentEnv, Database};
 pub use fork::{ForkedFrom, SessionFork};
+pub use projects::SCRATCH_ID;
 pub use search::ConversationHit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -158,6 +160,10 @@ pub struct Project {
     /// How its worktrees are set up and its app is run.
     #[serde(default)]
     pub settings: ProjectSettings,
+    /// The scratch project behind chats started with No project, in Vixen's data folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub scratch: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, ts_rs::TS)]
@@ -942,6 +948,7 @@ impl AgentManager {
             base_branch: git::current_branch(&path)?,
             path,
             settings: ProjectSettings::default(),
+            scratch: false,
         };
         projects.push(project.clone());
         self.save_projects(&projects);
@@ -949,6 +956,9 @@ impl AgentManager {
     }
 
     pub fn remove_project(&self, id: &str) -> Result<(), String> {
+        if id == SCRATCH_ID {
+            return Err("No project stays in Vixen, for chats about no project in particular.".into());
+        }
         if self.agents.lock().unwrap().values().any(|saved| saved.agent.project_id == id) {
             return Err("Merge or discard this project's agents first, and delete its archived tasks.".into());
         }
@@ -991,7 +1001,11 @@ impl AgentManager {
         Ok(Branches { default: Some(default_base(&branches, current.as_deref(), &project)), current, branches, remote })
     }
 
+    /// A project by its id. The scratch project's repository is made the first time it's needed.
     fn project(&self, id: &str) -> Result<Project, String> {
+        if id == SCRATCH_ID {
+            return self.scratch_project();
+        }
         self.projects.lock().unwrap().iter().find(|project| project.id == id).cloned().ok_or_else(|| "That project no longer exists.".to_string())
     }
 
@@ -1910,6 +1924,7 @@ impl AgentManager {
         let projects = self.projects();
         let mut targets: Vec<crate::webhooks::Target> = projects
             .iter()
+            .filter(|project| !project.scratch)
             .map(|project| {
                 let env_file = project.path.join(".env");
                 let app_url = std::fs::read_to_string(&env_file)
@@ -2336,8 +2351,11 @@ impl AgentManager {
         if looking {
             std::fs::create_dir_all(&worktree).map_err(|e| format!("Couldn't make the folder for the agent's worktree, {}: {e}", worktree.display()))?;
         }
-        let mut instructions =
-            if looking { looking_prompt(&project.path, &worktree, &base, &options.instructions) } else { system_prompt(&worktree, &branch, &base, &options.instructions) };
+        let mut instructions = match (project.scratch, looking) {
+            (true, _) => projects::scratch_prompt(&worktree, looking, &options.instructions),
+            (false, true) => looking_prompt(&project.path, &worktree, &base, &options.instructions),
+            (false, false) => system_prompt(&worktree, &branch, &base, &options.instructions),
+        };
         instructions.push_str(&environment_prompt(&env));
         if role != Role::Reviewer {
             instructions.push_str(CAREFUL_PROMPT);

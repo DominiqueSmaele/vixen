@@ -594,18 +594,25 @@ impl agents::Host for TauriHost {
 
 #[tauri::command]
 fn list_projects(manager: State<Arc<AgentManager>>) -> Vec<Project> {
-    manager.projects()
+    manager.projects_with_scratch()
 }
 
 /// macOS folder picker; `None` when the user cancels.
 #[tauri::command]
 async fn choose_project_folder() -> Result<Option<String>, String> {
-    let output = tokio::task::spawn_blocking(|| {
-        std::process::Command::new("osascript").args(["-e", "POSIX path of (choose folder with prompt \"Choose a project (a git repository)\")"]).output()
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    ask_for_path("POSIX path of (choose folder with prompt \"Choose a project (a git repository)\")").await
+}
+
+/// The macOS dialog that names a new project and picks where it goes; `None` when the user cancels.
+#[tauri::command]
+async fn choose_new_project_folder() -> Result<Option<String>, String> {
+    ask_for_path("POSIX path of (choose file name with prompt \"Name the new project and choose where it goes\" default name \"new-project\")").await
+}
+
+/// Show a macOS dialog that answers with a path; `None` when the user cancels.
+async fn ask_for_path(script: &'static str) -> Result<Option<String>, String> {
+    let output =
+        tokio::task::spawn_blocking(move || std::process::Command::new("osascript").args(["-e", script]).output()).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
 
     let path = String::from_utf8_lossy(&output.stdout).trim().trim_end_matches('/').to_string();
     Ok((output.status.success() && !path.is_empty()).then_some(path))
@@ -614,6 +621,19 @@ async fn choose_project_folder() -> Result<Option<String>, String> {
 #[tauri::command]
 fn add_project(manager: State<Arc<AgentManager>>, path: String) -> Result<Project, String> {
     manager.add_project(std::path::Path::new(&path))
+}
+
+/// Make a project of `path` (`~` is home): a new folder, or one that isn't a git repository yet.
+#[tauri::command]
+fn create_project(app: AppHandle, manager: State<Arc<AgentManager>>, path: String) -> Result<Project, String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    manager.create_project(&setup::expand_home(Path::new(&path), &home))
+}
+
+/// Whether `path` is in a git repository, so it can be added as a project as it is.
+#[tauri::command]
+fn is_git_repository(path: String) -> bool {
+    agents::git::is_repository(Path::new(&path))
 }
 
 #[tauri::command]
@@ -808,7 +828,7 @@ fn list_schedules(state: State<AppState>) -> Vec<schedules::ScheduleView> {
 
 #[tauri::command]
 fn save_schedule(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>, schedule: schedules::ScheduleInput) -> Result<Vec<schedules::ScheduleView>, String> {
-    schedule.check_project(manager.projects().iter().any(|project| project.id == schedule.project_id))?;
+    schedule.check_project(manager.projects_with_scratch().iter().any(|project| project.id == schedule.project_id))?;
     let mut config = state.config.lock().unwrap();
     schedules::save(&mut config.schedules, schedule)?;
     config.save();
@@ -1784,7 +1804,10 @@ fn main() {
             take_screenshot,
             list_projects,
             choose_project_folder,
+            choose_new_project_folder,
             add_project,
+            create_project,
+            is_git_repository,
             remove_project,
             list_agents,
             agent_transcript,

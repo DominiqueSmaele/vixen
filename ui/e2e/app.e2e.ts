@@ -2006,6 +2006,59 @@ test('a typed path lists its folders, goes into one that is no project, and adds
     await page.waitFor(`document.querySelector('#palette').hidden`, 'the palette to close');
 });
 
+test('without a project of their own, a new chat just asks, in No project', async () => {
+    const page = await open({ noProjects: true, scratch: true, agents: [] });
+    expect(await page.text('#new-task-heading')).toBe('What should we work on?');
+    expect(await page.text('#project-slot')).toContain('No project');
+    expect(await page.text('#task-list')).toContain('Ask anything, or add a project');
+    await page.click('#new-agent-input');
+    await page.type('What is a good name for a cat?');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the chat to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ projectId: 'scratch', prompt: 'What is a good name for a cat?' });
+    expect(await page.calls('project_branches'), 'No project has no branches to pick').toEqual([]);
+    await page.waitFor(`document.querySelector('.crumbs')?.innerText.includes('No project')`, 'the chat to open under No project');
+});
+
+test('the project menu offers No project first, and New project names a folder and starts a task in it', async () => {
+    const page = await open({ scratch: true, newProjectPath: '/Users/me/code/zoo' });
+    await page.click('[data-agent-project-menu]');
+    expect(await page.text('#project-menu-list .project-option')).toContain('No project');
+    await page.click('[data-choose-project="scratch"]');
+    await page.waitFor(`document.querySelector('#new-task-heading')?.innerText === 'What should we work on?'`, 'No project to be picked');
+    expect(await page.visible('#project-slot .project-label-branch'), 'and no branch').toBe(false);
+
+    await page.click('[data-agent-project-menu]');
+    await page.click('[data-action="new-project"]');
+    await page.waitFor(`window.vixenFake.callsOf('create_project').length === 1`, 'the project to be created');
+    expect((await page.calls('create_project'))[0]).toEqual({ path: '/Users/me/code/zoo' });
+    await page.waitFor(`document.querySelector('#new-task-heading')?.innerText.includes('Zoo')`, 'a new task in the new project');
+});
+
+test('a folder without git is made a repository once the user agrees, and a typed new name is created', async () => {
+    const page = await open({ found: [{ path: '/Users/me/plain', name: 'plain', remote: '', last_used: new Date().toISOString() }] });
+    await page.click('[data-action="add-project"]');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('plain')`, 'the found folder');
+    await page.press('Enter');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the question');
+    expect(await page.text('#dialog-title')).toBe('Make “plain” a git repository?');
+    await page.clickText('#dialog button', 'Make It a Repository');
+    await page.waitFor(`window.vixenFake.callsOf('create_project').length === 1`, 'the repository to be made');
+    expect((await page.calls('create_project'))[0]).toEqual({ path: '/Users/me/plain' });
+    expect(await page.calls('add_project')).toEqual([]);
+
+    await page.press('k', { meta: true });
+    await page.type('add project');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.palette-crumb')`, 'Add project');
+    await page.type('~/code/zoo');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Create “zoo”')`, 'the offer to create it');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_project').length === 2`, 'the new project');
+    expect((await page.calls('create_project'))[1]).toEqual({ path: '~/code/zoo' });
+    await page.waitFor(`document.querySelector('#new-task-heading')?.innerText.includes('Zoo')`, 'a new task in it');
+});
+
 test('the model menu finds a model as you type, picks one with ⌘ and a digit, and sets effort beside it', async () => {
     const claude = provider({
         id: 'claude_code',

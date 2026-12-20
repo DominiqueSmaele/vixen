@@ -176,7 +176,8 @@ async function refresh(): Promise<void> {
     setupState.view = view;
     setupState.providers = settings.providers;
     setupState.kinds = settings.provider_kinds;
-    setupState.projects = projects;
+    // No project is Vixen's own, not one the user brought in.
+    setupState.projects = projects.filter((project) => !project.scratch);
     if (!need('#setup').hidden) renderSetup();
 }
 
