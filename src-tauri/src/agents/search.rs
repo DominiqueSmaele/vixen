@@ -68,7 +68,13 @@ impl AgentManager {
 
 /// The query's words, lowercase.
 fn words_of(query: &str) -> Vec<String> {
-    query.split_whitespace().map(str::to_lowercase).collect()
+    query.split_whitespace().map(|word| word.chars().map(fold).collect()).collect()
+}
+
+/// A character lowercased on its own, so text and query line up character for character: "İ"
+/// lowercases to two characters, which would shift where a word is found.
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
 }
 
 /// Who said it and what to search: the user's messages, the agent's replies, and what each
@@ -84,13 +90,13 @@ fn searchable(entry: &Entry) -> Option<(String, &str)> {
 
 /// A piece of `text` around the first of `words` in it, on one line, when it has all of them.
 fn snippet(text: &str, words: &[String]) -> Option<String> {
-    let lower = text.to_lowercase();
+    // One line, folded the same way as the query, so finding a word and showing it agree.
+    let flat: Vec<char> = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+    let folded: Vec<char> = flat.iter().copied().map(fold).collect();
+    let lower: String = folded.iter().collect();
     if !words.iter().all(|word| lower.contains(word.as_str())) {
         return None;
     }
-    // One line, each character lowercased on its own so the two line up character for character.
-    let flat: Vec<char> = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
-    let folded: Vec<char> = flat.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
     let at = words
         .iter()
         .filter_map(|word| {
@@ -126,6 +132,14 @@ mod unit {
         assert!(found.starts_with('…') && found.ends_with('…'), "{found}");
         assert!(found.contains("needle"));
         assert!(found.chars().count() < 100, "{found}");
+    }
+
+    #[test]
+    fn a_query_with_characters_that_change_length_when_lowercased_shows_where_it_was_found() {
+        let text = format!("{} then İstanbul shipping", "earlier words ".repeat(10));
+        let found = snippet(&text, &words("İstanbul")).unwrap();
+        assert!(found.contains("İstanbul"), "{found}");
+        assert!(found.starts_with('…'), "cut around the word, not from the start: {found}");
     }
 
     #[test]
