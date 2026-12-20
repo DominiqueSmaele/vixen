@@ -292,7 +292,7 @@ impl AgentManager {
         self.stop_dev_server(id);
         self.close_terminal(id);
         let message = message.to_string();
-        let (repo, from, into, branch) = (project.path.clone(), worker.worktree.clone(), lead.worktree.clone(), worker.branch.clone());
+        let (repo, from, into, branch, lead_branch) = (project.path.clone(), worker.worktree.clone(), lead.worktree.clone(), worker.branch.clone(), lead.branch.clone());
         let worktree = from.clone();
         let conflict = if worker.parent_id.as_deref() == Some(lead.id.as_str()) {
             "Its branch conflicts with yours, so nothing was merged. Ask it to merge your branch into its own and resolve the conflicts, then try again.".to_string()
@@ -300,6 +300,8 @@ impl AgentManager {
             format!("This task conflicts with “{}”, which it builds on, so nothing was merged. Update it from {}, or ask its agent to, then try again.", lead.title, lead.branch)
         };
         let merged = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            git::check_worktree(&from, &branch)?;
+            git::check_worktree(&into, &lead_branch)?;
             git::commit_reviewed(&from, &message, reviewed.as_deref())?;
             if let Err(error) = git::run(&into, &["merge", "--no-edit", &branch]) {
                 let _ = git::run(&into, &["merge", "--abort"]);

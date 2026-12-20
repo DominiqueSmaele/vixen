@@ -1552,6 +1552,7 @@ impl AgentManager {
                     stack::push_below(below)?;
                     pushed.0 = true;
                 }
+                git::check_worktree(&agent.worktree, &agent.branch)?;
                 git::commit_all(&agent.worktree, &message)?;
                 if git::commits_ahead(&agent.worktree, &agent.base_branch, &agent.branch)? == 0 {
                     return Err(format!("There's nothing on this branch that {} doesn't have yet.", agent.base_branch));
@@ -1729,6 +1730,7 @@ impl AgentManager {
         let merging = agent.clone();
         let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
             let agent = merging;
+            git::check_worktree(&agent.worktree, &agent.branch)?;
             git::commit_reviewed(&agent.worktree, &message, reviewed.as_deref())?;
             let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
             git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch)?;

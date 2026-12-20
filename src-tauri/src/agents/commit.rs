@@ -105,7 +105,13 @@ impl AgentManager {
         }
         let message = self.message_or_written(&agent, message, false).await;
         let (worktree, committing) = (agent.worktree.clone(), message.clone());
-        let committed = tokio::task::spawn_blocking(move || git::commit_all(&worktree, &committing)).await.map_err(|e| e.to_string())??;
+        let branch = agent.branch.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            git::check_worktree(&worktree, &branch)?;
+            git::commit_all(&worktree, &committing)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         if !committed {
             return Err("There's nothing new to commit: everything the agent changed is committed already.".into());
         }
@@ -132,6 +138,7 @@ impl AgentManager {
         let message = self.message_or_written(&agent, message, false).await;
         let (pushing, committing) = (agent.clone(), message.clone());
         let pushed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            git::check_worktree(&pushing.worktree, &pushing.branch)?;
             let committed = git::commit_all(&pushing.worktree, &committing)?;
             if git::commits_ahead(&pushing.worktree, &pushing.base_branch, &pushing.branch)? == 0 {
                 return Err(format!("There's nothing on this branch that {} doesn't have yet.", pushing.base_branch));

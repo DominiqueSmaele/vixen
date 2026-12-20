@@ -160,8 +160,14 @@ impl AgentManager {
             }
             _ => {}
         }
-        let (worktree, base) = (agent.worktree.clone(), agent.base_branch.clone());
-        let outcome = tokio::task::spawn_blocking(move || git::rebase_onto(&worktree, &base)).await.map_err(|e| e.to_string())?;
+        let (worktree, branch, base) = (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone());
+        let outcome = tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
+            // A worktree off its branch isn't a conflict to resolve: that's said as it is.
+            git::check_worktree(&worktree, &branch)?;
+            Ok(git::rebase_onto(&worktree, &branch, &base))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let new_base = match outcome {
             Ok(commit) => commit,
             Err(error) => return Err(format!("{error} Nothing was changed. Ask the agent to update and resolve the conflicts.")),

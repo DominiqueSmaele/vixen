@@ -1886,6 +1886,45 @@ async fn merging_takes_only_the_files_the_user_reviewed_and_refuses_ones_changed
 }
 
 #[tokio::test]
+async fn merging_refuses_a_worktree_off_its_branch_or_mid_rebase_and_loses_no_commit() {
+    let fixture = Fixture::new("merge-off-branch");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let (worktree, branch) = (view.agent.worktree.clone(), view.agent.branch.clone());
+
+    // The agent went on in a detached HEAD: its commit there is on no branch.
+    git::run(&worktree, &["checkout", "--quiet", "--detach"]).unwrap();
+    std::fs::write(worktree.join("detached.txt"), "only here\n").unwrap();
+    git::run(&worktree, &["add", "detached.txt"]).unwrap();
+    git::run(&worktree, &["commit", "--quiet", "-m", "On a detached HEAD"]).unwrap();
+    let detached = git::run(&worktree, &["rev-parse", "HEAD"]).unwrap();
+    let error = fixture.manager.merge(&id, "Merge it").await.unwrap_err();
+    assert!(error.contains("detached HEAD") && error.contains(&branch), "{error}");
+    assert_eq!(git::run(&worktree, &["rev-parse", "HEAD"]).unwrap(), detached, "the worktree and its commit stay");
+    assert!(git::has_branch(&fixture.test.repo, &branch), "and so does the branch");
+    assert!(!fixture.test.repo.join("made.txt").exists(), "nothing reached main");
+
+    // Back on its branch, but stopped in a rebase with a conflict.
+    git::run(&worktree, &["checkout", "--quiet", &branch]).unwrap();
+    std::fs::write(worktree.join("readme.md"), "the agent's\n").unwrap();
+    git::run(&worktree, &["commit", "--quiet", "-am", "Agent's readme"]).unwrap();
+    std::fs::write(fixture.test.repo.join("readme.md"), "main's\n").unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-am", "Main's readme"]).unwrap();
+    assert!(git::run(&worktree, &["rebase", "main"]).is_err());
+    let error = fixture.manager.merge(&id, "Merge it").await.unwrap_err();
+    assert!(error.contains("middle of a rebase"), "{error}");
+    assert!(git::run(&worktree, &["rev-parse", "--verify", "--quiet", "REBASE_HEAD"]).is_ok(), "the rebase is left for the agent to finish");
+    assert_eq!(std::fs::read_to_string(fixture.test.repo.join("readme.md")).unwrap(), "main's\n", "no conflict markers reached main");
+    assert!(!git::run(&fixture.test.repo, &["log", "--format=%s", "main"]).unwrap().contains("Merge it"));
+
+    // Once the agent is done with it, the merge goes through.
+    git::run(&worktree, &["rebase", "--abort"]).unwrap();
+    git::run(&worktree, &["reset", "--quiet", "--hard", "main"]).unwrap();
+    fixture.manager.merge(&id, "Merge it").await.unwrap();
+    assert!(fixture.test.repo.join("made.txt").exists());
+}
+
+#[tokio::test]
 async fn merging_pushes_when_there_is_a_remote() {
     let fixture = Fixture::new("merge-push");
     let remote = fixture.test.root.join("remote.git");

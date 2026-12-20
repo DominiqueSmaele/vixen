@@ -355,20 +355,44 @@ pub fn standing(worktree: &Path, base_commit: &str, base_branch: &str) -> Result
     Ok(Standing { merge_base: from, behind, base_files: files.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect() })
 }
 
+/// Refuse, changing nothing, unless the worktree is on `branch` with no rebase, merge,
+/// cherry-pick or revert under way: Vixen's own commits, rebases and merges would otherwise
+/// commit conflict markers, or leave out commits made on another branch or a detached HEAD.
+pub fn check_worktree(worktree: &Path, branch: &str) -> Result<(), String> {
+    let under_way = [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")];
+    for (marker, command) in under_way {
+        let path = run(worktree, &["rev-parse", "--path-format=absolute", "--git-path", marker])?;
+        if Path::new(path.trim()).exists() {
+            return Err(format!(
+                "Git is in the middle of a {command} in the worktree of {branch}, so Vixen changed nothing. Finish it (git {command} --continue) or undo it (git {command} --abort), or ask the agent to, then try again."
+            ));
+        }
+    }
+    let head = run(worktree, &["symbolic-ref", "--quiet", "HEAD"]).map(|head| head.trim().to_string()).unwrap_or_default();
+    if head != format!("refs/heads/{branch}") {
+        let on = head.strip_prefix("refs/heads/").map_or_else(|| "a detached HEAD".to_string(), |other| format!("the branch {other}"));
+        return Err(format!(
+            "The worktree is on {on}, not on its branch {branch}, so Vixen changed nothing. Switch it back to {branch}, keeping any commits made since, or ask the agent to, then try again."
+        ));
+    }
+    Ok(())
+}
+
 /// Put the worktree's work, committed or not, on top of `base_branch`. Uncommitted work is
 /// committed for the rebase and uncommitted again after. On a conflict nothing changes and
 /// the error names the files.
-pub fn rebase_onto(worktree: &Path, base_branch: &str) -> Result<String, String> {
-    replay(worktree, base_branch, &["rebase", base_branch])
+pub fn rebase_onto(worktree: &Path, branch: &str, base_branch: &str) -> Result<String, String> {
+    replay(worktree, branch, base_branch, &["rebase", base_branch])
 }
 
 /// Like `rebase_onto`, leaving out the commits `upstream` has: they belonged to a task that was
 /// thrown away. Only what came after them goes on top of `base_branch`.
-pub fn rebase_without(worktree: &Path, base_branch: &str, upstream: &str) -> Result<String, String> {
-    replay(worktree, base_branch, &["rebase", "--onto", base_branch, upstream])
+pub fn rebase_without(worktree: &Path, branch: &str, base_branch: &str, upstream: &str) -> Result<String, String> {
+    replay(worktree, branch, base_branch, &["rebase", "--onto", base_branch, upstream])
 }
 
-fn replay(worktree: &Path, base_branch: &str, rebase: &[&str]) -> Result<String, String> {
+fn replay(worktree: &Path, branch: &str, base_branch: &str, rebase: &[&str]) -> Result<String, String> {
+    check_worktree(worktree, branch)?;
     let parked = commit_all(worktree, "Vixen: work in progress")?;
     let unpark = || {
         if parked {
@@ -419,6 +443,7 @@ pub fn commit_reviewed(worktree: &Path, message: &str, reviewed: Option<&str>) -
 
 /// Replay the agent's branch onto `target` and fast-forward the main checkout to it.
 pub fn merge(repo: &Path, worktree: &Path, branch: &str, target: &str) -> Result<(), String> {
+    check_worktree(worktree, branch)?;
     let checked_out = current_branch(repo)?;
     if checked_out != target {
         return Err(format!("The project is on '{checked_out}', not '{target}'. Switch back to '{target}' before merging."));
@@ -732,6 +757,39 @@ pub mod tests {
 
         let error = merge(&test.repo, &worktree, "vixen/one", "main").unwrap_err();
         assert!(error.contains("'experiment'"), "{error}");
+    }
+
+    #[test]
+    fn updating_refuses_a_worktree_on_another_branch_or_mid_merge_and_changes_nothing() {
+        let test = TestRepo::new("check-worktree");
+        let worktree = test.worktree("one");
+        create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        std::fs::write(worktree.join("mine.txt"), "uncommitted\n").unwrap();
+        std::fs::write(test.repo.join("other.txt"), "main moved\n").unwrap();
+        run(&test.repo, &["add", "."]).unwrap();
+        run(&test.repo, &["commit", "--quiet", "-m", "Main moved"]).unwrap();
+        assert!(check_worktree(&worktree, "vixen/one").is_ok());
+
+        run(&worktree, &["checkout", "--quiet", "-b", "elsewhere"]).unwrap();
+        let error = rebase_onto(&worktree, "vixen/one", "main").unwrap_err();
+        assert!(error.contains("the branch elsewhere"), "{error}");
+        assert!(!worktree.join("other.txt").exists(), "nothing was rebased");
+        run(&worktree, &["checkout", "--quiet", "vixen/one"]).unwrap();
+
+        // A merge stopped on a conflict: its markers must never be committed.
+        run(&test.repo, &["checkout", "--quiet", "-b", "side"]).unwrap();
+        std::fs::write(test.repo.join("readme.md"), "side\n").unwrap();
+        run(&test.repo, &["commit", "--quiet", "-am", "Side"]).unwrap();
+        run(&test.repo, &["checkout", "--quiet", "main"]).unwrap();
+        std::fs::write(worktree.join("readme.md"), "mine\n").unwrap();
+        run(&worktree, &["commit", "--quiet", "-m", "Mine", "readme.md"]).unwrap();
+        assert!(run(&worktree, &["merge", "side"]).is_err());
+        let head = run(&worktree, &["rev-parse", "HEAD"]).unwrap();
+        let error = rebase_without(&worktree, "vixen/one", "main", "HEAD~1").unwrap_err();
+        assert!(error.contains("middle of a merge"), "{error}");
+        assert_eq!(run(&worktree, &["rev-parse", "HEAD"]).unwrap(), head, "nothing was parked or rebased");
+        assert!(run(&worktree, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok(), "the merge is left as it was");
+        assert_eq!(std::fs::read_to_string(worktree.join("mine.txt")).unwrap(), "uncommitted\n");
     }
 
     #[test]

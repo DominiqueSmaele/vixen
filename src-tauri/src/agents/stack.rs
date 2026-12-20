@@ -100,6 +100,7 @@ impl AgentManager {
 
     /// Commit the work so far of the task a new one stacks on, so the new task starts from all of it.
     pub(super) fn commit_below(&self, below: &Agent) -> Result<(), String> {
+        git::check_worktree(&below.worktree, &below.branch)?;
         let committed = git::commit_all(&below.worktree, &format!("Work so far on “{}”", below.title)).map_err(|error| format!("Couldn't commit the work to build on: {error}"))?;
         if committed {
             let _ = self.note(&below.id, "Vixen committed the work so far, so another task can build on it.".into(), false);
@@ -343,7 +344,7 @@ impl AgentManager {
             let handled = dropped.clone();
             let (commit, replaced, tip) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>, String), String> {
                 let pushed = git::remote_tip(&worktree, &branch);
-                let commit = drop_discarded(&worktree, &base, &dropped)?;
+                let commit = drop_discarded(&worktree, &branch, &base, &dropped)?;
                 // Origin's copy has commits the branch no longer has: its next push replaces them.
                 let replaced = pushed.filter(|tip| git::run(&worktree, &["merge-base", "--is-ancestor", tip, "HEAD"]).is_err());
                 let tip = git::run(&worktree, &["rev-parse", "HEAD"])?.trim().to_string();
@@ -423,14 +424,14 @@ impl AgentManager {
 
 /// Take a discarded or squashed task's commits, up to `dropped.upto`, off the worktree's branch,
 /// keeping what came after on top of its base. The commit it then starts from.
-fn drop_discarded(worktree: &Path, base: &str, dropped: &Dropped) -> Result<String, String> {
+fn drop_discarded(worktree: &Path, branch: &str, base: &str, dropped: &Dropped) -> Result<String, String> {
     let onto = dropped.onto.as_deref().unwrap_or(base);
     if git::run(worktree, &["merge-base", "--is-ancestor", &dropped.upto, "HEAD"]).is_err() {
         // Gone already, such as by the agent's own rebase: its changes count from where it
         // meets its base now.
         return git::run(worktree, &["merge-base", "HEAD", onto]).map(|commit| commit.trim().to_string());
     }
-    git::rebase_without(worktree, onto, &dropped.upto).map_err(|error| {
+    git::rebase_without(worktree, branch, onto, &dropped.upto).map_err(|error| {
         let short: String = dropped.upto.chars().take(10).collect();
         format!(
             "Vixen couldn't take the commits of “{}” off this branch. {error} Ask the agent to run `git rebase --onto {onto} {short}` and resolve the conflicts.",
@@ -446,6 +447,7 @@ fn take_merged(worktree: &Path, branch: &str, own: &str, merged: &str) -> Result
     if git::run(worktree, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{remote}")]).is_err() {
         return Ok(());
     }
+    git::check_worktree(worktree, branch)?;
     git::commit_all(worktree, &format!("Work so far on “{own}”"))?;
     if let Err(error) = git::run(worktree, &["merge", "--no-edit", &remote]) {
         let _ = git::run(worktree, &["merge", "--abort"]);
@@ -458,6 +460,7 @@ fn take_merged(worktree: &Path, branch: &str, own: &str, merged: &str) -> Result
 
 /// Before a stacked task's pull request opens: the branch of the task below on GitHub too, as its base.
 pub(super) fn push_below(below: &Agent) -> Result<(), String> {
+    git::check_worktree(&below.worktree, &below.branch)?;
     git::commit_all(&below.worktree, &format!("Work so far on “{}”", below.title))?;
     git::push_branch_over(&below.worktree, &below.branch, below.restack.replaces.as_deref())
         .map_err(|error| format!("Couldn't push “{}”, which this task builds on: {error}", below.title))
