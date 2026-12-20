@@ -1060,6 +1060,19 @@ test('j and k step through the mail, and shortcuts held with ⌘ leave the selec
     await page.waitFor(`document.querySelector('.mail-item.selected')?.dataset.id === 'm1'`, 'j to select the mail below');
 });
 
+test('Backspace with ⌘K open over the mail leaves the selected mail alone', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`window.vixenFake.callsOf('get_mail').length > 0`, 'the mail to open');
+    await page.press('k', { meta: true });
+    await page.waitFor(`!document.querySelector('#palette').hidden`, '⌘K to open');
+    await page.eval(`document.activeElement?.blur()`);
+    for (const key of ['Backspace', 'j']) await page.press(key);
+    expect(await page.calls('delete_mail'), 'nothing deleted').toEqual([]);
+    expect(await page.eval<string | null>(`document.querySelector('.mail-item.selected')?.dataset.id ?? null`), 'the same mail selected').toBe('m1');
+});
+
 test('keys pressed in the code map graph leave the mail underneath alone', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');

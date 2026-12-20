@@ -89,7 +89,7 @@ function need<T extends HTMLElement = HTMLElement>(selector: string): T {
 
 /** Whether something covers the page, so a list's keys mustn't act on the view underneath. */
 function pageCovered(): boolean {
-    return !need('#dialog').hidden || !need('#code-graph').hidden;
+    return ['#dialog', '#code-graph', '#setup', '#palette'].some((selector) => !need(selector).hidden);
 }
 
 /**
