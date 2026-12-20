@@ -23,6 +23,8 @@ pub struct Files<'a> {
     by_name: HashMap<String, Vec<&'a str>>,
     /// Go's module path, from the project's `go.mod`.
     go_module: Option<String>,
+    /// Each Go package's files, not its tests, in path order, by the folder they're in.
+    go_packages: HashMap<&'a str, Vec<&'a str>>,
 }
 
 impl<'a> Files<'a> {
@@ -38,7 +40,16 @@ impl<'a> Files<'a> {
             list.sort_unstable();
         }
         let go_module = go_module(&snapshot.folder);
-        Self { paths, by_name, go_module }
+        let mut go_packages: HashMap<&str, Vec<&str>> = HashMap::new();
+        if go_module.is_some() {
+            for path in paths.iter().copied().filter(|path| Lang::of(path) == Some(Lang::Go) && !path.ends_with("_test.go")) {
+                go_packages.entry(parent(path)).or_default().push(path);
+            }
+            for files in go_packages.values_mut() {
+                files.sort_unstable();
+            }
+        }
+        Self { paths, by_name, go_module, go_packages }
     }
 
     /// The files `import`, written in file `from`, names. Empty for one outside the project.
@@ -170,9 +181,7 @@ impl<'a> Files<'a> {
                 None => return Vec::new(),
             }
         };
-        let mut files: Vec<&str> = self.paths.iter().copied().filter(|path| parent(path) == folder && Lang::of(path) == Some(Lang::Go) && !path.ends_with("_test.go")).collect();
-        files.sort_unstable();
-        files
+        self.go_packages.get(folder).cloned().unwrap_or_default()
     }
 
     /// Files whose module path is `wanted` or ends with `/wanted`, ignoring case.
@@ -274,6 +283,7 @@ mod tests {
     use crate::code_map::IndexedFile;
     use crate::code_map::languages::FileSymbols;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn snapshot(paths: &[&str]) -> Snapshot {
         let files = paths
@@ -361,6 +371,24 @@ mod tests {
         assert_eq!(files.resolve("cart/cart.go", Lang::Go, "example.com/shop"), ["main.go"]);
         assert!(files.resolve("main.go", Lang::Go, "fmt").is_empty());
         assert!(files.resolve("main.go", Lang::Go, "example.com/shopping/cart").is_empty(), "another module that starts the same");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_big_go_project_resolves_its_imports_without_going_through_every_file_for_each() {
+        let folder = std::env::temp_dir().join(format!("vixen-imports-go-big-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("go.mod"), "module example.com/big\n").unwrap();
+        let paths: Vec<String> = (0..20_000).map(|index| format!("pkg{}/file{index}.go", index / 2)).collect();
+        let mut snapshot = snapshot(&paths.iter().map(String::as_str).collect::<Vec<_>>());
+        snapshot.folder.clone_from(&folder);
+        let started = Instant::now();
+        let files = Files::new(&snapshot);
+        for index in 0..20_000 {
+            assert_eq!(files.resolve("main.go", Lang::Go, &format!("example.com/big/pkg{}", index / 2)).len(), 2);
+        }
+        // Going through all 20,000 files for each of 20,000 imports takes far longer than this.
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(&folder);
     }
 
