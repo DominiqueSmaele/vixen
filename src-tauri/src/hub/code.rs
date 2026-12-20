@@ -98,7 +98,9 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value, credit: boo
     if let Ok(found) = &answer
         && credit
     {
-        agents.credit_lookup(agent, &stands_in, found.chars().count());
+        // It measures the files it stood in for: reading them is no work for the runtime's threads.
+        let (agent, chars) = (agent.to_string(), found.chars().count());
+        let _ = tokio::task::spawn_blocking(move || agents.credit_lookup(&agent, &stands_in, chars)).await;
     }
     answer
 }
