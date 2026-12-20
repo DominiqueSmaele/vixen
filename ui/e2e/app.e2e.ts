@@ -466,14 +466,16 @@ test('the usage history charts each day, lists the costliest tasks and models, s
     expect(await page.eval<string>(`document.querySelector('#usage-chart .usage-chart-bar:last-child span').style.height`), 'the costliest day is the tallest').toBe('100%');
     expect(await page.clipped('.dialog')).toEqual([]);
 
-    await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '365'; range.dispatchEvent(new Event('change')); })()`);
+    expect(await page.text('#usage-range-label'), 'the range opens on the month').toBe('Last 30 days');
+    await page.pick('usage-range', '365');
+    expect(await page.text('#usage-range-label')).toBe('Last year');
     await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 53`, 'a bar a week for a year');
     expect((await page.calls('usage_history')).map((call) => call.days)).toEqual([30, 365]);
 
     // A slow year answers after the week picked next: the week stays.
     await page.eval(`window.vixenFake.hold('usage_history')`);
-    await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '30'; range.dispatchEvent(new Event('change')); })()`);
-    await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '7'; range.dispatchEvent(new Event('change')); })()`);
+    await page.pick('usage-range', '30');
+    await page.pick('usage-range', '7');
     await page.waitFor(`window.vixenFake.callsOf('usage_history').length === 4`, 'both ranges to be asked for');
     await page.eval(`window.vixenFake.release('usage_history', true)`);
     await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 7`, 'the week, not the month that answered after it');
@@ -481,7 +483,7 @@ test('the usage history charts each day, lists the costliest tasks and models, s
     // The month, a quarter, the month again: the first month's answer, come last, is old.
     await page.eval(`window.vixenFake.hold('usage_history')`);
     for (const days of ['30', '90', '30']) {
-        await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '${days}'; range.dispatchEvent(new Event('change')); })()`);
+        await page.pick('usage-range', days);
     }
     await page.waitFor(`window.vixenFake.callsOf('usage_history').length === 7`, 'the three ranges to be asked for');
     await page.eval(
@@ -768,21 +770,42 @@ test('a schedule is made in Settings, switched off, run at once and removed', as
     expect(await page.text('.settings-content'), 'schedules have their own section').not.toContain('Your instructions');
     await page.click('[data-schedule-new]');
     await page.waitFor(`!!document.querySelector('#sch-name')`, 'the schedule dialog');
-    expect(
-        await page.eval<string[]>(`[...document.querySelectorAll('#dialog select')].map((select) => getComputedStyle(select).appearance)`),
-        'dropdowns are drawn like the other fields, not as macOS buttons',
-    ).toEqual(['none', 'none', 'none']);
+    expect(await page.eval<number>(`document.querySelectorAll('#dialog .select-menu').length`), 'the app’s own dropdowns, not macOS menus').toBe(3);
     expect(await page.visible('#sch-weekday-field'), 'no day to pick for a daily one').toBe(false);
     await page.eval(`(() => {
         document.querySelector('#sch-name').value = 'Weekly tidy';
         document.querySelector('#sch-prompt').value = 'Update the dependencies and fix what breaks.';
-        const repeat = document.querySelector('#sch-repeat');
-        repeat.value = 'weekly';
-        repeat.dispatchEvent(new Event('change', { bubbles: true }));
         document.querySelector('#sch-time').value = '17:30';
     })()`);
+
+    // Open, the whole menu shows over the dialog, marking the pick; a click elsewhere closes it.
+    await page.openMenu('sch-repeat');
+    expect(await page.menuOffset(), 'the menu opens right at its button').toEqual({ left: 0, gap: 4 });
+    expect(await page.eval<string>(`document.querySelector('#sch-repeat ~ [data-select-toggle]').getAttribute('aria-expanded')`)).toBe('true');
+    expect(await page.eval<string>(`document.querySelector('.select-menu.open [aria-selected="true"]').innerText.trim()`)).toBe('Every day');
+    for (const repeat of ['hourly', 'weekly']) expect(await page.onTop(`.select-menu.open [data-select-value="${repeat}"]`), `${repeat} isn’t cut off`).toBe(true);
+    await page.click('#sch-name');
+    await page.waitFor(`!document.querySelector('.select-menu.open')`, 'a click elsewhere to close the menu');
+    expect(await page.eval<string>(`document.querySelector('#sch-repeat').value`), 'closing picks nothing').toBe('daily');
+
+    await page.pick('sch-repeat', 'weekly');
     expect(await page.visible('#sch-weekday-field'), 'a weekly one picks its day').toBe(true);
-    await page.eval(`document.querySelector('#sch-weekday').value = '5'`);
+
+    // The keys: an arrow opens it on the day picked, Enter picks and Escape closes, leaving the dialog open.
+    await page.eval(`document.querySelector('#sch-weekday ~ [data-select-toggle]').focus()`);
+    await page.press('ArrowDown');
+    await page.waitFor(`document.activeElement?.dataset.selectValue === '1'`, 'the menu to open on Monday');
+    for (let day = 0; day < 4; day++) await page.press('ArrowDown');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#sch-weekday').value === '5'`, 'Enter to pick Friday');
+    expect(await page.text('#sch-weekday-label')).toBe('Friday');
+    expect(await page.eval<boolean>(`document.querySelector('#dialog').hidden`), 'Enter in the menu doesn’t save the dialog').toBe(false);
+    await page.press('ArrowUp');
+    await page.waitFor(`!!document.querySelector('.select-menu.open')`, 'an arrow to open the menu again');
+    await page.press('Escape');
+    await page.waitFor(`!document.querySelector('.select-menu.open')`, 'Escape to close the menu');
+    expect(await page.eval<boolean>(`document.querySelector('#dialog').hidden`), 'Escape closes only the menu').toBe(false);
+    expect(await page.eval<string>(`document.activeElement?.closest('.select-menu')?.querySelector('input')?.id ?? ''`), 'the focus goes back to its button').toBe('sch-weekday');
     expect(await page.clipped('#dialog')).toEqual([]);
     await page.clickText('#dialog button', 'Add Schedule');
     await page.waitFor(`document.querySelector('#settings-schedules')?.innerText.includes('Weekly tidy')`, 'the schedule to show');
@@ -829,14 +852,18 @@ test('a schedule whose project was removed is only saved once another project is
     await page.click('[data-section="schedules"]');
     await page.click('[data-schedule-edit="schedule-1"]');
     await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open on it');
-    expect(await page.eval<string>(`document.querySelector('#sch-project').selectedOptions[0].textContent`)).toBe('Project removed');
+    expect(await page.text('#sch-project-label')).toBe('Project removed');
+    expect(await page.eval<string>(`document.querySelector('#sch-project').value`), 'it keeps the removed project’s id').toBe('gone');
 
     await page.clickText('#dialog button', 'Save');
     await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Pick a project for the schedule.')`, 'a toast to ask for a project');
     await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open again');
     expect(await page.calls('save_schedule')).toEqual([]);
 
-    await page.eval(`document.querySelector('#sch-project').value = 'shop'`);
+    await page.openMenu('sch-project');
+    expect(await page.eval<boolean>(`document.querySelector('.select-menu.open [data-select-value="gone"]').disabled`), 'the removed project can’t be picked again').toBe(true);
+    await page.press('Escape');
+    await page.pick('sch-project', 'shop');
     await page.clickText('#dialog button', 'Save');
     await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'it to save');
     const [saved] = await page.calls('save_schedule');
@@ -1556,11 +1583,14 @@ test('a project’s check is set in its settings, says when it runs, and a failu
     await page.click('[data-action="project-settings"]');
     await page.waitFor(`!!document.querySelector('#ps-check')`, 'the project settings to open');
     expect(await page.eval<string>(`document.querySelector('#ps-check-tries').value`), 'three tries unless changed').toBe('3');
-    await page.eval(`(() => {
-        document.querySelector('#ps-check').value = 'npm run lint\\nnpm test';
-        const tries = document.querySelector('#ps-check-tries');
-        tries.value = '5';
-    })()`);
+    await page.eval(`document.querySelector('#ps-check').value = 'npm run lint\\nnpm test'`);
+    // Halfway down a form that scrolls, the menu still shows whole.
+    await page.openMenu('ps-check-tries');
+    expect(await page.menuOffset(), 'the menu opens right at its button').toEqual({ left: 0, gap: 4 });
+    for (const tries of ['1', '10']) expect(await page.onTop(`.select-menu.open [data-select-value="${tries}"]`), `${tries} isn’t cut off`).toBe(true);
+    await page.press('Escape');
+    await page.pick('ps-check-tries', '5');
+    expect(await page.text('#ps-check-tries-label')).toBe('5 times');
     expect(await page.clipped('#dialog')).toEqual([]);
     await page.clickText('#dialog button', 'Save');
     await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the settings to be saved');

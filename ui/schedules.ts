@@ -7,6 +7,7 @@ import { $, call, escapeHtml, showDialog, toast } from './app.ts';
 import type { Project } from './rust/Project.ts';
 import type { ScheduleInput } from './rust/ScheduleInput.ts';
 import type { ScheduleView } from './rust/ScheduleView.ts';
+import { selectMenuHtml } from './select-menu.ts';
 import { REPEATS, WEEKDAYS, describeRepeat, draftSchedule, projectChoices, scheduleProblem, scheduleSummary } from './schedules-logic.ts';
 
 /** The Settings rows: each schedule with its switch and buttons, then one to add another. */
@@ -49,7 +50,6 @@ export function inputOf(schedule: ScheduleView): ScheduleInput {
  * cancelled.
  */
 export async function editSchedule(input: ScheduleInput, projects: Project[]): Promise<ScheduleView[] | null> {
-    const option = (value: string, label: string, selected: boolean) => `<option value="${escapeHtml(value)}" ${selected ? 'selected' : ''}>${escapeHtml(label)}</option>`;
     const result = await showDialog({
         title: input.id ? 'Edit schedule' : 'New schedule',
         body: `
@@ -58,28 +58,23 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
                     <span class="field-label">Name</span>
                     <input class="input" id="sch-name" value="${escapeHtml(input.name)}" placeholder="Update dependencies">
                 </label>
-                <label class="field">
+                <div class="field">
                     <span class="field-label">Project</span>
-                    <select class="input" id="sch-project">${projectChoices(input.project_id, projects)
-                        .map(
-                            (choice) =>
-                                `<option value="${escapeHtml(choice.value)}" ${choice.selected ? 'selected' : ''} ${choice.disabled ? 'disabled' : ''}>${escapeHtml(choice.label)}</option>`,
-                        )
-                        .join('')}</select>
-                </label>
+                    ${selectMenuHtml({ id: 'sch-project', name: 'Project', value: input.project_id, options: projectChoices(input.project_id, projects) })}
+                </div>
                 <label class="field">
                     <span class="field-label">Prompt</span>
                     <textarea class="input" id="sch-prompt" rows="4" placeholder="Update the dependencies, run the tests and fix what breaks.">${escapeHtml(input.prompt)}</textarea>
                 </label>
                 <div class="field-row">
-                    <label class="field">
+                    <div class="field">
                         <span class="field-label">Repeat</span>
-                        <select class="input" id="sch-repeat">${REPEATS.map((repeat) => option(repeat.value, repeat.label, repeat.value === input.repeat)).join('')}</select>
-                    </label>
-                    <label class="field" id="sch-weekday-field" ${input.repeat === 'weekly' ? '' : 'hidden'}>
+                        ${selectMenuHtml({ id: 'sch-repeat', name: 'Repeat', value: input.repeat, options: REPEATS })}
+                    </div>
+                    <div class="field" id="sch-weekday-field" ${input.repeat === 'weekly' ? '' : 'hidden'}>
                         <span class="field-label">On</span>
-                        <select class="input" id="sch-weekday">${WEEKDAYS.map((day, index) => option(String(index + 1), day, index + 1 === input.weekday)).join('')}</select>
-                    </label>
+                        ${selectMenuHtml({ id: 'sch-weekday', name: 'On', value: String(input.weekday), options: WEEKDAYS.map((day, index) => ({ value: String(index + 1), label: day })) })}
+                    </div>
                     <label class="field">
                         <span class="field-label">At</span>
                         <input class="input" id="sch-time" type="time" value="${escapeHtml(input.time)}">
@@ -122,7 +117,7 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
 /** Show the day picker only for weekly schedules, while the dialog is open. */
 export function bindScheduleDialog(): void {
     document.addEventListener('change', (event) => {
-        if (!(event.target instanceof HTMLSelectElement) || event.target.id !== 'sch-repeat') return;
+        if (!(event.target instanceof HTMLInputElement) || event.target.id !== 'sch-repeat') return;
         const field = $('#sch-weekday-field');
         if (field) field.hidden = event.target.value !== 'weekly';
     });

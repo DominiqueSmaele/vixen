@@ -7,6 +7,7 @@ import { Archive } from './archive-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
 import { scheduleFromComposer } from './schedules.ts';
+import { selectMenuHtml } from './select-menu.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
 import { showShortcuts } from './shortcuts.ts';
 import type { MenuEntry } from './context-menu.ts';
@@ -944,11 +945,16 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                     <textarea class="input mono" id="ps-check" rows="2" spellcheck="false" placeholder="npm test">${escapeHtml(settings.check_command ?? '')}</textarea>
                     <span class="field-help">Runs after each turn that changed files; failures go back to the agent.</span>
                 </label>
-                <label class="field">
+                <div class="field">
                     <span class="field-label">Tries</span>
-                    <select class="input" id="ps-check-tries">${Agents.CHECK_TRIES.map((tries) => `<option value="${tries}" ${tries === (settings.check_tries ?? 3) ? 'selected' : ''}>${tries === 1 ? 'Once' : `${tries} times`}</option>`).join('')}</select>
+                    ${selectMenuHtml({
+                        id: 'ps-check-tries',
+                        name: 'Check tries',
+                        value: String(settings.check_tries ?? 3),
+                        options: Agents.CHECK_TRIES.map((tries) => ({ value: String(tries), label: tries === 1 ? 'Once' : `${tries} times` })),
+                    })}
                     <span class="field-help">How often the check may fail in a row before Vixen hands it to you.</span>
-                </label>
+                </div>
                 <label class="field">
                     <span class="field-label">Dev command</span>
                     <input class="input mono" id="ps-dev" spellcheck="false" value="${escapeHtml(settings.dev_command)}" placeholder="Guessed from the project, such as npm run dev">
@@ -998,7 +1004,7 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
             rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
             check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',
-            check_tries: Number($<HTMLSelectElement>('#ps-check-tries')?.value ?? 3),
+            check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
         },
     });
     agentState.projects = Agents.upsertById(agentState.projects, saved);
