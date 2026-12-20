@@ -1182,8 +1182,13 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 }
 
 async fn glob(root: &Path, pattern: &str) -> Result<String, String> {
-    let output =
-        tokio::process::Command::new("git").args(["ls-files", "--cached", "--others", "--exclude-standard"]).current_dir(root).output().await.map_err(|e| e.to_string())?;
+    let output = tokio::process::Command::new("git")
+        .args(crate::agents::git::SAFE_SETTINGS)
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .current_dir(root)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
     let listing = String::from_utf8_lossy(&output.stdout);
     let found: Vec<&str> = listing.lines().filter(|path| glob_match(pattern, path)).collect();
     if found.is_empty() {
@@ -1204,7 +1209,7 @@ async fn grep(root: &Path, pattern: &str, path: Option<&str>) -> Result<String, 
         let relative = full.strip_prefix(&root).map(|p| p.display().to_string()).unwrap_or_default();
         args.push(if relative.is_empty() { ".".into() } else { relative });
     }
-    let output = tokio::process::Command::new("git").args(&args).current_dir(root).output().await.map_err(|e| e.to_string())?;
+    let output = tokio::process::Command::new("git").args(crate::agents::git::SAFE_SETTINGS).args(&args).current_dir(root).output().await.map_err(|e| e.to_string())?;
     match output.status.code() {
         Some(0) => Ok(cut(&String::from_utf8_lossy(&output.stdout))),
         Some(1) => Ok(format!("No matches for {pattern}.")),

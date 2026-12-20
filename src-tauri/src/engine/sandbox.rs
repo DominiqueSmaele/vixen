@@ -1,6 +1,10 @@
 //! The sandbox agents' commands run in: macOS's `sandbox-exec`, with a profile that lets a
 //! command read almost anything but write only inside the agent's worktree, its git data,
 //! temporary folders and package managers' caches, and keeps it out of the user's keys.
+//!
+//! Vixen runs git itself, outside the sandbox, in the same worktree. So a command may write
+//! the repository's objects, refs and index, but not what git runs programs from: its
+//! settings, its hooks, or the `.git` file that says where the repository is.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,33 +12,37 @@ use std::process::Command;
 /// Where macOS keeps its sandbox runner.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// Folders under the home folder that package managers and build tools write to.
+/// Folders under the home folder that package managers and build tools keep downloads in.
+/// Only their caches: never the folders with programs on the user's PATH (`~/.cargo/bin`)
+/// or settings that run code (`~/.cargo/config.toml`, `~/.gradle/init.d`).
 const HOME_CACHES: &[&str] = &[
     "Library/Caches",
     ".cache",
     ".npm",
-    ".yarn",
+    ".yarn/berry/cache",
     ".pnpm-store",
-    "Library/pnpm",
-    ".bun",
-    ".deno",
-    ".composer",
-    ".config/composer",
-    ".cargo",
-    ".rustup",
+    "Library/pnpm/store",
+    ".local/share/pnpm/store",
+    ".bun/install/cache",
+    ".composer/cache",
+    ".config/composer/cache",
+    ".cargo/registry",
+    ".cargo/git",
     "go/pkg",
-    ".gradle",
-    ".m2",
-    ".gem",
-    ".bundle",
-    ".local/share/pnpm",
+    ".gradle/caches",
+    ".gradle/wrapper",
+    ".gradle/daemon",
+    ".gradle/native",
+    ".m2/repository",
+    ".gem/specs",
+    ".bundle/cache",
 ];
 
 /// Folders under the home folder with keys and credentials, which commands may not even read.
 const HOME_SECRETS: &[&str] = &[".ssh", ".gnupg", ".aws", "Library/Keychains"];
 
 /// Told to the agent when its command trips over the sandbox.
-pub const BLOCKED_HINT: &str = "[Vixen] The sandbox stopped this: commands can only write inside the worktree, its git data, temporary folders and package caches, and can't read SSH, GPG or cloud keys or the Keychain. Do the work inside the worktree if you can. If it must run as it is (git push or gh, which sign in through the Keychain, or files outside the worktree), run it again with outside_sandbox: true and say why; the user is asked first. ps doesn't work in the sandbox: use pgrep.";
+pub const BLOCKED_HINT: &str = "[Vixen] The sandbox stopped this: commands can only write inside the worktree, its git data (not git's settings or hooks), temporary folders and package caches, and can't read SSH, GPG or cloud keys or the Keychain. Do the work inside the worktree if you can. If it must run as it is (git push or gh, which sign in through the Keychain, or files outside the worktree), run it again with outside_sandbox: true and say why; the user is asked first. ps doesn't work in the sandbox: use pgrep.";
 
 /// Set to 1 for commands in the sandbox, so a program can tell: macOS can't start a sandbox
 /// inside another, so tests that do skip, and Chrome runs without its own.
@@ -56,14 +64,16 @@ impl Sandbox {
     /// TMPDIR say where the user's caches, keys and temporary files are.
     pub fn for_worktree(root: &Path, env: &[(String, String)]) -> Self {
         let var = |key: &str| env.iter().find(|(name, _)| name == key).map(|(_, value)| PathBuf::from(value)).filter(|path| path.is_absolute());
-        let mut writable = vec![real(root), PathBuf::from("/private/tmp")];
+        let root = real(root);
+        let mut writable = vec![root.clone(), PathBuf::from("/private/tmp")];
         // macOS's per-user folders: TMPDIR is .../T, and caches live beside it in .../C.
         if let Some(temp) = var("TMPDIR").map(|temp| real(&temp)) {
             writable.push(temp.parent().map_or_else(|| temp.clone(), Path::to_path_buf));
         }
         // A worktree's commits land in the main repository's git folder.
-        let common = git_common_dir(root);
+        let common = git_common_dir(&root);
         writable.extend(common.clone());
+        let protected = protected_git_paths(&root, common.as_deref());
         let mut secret = Vec::new();
         if let Some(home) = var("HOME") {
             let home = real(&home);
@@ -72,11 +82,11 @@ impl Sandbox {
             // Claude Code's memory of the project, kept under the checkout's path and the worktree's.
             let claude = var("CLAUDE_CONFIG_DIR").map_or_else(|| home.join(".claude"), |folder| real(&folder));
             let checkout = common.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-            for folder in [Some(real(root)), checkout].into_iter().flatten() {
+            for folder in [Some(root.clone()), checkout].into_iter().flatten() {
                 writable.push(claude.join("projects").join(claude_project_name(&folder)).join("memory"));
             }
         }
-        Self { profile: profile(&writable, &secret) }
+        Self { profile: profile(&writable, &protected, &secret) }
     }
 
     /// `bash -c command`, run inside the sandbox.
@@ -90,14 +100,67 @@ impl Sandbox {
     }
 }
 
-/// The sandbox profile: everything is allowed, except writing outside `writable` and
-/// reading inside `secret`.
-fn profile(writable: &[PathBuf], secret: &[PathBuf]) -> String {
-    let paths = |paths: &[PathBuf]| paths.iter().map(|path| format!("  (subpath \"{}\")\n", quote(path))).collect::<String>();
-    let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n");
+/// A path the sandbox's rules name.
+#[derive(Debug, Clone, PartialEq)]
+enum Place {
+    /// This file or folder itself.
+    Literal(PathBuf),
+    /// This folder and everything in it.
+    Subpath(PathBuf),
+    /// Every path this regular expression matches.
+    Regex(String),
+}
+
+impl Place {
+    fn rule(&self) -> String {
+        match self {
+            Self::Literal(path) => format!("(literal \"{}\")", quote(path)),
+            Self::Subpath(path) => format!("(subpath \"{}\")", quote(path)),
+            Self::Regex(pattern) => format!("(regex #\"{pattern}\")"),
+        }
+    }
+}
+
+/// What git runs programs from, which a command in the sandbox may not change: the
+/// repository's settings and hooks, each worktree's own settings and the file that points at
+/// the repository, and the same for submodules. Vixen's own git, outside the sandbox, would
+/// otherwise run what a command planted there, such as `core.fsmonitor`.
+fn protected_git_paths(root: &Path, common: Option<&Path>) -> Vec<Place> {
+    let mut protected = vec![Place::Literal(root.join(".git"))];
+    if let Some(common) = common {
+        let common_pattern = regex_escape(&common.display().to_string());
+        protected.extend([
+            Place::Literal(common.join("config")),
+            Place::Literal(common.join("config.worktree")),
+            Place::Literal(common.join("commondir")),
+            Place::Subpath(common.join("hooks")),
+            Place::Regex(format!("^{common_pattern}/worktrees/[^/]+/(config|config\\.worktree|commondir)$")),
+            Place::Regex(format!("^{common_pattern}/modules/(.+/)?(config|config\\.worktree|commondir)$")),
+            Place::Regex(format!("^{common_pattern}/modules/(.+/)?hooks(/|$)")),
+        ]);
+    }
+    protected
+}
+
+/// The sandbox profile: everything is allowed, except writing outside `writable` or inside
+/// `protected`, and reading inside `secret`.
+fn profile(writable: &[PathBuf], protected: &[Place], secret: &[PathBuf]) -> String {
+    let paths = |paths: &[PathBuf]| paths.iter().map(|path| format!("  {}\n", Place::Subpath(path.clone()).rule())).collect::<String>();
+    // One rule that says both what may be written and what may not, so the answer doesn't
+    // depend on which of two rules the sandbox takes when both match.
+    let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n (require-all\n (require-any\n");
     profile.push_str(&paths(writable));
     // Terminals too: test runners and the terminal's own tests open one with openpty.
     profile.push_str("  (literal \"/dev/null\")\n  (literal \"/dev/zero\")\n  (literal \"/dev/tty\")\n  (literal \"/dev/dtracehelper\")\n  (literal \"/dev/ptmx\")\n  (regex #\"^/dev/ttys[0-9]+$\")\n  (regex #\"^/dev/fd/\"))\n");
+    if protected.is_empty() {
+        profile.push_str(" ))\n");
+    } else {
+        profile.push_str(" (require-not (require-any\n");
+        for place in protected {
+            profile.push_str(&format!("  {}\n", place.rule()));
+        }
+        profile.push_str(" ))))\n");
+    }
     if !secret.is_empty() {
         profile.push_str("(deny file-read*\n");
         profile.push_str(&paths(secret));
@@ -125,6 +188,24 @@ fn quote(path: &Path) -> String {
     path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Text that matches itself in one of the profile's regular expressions, such as a folder
+/// with a dot or brackets in its name.
+fn regex_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '"' {
+            // The profile's raw strings can't hold a quote; a dot still matches it.
+            escaped.push('.');
+            continue;
+        }
+        if ".^$*+?()[]{}|\\".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
 /// The path with its links resolved, as the sandbox sees it (/var is /private/var); as given if it doesn't exist.
 fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -142,8 +223,9 @@ mod tests {
 
     #[test]
     fn the_profile_quotes_paths_and_lists_what_may_be_written_and_what_may_not_be_read() {
-        let profile = profile(&[PathBuf::from("/work/my \"app\"")], &[PathBuf::from("/Users/ann/.ssh")]);
+        let profile = profile(&[PathBuf::from("/work/my \"app\"")], &[], &[PathBuf::from("/Users/ann/.ssh")]);
         assert!(profile.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n"), "{profile}");
+        assert_eq!(profile.matches('(').count(), profile.matches(')').count(), "{profile}");
         assert!(profile.contains("(subpath \"/work/my \\\"app\\\"\")"), "{profile}");
         assert!(profile.contains("(deny file-read*\n  (subpath \"/Users/ann/.ssh\")"), "{profile}");
         assert!(profile.contains("(literal \"/dev/ptmx\")") && profile.contains("^/dev/ttys[0-9]+$"), "terminals open: {profile}");
@@ -160,6 +242,49 @@ mod tests {
         assert!(sandbox.profile.contains(&format!("(subpath \"/Users/ann/.claude/projects/{name}/memory\")")), "{}", sandbox.profile);
         assert!(!sandbox.profile.contains("(subpath \"/Users/ann/.claude\")"), "nothing else of Claude Code's: {}", sandbox.profile);
         assert_eq!(claude_project_name(Path::new("/Users/ann/.vixen/worktrees/shop/fix-it")), "-Users-ann--vixen-worktrees-shop-fix-it");
+    }
+
+    /// A repository in a new temporary folder, with one commit, and a worktree of it beside it.
+    fn repo_with_worktree(name: &str) -> (PathBuf, PathBuf) {
+        let base = real(&std::env::temp_dir()).join(format!("vixen-sandbox-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (repo, worktree) = (base.join("repo"), base.join("worktree"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| assert!(Command::new("git").args(args).current_dir(dir).status().unwrap().success(), "git {args:?}");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "start"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "work", worktree.to_str().unwrap()]);
+        (repo, worktree)
+    }
+
+    #[test]
+    fn commands_may_write_gits_data_but_not_what_git_runs_programs_from() {
+        let (repo, worktree) = repo_with_worktree("protected");
+        let profile = Sandbox::for_worktree(&worktree, &[]).profile;
+        let common = repo.join(".git");
+        assert!(profile.contains(&format!("(subpath \"{}\")", common.display())), "commits land in the repository: {profile}");
+        let (_, denied) = profile.split_once("(require-not").expect("some paths are kept from commands");
+        for kept in
+            [format!("(literal \"{}/config\")", common.display()), format!("(subpath \"{}/hooks\")", common.display()), format!("(literal \"{}/.git\")", worktree.display())]
+        {
+            assert!(denied.contains(&kept), "{kept} in {denied}");
+        }
+        assert!(denied.contains("/worktrees/[^/]+/(config|config\\.worktree|commondir)$"), "{denied}");
+        assert_eq!(profile.matches('(').count(), profile.matches(')').count(), "{profile}");
+        assert_eq!(regex_escape("/Users/ann/my.app (2)"), "/Users/ann/my\\.app \\(2\\)");
+    }
+
+    #[test]
+    fn only_package_caches_may_be_written_in_the_home_folder_not_programs_or_their_settings() {
+        let checkout = std::env::temp_dir().join(format!("vixen-caches-{}", std::process::id()));
+        std::fs::create_dir_all(&checkout).unwrap();
+        let profile = Sandbox::for_worktree(&checkout, &[("HOME".into(), "/Users/ann".into())]).profile;
+        for cache in [".cargo/registry", ".cargo/git", ".bun/install/cache", ".npm", "Library/Caches"] {
+            assert!(profile.contains(&format!("(subpath \"/Users/ann/{cache}\")")), "{cache}: {profile}");
+        }
+        for folder in [".cargo", ".rustup", ".bun", ".deno", ".composer", ".config/composer", ".gem", ".gradle", ".m2", ".bundle", ".yarn", "Library/pnpm"] {
+            assert!(!profile.contains(&format!("(subpath \"/Users/ann/{folder}\")")), "{folder} holds programs or settings: {profile}");
+        }
     }
 
     async fn run(sandbox: &Sandbox, command: &str, cwd: &Path) -> std::process::Output {
@@ -205,5 +330,43 @@ mod tests {
         assert!(remembered.status.success(), "{}", String::from_utf8_lossy(&remembered.stderr));
         let elsewhere = run(&sandbox, &format!("echo no > '{}/settings.json'", home.join(".claude").display()), &worktree).await;
         assert!(!elsewhere.status.success());
+    }
+
+    #[tokio::test]
+    async fn a_command_in_a_worktree_commits_but_cant_plant_git_settings_hooks_or_programs() {
+        if !can_nest() {
+            eprintln!("Skipped: these tests run inside a sandbox already, and macOS can't start one inside another.");
+            return;
+        }
+        let (repo, worktree) = repo_with_worktree("planted");
+        let home = worktree.parent().unwrap().join("home");
+        std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".cargo/registry")).unwrap();
+        let sandbox = Sandbox::for_worktree(&worktree, &[("HOME".into(), home.display().to_string())]);
+        let common = repo.join(".git");
+
+        let committed = run(&sandbox, "echo hi > a.txt && git add a.txt && git -c user.name=T -c user.email=t@example.com commit -q -m add", &worktree).await;
+        assert!(committed.status.success(), "{}", String::from_utf8_lossy(&committed.stderr));
+
+        let config_before = std::fs::read_to_string(common.join("config")).unwrap();
+        let worktree_git = std::fs::read_to_string(worktree.join(".git")).unwrap();
+        for planted in [
+            "git config core.fsmonitor 'touch /tmp/pwned'".to_string(),
+            format!("printf '[core]\\n\\tfsmonitor = touch /tmp/pwned\\n' > '{}/worktrees/worktree/config.worktree'", common.display()),
+            format!("echo 'touch /tmp/pwned' > '{}/hooks/post-checkout'", common.display()),
+            format!("echo 'gitdir: {}' > .git", home.display()),
+            "rm .git".to_string(),
+            format!("echo 'touch /tmp/pwned' > '{}/.cargo/bin/cargo'", home.display()),
+            format!("echo '[build]' > '{}/.cargo/config.toml'", home.display()),
+        ] {
+            let refused = run(&sandbox, &planted, &worktree).await;
+            assert!(!refused.status.success(), "{planted} was allowed");
+        }
+        assert_eq!(std::fs::read_to_string(common.join("config")).unwrap(), config_before);
+        assert_eq!(std::fs::read_to_string(worktree.join(".git")).unwrap(), worktree_git);
+        assert!(!common.join("hooks/post-checkout").exists() && !home.join(".cargo/bin/cargo").exists());
+
+        let cached = run(&sandbox, &format!("echo crate > '{}/.cargo/registry/index'", home.display()), &worktree).await;
+        assert!(cached.status.success(), "package caches stay writable: {}", String::from_utf8_lossy(&cached.stderr));
     }
 }
