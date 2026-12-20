@@ -337,6 +337,31 @@ async fn adds_projects_once_and_rejects_folders_without_git() {
 }
 
 #[tokio::test]
+async fn renaming_a_project_keeps_its_folder_and_survives_a_restart() {
+    let fixture = Fixture::new("rename-project");
+    let renamed = fixture.manager.rename_project(&fixture.project.id, "  Web   shop ").unwrap();
+    assert_eq!(renamed.name, "Web shop", "spaces are tidied");
+    assert_eq!(renamed.path, fixture.project.path, "the folder stays where it is");
+
+    let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
+    assert_eq!(reopened.projects().iter().find(|project| project.id == fixture.project.id).map(|project| project.name.clone()), Some("Web shop".into()));
+    reopened.stop_all();
+}
+
+#[tokio::test]
+async fn a_project_cant_be_renamed_to_nothing_or_to_another_projects_name() {
+    let fixture = Fixture::new("rename-refused");
+    let other = fixture.manager.create_project(&fixture.test.root.join("code").join("blog")).unwrap();
+
+    assert!(fixture.manager.rename_project(&fixture.project.id, "   ").unwrap_err().contains("Give the project a name"));
+    assert!(fixture.manager.rename_project(&fixture.project.id, "BLOG").unwrap_err().contains("called “BLOG” already"));
+    assert!(fixture.manager.rename_project(SCRATCH_ID, "Chats").is_err(), "No project keeps its name");
+    assert!(fixture.manager.rename_project("gone", "Shop").unwrap_err().contains("no longer exists"));
+    assert_eq!(fixture.manager.rename_project(&other.id, "Blog").unwrap().name, "Blog", "a project may change its own name's case");
+    assert_eq!(fixture.manager.projects().iter().find(|project| project.id == fixture.project.id).map(|project| project.name.clone()), Some("project".into()));
+}
+
+#[tokio::test]
 async fn a_new_project_gets_its_folder_a_repository_and_a_first_commit() {
     let fixture = Fixture::new("new-project");
     let path = fixture.test.root.join("code").join("brand-new");

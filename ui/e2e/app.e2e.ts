@@ -1921,6 +1921,43 @@ test('a code map closed before it fails to load stays closed without an error', 
     expect(page.errors).toEqual([]);
 });
 
+test('the sidebar lists every project, to start an agent in or open its settings', async () => {
+    const page = await open({ projects: [project({ id: 'blog', name: 'blog', path: '/Users/me/blog' })] });
+    const rows = `[...document.querySelectorAll('[data-sidebar-project]')].map((row) => row.dataset.sidebarProject)`;
+    expect(await page.eval<string[]>(rows), 'by name').toEqual(['blog', 'shop']);
+    expect(await page.text('[data-sidebar-project="shop"] .project-row-count'), 'its tasks').toBe('2');
+    expect(await page.eval<boolean>(`!!document.querySelector('[data-sidebar-project="shop"].selected')`), 'the composer is open for shop').toBe(true);
+
+    await openTask(page, 'ready');
+    await page.click('[data-new-agent-in="blog"]');
+    await page.waitFor(`document.querySelector('#new-task-heading')?.innerText === 'What should we build in Blog?'`, 'a new agent in blog');
+    expect(await page.eval<boolean>(`!!document.querySelector('[data-sidebar-project="blog"].selected')`)).toBe(true);
+
+    await page.hover('[data-sidebar-project="shop"]');
+    await page.click('[data-project-settings="shop"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the settings to open');
+    expect(await page.text('#dialog-title')).toBe('shop settings');
+    await page.press('Escape');
+
+    await page.click('[data-toggle-group="projects"]');
+    expect(await page.eval<number>(`document.querySelectorAll('[data-sidebar-project]').length`), 'the group closes').toBe(0);
+    await page.eval(`document.querySelector('#task-search').value = 'blo'; document.querySelector('#task-search').dispatchEvent(new Event('input'))`);
+    expect(await page.eval<string[]>(rows), 'a search opens it on what it finds').toEqual(['blog']);
+});
+
+test('a project is renamed from its right-click menu in the sidebar', async () => {
+    const page = await open();
+    await page.rightClick('[data-sidebar-project="shop"]');
+    expect(await page.text('.context-menu')).toContain('Project Settings…');
+    await page.clickText('.context-item', 'Rename…');
+    await page.waitFor(`document.activeElement === document.querySelector('#dialog-body input')`, 'the name to be ready to type over');
+    await page.type('Web shop');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('[data-sidebar-project="shop"] .project-row-name')?.innerText === 'Web shop'`, 'the new name in the sidebar');
+    expect(await page.calls('rename_project')).toEqual([{ id: 'shop', name: 'Web shop' }]);
+    expect(await page.text('#new-task-heading'), 'and everywhere else').toBe('What should we build in Web shop?');
+});
+
 test('a new task is built on top of another from its Commit menu, says so on a chip, and its panel names the task below', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');

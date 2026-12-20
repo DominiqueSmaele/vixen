@@ -3145,6 +3145,81 @@ svg.provider-icon.plain {
     padding-bottom: 4px;
 }
 
+/* Projects: one line each, to start an agent in or open its settings, under their heading as a tree */
+
+.task-group-projects .task-group-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin: 0 0 4px 16px;
+    padding-left: 4px;
+    border-left: 1px solid var(--border);
+}
+
+.project-row {
+    display: flex;
+    align-items: center;
+    border-radius: 8px;
+    transition: background 0.12s;
+}
+
+.project-row:hover {
+    background: rgba(127, 127, 140, 0.1);
+}
+
+.project-row.selected {
+    background: var(--surface-3);
+}
+
+.project-row-main {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    height: 30px;
+    padding: 0 4px 0 10px;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    text-align: left;
+    cursor: default;
+}
+
+.project-row-name {
+    overflow: hidden;
+    min-width: 0;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.project-row-count {
+    margin-left: auto;
+    color: var(--faint);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+}
+
+.project-row-action {
+    flex-shrink: 0;
+    width: 24px;
+    height: 24px;
+    margin-right: 3px;
+    opacity: 0;
+}
+
+.project-row-action svg {
+    width: 13px;
+    height: 13px;
+}
+
+.project-row:hover .project-row-action,
+.project-row-action:focus-visible {
+    opacity: 1;
+}
+
 .task-card {
     display: flex;
     flex-direction: column;

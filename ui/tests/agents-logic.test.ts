@@ -644,6 +644,33 @@ test('a new task is for the project chosen, else the first of the user’s, else
     expect(logic.isScratch(shop)).toBe(false);
 });
 
+test('the sidebar lists the user’s projects by name, each with its tasks but not their workers', () => {
+    const projects = [
+        project({ id: 'zebra', name: 'zebra' }),
+        project({ id: 'scratch', name: 'No project', scratch: true }),
+        project({ id: 'shop', name: 'Shop' }),
+        project({ id: 'apple', name: 'apple' }),
+    ];
+    const agents = [
+        agent({ id: 'a', project_id: 'shop' }),
+        agent({ id: 'b', project_id: 'shop' }),
+        agent({ id: 'b-worker', project_id: 'shop', parent_id: 'b' }),
+        agent({ id: 'c', project_id: 'scratch' }),
+    ];
+    const rows = logic.sidebarProjects(projects, agents, '');
+    expect(
+        rows.map((row) => row.project.id),
+        'by name, whatever the case, without No project',
+    ).toEqual(['apple', 'shop', 'zebra']);
+    expect(rows.map((row) => row.tasks)).toEqual([0, 2, 0]);
+});
+
+test('the sidebar’s projects are found by every word of the search, in their name only', () => {
+    const projects = [project({ id: 'shop', name: 'Web shop', path: '/Users/me/work/shop' }), project({ id: 'blog', name: 'blog', path: '/Users/me/work/blog' })];
+    expect(logic.sidebarProjects(projects, [], 'shop WEB').map((row) => row.project.id)).toEqual(['shop']);
+    expect(logic.sidebarProjects(projects, [], 'work'), 'not by folder: every project would match').toEqual([]);
+});
+
 test('the project menu finds projects by every word typed, in their name or folder', () => {
     const projects = [project({ id: 'a', name: 'shop', path: '/Users/me/work/shop' }), project({ id: 'b', name: 'blog', path: '/Users/me/home/blog' })];
     expect(logic.projectMenu(projects, [], 'SHO').map((found) => found.id)).toEqual(['a']);

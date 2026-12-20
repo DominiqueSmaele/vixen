@@ -772,6 +772,21 @@ function projectMenu(projects: Project[], agents: Pick<AgentView, 'project_id' |
         .sort((a, b) => Number(!!b.scratch) - Number(!!a.scratch) || (latest.get(b.id) ?? '').localeCompare(latest.get(a.id) ?? '') || a.name.localeCompare(b.name));
 }
 
+/** A row of the sidebar's Projects group: the project, and how many tasks it has going. */
+export type ProjectRow = { project: Project; tasks: number };
+
+/**
+ * The sidebar's Projects group: the user's projects by name, so rows stay put while agents
+ * work, each with its tasks (workers and reviewers go with theirs). With a search, only the
+ * projects whose name has every word of it.
+ */
+export function sidebarProjects(projects: Project[], agents: Pick<AgentView, 'project_id' | 'parent_id'>[], query: string | null | undefined): ProjectRow[] {
+    return ownProjects(projects)
+        .filter((project) => matchesWords(project.name, query))
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+        .map((project) => ({ project, tasks: agents.filter((agent) => agent.project_id === project.id && !agent.parent_id).length }));
+}
+
 /** Whether this is No project, the scratch project chats about no project in particular run in. */
 function isScratch(project: Pick<Project, 'scratch'> | null | undefined): boolean {
     return !!project?.scratch;

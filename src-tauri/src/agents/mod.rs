@@ -974,6 +974,27 @@ impl AgentManager {
         Ok(())
     }
 
+    /// Give a project the name Vixen shows for it. Its folder keeps its name.
+    pub fn rename_project(&self, id: &str, name: &str) -> Result<Project, String> {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            return Err("Give the project a name.".into());
+        }
+        if id == SCRATCH_ID {
+            return Err("No project keeps its name, for chats about no project in particular.".into());
+        }
+        let mut projects = self.projects.lock().unwrap();
+        // Mail is sorted into inboxes by project name, so two projects can't share one.
+        if projects.iter().any(|project| project.id != id && project.name.eq_ignore_ascii_case(&name)) {
+            return Err(format!("Another project is called “{name}” already. Choose another name."));
+        }
+        let project = projects.iter_mut().find(|project| project.id == id).ok_or("That project no longer exists.")?;
+        project.name = name;
+        let saved = project.clone();
+        self.save_projects(&projects);
+        Ok(saved)
+    }
+
     /// Change how a project's worktrees are set up and its app is run, for agents started from now on.
     pub fn save_project_settings(&self, id: &str, settings: ProjectSettings) -> Result<Project, String> {
         settings.validate()?;
