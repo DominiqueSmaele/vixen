@@ -669,7 +669,10 @@ test('notifications reach a phone through ntfy once its topic is saved, and a te
     expect((await page.calls('set_phone_address')).at(-1)).toEqual({ service: 'ntfy', address: 'vixen-x7Q', token: '' });
     await page.waitFor(`!document.querySelector('.toast')`, 'the toast to go');
 
+    await page.eval(`window.vixenFake.hold('test_phone')`);
     await page.click('[data-test-phone]');
+    await page.waitFor(`document.querySelector('[data-test-phone]')?.disabled`, 'no second test while one is on its way');
+    await page.eval(`window.vixenFake.release('test_phone')`);
     await page.waitFor(
         `document.querySelector('#phone-row')?.innerText.includes('The last one didn’t arrive: ntfy refused the notification (403 Forbidden).')`,
         'why it didn’t arrive',

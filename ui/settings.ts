@@ -480,6 +480,9 @@ function notificationsSectionHtml(view: SettingsView): string {
     );
 }
 
+/** A test notification is on its way to the phone. */
+let phoneTesting = false;
+
 /** Schedules whose Run Now is starting a task. */
 const startingSchedules = new Set<string>();
 
@@ -508,7 +511,7 @@ function phoneRowsHtml(view: SettingsView): string {
         'When',
         'Away means this Mac went unused for five minutes.',
         `<div class="control-group">
-             ${saved ? '<button class="button button-ghost" type="button" data-test-phone>Send Test</button>' : ''}
+             ${saved ? `<button class="button button-ghost" type="button" data-test-phone ${phoneTesting ? 'disabled' : ''}>Send Test</button>` : ''}
              ${dropdownHtml('phone_when', view.preferences.phone_when, Settings.phoneWhen)}
          </div>`,
     );
@@ -522,12 +525,18 @@ async function savePhoneAddress(service: string, address: string, token: string)
 }
 
 async function testPhone(): Promise<void> {
+    // One test at a time, and its error stays with the service it was sent through.
+    if (phoneTesting) return;
+    const service = loaded().preferences.phone;
+    phoneTesting = true;
+    renderSettings();
     try {
         loaded().phone = await invoke<PhoneView>('test_phone');
         toast('Sent. Check your phone.');
     } catch (error) {
-        const service = loaded().preferences.phone;
         if (service === 'ntfy' || service === 'pushover') loaded().phone[service] = { ...loaded().phone[service], error: String(error) };
+    } finally {
+        phoneTesting = false;
     }
     renderSettings();
 }
