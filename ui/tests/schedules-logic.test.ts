@@ -57,6 +57,13 @@ test('a schedule made from the composer takes its first line as the name', () =>
     });
 });
 
+test('a long first line is cut to sixty characters without splitting an emoji', () => {
+    const name = draftSchedule('shop', `${'a'.repeat(59)}🚀 and the rest`).name;
+    expect(name).toBe(`${'a'.repeat(59)}🚀`);
+    expect(Array.from(name)).toHaveLength(60);
+    expect(name, 'no half of a pair left').not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+});
+
 test('a schedule whose project was removed says so instead of picking another project', () => {
     const projects = [
         { id: 'shop', name: 'Shop' },

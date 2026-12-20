@@ -54,7 +54,11 @@ export function scheduleSummary(schedule: ScheduleView, projectName: string | nu
 
 /** A new schedule's fields: the prompt typed in the composer, daily at nine. */
 export function draftSchedule(projectId: string, prompt: string): ScheduleInput {
-    const name = prompt.trim().split('\n')[0]?.slice(0, 60) ?? '';
+    // By characters, as Rust counts them: cutting by UTF-16 units could split an emoji in two.
+    const name = Array.from(prompt.trim().split('\n')[0] ?? '')
+        .slice(0, 60)
+        .join('')
+        .trim();
     return { id: '', name, project_id: projectId, prompt: prompt.trim(), repeat: 'daily', time: '09:00', weekday: 1, on: true };
 }
 
