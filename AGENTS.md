@@ -7,6 +7,11 @@ Vixen is a macOS developer toolkit built with Tauri 2. It runs coding agents in 
 
 **Read [STYLE.md](STYLE.md) before changing code.** It holds the project's coding rules. Below are the ones broken most often.
 
+Step-by-step recipes for changes that touch several files live in `.claude/skills/`. Claude Code loads them by itself; other agents should read the one that fits before starting:
+
+- [Adding or changing a Tauri command](.claude/skills/vixen-tauri-command/SKILL.md)
+- [Changing data Vixen saves](.claude/skills/vixen-saved-data/SKILL.md)
+
 ## Commands
 
 ```sh
