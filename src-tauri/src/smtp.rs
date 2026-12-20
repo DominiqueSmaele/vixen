@@ -87,6 +87,8 @@ where
             "DATA" => {
                 writer.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n").await?;
                 let Some(message) = read_data(&mut reader).await? else {
+                    // The transaction is over: a DATA after it needs new recipients.
+                    recipients.clear();
                     writer.write_all(b"552 5.3.4 Message too big\r\n").await?;
                     continue;
                 };
@@ -324,6 +326,22 @@ mod tests {
         let response = until_closed(&mut client).await;
 
         assert!(response.starts_with("220") && response.contains("250 HELP"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn a_message_turned_away_as_too_big_leaves_no_recipients_for_the_next() {
+        let (store, port) = catcher("too-big", IDLE).await;
+        let line = format!("{}\r\n", "z".repeat(998));
+        let body = line.repeat(MAX_MESSAGE_SIZE / line.len() + 1);
+        let script = format!("EHLO test\r\nMAIL FROM:<a@example.com>\r\nRCPT TO:<b@example.com>\r\nDATA\r\n{body}.\r\nDATA\r\nQUIT\r\n");
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(script.as_bytes()).await.unwrap();
+
+        let response = until_closed(&mut client).await;
+
+        assert!(response.contains("552 5.3.4"), "{response}");
+        assert!(response.contains("503 5.5.1 RCPT first") && !response.ends_with("354"), "{response}");
+        assert!(store.list().is_empty());
     }
 
     #[tokio::test]
