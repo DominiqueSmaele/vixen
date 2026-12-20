@@ -1502,7 +1502,8 @@ pub fn html_to_text(html: &str) -> String {
 }
 
 fn attribute(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_lowercase();
+    // ASCII only, so every offset in `lower` is the same in `tag`.
+    let lower = tag.to_ascii_lowercase();
     let start = lower.find(&format!("{name}="))? + name.len() + 1;
     let rest = &tag[start..];
     let value = match rest.chars().next()? {
@@ -1555,12 +1556,14 @@ fn decode_entities(text: &str) -> String {
 
 /// Keep long output to its start and end.
 pub(super) fn cut(text: &str) -> String {
-    if text.len() <= MAX_OUTPUT {
+    // Counted in characters throughout: text in other scripts has several bytes per character.
+    let total = text.chars().count();
+    if total <= MAX_OUTPUT {
         return text.to_string();
     }
-    let head: String = text.chars().take(MAX_OUTPUT / 2).collect();
-    let tail: String = text.chars().rev().take(MAX_OUTPUT / 2).collect::<Vec<_>>().into_iter().rev().collect();
-    format!("{head}\n… {} characters cut …\n{tail}", text.chars().count() - head.chars().count() - tail.chars().count())
+    let head_end = text.char_indices().nth(MAX_OUTPUT / 2).map_or(text.len(), |(index, _)| index);
+    let tail_start = text.char_indices().nth(total - MAX_OUTPUT / 2).map_or(text.len(), |(index, _)| index);
+    format!("{}\n… {} characters cut …\n{}", &text[..head_end], total - MAX_OUTPUT / 2 * 2, &text[tail_start..])
 }
 
 #[cfg(test)]
@@ -1832,6 +1835,27 @@ mod tests {
         assert!(text.contains("- One") && text.contains("- Two — ✓"), "{text}");
         assert!(text.contains("| a | b"), "{text}");
         assert!(!text.contains("alert") && !text.contains("color") && !text.contains("hidden"), "{text}");
+    }
+
+    #[test]
+    fn links_keep_their_address_when_the_tag_has_letters_that_change_length_in_lower_case() {
+        // The Kelvin sign is three bytes and its lower case one; İ is two bytes and its lower case three.
+        let kelvin = html_to_text("<p><a title=\"\u{212A}\u{212A}\u{212A}\u{212A}\" href=\"https://ok.test/\">start</a></p>");
+        assert!(kelvin.contains("start (https://ok.test/)"), "{kelvin}");
+        let dotted = html_to_text("<p><a title=\"\u{130}\u{130}\u{130}\" href=\"https://ok.test/\u{e9}\">start</a></p>");
+        assert!(dotted.contains("start (https://ok.test/\u{e9})"), "{dotted}");
+    }
+
+    #[test]
+    fn long_output_in_other_scripts_is_cut_to_its_start_and_end_without_crashing() {
+        let short = "\u{e9}".repeat(MAX_OUTPUT - 1);
+        assert_eq!(cut(&short), short, "fewer characters than the limit, though more bytes, stays whole");
+        let long = format!("{}{}", "\u{65e5}".repeat(MAX_OUTPUT), "\u{672c}".repeat(MAX_OUTPUT));
+        let kept = cut(&long);
+        let (head, rest) = kept.split_once('\n').unwrap();
+        assert_eq!(head, "\u{65e5}".repeat(MAX_OUTPUT / 2));
+        assert!(rest.starts_with(&format!("\u{2026} {MAX_OUTPUT} characters cut \u{2026}\n")), "{}", rest.chars().take(40).collect::<String>());
+        assert!(rest.ends_with(&"\u{672c}".repeat(MAX_OUTPUT / 2)));
     }
 
     #[test]
