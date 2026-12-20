@@ -255,6 +255,12 @@ pub struct Preferences {
     /// Agents look up the project's code in Vixen's code map instead of reading whole files.
     #[serde(default = "yes")]
     pub code_map: bool,
+    /// A new task pulls the base branch first when the local one is only behind the remote's.
+    #[serde(default = "yes")]
+    pub pull_base_branch: bool,
+    /// Agents suggest one task per feature when asked for several at once, and start them.
+    #[serde(default = "yes")]
+    pub split_requests: bool,
     pub editor: String,
     pub terminal: String,
     pub sound: String,
@@ -290,6 +296,8 @@ impl Default for Preferences {
             subagent_model: String::new(),
             clear_leftover_folders: true,
             code_map: true,
+            pull_base_branch: true,
+            split_requests: true,
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             sound: "Glass".into(),
@@ -428,6 +436,8 @@ mod tests {
         assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
         assert!(preferences.clear_leftover_folders, "and leftover folders cleared");
         assert!(preferences.code_map, "and the code map on");
+        assert!(preferences.pull_base_branch, "and the base branch pulled before a task starts");
+        assert!(preferences.split_requests, "and big requests split into tasks");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert!(preferences.check_for_updates, "and Vixen looking for updates");
         assert_eq!(preferences.sound, "Glass");

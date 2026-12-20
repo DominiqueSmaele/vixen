@@ -307,6 +307,12 @@ function agentsSectionHtml(view: SettingsView): string {
                 toggleHtml('worktree_when_needed', preferences.worktree_when_needed ?? true),
             ) +
                 rowHtml('Code map', 'Agents look up your code instead of reading whole files.', toggleHtml('code_map', preferences.code_map ?? true)) +
+                rowHtml('Split big requests', 'Agents suggest one task per feature you ask for.', toggleHtml('split_requests', preferences.split_requests ?? true)) +
+                rowHtml(
+                    'Pull before starting',
+                    'When your base branch is behind, a new task pulls it first.',
+                    toggleHtml('pull_base_branch', preferences.pull_base_branch ?? true),
+                ) +
                 rowHtml(
                     'Agents at once',
                     escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)),

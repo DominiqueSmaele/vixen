@@ -417,6 +417,78 @@ async fn a_new_agent_starts_from_what_was_merged_on_origin_when_the_local_main_l
     assert_eq!(git::run(&remote, &["log", "--format=%s", "-2", "main"]).unwrap().lines().collect::<Vec<_>>(), ["Add made.txt", "Merged on GitHub"]);
 }
 
+/// Give the fixture's project an origin, and merge a pull request adding merged.txt there
+/// that the project's checkout hasn't fetched. Returns the origin's folder.
+fn merged_on_origin(fixture: &Fixture) -> PathBuf {
+    let repo = fixture.project.path.clone();
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["push", "-q", "--set-upstream", "origin", "main"]).unwrap();
+    let elsewhere = fixture.test.root.join("elsewhere");
+    git::run(&fixture.test.root, &["clone", "-q", remote.to_str().unwrap(), elsewhere.to_str().unwrap()]).unwrap();
+    std::fs::write(elsewhere.join("merged.txt"), "merged\n").unwrap();
+    git::run(&elsewhere, &["add", "merged.txt"]).unwrap();
+    git::run(&elsewhere, &["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "commit", "-q", "-m", "Merged on GitHub"]).unwrap();
+    git::run(&elsewhere, &["push", "-q", "origin", "main"]).unwrap();
+    remote
+}
+
+#[tokio::test]
+async fn a_new_task_pulls_the_local_main_first_when_it_only_lags_behind_origin() {
+    let fixture = Fixture::new("pull-base");
+    fixture.manager.set_options(AgentOptions { pull_base: true, ..AgentOptions::default() });
+    let repo = fixture.project.path.clone();
+    let remote = merged_on_origin(&fixture);
+
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(repo.join("merged.txt").is_file(), "the project's checkout has what was merged on origin");
+    assert!(view.agent.worktree.join("merged.txt").is_file(), "and so does the task");
+    let texts = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(texts.contains("Pulled origin/main into your local main first."), "{texts}");
+    assert!(!texts.contains("Started from origin/main"));
+    let changed: Vec<String> = fixture.manager.diff(&id).await.unwrap().into_iter().map(|file| file.path).collect();
+    assert_eq!(changed, ["made.txt"], "what was pulled isn't counted as the agent's work");
+
+    assert_eq!(fixture.manager.merge(&id, "Add made.txt").await.unwrap(), "Merged into main and pushed.");
+    assert_eq!(git::run(&remote, &["log", "--format=%s", "-2", "main"]).unwrap().lines().collect::<Vec<_>>(), ["Add made.txt", "Merged on GitHub"]);
+}
+
+#[tokio::test]
+async fn a_new_task_leaves_the_checkout_alone_when_pulling_would_overwrite_uncommitted_files() {
+    let fixture = Fixture::new("pull-base-dirty");
+    fixture.manager.set_options(AgentOptions { pull_base: true, ..AgentOptions::default() });
+    let repo = fixture.project.path.clone();
+    merged_on_origin(&fixture);
+    std::fs::write(repo.join("merged.txt"), "the user's own\n").unwrap();
+    let main_before = git::run(&repo, &["rev-parse", "main"]).unwrap();
+
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(std::fs::read_to_string(repo.join("merged.txt")).unwrap(), "the user's own\n", "the user's file is untouched");
+    assert_eq!(git::run(&repo, &["rev-parse", "main"]).unwrap(), main_before, "and so is their main");
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("merged.txt")).unwrap(), "merged\n", "the task still starts from origin's main");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Started from origin/main"), "and says the checkout wasn't pulled");
+}
+
+#[tokio::test]
+async fn a_new_task_pulls_a_base_branch_that_is_not_checked_out() {
+    let fixture = Fixture::new("pull-base-elsewhere");
+    fixture.manager.set_options(AgentOptions { pull_base: true, ..AgentOptions::default() });
+    let repo = fixture.project.path.clone();
+    merged_on_origin(&fixture);
+    git::run(&repo, &["switch", "-q", "-c", "other"]).unwrap();
+
+    let picks = Picks { base_branch: Some("main".into()), ..Picks::default() };
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-write a file", picks).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    git::run(&repo, &["fetch", "-q", "origin"]).unwrap();
+    assert_eq!(git::run(&repo, &["rev-parse", "main"]).unwrap(), git::run(&repo, &["rev-parse", "origin/main"]).unwrap(), "the local main moved up to origin's");
+    assert_eq!(git::current_branch(&repo).unwrap(), "other", "the checkout stays on its own branch");
+    assert!(view.agent.worktree.join("merged.txt").is_file());
+}
+
 #[tokio::test]
 async fn a_branch_moved_onto_what_was_merged_on_origin_counts_only_its_own_changes() {
     let fixture = Fixture::new("moved-onto-origin");
@@ -3783,6 +3855,53 @@ async fn a_reviewer_reads_the_authors_worktree_without_editing_and_hands_back_it
 }
 
 #[tokio::test]
+async fn agents_that_change_code_are_told_to_write_down_and_test_the_rules_a_change_keeps_but_reviewers_are_not() {
+    let fixture = Fixture::new("careful");
+    let author = fixture.manager.create(&fixture.project.id, "please-write something").unwrap().agent;
+    fixture.wait_for(&author.id, AgentStatus::Idle).await;
+    let reviewer = fixture.manager.review(&author.id).unwrap().agent;
+    fixture.wait_for(&reviewer.id, AgentStatus::Idle).await;
+
+    let log = fixture.log();
+    // Each launch logs its arguments, system prompt and all, then an `env` line.
+    let launches: Vec<&str> = log.split("\nenv BASE=").filter(|launch| launch.contains("--append-system-prompt")).collect();
+    let (reviewers, authors): (Vec<&str>, Vec<&str>) = launches.iter().partition(|line| line.contains("You are a code reviewer"));
+    assert!(!authors.is_empty() && authors.iter().all(|line| line.contains("first write down the rules it must always keep")), "{log}");
+    assert!(!reviewers.is_empty() && reviewers.iter().all(|line| !line.contains("write down the rules")), "{log}");
+}
+
+#[tokio::test]
+async fn a_second_reviewer_reads_the_first_review_and_the_authors_answer_and_diffs_what_changed_since() {
+    let fixture = Fixture::new("review-rounds");
+    let author = fixture.manager.create(&fixture.project.id, "please-write something").unwrap().agent;
+    let author = fixture.wait_for(&author.id, AgentStatus::Idle).await.agent;
+    let first = fixture.manager.review(&author.id).unwrap().agent;
+    assert_eq!(user_texts(&fixture.manager.transcript(&first.id).unwrap()), ["Review the changes on this branch."]);
+    fixture.wait_for(&first.id, AgentStatus::Idle).await;
+    let log = fixture.log();
+    assert!(log.contains("A finding blocks merging when") && log.contains("`Verdict: ready to merge` when nothing blocks"), "{log}");
+
+    fixture.manager.send_review(&first.id).unwrap();
+    let handoff = user_texts(&fixture.manager.transcript(&author.id).unwrap()).last().unwrap().clone();
+    assert!(handoff.starts_with("A reviewer looked at your changes.") && handoff.contains("whole branch"), "{handoff}");
+    assert!(handoff.ends_with("\n\nGot it"), "the review itself follows: {handoff}");
+    fixture.wait_for(&author.id, AgentStatus::Idle).await;
+    // The author's fix, and the first reviewer gone: earlier rounds are kept in the author's conversation.
+    std::fs::write(author.worktree.join("fixed.txt"), "fixed\n").unwrap();
+    fixture.manager.discard(&first.id).await.unwrap();
+
+    let second = fixture.manager.review(&author.id).unwrap().agent;
+    fixture.wait_for(&second.id, AgentStatus::Idle).await;
+    let asked = user_texts(&fixture.manager.transcript(&second.id).unwrap())[0].clone();
+    assert!(asked.contains("review round 2"), "{asked}");
+    assert!(asked.contains("## Review 1\n\nGot it") && asked.contains("## The author's answer to review 1\n\nGot it"), "{asked}");
+    let diff = asked.split('`').find(|part| part.starts_with("git diff ")).expect("a diff since the last review");
+    let commits: Vec<&str> = diff.split(' ').skip(2).collect();
+    let changed = git::run(&author.worktree, &["diff", "--name-only", commits[0], commits[1]]).unwrap();
+    assert_eq!(changed.trim(), "fixed.txt", "it shows only what changed since the first review, untracked files too");
+}
+
+#[tokio::test]
 async fn reviews_and_follow_ups_start_their_agent_from_the_main_thread_too() {
     // Tauri runs plain commands on its main thread, outside the async runtime.
     let fixture = Fixture::new("main-thread");
@@ -3946,6 +4065,37 @@ async fn mcp(port: u16, token: &str, method: &str, params: Value) -> Value {
 async fn tool_names(port: u16, token: &str) -> Vec<String> {
     let listed = mcp(port, token, "tools/list", json!({})).await;
     listed["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn an_agent_the_user_started_splits_a_request_into_tasks_while_the_setting_is_on() {
+    let fixture = Fixture::new("split-requests");
+    let (hub, port) = with_hub(&fixture, false).await;
+    let asked = fixture.manager.create(&fixture.project.id, "Add search, phone alerts and a usage chart").unwrap().agent;
+    fixture.wait_for(&asked.id, AgentStatus::Idle).await;
+    let token = hub.token_for(&asked.id);
+    assert!(!tool_names(port, &token).await.contains(&"task_start".to_string()), "not while the setting is off");
+
+    fixture.manager.set_options(AgentOptions { split_requests: true, ..AgentOptions::default() });
+    assert!(tool_names(port, &token).await.contains(&"task_start".to_string()));
+    let called = mcp(port, &token, "tools/call", json!({"name": "task_start", "arguments": {"task": "please-write the phone alerts"}})).await;
+    let said = called["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(said.starts_with("Started the task “"), "{called}");
+    let started = fixture.manager.views().into_iter().map(|view| view.agent).find(|agent| agent.id != asked.id).expect("a new task");
+    assert_eq!((started.role, started.parent_id.clone(), started.base_branch.clone()), (Role::Solo, None, "main".to_string()), "a task of its own, like one the user started");
+    let started = fixture.wait_for(&started.id, AgentStatus::Idle).await.agent;
+    assert_eq!(user_texts(&fixture.manager.transcript(&started.id).unwrap())[0], "please-write the phone alerts");
+    assert!(started.worktree.join("made.txt").is_file());
+
+    // Agents started from here on hear when to use it; workers and reviewers never get it.
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead", Picks { lead: true, ..Picks::default() }).unwrap().agent;
+    fixture.wait_for(&lead.id, AgentStatus::Idle).await;
+    assert!(fixture.log().contains("suggest one task per feature before you start"));
+    crate::hub::team::call(&fixture.manager, &lead.id, "agent_spawn", &json!({ "task": "Tidy the readme" })).await.unwrap();
+    let worker = fixture.manager.children(&lead.id)[0].clone();
+    assert!(!tool_names(port, &hub.token_for(&worker.id)).await.contains(&"task_start".to_string()));
+    assert!(fixture.manager.start_task(&worker.id, "Anything").unwrap_err().contains("Only an agent the user started"));
+    fixture.wait_for(&worker.id, AgentStatus::Idle).await;
 }
 
 #[tokio::test]

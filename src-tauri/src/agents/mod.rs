@@ -19,6 +19,7 @@ pub mod git;
 mod plan;
 pub mod pull_request;
 mod queue;
+mod review;
 pub mod setup;
 pub mod shell_env;
 pub mod spending;
@@ -529,6 +530,12 @@ pub struct AgentOptions {
     pub clear_leftover_folders: bool,
     /// Agents get the code map's tools, and Vixen keeps a map of each project's code.
     pub code_map: bool,
+    /// When the local base branch is only behind the remote one, a new task pulls it first,
+    /// so the user's own checkout has what the task starts from.
+    pub pull_base: bool,
+    /// Agents the user started suggest one task per feature when asked for several at once,
+    /// and start those tasks once the user agrees.
+    pub split_requests: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
 }
@@ -553,6 +560,8 @@ impl Default for AgentOptions {
             subagents_pick_model: true,
             clear_leftover_folders: true,
             code_map: true,
+            pull_base: false,
+            split_requests: false,
             linear: None,
         }
     }
@@ -1834,6 +1843,7 @@ impl AgentManager {
         let repo = project.path.clone();
         let settings = project.settings.clone();
         let target = worktree.clone();
+        let pull_base = self.options.lock().unwrap().pull_base;
         let (commit, copied, notice) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, Option<Entry>), String> {
             let (commit, notice) = match (branch_from, fork) {
                 (archive::Branch::Existing { work }, _) => (git::add_worktree(&repo, &target, &branch)?, work.map(|work| archive::put_back_work(&target, &work))),
@@ -1845,11 +1855,19 @@ impl AgentManager {
                 // Vixen's own. Otherwise what was merged on the remote isn't left out.
                 (archive::Branch::New, None) if picked || base.starts_with(BRANCH_PREFIX) => (git::create_worktree(&repo, &target, &branch, &base)?, None),
                 (archive::Branch::New, None) => {
-                    let start = git::freshest_start(&repo, &base);
-                    let note = (start != base).then(|| Entry::Notice {
-                        text: format!("Started from {start}, which has commits your local {base} doesn't have yet. Pull {base} to get them in your own checkout too."),
-                        is_error: false,
-                    });
+                    let mut start = git::freshest_start(&repo, &base);
+                    let mut text = None;
+                    if start != base {
+                        // Pulled, both start from the same commit; if git refuses, the task still starts from the remote's.
+                        text = Some(if pull_base && git::fast_forward(&repo, &base, &start).is_ok() {
+                            let pulled = format!("Pulled {start} into your local {base} first.");
+                            start.clone_from(&base);
+                            pulled
+                        } else {
+                            format!("Started from {start}, which has commits your local {base} doesn't have yet. Pull {base} to get them in your own checkout too.")
+                        });
+                    }
+                    let note = text.map(|text| Entry::Notice { text, is_error: false });
                     (git::create_worktree(&repo, &target, &branch, &start)?, note)
                 }
             };
@@ -2087,6 +2105,9 @@ impl AgentManager {
         let mut instructions =
             if looking { looking_prompt(&project.path, &worktree, &base, &options.instructions) } else { system_prompt(&worktree, &branch, &base, &options.instructions) };
         instructions.push_str(&environment_prompt(&env));
+        if role != Role::Reviewer {
+            instructions.push_str(CAREFUL_PROMPT);
+        }
         instructions.push_str(&self.team_prompt(&agent_now));
         if let Some(tools) = &tools {
             instructions.push_str(&tools.instructions(id));
@@ -2501,6 +2522,11 @@ impl AgentManager {
         self.options.lock().unwrap().code_map
     }
 
+    /// Whether agents the user started may suggest splitting a request into tasks, and start them.
+    pub fn split_requests_on(&self) -> bool {
+        self.options.lock().unwrap().split_requests
+    }
+
     /// Let go of project maps no lookup has used for a while, for as long as Vixen runs.
     pub fn unload_idle_code_maps(self: &Arc<Self>) {
         let manager = Arc::downgrade(self);
@@ -2860,6 +2886,13 @@ impl AgentManager {
 
 /// Why an archived task can't do what it's asked.
 const ARCHIVED: &str = "This task is archived. Restore it to carry on with it.";
+
+/// Told to every agent that changes code: the bugs reviews kept finding were rules nobody
+/// wrote down, broken in one place after another, and races nobody tested.
+const CAREFUL_PROMPT: &str = "\n\nWhen a change coordinates processes, git, the network or several agents, first write down the rules it must always keep, \
+such as \"only the commit that was reviewed is merged\" or \"one git operation per worktree at a time\". \
+Test each rule, including two things happening at once and a step that fails halfway. \
+Before you say you're done, read your own diff as a reviewer would, looking for places that break those rules.";
 
 /// Told to Claude Code agents on Vixen's tools, whose tool names differ from Claude Code's own.
 const VIXEN_TOOLS_PROMPT: &str = "\n\nYour tools for files, search, the web and commands are Vixen's, in the `vixen` MCP server: \

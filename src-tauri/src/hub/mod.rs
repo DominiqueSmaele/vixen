@@ -5,6 +5,7 @@ mod browser;
 mod code;
 pub mod http;
 mod mail_api;
+mod tasks;
 pub mod team;
 mod tools;
 mod webhook_api;
