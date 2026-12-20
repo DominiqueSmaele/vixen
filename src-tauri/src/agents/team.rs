@@ -97,6 +97,26 @@ impl AgentManager {
         self.create_agent(&lead.project_id, task, picks, Some(&lead), role, true)
     }
 
+    /// Start a task of its own for part of what the user asked `from`, an agent the user
+    /// started: in the same project, from the same base branch, on the same model and mode.
+    pub fn start_task(self: &Arc<Self>, from: &str, prompt: &str) -> Result<AgentView, String> {
+        let agent = self.agent(from)?;
+        if !matches!(agent.role, Role::Solo | Role::Lead) {
+            return Err("Only an agent the user started can start tasks.".into());
+        }
+        if agent.archived.is_some() {
+            return Err(super::ARCHIVED.into());
+        }
+        let picks = Picks {
+            choice: agent.choice.clone(),
+            effort: agent.effort.clone(),
+            permission_mode: agent.permission_mode.clone(),
+            base_branch: Some(agent.base_branch.clone()),
+            ..Picks::default()
+        };
+        self.create_picked(&agent.project_id, prompt, picks)
+    }
+
     /// Have another agent review this one's changes. Its review is for the user, who can pass it on.
     pub fn review(self: &Arc<Self>, id: &str) -> Result<AgentView, String> {
         let author = self.agent(id)?;

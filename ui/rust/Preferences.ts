@@ -69,7 +69,11 @@ code_map: boolean,
 /**
  * A new task pulls the base branch first when the local one is only behind the remote's.
  */
-pull_base_branch: boolean, editor: string, terminal: string, sound: string, 
+pull_base_branch: boolean, 
+/**
+ * Agents suggest one task per feature when asked for several at once, and start them.
+ */
+split_requests: boolean, editor: string, terminal: string, sound: string, 
 /**
  * Show a macOS banner when an agent needs you and Vixen is in the background.
  */

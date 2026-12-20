@@ -533,6 +533,9 @@ pub struct AgentOptions {
     /// When the local base branch is only behind the remote one, a new task pulls it first,
     /// so the user's own checkout has what the task starts from.
     pub pull_base: bool,
+    /// Agents the user started suggest one task per feature when asked for several at once,
+    /// and start those tasks once the user agrees.
+    pub split_requests: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
 }
@@ -558,6 +561,7 @@ impl Default for AgentOptions {
             clear_leftover_folders: true,
             code_map: true,
             pull_base: false,
+            split_requests: false,
             linear: None,
         }
     }
@@ -2516,6 +2520,11 @@ impl AgentManager {
     /// Whether agents get the code map's tools.
     pub fn code_map_on(&self) -> bool {
         self.options.lock().unwrap().code_map
+    }
+
+    /// Whether agents the user started may suggest splitting a request into tasks, and start them.
+    pub fn split_requests_on(&self) -> bool {
+        self.options.lock().unwrap().split_requests
     }
 
     /// Let go of project maps no lookup has used for a while, for as long as Vixen runs.

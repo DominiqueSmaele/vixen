@@ -4068,6 +4068,37 @@ async fn tool_names(port: u16, token: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn an_agent_the_user_started_splits_a_request_into_tasks_while_the_setting_is_on() {
+    let fixture = Fixture::new("split-requests");
+    let (hub, port) = with_hub(&fixture, false).await;
+    let asked = fixture.manager.create(&fixture.project.id, "Add search, phone alerts and a usage chart").unwrap().agent;
+    fixture.wait_for(&asked.id, AgentStatus::Idle).await;
+    let token = hub.token_for(&asked.id);
+    assert!(!tool_names(port, &token).await.contains(&"task_start".to_string()), "not while the setting is off");
+
+    fixture.manager.set_options(AgentOptions { split_requests: true, ..AgentOptions::default() });
+    assert!(tool_names(port, &token).await.contains(&"task_start".to_string()));
+    let called = mcp(port, &token, "tools/call", json!({"name": "task_start", "arguments": {"task": "please-write the phone alerts"}})).await;
+    let said = called["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(said.starts_with("Started the task “"), "{called}");
+    let started = fixture.manager.views().into_iter().map(|view| view.agent).find(|agent| agent.id != asked.id).expect("a new task");
+    assert_eq!((started.role, started.parent_id.clone(), started.base_branch.clone()), (Role::Solo, None, "main".to_string()), "a task of its own, like one the user started");
+    let started = fixture.wait_for(&started.id, AgentStatus::Idle).await.agent;
+    assert_eq!(user_texts(&fixture.manager.transcript(&started.id).unwrap())[0], "please-write the phone alerts");
+    assert!(started.worktree.join("made.txt").is_file());
+
+    // Agents started from here on hear when to use it; workers and reviewers never get it.
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead", Picks { lead: true, ..Picks::default() }).unwrap().agent;
+    fixture.wait_for(&lead.id, AgentStatus::Idle).await;
+    assert!(fixture.log().contains("suggest one task per feature before you start"));
+    crate::hub::team::call(&fixture.manager, &lead.id, "agent_spawn", &json!({ "task": "Tidy the readme" })).await.unwrap();
+    let worker = fixture.manager.children(&lead.id)[0].clone();
+    assert!(!tool_names(port, &hub.token_for(&worker.id)).await.contains(&"task_start".to_string()));
+    assert!(fixture.manager.start_task(&worker.id, "Anything").unwrap_err().contains("Only an agent the user started"));
+    fixture.wait_for(&worker.id, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
 #[ignore = "starts a real browser: npm run test:browser"]
 async fn real_browser_screenshots_reach_the_model_and_claude_code() {
     let site = crate::browser::tests::site().await;
