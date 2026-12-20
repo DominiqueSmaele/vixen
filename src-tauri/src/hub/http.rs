@@ -124,19 +124,16 @@ pub(crate) async fn read_line_within<R: AsyncBufRead + Unpin>(reader: &mut R, li
 async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R, max_body: usize) -> std::io::Result<Option<Request>> {
     let invalid = |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string());
     let too_big = || std::io::Error::new(std::io::ErrorKind::FileTooLarge, "The request body is too big.");
+    let head_too_big = |_| invalid("The request head is too big.");
     let mut head = Vec::new();
     loop {
-        let mut line = Vec::new();
-        if reader.read_until(b'\n', &mut line).await? == 0 {
+        let Some(line) = read_line_within(reader, MAX_HEAD - head.len()).await.map_err(head_too_big)? else {
             return if head.is_empty() { Ok(None) } else { Err(invalid("The request broke off.")) };
-        }
+        };
         if head.is_empty() && (line == b"\r\n" || line == b"\n") {
             continue;
         }
         head.extend_from_slice(&line);
-        if head.len() > MAX_HEAD {
-            return Err(invalid("The request head is too big."));
-        }
         if line == b"\r\n" || line == b"\n" {
             break;
         }
@@ -163,8 +160,8 @@ async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R, max_body: usiz
 
     if request.header("transfer-encoding").is_some_and(|value| value.to_ascii_lowercase().contains("chunked")) {
         loop {
-            let mut size = String::new();
-            reader.read_line(&mut size).await?;
+            let size = read_line_within(reader, MAX_HEAD).await.map_err(head_too_big)?.ok_or_else(|| invalid("The request broke off."))?;
+            let size = String::from_utf8_lossy(&size);
             let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or_default(), 16).map_err(|_| invalid("Bad chunk size."))?;
             if request.body.len() + size > max_body {
                 return Err(too_big());
@@ -174,10 +171,7 @@ async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R, max_body: usiz
             if size == 0 {
                 // Trailers, if any, end with an empty line.
                 if chunk != b"\r\n" {
-                    let mut rest = String::new();
-                    while reader.read_line(&mut rest).await? > 2 {
-                        rest.clear();
-                    }
+                    while read_line_within(reader, MAX_HEAD).await.map_err(head_too_big)?.is_some_and(|line| line.len() > 2) {}
                 }
                 break;
             }
@@ -293,6 +287,30 @@ mod tests {
         assert_eq!(read_line_within(&mut two, 1024).await.unwrap().as_deref(), Some(&b"short\n"[..]));
         assert_eq!(read_line_within(&mut two, 1024).await.unwrap().as_deref(), Some(&b"last"[..]));
         assert_eq!(read_line_within(&mut two, 1024).await.unwrap(), None);
+    }
+
+    /// What a server answering every request with 200 says to `request`, sent on its own connection.
+    async fn answer_to(request: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, |request: Request| async move { Response::text(200, format!("got {} bytes", request.body.len())) }));
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        // The server may answer and hang up before it has read all of it.
+        let _ = stream.write_all(request).await;
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
+        assert!(read.is_ok(), "no answer: {}", String::from_utf8_lossy(&answer));
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_header_that_never_ends_is_turned_away_before_it_fills_the_memory() {
+        let mut request = b"GET / HTTP/1.1\r\nx-endless: ".to_vec();
+        request.extend(std::iter::repeat_n(b'x', MAX_HEAD * 4));
+
+        let answer = answer_to(&request).await;
+
+        assert!(answer.starts_with("HTTP/1.1 400") && answer.contains("The request head is too big."), "{answer}");
     }
 
     #[tokio::test]
