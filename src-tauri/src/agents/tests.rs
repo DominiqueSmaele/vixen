@@ -4072,6 +4072,9 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 changed_files: Vec::new(),
                 behind: 0,
                 base_files: Vec::new(),
+                snapshot: String::new(),
+                base_conflicts: None,
+                conflicts: std::collections::BTreeMap::new(),
                 checkpoints: Vec::new(),
                 note: None,
                 interrupted: false,
@@ -5448,6 +5451,57 @@ async fn agents_see_what_others_change_and_catch_up_with_their_base_branch() {
     assert_eq!(std::fs::read_to_string(c_tree.join("made.txt")).unwrap(), "mine\n");
     assert_eq!(git::run(&c_tree, &["rev-parse", "HEAD"]).unwrap(), c_head);
     assert_eq!(fixture.agent(&c).agent.behind, 1);
+}
+
+#[tokio::test]
+async fn only_changes_to_the_same_lines_count_as_conflicts_with_main_and_other_tasks() {
+    let fixture = Fixture::new("real-conflicts");
+    let repo = fixture.project.path.clone();
+    let list = |first: &str, last: &str| format!("{first}\ntwo\nthree\nfour\nfive\nsix\n{last}\n");
+    std::fs::write(repo.join("list.txt"), list("one", "seven")).unwrap();
+    git::run(&repo, &["add", "list.txt"]).unwrap();
+    git::run(&repo, &["commit", "-q", "-m", "List"]).unwrap();
+    let ids: Vec<String> = ["First", "Second", "Third"].iter().map(|title| fixture.manager.create(&fixture.project.id, title).unwrap().agent.id).collect();
+    let (first, second, third) = (&ids[0], &ids[1], &ids[2]);
+    for id in &ids {
+        fixture.wait_for(id, AgentStatus::Idle).await;
+    }
+    let write = |id: &str, text: String| std::fs::write(fixture.agent(id).agent.worktree.join("list.txt"), text).unwrap();
+    write(first, list("ONE", "seven"));
+    write(second, list("one", "SEVEN"));
+    write(third, list("uno", "seven"));
+    for id in &ids {
+        fixture.manager.measure(id).await.unwrap();
+    }
+    let conflicts = |id: &str, other: &str| fixture.agent(id).agent.conflicts.get(other).cloned();
+    assert_eq!(conflicts(first, second), Some(vec![]), "the other end of the same file merges cleanly");
+    assert_eq!(conflicts(second, first), Some(vec![]));
+    assert_eq!(conflicts(first, third), Some(vec!["list.txt".to_string()]), "the same line doesn't");
+    assert_eq!(conflicts(third, first), Some(vec!["list.txt".to_string()]), "and both know it");
+
+    // The third agent comes round to the first one's line: measuring it clears the conflict on both.
+    write(third, list("ONE", "seven"));
+    fixture.manager.measure(third).await.unwrap();
+    assert_eq!((conflicts(first, third), conflicts(third, first)), (Some(vec![]), Some(vec![])));
+
+    // Main moves on at the end of the list.
+    std::fs::write(repo.join("list.txt"), list("one", "siete")).unwrap();
+    git::run(&repo, &["commit", "-q", "-am", "Siete"]).unwrap();
+    for id in [first, second] {
+        fixture.manager.measure(id).await.unwrap();
+    }
+    let (one, two) = (fixture.agent(first).agent, fixture.agent(second).agent);
+    assert_eq!((one.behind, one.base_files.clone(), one.base_conflicts.clone()), (1, vec!["list.txt".to_string()], Some(vec![])), "both changed it, without conflict");
+    assert_eq!(two.base_conflicts, Some(vec!["list.txt".to_string()]));
+    assert!(git::run(&one.worktree, &["status", "--porcelain"]).unwrap().contains(" M list.txt"), "still uncommitted");
+    assert!(!git::run(&repo, &["for-each-ref", "--format=%(objectname)"]).unwrap().contains(&one.snapshot), "and no ref keeps the snapshot");
+}
+
+#[test]
+fn an_agent_saved_before_conflicts_were_merged_in_memory_warns_by_the_files_both_changed() {
+    let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"changed_files":["a.rs"],"behind":2,"base_files":["a.rs"],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
+    let saved: Saved = serde_json::from_str(saved).unwrap();
+    assert_eq!((saved.agent.snapshot.as_str(), saved.agent.base_conflicts.clone(), saved.agent.conflicts.len()), ("", None, 0));
 }
 
 #[tokio::test]

@@ -437,6 +437,33 @@ test('agents changing the same files are warned about, reviewers aside', () => {
     expect(logic.fileList(['a/b/one.rs', 'two.rs', 'three.rs', 'four.rs', 'five.rs'])).toBe('one.rs, two.rs, three.rs and 2 more');
 });
 
+test('once Vixen merged the work in memory, only files that really conflict are warned about', () => {
+    const mine = agent({
+        id: 'a',
+        project_id: 'p',
+        worktree: '/w/a',
+        changed_files: ['mod.rs', 'tests.rs'],
+        base_files: ['mod.rs'],
+        base_conflicts: [],
+        conflicts: { b: [], c: ['tests.rs'] },
+    });
+    const agents = [
+        mine,
+        agent({ id: 'b', project_id: 'p', worktree: '/w/b', changed_files: ['mod.rs'] }),
+        agent({ id: 'c', project_id: 'p', worktree: '/w/c', changed_files: ['mod.rs', 'tests.rs'] }),
+        agent({ id: 'd', project_id: 'p', worktree: '/w/d', changed_files: ['tests.rs'] }),
+    ];
+    expect(
+        logic.overlaps(mine, agents).map((overlap) => [overlap.agent.id, overlap.files]),
+        'b merges cleanly; d is not merged yet, so the shared file counts',
+    ).toStrictEqual([
+        ['c', ['tests.rs']],
+        ['d', ['tests.rs']],
+    ]);
+    expect(logic.baseClashes(mine), 'main changed mod.rs elsewhere in the file').toStrictEqual([]);
+    expect(logic.baseClashes({ ...mine, base_conflicts: ['mod.rs'] })).toStrictEqual(['mod.rs']);
+});
+
 test('queued tasks get a section of their own, oldest first, and only open tasks can be followed', () => {
     const agents = [
         agent({ id: 'q2', status: 'queued', created_at: '2026-12-15T10:02', updated_at: '2026-12-15T10:09', project_id: 'p' }),

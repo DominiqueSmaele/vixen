@@ -681,8 +681,9 @@ function sidebarLayout(
 }
 
 /**
- * Other agents of the project that changed some of the same files as this one, as of
- * their last turns: merging both may conflict. A reviewer shares its author's worktree,
+ * Other agents of the project whose work conflicts with this one's, as of their last turns,
+ * with the files that do. Vixen merges both in memory to find out; until it has, or when git
+ * couldn't tell, every file both changed counts. A reviewer shares its author's worktree,
  * so it never counts.
  */
 function overlaps(agent: AgentView | null | undefined, agents: AgentView[]): { agent: AgentView; files: string[] }[] {
@@ -693,12 +694,20 @@ function overlaps(agent: AgentView | null | undefined, agents: AgentView[]): { a
     const projectId = agent.project_id;
     return agents
         .filter((other) => other.id !== id && other.project_id === projectId && other.role !== 'reviewer' && other.worktree !== worktree)
-        .map((other) => ({ agent: other, files: (other.changed_files ?? []).filter((file) => mine.has(file)) }))
+        .map((other) => {
+            const both = (other.changed_files ?? []).filter((file) => mine.has(file));
+            const merged = agent.conflicts?.[other.id];
+            return { agent: other, files: both.length && merged ? merged : both };
+        })
         .filter((overlap) => overlap.files.length > 0);
 }
 
-/** Files both the agent and its base branch changed since it branched off. */
+/**
+ * Files that conflict between the agent and what its base branch gained since it branched off.
+ * Until Vixen merged the two in memory, or when git couldn't tell, every file both changed.
+ */
 function baseClashes(agent: AgentView | null | undefined): string[] {
+    if (agent?.base_conflicts) return agent.base_conflicts;
     const theirs = new Set(agent?.base_files ?? []);
     return (agent?.changed_files ?? []).filter((file) => theirs.has(file));
 }

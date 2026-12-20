@@ -110,6 +110,18 @@ changed_files: Array<string>,
  */
 behind: number, base_files: Array<string>, 
 /**
+ * The files that really conflict with its base branch, found by merging the two in memory.
+ * None when git couldn't tell, as for files saved before Vixen looked: then the screen
+ * warns about every file both changed.
+ */
+base_conflicts: Array<string> | null, 
+/**
+ * For each other agent of the project that changed some of the same files, by id: the files
+ * that really conflict when both are merged. An agent left out wasn't checked, and the screen
+ * then warns about every file both changed.
+ */
+conflicts: { [key in string]: Array<string> }, 
+/**
  * Snapshots of its files from before each turn, to go back to.
  */
 checkpoints: Array<Checkpoint>, 
