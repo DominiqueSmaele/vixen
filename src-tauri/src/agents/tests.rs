@@ -2799,6 +2799,28 @@ async fn a_stack_change_that_comes_while_a_branch_is_rebased_is_made_after_it() 
 }
 
 #[tokio::test]
+async fn a_fork_of_a_task_that_still_owes_its_stack_a_change_makes_it_too() {
+    let fixture = Fixture::new("stack-fork-owed");
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+    // Working while the task below is discarded: its branch changes after its turn.
+    fixture.manager.update(&above, |saved| saved.agent.status = AgentStatus::Working).unwrap();
+    fixture.manager.discard(&below).await.unwrap();
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("was discarded")).await;
+    fixture.manager.update(&above, |saved| saved.agent.status = AgentStatus::Idle).unwrap();
+    assert!(fixture.manager.agent(&above).unwrap().restack.drop.is_some());
+
+    let fork = fixture.manager.fork(&above, None).unwrap().agent.id;
+    let fork_tree = fixture.wait_for(&fork, AgentStatus::Idle).await.agent.worktree;
+    fixture.wait_until(|| fixture.manager.agent(&fork).is_ok_and(|agent| agent.restack.is_empty())).await;
+    assert!(!fork_tree.join("made.txt").exists(), "the discarded work is off the fork too");
+    assert_eq!(std::fs::read_to_string(fork_tree.join("more.txt")).unwrap(), "more\n", "its own work stays");
+}
+
+#[tokio::test]
 async fn a_task_merged_after_main_moved_on_has_its_old_commits_taken_off_the_tasks_built_on_it() {
     let fixture = Fixture::new("stack-merged-rebased");
     let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;

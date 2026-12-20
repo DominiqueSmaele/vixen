@@ -180,7 +180,9 @@ impl AgentManager {
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             // Built on the same task: it moves with the source when that task leaves.
             stacked_on: source.stacked_on.clone(),
-            restack: super::stack::Owed::default(),
+            // It starts from the source's commits, so a discarded task's still come off. What was
+            // merged into the source's branch on GitHub is the source's to take in.
+            restack: super::stack::Owed { drop: source.restack.drop.clone(), ..super::stack::Owed::default() },
             created_at: now,
             updated_at: now,
         };
@@ -210,6 +212,7 @@ impl AgentManager {
             if manager.update(&fork_id, |saved| saved.agent.status = AgentStatus::Idle).is_ok() {
                 manager.emit_agent(&fork_id);
                 manager.refresh_standing(&fork_id);
+                manager.settle_soon(&fork_id);
                 manager.start_queued();
             }
         });
