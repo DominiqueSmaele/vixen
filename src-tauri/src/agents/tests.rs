@@ -3855,6 +3855,37 @@ async fn a_reviewer_reads_the_authors_worktree_without_editing_and_hands_back_it
 }
 
 #[tokio::test]
+async fn a_second_reviewer_reads_the_first_review_and_the_authors_answer_and_diffs_what_changed_since() {
+    let fixture = Fixture::new("review-rounds");
+    let author = fixture.manager.create(&fixture.project.id, "please-write something").unwrap().agent;
+    let author = fixture.wait_for(&author.id, AgentStatus::Idle).await.agent;
+    let first = fixture.manager.review(&author.id).unwrap().agent;
+    assert_eq!(user_texts(&fixture.manager.transcript(&first.id).unwrap()), ["Review the changes on this branch."]);
+    fixture.wait_for(&first.id, AgentStatus::Idle).await;
+    let log = fixture.log();
+    assert!(log.contains("A finding blocks merging when") && log.contains("`Verdict: ready to merge` when nothing blocks"), "{log}");
+
+    fixture.manager.send_review(&first.id).unwrap();
+    let handoff = user_texts(&fixture.manager.transcript(&author.id).unwrap()).last().unwrap().clone();
+    assert!(handoff.starts_with("A reviewer looked at your changes.") && handoff.contains("whole branch"), "{handoff}");
+    assert!(handoff.ends_with("\n\nGot it"), "the review itself follows: {handoff}");
+    fixture.wait_for(&author.id, AgentStatus::Idle).await;
+    // The author's fix, and the first reviewer gone: earlier rounds are kept in the author's conversation.
+    std::fs::write(author.worktree.join("fixed.txt"), "fixed\n").unwrap();
+    fixture.manager.discard(&first.id).await.unwrap();
+
+    let second = fixture.manager.review(&author.id).unwrap().agent;
+    fixture.wait_for(&second.id, AgentStatus::Idle).await;
+    let asked = user_texts(&fixture.manager.transcript(&second.id).unwrap())[0].clone();
+    assert!(asked.contains("review round 2"), "{asked}");
+    assert!(asked.contains("## Review 1\n\nGot it") && asked.contains("## The author's answer to review 1\n\nGot it"), "{asked}");
+    let diff = asked.split('`').find(|part| part.starts_with("git diff ")).expect("a diff since the last review");
+    let commits: Vec<&str> = diff.split(' ').skip(2).collect();
+    let changed = git::run(&author.worktree, &["diff", "--name-only", commits[0], commits[1]]).unwrap();
+    assert_eq!(changed.trim(), "fixed.txt", "it shows only what changed since the first review, untracked files too");
+}
+
+#[tokio::test]
 async fn reviews_and_follow_ups_start_their_agent_from_the_main_thread_too() {
     // Tauri runs plain commands on its main thread, outside the async runtime.
     let fixture = Fixture::new("main-thread");

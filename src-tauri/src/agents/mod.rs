@@ -19,6 +19,7 @@ pub mod git;
 mod plan;
 pub mod pull_request;
 mod queue;
+mod review;
 pub mod setup;
 pub mod shell_env;
 pub mod spending;

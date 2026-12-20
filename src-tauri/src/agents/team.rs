@@ -5,6 +5,7 @@
 
 use super::{
     Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, Saved, Serialize, Stamp, Tokens, Transcript, git, json, new_id,
+    review,
 };
 
 /// How much of a worker's final message a report quotes.
@@ -112,7 +113,10 @@ impl AgentManager {
             return Err("The agent is still working. Review it once it's done.".into());
         }
         let picks = Picks { choice: author.choice.clone(), effort: author.effort.clone(), ..Picks::default() };
-        self.create_agent(&author.project_id, REVIEW_TASK, picks, Some(&author), Role::Reviewer, false)
+        let rounds = self.with_agent(id, |saved| review::rounds(&saved.transcript, &saved.agent.checkpoints))?;
+        // Only needed to point a later round at what changed since the last one.
+        let now = if rounds.is_empty() { None } else { self.snapshot(id) };
+        self.create_agent(&author.project_id, &review::task(&rounds, now.as_deref()), picks, Some(&author), Role::Reviewer, false)
     }
 
     /// Hand a reviewer's review to the agent it reviewed, to act on.
@@ -120,7 +124,7 @@ impl AgentManager {
         let reviewer = self.agent(id)?;
         let author = reviewer.parent_id.filter(|_| reviewer.role == Role::Reviewer).ok_or("That agent isn't a reviewer.")?;
         let review = self.last_message(id).ok_or("The reviewer hasn't written a review yet.")?;
-        self.send(&author, &format!("A reviewer looked at your changes. Address what's worth fixing, and say what you chose not to change and why.\n\n{review}"))
+        self.send(&author, &review::handoff(&review))
     }
 
     /// A reviewer works in its author's worktree, on its branch, from the same base.
@@ -298,9 +302,9 @@ impl AgentManager {
         };
         let message = self.last_message(&child.id).map(|text| clip(&text, REPORT_CHARS)).unwrap_or_default();
         let next = if child.role == Role::Reviewer {
-            "Fix what's worth fixing, or hand fixes to workers."
+            format!("{} Fix what blocks merging yourself or hand it to workers; of the follow-ups, fix what's quick and safe.", review::FIXING)
         } else {
-            "Check its changes (agent_read gives its diff summary; its files are in its worktree), then agent_merge it into your branch, send it follow-ups with agent_send, or agent_discard it."
+            "Check its changes (agent_read gives its diff summary; its files are in its worktree), then agent_merge it into your branch, send it follow-ups with agent_send, or agent_discard it.".to_string()
         };
         if message.is_empty() { format!("[Vixen] {head}\n\n{next}") } else { format!("[Vixen] {head} Its last message:\n\n{message}\n\n{next}") }
     }
@@ -322,10 +326,14 @@ impl AgentManager {
                 "\n\nYou are a code reviewer, working in the worktree of the agent “{}”. Review its changes: everything that differs from commit {} (see `git diff {}` and `git status` for new files). \
                  You can't edit files, and must not change anything another way either (no git commits, no formatting runs): the author works here too. You may run tests and read code. \
                  Report problems ranked by how much they matter, each with file and line, why it's a problem and a concrete fix. Look for bugs, missed cases, security holes, missing tests and code that doesn't fit the project's style. \
-                 Skip nitpicks unless asked. End by saying plainly whether it's ready to merge.",
+                 When you find a problem, name the rule it breaks and look for other places that break it too. Skip nitpicks unless asked. \
+                 {} Problems that were there before this branch are follow-ups too. \
+                 List the blocking findings first, then the follow-ups. \
+                 End with a last line of its own: `Verdict: ready to merge` when nothing blocks, or `Verdict: needs changes`.",
                 parent.as_ref().map(|author| author.title.as_str()).unwrap_or("?"),
                 agent.base_commit,
                 agent.base_commit,
+                review::BLOCKING,
             ),
         }
     }
@@ -334,8 +342,6 @@ impl AgentManager {
 fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.to_string() } else { format!("{}…", text.chars().take(max).collect::<String>()) }
 }
-
-const REVIEW_TASK: &str = "Review the changes on this branch.";
 
 const LEAD_PROMPT: &str = "You lead a team of agents. Split your task into pieces other agents can do side by side, and start a worker for each with agent_spawn: \
 each gets its own worktree, branched from your branch's last commit (commit first if they need your uncommitted changes), its own app port and database. \
