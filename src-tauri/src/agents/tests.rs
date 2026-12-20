@@ -2180,6 +2180,8 @@ async fn a_reviewer_waiting_for_room_to_start_is_still_looking_so_no_second_one_
     fixture.wait_for(&id, AgentStatus::Idle).await;
     let reviewer = fixture.manager.review(&id).unwrap().agent.id;
     fixture.wait_for(&reviewer, AgentStatus::Idle).await;
+    // No room, so its turn's end, which may still be handled, can't start it again.
+    fixture.manager.set_options(AgentOptions { max_agents: Some(0), ..AgentOptions::default() });
     fixture.manager.update(&reviewer, |saved| saved.agent.status = AgentStatus::Queued).unwrap();
     fixture
         .manager
@@ -5209,6 +5211,112 @@ async fn a_second_reviewer_reads_the_first_review_and_the_authors_answer_and_dif
     let changed = git::run(&author.worktree, &["diff", "--name-only", commits[0], commits[1]]).unwrap();
     // approve.txt is the author's answer to the first review, fixed.txt the change after it.
     assert_eq!(changed.trim(), "approve.txt\nfixed.txt", "it shows only what changed since the first review, untracked files too");
+}
+
+#[tokio::test]
+async fn a_second_review_is_refused_while_the_first_runs_and_allowed_once_it_is_done_or_discarded() {
+    let fixture = Fixture::new("one-review-at-a-time");
+    let author = fixture.manager.create(&fixture.project.id, "please-write something").unwrap().agent;
+    let worktree = fixture.wait_for(&author.id, AgentStatus::Idle).await.agent.worktree;
+    let hold = worktree.parent().unwrap().join("hold-review");
+    std::fs::write(&hold, "").unwrap();
+    let reviewers = || fixture.manager.children(&author.id).into_iter().filter(|child| child.role == Role::Reviewer).count();
+
+    let first = fixture.manager.review(&author.id).unwrap().agent.id;
+    let refused = fixture.manager.review(&author.id).unwrap_err();
+    assert!(refused.contains("still running"), "{refused}");
+    assert_eq!(reviewers(), 1);
+
+    // A discarded reviewer holds nothing back, even one still at work.
+    fixture.manager.discard(&first).await.unwrap();
+    let second = fixture.manager.review(&author.id).unwrap().agent.id;
+    assert!(fixture.manager.review(&author.id).is_err(), "the new one runs now");
+
+    std::fs::remove_file(&hold).unwrap();
+    fixture.wait_for(&second, AgentStatus::Idle).await;
+    let third = fixture.manager.review(&author.id).unwrap().agent.id;
+    fixture.wait_for(&third, AgentStatus::Idle).await;
+    assert_eq!(reviewers(), 2);
+}
+
+#[tokio::test]
+async fn a_reviewer_counts_as_running_until_it_is_idle_failed_or_archived() {
+    let fixture = Fixture::new("review-running");
+    let author = fixture.manager.create(&fixture.project.id, "please-write something").unwrap().agent;
+    fixture.wait_for(&author.id, AgentStatus::Idle).await;
+    let reviewer = fixture.manager.review(&author.id).unwrap().agent.id;
+    fixture.wait_for(&reviewer, AgentStatus::Idle).await;
+
+    for (status, running) in [
+        (AgentStatus::Preparing, true),
+        (AgentStatus::Working, true),
+        (AgentStatus::Queued, true),
+        (AgentStatus::NeedsYou, true),
+        (AgentStatus::Idle, false),
+        (AgentStatus::Failed, false),
+    ] {
+        fixture.manager.update(&reviewer, |saved| saved.agent.status = status).unwrap();
+        assert_eq!(fixture.manager.is_being_reviewed(&author.id), running, "{status:?}");
+    }
+    fixture
+        .manager
+        .update(&reviewer, |saved| {
+            saved.agent.status = AgentStatus::Working;
+            saved.agent.archived = Some(archive::Archived { at: Stamp::now(), work: None });
+        })
+        .unwrap();
+    assert!(!fixture.manager.is_being_reviewed(&author.id), "an archived reviewer");
+    assert!(!fixture.manager.is_being_reviewed(&reviewer), "a reviewer isn't reviewed by itself");
+}
+
+#[tokio::test]
+async fn reviews_asked_for_at_the_same_moment_start_one_reviewer() {
+    let fixture = Fixture::new("review-at-once");
+    let author = fixture.manager.create(&fixture.project.id, "please-write something").unwrap().agent;
+    let worktree = fixture.wait_for(&author.id, AgentStatus::Idle).await.agent.worktree;
+    let hold = worktree.parent().unwrap().join("hold-review");
+    std::fs::write(&hold, "").unwrap();
+
+    // Off the runtime, as Tauri runs the command, and all let go at once.
+    let together = Arc::new(std::sync::Barrier::new(8));
+    let asks: Vec<_> = (0..8)
+        .map(|_| {
+            let (manager, id, together) = (fixture.manager.clone(), author.id.clone(), together.clone());
+            std::thread::spawn(move || {
+                together.wait();
+                manager.review(&id)
+            })
+        })
+        .collect();
+    let started: Vec<AgentView> = asks.into_iter().filter_map(|ask| ask.join().expect("nothing panics").ok()).collect();
+    assert_eq!(started.len(), 1);
+    assert_eq!(fixture.manager.children(&author.id).len(), 1);
+    std::fs::remove_file(&hold).unwrap();
+    fixture.wait_for(&started[0].agent.id, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
+async fn merging_when_ready_waits_for_a_review_the_user_started_then_starts_its_own() {
+    let fixture = Fixture::new("merge-after-users-review");
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("approve.txt"), "approved\n").unwrap();
+    let hold = worktree.parent().unwrap().join("hold-review");
+    std::fs::write(&hold, "").unwrap();
+    let users = fixture.manager.review(&id).unwrap().agent.id;
+
+    fixture.manager.set_merge_when_ready(&id, true, true).unwrap();
+    fixture.manager.advance(&id).await;
+    let task = fixture.manager.agent(&id).unwrap();
+    assert!(task.merge_when_ready.on && task.merge_when_ready.reviewer.is_none(), "it waits rather than gives up: {:?}", task.merge_when_ready);
+    assert_eq!(fixture.manager.children(&id).len(), 1);
+
+    // The user's review approves, but merging trusts only a review of its own.
+    std::fs::remove_file(&hold).unwrap();
+    fixture.wait_for(&users, AgentStatus::Idle).await;
+    fixture.wait_until(|| fixture.manager.agent(&id).is_err()).await;
+    let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
+    assert_eq!(sent.matches("Review the changes on this branch").count(), 2, "the user's review, then its own: {sent}");
 }
 
 #[tokio::test]

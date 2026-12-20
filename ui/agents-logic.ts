@@ -268,6 +268,22 @@ function canFinish(agent: AgentView): boolean {
     return ['idle', 'failed'].includes(agent.status) && !!agent.base_commit;
 }
 
+/** A reviewer in one of these isn't done yet. */
+const REVIEWING: AgentView['status'][] = ['preparing', 'working', 'queued', 'needs_you'];
+
+/**
+ * Whether a reviewer of the agent is still running. An agent has at most one running reviewer,
+ * as the backend's `review` keeps it: a finished, failed, discarded or archived one doesn't count.
+ */
+function isBeingReviewed(agent: Pick<AgentView, 'id'>, agents: Pick<AgentView, 'role' | 'parent_id' | 'archived' | 'status'>[]): boolean {
+    return agents.some((other) => other.role === 'reviewer' && other.parent_id === agent.id && !other.archived && REVIEWING.includes(other.status));
+}
+
+/** Review Changes is offered once the agent is done and no review of it is still running. */
+function canReview(agent: AgentView, agents: Pick<AgentView, 'role' | 'parent_id' | 'archived' | 'status'>[]): boolean {
+    return agent.role !== 'reviewer' && canFinish(agent) && !isBeingReviewed(agent, agents);
+}
+
 /** Insert or replace an entry at its transcript index, as the backend reports it. */
 function applyEntry(entries: Entry[], index: number, entry: Entry): Entry[] {
     const next = entries.slice();
@@ -947,6 +963,8 @@ export {
     groupAgents,
     diffTotals,
     canFinish,
+    isBeingReviewed,
+    canReview,
     worktreeState,
     branchLine,
     mayChangeFiles,

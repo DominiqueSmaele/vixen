@@ -1910,6 +1910,41 @@ test('a new task is built on top of another from its Commit menu, says so on a c
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task below to open');
 });
 
+test('review changes is greyed out while a reviewer of the task is at work, and offered again once it is done', async () => {
+    const author = agent({ id: 'cart', project_id: 'shop', title: 'Speed up the cart', base_commit: 'abc', status: 'idle' });
+    const reviewer = agent({
+        id: 'cart-review',
+        project_id: 'shop',
+        title: 'Review: Speed up the cart',
+        role: 'reviewer',
+        parent_id: 'cart',
+        base_commit: 'abc',
+        status: 'working',
+        running: true,
+    });
+    const page = await open({ agents: [author, reviewer], transcripts: { cart: [{ kind: 'user', text: 'Speed up the cart.' }], 'cart-review': [] } });
+    await openTask(page, 'cart');
+    const reviewItem = `[...document.querySelectorAll('.context-menu .context-item')].find((item) => item.innerText.includes('Review Changes'))`;
+
+    await page.click('[data-panel-menu="finish"]');
+    await page.waitFor(`${reviewItem}`, 'the Commit menu');
+    expect(await page.eval<boolean>(`${reviewItem}.disabled`), 'in the Commit menu').toBe(true);
+    await page.press('Escape');
+    await page.waitFor(`!document.querySelector('.context-menu')`, 'the menu to close');
+    await page.rightClick('.task-card[data-agent="cart"]');
+    await page.waitFor(`${reviewItem}`, 'the right-click menu');
+    expect(await page.eval<boolean>(`${reviewItem}.disabled`), 'in the right-click menu').toBe(true);
+    await page.press('Escape');
+    await page.waitFor(`!document.querySelector('.context-menu')`, 'the menu to close');
+
+    await page.emit('agent-changed', { ...reviewer, status: 'idle', running: false });
+    await page.rightClick('.task-card[data-agent="cart"]');
+    await page.waitFor(`${reviewItem}`, 'the right-click menu again');
+    expect(await page.eval<boolean>(`${reviewItem}.disabled`), 'a next round once the review is done').toBe(false);
+    await page.clickText('.context-menu .context-item', 'Review Changes');
+    await page.waitFor(`window.vixenFake.callsOf('review_agent').length === 1`, 'the review to start');
+});
+
 test('the Commit menu switches merging when ready on, after a review, and the row says what it waits for', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');

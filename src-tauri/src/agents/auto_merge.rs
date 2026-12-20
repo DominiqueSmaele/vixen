@@ -185,7 +185,9 @@ impl AgentManager {
                 .and_then(|reviewer| self.agent(reviewer).ok())
                 // Waiting for room to start, or on a question, it's still looking.
                 .is_some_and(|reviewer| !matches!(reviewer.status, AgentStatus::Idle | AgentStatus::Failed));
-            if looking {
+            // A review the user started is still running, and only one runs at a time: when it
+            // ends, `review_over` moves merging on.
+            if looking || self.is_being_reviewed(id) {
                 return;
             }
             match self.review(id) {
@@ -197,6 +199,8 @@ impl AgentManager {
                     });
                     self.say(id, "A reviewer looks at the changes before Vixen merges them.", false);
                 }
+                // The user started one since the check above: wait for it as above.
+                Err(_) if self.is_being_reviewed(id) => {}
                 Err(error) => self.give_up(id, &format!("Vixen couldn't start a reviewer: {error}")),
             }
             return;
@@ -246,6 +250,7 @@ impl AgentManager {
         let Some(author) = review.parent_id.clone() else { return };
         let Ok(task) = self.agent(&author) else { return };
         if task.merge_when_ready.reviewer.as_deref() != Some(reviewer) || !task.merge_when_ready.on {
+            self.review_over(&author, reviewer);
             return;
         }
         let said = self.last_message(reviewer).unwrap_or_default();
@@ -290,6 +295,17 @@ impl AgentManager {
                 saved.agent.merge_when_ready.reviewing = None;
             });
             self.give_up(author, "The reviewer stopped with an error. Merging is over to you.");
+        } else {
+            self.review_over(author, reviewer);
+        }
+    }
+
+    /// A review that merging when ready didn't start has ended. Merging waited for it, since
+    /// an agent has one running reviewer at most, and can start its own review now.
+    fn review_over(&self, author: &str, reviewer: &str) {
+        let waiting = self.with_agent(author, |saved| saved.agent.merge_when_ready.on && saved.agent.merge_when_ready.reviewer.as_deref() != Some(reviewer)).unwrap_or(false);
+        if waiting {
+            self.advance_soon(author);
         }
     }
 

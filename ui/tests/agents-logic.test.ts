@@ -132,6 +132,31 @@ test('only lets finished agents with a worktree be merged', () => {
     expect(logic.canFinish(agent({ status: 'failed', base_commit: '' }))).toBe(false);
 });
 
+test('a review is running while a reviewer of the agent is set up, at work, queued or asking', () => {
+    const author = agent({ id: 'author', status: 'idle', base_commit: 'abc' });
+    const reviewer = (fields: Parameters<typeof agent>[0]) => agent({ id: 'r', role: 'reviewer', parent_id: 'author', base_commit: 'abc', ...fields });
+    for (const status of ['preparing', 'working', 'queued', 'needs_you'] as AgentStatus[]) {
+        expect(logic.isBeingReviewed(author, [author, reviewer({ status })]), status).toBe(true);
+    }
+    for (const status of ['idle', 'failed'] as AgentStatus[]) {
+        expect(logic.isBeingReviewed(author, [author, reviewer({ status })]), status).toBe(false);
+    }
+    expect(logic.isBeingReviewed(author, [author, reviewer({ status: 'working', archived: { at: '2026-12-20T10:00:00+01:00', work: null } })]), 'archived').toBe(false);
+    expect(logic.isBeingReviewed(author, [author]), 'discarded: gone from the list').toBe(false);
+    expect(logic.isBeingReviewed(author, [author, reviewer({ status: 'working', parent_id: 'other' })]), 'another agent’s reviewer').toBe(false);
+    expect(logic.isBeingReviewed(author, [author, agent({ role: 'worker', parent_id: 'author', status: 'working' })]), 'a worker').toBe(false);
+});
+
+test('review changes waits for the agent to finish and for its running review to end', () => {
+    const author = agent({ id: 'author', status: 'idle', base_commit: 'abc' });
+    const running = agent({ id: 'r', role: 'reviewer', parent_id: 'author', status: 'working', base_commit: 'abc' });
+    expect(logic.canReview(author, [author])).toBe(true);
+    expect(logic.canReview(author, [author, running])).toBe(false);
+    expect(logic.canReview(author, [author, { ...running, status: 'idle' }]), 'a later round once it is done').toBe(true);
+    expect(logic.canReview({ ...author, status: 'working' }, [author])).toBe(false);
+    expect(logic.canReview({ ...running, status: 'idle' }, [author, running]), 'a reviewer isn’t reviewed').toBe(false);
+});
+
 test('tells a worktree being set up from one an agent that only reads does not have yet', () => {
     expect(logic.worktreeState(agent({ base_commit: 'abc' }))).toBe('ready');
     expect(logic.worktreeState(agent({ base_commit: '' }))).toBe('preparing');
