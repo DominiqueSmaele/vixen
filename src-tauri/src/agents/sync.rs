@@ -35,9 +35,10 @@ impl AgentManager {
         if agent.base_commit.is_empty() || agent.role == Role::Reviewer || agent.archived.is_some() {
             return Ok(());
         }
-        let (worktree, base_commit, base_branch) = (agent.worktree.clone(), agent.base_commit.clone(), agent.base_branch.clone());
+        let (worktree, measured, base_branch) = (agent.worktree.clone(), agent.base_commit.clone(), agent.base_branch.clone());
+        let base_commit = measured.clone();
         let (standing, files) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let standing = git::standing(&worktree, &base_commit, &base_branch)?;
+            let standing = git::standing(&worktree, &measured, &base_branch)?;
             let files = git::changed_files(&worktree, &standing.merge_base)?;
             Ok((standing, files))
         })
@@ -47,6 +48,11 @@ impl AgentManager {
         // Not a change the user made: saved without counting as activity.
         let changed = self.change(id, false, |saved| {
             let agent = &mut saved.agent;
+            // Its branch was rewritten meanwhile, as for its stack: what was measured is old, and
+            // whatever rewrote it measures again.
+            if agent.base_commit != base_commit {
+                return false;
+            }
             let before = (agent.base_commit.clone(), agent.changed_files.clone(), agent.behind, agent.base_files.clone());
             // It took in its base branch itself (a rebase or merge): its changes count from there.
             agent.base_commit.clone_from(&standing.merge_base);
