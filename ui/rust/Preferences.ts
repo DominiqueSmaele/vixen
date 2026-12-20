@@ -73,7 +73,16 @@ pull_base_branch: boolean,
 /**
  * Agents suggest one task per feature when asked for several at once, and start them.
  */
-split_requests: boolean, editor: string, terminal: string, sound: string, 
+split_requests: boolean, editor: string, terminal: string, 
+/**
+ * Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
+ */
+sound: string, 
+/**
+ * Played when a task needs you: it asks for permission, has a plan, or stopped with an
+ * error. Settings saved before there were two take the default.
+ */
+needs_you_sound: string, 
 /**
  * Show a macOS banner when an agent needs you and Vixen is in the background.
  */

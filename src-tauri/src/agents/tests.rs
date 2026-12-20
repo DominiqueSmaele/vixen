@@ -167,6 +167,8 @@ done
 struct RecordingHost {
     events: Mutex<Vec<(String, Value)>>,
     notifications: Mutex<Vec<(String, String)>>,
+    /// What each notification was for, beside its body: it picks the sound.
+    alerts: Mutex<Vec<(Alert, String)>>,
     /// "create `shop_x`" and "drop `shop_x`", in order.
     databases: Arc<Mutex<Vec<String>>>,
     /// The port of the test's own mail catcher; 2525 when it has none.
@@ -182,8 +184,9 @@ impl Host for RecordingHost {
     fn emit(&self, event: &str, payload: Value) {
         self.events.lock().unwrap().push((event.to_string(), payload));
     }
-    fn notify(&self, title: &str, body: &str) {
+    fn notify(&self, alert: Alert, title: &str, body: &str) {
         self.notifications.lock().unwrap().push((title.to_string(), body.to_string()));
+        self.alerts.lock().unwrap().push((alert, body.to_string()));
     }
     fn attention_changed(&self) {}
     fn smtp_port(&self) -> Option<u16> {
@@ -359,6 +362,7 @@ async fn creates_an_agent_in_its_own_prepared_worktree_and_runs_the_prompt() {
 
     let notifications = fixture.host.notifications.lock().unwrap();
     assert_eq!(notifications.last().unwrap(), &("Fix the mail filter".to_string(), "Finished. Ready for review.".to_string()));
+    assert_eq!(fixture.host.alerts.lock().unwrap().last().unwrap().0, Alert::Finished, "it plays the sound for finishing");
 
     // The screen hears that setup is over as soon as it is, not when the turn ends.
     let statuses: Vec<String> = fixture
@@ -1490,6 +1494,7 @@ async fn waits_for_permission_and_continues_after_allowing() {
     assert_eq!(fixture.manager.attention_count(), 1);
     // The notification follows the status change.
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Allow Bash?")).await;
+    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsYou, "Allow Bash?".into())), "it plays the sound for needing you");
     assert!(fixture.manager.merge(&id, "Too early").await.unwrap_err().contains("still working"));
 
     let before = fixture.host.events.lock().unwrap().len();
@@ -1905,6 +1910,7 @@ async fn a_turn_that_changed_files_is_done_once_the_projects_check_passes() {
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     let transcript = fixture.manager.transcript(&id).unwrap();
     assert_eq!(checks(&transcript), [(format!("checked on {}", view.agent.env.port.unwrap()), false)], "it ran in the worktree with the app's environment");
+    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::Finished, "Finished. The check passes.".into())));
     assert!(view.agent.check.passed.is_some());
     assert!(!fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Finished. Ready for review."), "not done before the check");
 
@@ -1921,6 +1927,7 @@ async fn a_failed_check_goes_back_to_the_agent_until_it_has_failed_as_often_as_t
     with_check(&fixture, "echo '1 failing: cart adds items'; exit 1", 2);
     let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "The check still fails.")).await;
+    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsYou, "The check still fails.".into())), "a failing check needs you");
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     let transcript = fixture.manager.transcript(&id).unwrap();
     assert_eq!(checks(&transcript).len(), 2, "{transcript:?}");

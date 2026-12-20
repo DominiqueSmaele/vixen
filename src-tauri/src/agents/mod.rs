@@ -35,6 +35,7 @@ pub mod terminal;
 pub mod tickets;
 
 use crate::clock::Stamp;
+use crate::config::Alert;
 use crate::engine::rules::{Rules, Ruling};
 use crate::engine::tools::{BoxFuture, Decision, Extras, Toolbox};
 use crate::engine::{self, Input};
@@ -71,7 +72,7 @@ const LEFTOVER_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// What the agent manager needs from the app around it; tests use a recorder.
 pub trait Host: Send + Sync + 'static {
     fn emit(&self, event: &str, payload: Value);
-    fn notify(&self, title: &str, body: &str);
+    fn notify(&self, alert: Alert, title: &str, body: &str);
     fn attention_changed(&self);
     /// The port Vixen's mail catcher listens on.
     fn smtp_port(&self) -> Option<u16> {
@@ -2638,9 +2639,9 @@ impl AgentManager {
                     saved.agent.status = AgentStatus::NeedsYou;
                     saved.agent.unseen = true;
                     notification = Some(if tool_name == engine::plan::EXIT_PLAN {
-                        (format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
+                        (Alert::NeedsYou, format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
                     } else {
-                        (format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
+                        (Alert::NeedsYou, format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
                     });
                 }
                 Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
@@ -2659,7 +2660,9 @@ impl AgentManager {
                     saved.agent.unseen = true;
                     saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
                     let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
-                    notification = Some((saved.agent.title.clone(), body.to_string()));
+                    // Done, unless it stopped on an error or still waits for an answer.
+                    let alert = if *is_error || saved.agent.status == AgentStatus::NeedsYou { Alert::NeedsYou } else { Alert::Finished };
+                    notification = Some((alert, saved.agent.title.clone(), body.to_string()));
                 }
                 Event::Message { id } => saved.agent.last_message = Some(id.clone()),
                 Event::Usage(_) | Event::Notice { .. } => {}
@@ -2684,8 +2687,8 @@ impl AgentManager {
             self.emit_agent(id);
             self.host.attention_changed();
         }
-        if let Some((title, body)) = notification {
-            self.host.notify(&title, &body);
+        if let Some((alert, title, body)) = notification {
+            self.host.notify(alert, &title, &body);
         }
         if let Some((project_id, choice, cost)) = spent {
             self.record_spending(id, &project_id, choice.as_ref(), cost);
@@ -2753,7 +2756,7 @@ impl AgentManager {
             self.emit_agent(id);
             self.host.attention_changed();
             if let Ok(title) = self.with_agent(id, |saved| saved.agent.title.clone()) {
-                self.host.notify(&title, "The agent failed.");
+                self.host.notify(Alert::NeedsYou, &title, "The agent failed.");
             }
             self.review_failed(id);
             self.report_after_turn(id);

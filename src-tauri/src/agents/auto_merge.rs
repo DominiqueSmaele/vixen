@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Agent, AgentManager, AgentStatus, Entry, Role, git, pull_request};
+use super::{Agent, AgentManager, AgentStatus, Alert, Entry, Role, git, pull_request};
 
 /// How many reviews may ask for changes before Vixen leaves the merge to the user.
 pub const MAX_ROUNDS: u32 = 3;
@@ -235,7 +235,7 @@ impl AgentManager {
 
         let title = agent.title.clone();
         match self.merge_finishing(id, "").await {
-            Ok(summary) => self.host.notify(&title, &format!("Merged on its own. {summary}")),
+            Ok(summary) => self.host.notify(Alert::Finished, &title, &format!("Merged on its own. {summary}")),
             Err(error) => self.give_up(id, &format!("Vixen couldn't merge it: {error}")),
         }
     }
@@ -323,7 +323,7 @@ impl AgentManager {
                 if wish.blocked.as_ref() != Some(&why) {
                     let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.blocked = Some(why.clone()));
                     self.say(id, &why, false);
-                    self.host.notify(&agent.title, &why);
+                    self.host.notify(Alert::NeedsYou, &agent.title, &why);
                 }
                 return false;
             }
@@ -361,7 +361,7 @@ impl AgentManager {
                     // Squashed or rebased: the tasks built on it drop its own commits.
                     self.ended_as(&agent, &super::stack::Left::Squashed { onto: format!("origin/{}", agent.base_branch) });
                 }
-                self.host.notify(&agent.title, "Its pull request was merged on its own.");
+                self.host.notify(Alert::Finished, &agent.title, "Its pull request was merged on its own.");
                 // Its work is in: the worktree, app and database go, the conversation stays.
                 let _ = self.archive(id).await;
                 true
@@ -407,7 +407,7 @@ impl AgentManager {
             self.emit_entry(id, index);
         }
         if let Ok(title) = self.with_agent(id, |saved| saved.agent.title.clone()) {
-            self.host.notify(&title, why);
+            self.host.notify(Alert::NeedsYou, &title, why);
         }
         self.emit_agent(id);
     }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{AgentManager, AgentStatus, Entry, Event, Role, git, setup};
+use super::{AgentManager, AgentStatus, Alert, Entry, Event, Role, git, setup};
 
 /// Messages to the agent about a failed check start with this; the conversation shows them as the check's.
 pub const PREFIX: &str = "[Check] ";
@@ -206,19 +206,21 @@ impl AgentManager {
     /// without a check ends. `notice` goes in the conversation first.
     fn finish_turn(&self, id: &str, notice: Option<(String, bool)>, body: &str) {
         let done = self.update(id, |saved| {
+            let failed = notice.as_ref().is_some_and(|(_, is_error)| *is_error);
             let index = notice.map(|(text, is_error)| saved.transcript.push(Entry::Notice { text, is_error }));
             saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
             saved.agent.unseen = true;
             saved.agent.unreported = saved.agent.reports;
-            (index, saved.agent.title.clone())
+            let alert = if failed || saved.agent.status == AgentStatus::NeedsYou { Alert::NeedsYou } else { Alert::Finished };
+            (index, saved.agent.title.clone(), alert)
         });
-        let Ok((index, title)) = done else { return };
+        let Ok((index, title, alert)) = done else { return };
         if let Some(index) = index {
             self.emit_entry(id, index);
         }
         self.emit_agent(id);
         self.host.attention_changed();
-        self.host.notify(&title, body);
+        self.host.notify(alert, &title, body);
         self.report_after_turn(id);
         self.start_queued();
     }

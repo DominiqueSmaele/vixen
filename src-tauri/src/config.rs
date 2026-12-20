@@ -222,26 +222,49 @@ pub const EDITORS: &[&str] = &[
     "Android Studio",
 ];
 pub const TERMINALS: &[&str] = &["Terminal", "iTerm", "Warp", "Ghostty"];
-/// Vixen's own sounds, made by `scripts/make-sounds.py` and shipped in `src-tauri/sounds`.
-pub const FUN_SOUNDS: &[(&str, &str)] = &[
-    ("choo-choo", "Choo choo"),
-    ("ta-da", "Ta-da!"),
-    ("boing", "Boing"),
-    ("slide-whistle", "Slide whistle"),
-    ("sad-trombone", "Sad trombone"),
-    ("ka-ching", "Ka-ching"),
-    ("air-horn", "Air horn"),
-    ("robot", "Robot"),
-    ("good-news", "Good news"),
-    ("drumroll", "Drumroll"),
-];
+/// Vixen's own sounds, with the names Settings shows: the ones that rise suit a finished task,
+/// the ones that repeat or fall a task that needs you. All but Ding ding are made by
+/// `scripts/make-sounds.py` and shipped in `src-tauri/sounds`; Ding ding is macOS's Glass twice.
+pub const VIXEN_SOUNDS: &[(&str, &str)] =
+    &[("marimba", "Marimba"), ("kalimba", "Kalimba"), ("sparkle", "Sparkle"), ("ding-ding", "Ding ding"), ("doorbell", "Doorbell"), ("knock", "Knock knock")];
 
-pub fn is_fun_sound(name: &str) -> bool {
-    FUN_SOUNDS.iter().any(|(id, _)| *id == name)
+pub fn is_vixen_sound(name: &str) -> bool {
+    VIXEN_SOUNDS.iter().any(|(id, _)| *id == name)
 }
 
-/// The macOS system sounds; an empty sound means silence.
-pub const SOUNDS: &[&str] = &["", "Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink"];
+/// The macOS system sounds by file name, with the names Settings shows, in that name's order.
+/// Glass sounds like a ding, not like glass. An empty sound means silence.
+pub const SOUNDS: &[(&str, &str)] = &[
+    ("", "None"),
+    ("Basso", "Basso"),
+    ("Blow", "Blow"),
+    ("Bottle", "Bottle"),
+    ("Glass", "Ding"),
+    ("Frog", "Frog"),
+    ("Funk", "Funk"),
+    ("Hero", "Hero"),
+    ("Morse", "Morse"),
+    ("Ping", "Ping"),
+    ("Pop", "Pop"),
+    ("Purr", "Purr"),
+    ("Sosumi", "Sosumi"),
+    ("Submarine", "Submarine"),
+    ("Tink", "Tink"),
+];
+
+/// A sound Settings offers: macOS's, Vixen's, or silence.
+pub fn is_sound(name: &str) -> bool {
+    SOUNDS.iter().any(|(id, _)| *id == name) || is_vixen_sound(name)
+}
+
+/// What a notification is for, which picks its sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alert {
+    /// A task finished its turn, or mail was caught.
+    Finished,
+    /// A task asks for permission, has a plan to approve, stopped with an error or failed.
+    NeedsYou,
+}
 
 /// The choices on the Settings page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -299,7 +322,11 @@ pub struct Preferences {
     pub split_requests: bool,
     pub editor: String,
     pub terminal: String,
+    /// Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
     pub sound: String,
+    /// Played when a task needs you: it asks for permission, has a plan, or stopped with an
+    /// error. Settings saved before there were two take the default.
+    pub needs_you_sound: String,
     /// Show a macOS banner when an agent needs you and Vixen is in the background.
     pub banners: bool,
     /// Also notify when a mail is caught.
@@ -343,6 +370,7 @@ impl Default for Preferences {
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             sound: "Glass".into(),
+            needs_you_sound: "ding-ding".into(),
             banners: true,
             mail_notifications: false,
             phone: String::new(),
@@ -388,8 +416,10 @@ impl Preferences {
         check(&self.terminal, TERMINALS, "terminal")?;
         check(&self.phone, crate::phone::SERVICES, "phone notification service")?;
         check(&self.phone_when, crate::phone::WHEN, "time to notify the phone")?;
-        if !is_fun_sound(&self.sound) {
-            check(&self.sound, SOUNDS, "sound")?;
+        for sound in [&self.sound, &self.needs_you_sound] {
+            if !is_sound(sound) {
+                return Err(format!("Unknown sound: {sound}"));
+            }
         }
         if self.instructions.len() > 10_000 {
             return Err("Keep the instructions under 10,000 characters.".into());
@@ -397,15 +427,31 @@ impl Preferences {
         Ok(())
     }
 
-    /// Go back to Claude Code's own sign-in if the default provider or model went away.
-    /// Returns whether anything changed.
+    /// Go back to Claude Code's own sign-in if the default provider or model went away, and
+    /// to the default sound if Vixen no longer has the one picked. Returns whether anything changed.
     pub fn repair(&mut self, providers: &[Provider]) -> bool {
+        let defaults = Self::default();
+        let mut changed = false;
+        for (sound, default) in [(&mut self.sound, defaults.sound), (&mut self.needs_you_sound, defaults.needs_you_sound)] {
+            if !is_sound(sound) {
+                *sound = default;
+                changed = true;
+            }
+        }
         if self.validate(providers).is_ok() {
-            return false;
+            return changed;
         }
         self.provider = providers::CLAUDE_CODE.into();
         self.model.clear();
         true
+    }
+
+    /// The sound to play for this kind of notification; empty is silence.
+    pub fn sound_for(&self, alert: Alert) -> &str {
+        match alert {
+            Alert::Finished => &self.sound,
+            Alert::NeedsYou => &self.needs_you_sound,
+        }
     }
 }
 
@@ -526,6 +572,7 @@ mod tests {
             ("editor", Box::new(|p| p.editor = "/bin/sh".into())),
             ("terminal", Box::new(|p| p.terminal = "Hyper".into())),
             ("sound", Box::new(|p| p.sound = "../../etc/passwd".into())),
+            ("sound", Box::new(|p| p.needs_you_sound = "../../etc/passwd".into())),
         ];
         for (what, change) in cases {
             let mut preferences = Preferences::default();
@@ -612,9 +659,28 @@ mod tests {
     }
 
     #[test]
-    fn fun_sounds_are_accepted() {
-        let preferences = Preferences { sound: "choo-choo".into(), ..Preferences::default() };
+    fn vixens_own_sounds_are_accepted_for_either_kind_of_notification() {
+        let preferences = Preferences { sound: "marimba".into(), needs_you_sound: "knock".into(), ..Preferences::default() };
         assert!(preferences.validate(&[]).is_ok());
+        assert_eq!((preferences.sound_for(Alert::Finished), preferences.sound_for(Alert::NeedsYou)), ("marimba", "knock"));
+        let silent = Preferences { needs_you_sound: String::new(), ..Preferences::default() };
+        assert!(silent.validate(&[]).is_ok());
+    }
+
+    #[test]
+    fn settings_from_before_there_were_two_sounds_keep_theirs_for_finishing() {
+        let saved: Preferences = serde_json::from_str(r#"{"sound": "Hero"}"#).unwrap();
+        assert_eq!((saved.sound.as_str(), saved.needs_you_sound.as_str()), ("Hero", "ding-ding"));
+    }
+
+    #[test]
+    fn a_sound_vixen_no_longer_has_goes_back_to_the_default() {
+        let mut preferences = Preferences { sound: "choo-choo".into(), needs_you_sound: "air-horn".into(), model: "sonnet".into(), ..Preferences::default() };
+        assert!(preferences.validate(&[]).unwrap_err().contains("Unknown sound"));
+        assert!(preferences.repair(&[]));
+        assert_eq!((preferences.sound.as_str(), preferences.needs_you_sound.as_str()), ("Glass", "ding-ding"));
+        assert_eq!(preferences.model, "sonnet", "the model stays: only the sounds were wrong");
+        assert!(!preferences.repair(&[]));
     }
 
     #[test]
