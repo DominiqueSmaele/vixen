@@ -107,8 +107,10 @@ pub fn sound_files(name: &str, vixen_sounds: &Path) -> Vec<Play> {
 
 /// Run a notification: the banner at once, the sound on its own thread.
 pub fn run_notification(notification: Notification) {
-    if let Some((program, args)) = notification.banner {
-        let _ = std::process::Command::new(program).args(args).spawn();
+    if let Some((program, args)) = notification.banner
+        && let Ok(child) = std::process::Command::new(program).args(args).spawn()
+    {
+        crate::process::reap_when_done(child);
     }
     if !notification.sound.is_empty() {
         std::thread::spawn(move || {

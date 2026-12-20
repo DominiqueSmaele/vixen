@@ -1490,7 +1490,9 @@ fn open_url(url: String) -> Result<(), String> {
 }
 
 fn open_with_system(args: &[String]) -> Result<(), String> {
-    std::process::Command::new("open").args(args).spawn().map(|_| ()).map_err(|e| e.to_string())
+    let child = std::process::Command::new("open").args(args).spawn().map_err(|e| format!("Vixen couldn't run open: {e}"))?;
+    process::reap_when_done(child);
+    Ok(())
 }
 
 /// Dock badge: unread mail plus agents that need you. Menu bar: the agent count next to the icon.
