@@ -7,6 +7,6 @@ import type { GraphImport } from "./GraphImport.ts";
  */
 export type CodeGraph = { files: Array<GraphFile>, imports: Array<GraphImport>, 
 /**
- * Files the map knows that the graph leaves out, as there are too many to show.
+ * The project's files the graph leaves out: too many to show, or more than the map holds.
  */
 left_out: number, };
