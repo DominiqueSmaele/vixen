@@ -2,7 +2,7 @@
 //! own app, and the map of its code. Engine agents call them directly; Claude Code agents
 //! through MCP.
 
-use super::{Hub, browser, code, team, worktree};
+use super::{Hub, browser, code, tasks, team, worktree};
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
 use crate::mail::MailSummary;
 use crate::webhooks::WebhookSummary;
@@ -156,6 +156,9 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
     if team::offered(hub, agent) {
         specs.extend(team::specs());
     }
+    if tasks::offered(hub, agent) {
+        specs.extend(tasks::specs());
+    }
     specs
 }
 
@@ -164,6 +167,7 @@ pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
         || (code::is_code_tool(name) && code::offered(hub))
         || (browser::is_browser_tool(name) && browser::offered(hub))
         || (team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent))
+        || (tasks::is_task_tool(name) && tasks::offered(hub, agent))
 }
 
 /// Looking runs straight away; changing things asks first in the ask-first mode, and while planning.
@@ -189,8 +193,9 @@ pub fn instructions(hub: &Hub, agent: &str) -> String {
     } else {
         ""
     };
+    let tasks = if tasks::offered(hub, agent) { tasks::INSTRUCTIONS } else { "" };
     format!(
-        "{}{code}{browser}{team}",
+        "{}{code}{browser}{team}{tasks}",
         "\n\nVixen's own tools (for Claude Code they are the `vixen` MCP server):\n\
      - Mail the app sends is caught by Vixen, never delivered. Check it with mail_list, mail_read and mail_wait, for example to follow a verification or password reset link while testing.\n\
      - services lists Vixen's local MySQL, PostgreSQL, Redis and so on; service_start starts one if the app needs it.\n\
@@ -262,6 +267,10 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
         _ if browser::is_browser_tool(name) && browser::offered(hub) => browser::call(hub, agent, name, input).await,
         _ if team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent) => match hub.agents() {
             Some(agents) => team::call(&agents, agent, name, input).await,
+            None => Err("Vixen's agents aren't available.".to_string()),
+        },
+        _ if tasks::is_task_tool(name) && tasks::offered(hub, agent) => match hub.agents() {
+            Some(agents) => tasks::call(&agents, agent, input),
             None => Err("Vixen's agents aren't available.".to_string()),
         },
         _ => Err(format!("There is no Vixen tool called {name}.")),

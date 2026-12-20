@@ -721,6 +721,17 @@ test('keeping the Mac awake while tasks work is on until turned off in Settings'
     expect(saved.preferences.keep_awake).toBe(false);
 });
 
+test('splitting big requests and pulling before a task starts are on until turned off in Settings', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    for (const key of ['split_requests', 'pull_base_branch']) {
+        expect(await page.eval(`document.querySelector('[data-toggle-pref="${key}"]').getAttribute('aria-checked')`), key).toBe('true');
+        await page.click(`[data-toggle-pref="${key}"]`);
+        await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.${key} === false)`, `${key} to be turned off`);
+    }
+});
+
 test('the subagent model and clearing leftover folders can be changed in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

@@ -213,6 +213,21 @@ pub fn freshest_start(repo: &Path, branch: &str) -> String {
     if only_behind { remote } else { branch.to_string() }
 }
 
+/// Move the local `branch` up to `remote` (such as origin/main), the way `git pull --ff-only`
+/// would, when it's only behind. Where `repo` has it checked out, git refuses rather than
+/// overwrite changes there that aren't committed. A branch checked out in another worktree
+/// is left alone.
+pub fn fast_forward(repo: &Path, branch: &str, remote: &str) -> Result<(), String> {
+    if current_branch(repo).ok().as_deref() == Some(branch) {
+        run(repo, &["merge", "--ff-only", "--quiet", remote])?;
+    } else {
+        // A fetch from this same repository only fast-forwards, and refuses a branch that's
+        // checked out anywhere.
+        run(repo, &["fetch", "--quiet", ".", &format!("refs/remotes/{remote}:refs/heads/{branch}")])?;
+    }
+    Ok(())
+}
+
 /// The branch the main checkout is on; agents branch off it and merge back into it.
 pub fn current_branch(repo: &Path) -> Result<String, String> {
     run(repo, &["symbolic-ref", "--short", "HEAD"]).map(|branch| branch.trim().to_string()).map_err(|_| "The project isn't on a branch (detached HEAD).".to_string())
