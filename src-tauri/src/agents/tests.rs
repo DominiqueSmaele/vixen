@@ -1899,15 +1899,41 @@ async fn stopping_a_running_check_ends_the_turn_and_a_message_takes_its_place() 
 #[tokio::test]
 async fn quitting_stops_a_running_check() {
     let fixture = Fixture::new("check-quit");
-    with_check(&fixture, "echo $$ > check.pid; exec sleep 30", 3);
+    // A process the check started: once the check's shell is gone, the system reaps it.
+    with_check(&fixture, "sleep 30 & echo $! > check.pid; wait", 3);
     let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
     let pid_file = fixture.wait_for(&id, AgentStatus::Working).await.agent.worktree.join("check.pid");
     fixture.wait_until(|| std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n'))).await;
     let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
 
     fixture.manager.stop_all();
+    // Without awaiting: when Vixen quits, nothing it spawned may get to run again.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     // SAFETY: signal 0 only asks whether the process is there.
-    fixture.wait_until(|| unsafe { libc::kill(pid, 0) } != 0).await;
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(std::time::Instant::now() < deadline, "the check's process outlived Vixen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_comes_as_the_check_ends_keeps_its_turn() {
+    let fixture = Fixture::new("check-late-message");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("changed.txt"), "changed\n").unwrap();
+    fixture.manager.update(&id, |saved| saved.agent.status = AgentStatus::Working).unwrap();
+    fixture.manager.check_after_turn(&id, "while [ ! -f go ]; do sleep 0.05; done".into());
+    fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { name, .. } if name == check::TOOL))).await;
+
+    // The message lands as the check's script ends, too late to stop it: it joins the turn.
+    fixture.manager.update(&id, |saved| saved.transcript.push(Entry::User { text: "One more thing".into(), images: Vec::new() })).unwrap();
+    std::fs::write(worktree.join("go"), "").unwrap();
+    fixture.wait_until(|| checks(&fixture.manager.transcript(&id).unwrap()).len() == 1).await;
+    // Ending the turn would come straight after the check's result: room for it to show.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::Working, "the agent works on the message");
+    assert!(!fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body.contains("check passes")), "nobody hears it's done");
 }
 
 #[tokio::test]

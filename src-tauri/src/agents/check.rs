@@ -2,6 +2,9 @@
 //! `npm test`. A failure goes back to the agent, which works on it, until the check passes or
 //! has failed as many times in a row as the project allows. Until then the task isn't done.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -13,6 +16,13 @@ pub const PREFIX: &str = "[Check] ";
 const OUTPUT_CHARS: usize = 6_000;
 /// The tool name a check shows under in the conversation.
 pub const TOOL: &str = "Check";
+
+/// A check that runs: which one, how to tell it it's stopped, and its process group once started.
+pub(super) struct RunningCheck {
+    generation: u64,
+    stop: tokio::sync::oneshot::Sender<bool>,
+    group: Arc<AtomicU32>,
+}
 
 /// Where an agent stands with its project's check.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -70,16 +80,23 @@ impl AgentManager {
         let Some(this) = self.this.upgrade() else { return };
         let (stop, stopped) = tokio::sync::oneshot::channel::<bool>();
         let generation = super::new_token();
-        self.checks.lock().unwrap().insert(id.to_string(), (generation, stop));
+        let group = Arc::new(AtomicU32::new(0));
+        self.checks.lock().unwrap().insert(id.to_string(), RunningCheck { generation, stop, group: group.clone() });
+        let asked = self.last_user_message(id);
         let id = id.to_string();
         tauri::async_runtime::spawn(async move {
-            let outcome = this.run_check(&id, &command, stopped).await;
+            let outcome = this.run_check(&id, &command, stopped, &group).await;
             // Only its own stop: a newer check may run by now.
             let mut checks = this.checks.lock().unwrap();
-            if checks.get(&id).is_some_and(|(running, _)| *running == generation) {
+            if checks.get(&id).is_some_and(|running| running.generation == generation) {
                 checks.remove(&id);
             }
             drop(checks);
+            // A message that came as the check ended started a turn of its own, which runs the
+            // check again when it ends: this one has nothing more to say.
+            if this.last_user_message(&id) != asked {
+                return;
+            }
             this.after_check(&id, &command, outcome);
         });
     }
@@ -87,10 +104,21 @@ impl AgentManager {
     /// Stop the agent's check, if one runs: by the user, or `superseded` by something that takes
     /// the turn over, such as their message. False when none runs.
     pub(super) fn stop_check(&self, id: &str, superseded: bool) -> bool {
-        self.checks.lock().unwrap().remove(id).is_some_and(|(_, stop)| stop.send(superseded).is_ok())
+        let Some(running) = self.checks.lock().unwrap().remove(id) else { return false };
+        // Stopped here and now: when Vixen quits, the task running it may never run again.
+        let group = running.group.swap(0, Ordering::SeqCst);
+        if group != 0 {
+            crate::process::signal_group(group, libc::SIGKILL);
+        }
+        running.stop.send(superseded).is_ok()
     }
 
-    async fn run_check(&self, id: &str, command: &str, stopped: tokio::sync::oneshot::Receiver<bool>) -> Outcome {
+    /// Where the last message to the agent is in its conversation.
+    fn last_user_message(&self, id: &str) -> Option<usize> {
+        self.with_agent(id, |saved| saved.transcript.entries.iter().rposition(|entry| matches!(entry, Entry::User { .. }))).ok().flatten()
+    }
+
+    async fn run_check(&self, id: &str, command: &str, stopped: tokio::sync::oneshot::Receiver<bool>, group: &AtomicU32) -> Outcome {
         let Ok((worktree, base_commit, passed)) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone(), saved.agent.check.passed.clone()))
         else {
             return Outcome::Unchanged;
@@ -121,7 +149,9 @@ impl AgentManager {
             // Dropped unsent only when Vixen goes away: that stops it too.
             superseded.store(stopped.await.unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
         };
-        let run = setup::run_script_until(command, None, &worktree, &variables, setup::SCRIPT_TIMEOUT, stop).await;
+        let run = setup::run_script_until(command, None, &worktree, &variables, setup::SCRIPT_TIMEOUT, |pid| group.store(pid, Ordering::SeqCst), stop).await;
+        // Ended: its process group may belong to something else soon.
+        group.store(0, Ordering::SeqCst);
         self.log_event(id, &Event::ToolResult { tool_use_id: call, output: run.output.clone(), is_error: !run.ok });
         if run.ok {
             let _ = self.change(id, true, |saved| saved.agent.check.passed = files.map(|(now, _)| now));

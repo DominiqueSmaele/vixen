@@ -519,7 +519,7 @@ pub struct AgentManager {
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Checks running after agents' turns, each stopped by sending whether it was superseded,
     /// with its generation, so a finished check never takes a newer one's stop.
-    checks: Mutex<HashMap<String, (u64, tokio::sync::oneshot::Sender<bool>)>>,
+    checks: Mutex<HashMap<String, check::RunningCheck>>,
     /// Tasks that merging when ready is moving on now: one step at a time each.
     advancing: Mutex<std::collections::HashSet<String>>,
     /// Tasks whose branch Vixen is changing because their stack changed: nothing starts them meanwhile.

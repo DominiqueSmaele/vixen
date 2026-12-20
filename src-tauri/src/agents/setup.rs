@@ -247,11 +247,20 @@ pub fn scripts(label: &str, steps: &str, project: &Path, file: &'static str) -> 
 /// variables, for at most `timeout`. A script from a file gets its name, relative to the
 /// worktree, as `$0`, as if it ran from there.
 pub async fn run_script(script: &str, file: Option<&str>, worktree: &Path, env: &[(String, String)], timeout: Duration) -> ScriptRun {
-    run_script_until(script, file, worktree, env, timeout, std::future::pending()).await
+    run_script_until(script, file, worktree, env, timeout, |_| {}, std::future::pending()).await
 }
 
-/// `run_script`, stopped with everything it started once `stop` resolves.
-pub async fn run_script_until(script: &str, file: Option<&str>, worktree: &Path, env: &[(String, String)], timeout: Duration, stop: impl Future<Output = ()>) -> ScriptRun {
+/// `run_script`, stopped with everything it started once `stop` resolves. `started` hears its
+/// process group, so a caller can stop it at once without waiting for this to run again.
+pub async fn run_script_until(
+    script: &str,
+    file: Option<&str>,
+    worktree: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+    started: impl FnOnce(u32),
+    stop: impl Future<Output = ()>,
+) -> ScriptRun {
     let child = tokio::process::Command::new("/bin/bash")
         .args(["-c", script])
         .args(file)
@@ -269,6 +278,9 @@ pub async fn run_script_until(script: &str, file: Option<&str>, worktree: &Path,
         Err(error) => return ScriptRun { ok: false, output: format!("Couldn't start bash: {error}") },
     };
     let pid = child.id();
+    if let Some(pid) = pid {
+        started(pid);
+    }
     let finished = tokio::select! {
         finished = tokio::time::timeout(timeout, child.wait_with_output()) => finished,
         () = stop => {
