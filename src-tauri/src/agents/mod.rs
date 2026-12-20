@@ -724,7 +724,8 @@ impl AgentManager {
     /// processes a crashed Vixen left running are stopped.
     pub fn new(host: Arc<dyn Host>, data_dir: PathBuf, worktree_root: PathBuf, launch: impl FnOnce() -> Launch + Send + 'static) -> Arc<Self> {
         let _ = std::fs::create_dir_all(data_dir.join("agents"));
-        let projects = std::fs::read_to_string(data_dir.join("projects.json")).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        // Set aside when it doesn't read, so the next save can't overwrite every project.
+        let projects = crate::config::read_or_set_aside(&data_dir.join(PROJECTS_FILE)).unwrap_or_default();
 
         let mut agents = HashMap::new();
         for entry in std::fs::read_dir(data_dir.join("agents")).into_iter().flatten().flatten() {
@@ -750,7 +751,7 @@ impl AgentManager {
         // Only once the agents are read, so they load as the Vixen that closed left them.
         stop_leftover_processes(&data_dir);
 
-        let usage = std::fs::read_to_string(data_dir_usage(&data_dir)).ok().and_then(|json| serde_json::from_str(&json).ok());
+        let usage = crate::config::read_or_set_aside(&data_dir_usage(&data_dir));
         let ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
         let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let launch_slot = Arc::new(OnceLock::new());
@@ -822,7 +823,7 @@ impl AgentManager {
             merged
         };
         if let Ok(json) = serde_json::to_string(&usage) {
-            let _ = std::fs::write(data_dir_usage(&self.data_dir), json);
+            write_atomically(&data_dir_usage(&self.data_dir), &json);
         }
         self.host.emit("usage-changed", json!(usage));
     }
@@ -1051,7 +1052,7 @@ impl AgentManager {
 
     fn save_projects(&self, projects: &[Project]) {
         if let Ok(json) = serde_json::to_string_pretty(projects) {
-            let _ = std::fs::write(self.data_dir.join("projects.json"), json);
+            write_atomically(&self.data_dir.join(PROJECTS_FILE), &json);
         }
     }
 
@@ -3288,6 +3289,9 @@ fn check_effort(effort: Option<&str>) -> Result<(), String> {
 
 /// Where the spending ledger is kept in the data folder.
 const SPENDING_FILE: &str = "spending.json";
+
+/// Where the projects are kept in the data folder.
+const PROJECTS_FILE: &str = "projects.json";
 
 fn data_dir_usage(data_dir: &Path) -> PathBuf {
     data_dir.join("usage.json")

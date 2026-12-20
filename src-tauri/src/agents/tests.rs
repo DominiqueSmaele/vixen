@@ -438,6 +438,32 @@ async fn projects_saved_before_scratch_existed_still_load() {
 }
 
 #[tokio::test]
+async fn a_projects_file_cut_short_by_a_crash_is_set_aside_not_overwritten_by_the_next_save() {
+    let fixture = Fixture::new("cut-projects");
+    let data = fixture.test.root.join("data");
+    let cut = format!(r#"[{{"id":"p1","name":"shop","path":"{}","base_br"#, fixture.test.repo.display());
+    std::fs::write(data.join("projects.json"), &cut).unwrap();
+    std::fs::write(data.join("usage.json"), r#"{"session": {"#).unwrap();
+
+    let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
+    assert!(reopened.projects().is_empty(), "nothing could be read");
+    reopened.create_project(&fixture.test.root.join("code").join("blog")).unwrap();
+    reopened.stop_all();
+
+    let aside = |prefix: &str| {
+        std::fs::read_dir(&data)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+    };
+    assert_eq!(aside("projects.json.unreadable-").as_deref(), Some(cut.as_str()), "the old projects are kept to recover");
+    assert!(aside("usage.json.unreadable-").is_some(), "so is the plan's usage");
+    let saved: Vec<Project> = serde_json::from_str(&std::fs::read_to_string(data.join("projects.json")).unwrap()).unwrap();
+    assert_eq!(saved.len(), 1, "and the new project is saved whole");
+}
+
+#[tokio::test]
 async fn creates_an_agent_in_its_own_prepared_worktree_and_runs_the_prompt() {
     let fixture = Fixture::new("create");
     let created = fixture.manager.create(&fixture.project.id, "Fix the mail filter").unwrap();
