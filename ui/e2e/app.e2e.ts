@@ -1817,6 +1817,18 @@ test('a project’s code map opens as a graph from ⌘K, finds a file, and lists
     expect(await page.text('#graph-panel')).toContain('Imported by 2');
     expect(await page.clipped('#code-graph')).toEqual([]);
 
+    // A folder hidden in the legend lets go of its selected file, and Show All brings it back.
+    await page.click('.code-graph-group[title="src"]');
+    await page.waitFor(`document.querySelector('#graph-panel').hidden`, 'the hidden file let go');
+    expect(await page.eval<string | null>(`document.querySelector('.code-graph-group[title="src"]').getAttribute('aria-pressed')`)).toBe('false');
+    await page.clickText('#graph-legend button', 'Show All');
+    await page.waitFor(
+        `document.querySelector('.code-graph-group[title="src"]')?.getAttribute('aria-pressed') === 'true' && !document.querySelector('[data-graph-all]')`,
+        'every folder shown again',
+    );
+    await page.eval(`(() => { const search = document.querySelector('#graph-search'); search.value = 'money'; search.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.waitFor(`document.querySelector('.code-graph-path')?.innerText === 'src/money.ts'`, 'the file found again');
+
     await page.click('#graph-definitions');
     await page.waitFor(`document.querySelector('#graph-panel').hidden`, 'the graph drawn again, with definitions');
     // A click on the graph keeps the keyboard there: Escape still closes it.

@@ -136,6 +136,29 @@ test('a file’s neighbours, imports and importers, and a search that finds file
     expect(GraphLogic.find(graph, '  ')).toBeNull();
 });
 
+test('a folder hidden in the legend isn’t drawn or found, and counts its own files', () => {
+    const graph = GraphLogic.buildGraph(code, true);
+    expect(GraphLogic.groupSizes(graph), 'files only, not their definitions').toEqual([3, 1]);
+    const camera = { yaw: 0, pitch: 0, distance: 1000 };
+    const hidden = new Set([0]);
+    const shown = GraphLogic.shownNodes(graph.nodes, camera, 800, 600, hidden);
+    expect(shown.map((node) => graph.nodes[node.index]!.label)).toEqual(['docs/build.ts']);
+    expect(GraphLogic.find(graph, 'money', hidden)).toBeNull();
+    expect(GraphLogic.find(graph, 'build', hidden)).toBe(3);
+});
+
+test('a click in the legend hides or shows a folder, and ⌥-click shows only it, or all again', () => {
+    expect([...GraphLogic.toggleGroup(new Set(), 1, 3, false)]).toEqual([1]);
+    expect([...GraphLogic.toggleGroup(new Set([1]), 1, 3, false)]).toEqual([]);
+    const only = GraphLogic.toggleGroup(new Set([2]), 1, 3, true);
+    expect([...only].sort((a, b) => a - b)).toEqual([0, 2]);
+    expect([...GraphLogic.toggleGroup(only, 1, 3, true)], 'already the only one: all show again').toEqual([]);
+    expect(
+        [...GraphLogic.toggleGroup(only, 0, 3, true)].sort((a, b) => a - b),
+        'another one alone instead',
+    ).toEqual([1, 2]);
+});
+
 test('the stats count files and imports, and say how many were left out', () => {
     expect(GraphLogic.stats(code)).toBe('4 files · 3 imports');
     expect(GraphLogic.stats({ files: [file('a.ts')], imports: [{ from: 0, to: 0, names: [] }], left_out: 1200 })).toBe('1 file · 1 import · 1,200 more not shown');
