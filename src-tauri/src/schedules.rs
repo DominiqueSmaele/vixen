@@ -52,8 +52,8 @@ pub struct Schedule {
     #[serde(default)]
     pub last_agent: Option<String>,
     /// The moment its last run on its own stood for. A run missed while the Mac slept starts
-    /// late, and stands for the next moment instead when that's nearer, so it doesn't start
-    /// twice in a few minutes.
+    /// late, and stands for the next moment instead when that's only minutes away, so it
+    /// doesn't start twice in a few minutes.
     #[serde(default)]
     #[ts(skip)]
     pub last_slot: Option<Stamp>,
@@ -114,7 +114,8 @@ impl Schedule {
         let Some((hour, minute)) = hour_minute(&self.time) else { return Vec::new() };
         if self.repeat == Repeat::Hourly {
             let Ok(this_hour) = now.with().minute(minute).second(0).subsec_nanosecond(0).build() else { return Vec::new() };
-            let hours: [i64; 3] = if forward { [-1, 0, 1] } else { [1, 0, -1] };
+            // Going on, the hour after next too: the next may be taken by a run that started early.
+            let hours: &[i64] = if forward { &[-1, 0, 1, 2] } else { &[1, 0, -1] };
             return hours.iter().filter_map(|&hours| this_hour.checked_add(hours.hours()).ok()).collect();
         }
         let days: Vec<i64> = if forward { (-1..=8).collect() } else { (-8..=1).rev().collect() };
@@ -130,12 +131,14 @@ impl Schedule {
         self.moments(now, false).into_iter().find(|moment| moment <= now)
     }
 
-    /// When it starts next, after `now`; None while it's off.
+    /// When it starts next, after `now` and after the moment its last run stood for; None
+    /// while it's off.
     pub fn next_run(&self, now: &ZonedDateTime) -> Option<ZonedDateTime> {
         if !self.on {
             return None;
         }
-        self.moments(now, true).into_iter().find(|moment| moment > now)
+        let taken = self.last_slot.map_or(i64::MIN, Stamp::millis);
+        self.moments(now, true).into_iter().find(|moment| moment > now && moment.timestamp().as_millisecond() > taken)
     }
 
     /// Whether it should start now: on, and a moment it should have started at has passed since
@@ -147,13 +150,15 @@ impl Schedule {
     }
 
     /// The moment a run starting at `now` stands for: the one it's due for, or the next when
-    /// that's nearer, as after the Mac slept through the last.
+    /// that's nearer and only minutes away, as when the Mac woke just before it. A next run
+    /// hours away still starts.
     fn slot(&self, now: &ZonedDateTime) -> Option<ZonedDateTime> {
         let due = self.latest_due(now)?;
         let next = self.moments(now, true).into_iter().find(|moment| moment > now);
         let since = |moment: &ZonedDateTime| (now.timestamp().as_millisecond() - moment.timestamp().as_millisecond()).abs();
+        let close = if self.repeat == Repeat::Hourly { 15 * 60 * 1000 } else { 60 * 60 * 1000 };
         Some(match next {
-            Some(next) if since(&next) < since(&due) => next,
+            Some(next) if since(&next) < since(&due) && since(&next) <= close => next,
             _ => due,
         })
     }
@@ -508,6 +513,45 @@ mod tests {
             });
         }
         assert_eq!(started, ["2026-12-18T12:20", "2026-12-18T12:55", "2026-12-18T13:55"], "nearer the missed run, the next still starts");
+    }
+
+    #[test]
+    fn a_run_caught_up_hours_before_the_next_leaves_the_next_to_start_as_shown() {
+        let mut daily = schedule(Repeat::Daily, "09:00");
+        daily.last_run = Some(stamp("2026-12-17T09:00:05"));
+        let config = config_with(vec![daily]);
+        let mut started = Vec::new();
+        for tick in ["2026-12-18T21:30", "2026-12-18T21:30:30", "2026-12-19T09:00:30"] {
+            run_due(&config, &at(tick), |_| {
+                started.push(tick);
+                Ok("task".into())
+            });
+        }
+        assert_eq!(started, ["2026-12-18T21:30", "2026-12-19T09:00:30"], "tomorrow's run still starts");
+
+        // Friday 18 December 2026: caught up in the morning, it still starts at five.
+        let mut weekly = schedule(Repeat::Weekly, "17:00");
+        weekly.weekday = 5;
+        weekly.last_run = Some(stamp("2026-12-04T17:00:05"));
+        let config = config_with(vec![weekly]);
+        assert!(run_due(&config, &at("2026-12-18T10:00"), |_| Ok("task".into())));
+        assert_eq!(config.lock().unwrap().schedules[0].next_run(&at("2026-12-18T10:01")), Some(at("2026-12-18T17:00")));
+        assert!(run_due(&config, &at("2026-12-18T17:00:30"), |_| Ok("task".into())));
+    }
+
+    #[test]
+    fn a_run_that_stood_for_the_next_moment_shows_the_one_after_as_next() {
+        let mut daily = schedule(Repeat::Daily, "09:00");
+        daily.last_run = Some(stamp("2026-12-16T09:00:05"));
+        let config = config_with(vec![daily]);
+        assert!(run_due(&config, &at("2026-12-18T08:45"), |_| Ok("task".into())));
+        assert_eq!(config.lock().unwrap().schedules[0].next_run(&at("2026-12-18T08:46")), Some(at("2026-12-19T09:00")));
+
+        let mut hourly = schedule(Repeat::Hourly, "00:55");
+        hourly.last_run = Some(stamp("2026-12-18T09:55:05"));
+        let config = config_with(vec![hourly]);
+        assert!(run_due(&config, &at("2026-12-18T12:45"), |_| Ok("task".into())));
+        assert_eq!(config.lock().unwrap().schedules[0].next_run(&at("2026-12-18T12:46")), Some(at("2026-12-18T13:55")));
     }
 
     #[test]
