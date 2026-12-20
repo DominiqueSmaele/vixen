@@ -31,10 +31,12 @@ pub struct DatabaseView {
     pub snapshots: Vec<Snapshot>,
 }
 
-/// Whether Vixen can name `name` in a command and a folder: letters, digits, `_` and `-`.
-fn check_name(name: &str) -> Result<(), String> {
-    let valid = !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if valid { Ok(()) } else { Err(format!("Vixen only works with databases named with letters, numbers, - and _, so not “{name}”.")) }
+/// Whether Vixen can name `name` in a command and a folder: letters, digits, `_` and `-`, but
+/// not `-` first, or the database tools would read it as an option such as `--all-databases`.
+pub(super) fn check_name(name: &str) -> Result<(), String> {
+    let starts_well = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let valid = starts_well && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if valid { Ok(()) } else { Err(format!("Name databases with up to 63 letters, numbers, - and _, not starting with -, so not “{name}”.")) }
 }
 
 /// "name<TAB>bytes" lines, as both servers are asked to print them, without the system's own.
@@ -124,7 +126,7 @@ impl ServiceManager {
             command
         } else {
             let mut command = Command::new(self.binary_path(&instance, "pg_dump"));
-            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--format=custom", "--no-owner", "-f"]).arg(&file).arg(name);
+            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--format=custom", "--no-owner", "-f"]).arg(&file).args(["--", name]);
             command
         };
 
@@ -258,7 +260,8 @@ mod tests {
     #[test]
     fn names_that_could_escape_a_command_or_folder_are_refused() {
         assert!(check_name("shop_fix-login").is_ok());
-        for bad in ["", "../etc", "shop; DROP", "a`b", "x/y"] {
+        assert!(check_name("_shop").is_ok());
+        for bad in ["", "../etc", "shop; DROP", "a`b", "x/y", "-e", "--all-databases", "-", &"a".repeat(64)] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
     }

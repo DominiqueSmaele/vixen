@@ -248,7 +248,11 @@ impl ServiceManager {
     pub fn new(events: Arc<dyn ServiceEvents>, data_root: PathBuf, config: Arc<Mutex<Config>>) -> Arc<Self> {
         let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].iter().map(PathBuf::from).find(|path| path.exists());
         let brew_prefix = brew.as_ref().and_then(|brew| brew.parent()?.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("/opt/homebrew"));
+        Self::with_homebrew(events, data_root, config, brew, brew_prefix)
+    }
 
+    /// A manager that runs `brew` and the servers under `brew_prefix`; tests give it a fake Homebrew.
+    fn with_homebrew(events: Arc<dyn ServiceEvents>, data_root: PathBuf, config: Arc<Mutex<Config>>, brew: Option<PathBuf>, brew_prefix: PathBuf) -> Arc<Self> {
         let manager = Arc::new_cyclic(|me| Self { events, me: me.clone(), brew, brew_prefix, data_root, config, runtimes: Mutex::new(HashMap::new()) });
         for instance in manager.instances() {
             manager.stop_leftover_process(&instance);
@@ -554,10 +558,7 @@ impl ServiceManager {
 
     pub async fn create_database(&self, id: &str, name: &str) -> Result<String, String> {
         let instance = self.instance(id)?;
-        let valid = !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if !valid {
-            return Err("Use only letters, numbers, - and _ in a database name, up to 63 of them.".into());
-        }
+        databases::check_name(name)?;
         if self.status(&instance) != Status::Running {
             return Err(format!("Start {} first.", instance.name()));
         }
@@ -572,7 +573,7 @@ impl ServiceManager {
             }
             "postgres" => {
                 let mut command = Command::new(self.binary_path(&instance, "createdb"));
-                command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", name]);
+                command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--", name]);
                 command
             }
             _ => return Err(format!("{} has no databases.", instance.name())),
@@ -587,9 +588,7 @@ impl ServiceManager {
     /// Drop a database Vixen made, such as an agent's own.
     pub async fn drop_database(&self, id: &str, name: &str) -> Result<(), String> {
         let instance = self.instance(id)?;
-        if name.is_empty() || name.len() > 63 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            return Err("That isn't a database name Vixen makes.".into());
-        }
+        databases::check_name(name)?;
         if self.status(&instance) != Status::Running {
             return Err(format!("{} isn't running.", instance.name()));
         }
@@ -603,7 +602,7 @@ impl ServiceManager {
             }
             "postgres" => {
                 let mut command = Command::new(self.binary_path(&instance, "dropdb"));
-                command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--if-exists", "--force", name]);
+                command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--if-exists", "--force", "--", name]);
                 command
             }
             _ => return Err(format!("{} has no databases.", instance.name())),
@@ -937,6 +936,68 @@ fn connection_url(kind: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Quiet;
+
+    impl ServiceEvents for Quiet {
+        fn changed(&self, _view: &ServiceView) {}
+        fn logged(&self, _id: &str, _line: &str) {}
+    }
+
+    /// A Homebrew made of shell scripts in a fresh folder, and a manager that uses it. Each
+    /// script can note that it ran in `calls`, one line per run.
+    pub(super) struct FakeHomebrew {
+        pub dir: PathBuf,
+        pub manager: Arc<ServiceManager>,
+    }
+
+    impl FakeHomebrew {
+        /// The name stays short: a server's socket may live in its folder, and macOS caps those paths.
+        pub fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("vx-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let config = Config::load(&dir.join("config.json"));
+            let manager = ServiceManager::with_homebrew(Arc::new(Quiet), dir.join("services"), Arc::new(Mutex::new(config)), Some(dir.join("bin/brew")), dir.clone());
+            Self { dir, manager }
+        }
+
+        /// Write `script` as the program `opt/{formula}/bin/{program}`.
+        pub fn program(&self, formula: &str, program: &str, script: &str) {
+            let bin = self.dir.join("opt").join(formula).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            write_script(&bin.join(program), script);
+        }
+    }
+
+    impl Drop for FakeHomebrew {
+        fn drop(&mut self) {
+            for runtime in self.manager.runtimes.lock().unwrap().values() {
+                if let Some(pid) = runtime.pid {
+                    crate::process::signal_group(pid, libc::SIGKILL);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn write_script(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn database_names_that_start_with_a_dash_are_refused_before_any_tool_runs() {
+        let brew = FakeHomebrew::new("dash");
+        brew.program("postgresql@18", "postgres", "");
+        for name in ["-e", "--all-databases"] {
+            let error = brew.manager.create_database("postgres", name).await.unwrap_err();
+            assert!(error.contains("not starting with -"), "{error}");
+            let error = brew.manager.drop_database("postgres", name).await.unwrap_err();
+            assert!(error.contains("not starting with -"), "{error}");
+        }
+    }
 
     /// Every service at its usual version and every version it offers.
     fn every_instance() -> Vec<Instance> {
