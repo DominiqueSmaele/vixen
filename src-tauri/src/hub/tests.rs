@@ -428,3 +428,14 @@ fn the_environment_tool_never_shows_a_recorded_webhook_address_as_set_by_vixen()
     assert_eq!(tools::set_by_vixen(&saved_earlier).as_deref(), Some("Set in .env by Vixen: APP_URL=http://127.0.0.1:8101"));
     assert_eq!(tools::set_by_vixen(&[pair(crate::webhooks::ENV_KEY, "https://old.trycloudflare.com/abc")]), None);
 }
+
+#[tokio::test]
+async fn a_test_suite_gets_a_mail_that_isnt_utf8_byte_for_byte() {
+    let (hub, port, client) = started("mail-api-raw").await;
+    let raw = b"From: shop@example.com\r\nSubject: \xe9t\xe9\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n\xe9t\xe9 \xff\r\n".to_vec();
+    let id = hub.mail.add(raw.clone(), vec![], None).unwrap().id;
+
+    let source = client.get(format!("http://127.0.0.1:{port}/api/mails/{id}/raw")).send().await.unwrap();
+
+    assert_eq!(source.bytes().await.unwrap().to_vec(), raw);
+}

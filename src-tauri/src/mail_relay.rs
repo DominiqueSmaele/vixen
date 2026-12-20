@@ -177,7 +177,9 @@ async fn release_trusting(
     if sender.is_empty() {
         return Err("This mail has no sender. Enter one under Sender in Settings > Mail.".into());
     }
-    deliver(relay, password, detail.source.as_bytes(), &sender, &addresses, trusted).await?;
+    // The stored bytes, not the text shown: a mail in Latin-1 or with 8-bit parts goes on unchanged.
+    let raw = store.source(id)?;
+    deliver(relay, password, &raw, &sender, &addresses, trusted).await?;
     Ok(addresses.join(", "))
 }
 
@@ -220,7 +222,9 @@ async fn deliver(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str
         let credentials = base64::engine::general_purpose::STANDARD.encode(format!("\0{}\0{}", relay.username, password.unwrap_or_default()));
         session.step(&format!("AUTH PLAIN {credentials}"), 235, "the username or password").await?;
     }
-    session.step(&format!("MAIL FROM:<{sender}>"), 250, &format!("the sender {sender}")).await?;
+    // Bytes over 127 need the server to know they're coming; one that can't take them gets them anyway.
+    let eight_bit = if !raw.is_ascii() && extensions.iter().any(|extension| extension == "8BITMIME") { " BODY=8BITMIME" } else { "" };
+    session.step(&format!("MAIL FROM:<{sender}>{eight_bit}"), 250, &format!("the sender {sender}")).await?;
     for address in to {
         session.step(&format!("RCPT TO:<{address}>"), 250, &format!("the address {address}")).await?;
     }
@@ -232,18 +236,18 @@ async fn deliver(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str
 }
 
 /// The message with CRLF line ends and lines that start with a dot doubled, as SMTP needs.
+/// Bytes, not text: a mail need not be UTF-8.
 fn dot_stuffed(raw: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw);
-    let mut out = String::with_capacity(raw.len() + 64);
-    for line in text.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.starts_with('.') {
-            out.push('.');
+    let mut out = Vec::with_capacity(raw.len() + 64);
+    for line in raw.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.starts_with(b".") {
+            out.push(b'.');
         }
-        out.push_str(line);
-        out.push_str("\r\n");
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
     }
-    out.into_bytes()
+    out
 }
 
 #[cfg(test)]
@@ -486,6 +490,68 @@ mod tests {
         assert!(error.contains("Settings > Mail"), "{error}");
         let error = release(&store, &own_cert_relay(1025, "none"), None, &id, "").await.unwrap_err();
         assert!(error.contains("Enter an email address"), "{error}");
+    }
+
+    /// A plain mail server that offers 8BITMIME and serves one connection: the commands it
+    /// heard, then the message's bytes as they came, dot-stuffing and all.
+    async fn recording_server() -> (u16, tokio::task::JoinHandle<(Vec<String>, Vec<u8>)>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heard = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let (mut commands, mut message) = (Vec::new(), Vec::new());
+            stream.write_all(b"220 recorder ready\r\n").await.unwrap();
+            loop {
+                let mut line = Vec::new();
+                if stream.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                    return (commands, message);
+                }
+                let command = String::from_utf8_lossy(&line).trim_end().to_string();
+                let answer: &[u8] = match command.as_str() {
+                    command if command.starts_with("EHLO") => b"250-recorder\r\n250 8BITMIME\r\n",
+                    "DATA" => {
+                        stream.write_all(b"354 Go on\r\n").await.unwrap();
+                        loop {
+                            let mut line = Vec::new();
+                            stream.read_until(b'\n', &mut line).await.unwrap();
+                            if line == b".\r\n" {
+                                break;
+                            }
+                            message.extend_from_slice(&line);
+                        }
+                        b"250 Queued\r\n"
+                    }
+                    "QUIT" => {
+                        let _ = stream.write_all(b"221 Bye\r\n").await;
+                        return (commands, message);
+                    }
+                    _ => b"250 OK\r\n",
+                };
+                commands.push(command);
+                stream.write_all(answer).await.unwrap();
+            }
+        });
+        (port, heard)
+    }
+
+    #[tokio::test]
+    async fn a_mail_that_isnt_utf8_goes_on_byte_for_byte_announced_as_eight_bit() {
+        let dir = std::env::temp_dir().join(format!("vixen-relay-latin1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = MailStore::open(dir);
+        // "Café" in Latin-1, and a line of raw bytes as an 8-bit attachment might have.
+        let raw = b"From: shop@example.com\r\nSubject: \xe9t\xe9\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\xe9t\xe9 \xff\xfe\x80\r\n.dot\r\n".to_vec();
+        let id = store.add(raw.clone(), vec![], None).unwrap().id;
+        let (port, heard) = recording_server().await;
+        let relay = Relay { host: "127.0.0.1".into(), port, security: "none".into(), ..Relay::default() };
+
+        release(&store, &relay, None, &id, "me@real.example").await.unwrap();
+
+        let (commands, message) = heard.await.unwrap();
+        assert!(commands.contains(&"MAIL FROM:<shop@example.com> BODY=8BITMIME".to_string()), "{commands:?}");
+        let dotted = b"From: shop@example.com\r\nSubject: \xe9t\xe9\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\xe9t\xe9 \xff\xfe\x80\r\n..dot\r\n\r\n";
+        assert_eq!(message, dotted, "{}", String::from_utf8_lossy(&message));
     }
 
     #[test]

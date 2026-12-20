@@ -139,6 +139,14 @@ impl MailStore {
         self.parse(summary)
     }
 
+    /// The mail exactly as it came, byte for byte: `MailDetail::source` is text for showing.
+    pub fn source(&self, id: &str) -> Result<Vec<u8>, String> {
+        if !self.mails.lock().unwrap().iter().any(|mail| mail.id == id) {
+            return Err("Mail not found".into());
+        }
+        self.raw(id)
+    }
+
     fn parse(&self, summary: MailSummary) -> Result<MailDetail, String> {
         let id = summary.id.clone();
         let raw = self.raw(&id)?;

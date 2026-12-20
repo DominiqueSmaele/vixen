@@ -67,8 +67,8 @@ pub async fn answer(hub: &Hub, request: &Request) -> Option<Response> {
         ("GET", "wait") => wait(hub, &filter, request).await,
         ("GET", id) if id.ends_with("/raw") => {
             let id = id.trim_end_matches("/raw");
-            match hub.mail.peek(id) {
-                Ok(detail) => Response { status: 200, content_type: "message/rfc822", body: detail.source.into_bytes(), headers: Vec::new() },
+            match hub.mail.source(id) {
+                Ok(source) => Response { status: 200, content_type: "message/rfc822", body: source, headers: Vec::new() },
                 Err(_) => not_found("There's no caught mail with that id."),
             }
         }
