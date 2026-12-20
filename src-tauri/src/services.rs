@@ -210,6 +210,8 @@ struct Runtime {
     status: Status,
     pid: Option<u32>,
     logs: VecDeque<String>,
+    /// Stop was pressed while the server was starting but not running yet.
+    stop_wanted: bool,
 }
 
 /// Where the manager tells the screen what changed: Tauri events in the app.
@@ -365,7 +367,10 @@ impl ServiceManager {
         // Checked and claimed at once: of several agents starting it together, one starts it.
         let claimed = self.with_runtime(&instance, |runtime| match runtime.status {
             Status::Running | Status::Starting | Status::Installing | Status::Stopping => None,
-            _ => Some(std::mem::replace(&mut runtime.status, Status::Starting)),
+            _ => {
+                runtime.stop_wanted = false;
+                Some(std::mem::replace(&mut runtime.status, Status::Starting))
+            }
         });
         let Some(before) = claimed else { return Ok(()) };
         self.announce(&instance);
@@ -390,6 +395,13 @@ impl ServiceManager {
             return Err(error);
         }
 
+        // Stop was pressed while the data folder was being made.
+        if self.with_runtime(&instance, |runtime| std::mem::take(&mut runtime.stop_wanted)) {
+            self.log(&instance, format!("■ Stopped {name} before it started"));
+            self.set_status(&instance, Status::Stopped);
+            return Ok(());
+        }
+
         let mut child = Command::new(self.binary_path(&instance, instance.def.binary))
             .args(Self::start_args(instance.kind(), &data_dir, port))
             .current_dir(&data_dir)
@@ -407,7 +419,11 @@ impl ServiceManager {
 
         let pid = child.id().unwrap_or_default();
         let _ = std::fs::write(self.pid_file(&instance), pid.to_string());
-        self.with_runtime(&instance, |runtime| runtime.pid = Some(pid));
+        // Stop may have been pressed since the check above, while there was no server to signal yet.
+        let stop_wanted = self.with_runtime(&instance, |runtime| {
+            runtime.pid = Some(pid);
+            std::mem::take(&mut runtime.stop_wanted)
+        });
         self.log(&instance, format!("▶ Started {name} (pid {pid}) on port {port}"));
 
         self.pipe_logs(&instance, child.stdout.take());
@@ -436,6 +452,10 @@ impl ServiceManager {
             }
         });
 
+        if stop_wanted {
+            self.terminate(instance.clone(), pid);
+        }
+
         // Running once the port accepts connections.
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
@@ -459,16 +479,33 @@ impl ServiceManager {
 
     pub fn stop(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let instance = self.instance(id)?;
-        let Some(pid) = self.with_runtime(&instance, |runtime| runtime.pid) else {
-            if matches!(self.status(&instance), Status::Error(_)) {
-                self.set_status(&instance, Status::Stopped);
+        let pid = self.with_runtime(&instance, |runtime| match (runtime.pid, &runtime.status) {
+            (Some(pid), _) => {
+                runtime.status = Status::Stopping;
+                Some(pid)
             }
-            return Ok(());
-        };
+            // Still making its data folder: start() sees this before it runs the server.
+            (None, Status::Starting) => {
+                runtime.stop_wanted = true;
+                runtime.status = Status::Stopping;
+                None
+            }
+            (None, Status::Error(_)) => {
+                runtime.status = Status::Stopped;
+                None
+            }
+            (None, _) => None,
+        });
+        self.announce(&instance);
+        if let Some(pid) = pid {
+            self.terminate(instance, pid);
+        }
+        Ok(())
+    }
 
-        self.set_status(&instance, Status::Stopping);
+    /// Ask the server to stop, and force it if it hasn't after a while.
+    fn terminate(self: &Arc<Self>, instance: Instance, pid: u32) {
         signal(pid, libc::SIGTERM);
-
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(STOP_TIMEOUT).await;
@@ -477,8 +514,6 @@ impl ServiceManager {
                 signal(pid, libc::SIGKILL);
             }
         });
-
-        Ok(())
     }
 
     /// Ask every running service to stop and wait for them, so quitting the
@@ -800,6 +835,7 @@ impl ServiceManager {
             status: if self.is_installed(instance) { Status::Stopped } else { Status::NotInstalled },
             pid: None,
             logs: VecDeque::new(),
+            stop_wanted: false,
         });
         work(runtime)
     }
@@ -1125,6 +1161,27 @@ esac"#
 
         assert_eq!(brew.calls(), ["initdb", "postgres"]);
         assert_eq!(brew.status("postgres"), Status::Starting, "the server it started is the one it tracks");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_while_the_data_folder_is_made_keeps_the_server_from_starting() {
+        let brew = FakeHomebrew::new("early");
+        brew.slow_postgres();
+        let manager = brew.manager.clone();
+        let start = tokio::spawn(async move { manager.start("postgres").await });
+        brew.wait_until("initdb to run", || brew.calls().contains(&"initdb".to_string())).await;
+
+        brew.manager.stop("postgres").unwrap();
+        assert_eq!(brew.status("postgres"), Status::Stopping);
+        start.await.unwrap().unwrap();
+
+        assert_eq!(brew.status("postgres"), Status::Stopped);
+        assert_eq!(brew.calls(), ["initdb"], "the server never ran");
+        assert!(brew.manager.logs("postgres").unwrap().iter().any(|line| line.contains("Stopped PostgreSQL before it started")));
+
+        brew.manager.start("postgres").await.unwrap();
+        brew.wait_until("the server to run", || brew.calls().contains(&"postgres".to_string())).await;
+        assert_eq!(brew.status("postgres"), Status::Starting, "a later start isn't stopped by the earlier Stop");
     }
 
     #[tokio::test]
