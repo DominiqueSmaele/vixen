@@ -1015,7 +1015,8 @@ fn backoff(failures: u32, retry_after: Option<u64>) -> Duration {
     Duration::from_secs(retry_after.unwrap_or(2u64.pow(failures + 1)).min(60))
 }
 
-fn plain_error(error: &reqwest::Error) -> String {
+/// A failed request in a few plain words: a timeout or a failed connection, or what reqwest said.
+pub(crate) fn plain_error(error: &reqwest::Error) -> String {
     if error.is_timeout() {
         "it took too long to answer".into()
     } else if error.is_connect() {

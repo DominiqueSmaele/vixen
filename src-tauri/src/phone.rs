@@ -151,13 +151,35 @@ pub fn hint(service: &str, secret: impl Fn(&str) -> Option<String>) -> String {
 pub async fn send(request: Request) -> Result<(), String> {
     let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"))).build().map_err(|e| e.to_string())?;
     let service = request.service;
-    let response = client.post(&request.url).json(&request.body).send().await.map_err(|e| format!("Couldn't reach {service}: {e}"))?;
+    let response = client
+        .post(&request.url)
+        .json(&request.body)
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't reach {service}: {}. Check this Mac's connection.", crate::engine::plain_error(&e)))?;
     let status = response.status();
     if status.is_success() {
         return Ok(());
     }
-    let said: String = response.text().await.unwrap_or_default().chars().take(200).collect();
-    Err(format!("{service} refused the notification ({status}). {}", said.trim()).trim().to_string())
+    let said = reason(&response.text().await.unwrap_or_default());
+    Err(if said.is_empty() { format!("{service} refused the notification ({status}).") } else { format!("{service} refused the notification ({status}): {said}") })
+}
+
+/// Why a service refused a notification, from its answer: Pushover's `errors`, ntfy's `error`,
+/// or a short plain answer. Empty when there's nothing readable.
+fn reason(answer: &str) -> String {
+    let said = match serde_json::from_str::<Value>(answer) {
+        Ok(json) => match (json["errors"].as_array(), json["error"].as_str()) {
+            (Some(errors), _) => errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+            (None, Some(error)) => error.to_string(),
+            (None, None) => String::new(),
+        },
+        // A web page, as a proxy's error, says nothing a person can use here.
+        Err(_) if answer.trim_start().starts_with('<') => String::new(),
+        Err(_) => answer.split_whitespace().collect::<Vec<_>>().join(" "),
+    };
+    let said = cut(said.trim(), 160);
+    if said.is_empty() || said.ends_with(['.', '!', '?', '…']) { said } else { format!("{said}.") }
 }
 
 /// Send one notification, remembering whether it got there for Settings to show.
@@ -340,6 +362,24 @@ mod tests {
         let (address, received) = server("403 Forbidden").await;
         let error = send(request("ntfy", secrets(&[(NTFY_TOPIC, &format!("{address}/taken"))]), "t", "b").unwrap()).await.unwrap_err();
         received.await.unwrap();
-        assert_eq!(error, "ntfy refused the notification (403 Forbidden). topic is reserved");
+        assert_eq!(error, "ntfy refused the notification (403 Forbidden): topic is reserved.");
+    }
+
+    #[test]
+    fn a_refusal_says_what_the_service_meant_not_its_json() {
+        let pushover = r#"{"user":"invalid","errors":["user identifier is not a valid user, group, or subscribed user key"],"status":0,"request":"5042853c"}"#;
+        assert_eq!(reason(pushover), "user identifier is not a valid user, group, or subscribed user key.");
+        assert_eq!(reason(r#"{"code":40301,"http":403,"error":"forbidden","link":"https://ntfy.sh/docs"}"#), "forbidden.");
+        assert_eq!(reason(r#"{"status":0}"#), "", "nothing readable says nothing");
+        assert_eq!(reason("<html>\n<body>Bad gateway</body></html>"), "", "nor does a web page");
+    }
+
+    #[tokio::test]
+    async fn a_service_that_cant_be_reached_says_so_plainly() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let error = send(request("ntfy", secrets(&[(NTFY_TOPIC, &format!("{address}/vixen-x7Q"))]), "t", "b").unwrap()).await.unwrap_err();
+        assert_eq!(error, "Couldn't reach ntfy: the connection failed. Check this Mac's connection.");
     }
 }
