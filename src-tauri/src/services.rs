@@ -21,6 +21,8 @@ use tokio::process::Command;
 const MAX_LOG_LINES: usize = 1000;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long Vixen waits for servers to start and stop.
+const PATIENCE: Patience = Patience { startup: STARTUP_TIMEOUT, stop: STOP_TIMEOUT };
 /// How long a finished command's last output may take to reach the log.
 const PIPE_DRAIN: Duration = Duration::from_secs(5);
 /// How many formulae from a service's own tap Vixen trusts, one by one, while installing it.
@@ -212,6 +214,8 @@ struct Runtime {
     logs: VecDeque<String>,
     /// Stop was pressed while the server was starting but not running yet.
     stop_wanted: bool,
+    /// Why Vixen stopped the server itself, shown as an error once it has stopped.
+    stop_reason: Option<String>,
 }
 
 /// Where the manager tells the screen what changed: Tauri events in the app.
@@ -237,6 +241,13 @@ impl ServiceEvents for TauriEvents {
     }
 }
 
+/// How long a server may take to start listening, and to stop once asked; tests wait less.
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    startup: Duration,
+    stop: Duration,
+}
+
 pub struct ServiceManager {
     events: Arc<dyn ServiceEvents>,
     /// The manager itself, for work that outlives a borrow.
@@ -246,18 +257,19 @@ pub struct ServiceManager {
     data_root: PathBuf,
     config: Arc<Mutex<Config>>,
     runtimes: Mutex<HashMap<String, Runtime>>,
+    patience: Patience,
 }
 
 impl ServiceManager {
     pub fn new(events: Arc<dyn ServiceEvents>, data_root: PathBuf, config: Arc<Mutex<Config>>) -> Arc<Self> {
         let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].iter().map(PathBuf::from).find(|path| path.exists());
         let brew_prefix = brew.as_ref().and_then(|brew| brew.parent()?.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("/opt/homebrew"));
-        Self::with_homebrew(events, data_root, config, brew, brew_prefix)
+        Self::with_homebrew(events, data_root, config, brew, brew_prefix, PATIENCE)
     }
 
     /// A manager that runs `brew` and the servers under `brew_prefix`; tests give it a fake Homebrew.
-    fn with_homebrew(events: Arc<dyn ServiceEvents>, data_root: PathBuf, config: Arc<Mutex<Config>>, brew: Option<PathBuf>, brew_prefix: PathBuf) -> Arc<Self> {
-        let manager = Arc::new_cyclic(|me| Self { events, me: me.clone(), brew, brew_prefix, data_root, config, runtimes: Mutex::new(HashMap::new()) });
+    fn with_homebrew(events: Arc<dyn ServiceEvents>, data_root: PathBuf, config: Arc<Mutex<Config>>, brew: Option<PathBuf>, brew_prefix: PathBuf, patience: Patience) -> Arc<Self> {
+        let manager = Arc::new_cyclic(|me| Self { events, me: me.clone(), brew, brew_prefix, data_root, config, runtimes: Mutex::new(HashMap::new()), patience });
         for instance in manager.instances() {
             manager.stop_leftover_process(&instance);
         }
@@ -369,6 +381,7 @@ impl ServiceManager {
             Status::Running | Status::Starting | Status::Installing | Status::Stopping => None,
             _ => {
                 runtime.stop_wanted = false;
+                runtime.stop_reason = None;
                 Some(std::mem::replace(&mut runtime.status, Status::Starting))
             }
         });
@@ -435,12 +448,15 @@ impl ServiceManager {
         tauri::async_runtime::spawn(async move {
             let exit = child.wait().await;
             let _ = std::fs::remove_file(manager.pid_file(&reaped));
-            manager.with_runtime(&reaped, |runtime| runtime.pid = None);
+            let stopped = manager.with_runtime(&reaped, |runtime| {
+                runtime.pid = None;
+                (runtime.status == Status::Stopping).then(|| runtime.stop_reason.take())
+            });
             let name = reaped.name();
 
-            if manager.status(&reaped) == Status::Stopping {
+            if let Some(reason) = stopped {
                 manager.log(&reaped, format!("■ Stopped {name}"));
-                manager.set_status(&reaped, Status::Stopped);
+                manager.set_status(&reaped, reason.map_or(Status::Stopped, Status::Error));
             } else {
                 let code = exit.ok().and_then(|status| status.code());
                 let message = match code {
@@ -465,8 +481,10 @@ impl ServiceManager {
                     manager.set_status(&instance, Status::Running);
                     return;
                 }
-                if started.elapsed() > STARTUP_TIMEOUT {
-                    manager.log(&instance, "✕ Did not start listening in time".into());
+                if started.elapsed() > manager.patience.startup {
+                    let reason = format!("{} didn't start listening on port {port} within {} seconds. Check the log.", instance.name(), manager.patience.startup.as_secs());
+                    manager.log(&instance, format!("✕ {reason}"));
+                    manager.with_runtime(&instance, |runtime| runtime.stop_reason = Some(reason));
                     manager.stop(&instance.id).ok();
                     return;
                 }
@@ -508,7 +526,7 @@ impl ServiceManager {
         signal(pid, libc::SIGTERM);
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(STOP_TIMEOUT).await;
+            tokio::time::sleep(manager.patience.stop).await;
             if manager.with_runtime(&instance, |runtime| runtime.pid) == Some(pid) {
                 manager.log(&instance, "Did not stop in time, forcing it.".into());
                 signal(pid, libc::SIGKILL);
@@ -671,7 +689,7 @@ impl ServiceManager {
                 Status::Running => return Ok(()),
                 Status::Error(error) => return Err(error),
                 Status::Stopped | Status::NotInstalled => return Err(format!("{} didn't start.", instance.name())),
-                _ if started.elapsed() > STARTUP_TIMEOUT => return Err(format!("{} took too long to start.", instance.name())),
+                _ if started.elapsed() > self.patience.startup => return Err(format!("{} took too long to start.", instance.name())),
                 _ => tokio::time::sleep(Duration::from_millis(200)).await,
             }
         }
@@ -836,6 +854,7 @@ impl ServiceManager {
             pid: None,
             logs: VecDeque::new(),
             stop_wanted: false,
+            stop_reason: None,
         });
         work(runtime)
     }
@@ -1025,16 +1044,25 @@ mod tests {
     impl FakeHomebrew {
         /// The name stays short: a server's socket may live in its folder, and macOS caps those paths.
         pub fn new(name: &str) -> Self {
-            Self::telling(name, Arc::new(Quiet))
+            Self::build(name, Arc::new(Quiet), PATIENCE)
         }
 
         /// One that tells `events` what changed.
         pub fn telling(name: &str, events: Arc<dyn ServiceEvents>) -> Self {
+            Self::build(name, events, PATIENCE)
+        }
+
+        /// One that gives servers a second to start and to stop.
+        pub fn impatient(name: &str) -> Self {
+            Self::build(name, Arc::new(Quiet), Patience { startup: Duration::from_secs(1), stop: Duration::from_secs(1) })
+        }
+
+        fn build(name: &str, events: Arc<dyn ServiceEvents>, patience: Patience) -> Self {
             let dir = std::env::temp_dir().join(format!("vx-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let config = Config::load(&dir.join("config.json"));
-            let manager = ServiceManager::with_homebrew(events, dir.join("services"), Arc::new(Mutex::new(config)), Some(dir.join("bin/brew")), dir.clone());
+            let manager = ServiceManager::with_homebrew(events, dir.join("services"), Arc::new(Mutex::new(config)), Some(dir.join("bin/brew")), dir.clone(), patience);
             Self { dir, manager }
         }
 
@@ -1078,6 +1106,12 @@ mod tests {
 
         pub fn status(&self, id: &str) -> Status {
             self.manager.status(&self.manager.instance(id).unwrap())
+        }
+
+        /// Wait until the service `id` has a status that `wanted` accepts, and give that back.
+        pub async fn wait_for(&self, id: &str, wanted: impl Fn(&Status) -> bool) -> Status {
+            self.wait_until(&format!("{id} to change"), || wanted(&self.status(id))).await;
+            self.status(id)
         }
 
         /// Wait until `done` holds.
@@ -1182,6 +1216,18 @@ esac"#
         brew.manager.start("postgres").await.unwrap();
         brew.wait_until("the server to run", || brew.calls().contains(&"postgres".to_string())).await;
         assert_eq!(brew.status("postgres"), Status::Starting, "a later start isn't stopped by the earlier Stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_never_listens_ends_as_an_error_that_says_so() {
+        let brew = FakeHomebrew::impatient("never");
+        brew.slow_postgres();
+
+        brew.manager.start("postgres").await.unwrap();
+        let status = brew.wait_for("postgres", |status| !matches!(status, Status::Starting | Status::Stopping)).await;
+
+        let Status::Error(reason) = status else { panic!("{status:?}") };
+        assert!(reason.contains("didn't start listening"), "{reason}");
     }
 
     #[tokio::test]
