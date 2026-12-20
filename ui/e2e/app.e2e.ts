@@ -469,6 +469,14 @@ test('the usage history charts each day, lists the costliest tasks and models, s
     await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '365'; range.dispatchEvent(new Event('change')); })()`);
     await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 53`, 'a bar a week for a year');
     expect((await page.calls('usage_history')).map((call) => call.days)).toEqual([30, 365]);
+
+    // A slow year answers after the week picked next: the week stays.
+    await page.eval(`window.vixenFake.hold('usage_history')`);
+    await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '30'; range.dispatchEvent(new Event('change')); })()`);
+    await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '7'; range.dispatchEvent(new Event('change')); })()`);
+    await page.waitFor(`window.vixenFake.callsOf('usage_history').length === 4`, 'both ranges to be asked for');
+    await page.eval(`window.vixenFake.release('usage_history', true)`);
+    await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 7`, 'the week, not the month that answered after it');
     await page.press('Escape');
     await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
 });

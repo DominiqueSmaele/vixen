@@ -909,8 +909,10 @@ if (!page.__TAURI__) {
         hold: (command: string) => {
             held.set(command, held.get(command) ?? []);
         },
-        release: (command: string) => {
-            for (const done of held.get(command) ?? []) done();
+        /** Let held calls of `command` finish, oldest first unless `newestFirst`, as answers that cross. */
+        release: (command: string, newestFirst = false) => {
+            const waiting = held.get(command) ?? [];
+            for (const done of newestFirst ? waiting.toReversed() : waiting) done();
             held.delete(command);
         },
     };

@@ -49,10 +49,11 @@ function historyHtml(summary: Summary): string {
 async function renderHistory(): Promise<void> {
     const box = $('#usage-history');
     if (!box) return;
-    const history = await call<History>('usage_history', { days: shownDays });
+    const days = shownDays;
+    const history = await call<History>('usage_history', { days });
     const { projects, providers } = spendingNames();
     // The range may have changed again while this one loaded.
-    if (Number($<HTMLSelectElement>('#usage-range')?.value) !== shownDays) return;
+    if (days !== shownDays) return;
     box.innerHTML = historyHtml(Usage.summary(history, projects, providers));
 }
 
