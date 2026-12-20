@@ -767,7 +767,7 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                 return [
                     { label: 'Commit', disabled: !finish, run: run('commit') },
                     { label: 'Commit and Merge into Lead', disabled: !(finish && parent), run: run('merge') },
-                    { label: 'Review Changes', disabled: !finish, run: run('review') },
+                    { label: 'Review Changes', disabled: !Agents.canReview(agent, agentState.agents), run: run('review') },
                     ContextMenu.SEPARATOR,
                     discard('Discard'),
                 ];
@@ -782,7 +782,7 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                     run: run('pull-request'),
                 },
                 { label: Agents.mergeWording(agent, agentState.agents)?.menu ?? '', hidden: !Agents.mergeWording(agent, agentState.agents), disabled: !finish, run: run('merge') },
-                { label: 'Review Changes', disabled: !finish, run: run('review') },
+                { label: 'Review Changes', disabled: !Agents.canReview(agent, agentState.agents), run: run('review') },
                 ContextMenu.SEPARATOR,
                 { label: 'New Task on Top…', disabled: !Agents.stackable([agent], agent.project_id).length, run: run('new-task-on-top') },
                 ContextMenu.SEPARATOR,
@@ -3430,7 +3430,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
         ContextMenu.SEPARATOR,
         { label: 'Fork', hidden: agent.role === 'reviewer', disabled: !Agents.canFork(agent), run: () => forkAgent(agent, null).catch(() => {}) },
         { label: 'Stop', hidden: !busy, run: () => call('stop_agent', { id: agent.id }) },
-        { label: 'Review Changes', hidden: agent.role === 'reviewer', disabled: !finish, run: () => reviewAgent(agent).catch(() => {}) },
+        { label: 'Review Changes', hidden: agent.role === 'reviewer', disabled: !Agents.canReview(agent, agentState.agents), run: () => reviewAgent(agent).catch(() => {}) },
         { label: 'Send Review to Agent', hidden: agent.role !== 'reviewer', disabled: !finish, run: () => call('send_review', { id: agent.id }).catch(() => {}) },
         { label: 'Commit', hidden: agent.role === 'reviewer', disabled: !finish, run: () => withAgent(agent.id, () => commitAgent(false).catch(() => {})) },
         {

@@ -816,6 +816,27 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             state.agents = [...state.agents, created];
             return created;
         }
+        case 'review_agent': {
+            // As Rust does: a reviewer in its author's worktree. Tests tell the page when one is
+            // done, which the fake doesn't hear, so it leaves refusing a second one to Rust.
+            const author = state.agents.find((candidate) => candidate.id === id);
+            if (!author) throw 'That agent no longer exists.';
+            const now = new Date().toISOString();
+            const created = agent({
+                ...author,
+                id: `review-${state.agents.length}`,
+                title: `Review: ${author.title}`,
+                role: 'reviewer',
+                parent_id: author.id,
+                status: 'working',
+                running: true,
+                created_at: now,
+                updated_at: now,
+            });
+            state.transcripts = { ...state.transcripts, [created.id]: [{ kind: 'user', text: 'Review the changes on this branch.', images: [] }] };
+            state.agents = [...state.agents, created];
+            return created;
+        }
         case 'agent_transcript':
             return state.transcripts[id] ?? [];
         case 'agent_diff':

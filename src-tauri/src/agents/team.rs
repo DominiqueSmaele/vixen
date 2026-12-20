@@ -2,6 +2,10 @@
 //! branched from the lead's branch, and merges their work into its own. A reviewer reads
 //! another agent's changes in that agent's worktree. Finished workers are reported to their
 //! lead as a message, so a lead that ended its turn wakes up to hear of them.
+//!
+//! At most one running reviewer per agent: no reviewer starts while another of the same agent
+//! is being set up, at work, queued or waiting for the user. Once that one is done, failed,
+//! discarded or archived, the next round may start.
 
 use super::{
     Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, Saved, Serialize, Stamp, Tokens, Transcript, git, json, new_id,
@@ -10,6 +14,18 @@ use super::{
 
 /// How much of a worker's final message a report quotes.
 const REPORT_CHARS: usize = 4_000;
+
+/// Why a second review of an agent doesn't start.
+const REVIEW_RUNNING: &str = "A review of these changes is still running. Wait for it to finish, or discard it, then review again.";
+
+/// Whether `agent` reviews `author` and isn't done yet: it's being set up, at work, waiting
+/// for room to start or for the user. A finished, failed or archived reviewer doesn't count.
+fn reviews_now(agent: &Agent, author: &str) -> bool {
+    agent.role == Role::Reviewer
+        && agent.parent_id.as_deref() == Some(author)
+        && agent.archived.is_none()
+        && matches!(agent.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::Queued | AgentStatus::NeedsYou)
+}
 
 /// What a lead hears about one of its agents.
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +55,11 @@ impl AgentManager {
             return Err(format!("Agent {id} isn't one you started."));
         }
         Ok(ChildView { last_message: self.last_message(id), id: agent.id, title: agent.title, role: agent.role, branch: agent.branch, status: agent.status, error: agent.error })
+    }
+
+    /// Whether one of the agent's reviewers is still running.
+    pub(super) fn is_being_reviewed(&self, id: &str) -> bool {
+        self.agents.lock().unwrap().values().any(|saved| reviews_now(&saved.agent, id))
     }
 
     /// The agent's last message, which after a finished turn is its report.
@@ -133,6 +154,10 @@ impl AgentManager {
         if matches!(author.status, AgentStatus::Working | AgentStatus::NeedsYou) {
             return Err("The agent is still working. Review it once it's done.".into());
         }
+        // Before the snapshot below; `create_reviewer` checks again, where it counts.
+        if self.is_being_reviewed(id) {
+            return Err(REVIEW_RUNNING.into());
+        }
         let picks = Picks { choice: author.choice.clone(), effort: author.effort.clone(), ..Picks::default() };
         let rounds = self.with_agent(id, |saved| review::rounds(&saved.transcript, &saved.agent.checkpoints))?;
         // Only needed to point a later round at what changed since the last one.
@@ -215,9 +240,18 @@ impl AgentManager {
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new() });
         let saved = Saved { agent, transcript, savings: super::savings::Savings::default() };
-        self.persist(&saved);
         let created = self.view(&saved, false);
-        self.agents.lock().unwrap().insert(id.clone(), saved);
+        {
+            // Checked and added under one lock, so two quick requests can't both start a reviewer.
+            let mut agents = self.agents.lock().unwrap();
+            if agents.values().any(|other| reviews_now(&other.agent, &author.id)) {
+                return Err(REVIEW_RUNNING.into());
+            }
+            // Saved under the lock too, as `change` saves: a change made right after it is added
+            // is then never overwritten on disk by this first version.
+            self.persist(&saved);
+            agents.insert(id.clone(), saved);
+        }
         self.host.emit("agent-changed", json!(created));
         if let Err(error) = self.start(&id) {
             self.fail(&id, error);
