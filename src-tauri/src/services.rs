@@ -733,7 +733,7 @@ impl ServiceManager {
 
         let mut command = match instance.kind() {
             "mysql" if !data_dir.join("mysql").exists() => {
-                let _ = std::fs::remove_dir(data_dir);
+                self.set_aside_unfinished(instance, data_dir)?;
                 let mut command = Command::new(self.binary_path(instance, "mysqld"));
                 command.arg("--initialize-insecure").arg(format!("--datadir={}", data_dir.display()));
                 command
@@ -752,6 +752,24 @@ impl ServiceManager {
         self.log(instance, format!("Initializing a new {} data folder…", instance.name()));
         command.current_dir(&self.data_root);
         self.run_logged(instance, &mut command).await
+    }
+
+    /// MySQL only initializes an empty folder, so what a first start that failed halfway left
+    /// behind would block every start after it. Vixen made the folder; it moves it aside, in
+    /// case it was something else after all.
+    fn set_aside_unfinished(&self, instance: &Instance, data_dir: &Path) -> Result<(), String> {
+        let Ok(mut entries) = std::fs::read_dir(data_dir) else { return Ok(()) };
+        if entries.next().is_none() {
+            let _ = std::fs::remove_dir(data_dir);
+            return Ok(());
+        }
+        let aside = self.data_root.join(format!("{}.unfinished", instance.id));
+        let _ = std::fs::remove_dir_all(&aside);
+        std::fs::rename(data_dir, &aside).map_err(|error| {
+            format!("{} can't start: {} holds an unfinished data folder Vixen couldn't move ({error}). Delete it, then start again.", instance.name(), data_dir.display())
+        })?;
+        self.log(instance, format!("Moved an unfinished data folder from an earlier start to {}", aside.display()));
+        Ok(())
     }
 
     fn start_args(kind: &str, data_dir: &Path, port: u16) -> Vec<String> {
@@ -1228,6 +1246,37 @@ esac"#
 
         let Status::Error(reason) = status else { panic!("{status:?}") };
         assert!(reason.contains("didn't start listening"), "{reason}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mysql_starts_after_a_first_start_that_failed_halfway() {
+        let brew = FakeHomebrew::new("half");
+        let (calls, prefix) = (brew.calls_file(), brew.dir.display().to_string());
+        // Like mysqld: it won't initialize a folder with files in it. The first time it fails halfway.
+        brew.program(
+            "mysql",
+            "mysqld",
+            &format!(
+                r#"case "$1" in
+  --initialize-insecure)
+    dir="${{2#--datadir=}}"; echo init >> {calls}
+    if [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then echo "[ERROR] The data directory has files in it. Aborting." >&2; exit 1; fi
+    mkdir -p "$dir" && touch "$dir/ibdata1"
+    if [ ! -f {prefix}/failed ]; then touch {prefix}/failed; exit 1; fi
+    mkdir "$dir/mysql" ;;
+  *) echo server >> {calls}; exec sleep 60 ;;
+esac"#
+            ),
+        );
+        brew.free_port("mysql");
+
+        assert!(brew.manager.start("mysql").await.is_err());
+        brew.manager.start("mysql").await.unwrap();
+        brew.wait_until("the server to run", || brew.calls().contains(&"server".to_string())).await;
+
+        assert_eq!(brew.calls(), ["init", "init", "server"]);
+        assert!(brew.dir.join("services/mysql.unfinished/ibdata1").exists(), "what the failed start left is kept aside");
+        assert!(brew.dir.join("services/mysql/mysql").exists());
     }
 
     #[tokio::test]
