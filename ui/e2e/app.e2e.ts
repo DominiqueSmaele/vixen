@@ -1002,6 +1002,24 @@ test('a caught mail opens with its message and its links', async () => {
     expect(await page.clipped('#view-mail')).toEqual([]);
 });
 
+test('Enter on a dialog’s focused Cancel cancels, and Enter on its confirming button confirms', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail list');
+
+    await page.click('#clear-mails');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog');
+    await page.eval(`[...document.querySelectorAll('#dialog-actions button')].find((button) => button.textContent === 'Cancel').focus()`);
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
+    expect(await page.calls('clear_mails'), 'Cancel deletes nothing').toEqual([]);
+
+    await page.click('#clear-mails');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog again');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('clear_mails').length === 1`, 'the mail to be deleted');
+});
+
 test('keys pressed in the code map graph leave the mail underneath alone', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');

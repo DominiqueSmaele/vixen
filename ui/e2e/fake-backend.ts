@@ -491,6 +491,8 @@ const quiet = new Set([
     'open_url',
     'stop_agent',
     'mark_all_read',
+    'delete_mail',
+    'clear_mails',
     'install_update',
     'reveal_folder',
     'open_agent_in',

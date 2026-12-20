@@ -397,6 +397,8 @@ function showDialog({
         };
         const onKey = (event: KeyboardEvent) => {
             if (event.key === 'Escape') close(null);
+            // A focused button, such as Cancel, does what it says on Enter, and nothing more.
+            if (event.target instanceof HTMLButtonElement) return;
             // Enter confirms, except in a dialog's own text areas, where it starts a new line.
             const ownTextarea = event.target instanceof HTMLTextAreaElement && event.target !== field;
             if (event.key === 'Enter' && !ownTextarea && !(event.shiftKey && field instanceof HTMLTextAreaElement)) {
