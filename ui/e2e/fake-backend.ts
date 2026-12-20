@@ -75,6 +75,8 @@ export type Scenario = {
     noProjects?: boolean;
     /** Why the code map can't be drawn; drawn by default. */
     codeGraphError?: string;
+    /** Vixen began recording spending this many days ago, with none of it by task; from before any range by default. */
+    recordedDays?: number;
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -89,6 +91,7 @@ const ready = agent({
     worktree: '/Users/me/.vixen/worktrees/shop/add-a-confirmation-page-after-signing-up',
     base_commit: 'abc123',
     cost_usd: 0.42,
+    code_map_saved: { tokens: 120_000, cost_usd: 0.48 },
     env: {
         port: 8101,
         database: { connection: 'mysql', port: 3306, name: 'shop_add_a_confirmation_page' },
@@ -701,13 +704,30 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'usage_history': {
             // Each day costs a dollar more than the one before, ending today.
             const count = Number(args.days);
-            const days = Array.from({ length: count }, (_, index) => ({
+            const all = Array.from({ length: count }, (_, index) => ({
                 day: `2026-${String(1 + Math.floor(index / 28)).padStart(2, '0')}-${String(1 + (index % 28)).padStart(2, '0')}`,
                 cost_usd: index + 1,
             }));
+            // As Vixen does: the days start where it began recording.
+            const days = scenario.recordedDays ? all.slice(-scenario.recordedDays) : all;
             const total = days.reduce((sum, day) => sum + day.cost_usd, 0);
+            if (scenario.recordedDays) {
+                return {
+                    since: all[0]?.day ?? '',
+                    days,
+                    total_usd: total,
+                    projects: [{ id: 'shop', cost_usd: total }],
+                    providers: [{ id: 'claude_code', cost_usd: total }],
+                    models: [{ id: 'claude_code/', cost_usd: total }],
+                    tasks: [],
+                    before_tasks_usd: total,
+                    merged: 0,
+                    discarded: 0,
+                    code_map: { tokens: 0, cost_usd: 0 },
+                };
+            }
             return {
-                since: days[0]?.day ?? '',
+                since: all[0]?.day ?? '',
                 days,
                 total_usd: total,
                 projects: [{ id: 'shop', cost_usd: total }],
@@ -720,6 +740,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                     { id: 'ready', title: 'Add a confirmation page', project_id: 'shop', cost_usd: 3, outcome: 'merged' },
                     { id: 'gone', title: 'Try a new font', project_id: 'shop', cost_usd: 1, outcome: 'discarded' },
                 ],
+                before_tasks_usd: 0,
                 merged: 3,
                 discarded: 1,
                 code_map: { tokens: 2_500_000, cost_usd: 6.25 },

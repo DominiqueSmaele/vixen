@@ -81,7 +81,7 @@ pub struct Ledger {
 }
 
 /// What the code map saved over some days: tokens agents didn't have to read, and about what they'd have cost.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export)]
 pub struct CodeMapSaved {
     #[ts(type = "number")]
@@ -145,7 +145,8 @@ pub struct TaskCost {
 pub struct History {
     /// The first day counted, as `2026-11-20`.
     pub since: String,
-    /// Every day from `since` to today, the ones nothing was spent on too.
+    /// Every day to today, the ones nothing was spent on too: from `since`, or from the first
+    /// day Vixen recorded spending when that's later, so days before it don't look like none.
     pub days: Vec<DayCost>,
     pub total_usd: f64,
     pub projects: Vec<Share>,
@@ -153,6 +154,8 @@ pub struct History {
     pub models: Vec<Share>,
     /// The costliest tasks that were busy in these days.
     pub tasks: Vec<TaskCost>,
+    /// What was spent in these days before Vixen counted spending by task, so on none of `tasks`.
+    pub before_tasks_usd: f64,
     /// Tasks that ended in these days: merged, or thrown away.
     pub merged: u32,
     pub discarded: u32,
@@ -303,8 +306,10 @@ impl Ledger {
         let days = days.clamp(1, KEEP_DAYS);
         let (since, counted) = self.counted(today, days);
         let in_range = |day: &str| since.zip(date(day)).is_some_and(|(since, date)| date >= since && day <= today);
+        let first_recorded = self.days.iter().filter_map(|spent| date(&spent.day)).min();
+        let start = since.map(|since| first_recorded.map_or(since, |first| first.max(since)));
         let mut each_day = Vec::new();
-        if let (Some(mut day), Some(last)) = (since, date(today)) {
+        if let (Some(mut day), Some(last)) = (start, date(today)) {
             while day <= last {
                 let name = day.to_string();
                 let cost_usd = counted.iter().filter(|spent| spent.day == name).map(|spent| spent.cost_usd).sum();
@@ -330,6 +335,10 @@ impl Ledger {
             }
         };
         let mut tasks: Vec<(&TaskRecord, f64)> = self.tasks.iter().map(|task| (task, cost_of(task))).filter(|(_, cost)| *cost > 0.0).collect();
+        // Undated spending, less what tasks from before tasks were dated already count as theirs.
+        let undated: f64 = counted.iter().filter(|spent| spent.task_id.is_empty()).map(|spent| spent.cost_usd).sum();
+        let undated_tasks: f64 = tasks.iter().filter(|(task, _)| !dated.contains(task.id.as_str())).map(|(_, cost)| cost).sum();
+        let before_tasks_usd = (undated - undated_tasks).max(0.0);
         tasks.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
         let ended = |outcome: Outcome| {
             let count = self.tasks.iter().filter(|task| task.outcome == Some(outcome) && task.ended_on.as_deref().is_some_and(in_range)).count();
@@ -347,6 +356,7 @@ impl Ledger {
                 .take(TOP_TASKS)
                 .map(|(task, cost_usd)| TaskCost { id: task.id.clone(), title: task.title.clone(), project_id: task.project_id.clone(), cost_usd, outcome: task.outcome })
                 .collect(),
+            before_tasks_usd,
             merged: ended(Outcome::Merged),
             discarded: ended(Outcome::Discarded),
             code_map: self.saved(today, days),
@@ -445,6 +455,31 @@ mod tests {
         let read: Ledger = serde_json::from_str(saved).unwrap();
         assert_eq!(read.days[0].task_id, "");
         assert_eq!(read.history("2026-12-18", 7).tasks.iter().map(|task| (task.id.as_str(), task.cost_usd)).collect::<Vec<_>>(), [("cart", 2.0)]);
+    }
+
+    #[test]
+    fn a_history_starts_on_the_first_day_vixen_recorded_spending_not_before() {
+        let mut ledger = Ledger::default();
+        add(&mut ledger, "2026-12-18", "shop", "claude_code", 1.0);
+        add(&mut ledger, "2026-12-20", "shop", "claude_code", 2.0);
+        let month = ledger.history("2026-12-20", 30);
+        assert_eq!(month.since, "2026-11-21", "the stretch asked for");
+        assert_eq!(month.days.iter().map(|day| day.day.as_str()).collect::<Vec<_>>(), ["2026-12-18", "2026-12-19", "2026-12-20"]);
+        assert_eq!(ledger.history("2026-12-20", 2).days.len(), 2, "a stretch inside what was recorded shows all of it");
+        assert_eq!(Ledger::default().history("2026-12-20", 7).days.len(), 7, "with nothing recorded, every day shows empty");
+    }
+
+    #[test]
+    fn spending_from_before_tasks_were_dated_is_told_apart_from_the_tasks() {
+        let saved = r#"{"days":[{"day":"2026-12-18","project_id":"shop","provider":"claude_code","cost_usd":10.0},
+            {"day":"2026-12-19","project_id":"shop","provider":"claude_code","cost_usd":5.0}],
+            "tasks":[{"id":"cart","title":"Fix the cart","project_id":"shop","cost_usd":4.0,"last_day":"2026-12-19"}]}"#;
+        let mut ledger: Ledger = serde_json::from_str(saved).unwrap();
+        ledger.add("2026-12-20", &Turn { project_id: "shop", provider: "claude_code", model: "", task_id: "rss", title: "Add RSS", cost_usd: 3.0 });
+        let history = ledger.history("2026-12-20", 30);
+        assert_eq!(history.tasks.iter().map(|task| (task.id.as_str(), task.cost_usd)).collect::<Vec<_>>(), [("cart", 4.0), ("rss", 3.0)]);
+        assert!((history.before_tasks_usd - 11.0).abs() < 1e-9, "15 undated, 4 of it the cart's: {history:?}");
+        assert!(ledger.history("2026-12-20", 1).before_tasks_usd.abs() < 1e-9, "today's spending is all on a task");
     }
 
     #[test]

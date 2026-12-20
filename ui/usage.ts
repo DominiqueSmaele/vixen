@@ -8,8 +8,10 @@ import { type Row, type Summary, Usage } from './usage-logic.ts';
 /** The stretch shown last, kept while Vixen runs. */
 let shownDays = 30;
 
-function rowsHtml(title: string, rows: Row[]): string {
-    if (!rows.length) return '';
+/** A breakdown under its title, with a closing line when there is one. Nothing when it's empty. */
+function rowsHtml(title: string, rows: Row[], last: string | null = null): string {
+    if (!rows.length && !last) return '';
+    const closing = last ? `<div class="usage-before-tasks">${escapeHtml(last)}</div>` : '';
     return `<div class="spending-group"><div class="usage-reset">${escapeHtml(title)}</div>${rows
         .map(
             (row) => `
@@ -19,7 +21,7 @@ function rowsHtml(title: string, rows: Row[]): string {
                 <div class="usage-bar"><span style="width:${row.percent}%"></span></div>
             </div>`,
         )
-        .join('')}</div>`;
+        .join('')}${closing}</div>`;
 }
 
 function historyHtml(summary: Summary): string {
@@ -33,13 +35,13 @@ function historyHtml(summary: Summary): string {
     const last = summary.bars.at(-1)?.label ?? '';
     return `
         <div class="usage-history-head">
-            <span class="usage-history-total" id="usage-history-total">${escapeHtml(summary.total)}</span>
+            <span><span class="usage-history-total" id="usage-history-total">${escapeHtml(summary.total)}</span>${summary.countedSince ? ` <span class="usage-history-since" id="usage-history-since">${escapeHtml(summary.countedSince)}</span>` : ''}</span>
             ${summary.merges ? `<span class="usage-history-merges">${escapeHtml(summary.merges)}</span>` : ''}
         </div>
         <div class="usage-chart" id="usage-chart">${bars}</div>
         <div class="usage-chart-axis"><span>${escapeHtml(first)}</span><span>${escapeHtml(last)}</span></div>
         <div class="usage-history-columns">
-            <div>${rowsHtml('Costliest tasks', summary.tasks)}</div>
+            <div>${rowsHtml('Costliest tasks', summary.tasks, summary.beforeTasks)}</div>
             <div>${rowsHtml('By project', summary.projects)}${rowsHtml('By provider', summary.providers)}${rowsHtml('By model', summary.models)}</div>
         </div>
         ${summary.saved ? `<div class="usage-saved" id="usage-history-saved" title="Files agents didn’t read because a code map lookup told them enough.">${escapeHtml(summary.saved)}</div>` : ''}

@@ -258,6 +258,7 @@ function parsePort(value: string | null | undefined): number | null {
 const sections = [
     { id: 'general', label: 'General' },
     { id: 'agents', label: 'Agents' },
+    { id: 'schedules', label: 'Schedules' },
     { id: 'providers', label: 'AI providers' },
     { id: 'tools', label: 'Tools' },
     { id: 'notifications', label: 'Notifications' },

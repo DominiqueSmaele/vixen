@@ -3417,6 +3417,28 @@ async fn what_agents_spend_adds_up_by_project_and_provider_for_the_week_and_is_k
 }
 
 #[tokio::test]
+async fn a_chat_shows_what_the_code_map_saved_it_in_all_over_a_restart() {
+    let fixture = Fixture::new("chat-savings");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(fixture.agent(&id).agent.code_map_saved, spending::CodeMapSaved::default(), "nothing looked up yet");
+
+    // Wherever the agent works, a 40,000-byte file an outline stood in for.
+    let folder = fixture.manager.workplace(&id).unwrap();
+    std::fs::write(folder.join("big.rs"), "x".repeat(40_000)).unwrap();
+    fixture.manager.credit_lookup(&id, &["big.rs".to_string()], 400);
+    assert_eq!(fixture.agent(&id).agent.code_map_saved.tokens, 0, "counted once the turn ends");
+    fixture.manager.send(&id, "Carry on").unwrap();
+    fixture.wait_until(|| fixture.agent(&id).agent.code_map_saved.tokens == 9_900).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(fixture.manager.spending().code_map.tokens, 9_900, "the usage card counts the same");
+
+    let again = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    let back = again.views().into_iter().find(|view| view.agent.id == id).unwrap();
+    assert_eq!(back.agent.code_map_saved.tokens, 9_900, "read back with the agent");
+}
+
+#[tokio::test]
 async fn the_usage_history_has_each_tasks_cost_and_counts_the_merged_and_the_thrown_away_over_a_restart() {
     let fixture = Fixture::new("usage-history");
     let merged = fixture.manager.create(&fixture.project.id, "please-write the mail filter").unwrap().agent.id;
@@ -3428,8 +3450,9 @@ async fn the_usage_history_has_each_tasks_cost_and_counts_the_merged_and_the_thr
     fixture.manager.discard(&discarded).await.unwrap();
 
     let history = fixture.manager.usage_history(7);
-    assert_eq!(history.days.len(), 7);
-    assert!((history.days[6].cost_usd - history.total_usd).abs() < 1e-9 && history.total_usd > 0.0, "all spent today: {history:?}");
+    assert_eq!(history.days.len(), 1, "spending was first recorded today, so the days start there");
+    assert!((history.days[0].cost_usd - history.total_usd).abs() < 1e-9 && history.total_usd > 0.0, "all spent today: {history:?}");
+    assert!(history.before_tasks_usd.abs() < 1e-9, "every turn was on a task: {history:?}");
     assert_eq!(history.models.iter().map(|share| share.id.as_str()).collect::<Vec<_>>(), ["claude_code/"]);
     let ended: HashMap<&str, Option<spending::Outcome>> = history.tasks.iter().map(|task| (task.id.as_str(), task.outcome)).collect();
     assert_eq!(ended, HashMap::from([(merged.as_str(), Some(spending::Outcome::Merged)), (discarded.as_str(), Some(spending::Outcome::Discarded))]));
@@ -3959,6 +3982,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 error: None,
                 cost_usd: 0.0,
                 tokens: Tokens::default(),
+                code_map_saved: spending::CodeMapSaved::default(),
                 unseen: false,
                 archived: None,
                 choice: None,
@@ -5620,6 +5644,7 @@ fn an_agent_saved_before_code_map_savings_loads_with_none() {
     let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
     let mut saved: Saved = serde_json::from_str(saved).unwrap();
     assert_eq!(saved.savings.settle(), (0, 0.0));
+    assert_eq!(saved.agent.code_map_saved, spending::CodeMapSaved::default(), "its chat shows nothing saved");
 }
 
 #[tokio::test]

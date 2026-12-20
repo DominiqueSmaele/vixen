@@ -247,6 +247,9 @@ pub struct Agent {
     /// Every token the agent's turns used.
     #[serde(default)]
     pub tokens: Tokens,
+    /// What the code map saved it in all: tokens it didn't read, and about what they'd have cost.
+    #[serde(default)]
+    pub code_map_saved: spending::CodeMapSaved,
     /// Finished or asking for something since the user last looked.
     pub unseen: bool,
     /// Put away in the archive: its worktree, app and database are gone, its branch and
@@ -1133,6 +1136,7 @@ impl AgentManager {
             error: None,
             cost_usd: 0.0,
             tokens: Tokens::default(),
+            code_map_saved: spending::CodeMapSaved::default(),
             unseen: false,
             archived: None,
             choice,

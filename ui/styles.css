@@ -327,6 +327,22 @@ h1 {
     box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
+/* A dropdown that looks like the other fields, with a chevron in the theme's colours:
+   WebKit's own is a bevelled macOS button that ignores the dark theme. */
+select.input {
+    -webkit-appearance: none;
+    appearance: none;
+    padding-right: 30px;
+    background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position:
+        right 15px center,
+        right 10px center;
+    background-size: 5px 5px;
+    background-repeat: no-repeat;
+    font: inherit;
+    cursor: pointer;
+}
+
 .input-port {
     width: 92px;
     font-family: var(--mono);
@@ -2820,9 +2836,20 @@ svg.provider-icon.plain {
     font-variant-numeric: tabular-nums;
 }
 
-.usage-history-merges {
+.usage-history-merges,
+.usage-history-since {
     color: var(--muted);
     font-size: 12px;
+}
+
+.usage-history-since {
+    margin-left: 6px;
+}
+
+/* What was spent before tasks were counted: under the tasks, as it's on none of them. */
+.usage-before-tasks {
+    color: var(--muted);
+    font-size: 11.5px;
 }
 
 .usage-chart {

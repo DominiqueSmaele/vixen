@@ -65,6 +65,7 @@ test('each choice of Claude Code tools explains itself, and settings without one
 
 test('an unknown settings section falls back to the first one', () => {
     expect(logic.sectionOrDefault('providers')).toBe('providers');
+    expect(logic.sectionOrDefault('schedules'), 'schedules have a section of their own').toBe('schedules');
     expect(logic.sectionOrDefault('nope')).toBe('general');
     expect(logic.sectionOrDefault(null)).toBe('general');
 });
