@@ -182,7 +182,7 @@ impl ScheduleInput {
         if self.name.trim().is_empty() || self.name.trim().chars().count() > 60 {
             return Err("Give the schedule a name of up to 60 characters.".into());
         }
-        if self.prompt.trim().is_empty() || self.prompt.len() > 20_000 {
+        if self.prompt.trim().is_empty() || self.prompt.trim().chars().count() > 20_000 {
             return Err("A schedule needs a prompt, of up to 20,000 characters.".into());
         }
         if hour_minute(&self.time).is_none() {
@@ -586,6 +586,23 @@ mod tests {
         input.on = false;
         assert_eq!(input.check_project(false), Ok(()));
         assert_eq!(input.check_project(true), Ok(()));
+    }
+
+    #[test]
+    fn a_prompt_is_counted_in_characters_as_the_message_says() {
+        let mut input = ScheduleInput {
+            id: String::new(),
+            name: "Nightly".into(),
+            project_id: "shop".into(),
+            prompt: "😀".repeat(20_000),
+            repeat: Repeat::Daily,
+            time: "09:00".into(),
+            weekday: 1,
+            on: true,
+        };
+        assert_eq!(input.validate(), Ok(()));
+        input.prompt = "x".repeat(20_001);
+        assert!(input.validate().unwrap_err().contains("20,000 characters"));
     }
 
     #[test]

@@ -73,7 +73,7 @@ test('a schedule whose project was removed says so instead of picking another pr
         ['Shop', false],
         ['Blog', true],
     ]);
-    expect(projectChoices('gone', projects)[0]).toEqual({ value: '', label: 'Project removed', selected: true, disabled: true });
+    expect(projectChoices('gone', projects)[0], 'its id is kept, not lost on saving').toEqual({ value: 'gone', label: 'Project removed', selected: true, disabled: true });
 });
 
 test('a schedule is refused here for what Vixen would refuse it for, so the dialog can ask again', () => {
@@ -82,6 +82,9 @@ test('a schedule is refused here for what Vixen would refuse it for, so the dial
     expect(scheduleProblem({ ...good, name: '  ' }, ['shop'])).toContain('name');
     expect(scheduleProblem({ ...good, name: 'x'.repeat(61) }, ['shop'])).toContain('60 characters');
     expect(scheduleProblem(good, ['blog'])).toBe('Pick a project for the schedule.');
+    expect(scheduleProblem({ ...good, on: false }, ['blog']), 'one that is off can wait for a project, as Vixen allows').toBeNull();
+    expect(scheduleProblem({ ...good, prompt: '😀'.repeat(20_000) }, ['shop']), 'counted in characters, as the message says').toBeNull();
+    expect(scheduleProblem({ ...good, prompt: 'x'.repeat(20_001) }, ['shop'])).toContain('20,000');
     expect(scheduleProblem({ ...good, prompt: '' }, ['shop'])).toContain('prompt');
     expect(scheduleProblem({ ...good, time: '24:00' }, ['shop'])).toContain('09:00');
     expect(scheduleProblem({ ...good, time: '9:05' }, ['shop'])).toBeNull();

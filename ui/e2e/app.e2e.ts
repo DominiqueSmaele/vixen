@@ -813,6 +813,34 @@ test('a schedule whose project was removed is only saved once another project is
     await page.eval(`document.querySelectorAll('.toast.error').forEach((shown) => shown.remove())`);
 });
 
+test('a schedule that is off keeps its removed project when it is changed and saved', async () => {
+    const orphan = {
+        id: 'schedule-1',
+        name: 'Nightly tidy',
+        project_id: 'gone',
+        prompt: 'Tidy up.',
+        repeat: 'daily' as const,
+        time: '09:00',
+        weekday: 1,
+        on: false,
+        created_at: '2026-12-18T10:00:00+01:00',
+        next_run: null,
+        last_run: null,
+        last_error: null,
+        last_agent: null,
+    };
+    const page = await open({ schedules: [orphan] });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('[data-schedule-edit="schedule-1"]');
+    await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open on it');
+    await page.eval(`document.querySelector('#sch-name').value = 'Weekly tidy'`);
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'it to save');
+    const [saved] = await page.calls('save_schedule');
+    expect(saved.schedule).toMatchObject({ id: 'schedule-1', name: 'Weekly tidy', project_id: 'gone', on: false });
+});
+
 test('a schedule that can’t be saved yet keeps what was typed and asks again', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

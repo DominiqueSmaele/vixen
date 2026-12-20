@@ -56,7 +56,7 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
             <div class="form-stack">
                 <label class="field">
                     <span class="field-label">Name</span>
-                    <input class="input" id="sch-name" maxlength="60" value="${escapeHtml(input.name)}" placeholder="Update dependencies">
+                    <input class="input" id="sch-name" value="${escapeHtml(input.name)}" placeholder="Update dependencies">
                 </label>
                 <label class="field">
                     <span class="field-label">Project</span>

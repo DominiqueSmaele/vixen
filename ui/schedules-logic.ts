@@ -62,19 +62,21 @@ export function draftSchedule(projectId: string, prompt: string): ScheduleInput 
     return { id: '', name, project_id: projectId, prompt: prompt.trim(), repeat: 'daily', time: '09:00', weekday: 1, on: true };
 }
 
-/** The dialog's project choices. A project that was removed shows as such, so it can't be saved until another is picked. */
+/** The dialog's project choices. A project that was removed shows as such, keeping its id: a schedule that's off can still be saved with it. */
 export function projectChoices(projectId: string, projects: { id: string; name: string }[]): { value: string; label: string; selected: boolean; disabled: boolean }[] {
     const choices = projects.map((project) => ({ value: project.id, label: project.name, selected: project.id === projectId, disabled: false }));
     if (projects.some((project) => project.id === projectId)) return choices;
-    return [{ value: '', label: 'Project removed', selected: true, disabled: true }, ...choices];
+    return [{ value: projectId, label: 'Project removed', selected: true, disabled: true }, ...choices];
 }
 
 /** Why Vixen would refuse to save the schedule, as Rust checks it, or null when it's fine. */
 export function scheduleProblem(input: ScheduleInput, projectIds: string[]): string | null {
     const name = input.name.trim();
     if (!name || Array.from(name).length > 60) return 'Give the schedule a name of up to 60 characters.';
-    if (!projectIds.includes(input.project_id)) return 'Pick a project for the schedule.';
-    if (!input.prompt.trim() || new TextEncoder().encode(input.prompt).length > 20_000) return 'A schedule needs a prompt, of up to 20,000 characters.';
+    // Only one that's on needs its project: one that's off can wait for another to be picked.
+    if (input.on && !projectIds.includes(input.project_id)) return 'Pick a project for the schedule.';
+    const prompt = input.prompt.trim();
+    if (!prompt || Array.from(prompt).length > 20_000) return 'A schedule needs a prompt, of up to 20,000 characters.';
     const [hour, minute] = input.time.trim().split(':');
     const valid = (part: string | undefined, below: number) => part !== undefined && /^\d{1,2}$/.test(part) && Number(part) < below;
     if (!valid(hour, 24) || !valid(minute, 60)) return 'Write the time as hours and minutes, such as 09:00.';
