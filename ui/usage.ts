@@ -46,14 +46,17 @@ function historyHtml(summary: Summary): string {
         <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>`;
 }
 
+/** Counts the asks for the history, so only the newest answer shows. */
+let historyAsked = 0;
+
 async function renderHistory(): Promise<void> {
-    const box = $('#usage-history');
-    if (!box) return;
-    const days = shownDays;
-    const history = await call<History>('usage_history', { days });
+    if (!$('#usage-history')) return;
+    const asked = ++historyAsked;
+    const history = await call<History>('usage_history', { days: shownDays });
     const { projects, providers } = spendingNames();
-    // The range may have changed again while this one loaded.
-    if (days !== shownDays) return;
+    // Asked again while this one loaded, even for the same days: that answer is the one to show.
+    const box = $('#usage-history');
+    if (asked !== historyAsked || !box) return;
     box.innerHTML = historyHtml(Usage.summary(history, projects, providers));
 }
 

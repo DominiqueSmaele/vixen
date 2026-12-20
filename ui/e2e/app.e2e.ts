@@ -477,6 +477,19 @@ test('the usage history charts each day, lists the costliest tasks and models, s
     await page.waitFor(`window.vixenFake.callsOf('usage_history').length === 4`, 'both ranges to be asked for');
     await page.eval(`window.vixenFake.release('usage_history', true)`);
     await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 7`, 'the week, not the month that answered after it');
+
+    // The month, a quarter, the month again: the first month's answer, come last, is old.
+    await page.eval(`window.vixenFake.hold('usage_history')`);
+    for (const days of ['30', '90', '30']) {
+        await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '${days}'; range.dispatchEvent(new Event('change')); })()`);
+    }
+    await page.waitFor(`window.vixenFake.callsOf('usage_history').length === 7`, 'the three ranges to be asked for');
+    await page.eval(
+        `window.usageShown = 0; new MutationObserver((changes) => { window.usageShown += changes.length; }).observe(document.querySelector('#usage-history'), { childList: true })`,
+    );
+    await page.eval(`window.vixenFake.release('usage_history', true)`);
+    await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 30`, 'the month');
+    expect(await page.eval<number>(`window.usageShown`), 'only the newest answer shows').toBe(1);
     await page.press('Escape');
     await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
 });
