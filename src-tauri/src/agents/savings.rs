@@ -7,6 +7,7 @@
 //! what a restart forgot can't be credited twice.
 
 use super::{AgentManager, Value};
+use crate::code_map::{Content, read_inside};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -120,9 +121,10 @@ impl Savings {
     }
 }
 
-/// A file's size and number of lines, if it's there.
-fn measure(folder: &Path, path: &str) -> Option<(String, u64, u64)> {
-    let bytes = std::fs::read(folder.join(path)).ok()?;
+/// A file's size and number of lines, if it's there. Read the way the code map reads it (`root`
+/// is the folder's real path): never through a link, and nothing bigger than a lookup stands in for.
+fn measure(folder: &Path, root: &Path, path: &str) -> Option<(String, u64, u64)> {
+    let Content::Text(bytes) = read_inside(folder, root, path) else { return None };
     let lines = u64::try_from(String::from_utf8_lossy(&bytes).lines().count()).unwrap_or(u64::MAX).max(1);
     Some((path.to_string(), u64::try_from(bytes.len()).unwrap_or(u64::MAX), lines))
 }
@@ -131,7 +133,8 @@ impl AgentManager {
     /// A code map lookup by agent `id` answered in `answer_chars` characters in place of reading `files`.
     pub fn credit_lookup(&self, id: &str, files: &[String], answer_chars: usize) {
         let Ok(folder) = self.workplace(id) else { return };
-        let measured: Vec<(String, u64, u64)> = files.iter().filter_map(|path| measure(&folder, path)).collect();
+        let Ok(root) = folder.canonicalize() else { return };
+        let measured: Vec<(String, u64, u64)> = files.iter().filter_map(|path| measure(&folder, &root, path)).collect();
         let _ = self.change(id, false, |saved| {
             let per_token = crate::engine::prices::input_per_token(&super::model_of(&saved.agent));
             saved.savings.lookup(&measured, answer_chars, per_token);
@@ -256,6 +259,27 @@ mod tests {
         assert_eq!(savings.settle().0, 0, "a command naming no credited file takes nothing back");
         savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0, None);
         assert_eq!(savings.settle().0, 0, "nor is it credited again");
+    }
+
+    #[test]
+    fn only_the_folders_own_files_are_measured_never_a_link_a_pipe_or_a_huge_file() {
+        let folder = std::env::temp_dir().join(format!("vixen-savings-measure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("project")).unwrap();
+        let project = folder.join("project");
+        std::fs::write(project.join("cart.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        std::fs::write(folder.join("secret.rs"), "x".repeat(1000)).unwrap();
+        std::os::unix::fs::symlink(folder.join("secret.rs"), project.join("link.rs")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(project.join("pipe.rs")).status().unwrap().success());
+        std::fs::write(project.join("huge.rs"), "x".repeat(10 * 1024 * 1024)).unwrap();
+        let root = project.canonicalize().unwrap();
+
+        assert_eq!(measure(&project, &root, "cart.rs"), Some(file("cart.rs", 20, 2)));
+        assert_eq!(measure(&project, &root, "link.rs"), None, "a link could point anywhere on the Mac");
+        assert_eq!(measure(&project, &root, "pipe.rs"), None, "a pipe nobody writes to doesn't hang");
+        assert_eq!(measure(&project, &root, "huge.rs"), None, "no lookup stands in for a file this big");
+        assert_eq!(measure(&project, &root, "gone.rs"), None);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
