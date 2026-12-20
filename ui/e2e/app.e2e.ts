@@ -1020,6 +1020,46 @@ test('Enter on a dialog’s focused Cancel cancels, and Enter on its confirming 
     await page.waitFor(`window.vixenFake.callsOf('clear_mails').length === 1`, 'the mail to be deleted');
 });
 
+/** A mail that arrives while the test runs, above the scenario's own. */
+const secondMail = {
+    id: 'm2',
+    from: 'Shop <hello@shop.test>',
+    to: ['ada@example.com'],
+    envelope_to: ['ada@example.com'],
+    subject: 'Your order has shipped',
+    preview: 'It arrives on Tuesday.',
+    received_at: new Date().toISOString(),
+    size: 1024,
+    has_attachments: false,
+    read: false,
+    smtp_user: null,
+    inbox: 'shop',
+};
+
+test('j and k step through the mail, and shortcuts held with ⌘ leave the selected mail alone', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.emit('mail-received', secondMail);
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`window.vixenFake.callsOf('get_mail').length === 1`, 'the mail to open');
+    const selected = () => page.eval<string | null>(`document.querySelector('.mail-item.selected')?.dataset.id ?? null`);
+
+    for (const shortcut of ['k', 'j', '/']) {
+        await page.press(shortcut, { meta: true });
+        await page.press('Escape');
+        await page.eval(`document.activeElement?.blur()`);
+    }
+    await page.press('ArrowUp', { meta: true, alt: true });
+    await page.click('.nav-item[data-view="mail"]');
+    expect(await selected(), 'the same mail selected').toBe('m1');
+    expect(await page.calls('get_mail'), 'no other mail opened').toHaveLength(1);
+
+    await page.press('k');
+    await page.waitFor(`document.querySelector('.mail-item.selected')?.dataset.id === 'm2'`, 'k to select the mail above');
+    await page.press('j');
+    await page.waitFor(`document.querySelector('.mail-item.selected')?.dataset.id === 'm1'`, 'j to select the mail below');
+});
+
 test('keys pressed in the code map graph leave the mail underneath alone', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');

@@ -13,6 +13,7 @@ import type { WebhookDetail } from './rust/WebhookDetail.ts';
 import type { WebhookStatus } from './rust/WebhookStatus.ts';
 import type { WebhookSummary } from './rust/WebhookSummary.ts';
 import { openSettingsSection } from './settings.ts';
+import { listKeyFor } from './shortcuts-logic.ts';
 import * as Logic from './webhooks-logic.ts';
 
 type WebhookState = {
@@ -478,17 +479,14 @@ function bindEvents(): void {
     document.addEventListener('keydown', (event) => {
         const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName ?? '');
         if (typing || pageCovered() || state.view !== 'webhooks') return;
-        if (event.key === 'ArrowDown' || event.key === 'j') {
-            event.preventDefault();
-            moveSelection(1);
-        }
-        if (event.key === 'ArrowUp' || event.key === 'k') {
-            event.preventDefault();
-            moveSelection(-1);
-        }
         if (event.key === 'Escape' && hooks.selectedId) void selectWebhook(null);
-        if ((event.key === 'Backspace' || event.key === 'Delete') && hooks.selectedId) void deleteWebhook(hooks.selectedId);
-        if (event.key === '/' || (event.metaKey && event.key === 'f')) {
+        const key = listKeyFor(event);
+        if (key === 'next' || key === 'previous') {
+            event.preventDefault();
+            moveSelection(key === 'next' ? 1 : -1);
+        }
+        if (key === 'delete' && hooks.selectedId) void deleteWebhook(hooks.selectedId);
+        if (key === 'search') {
             event.preventDefault();
             need('#webhook-search').focus();
         }

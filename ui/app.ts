@@ -16,6 +16,7 @@ import { projectTitle } from './agents-logic.ts';
 import * as MailLogic from './mail-logic.ts';
 import * as ServicesLogic from './services-logic.ts';
 import * as SettingsLogic from './settings-logic.ts';
+import { listKeyFor } from './shortcuts-logic.ts';
 import { openBrowser } from './browse.ts';
 import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
@@ -1182,16 +1183,13 @@ function bindEvents() {
         if (event.key === 'Escape' && state.logServiceId) closeLogs();
         if (typing || pageCovered() || state.view !== 'mail') return;
 
-        if (event.key === 'ArrowDown' || event.key === 'j') {
+        const key = listKeyFor(event);
+        if (key === 'next' || key === 'previous') {
             event.preventDefault();
-            moveSelection(1);
+            moveSelection(key === 'next' ? 1 : -1);
         }
-        if (event.key === 'ArrowUp' || event.key === 'k') {
-            event.preventDefault();
-            moveSelection(-1);
-        }
-        if (event.key === 'Backspace' || event.key === 'Delete') void deleteSelectedMail();
-        if (event.key === '/' || (event.metaKey && event.key === 'f')) {
+        if (key === 'delete') void deleteSelectedMail();
+        if (key === 'search') {
             event.preventDefault();
             need('#mail-search').focus();
         }
