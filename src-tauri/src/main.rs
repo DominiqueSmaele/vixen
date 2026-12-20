@@ -1369,8 +1369,13 @@ async fn refresh_provider_models(app: AppHandle, id: String) -> Result<Providers
 #[tauri::command]
 fn set_open_at_login(app: AppHandle, enabled: bool) -> Result<(), String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
-    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    settings::set_login_item(&home, &executable, enabled)
+    settings::set_login_item(&home, &login_item_program(&app)?, enabled)
+}
+
+/// What the login item runs for this build: see `settings::login_item_program`.
+fn login_item_program(app: &AppHandle) -> Result<Vec<String>, String> {
+    let executable = std::env::current_exe().map_err(|e| format!("Vixen couldn't find its own program: {e}"))?;
+    Ok(settings::login_item_program(&executable, (!cfg!(debug_assertions)).then_some(app.config().identifier.as_str())))
 }
 
 #[tauri::command]
@@ -1683,6 +1688,14 @@ fn main() {
             app.manage(browser.clone());
 
             let home = app.path().home_dir()?;
+            // A login item an older Vixen wrote runs the program where the app was then; write it
+            // afresh. A debug build's runs its own program anyway.
+            if !cfg!(debug_assertions)
+                && settings::login_item_path(&home).exists()
+                && let Err(error) = login_item_program(app.handle()).and_then(|program| settings::set_login_item(&home, &program, true))
+            {
+                eprintln!("{error}");
+            }
             let worktree_root = config::worktree_root(&home, custom_data_dir.as_deref());
             let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), worktree_root, move || {
                 let env = agents::shell_env::login_environment();
