@@ -1142,8 +1142,20 @@ fn write(root: &Path, path: &str, content: &str) -> Result<String, String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let existed = file.exists();
+    // A file with Windows line ends keeps them: models write lines as Read shows them, without \r.
+    let content = if existed && std::fs::read(&file).is_ok_and(|old| uses_crlf(&String::from_utf8_lossy(&old))) { with_crlf(content) } else { content.to_string() };
     write_no_follow(&file, content.as_bytes()).map_err(|e| format!("Couldn't write {path}: {e}"))?;
     Ok(format!("{} {path} ({} lines).", if existed { "Replaced" } else { "Created" }, content.lines().count()))
+}
+
+/// Whether a file's text ends its lines the Windows way, with \r\n.
+fn uses_crlf(text: &str) -> bool {
+    text.contains("\r\n")
+}
+
+/// Text with every line ending in \r\n.
+fn with_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 /// Write a file `resolve` found, without following a link put in its place since: that
@@ -1185,10 +1197,12 @@ fn edit(root: &Path, path: &str, replacements: &[Replacement]) -> Result<String,
         if old.is_empty() {
             return Err(format!("{which}old_string is empty. Use Write to create a file.{unchanged}"));
         }
+        // Read shows lines without the \r of Windows line ends, so the model's lines have none.
+        let (old, new) = if uses_crlf(&text) && text.contains(&with_crlf(old)) { (with_crlf(old), with_crlf(new)) } else { (old.clone(), new.clone()) };
         let count = text.matches(old.as_str()).count();
         text = match (count, all) {
             (0, _) => return Err(format!("{which}old_string isn't in {path}. Read the file and copy the text exactly, spaces included.{unchanged}")),
-            (1, _) | (_, true) => text.replace(old.as_str(), new),
+            (1, _) | (_, true) => text.replace(old.as_str(), &new),
             (n, false) => return Err(format!("{which}old_string appears {n} times in {path}. Add surrounding lines to make it unique, or set replace_all.{unchanged}")),
         };
         total += count;
@@ -1724,6 +1738,30 @@ mod tests {
 
         let outside = run("Write", &json!({"file_path": "../escape.txt", "content": "x"}), &tools(&root)).await;
         assert!(outside.is_error);
+    }
+
+    #[tokio::test]
+    async fn files_with_windows_line_ends_are_edited_and_replaced_keeping_them() {
+        let root = project("crlf");
+        std::fs::write(root.join("app.ini"), "[app]\r\nname = one\r\ncolor = red\r\n").unwrap();
+        let read = run("Read", &json!({"file_path": "app.ini"}), &tools(&root)).await;
+        assert!(read.output.contains("     2\tname = one\n"), "Read shows lines without \\r: {:?}", read.output);
+
+        let edited =
+            run("Edit", &json!({"file_path": "app.ini", "old_string": "name = one\ncolor = red", "new_string": "name = two\ncolor = blue\nsize = big"}), &tools(&root)).await;
+        assert!(!edited.is_error, "lines copied from Read match: {}", edited.output);
+        assert_eq!(std::fs::read_to_string(root.join("app.ini")).unwrap(), "[app]\r\nname = two\r\ncolor = blue\r\nsize = big\r\n");
+
+        let replaced = run("Write", &json!({"file_path": "app.ini", "content": "[app]\nname = three\n"}), &tools(&root)).await;
+        assert!(!replaced.is_error, "{}", replaced.output);
+        assert_eq!(std::fs::read_to_string(root.join("app.ini")).unwrap(), "[app]\r\nname = three\r\n");
+
+        let created = run("Write", &json!({"file_path": "new.ini", "content": "a\nb\n"}), &tools(&root)).await;
+        assert!(!created.is_error);
+        assert_eq!(std::fs::read_to_string(root.join("new.ini")).unwrap(), "a\nb\n", "a new file is written as given");
+        let unix = run("Edit", &json!({"file_path": "new.ini", "old_string": "a\nb", "new_string": "c\nd"}), &tools(&root)).await;
+        assert!(!unix.is_error);
+        assert_eq!(std::fs::read_to_string(root.join("new.ini")).unwrap(), "c\nd\n", "a file with plain line ends keeps them");
     }
 
     #[test]
