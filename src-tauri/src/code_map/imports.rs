@@ -10,6 +10,8 @@ use std::path::Path;
 
 /// Extensions a JavaScript or TypeScript import may leave out, in the order they're tried.
 const SCRIPT_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs"];
+/// The extensions of the languages the map reads, each before any it ends with.
+const CODE_EXTENSIONS: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".php", ".py", ".pyi", ".go", ".rs"];
 /// The most files one import resolves to when only the end of their path matches.
 const MAX_MATCHES: usize = 3;
 
@@ -216,13 +218,16 @@ fn module_path(path: &str) -> &str {
     stem
 }
 
+/// `path` without the extension of a language the map reads: `user.service.ts` is
+/// `user.service`, a file of its own beside `user.ts`.
 fn strip_extension_ref(path: &str) -> &str {
     let name_start = path.rfind('/').map_or(0, |at| at + 1);
-    match path[name_start..].find('.') {
-        // A name that starts with a dot is all name.
-        Some(0) | None => path,
-        Some(dot) => &path[..name_start + dot],
+    let name = &path[name_start..];
+    // A name that starts with a dot is all name.
+    if name.starts_with('.') {
+        return path;
     }
+    CODE_EXTENSIONS.iter().find_map(|extension| name.strip_suffix(extension)).filter(|stem| !stem.is_empty()).map_or(path, |stem| &path[..name_start + stem.len()])
 }
 
 fn strip_extension(path: &str) -> String {
@@ -306,6 +311,17 @@ mod tests {
         assert_eq!(files.resolve("src/main.js", Lang::JavaScript, "@/components/Button"), ["src/components/Button.tsx"]);
         assert!(files.resolve("src/main.js", Lang::JavaScript, "react").is_empty());
         assert!(files.resolve("src/main.js", Lang::JavaScript, "@tauri-apps/api/core").is_empty());
+    }
+
+    #[test]
+    fn files_named_after_the_same_thing_with_another_role_are_told_apart() {
+        let snapshot = snapshot(&["src/user.ts", "src/user.service.ts", "src/user.spec.ts", "src/types.d.ts"]);
+        let files = Files::new(&snapshot);
+        assert_eq!(files.resolve("src/main.ts", Lang::TypeScript, "@/user"), ["src/user.ts"]);
+        assert_eq!(files.resolve("src/main.ts", Lang::TypeScript, "@/user.service"), ["src/user.service.ts"]);
+        assert_eq!(files.resolve("src/main.ts", Lang::TypeScript, "@/types"), ["src/types.d.ts"]);
+        assert_eq!(module_path("src/user.service.ts"), "src/user.service");
+        assert_eq!(module_path("src/types.d.ts"), "src/types");
     }
 
     #[test]
