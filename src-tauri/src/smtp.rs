@@ -71,10 +71,13 @@ where
             "EHLO" => b"250-vixen\r\n250-SIZE 52428800\r\n250-8BITMIME\r\n250-SMTPUTF8\r\n250-AUTH PLAIN LOGIN\r\n250 HELP\r\n",
             "HELO" => b"250 vixen\r\n",
             // Any credentials are fine: this server only catches mail.
-            "AUTH" => {
-                user = authenticate(&argument, &mut reader, &mut writer).await?;
-                b"235 2.7.0 Authentication successful\r\n"
-            }
+            "AUTH" => match authenticate(&argument, &mut reader, &mut writer).await? {
+                Auth::SignedIn(name) => {
+                    user = name;
+                    b"235 2.7.0 Authentication successful\r\n"
+                }
+                Auth::Refused(reply) => reply,
+            },
             "MAIL" => {
                 recipients.clear();
                 b"250 2.1.0 OK\r\n"
@@ -119,12 +122,23 @@ where
     }
 }
 
-/// Walk through the AUTH exchange without checking the password; returns the username.
-async fn authenticate<R, W>(argument: &str, reader: &mut Idle<R>, writer: &mut W) -> std::io::Result<Option<String>>
+/// How an AUTH exchange ended.
+#[derive(Debug, PartialEq)]
+enum Auth {
+    /// Signed in, with the username if it gave a real one.
+    SignedIn(Option<String>),
+    /// Not signed in, with the reply that says why; the earlier username stays.
+    Refused(&'static [u8]),
+}
+
+/// Walk through the AUTH exchange without checking the password.
+async fn authenticate<R, W>(argument: &str, reader: &mut Idle<R>, writer: &mut W) -> std::io::Result<Auth>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWriteExt + Unpin,
 {
+    const CANCELLED: &[u8] = b"501 5.7.0 Authentication cancelled\r\n";
+    const UNREADABLE: &[u8] = b"501 5.5.2 Cannot decode the response\r\n";
     let mut parts = argument.split_whitespace();
     let mechanism = parts.next().unwrap_or_default().to_ascii_uppercase();
     let initial = parts.next().map(str::to_string);
@@ -139,20 +153,40 @@ where
                 Some(response) => response,
                 None => ask(b"334 \r\n").await?,
             };
+            if response == "*" {
+                return Ok(Auth::Refused(CANCELLED));
+            }
             // authzid NUL authcid NUL password
-            decode(&response).and_then(|plain| plain.split('\0').nth(1).map(str::to_string))
+            let Some(plain) = decode(&response) else { return Ok(Auth::Refused(UNREADABLE)) };
+            let mut fields = plain.split('\0');
+            match (fields.next(), fields.next(), fields.next()) {
+                (Some(_), Some(name), Some(_)) => name.to_string(),
+                _ => return Ok(Auth::Refused(UNREADABLE)),
+            }
         }
         "LOGIN" => {
             let name = match initial {
                 Some(name) => name,
                 None => ask(b"334 VXNlcm5hbWU6\r\n").await?,
             };
-            ask(b"334 UGFzc3dvcmQ6\r\n").await?;
-            decode(&name)
+            if name == "*" {
+                return Ok(Auth::Refused(CANCELLED));
+            }
+            let Some(name) = decode(&name) else { return Ok(Auth::Refused(UNREADABLE)) };
+            let password = ask(b"334 UGFzc3dvcmQ6\r\n").await?;
+            if password == "*" {
+                return Ok(Auth::Refused(CANCELLED));
+            }
+            if decode(&password).is_none() {
+                return Ok(Auth::Refused(UNREADABLE));
+            }
+            name
         }
-        _ => None,
+        "" => return Ok(Auth::Refused(b"501 5.5.4 Name an authentication mechanism\r\n")),
+        _ => return Ok(Auth::Refused(b"504 5.5.4 Unrecognized authentication type\r\n")),
     };
-    Ok(user.map(|user| user.trim().to_string()).filter(|user| !user.is_empty() && user != "null"))
+    let user = user.trim().to_string();
+    Ok(Auth::SignedIn((!user.is_empty() && user != "null").then_some(user)))
 }
 
 fn decode(text: &str) -> Option<String> {
@@ -352,6 +386,22 @@ mod tests {
         drop(client);
         // "\0agent-fix-login\0secret"
         let user = authenticate("PLAIN AGFnZW50LWZpeC1sb2dpbgBzZWNyZXQ=", &mut reader, &mut server_write).await.unwrap();
-        assert_eq!(user.as_deref(), Some("agent-fix-login"));
+        assert_eq!(user, Auth::SignedIn(Some("agent-fix-login".into())));
+    }
+
+    #[tokio::test]
+    async fn a_failed_sign_in_is_refused_and_keeps_the_username_from_before() {
+        let (store, port) = catcher("auth", IDLE).await;
+        // "\0first\0pw", then an unknown mechanism, a cancelled LOGIN, PLAIN that isn't base64 and a LOGIN password that isn't.
+        let script = "EHLO test\r\nAUTH PLAIN AGZpcnN0AHB3\r\nAUTH CRAM-MD5\r\nAUTH LOGIN\r\n*\r\nAUTH PLAIN not-base64!\r\nAUTH LOGIN c2Vjb25k\r\n%%%\r\nAUTH\r\n\
+            MAIL FROM:<a@example.com>\r\nRCPT TO:<b@example.com>\r\nDATA\r\nSubject: Hi\r\n\r\nHi\r\n.\r\nQUIT\r\n";
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(script.as_bytes()).await.unwrap();
+
+        let response = until_closed(&mut client).await;
+
+        let codes: Vec<&str> = response.lines().filter(|line| ["235", "50"].iter().any(|code| line.starts_with(code))).map(|line| &line[..3]).collect();
+        assert_eq!(codes, ["235", "504", "501", "501", "501", "501"], "{response}");
+        assert_eq!(store.list()[0].smtp_user.as_deref(), Some("first"), "only a sign-in that worked sets the username");
     }
 }
