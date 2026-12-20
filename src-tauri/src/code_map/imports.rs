@@ -3,9 +3,10 @@
 //! PHP's namespaces, Python's absolute imports and path aliases such as `@/components/x`, the
 //! files whose path ends the way the import does, since those mostly follow the folders.
 
-use super::Snapshot;
 use super::languages::Lang;
+use super::{Content, Snapshot, read_inside};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// Extensions a JavaScript or TypeScript import may leave out, in the order they're tried.
 const SCRIPT_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs"];
@@ -34,9 +35,7 @@ impl<'a> Files<'a> {
         for list in by_name.values_mut() {
             list.sort_unstable();
         }
-        let go_module = std::fs::read_to_string(snapshot.folder.join("go.mod"))
-            .ok()
-            .and_then(|text| text.lines().find_map(|line| line.trim().strip_prefix("module ").map(|module| module.trim().trim_matches('"').to_string())));
+        let go_module = go_module(&snapshot.folder);
         Self { paths, by_name, go_module }
     }
 
@@ -197,6 +196,14 @@ impl<'a> Files<'a> {
     }
 }
 
+/// Go's module path, from the `go.mod` in `folder`. Read the way the map reads code: never
+/// through a link, nor more than a code file's worth.
+fn go_module(folder: &Path) -> Option<String> {
+    let root = folder.canonicalize().ok()?;
+    let Content::Text(bytes) = read_inside(folder, &root, "go.mod") else { return None };
+    String::from_utf8_lossy(&bytes).lines().find_map(|line| line.trim().strip_prefix("module ").map(|module| module.trim().trim_matches('"').to_string()))
+}
+
 /// A file's path as a module: without its extension, and a folder's `mod.rs`, `index.ts` or
 /// `__init__.py` as the folder itself.
 fn module_path(path: &str) -> &str {
@@ -336,6 +343,24 @@ mod tests {
         assert_eq!(files.resolve("cart/cart.go", Lang::Go, "example.com/shop"), ["main.go"]);
         assert!(files.resolve("main.go", Lang::Go, "fmt").is_empty());
         assert!(files.resolve("main.go", Lang::Go, "example.com/shopping/cart").is_empty(), "another module that starts the same");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_go_mod_thats_a_link_or_a_pipe_is_never_read() {
+        let folder = std::env::temp_dir().join(format!("vixen-imports-go-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("outside")).unwrap();
+        std::fs::create_dir_all(folder.join("project")).unwrap();
+        std::fs::write(folder.join("outside/go.mod"), "module example.com/shop\n").unwrap();
+        std::os::unix::fs::symlink(folder.join("outside/go.mod"), folder.join("project/go.mod")).unwrap();
+        let mut snapshot = snapshot(&["main.go", "cart/cart.go"]);
+        snapshot.folder = folder.join("project");
+        assert!(Files::new(&snapshot).resolve("main.go", Lang::Go, "example.com/shop/cart").is_empty(), "the link wasn't followed");
+
+        std::fs::remove_file(folder.join("project/go.mod")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(folder.join("project/go.mod")).status().unwrap().success());
+        assert!(Files::new(&snapshot).resolve("main.go", Lang::Go, "example.com/shop/cart").is_empty(), "a pipe nobody writes to doesn't hang the lookup");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
