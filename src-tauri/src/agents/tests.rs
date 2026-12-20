@@ -2292,6 +2292,29 @@ async fn a_stacked_pull_request_isnt_merged_while_the_discarded_task_below_is_st
 }
 
 #[tokio::test]
+async fn a_message_refused_during_a_check_leaves_the_check_to_end_the_turn() {
+    let fixture = Fixture::new("check-refused-message");
+    with_check(&fixture, "while [ ! -f go ]; do sleep 0.05; done", 3);
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Working).await.agent.worktree;
+    fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { name, .. } if name == check::TOOL))).await;
+    // The turn that just ended spent what was left.
+    fixture
+        .manager
+        .update(&id, |saved| {
+            saved.agent.budget_usd = Some(0.01);
+            saved.agent.cost_usd = 0.02;
+        })
+        .unwrap();
+
+    assert!(fixture.manager.send(&id, "One more thing").unwrap_err().contains("limit"));
+    std::fs::write(worktree.join("go"), "").unwrap();
+    fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Finished. The check passes.")).await;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(view.agent.unseen, "the turn ended as any other");
+}
+
+#[tokio::test]
 async fn merging_a_pull_request_when_ready_needs_pull_requests_watched() {
     let fixture = Fixture::new("merge-unwatched");
     let remote = fixture.test.root.join("remote.git");

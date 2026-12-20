@@ -1313,22 +1313,23 @@ impl AgentManager {
         if self.finishing.lock().unwrap().contains(id) {
             return Err(FINISHING.into());
         }
+        // Refused before a check is stopped for it: that check still ends the turn.
+        if self.is_archived(id) {
+            return Err(ARCHIVED.into());
+        }
+        if let Some(budget) = self.with_agent(id, |saved| saved.agent.budget_usd.filter(|budget| saved.agent.cost_usd >= *budget))? {
+            return Err(format!("This agent has spent its ${budget:.2} limit. Allow it more to keep going."));
+        }
         // A message while the check runs takes the turn over: the check runs again after it.
         if self.stop_check(id, true) {
             let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
         }
         let status = self.with_agent(id, |saved| saved.agent.status)?;
-        if self.is_archived(id) {
-            return Err(ARCHIVED.into());
-        }
         if status == AgentStatus::Preparing {
             return Err("The agent is still being set up. Try again in a moment.".into());
         }
         if status == AgentStatus::Queued {
             return Err("This task hasn't started yet. Start it now, or wait for its turn.".into());
-        }
-        if let Some(budget) = self.with_agent(id, |saved| saved.agent.budget_usd.filter(|budget| saved.agent.cost_usd >= *budget))? {
-            return Err(format!("This agent has spent its ${budget:.2} limit. Allow it more to keep going."));
         }
         // Between turns, a run started before a change to its model, effort or permission mode makes way for one with it.
         let stale = self.running.lock().unwrap().get(id).is_some_and(|process| process.stale);
