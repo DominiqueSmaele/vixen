@@ -2248,6 +2248,7 @@ async function startAgent(projectId: string | undefined, prompt: string): Promis
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
     const baseBranch = agentState.baseChoice;
+    // Only what the composer showed: a task that started working, say, is no longer a choice.
     const created = await call<AgentView>('create_agent', {
         projectId,
         prompt,
@@ -2256,8 +2257,8 @@ async function startAgent(projectId: string | undefined, prompt: string): Promis
         permissionMode,
         baseBranch,
         lead: agentState.leadChoice,
-        after: agentState.afterChoice,
-        stackedOn: agentState.stackChoice,
+        after: Agents.afterChoiceShown(agentState.agents, projectId, agentState.afterChoice),
+        stackedOn: Agents.stackChoiceShown(agentState.agents, projectId, agentState.stackChoice),
         images,
     });
     agentState.attachments[`new:${projectId}`] = [];
@@ -2431,6 +2432,7 @@ function runAgain(agent: AgentView): void {
     agentState.permissionChoice = draft.permission;
     agentState.baseChoice = draft.base;
     agentState.afterChoice = null;
+    agentState.stackChoice = null;
     agentState.leadChoice = draft.lead;
     showNewTask(draft.projectId);
 }

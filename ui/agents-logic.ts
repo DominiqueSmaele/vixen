@@ -707,6 +707,16 @@ function followable(agents: AgentView[], projectId: string): AgentView[] {
     return agents.filter((agent) => agent.project_id === projectId && !agent.parent_id && agent.role !== 'reviewer');
 }
 
+/** The task picked to build on, while the composer still shows it as a choice; else none. */
+function stackChoiceShown(agents: AgentView[], projectId: string, choice: string | null): string | null {
+    return stackable(agents, projectId).some((agent) => agent.id === choice) ? choice : null;
+}
+
+/** The task picked to wait for, while the composer still shows it as a choice; else none. */
+function afterChoiceShown(agents: AgentView[], projectId: string, choice: string | null): string | null {
+    return followable(agents, projectId).some((agent) => agent.id === choice) ? choice : null;
+}
+
 /** Tasks of a project a new task can build on: started by the user, with changes, between turns. */
 function stackable(agents: AgentView[], projectId: string): AgentView[] {
     return agents.filter(
@@ -946,6 +956,8 @@ export {
     roleLabel,
     followable,
     stackable,
+    stackChoiceShown,
+    afterChoiceShown,
     overlaps,
     baseClashes,
     fileList,

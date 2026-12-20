@@ -752,6 +752,11 @@ test('a new task builds only on a task of its project that changed something and
         agent({ id: 'elsewhere', project_id: 'blog', base_commit: 'abc', status: 'idle' }),
     ];
     expect(logic.stackable(tasks, 'shop').map((task) => task.id)).toEqual(['done']);
+    expect(logic.stackChoiceShown(tasks, 'shop', 'done')).toBe('done');
+    expect(logic.stackChoiceShown(tasks, 'shop', 'busy'), 'one that started working is no longer shown, so not sent').toBeNull();
+    expect(logic.stackChoiceShown(tasks, 'blog', 'done'), 'nor one of another project').toBeNull();
+    expect(logic.afterChoiceShown(tasks, 'shop', 'busy')).toBe('busy');
+    expect(logic.afterChoiceShown(tasks, 'shop', 'worker'), 'a worker is never waited for').toBeNull();
 });
 
 test('the Commit row says what a task that merges on its own waits for', () => {
