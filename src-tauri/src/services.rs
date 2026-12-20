@@ -362,21 +362,27 @@ impl ServiceManager {
         let instance = self.instance(id)?;
         let name = instance.name();
 
-        match self.status(&instance) {
-            Status::Running | Status::Starting | Status::Installing | Status::Stopping => return Ok(()),
-            _ => {}
-        }
-
-        if !self.is_installed(&instance) {
-            return Err(format!("{name} is not installed yet."));
-        }
+        // Checked and claimed at once: of several agents starting it together, one starts it.
+        let claimed = self.with_runtime(&instance, |runtime| match runtime.status {
+            Status::Running | Status::Starting | Status::Installing | Status::Stopping => None,
+            _ => Some(std::mem::replace(&mut runtime.status, Status::Starting)),
+        });
+        let Some(before) = claimed else { return Ok(()) };
+        self.announce(&instance);
 
         let port = self.service_config(&instance).port;
-        if is_port_open(port) {
-            return Err(format!("Port {port} is already in use by another program. If Homebrew runs {name}, stop that with: brew services stop {}", instance.formula()));
+        let ready = if !self.is_installed(&instance) {
+            Err(format!("{name} is not installed yet."))
+        } else if is_port_open(port) {
+            Err(format!("Port {port} is already in use by another program. If Homebrew runs {name}, stop that with: brew services stop {}", instance.formula()))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = ready {
+            self.set_status(&instance, before);
+            return Err(error);
         }
 
-        self.set_status(&instance, Status::Starting);
         let data_dir = self.data_dir(&instance);
 
         if let Err(error) = self.initialize(&instance, &data_dir).await {
@@ -502,11 +508,11 @@ impl ServiceManager {
         let instance = self.instance(id)?;
         let brew = self.brew.clone().ok_or("Homebrew was not found. Install it from https://brew.sh first.")?;
 
-        if self.status(&instance) == Status::Installing {
+        let claimed = self.with_runtime(&instance, |runtime| (runtime.status != Status::Installing).then(|| runtime.status = Status::Installing));
+        if claimed.is_none() {
             return Ok(());
         }
-
-        self.set_status(&instance, Status::Installing);
+        self.announce(&instance);
         let install = instance.install();
         self.log(&instance, format!("$ brew install {install}"));
 
@@ -804,6 +810,11 @@ impl ServiceManager {
 
     fn set_status(&self, instance: &Instance, status: Status) {
         self.with_runtime(instance, |runtime| runtime.status = status);
+        self.announce(instance);
+    }
+
+    /// Tell the screen how the service is now.
+    fn announce(&self, instance: &Instance) {
         self.events.changed(&self.view(instance));
     }
 
@@ -1013,6 +1024,34 @@ mod tests {
         pub fn calls(&self) -> Vec<String> {
             std::fs::read_to_string(self.dir.join("calls")).unwrap_or_default().lines().map(String::from).collect()
         }
+
+        /// Move the service `id` to a port nothing listens on, so a server on this Mac can't be in the way.
+        pub fn free_port(&self, id: &str) -> u16 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            self.manager.set_port(id, port).unwrap();
+            port
+        }
+
+        /// A PostgreSQL whose `initdb` takes a moment and whose server never listens; both note that they ran.
+        pub fn slow_postgres(&self) {
+            let calls = self.calls_file();
+            self.program("postgresql@18", "initdb", &format!("echo initdb >> {calls}; sleep 0.3; mkdir -p \"$2\" && touch \"$2/PG_VERSION\""));
+            self.program("postgresql@18", "postgres", &format!("echo postgres >> {calls}; exec sleep 60"));
+            self.free_port("postgres");
+        }
+
+        pub fn status(&self, id: &str) -> Status {
+            self.manager.status(&self.manager.instance(id).unwrap())
+        }
+
+        /// Wait until `done` holds.
+        pub async fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "waited too long for {what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 
     impl Drop for FakeHomebrew {
@@ -1066,6 +1105,40 @@ esac"#
         brew.manager.run_logged(&instance, &mut Command::new(&script)).await.unwrap();
 
         assert_eq!(brew.manager.logs("redis").unwrap(), ["over \u{fffd} there", "after"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn agents_starting_a_service_together_start_one_server_on_one_data_folder() {
+        let brew = FakeHomebrew::new("together");
+        brew.slow_postgres();
+
+        let starts: Vec<_> = (0..8)
+            .map(|_| {
+                let manager = brew.manager.clone();
+                tokio::spawn(async move { manager.start("postgres").await })
+            })
+            .collect();
+        for start in starts {
+            start.await.unwrap().unwrap();
+        }
+        brew.wait_until("the server to run", || brew.calls().contains(&"postgres".to_string())).await;
+
+        assert_eq!(brew.calls(), ["initdb", "postgres"]);
+        assert_eq!(brew.status("postgres"), Status::Starting, "the server it started is the one it tracks");
+    }
+
+    #[tokio::test]
+    async fn a_start_that_cant_begin_puts_the_status_back() {
+        let brew = FakeHomebrew::new("putback");
+        brew.slow_postgres();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        brew.manager.set_port("postgres", listener.local_addr().unwrap().port()).unwrap();
+
+        let error = brew.manager.start("postgres").await.unwrap_err();
+
+        assert!(error.contains("already in use"), "{error}");
+        assert_eq!(brew.status("postgres"), Status::Stopped);
+        assert!(brew.calls().is_empty());
     }
 
     #[tokio::test]
