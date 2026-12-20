@@ -477,8 +477,9 @@ fn about(lang: Lang, root: Node, source: &str) -> Option<String> {
     let mut comments = String::new();
     for child in root.named_children(&mut cursor) {
         match child.kind() {
-            // PHP's opening tag comes before the comment.
-            "php_tag" | "text" => {}
+            // PHP's opening tag comes before the comment, and so does a script's `#!` line.
+            "php_tag" | "text" | "hash_bang_line" => {}
+            "comment" if child.utf8_text(source.as_bytes()).unwrap_or_default().starts_with("#!") => {}
             kind if kind.contains("comment") => {
                 let text = child.utf8_text(source.as_bytes()).unwrap_or_default().trim_end();
                 // In Rust only `//!` is about the file; `///` is about what follows it.

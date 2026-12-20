@@ -169,6 +169,16 @@ fn a_python_docstring_after_a_licence_comment_is_what_the_file_is_for() {
 }
 
 #[test]
+fn a_scripts_shebang_line_isnt_what_the_file_is_for() {
+    let python = languages::read(Lang::Python, "#!/usr/bin/env python3\n\"\"\"Import the shop's orders.\"\"\"\nimport os\n");
+    assert_eq!(python.about.as_deref(), Some("Import the shop's orders."));
+    let commented = languages::read(Lang::Python, "#!/usr/bin/env python3\n# Import the shop's orders.\nimport os\n");
+    assert_eq!(commented.about.as_deref(), Some("Import the shop's orders."));
+    let script = languages::read(Lang::JavaScript, "#!/usr/bin/env node\n// Build the admin app.\nimport x from './x';\n");
+    assert_eq!(script.about.as_deref(), Some("Build the admin app."));
+}
+
+#[test]
 fn knows_each_language_by_its_files_and_leaves_templates_out() {
     assert_eq!(Lang::of("src/main.rs"), Some(Lang::Rust));
     assert_eq!(Lang::of("ui/app.tsx"), Some(Lang::Tsx));
