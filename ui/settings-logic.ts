@@ -142,7 +142,7 @@ function phoneServiceOf(view: PhoneView, service: string): PhoneService {
 
 /** What the phone row says: how to set it up, where it sends, or why the last one didn't arrive. */
 function phoneHelp(service: string, phone: PhoneService): string {
-    if (!service) return 'Also notify on your phone with the ntfy or Pushover app.';
+    if (!service) return 'Also notify about tasks on your phone with ntfy or Pushover.';
     if (phone.error) return `The last one didn’t arrive: ${phone.error}`;
     if (!phone.hint) return service === 'ntfy' ? 'Subscribe to a hard-to-guess topic in ntfy, then save it below.' : 'Save your user key and an app token from pushover.net below.';
     return `Sends to ${phone.hint}.`;

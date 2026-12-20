@@ -27,6 +27,21 @@ pub const PUSHOVER_TOKEN: &str = "phone_pushover_token";
 /// service's address changes.
 static LAST_ERROR: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
+/// What a notification is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum About {
+    /// A task: it finished, failed, or needs the user.
+    Task,
+    /// Mail the user's app sent. It often holds reset links, codes or customers' addresses, so
+    /// it stays on the Mac.
+    Mail,
+}
+
+/// Whether a notification goes to the phone as well, with `service` picked in Settings.
+pub fn wanted(service: &str, about: About) -> bool {
+    !service.is_empty() && about == About::Task
+}
+
 /// One notification on its way: JSON, posted to the service.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
@@ -242,6 +257,14 @@ mod tests {
         assert_eq!(hint("pushover", secrets(&[(PUSHOVER_USER, "abcdefghijklmnopqrstuvwxyz1234"), (PUSHOVER_TOKEN, "x")])), "user key …234");
         assert_eq!(hint("pushover", secrets(&[(PUSHOVER_USER, "abc")])), "", "half set up shows nothing");
         assert_eq!(hint("", secrets(&[(NTFY_TOPIC, "t")])), "");
+    }
+
+    #[test]
+    fn only_tasks_reach_the_phone_never_caught_mail() {
+        assert!(wanted("ntfy", About::Task));
+        assert!(!wanted("ntfy", About::Mail), "mail can hold reset links and codes");
+        assert!(!wanted("pushover", About::Mail));
+        assert!(!wanted("", About::Task), "no service picked");
     }
 
     #[test]

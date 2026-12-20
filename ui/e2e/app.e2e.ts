@@ -655,7 +655,7 @@ test('notifications reach a phone through ntfy once its topic is saved, and a te
     const page = await open({ phoneRefuses: 'ntfy refused the notification (403 Forbidden).' });
     await page.click('.nav-item[data-view="settings"]');
     await page.click('[data-section="notifications"]');
-    expect(await page.text('#phone-row')).toContain('Also notify on your phone with the ntfy or Pushover app.');
+    expect(await page.text('#phone-row')).toContain('Also notify about tasks on your phone with ntfy or Pushover.');
     await page.click('[data-dropdown="phone"]');
     await page.click('.dropdown.open [data-pref="phone"][data-value="ntfy"]');
     await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.phone === 'ntfy')`, 'ntfy to be chosen');

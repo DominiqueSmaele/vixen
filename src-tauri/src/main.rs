@@ -75,16 +75,16 @@ fn window_is_in_front(app: &AppHandle) -> bool {
     app.get_webview_window("main").map(|window| window.is_focused().unwrap_or(false) && window.is_visible().unwrap_or(false)).unwrap_or(false)
 }
 
-fn notify(app: &AppHandle, title: &str, body: &str) {
+fn notify(app: &AppHandle, title: &str, body: &str, about: phone::About) {
     let preferences = preferences(app);
     settings::run_notification(settings::notification(window_is_in_front(app), &preferences, title, body, &fun_sounds(app)));
-    notify_phone(app, &preferences, title, body);
+    notify_phone(app, &preferences, title, body, about);
 }
 
 /// Send the notification to the phone too, when Settings says so: by default only while the
-/// user is away from the Mac.
-fn notify_phone(app: &AppHandle, preferences: &Preferences, title: &str, body: &str) {
-    if preferences.phone.is_empty() {
+/// user is away from the Mac, and never for caught mail.
+fn notify_phone(app: &AppHandle, preferences: &Preferences, title: &str, body: &str, about: phone::About) {
+    if !phone::wanted(&preferences.phone, about) {
         return;
     }
     let state = app.state::<AppState>();
@@ -554,7 +554,7 @@ impl agents::Host for TauriHost {
     }
 
     fn notify(&self, title: &str, body: &str) {
-        notify(&self.app, title, body);
+        notify(&self.app, title, body, phone::About::Task);
     }
 
     fn attention_changed(&self) {
@@ -1518,7 +1518,7 @@ async fn start_mail_server(app: &AppHandle, port: u16) {
                 if preferences(&handle).mail_notifications && !window_is_in_front(&handle) {
                     let from = if summary.from.is_empty() { "Unknown sender".to_string() } else { format!("From {}", summary.from) };
                     let subject = if summary.subject.is_empty() { "(no subject)" } else { summary.subject.as_str() };
-                    notify(&handle, subject, &from);
+                    notify(&handle, subject, &from, phone::About::Mail);
                 }
                 let _ = handle.emit("mail-received", summary);
                 update_badge(&handle);
