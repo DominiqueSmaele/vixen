@@ -3855,6 +3855,22 @@ async fn a_reviewer_reads_the_authors_worktree_without_editing_and_hands_back_it
 }
 
 #[tokio::test]
+async fn agents_that_change_code_are_told_to_write_down_and_test_the_rules_a_change_keeps_but_reviewers_are_not() {
+    let fixture = Fixture::new("careful");
+    let author = fixture.manager.create(&fixture.project.id, "please-write something").unwrap().agent;
+    fixture.wait_for(&author.id, AgentStatus::Idle).await;
+    let reviewer = fixture.manager.review(&author.id).unwrap().agent;
+    fixture.wait_for(&reviewer.id, AgentStatus::Idle).await;
+
+    let log = fixture.log();
+    // Each launch logs its arguments, system prompt and all, then an `env` line.
+    let launches: Vec<&str> = log.split("\nenv BASE=").filter(|launch| launch.contains("--append-system-prompt")).collect();
+    let (reviewers, authors): (Vec<&str>, Vec<&str>) = launches.iter().partition(|line| line.contains("You are a code reviewer"));
+    assert!(!authors.is_empty() && authors.iter().all(|line| line.contains("first write down the rules it must always keep")), "{log}");
+    assert!(!reviewers.is_empty() && reviewers.iter().all(|line| !line.contains("write down the rules")), "{log}");
+}
+
+#[tokio::test]
 async fn a_second_reviewer_reads_the_first_review_and_the_authors_answer_and_diffs_what_changed_since() {
     let fixture = Fixture::new("review-rounds");
     let author = fixture.manager.create(&fixture.project.id, "please-write something").unwrap().agent;

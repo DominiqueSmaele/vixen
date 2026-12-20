@@ -2101,6 +2101,9 @@ impl AgentManager {
         let mut instructions =
             if looking { looking_prompt(&project.path, &worktree, &base, &options.instructions) } else { system_prompt(&worktree, &branch, &base, &options.instructions) };
         instructions.push_str(&environment_prompt(&env));
+        if role != Role::Reviewer {
+            instructions.push_str(CAREFUL_PROMPT);
+        }
         instructions.push_str(&self.team_prompt(&agent_now));
         if let Some(tools) = &tools {
             instructions.push_str(&tools.instructions(id));
@@ -2874,6 +2877,13 @@ impl AgentManager {
 
 /// Why an archived task can't do what it's asked.
 const ARCHIVED: &str = "This task is archived. Restore it to carry on with it.";
+
+/// Told to every agent that changes code: the bugs reviews kept finding were rules nobody
+/// wrote down, broken in one place after another, and races nobody tested.
+const CAREFUL_PROMPT: &str = "\n\nWhen a change coordinates processes, git, the network or several agents, first write down the rules it must always keep, \
+such as \"only the commit that was reviewed is merged\" or \"one git operation per worktree at a time\". \
+Test each rule, including two things happening at once and a step that fails halfway. \
+Before you say you're done, read your own diff as a reviewer would, looking for places that break those rules.";
 
 /// Told to Claude Code agents on Vixen's tools, whose tool names differ from Claude Code's own.
 const VIXEN_TOOLS_PROMPT: &str = "\n\nYour tools for files, search, the web and commands are Vixen's, in the `vixen` MCP server: \
