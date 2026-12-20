@@ -38,7 +38,8 @@ pub struct LinkCheck {
 /// Whether opening `url` could use it up, judging by its words.
 pub fn is_one_time(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    let after_host = lower.split_once("://").map_or(lower.as_str(), |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
+    // The host ends at the first `/`, `?` or `#`: `https://shop.test?token=abc` has no path but a query.
+    let after_host = lower.split_once("://").map_or(lower.as_str(), |(_, rest)| rest.find(['/', '?', '#']).map_or("", |at| &rest[at..]));
     ONE_TIME_WORDS.iter().any(|word| after_host.contains(word))
 }
 
@@ -288,6 +289,15 @@ mod tests {
         assert!(is_one_time("https://shop.test/email/verify/1/hash?signature=x"));
         assert!(!is_one_time("https://shop.test/orders/12"));
         assert!(!is_one_time("https://reset-shop.example.com/"), "the host doesn't count");
+        assert!(!is_one_time("https://reset-shop.example.com"), "nor does a host on its own");
+    }
+
+    #[test]
+    fn a_one_time_link_with_a_query_but_no_path_is_still_told_apart() {
+        assert!(is_one_time("https://shop.test?token=abc"));
+        assert!(is_one_time("https://shop.test:8000?signature=x"));
+        assert!(is_one_time("https://shop.test#/verify/abc"));
+        assert!(!is_one_time("https://shop.test?page=2"));
     }
 
     #[tokio::test]
