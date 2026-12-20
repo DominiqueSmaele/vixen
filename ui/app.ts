@@ -86,6 +86,11 @@ function need<T extends HTMLElement = HTMLElement>(selector: string): T {
     return element;
 }
 
+/** Whether something covers the page, so a list's keys mustn't act on the view underneath. */
+function pageCovered(): boolean {
+    return !need('#dialog').hidden || !need('#code-graph').hidden;
+}
+
 /**
  * The element an event happened in, or its nearest ancestor, matching `selector`. It asks the
  * target for `closest` rather than use instanceof, because the mail preview's elements belong
@@ -1173,7 +1178,7 @@ function bindEvents() {
     document.addEventListener('keydown', (event) => {
         const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName ?? '');
         if (event.key === 'Escape' && state.logServiceId) closeLogs();
-        if (typing || !need('#dialog').hidden || state.view !== 'mail') return;
+        if (typing || pageCovered() || state.view !== 'mail') return;
 
         if (event.key === 'ArrowDown' || event.key === 'j') {
             event.preventDefault();
@@ -1423,6 +1428,7 @@ ContextMenu.register('.code-view', (view) => [{ label: 'Copy All', run: () => co
 export type { Choice, DialogResult };
 export {
     $,
+    pageCovered,
     appendLog,
     call,
     closest,

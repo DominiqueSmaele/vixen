@@ -337,7 +337,12 @@ function bindOnce(): void {
         if (found !== null || !event.target.value.trim()) select(found);
     });
     box.addEventListener('keydown', (event) => {
-        if (event.key !== 'Escape') return;
+        // Keys pressed here are the graph's: the view underneath doesn't act on them. Shortcuts
+        // with ⌘ or Control still work everywhere.
+        if (event.key !== 'Escape') {
+            if (!event.metaKey && !event.ctrlKey) event.stopPropagation();
+            return;
+        }
         event.preventDefault();
         event.stopPropagation();
         if (graphState.selected !== null) select(null);

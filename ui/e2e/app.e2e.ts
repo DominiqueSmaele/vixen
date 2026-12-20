@@ -899,6 +899,26 @@ test('a caught mail opens with its message and its links', async () => {
     expect(await page.clipped('#view-mail')).toEqual([]);
 });
 
+test('keys pressed in the code map graph leave the mail underneath alone', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`window.vixenFake.callsOf('get_mail').length > 0`, 'the mail to open');
+    await page.press('k', { meta: true });
+    await page.type('code map shop');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Code map of shop')`, 'the code map in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#graph-stats')?.innerText === '8 files · 7 imports'`, 'the graph to load');
+
+    await page.click('#graph-canvas');
+    for (const key of ['Backspace', 'j', 'ArrowDown']) await page.press(key);
+    // With nothing focused, too.
+    await page.eval(`document.activeElement?.blur()`);
+    for (const key of ['Backspace', 'k']) await page.press(key);
+    expect(await page.calls('delete_mail'), 'nothing deleted').toEqual([]);
+    expect(await page.eval<string | null>(`document.querySelector('.mail-item.selected')?.dataset.id ?? null`), 'the same mail selected').toBe('m1');
+});
+
 test('the Webhooks view switches the tunnel on, gives each app its address, and shows a caught Mollie webhook with the app’s answer', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="webhooks"]');
