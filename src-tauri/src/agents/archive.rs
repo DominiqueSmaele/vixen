@@ -295,6 +295,8 @@ impl AgentManager {
         let _ = self.update(id, |saved| saved.agent.status = AgentStatus::Idle);
         self.emit_agent(id);
         self.refresh_standing(id);
+        // Its stack may have changed while it was archived.
+        self.settle_soon(id);
     }
 }
 

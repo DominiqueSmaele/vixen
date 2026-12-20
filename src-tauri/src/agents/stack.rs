@@ -121,6 +121,12 @@ impl AgentManager {
         }
     }
 
+    /// Every task built on task `id`, archived ones too: their branches change with the stack
+    /// as well, once they're restored.
+    fn built_on(&self, id: &str) -> Vec<Agent> {
+        self.agents.lock().unwrap().values().filter(|saved| saved.agent.stacked_on.as_deref() == Some(id)).map(|saved| saved.agent.clone()).collect()
+    }
+
     /// The open tasks built on task `id`.
     pub(super) fn above(&self, id: &str) -> Vec<String> {
         self.agents
@@ -138,15 +144,7 @@ impl AgentManager {
     pub(super) fn restack(&self, below: &Agent, left: &Left) {
         // In a stack of three, the top task builds on the bottom one now.
         let under = self.below(below).map(|under| under.id);
-        // An archived one has no worktree to change: it's left as it was.
-        let above: Vec<Agent> = self
-            .agents
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|saved| saved.agent.stacked_on.as_deref() == Some(below.id.as_str()) && saved.agent.archived.is_none())
-            .map(|saved| saved.agent.clone())
-            .collect();
+        let above = self.built_on(&below.id);
         let base = &below.base_branch;
         for agent in above {
             let dropping = *left != Left::Merged && !agent.base_commit.is_empty();
@@ -188,7 +186,10 @@ impl AgentManager {
                     }
                 });
             }
-            self.settle_soon(&agent.id);
+            // An archived one has no worktree: its branch changes once it's restored.
+            if agent.archived.is_none() {
+                self.settle_soon(&agent.id);
+            }
         }
     }
 
@@ -234,7 +235,8 @@ impl AgentManager {
     /// said once in its conversation.
     pub(super) async fn settle_when_idle(&self, id: &str) {
         let Ok(agent) = self.agent(id) else { return };
-        if agent.restack.is_empty() || busy(&agent) {
+        // An archived task has no worktree to change: restoring it settles it.
+        if agent.restack.is_empty() || busy(&agent) || agent.archived.is_some() {
             self.refresh_standing(id);
             return;
         }
@@ -377,7 +379,8 @@ impl AgentManager {
     /// built on it still have them, and its old copies of its own. They go on top of `tip`,
     /// which stays there should that task's branch go meanwhile.
     fn rewritten(&self, below: &Agent, title: &str, tip: &str) {
-        for id in self.above(&below.id) {
+        for above in self.built_on(&below.id) {
+            let id = above.id;
             let marked = self.update(&id, |saved| {
                 if saved.agent.base_commit.is_empty() {
                     return None;
@@ -389,7 +392,9 @@ impl AgentManager {
             });
             if let Ok(Some(index)) = marked {
                 self.emit_entry(&id, index);
-                self.settle_soon(&id);
+                if above.archived.is_none() {
+                    self.settle_soon(&id);
+                }
             }
         }
     }

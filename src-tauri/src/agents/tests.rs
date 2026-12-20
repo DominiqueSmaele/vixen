@@ -2821,6 +2821,30 @@ async fn a_fork_of_a_task_that_still_owes_its_stack_a_change_makes_it_too() {
 }
 
 #[tokio::test]
+async fn an_archived_task_on_top_follows_its_stack_and_catches_up_once_restored() {
+    let fixture = Fixture::new("stack-archived-top");
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+    fixture.manager.archive(&above).await.unwrap();
+
+    fixture.manager.discard(&below).await.unwrap();
+    let archived = fixture.manager.agent(&above).unwrap();
+    assert_eq!((archived.base_branch.as_str(), archived.stacked_on.as_deref()), ("main", None), "it builds on main now, not a branch that's gone");
+    assert!(archived.restack.drop.is_some(), "the discarded commits come off once it's back");
+
+    fixture.manager.restore(&above).unwrap();
+    fixture.wait_for(&above, AgentStatus::Idle).await;
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty())).await;
+    assert!(!worktree.join("made.txt").exists(), "the discarded work is gone");
+    assert_eq!(std::fs::read_to_string(worktree.join("more.txt")).unwrap(), "more\n", "its own work is back");
+    fixture.manager.merge(&above, "Add more").await.unwrap();
+    assert!(!fixture.test.repo.join("made.txt").exists(), "the discarded task's work never reaches main");
+}
+
+#[tokio::test]
 async fn a_task_merged_after_main_moved_on_has_its_old_commits_taken_off_the_tasks_built_on_it() {
     let fixture = Fixture::new("stack-merged-rebased");
     let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
