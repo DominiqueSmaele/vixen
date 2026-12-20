@@ -1,6 +1,7 @@
 // Pure helpers for the Agents view: no DOM, no Tauri, so they can be tested without a browser.
 import type { MenuEntry } from './context-menu.ts';
 import type { AgentView } from './rust/AgentView.ts';
+import type { CodeMapSaved } from './rust/CodeMapSaved.ts';
 import type { Entry } from './rust/Entry.ts';
 import type { FileDiff } from './rust/FileDiff.ts';
 import type { Line } from './rust/Line.ts';
@@ -165,6 +166,13 @@ function formatTokens(count: number | null | undefined): string {
     if (value < 1000) return String(value);
     if (value < 1_000_000) return `${Math.round(value / 1000)}k`;
     return `${(value / 1_000_000).toFixed(value < 10_000_000 ? 1 : 0)}M`;
+}
+
+/** What the code map saved a chat, as "12k tokens · $0.05", or null while it saved nothing. */
+function savedLabel(saved: CodeMapSaved | null | undefined): string | null {
+    if (!saved || saved.tokens <= 0) return null;
+    const cost = saved.cost_usd >= 0.01 ? ` · ${formatCost(saved.cost_usd)}` : '';
+    return `${formatTokens(saved.tokens)} tokens${cost}`;
 }
 
 /** The breakdown shown when hovering a token count. */
@@ -941,6 +949,7 @@ export {
     formatTokens,
     tokenTotal,
     tokenBreakdown,
+    savedLabel,
     statusInfo,
     needsAttention,
     firstNeedingAttention,

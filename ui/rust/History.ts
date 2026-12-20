@@ -13,13 +13,18 @@ export type History = {
  */
 since: string, 
 /**
- * Every day from `since` to today, the ones nothing was spent on too.
+ * Every day to today, the ones nothing was spent on too: from `since`, or from the first
+ * day Vixen recorded spending when that's later, so days before it don't look like none.
  */
 days: Array<DayCost>, total_usd: number, projects: Array<Share>, providers: Array<Share>, models: Array<Share>, 
 /**
  * The costliest tasks that were busy in these days.
  */
 tasks: Array<TaskCost>, 
+/**
+ * What was spent in these days before Vixen counted spending by task, so on none of `tasks`.
+ */
+before_tasks_usd: number, 
 /**
  * Tasks that ended in these days: merged, or thrown away.
  */

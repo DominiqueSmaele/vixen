@@ -494,6 +494,18 @@ test('the usage history charts each day, lists the costliest tasks and models, s
     await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
 });
 
+test('a usage history recorded for only a few days charts those days, and says what was spent before tasks were counted', async () => {
+    const page = await open({ recordedDays: 3 });
+    await page.click('#usage-ring');
+    await page.click('[data-usage-history]');
+    await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 3`, 'a bar for each day recorded');
+    expect(await page.text('#usage-history-since')).toBe('Counted since 28 Jan');
+    expect(await page.text('.usage-chart-axis')).toMatch(/28 Jan\s+2 Feb/);
+    expect(await page.text('#usage-history')).toContain('Costliest tasks');
+    expect(await page.text('.usage-before-tasks')).toBe('$87.00 more from before tasks were counted');
+    expect(await page.clipped('.dialog')).toEqual([]);
+});
+
 test('opening the usage card keeps the window’s content', async () => {
     const page = await open();
     const before = await page.text('#agent-main');
@@ -527,6 +539,7 @@ test('a task that only reads shows no branch and no worktree rows', async () => 
     expect(panel).toContain('No worktree yet');
     expect(panel).not.toContain('vixen/explain-how-checkout-works');
     expect(panel).not.toContain('Changes');
+    expect(await page.visible('#panel-code-map-saved'), 'the code map saved it nothing yet').toBe(false);
     expect(await page.text('#task-pane')).toContain('No branch yet');
 });
 
@@ -537,6 +550,9 @@ test('a task with a worktree shows its branch, app and Changes', async () => {
     const panel = await page.text('.side-panel');
     expect(panel).toContain('vixen/add-a-confirmation-page-after-signing-up');
     expect(panel).toContain('shop_add_a_confirmation_page');
+    expect(await page.text('#panel-code-map-saved'), 'what the code map saved this chat').toMatch(/Saved\s+120k tokens · \$0\.48/);
+    const fits = `(() => { const value = document.querySelector('#panel-code-map-saved .panel-value'); return value.scrollWidth <= value.clientWidth + 1; })()`;
+    expect(await page.eval<boolean>(fits), 'it fits the panel, dollars and all').toBe(true);
     expect(await page.text('#agent-main')).toContain('confirmation page');
 });
 
@@ -748,9 +764,14 @@ test('the subagent model and clearing leftover folders can be changed in Setting
 test('a schedule is made in Settings, switched off, run at once and removed', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
-    await page.click('[data-section="agents"]');
+    await page.click('[data-section="schedules"]');
+    expect(await page.text('.settings-content'), 'schedules have their own section').not.toContain('Your instructions');
     await page.click('[data-schedule-new]');
     await page.waitFor(`!!document.querySelector('#sch-name')`, 'the schedule dialog');
+    expect(
+        await page.eval<string[]>(`[...document.querySelectorAll('#dialog select')].map((select) => getComputedStyle(select).appearance)`),
+        'dropdowns are drawn like the other fields, not as macOS buttons',
+    ).toEqual(['none', 'none', 'none']);
     expect(await page.visible('#sch-weekday-field'), 'no day to pick for a daily one').toBe(false);
     await page.eval(`(() => {
         document.querySelector('#sch-name').value = 'Weekly tidy';
@@ -805,7 +826,7 @@ test('a schedule whose project was removed is only saved once another project is
     };
     const page = await open({ schedules: [orphan] });
     await page.click('.nav-item[data-view="settings"]');
-    await page.click('[data-section="agents"]');
+    await page.click('[data-section="schedules"]');
     await page.click('[data-schedule-edit="schedule-1"]');
     await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open on it');
     expect(await page.eval<string>(`document.querySelector('#sch-project').selectedOptions[0].textContent`)).toBe('Project removed');
@@ -842,7 +863,7 @@ test('a schedule that is off keeps its removed project when it is changed and sa
     };
     const page = await open({ schedules: [orphan] });
     await page.click('.nav-item[data-view="settings"]');
-    await page.click('[data-section="agents"]');
+    await page.click('[data-section="schedules"]');
     await page.click('[data-schedule-edit="schedule-1"]');
     await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open on it');
     await page.eval(`document.querySelector('#sch-name').value = 'Weekly tidy'`);
@@ -855,7 +876,7 @@ test('a schedule that is off keeps its removed project when it is changed and sa
 test('a schedule that can’t be saved yet keeps what was typed and asks again', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
-    await page.click('[data-section="agents"]');
+    await page.click('[data-section="schedules"]');
     await page.click('[data-schedule-new]');
     await page.waitFor(`!!document.querySelector('#sch-prompt')`, 'the schedule dialog');
     await page.eval(`document.querySelector('#sch-prompt').value = 'Update the dependencies and fix what breaks.'`);
@@ -874,7 +895,7 @@ test('a schedule that can’t be saved yet keeps what was typed and asks again',
 test('without projects there is nothing to schedule in', async () => {
     const page = await open({ noProjects: true });
     await page.click('.nav-item[data-view="settings"]');
-    await page.click('[data-section="agents"]');
+    await page.click('[data-section="schedules"]');
     await page.waitFor(`!!document.querySelector('[data-schedule-new]')`, 'the schedules');
     expect(await page.eval<boolean>(`document.querySelector('[data-schedule-new]').disabled`)).toBe(true);
     expect(await page.text('#settings-schedules')).toContain('Add a project first, to schedule tasks in it.');

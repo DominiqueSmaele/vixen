@@ -30,6 +30,10 @@ type Summary = {
     providers: Row[];
     models: Row[];
     tasks: Row[];
+    /** What was spent before tasks were counted, under the tasks, or null when nothing was. */
+    beforeTasks: string | null;
+    /** When counting began, if that's later than the stretch shown starts, or null. */
+    countedSince: string | null;
     /** How often finished tasks were merged, or null when none finished. */
     merges: string | null;
     /** What the code map saved, or null when it saved nothing. */
@@ -89,6 +93,12 @@ function savedText(saved: CodeMapSaved | null | undefined): string | null {
     return `The code map saved about ${formatTokens(saved.tokens)} tokens${cost}.`;
 }
 
+/** "Counted since 18 Dec" when Vixen began recording after the stretch shown starts, or null. */
+function countedSince(history: History): string | null {
+    const first = history.days[0]?.day;
+    return first && first > history.since ? `Counted since ${dayLabel(first)}` : null;
+}
+
 /**
  * The history as the dialog shows it, named as the user knows things. A project or provider
  * that's gone keeps its line, by its id.
@@ -113,10 +123,13 @@ function summary(history: History, projects: Record<string, string>, providers: 
             cost: formatCost(task.cost_usd),
             percent: highest > 0 ? Math.round((task.cost_usd / highest) * 100) : 0,
         })),
+        // Under a cent is rounding left over from the tasks that do count it.
+        beforeTasks: history.before_tasks_usd >= 0.01 ? `${formatCost(history.before_tasks_usd)} more from before tasks were counted` : null,
+        countedSince: countedSince(history),
         merges: mergeRate(history.merged, history.discarded),
         saved: savedText(history.code_map),
     };
 }
 
 export type { Bar, Row, Summary };
-export const Usage = { RANGES, bars, dayLabel, mergeRate, modelLabel, savedText, summary };
+export const Usage = { RANGES, bars, countedSince, dayLabel, mergeRate, modelLabel, savedText, summary };

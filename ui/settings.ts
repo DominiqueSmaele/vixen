@@ -103,6 +103,7 @@ const settingsIcons = {
     sections: {
         general: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>',
         agents: '<svg viewBox="0 0 24 24"><path d="M12 3v3"/><rect x="4" y="7" width="16" height="13" rx="4"/><circle cx="9.5" cy="13.5" r="1.2"/><circle cx="14.5" cy="13.5" r="1.2"/></svg>',
+        schedules: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>',
         providers:
             '<svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9Z"/><path d="M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8Z"/></svg>',
         notifications: '<svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15Z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>',
@@ -276,7 +277,7 @@ function takeSchedules(schedules: ScheduleView[]): void {
     settingsState.view.schedules = schedules;
     // Only its own section: a schedule that ran on its own mustn't take the caret from a field.
     const section = $('#settings-schedules');
-    if (section) section.outerHTML = sectionHtml('Schedules', schedulesHtml(schedules, agentState.projects), 'settings-schedules');
+    if (section) section.outerHTML = schedulesSectionHtml(schedules);
 }
 
 /** Schedules ran on their own: show when they ran and when they next start. */
@@ -353,9 +354,13 @@ function agentsSectionHtml(view: SettingsView): string {
                  </div>
                  <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
              </div>` + templatesHtml(view.templates ?? []),
-        ) +
-        sectionHtml('Schedules', schedulesHtml(view.schedules ?? [], agentState.projects), 'settings-schedules')
+        )
     );
+}
+
+/** Tasks that start on their own, each with its switch, and one to add another. */
+function schedulesSectionHtml(schedules: ScheduleView[]): string {
+    return sectionHtml('Schedules', schedulesHtml(schedules, agentState.projects), 'settings-schedules');
 }
 
 /** What agents work with besides their model: the web, a browser, other coding CLIs and services. */
@@ -1017,6 +1022,8 @@ function sectionContentHtml(view: SettingsView): string {
     switch (settingsState.section) {
         case 'agents':
             return agentsSectionHtml(view);
+        case 'schedules':
+            return schedulesSectionHtml(view.schedules ?? []);
         case 'providers':
             return providersSectionHtml(view);
         case 'tools':

@@ -157,6 +157,7 @@ impl AgentManager {
             error: None,
             cost_usd: 0.0,
             tokens: super::Tokens::default(),
+            code_map_saved: super::spending::CodeMapSaved::default(),
             unseen: false,
             // A fork of an archived task is a task of its own, out in the list.
             archived: None,

@@ -152,12 +152,16 @@ impl AgentManager {
         let _ = self.change(id, false, |saved| saved.savings.read(&relative, limit));
     }
 
-    /// At a turn's end: what the code map saved agent `id` since the last. It's saved with the
-    /// agent before it's counted, so a crash in between counts it less, never twice.
+    /// At a turn's end: what the code map saved agent `id` since the last, added to its own
+    /// total for its chat. It's saved with the agent before it's counted, so a crash in between
+    /// counts it less, never twice.
     pub(super) fn settle_savings(&self, id: &str, project_id: &str) {
         let Ok((saved, cost)) = self.change(id, false, |saved| {
             let settled = saved.savings.settle();
             if settled.0 != 0 {
+                let total = &mut saved.agent.code_map_saved;
+                total.tokens += settled.0;
+                total.cost_usd += settled.1;
                 self.persist(saved);
             }
             settled
@@ -166,6 +170,7 @@ impl AgentManager {
         };
         if saved != 0 {
             self.record_saving(project_id, saved, cost);
+            self.emit_agent(id);
         }
     }
 }
