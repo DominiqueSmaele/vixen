@@ -2080,11 +2080,12 @@ async fn merging_a_pull_request_when_ready_needs_pull_requests_watched() {
 }
 
 #[tokio::test]
-async fn tasks_built_on_one_squashed_on_github_hear_that_their_branch_still_has_its_commits() {
+async fn a_task_squashed_when_merged_on_its_own_has_its_commits_taken_off_the_tasks_built_on_it() {
     let fixture = Fixture::new("merge-squashed");
     let remote = fixture.test.root.join("remote.git");
     git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
     git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
     let root = merging_gh(&fixture);
     std::fs::write(root.join("squash-only"), "").unwrap();
     std::fs::write(root.join("inline.json"), "[]").unwrap();
@@ -2101,11 +2102,125 @@ async fn tasks_built_on_one_squashed_on_github_hear_that_their_branch_still_has_
     fixture.manager.send(&below, "please-write").unwrap();
     fixture.wait_until(|| fixture.manager.agent(&below).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
     let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
-    fixture.wait_for(&above, AgentStatus::Idle).await;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
 
     fixture.manager.check_pull_requests().await;
     assert!(std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge https://github.com/acme/app/pull/7 --squash"), "squashed, as the repository only allows");
-    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("was squashed on GitHub, so this branch still has its original commits")).await;
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty() && agent.base_branch == "main")).await;
+    let said = entry_texts(&fixture.manager.transcript(&above).unwrap());
+    assert!(said.contains("was squashed into main on GitHub") && said.contains("Took the commits of"), "{said}");
+    // On top of origin's main, which the pretend GitHub left as it was: its original commits are gone.
+    assert!(!worktree.join("made.txt").exists() && worktree.join("more.txt").is_file());
+}
+
+#[tokio::test]
+async fn a_task_squashed_by_hand_on_github_has_its_commits_taken_off_the_tasks_built_on_it() {
+    let fixture = Fixture::new("stack-squashed-by-hand");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let below_view = fixture.wait_for(&below, AgentStatus::Idle).await;
+    fixture.manager.open_pull_request(&below, "Add made.txt").await.unwrap();
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+
+    // Someone presses “Squash and merge” on GitHub: main gets one new commit with the same files.
+    let head = git::run(&fixture.test.repo, &["rev-parse", &below_view.agent.branch]).unwrap().trim().to_string();
+    let tree = git::run(&fixture.test.repo, &["rev-parse", &format!("{head}^{{tree}}")]).unwrap().trim().to_string();
+    let squash = git::run(&fixture.test.repo, &["commit-tree", &tree, "-p", "main", "-m", "Add made.txt (#7)"]).unwrap().trim().to_string();
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", &format!("{squash}:refs/heads/main")]).unwrap();
+    std::fs::write(root.join("pr.json"), json!({"state": "MERGED", "headRefOid": head, "reviews": [], "comments": [], "statusCheckRollup": []}).to_string()).unwrap();
+    fixture.manager.check_pull_requests().await;
+
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty() && agent.base_branch == "main")).await;
+    assert!(entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("was squashed into main on GitHub"));
+    assert!(git::run(&worktree, &["merge-base", "--is-ancestor", &head, "HEAD"]).is_err(), "the original commits are off its branch");
+    assert!(git::run(&worktree, &["merge-base", "--is-ancestor", &squash, "HEAD"]).is_ok(), "it sits on the squashed commit");
+    assert!(worktree.join("made.txt").is_file() && worktree.join("more.txt").is_file());
+}
+
+#[tokio::test]
+async fn after_the_task_below_is_discarded_the_task_on_top_still_pushes_to_its_pull_request() {
+    let fixture = Fixture::new("stack-discarded-push");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
+    fake_gh(&fixture);
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let view = fixture.wait_for(&above, AgentStatus::Idle).await.agent;
+    std::fs::write(view.worktree.join("more.txt"), "more\n").unwrap();
+    fixture.manager.open_pull_request(&above, "Add more").await.unwrap();
+
+    fixture.manager.discard(&below).await.unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty())).await;
+    assert!(fixture.manager.agent(&above).unwrap().restack.replaces.is_some(), "origin still has the discarded commits");
+    std::fs::write(view.worktree.join("again.txt"), "again\n").unwrap();
+    fixture.manager.open_pull_request(&above, "Add again").await.unwrap();
+    let pushed = git::run(&remote, &["ls-tree", "--name-only", &view.branch]).unwrap();
+    assert!(pushed.contains("again.txt") && pushed.contains("more.txt") && !pushed.contains("made.txt"), "{pushed}");
+    assert!(fixture.manager.agent(&above).unwrap().restack.replaces.is_none());
+}
+
+#[tokio::test]
+async fn nothing_starts_a_task_while_its_branch_changes_for_its_stack() {
+    let fixture = Fixture::new("stack-settling");
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let base_commit = fixture.agent(&id).agent.base_commit;
+    fixture.manager.settling.lock().unwrap().insert(id.clone());
+    assert_eq!(fixture.manager.send(&id, "Go on").unwrap_err(), stack::SETTLING);
+
+    // Merging waits for it too: a second change of the branch would undo the first.
+    fixture.manager.update(&id, |saved| saved.agent.restack.drop = Some(stack::Dropped { title: "Below".into(), upto: base_commit, onto: None })).unwrap();
+    let refused = fixture.manager.merge(&id, "Merge it").await.unwrap_err();
+    assert!(refused.contains("Try again in a moment"), "{refused}");
+    fixture.manager.settling.lock().unwrap().remove(&id);
+    fixture.manager.send(&id, "Go on").unwrap();
+}
+
+#[tokio::test]
+async fn after_the_agent_drops_the_discarded_commits_itself_its_changes_count_from_the_base() {
+    let fixture = Fixture::new("stack-dropped-by-hand");
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let view = fixture.wait_for(&above, AgentStatus::Idle).await.agent;
+    fixture.manager.update(&above, |saved| saved.agent.status = AgentStatus::Working).unwrap();
+    fixture.manager.discard(&below).await.unwrap();
+
+    // As the conflict notice asks, the agent takes them off itself.
+    git::run(&view.worktree, &["rebase", "--quiet", "--onto", "main", &view.base_commit]).unwrap();
+    fixture.manager.update(&above, |saved| saved.agent.status = AgentStatus::Idle).unwrap();
+    fixture.manager.settle_when_idle(&above).await;
+    let main = git::run(&fixture.test.repo, &["rev-parse", "main"]).unwrap().trim().to_string();
+    assert_eq!(fixture.manager.agent(&above).unwrap().base_commit, main);
+}
+
+#[tokio::test]
+async fn a_pull_request_that_couldnt_be_aimed_at_the_new_base_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("stack-retarget-fails");
+    let bin = fixture.test.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("gh"), "#!/bin/sh\necho 'gh: not signed in' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    fixture.wait_for(&above, AgentStatus::Idle).await;
+    fixture.manager.update(&above, |saved| saved.agent.pull_request = Some("https://github.com/acme/app/pull/8".into())).unwrap();
+
+    fixture.manager.merge(&below, "Add made.txt").await.unwrap();
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("Change its base on GitHub.")).await;
 }
 
 fn stacked_on(id: &str) -> Picks {

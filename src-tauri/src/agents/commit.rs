@@ -78,6 +78,9 @@ impl AgentManager {
         if !git::has_remote(&project.path) {
             return Err("This project has no remote called origin to push to.".into());
         }
+        // Its stack changed: the branch changes first, so a discarded task's commits aren't pushed.
+        self.settle_before_finishing(&agent).await?;
+        let agent = self.agent(id)?;
         let message = self.message_or_written(&agent, message, false).await;
         let (pushing, committing) = (agent.clone(), message.clone());
         let pushed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
@@ -85,11 +88,14 @@ impl AgentManager {
             if git::commits_ahead(&pushing.worktree, &pushing.base_branch, &pushing.branch)? == 0 {
                 return Err(format!("There's nothing on this branch that {} doesn't have yet.", pushing.base_branch));
             }
-            git::push_branch(&pushing.worktree, &pushing.branch)?;
+            git::push_branch_over(&pushing.worktree, &pushing.branch, pushing.restack.replaces.as_deref())?;
             Ok(committed)
         })
         .await
         .map_err(|e| e.to_string())?;
+        if pushed.is_ok() {
+            self.pushed(id);
+        }
         match pushed {
             Ok(committed) => {
                 let text = if committed {

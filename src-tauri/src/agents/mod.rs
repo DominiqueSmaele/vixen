@@ -501,6 +501,8 @@ pub struct AgentManager {
     checks: Mutex<HashMap<String, (u64, tokio::sync::oneshot::Sender<bool>)>>,
     /// Tasks that merging when ready is moving on now: one step at a time each.
     advancing: Mutex<std::collections::HashSet<String>>,
+    /// Tasks whose branch Vixen is changing because their stack changed: nothing starts them meanwhile.
+    settling: Mutex<std::collections::HashSet<String>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
@@ -720,6 +722,7 @@ impl AgentManager {
             setup_gates: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
             advancing: Mutex::new(std::collections::HashSet::new()),
+            settling: Mutex::new(std::collections::HashSet::new()),
             tools: OnceLock::new(),
             code_maps,
         })
@@ -813,8 +816,13 @@ impl AgentManager {
     /// `agent` left: merged, or thrown away. The usage history counts it, and the tasks built
     /// on it move onto its base branch.
     fn ended(&self, agent: &Agent, merged: bool) {
-        self.record_ending(agent, merged);
-        self.restack(agent, merged);
+        self.ended_as(agent, if merged { &stack::Left::Merged } else { &stack::Left::Discarded });
+    }
+
+    /// `agent` left as `left` says, squashed on GitHub, say.
+    fn ended_as(&self, agent: &Agent, left: &stack::Left) {
+        self.record_ending(agent, *left != stack::Left::Discarded);
+        self.restack(agent, left);
     }
 
     /// Note how a task ended, for the usage history: merged, or thrown away. Workers and
@@ -1269,6 +1277,10 @@ impl AgentManager {
             "" => "Look at the attached image.",
             text => text,
         };
+        // Its branch is being changed under it: a turn now would work in a half-done rebase.
+        if self.is_settling(id) {
+            return Err(stack::SETTLING.into());
+        }
         // A message while the check runs takes the turn over: the check runs again after it.
         if self.stop_check(id, true) {
             let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
@@ -1389,23 +1401,37 @@ impl AgentManager {
         let existing = agent.pull_request.clone();
         let had_one = existing.is_some();
         let below = self.idle_below(&agent)?;
-        let outcome = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let launch = launch.wait();
-            if let Some(below) = &below {
-                stack::push_below(below)?;
-            }
-            git::commit_all(&agent.worktree, &message)?;
-            if git::commits_ahead(&agent.worktree, &agent.base_branch, &agent.branch)? == 0 {
-                return Err(format!("There's nothing on this branch that {} doesn't have yet.", agent.base_branch));
-            }
-            git::push_branch(&agent.worktree, &agent.branch)?;
-            if let Some(url) = existing {
-                return Ok(url);
-            }
-            create_pull_request(launch, &agent, &message)
+        let below_id = below.as_ref().map(|below| below.id.clone());
+        let (pushed, outcome) = tokio::task::spawn_blocking(move || {
+            let mut pushed = (false, false);
+            let outcome = (|| -> Result<String, String> {
+                let launch = launch.wait();
+                if let Some(below) = &below {
+                    stack::push_below(below)?;
+                    pushed.0 = true;
+                }
+                git::commit_all(&agent.worktree, &message)?;
+                if git::commits_ahead(&agent.worktree, &agent.base_branch, &agent.branch)? == 0 {
+                    return Err(format!("There's nothing on this branch that {} doesn't have yet.", agent.base_branch));
+                }
+                git::push_branch_over(&agent.worktree, &agent.branch, agent.restack.replaces.as_deref())?;
+                pushed.1 = true;
+                if let Some(url) = existing {
+                    return Ok(url);
+                }
+                create_pull_request(launch, &agent, &message)
+            })();
+            (pushed, outcome)
         })
         .await
         .map_err(|e| e.to_string())?;
+        // What a rewritten branch replaced on origin is gone once it's pushed.
+        if let Some(below) = below_id.filter(|_| pushed.0) {
+            self.pushed(&below);
+        }
+        if pushed.1 {
+            self.pushed(id);
+        }
 
         let (text, is_error) = match &outcome {
             Ok(url) if had_one => (format!("Pushed to the pull request: {url}"), false),

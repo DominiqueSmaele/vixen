@@ -16,30 +16,65 @@ pub struct Owed {
     /// A task built on this one whose pull request was merged into this branch on GitHub:
     /// the worktree takes that in.
     pub pull: Option<String>,
-    /// The task this one built on was thrown away: its commits come off this branch.
+    /// The task this one built on was thrown away, or squashed on GitHub: its commits come off
+    /// this branch.
     pub drop: Option<Dropped>,
     /// The user heard why it couldn't be done yet.
     pub told: bool,
+    /// What origin's copy of the branch held before Vixen rewrote the branch: its next push
+    /// replaces that, as a plain push would be refused.
+    pub replaces: Option<String>,
 }
 
 impl Owed {
+    /// Nothing to change in the worktree.
     pub fn is_empty(&self) -> bool {
         self.pull.is_none() && self.drop.is_none()
     }
 }
 
-/// A discarded task's work, still on the branch of a task built on it.
+/// A discarded or squashed task's work, still on the branch of a task built on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dropped {
     pub title: String,
     /// Its last commit this branch has: everything up to it comes off.
     pub upto: String,
+    /// What the rest goes on top of: the base branch, or for a squashed task origin's copy of
+    /// it, which has the squashed commit.
+    #[serde(default)]
+    pub onto: Option<String>,
+}
+
+/// How a task below left its stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Left {
+    Merged,
+    /// Merged on GitHub as one new commit, on `onto` (such as origin/main): its own commits aren't there.
+    Squashed {
+        onto: String,
+    },
+    Discarded,
 }
 
 /// A task whose worktree mustn't change under it now.
 pub(super) fn busy(agent: &Agent) -> bool {
     matches!(agent.status, AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Preparing | AgentStatus::Queued)
 }
+
+/// Marks a task whose branch Vixen is changing for its stack, until dropped.
+struct Settling<'a> {
+    manager: &'a AgentManager,
+    id: String,
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        self.manager.settling.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// What a message to a task hears while Vixen changes its branch.
+pub(super) const SETTLING: &str = "Vixen is updating this task's branch because a task in its stack changed. Send your message again in a moment.";
 
 impl AgentManager {
     /// The task a new one stacks on, if one may build on it now.
@@ -83,26 +118,38 @@ impl AgentManager {
         }
     }
 
-    /// `below` left: merged into its base branch, or thrown away. The tasks that built on it
-    /// build on that base branch now, and their pull requests are aimed at it. Thrown away,
-    /// its commits come off their branches.
-    pub(super) fn restack(&self, below: &Agent, merged: bool) {
+    /// The open tasks built on task `id`.
+    pub(super) fn above(&self, id: &str) -> Vec<String> {
+        self.agents.lock().unwrap().values().filter(|saved| saved.agent.stacked_on.as_deref() == Some(id)).map(|saved| saved.agent.id.clone()).collect()
+    }
+
+    /// `below` left: merged into its base branch, squashed into it on GitHub, or thrown away.
+    /// The tasks that built on it build on that base branch now, and their pull requests are
+    /// aimed at it. Squashed or thrown away, its commits come off their branches.
+    pub(super) fn restack(&self, below: &Agent, left: &Left) {
         // In a stack of three, the top task builds on the bottom one now.
         let under = self.below(below).map(|under| under.id);
         let above: Vec<Agent> =
             self.agents.lock().unwrap().values().filter(|saved| saved.agent.stacked_on.as_deref() == Some(below.id.as_str())).map(|saved| saved.agent.clone()).collect();
+        let base = &below.base_branch;
         for agent in above {
-            let dropping = !merged && !agent.base_commit.is_empty();
-            let text = if merged {
-                format!("“{}” was merged, so this task builds on {} now.", below.title, below.base_branch)
-            } else {
-                format!("“{}” was discarded, so this task builds on {} now. Vixen takes that task's commits off this branch.", below.title, below.base_branch)
+            let dropping = *left != Left::Merged && !agent.base_commit.is_empty();
+            let text = match left {
+                Left::Merged => format!("“{}” was merged, so this task builds on {base} now.", below.title),
+                Left::Squashed { .. } => {
+                    format!("“{}” was squashed into {base} on GitHub, so this task builds on {base} now. Vixen takes its original commits off this branch.", below.title)
+                }
+                Left::Discarded => format!("“{}” was discarded, so this task builds on {base} now. Vixen takes that task's commits off this branch.", below.title),
+            };
+            let onto = match left {
+                Left::Squashed { onto } => Some(onto.clone()),
+                _ => None,
             };
             let moved = self.update(&agent.id, |saved| {
                 saved.agent.stacked_on.clone_from(&under);
-                saved.agent.base_branch.clone_from(&below.base_branch);
+                saved.agent.base_branch.clone_from(base);
                 if dropping {
-                    saved.agent.restack.drop = Some(Dropped { title: below.title.clone(), upto: saved.agent.base_commit.clone() });
+                    saved.agent.restack.drop = Some(Dropped { title: below.title.clone(), upto: saved.agent.base_commit.clone(), onto });
                     saved.agent.restack.told = false;
                 }
                 saved.transcript.push(Entry::Notice { text, is_error: false })
@@ -113,32 +160,34 @@ impl AgentManager {
             }
             // A pull request merged or closed already has nothing to aim.
             let open = !matches!(agent.pull_request_watch.state.as_str(), "MERGED" | "CLOSED");
-            if let Some(url) = agent.pull_request.clone().filter(|_| open) {
-                let (launch, base) = (self.launch.clone(), below.base_branch.clone());
+            if let (Some(url), Some(this)) = (agent.pull_request.clone().filter(|_| open), self.this.upgrade()) {
+                let (launch, base, id) = (self.launch.clone(), base.clone(), agent.id.clone());
                 std::thread::spawn(move || {
-                    let _ = retarget(launch.wait(), &url, &base);
+                    if let Err(error) = retarget(launch.wait(), &url, &base) {
+                        let _ = this.note(&id, format!("Vixen couldn't aim its pull request at {base}, so it still shows the old base. Change its base on GitHub. {error}"), true);
+                        this.emit_agent(&id);
+                    }
                 });
             }
             self.settle_soon(&agent.id);
         }
     }
 
-    /// The open tasks built on task `id`.
-    pub(super) fn above(&self, id: &str) -> Vec<String> {
-        self.agents.lock().unwrap().values().filter(|saved| saved.agent.stacked_on.as_deref() == Some(id)).map(|saved| saved.agent.id.clone()).collect()
-    }
-
-    /// `below` was squashed or rebased on GitHub, as its repository only allows that: the tasks
-    /// that were built on it still have its commits as they were, which its base doesn't.
-    pub(super) fn squashed_below(&self, above: &[String], below: &Agent) {
-        let text = format!(
-            "“{}” was squashed on GitHub, so this branch still has its original commits. Update this task from {} before opening or merging its pull request, so they don't show again.",
-            below.title, below.base_branch
-        );
-        for id in above {
-            let _ = self.note(id, text.clone(), false);
-            self.emit_agent(id);
-        }
+    /// Whether `agent`'s pull request, merged on GitHub, went in squashed or rebased: then its
+    /// commits aren't in origin's copy of its base branch, which that names.
+    pub(super) async fn squashed_onto(&self, agent: &Agent, head: &str) -> Option<String> {
+        let repo = self.project(&agent.project_id).ok()?.path;
+        let (base, head) = (format!("origin/{}", agent.base_branch), if head.is_empty() { agent.branch.clone() } else { head.to_string() });
+        tokio::task::spawn_blocking(move || {
+            git::fetch_branch(&repo, &base);
+            git::run(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{base}")]).ok()?;
+            // A head Vixen doesn't have can't be told apart: left as it is.
+            git::run(&repo, &["cat-file", "-e", &format!("{head}^{{commit}}")]).ok()?;
+            git::run(&repo, &["merge-base", "--is-ancestor", &head, &base]).is_err().then_some(base)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// `agent`'s pull request was merged on GitHub, into the branch of the task it builds on:
@@ -185,11 +234,18 @@ impl AgentManager {
         if busy(agent) {
             return Err("A task in its stack changed, so its branch has to change first. Try again once its turn is over.".into());
         }
-        self.settle_stack(&agent.id).await
+        self.settle_stack(&agent.id).await?;
+        if self.agent(&agent.id)?.restack.is_empty() { Ok(()) } else { Err("A task in its stack changed, so Vixen is updating its branch. Try again in a moment.".into()) }
     }
 
-    /// Take in what was merged into the task's branch on GitHub, and take a discarded task's
-    /// commits off it. The caller makes sure it isn't working.
+    /// Mark task `id` as having its branch changed, unless that's under way already.
+    fn start_settling(&self, id: &str) -> Option<Settling<'_>> {
+        self.settling.lock().unwrap().insert(id.to_string()).then(|| Settling { manager: self, id: id.to_string() })
+    }
+
+    /// Take in what was merged into the task's branch on GitHub, and take a discarded or
+    /// squashed task's commits off it. Leaves it for later when the task is working or this is
+    /// under way already; the caller looks at what's still owed.
     async fn settle_stack(&self, id: &str) -> Result<(), String> {
         let agent = self.agent(id)?;
         if agent.base_commit.is_empty() {
@@ -197,16 +253,45 @@ impl AgentManager {
             let _ = self.update(id, |saved| saved.agent.restack = Owed::default());
             return Ok(());
         }
+        // Fetching first: it may take a while, and changes nothing in the worktree.
+        let wanted: Vec<String> = agent
+            .restack
+            .pull
+            .as_ref()
+            .map(|_| format!("origin/{}", agent.branch))
+            .into_iter()
+            .chain(agent.restack.drop.as_ref().and_then(|dropped| dropped.onto.clone()))
+            .collect();
+        if !wanted.is_empty() {
+            let worktree = agent.worktree.clone();
+            let _ = tokio::task::spawn_blocking(move || wanted.iter().for_each(|remote| git::fetch_branch(&worktree, remote))).await;
+        }
+        let Some(_settling) = self.start_settling(id) else { return Ok(()) };
+        // Marked, nothing can start it working now; it might have started meanwhile.
+        let agent = self.agent(id)?;
+        if busy(&agent) {
+            return Ok(());
+        }
         if let Some(dropped) = agent.restack.drop.clone() {
-            let (worktree, base) = (agent.worktree.clone(), agent.base_branch.clone());
-            let rebased = tokio::task::spawn_blocking(move || drop_discarded(&worktree, &base, &dropped)).await.map_err(|e| e.to_string())??;
-            let title = agent.restack.drop.as_ref().map(|dropped| dropped.title.clone()).unwrap_or_default();
+            let (worktree, base, branch) = (agent.worktree.clone(), agent.base_branch.clone(), agent.branch.clone());
+            let title = dropped.title.clone();
+            let (commit, replaced) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), String> {
+                let pushed = git::remote_tip(&worktree, &branch);
+                let commit = drop_discarded(&worktree, &base, &dropped)?;
+                // Origin's copy has commits the branch no longer has: its next push replaces them.
+                let replaced = pushed.filter(|tip| git::run(&worktree, &["merge-base", "--is-ancestor", tip, "HEAD"]).is_err());
+                Ok((commit, replaced))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             let _ = self.update(id, |saved| {
-                if let Some(commit) = rebased {
-                    saved.agent.base_commit = commit;
-                }
+                saved.agent.base_commit = commit;
                 saved.agent.restack.drop = None;
                 saved.agent.restack.told = false;
+                // The oldest is what origin still has, if it was rewritten twice before a push.
+                if saved.agent.restack.replaces.is_none() {
+                    saved.agent.restack.replaces = replaced;
+                }
             });
             let _ = self.note(id, format!("Took the commits of “{title}” off this branch."), false);
         }
@@ -220,29 +305,43 @@ impl AgentManager {
             });
             let _ = self.note(id, format!("Took in “{title}”, which was merged into this branch on GitHub."), false);
         }
+        self.emit_agent(id);
         self.measure(id).await
+    }
+
+    /// Whether Vixen is changing task `id`'s branch for its stack right now.
+    pub(super) fn is_settling(&self, id: &str) -> bool {
+        self.settling.lock().unwrap().contains(id)
+    }
+
+    /// A task's branch was pushed: what it replaced on origin is gone now.
+    pub(super) fn pushed(&self, id: &str) {
+        let _ = self.update(id, |saved| saved.agent.restack.replaces = None);
     }
 }
 
-/// Take a discarded task's commits, up to `dropped.upto`, off the worktree's branch, keeping what
-/// came after on top of `base`. The commit it then starts from, or None when they're gone already.
-fn drop_discarded(worktree: &Path, base: &str, dropped: &Dropped) -> Result<Option<String>, String> {
+/// Take a discarded or squashed task's commits, up to `dropped.upto`, off the worktree's branch,
+/// keeping what came after on top of its base. The commit it then starts from.
+fn drop_discarded(worktree: &Path, base: &str, dropped: &Dropped) -> Result<String, String> {
+    let onto = dropped.onto.as_deref().unwrap_or(base);
     if git::run(worktree, &["merge-base", "--is-ancestor", &dropped.upto, "HEAD"]).is_err() {
-        return Ok(None);
+        // Gone already, such as by the agent's own rebase: its changes count from where it
+        // meets its base now.
+        return git::run(worktree, &["merge-base", "HEAD", onto]).map(|commit| commit.trim().to_string());
     }
-    git::rebase_without(worktree, base, &dropped.upto).map(Some).map_err(|error| {
+    git::rebase_without(worktree, onto, &dropped.upto).map_err(|error| {
         let short: String = dropped.upto.chars().take(10).collect();
         format!(
-            "Vixen couldn't take the commits of “{}”, which was discarded, off this branch. {error} Ask the agent to run `git rebase --onto {base} {short}` and resolve the conflicts.",
+            "Vixen couldn't take the commits of “{}” off this branch. {error} Ask the agent to run `git rebase --onto {onto} {short}` and resolve the conflicts.",
             dropped.title
         )
     })
 }
 
-/// Merge what's on origin's copy of `branch` into the worktree: a task built on it was merged there.
+/// Merge what's on origin's copy of `branch`, fetched already, into the worktree: a task built
+/// on it was merged there.
 fn take_merged(worktree: &Path, branch: &str, own: &str, merged: &str) -> Result<(), String> {
     let remote = format!("origin/{branch}");
-    git::fetch_branch(worktree, &remote);
     if git::run(worktree, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{remote}")]).is_err() {
         return Ok(());
     }
@@ -259,7 +358,8 @@ fn take_merged(worktree: &Path, branch: &str, own: &str, merged: &str) -> Result
 /// Before a stacked task's pull request opens: the branch of the task below on GitHub too, as its base.
 pub(super) fn push_below(below: &Agent) -> Result<(), String> {
     git::commit_all(&below.worktree, &format!("Work so far on “{}”", below.title))?;
-    git::push_branch(&below.worktree, &below.branch).map_err(|error| format!("Couldn't push “{}”, which this task builds on: {error}", below.title))
+    git::push_branch_over(&below.worktree, &below.branch, below.restack.replaces.as_deref())
+        .map_err(|error| format!("Couldn't push “{}”, which this task builds on: {error}", below.title))
 }
 
 /// Aim a pull request at another base branch.

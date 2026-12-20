@@ -285,11 +285,12 @@ impl AgentManager {
                     saved.agent.merge_when_ready.on = false;
                 });
                 self.say(id, &format!("Merged the pull request on its own: {url}"), false);
-                let above = self.above(id);
                 self.landed(&agent);
-                self.ended(&agent, true);
-                if !kept {
-                    self.squashed_below(&above, &agent);
+                if kept {
+                    self.ended(&agent, true);
+                } else {
+                    // Squashed or rebased: the tasks built on it drop its own commits.
+                    self.ended_as(&agent, &super::stack::Left::Squashed { onto: format!("origin/{}", agent.base_branch) });
                 }
                 self.host.notify(&agent.title, "Its pull request was merged on its own.");
                 // Its work is in: the worktree, app and database go, the conversation stays.

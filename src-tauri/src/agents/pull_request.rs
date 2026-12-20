@@ -184,8 +184,14 @@ impl AgentManager {
                 if state == "MERGED"
                     && let Ok(agent) = self.agent(&id)
                 {
+                    // Squashed or rebased by hand on GitHub: the tasks built on it drop its own
+                    // commits, as its base has them in another form.
+                    let squashed = if self.above(&id).is_empty() { None } else { self.squashed_onto(&agent, view["headRefOid"].as_str().unwrap_or_default()).await };
                     self.landed(&agent);
-                    self.ended(&agent, true);
+                    match squashed {
+                        Some(onto) => self.ended_as(&agent, &super::stack::Left::Squashed { onto }),
+                        None => self.ended(&agent, true),
+                    }
                 }
             }
             if self.merge_if_green(&id, &url, &view).await {

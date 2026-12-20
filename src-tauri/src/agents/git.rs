@@ -350,6 +350,20 @@ pub fn push_branch(repo: &Path, branch: &str) -> Result<(), String> {
     run(repo, &["push", "--set-upstream", "origin", branch]).map(|_| ())
 }
 
+/// Push `branch`, replacing what origin has when Vixen rewrote the branch from `replacing`:
+/// only while origin still has that, so a push from somewhere else is never lost.
+pub fn push_branch_over(repo: &Path, branch: &str, replacing: Option<&str>) -> Result<(), String> {
+    match replacing {
+        Some(old) => run(repo, &["push", "--set-upstream", &format!("--force-with-lease={branch}:{old}"), "origin", branch]).map(|_| ()),
+        None => push_branch(repo, branch),
+    }
+}
+
+/// The commit origin's copy of `branch` was at when last fetched or pushed, if it has one.
+pub fn remote_tip(repo: &Path, branch: &str) -> Option<String> {
+    run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]).ok().map(|tip| tip.trim().to_string()).filter(|tip| !tip.is_empty())
+}
+
 pub fn push(repo: &Path, branch: &str) -> Result<(), String> {
     run(repo, &["push", "origin", branch]).map(|_| ())
 }
