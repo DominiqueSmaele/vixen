@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use super::output::Decoder;
 use super::sandbox::Sandbox;
 
 /// How much of a job's output is kept: past this, the oldest half goes.
@@ -108,12 +109,12 @@ impl Drop for Jobs {
 fn collect(mut pipe: impl AsyncRead + Unpin + Send + 'static, job: Arc<Job>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buffer = vec![0u8; 8192];
-        while let Ok(read) = pipe.read(&mut buffer).await {
-            if read == 0 {
-                break;
-            }
+        let mut decoder = Decoder::default();
+        loop {
+            let read = pipe.read(&mut buffer).await.unwrap_or(0);
+            let text = if read == 0 { decoder.finish() } else { decoder.text(&buffer[..read]) };
             let mut state = job.state.lock().unwrap();
-            state.output.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            state.output.push_str(&text);
             if state.output.len() > KEPT_OUTPUT {
                 let mut cut = state.output.len() - KEPT_OUTPUT / 2;
                 while !state.output.is_char_boundary(cut) {
@@ -121,6 +122,9 @@ fn collect(mut pipe: impl AsyncRead + Unpin + Send + 'static, job: Arc<Job>) -> 
                 }
                 state.output.drain(..cut);
                 state.read = state.read.saturating_sub(cut);
+            }
+            if read == 0 {
+                break;
             }
         }
     })
@@ -165,6 +169,16 @@ mod tests {
         assert!(rest.contains("second") && !rest.contains("first"), "only what's new: {rest}");
         assert!(jobs.output(1).unwrap().starts_with("(no new output)"));
         assert!(jobs.output(7).unwrap_err().contains("no job 7"));
+    }
+
+    #[tokio::test]
+    async fn a_character_printed_in_two_pieces_reads_whole() {
+        let jobs = Jobs::default();
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        // 日 is E6 97 A5: its first byte, then the rest a moment later.
+        jobs.start(&std::env::temp_dir(), &env, None, r"printf '\346'; sleep 0.3; printf '\227\245 done\n'").unwrap();
+        let seen = until(&jobs, 1, "exit code 0").await;
+        assert!(seen.contains("日 done") && !seen.contains('\u{fffd}'), "{seen}");
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@
 //! events Claude Code's stream gives, so the rest of Vixen treats both alike.
 
 mod jobs;
+mod output;
 pub mod plan;
 pub mod prices;
 pub mod rules;

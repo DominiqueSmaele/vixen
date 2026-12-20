@@ -1278,31 +1278,36 @@ async fn bash(root: &Path, env: &[(String, String)], sandbox: Option<&super::san
         Ok(bash) => bash,
         Err(error) => return fail(error),
     };
-    let child = match bash.kill_on_drop(true).spawn() {
+    let mut child = match bash.kill_on_drop(true).spawn() {
         Ok(child) => child,
         Err(error) => return fail(format!("Couldn't start bash: {error}")),
     };
     // If the agent is stopped mid-command, or the command times out, its whole process group goes.
     let mut group = Group(child.id());
-    let finished = tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    // Read as it comes, keeping only the start and end: a command may print without end.
+    let work = async {
+        let (stdout, stderr) = tokio::join!(keep_output(stdout), keep_output(stderr));
+        (stdout, stderr, child.wait().await)
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(timeout), work).await;
     if finished.is_ok() {
         group.0 = None;
     }
     match finished {
-        Ok(Ok(output)) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        Ok((mut kept, kept_stderr, Ok(status))) => {
+            let stderr = kept_stderr.text();
             if !stderr.trim().is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
+                if kept.last().is_some_and(|last| last != '\n') {
+                    kept.push("\n");
                 }
-                text.push_str(&stderr);
+                kept.append(&kept_stderr);
             }
-            let code = output.status.code();
+            let code = status.code();
+            let mut text = kept.text();
             if text.trim().is_empty() {
                 text = "(no output)".into();
             }
-            let mut text = cut(&text);
             // Only a command that failed was stopped by the sandbox; one that worked may just
             // have shown text with these words in it.
             if sandbox.is_some() && code != Some(0) && super::sandbox::blocked(&stderr) {
@@ -1314,9 +1319,26 @@ async fn bash(root: &Path, env: &[(String, String)], sandbox: Option<&super::san
                 None => fail(format!("{text}\nStopped by a signal.")),
             }
         }
-        Ok(Err(error)) => fail(error.to_string()),
+        Ok((_, _, Err(error))) => fail(format!("Vixen lost track of the command: {error}")),
         Err(_) => fail(format!("The command was stopped after {timeout} seconds.")),
     }
+}
+
+/// The start and end of what a command prints on one of its pipes, read until it closes.
+async fn keep_output(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> super::output::Kept {
+    use tokio::io::AsyncReadExt;
+    let mut kept = super::output::Kept::new(MAX_OUTPUT / 2);
+    let Some(mut pipe) = pipe else { return kept };
+    let mut decoder = super::output::Decoder::default();
+    let mut buffer = vec![0u8; 8192];
+    loop {
+        match pipe.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => kept.push(&decoder.text(&buffer[..read])),
+        }
+    }
+    kept.push(&decoder.finish());
+    kept
 }
 
 /// Kills a command's process group when dropped, unless it finished.
@@ -1556,14 +1578,9 @@ fn decode_entities(text: &str) -> String {
 
 /// Keep long output to its start and end.
 pub(super) fn cut(text: &str) -> String {
-    // Counted in characters throughout: text in other scripts has several bytes per character.
-    let total = text.chars().count();
-    if total <= MAX_OUTPUT {
-        return text.to_string();
-    }
-    let head_end = text.char_indices().nth(MAX_OUTPUT / 2).map_or(text.len(), |(index, _)| index);
-    let tail_start = text.char_indices().nth(total - MAX_OUTPUT / 2).map_or(text.len(), |(index, _)| index);
-    format!("{}\n… {} characters cut …\n{}", &text[..head_end], total - MAX_OUTPUT / 2 * 2, &text[tail_start..])
+    let mut kept = super::output::Kept::new(MAX_OUTPUT / 2);
+    kept.push(text);
+    kept.text()
 }
 
 #[cfg(test)]
@@ -1744,6 +1761,20 @@ mod tests {
 
         let slow = run("Bash", &json!({"command": "sleep 5", "timeout_seconds": 1}), &tools(&root)).await;
         assert!(slow.is_error && slow.output.contains("stopped after 1 seconds"), "{}", slow.output);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_prints_a_lot_shows_its_start_and_end_of_both_pipes() {
+        let root = project("bash-long");
+        // Three million characters on stdout, then a few on stderr, cut together as one text.
+        let command = r"head -c 3000000 /dev/zero | tr '\0' a; echo; echo END; printf 'ending\n' >&2";
+        let long = run("Bash", &json!({"command": command}), &tools(&root)).await;
+        assert!(!long.is_error, "{}", &long.output[..100]);
+        let (head, rest) = long.output.split_once('\n').unwrap();
+        assert_eq!(head, "a".repeat(MAX_OUTPUT / 2));
+        let total = 3_000_000 + "\nEND\nending\n".len();
+        assert!(rest.starts_with(&format!("… {} characters cut …\n", total - MAX_OUTPUT)), "{}", &rest[..60]);
+        assert!(rest.ends_with("aaa\nEND\nending\n"), "{}", &rest[rest.len() - 60..]);
     }
 
     #[tokio::test]
