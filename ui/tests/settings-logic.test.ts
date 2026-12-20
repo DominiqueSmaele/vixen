@@ -468,3 +468,11 @@ test('the phone row says how to set it up, where it sends, and why the last one 
     expect(logic.phoneHelp('ntfy', { hint: 'ntfy.sh/…x7Q', error: '' })).toBe('Sends to ntfy.sh/…x7Q.');
     expect(logic.phoneHelp('ntfy', { hint: 'ntfy.sh/…x7Q', error: 'Couldn’t reach ntfy.' })).toBe('The last one didn’t arrive: Couldn’t reach ntfy.');
 });
+
+test('the phone row shows the chosen service’s own address and error, not the other one’s', () => {
+    const view = { ntfy: { hint: 'ntfy.sh/…x7Q', error: 'Couldn’t reach ntfy.' }, pushover: { hint: '', error: '' } };
+    expect(logic.phoneServiceOf(view, 'ntfy')).toEqual(view.ntfy);
+    expect(logic.phoneServiceOf(view, 'pushover')).toEqual(view.pushover);
+    expect(logic.phoneServiceOf(view, '')).toEqual({ hint: '', error: '' });
+    expect(logic.phoneHelp('pushover', logic.phoneServiceOf(view, 'pushover'))).toContain('pushover.net');
+});

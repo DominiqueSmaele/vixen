@@ -88,7 +88,11 @@ fn notify_phone(app: &AppHandle, preferences: &Preferences, title: &str, body: &
         return;
     }
     let state = app.state::<AppState>();
-    let Ok(request) = phone::request(&preferences.phone, |account| state.key_of(account), title, body) else { return };
+    let request = match phone::request(&preferences.phone, |account| state.key_of(account), title, body) {
+        Ok(request) => request,
+        // Half set up, say: Settings says why nothing arrives.
+        Err(error) => return phone::note_error(&preferences.phone, error),
+    };
     let away_only = preferences.phone_when.is_empty();
     tauri::async_runtime::spawn(async move {
         if away_only && !tokio::task::spawn_blocking(phone::is_away).await.unwrap_or(true) {
@@ -99,17 +103,27 @@ fn notify_phone(app: &AppHandle, preferences: &Preferences, title: &str, body: &
     });
 }
 
-/// Where phone notifications go, as far as Settings may show it, and why the last didn't get there.
+/// Where phone notifications go on each service, as far as Settings may show it, so switching
+/// services shows the right one.
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
 struct PhoneView {
+    ntfy: PhoneService,
+    pushover: PhoneService,
+}
+
+/// Where one service sends, and why its last notification didn't get there.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct PhoneService {
     hint: String,
     error: String,
 }
 
 fn phone_view(app: &AppHandle) -> PhoneView {
     let state = app.state::<AppState>();
-    PhoneView { hint: phone::hint(&preferences(app).phone, |account| state.key_of(account)), error: phone::last_error() }
+    let service = |id: &str| PhoneService { hint: phone::hint(id, |account| state.key_of(account)), error: phone::last_error(id) };
+    PhoneView { ntfy: service("ntfy"), pushover: service("pushover") }
 }
 
 /// Save where phone notifications go in the Keychain: ntfy's topic, or Pushover's user key and
@@ -134,6 +148,8 @@ fn set_phone_address(app: AppHandle, service: String, address: String, token: St
         }
         state.keys.lock().unwrap().insert(account.to_string(), secret);
     }
+    // A failure was for what was saved before.
+    phone::note_error(&service, String::new());
     Ok(phone_view(&app))
 }
 

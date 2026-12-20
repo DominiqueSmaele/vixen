@@ -483,7 +483,7 @@ function notificationsSectionHtml(view: SettingsView): string {
 /** The phone: which app it hears through, where to, and when. */
 function phoneRowsHtml(view: SettingsView): string {
     const service = view.preferences.phone;
-    const phone = view.phone;
+    const phone = Settings.phoneServiceOf(view.phone, service);
     const row = rowHtml('Phone', escapeHtml(Settings.phoneHelp(service, phone)), dropdownHtml('phone', service, Settings.phoneServices));
     if (!service) return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ');
     const saved = !!phone.hint;
@@ -523,7 +523,8 @@ async function testPhone(): Promise<void> {
         loaded().phone = await invoke<PhoneView>('test_phone');
         toast('Sent. Check your phone.');
     } catch (error) {
-        loaded().phone = { ...loaded().phone, error: String(error) };
+        const service = loaded().preferences.phone;
+        if (service === 'ntfy' || service === 'pushover') loaded().phone[service] = { ...loaded().phone[service], error: String(error) };
     }
     renderSettings();
 }

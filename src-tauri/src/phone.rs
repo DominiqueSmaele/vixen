@@ -3,6 +3,7 @@
 //! the Keychain, as a topic is as good as a password to anyone who knows it.
 
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -22,8 +23,9 @@ pub const NTFY_TOPIC: &str = "phone_ntfy";
 pub const PUSHOVER_USER: &str = "phone_pushover_user";
 pub const PUSHOVER_TOKEN: &str = "phone_pushover_token";
 
-/// Why the last notification didn't reach the phone; empty once one does.
-static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+/// Why the last notification on each service didn't reach the phone, until one does or the
+/// service's address changes.
+static LAST_ERROR: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 /// One notification on its way: JSON, posted to the service.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,7 +64,7 @@ fn host_name(host: &str) -> &str {
 }
 
 fn is_loopback(name: &str) -> bool {
-    name.eq_ignore_ascii_case("localhost") || name == "::1" || name.starts_with("127.")
+    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// `text` cut to `most` characters, as a service refuses longer ones.
@@ -145,14 +147,25 @@ pub async fn send(request: Request) -> Result<(), String> {
 
 /// Send one notification, remembering whether it got there for Settings to show.
 pub async fn send_noted(request: Request) -> Result<(), String> {
+    let service = request.service.to_lowercase();
     let sent = send(request).await;
-    *LAST_ERROR.lock().unwrap() = sent.as_ref().err().cloned().unwrap_or_default();
+    note_error(&service, sent.as_ref().err().cloned().unwrap_or_default());
     sent
 }
 
-/// Why the last notification didn't reach the phone; empty once one does.
-pub fn last_error() -> String {
-    LAST_ERROR.lock().unwrap().clone()
+/// Remember why a notification on `service` (`ntfy` or `pushover`) didn't arrive; empty forgets it.
+pub fn note_error(service: &str, error: String) {
+    let mut errors = LAST_ERROR.lock().unwrap();
+    if error.is_empty() {
+        errors.remove(service);
+    } else {
+        errors.insert(service.to_string(), error);
+    }
+}
+
+/// Why the last notification on `service` didn't reach the phone; empty once one does.
+pub fn last_error(service: &str) -> String {
+    LAST_ERROR.lock().unwrap().get(service).cloned().unwrap_or_default()
 }
 
 /// How long the Mac's keyboard and mouse have gone unused, from `ioreg`'s `HIDIdleTime` in nanoseconds.
@@ -197,6 +210,7 @@ mod tests {
         assert!(ntfy_address("http://me:secret@127.0.0.1:8080/t").is_ok());
         assert!(ntfy_address("http://push.example.com/t").unwrap_err().contains("https://"));
         assert!(ntfy_address("http://localhost@push.example.com/t").is_err(), "the host, not the sign-in, counts");
+        assert!(ntfy_address("http://127.example.com/t").is_err(), "a name that starts like a loopback address isn't one");
     }
 
     #[test]
@@ -228,6 +242,17 @@ mod tests {
         assert_eq!(hint("pushover", secrets(&[(PUSHOVER_USER, "abcdefghijklmnopqrstuvwxyz1234"), (PUSHOVER_TOKEN, "x")])), "user key …234");
         assert_eq!(hint("pushover", secrets(&[(PUSHOVER_USER, "abc")])), "", "half set up shows nothing");
         assert_eq!(hint("", secrets(&[(NTFY_TOPIC, "t")])), "");
+    }
+
+    #[test]
+    fn a_half_set_up_service_says_why_and_keeps_its_error_apart_from_the_others() {
+        let missing = request("pushover", secrets(&[(PUSHOVER_USER, "abcdefghijklmnopqrstuvwxyz1234")]), "t", "b").err().unwrap_or_default();
+        assert!(!missing.is_empty(), "a missing app token is refused");
+        note_error("pushover", missing.clone());
+        assert_eq!(last_error("pushover"), missing);
+        assert_eq!(last_error("ntfy"), "", "ntfy doesn't show Pushover's error");
+        note_error("pushover", String::new());
+        assert_eq!(last_error("pushover"), "", "saving the keys again forgets it");
     }
 
     #[test]
@@ -284,7 +309,7 @@ mod tests {
         assert!(received.starts_with("POST / HTTP/1.1"), "{received}");
         let body: Value = serde_json::from_str(received.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body, json!({ "topic": "vixen-x7Q", "title": "Fix the cart — done", "message": "It's ready to merge." }));
-        assert_eq!(last_error(), "");
+        assert_eq!(last_error("ntfy"), "");
     }
 
     #[tokio::test]

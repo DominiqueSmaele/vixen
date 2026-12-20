@@ -404,7 +404,7 @@ const state = {
     /** Leftover folders deleted from Settings › Storage. */
     deletedFolders: [] as string[],
     schedules: scenario.schedules ?? [],
-    phone: { hint: '', error: '' },
+    phone: { ntfy: { hint: '', error: '' }, pushover: { hint: '', error: '' } },
 };
 
 function setupView(): SetupView {
@@ -679,11 +679,12 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'set_phone_address': {
             const address = String(args.address).trim();
             if (address.includes(' ')) throw 'A topic’s name is letters, digits, - and _, up to 64 of them.';
-            state.phone = { hint: address ? `ntfy.sh/…${address.slice(-3)}` : '', error: '' };
+            const hint = !address ? '' : args.service === 'ntfy' ? `ntfy.sh/…${address.slice(-3)}` : `Pushover …${address.slice(-3)}`;
+            state.phone = { ...state.phone, [String(args.service)]: { hint, error: '' } };
             return state.phone;
         }
         case 'test_phone':
-            state.phone = { ...state.phone, error: scenario.phoneRefuses ?? '' };
+            state.phone = { ...state.phone, ntfy: { ...state.phone.ntfy, error: scenario.phoneRefuses ?? '' } };
             if (scenario.phoneRefuses) throw scenario.phoneRefuses;
             return state.phone;
         case 'usage_history': {

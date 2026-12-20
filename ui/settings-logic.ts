@@ -5,6 +5,7 @@ import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
 import type { ModelChoice } from './rust/ModelChoice.ts';
+import type { PhoneService } from './rust/PhoneService.ts';
 import type { PhoneView } from './rust/PhoneView.ts';
 import type { Provider } from './rust/Provider.ts';
 import type { Relay } from './rust/Relay.ts';
@@ -132,8 +133,15 @@ const phoneWhen = [
     { value: 'always', label: 'Always' },
 ];
 
+/** Where the chosen service sends and why its last one failed; nothing for no service. */
+function phoneServiceOf(view: PhoneView, service: string): PhoneService {
+    if (service === 'ntfy') return view.ntfy;
+    if (service === 'pushover') return view.pushover;
+    return { hint: '', error: '' };
+}
+
 /** What the phone row says: how to set it up, where it sends, or why the last one didn't arrive. */
-function phoneHelp(service: string, phone: PhoneView): string {
+function phoneHelp(service: string, phone: PhoneService): string {
     if (!service) return 'Also notify on your phone with the ntfy or Pushover app.';
     if (phone.error) return `The last one didn’t arrive: ${phone.error}`;
     if (!phone.hint) return service === 'ntfy' ? 'Subscribe to a hard-to-guess topic in ntfy, then save it below.' : 'Save your user key and an app token from pushover.net below.';
@@ -566,6 +574,7 @@ export {
     phoneServices,
     phoneWhen,
     phoneHelp,
+    phoneServiceOf,
     browserHelp,
     browserAction,
     effortHelp,

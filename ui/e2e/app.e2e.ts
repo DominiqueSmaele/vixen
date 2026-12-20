@@ -667,6 +667,19 @@ test('notifications reach a phone through ntfy once its topic is saved, and a te
         'why it didn’t arrive',
     );
 
+    await page.click('[data-dropdown="phone"]');
+    await page.click('.dropdown.open [data-pref="phone"][data-value="pushover"]');
+    await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('pushover.net')`, 'Pushover’s own setup');
+    expect(await page.text('#phone-row'), 'ntfy’s topic and error stay with ntfy').not.toContain('ntfy.sh');
+    expect(await page.visible('[data-test-phone]'), 'nothing to test before Pushover’s keys').toBe(false);
+    await page.click('[data-dropdown="phone"]');
+    await page.click('.dropdown.open [data-pref="phone"][data-value="ntfy"]');
+    await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('The last one didn’t arrive')`, 'ntfy’s error back');
+    await page.click('[data-phone-form="ntfy"] input[name="address"]');
+    await page.type('vixen-y8R');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('Sends to ntfy.sh/…y8R.')`, 'a new topic to clear the old error');
+
     await page.click('[data-dropdown="phone_when"]');
     await page.click('.dropdown.open [data-pref="phone_when"][data-value="always"]');
     await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.phone_when === 'always')`, 'always to be saved');
