@@ -2152,6 +2152,36 @@ async fn a_pull_request_with_commits_vixen_didnt_push_isnt_merged_on_its_own() {
 }
 
 #[tokio::test]
+async fn a_pull_request_that_needs_a_persons_approval_says_so_once_and_merges_once_approved() {
+    let fixture = Fixture::new("merge-review-required");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    std::fs::write(root.join("pr.json"), json!({"state": "OPEN", "headRefOid": "abc", "reviews": [], "comments": [], "statusCheckRollup": []}).to_string()).unwrap();
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+    let head = git::run(&remote, &["rev-parse", &fixture.manager.agent(&id).unwrap().branch]).unwrap().trim().to_string();
+    let pr = |decision: &str| json!({"state": "OPEN", "headRefOid": head, "reviews": [], "comments": [], "reviewDecision": decision, "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]});
+
+    std::fs::write(root.join("pr.json"), pr("REVIEW_REQUIRED").to_string()).unwrap();
+    fixture.manager.check_pull_requests().await;
+    fixture.manager.check_pull_requests().await;
+    let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert_eq!(said.matches("GitHub needs someone to approve the pull request").count(), 1, "said once: {said}");
+    assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"));
+
+    std::fs::write(root.join("pr.json"), pr("APPROVED").to_string()).unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert!(std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"), "merged once approved");
+}
+
+#[tokio::test]
 async fn merging_a_pull_request_when_ready_needs_pull_requests_watched() {
     let fixture = Fixture::new("merge-unwatched");
     let remote = fixture.test.root.join("remote.git");

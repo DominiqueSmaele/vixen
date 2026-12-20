@@ -35,6 +35,9 @@ pub struct MergeWhenReady {
     /// Its pull request's head commit, seen once without any checks: seen so again, there are none to wait for.
     #[ts(skip)]
     pub quiet_head: Option<String>,
+    /// What GitHub waits for that only a person can give, as said in the conversation once.
+    #[ts(skip)]
+    pub blocked: Option<String>,
 }
 
 /// What a reviewer concluded, from the verdict line its instructions ask it to end with. Only
@@ -56,21 +59,28 @@ pub enum Checks {
     Wait,
     /// No checks yet on this head commit: maybe none, maybe not started. Looked at again later.
     NoneYet(String),
+    /// Waiting on something only a person can do on GitHub, which this says.
+    Blocked(String),
 }
 
 pub fn checks(view: &Value, quiet_head: Option<&str>) -> Checks {
-    if matches!(view["reviewDecision"].as_str(), Some("CHANGES_REQUESTED" | "REVIEW_REQUIRED")) {
-        return Checks::Wait;
-    }
+    let outcome = |check: &Value| check["conclusion"].as_str().filter(|value| !value.is_empty()).or_else(|| check["state"].as_str()).unwrap_or_default().to_string();
     let rollup = view["statusCheckRollup"].as_array().cloned().unwrap_or_default();
+    let name = |check: &Value| check["name"].as_str().or_else(|| check["context"].as_str()).unwrap_or("a check").to_string();
+    // Nobody runs a cancelled check again on their own, and the agent can't.
+    if let Some(check) = rollup.iter().find(|check| matches!(outcome(check).as_str(), "CANCELLED" | "ACTION_REQUIRED")) {
+        return Checks::Blocked(format!("The check “{}” needs someone on GitHub, as it was cancelled or waits for approval. Vixen merges once it passes.", name(check)));
+    }
+    match view["reviewDecision"].as_str() {
+        Some("REVIEW_REQUIRED") => return Checks::Blocked("GitHub needs someone to approve the pull request before Vixen can merge it.".into()),
+        Some("CHANGES_REQUESTED") => return Checks::Wait,
+        _ => {}
+    }
     if rollup.is_empty() {
         let head = view["headRefOid"].as_str().unwrap_or_default().to_string();
         return if quiet_head == Some(head.as_str()) { Checks::Green } else { Checks::NoneYet(head) };
     }
-    let passed = rollup.iter().all(|check| {
-        let outcome = check["conclusion"].as_str().filter(|value| !value.is_empty()).or_else(|| check["state"].as_str()).unwrap_or_default();
-        matches!(outcome, "SUCCESS" | "NEUTRAL" | "SKIPPED")
-    });
+    let passed = rollup.iter().all(|check| matches!(outcome(check).as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED"));
     if passed { Checks::Green } else { Checks::Wait }
 }
 
@@ -286,10 +296,23 @@ impl AgentManager {
         if !wish.on || agent.status != AgentStatus::Idle || wish.pushed.is_none() || view["state"] != "OPEN" {
             return false;
         }
-        match checks(view, wish.quiet_head.as_deref()) {
+        let verdict = checks(view, wish.quiet_head.as_deref());
+        if wish.blocked.is_some() && !matches!(verdict, Checks::Blocked(_)) {
+            let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.blocked = None);
+        }
+        match verdict {
             Checks::Wait => return false,
             Checks::NoneYet(head) => {
                 let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.quiet_head = Some(head));
+                return false;
+            }
+            Checks::Blocked(why) => {
+                // Said once: it may take a person a while.
+                if wish.blocked.as_ref() != Some(&why) {
+                    let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.blocked = Some(why.clone()));
+                    self.say(id, &why, false);
+                    self.host.notify(&agent.title, &why);
+                }
                 return false;
             }
             Checks::Green => {}
@@ -383,7 +406,10 @@ mod tests {
         let passed =
             json!([{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"context": "ci/legacy", "state": "SUCCESS"}, {"name": "docs", "conclusion": "SKIPPED"}]);
         assert_eq!(checks(&view(passed.clone(), ""), None), Checks::Green);
-        assert_eq!(checks(&view(passed, "CHANGES_REQUESTED"), None), Checks::Wait);
+        assert_eq!(checks(&view(passed.clone(), "CHANGES_REQUESTED"), None), Checks::Wait);
+        assert!(matches!(checks(&view(passed, "REVIEW_REQUIRED"), None), Checks::Blocked(why) if why.contains("approve the pull request")));
+        let cancelled = checks(&view(json!([{"name": "tests", "status": "COMPLETED", "conclusion": "CANCELLED"}]), "APPROVED"), None);
+        assert!(matches!(&cancelled, Checks::Blocked(why) if why.contains("“tests”")), "{cancelled:?}");
         assert_eq!(checks(&view(json!([{"name": "tests", "status": "IN_PROGRESS", "conclusion": ""}]), "APPROVED"), None), Checks::Wait, "still running");
         assert_eq!(checks(&view(json!([{"name": "tests", "conclusion": "FAILURE"}]), ""), None), Checks::Wait);
 
