@@ -7003,3 +7003,30 @@ fn an_agent_with_an_app_hears_about_webhooks_even_while_the_tunnel_is_off() {
     assert!(!environment_prompt(&only_the_address).contains("keep them"));
     assert!(!environment_prompt(&AgentEnv::default()).contains("Webhooks"), "an agent without an app of its own gets no webhooks");
 }
+
+#[test]
+fn a_save_that_fails_says_why_and_leaves_the_old_file_and_no_temporary_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = std::env::temp_dir().join(format!("vixen-write-atomically-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("projects.json");
+    write_atomically(&path, "[1]").unwrap();
+    // A file can't be renamed over a folder: the write works, putting it in place doesn't.
+    let blocked = folder.join("blocked.json");
+    std::fs::create_dir_all(blocked.join("inside")).unwrap();
+    let error = write_atomically(&blocked, "[2]").unwrap_err();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = write_atomically(&path, "[3]");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let names: Vec<String> = std::fs::read_dir(&folder).unwrap().filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    let kept = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(error.contains("couldn't save") && error.contains("blocked.json"), "{error}");
+    assert!(refused.is_err(), "a folder Vixen can't write in is reported too");
+    assert_eq!(kept, "[1]", "the old file is as it was");
+    let mut names = names;
+    names.sort();
+    assert_eq!(names, ["blocked.json", "projects.json"], "and no temporary file is left behind");
+}

@@ -272,7 +272,7 @@ impl Webhooks {
         let token = crate::hub::random_token().chars().take(32).collect::<String>();
         routes.insert(target_id.to_string(), token.clone());
         if let Ok(json) = serde_json::to_string_pretty(&*routes) {
-            crate::agents::write_atomically(&self.routes_file, &json);
+            crate::agents::write_atomically_or_log(&self.routes_file, &json);
         }
         token
     }

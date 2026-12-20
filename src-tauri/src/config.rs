@@ -180,14 +180,21 @@ impl Config {
         config
     }
 
-    pub fn save(&self) {
-        let Ok(mut saved) = serde_json::to_value(self) else { return };
+    /// Save the settings, saying why when they couldn't be: for a change the user just made.
+    pub fn try_save(&self) -> Result<(), String> {
+        let mut saved = serde_json::to_value(self).map_err(|e| format!("Vixen couldn't save its settings: {e}"))?;
         if let Some(schedules) = saved.get_mut("schedules").and_then(serde_json::Value::as_array_mut) {
             schedules.extend(self.unread_schedules.iter().cloned());
         }
-        if let Ok(json) = serde_json::to_string_pretty(&saved) {
-            // Never half written: a crash mid-write would lose every setting on the next start.
-            crate::agents::write_atomically(&self.path, &json);
+        let json = serde_json::to_string_pretty(&saved).map_err(|e| format!("Vixen couldn't save its settings: {e}"))?;
+        // Never half written: a crash mid-write would lose every setting on the next start.
+        crate::agents::write_atomically(&self.path, &json)
+    }
+
+    /// Save the settings for a change Vixen made by itself, logging a failure.
+    pub fn save(&self) {
+        if let Err(error) = self.try_save() {
+            eprintln!("{error}");
         }
     }
 

@@ -63,7 +63,7 @@ What comes off disk is input like any other: never `unwrap()` or `panic!` on it,
 
 ## Writing
 
-Save with `crate::agents::write_atomically(path, &json)`, never `std::fs::write` directly on the real file. A crash halfway through a plain write leaves a file that doesn't parse, with the losses in the table above.
+Save with `crate::agents::write_atomically(path, &json)`, never `std::fs::write` directly on the real file. It returns why a save failed: pass that on to the user where a command saves (`Config::try_save`), or use `write_atomically_or_log` for saves in the background. A crash halfway through a plain write leaves a file that doesn't parse, with the losses in the table above.
 
 ## The UI side
 

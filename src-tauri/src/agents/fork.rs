@@ -199,7 +199,7 @@ impl AgentManager {
         if let Some(items) = history {
             let items: Vec<Item> = items.into_iter().map(|item| self.adopt_item_images(item, &source.id, &fork_id)).collect();
             let json = serde_json::to_string(&items).map_err(|e| format!("Vixen couldn't copy the conversation: {e}"))?;
-            super::write_atomically(&self.history_file(&fork_id), &json);
+            super::write_atomically_or_log(&self.history_file(&fork_id), &json);
         }
 
         let saved = Saved { agent, transcript, savings };

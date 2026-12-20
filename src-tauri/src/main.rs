@@ -197,7 +197,7 @@ fn save_relay(state: State<AppState>, relay: mail_relay::Relay, password: Option
     }
     let mut config = state.config.lock().unwrap();
     config.relay = mail_relay::Relay { last_to: config.relay.last_to.clone(), ..relay };
-    config.save();
+    config.try_save()?;
     Ok(())
 }
 
@@ -272,7 +272,7 @@ async fn set_smtp_port(app: AppHandle, state: State<'_, AppState>, port: u16) ->
     {
         let mut config = state.config.lock().unwrap();
         config.smtp_port = port;
-        config.save();
+        config.try_save()?;
     }
     start_mail_server(&app, port).await;
     Ok(app.state::<MailServer>().status.lock().unwrap().clone())
@@ -364,7 +364,7 @@ fn save_webhook_settings(
     {
         let mut config = state.config.lock().unwrap();
         config.webhooks = settings;
-        config.save();
+        config.try_save()?;
     }
     Ok(webhooks.status())
 }
@@ -809,7 +809,7 @@ fn list_templates(state: State<AppState>) -> Vec<config::Template> {
 fn save_template(state: State<AppState>, name: String, text: String) -> Result<Vec<config::Template>, String> {
     let mut config = state.config.lock().unwrap();
     config.save_template(&name, &text)?;
-    config.save();
+    config.try_save()?;
     Ok(config.templates.clone())
 }
 
@@ -836,7 +836,7 @@ fn save_schedule(app: AppHandle, state: State<AppState>, manager: State<Arc<Agen
     schedule.check_project(manager.projects_with_scratch().iter().any(|project| project.id == schedule.project_id))?;
     let mut config = state.config.lock().unwrap();
     schedules::save(&mut config.schedules, schedule)?;
-    config.save();
+    config.try_save()?;
     // The composer makes schedules too: Settings shows them at once.
     let _ = app.emit("schedules-changed", ());
     Ok(schedule_views(&config))
@@ -1176,7 +1176,7 @@ fn save_preferences(app: AppHandle, state: State<AppState>, manager: State<Arc<A
         let mut config = state.config.lock().unwrap();
         preferences.validate(&config.providers)?;
         config.preferences = preferences.clone();
-        config.save();
+        config.try_save()?;
     }
     apply_preferences(&app, &manager, &preferences);
     Ok(())
@@ -1273,7 +1273,7 @@ fn change_providers<T>(app: &AppHandle, change: impl FnOnce(&mut Vec<Provider>) 
         change(&mut providers)?;
         config.preferences.repair(&providers);
         config.providers.clone_from(&providers);
-        config.save();
+        config.try_save()?;
         (providers, config.preferences.clone())
     };
     apply_preferences(app, &app.state::<Arc<AgentManager>>(), &preferences);
