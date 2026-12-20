@@ -18,7 +18,7 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// Like `run`, with extra environment variables.
-fn run_with(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String, String> {
+fn run_with(dir: &Path, args: &[&str], env: &[(&str, impl AsRef<std::ffi::OsStr>)]) -> Result<String, String> {
     let mut command = Command::new("git");
     command.args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
     for (key, value) in env {
@@ -65,6 +65,47 @@ pub fn fingerprint(worktree: &Path) -> Result<String, String> {
     })();
     let _ = std::fs::remove_file(&temp);
     tree.map(|tree| tree.trim().to_string())
+}
+
+/// How the worktree looks now, uncommitted and new files included, as a commit on top of HEAD that
+/// no branch or ref points at: what merging the agent's work would bring in. Only reads the
+/// worktree, through a copy of its index. The commit's dates are fixed, so the same files on the
+/// same HEAD give the same commit, and measuring again adds nothing to the repository.
+pub fn snapshot(worktree: &Path) -> Result<String, String> {
+    let tree = fingerprint(worktree)?;
+    let head = run(worktree, &["--no-optional-locks", "rev-parse", "HEAD"])?;
+    let date = std::ffi::OsStr::new("2000-01-01T00:00:00Z");
+    let env = [("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)];
+    let args = ["-c", "user.name=Vixen", "-c", "user.email=vixen@localhost", "commit-tree", &tree, "-p", head.trim(), "-m", "Vixen snapshot"];
+    run_with(worktree, &args, &env).map(|commit| commit.trim().to_string())
+}
+
+/// The files that conflict when `ours` and `theirs` (commits) are merged, found by merging them in
+/// memory with `git merge-tree`: no worktree, index, branch or ref changes. Empty when they merge
+/// cleanly; an error when git can't tell, such as a git older than 2.38.
+pub fn conflicts(dir: &Path, ours: &str, theirs: &str) -> Result<Vec<String>, String> {
+    let output = Command::new("git")
+        .args(["--no-optional-locks", "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs])
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("Couldn't run git: {e}"))?;
+    match output.status.code() {
+        Some(0) => Ok(Vec::new()),
+        // The merged tree's id, then each conflicting file. Git also exits with 1 when it couldn't
+        // merge at all, such as for a branch it doesn't know: then it writes no tree.
+        Some(1) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut files: Vec<String> = stdout.lines().skip(1).take_while(|line| !line.is_empty()).map(str::to_string).collect();
+            if files.is_empty() {
+                return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+            }
+            files.sort();
+            files.dedup();
+            Ok(files)
+        }
+        _ => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+    }
 }
 
 /// Put the worktree's files and branch back as `checkpoint` saved them. Files created since
@@ -509,6 +550,35 @@ pub mod tests {
 
         drop_checkpoints(&test.repo, "agent-1");
         assert_eq!(run(&test.repo, &["for-each-ref", "refs/vixen/"]).unwrap(), "");
+    }
+
+    #[test]
+    fn only_edits_to_the_same_lines_conflict_and_finding_out_changes_nothing() {
+        let test = TestRepo::new("conflicts");
+        std::fs::write(test.repo.join("list.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+        run(&test.repo, &["add", "."]).unwrap();
+        run(&test.repo, &["commit", "--quiet", "-m", "List"]).unwrap();
+        let (first, second) = (test.worktree("first"), test.worktree("second"));
+        create_worktree(&test.repo, &first, "vixen/first", "main").unwrap();
+        create_worktree(&test.repo, &second, "vixen/second", "main").unwrap();
+
+        // Uncommitted edits to different ends of the same file, and a new file.
+        std::fs::write(first.join("list.txt"), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+        std::fs::write(first.join("new.txt"), "new\n").unwrap();
+        std::fs::write(second.join("list.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n").unwrap();
+        let status = run(&first, &["status", "--porcelain"]).unwrap();
+        let (ours, theirs) = (snapshot(&first).unwrap(), snapshot(&second).unwrap());
+        assert_eq!(snapshot(&first).unwrap(), ours, "the same files give the same snapshot");
+        assert_eq!(conflicts(&first, &ours, &theirs).unwrap(), Vec::<String>::new(), "they merge cleanly");
+        assert_eq!(run(&first, &["status", "--porcelain"]).unwrap(), status, "the worktree is as it was");
+        assert_eq!(run(&first, &["rev-parse", "HEAD"]).unwrap(), run(&test.repo, &["rev-parse", "main"]).unwrap(), "and so is its branch");
+
+        // Main moved on with an edit to the same line.
+        std::fs::write(test.repo.join("list.txt"), "uno\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+        run(&test.repo, &["commit", "--quiet", "-am", "Uno"]).unwrap();
+        assert_eq!(conflicts(&first, &ours, "main").unwrap(), ["list.txt"]);
+        assert_eq!(conflicts(&second, &theirs, "main").unwrap(), Vec::<String>::new());
+        assert!(conflicts(&first, &ours, "no-such-branch").is_err(), "what git can't tell is an error, not a clean merge");
     }
 
     #[test]

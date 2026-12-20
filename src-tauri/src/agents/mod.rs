@@ -51,7 +51,7 @@ pub use search::ConversationHit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setup::ProjectSettings;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -286,6 +286,21 @@ pub struct Agent {
     pub behind: u32,
     #[serde(default)]
     pub base_files: Vec<String>,
+    /// Its files as of its last measure, uncommitted ones included, as a commit no ref points at
+    /// (`git::snapshot`): what other agents' work is merged with to find real conflicts.
+    #[serde(default)]
+    #[ts(skip)]
+    pub snapshot: String,
+    /// The files that really conflict with its base branch, found by merging the two in memory.
+    /// None when git couldn't tell, as for files saved before Vixen looked: then the screen
+    /// warns about every file both changed.
+    #[serde(default)]
+    pub base_conflicts: Option<Vec<String>>,
+    /// For each other agent of the project that changed some of the same files, by id: the files
+    /// that really conflict when both are merged. An agent left out wasn't checked, and the screen
+    /// then warns about every file both changed.
+    #[serde(default)]
+    pub conflicts: BTreeMap<String, Vec<String>>,
     /// Snapshots of its files from before each turn, to go back to.
     #[serde(default)]
     pub checkpoints: Vec<Checkpoint>,
@@ -1170,6 +1185,9 @@ impl AgentManager {
             changed_files: Vec::new(),
             behind: 0,
             base_files: Vec::new(),
+            snapshot: String::new(),
+            base_conflicts: None,
+            conflicts: BTreeMap::new(),
             checkpoints: Vec::new(),
             note: None,
             interrupted: false,

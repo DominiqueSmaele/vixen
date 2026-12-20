@@ -837,7 +837,7 @@ function standingHtml(agent: AgentView): string {
     if (agent.behind) {
         const commits = `${agent.behind} new ${agent.behind === 1 ? 'commit' : 'commits'}`;
         rows.push(`
-            <div class="panel-row static ${clashes.length ? 'warning-row' : ''}" title="${escapeHtml(clashes.length ? `Both changed ${clashes.join(', ')}` : `Changed since: ${(agent.base_files ?? []).join(', ')}`)}">
+            <div class="panel-row static ${clashes.length ? 'warning-row' : ''}" title="${escapeHtml(clashes.length ? `${agent.base_conflicts ? 'Conflicts in' : 'Both changed'} ${clashes.join(', ')}` : `Changed since: ${(agent.base_files ?? []).join(', ')}`)}">
                 ${agentIcons.branch}<span>${escapeHtml(agent.base_branch)} has ${commits}</span>${clashes.length ? `<span class="panel-value mono">${escapeHtml(Agents.fileList(clashes, 2))}</span>` : ''}
             </div>
             ${menuRowHtml('update', agentIcons.refresh, 'Update')}`);
@@ -859,7 +859,7 @@ function askToUpdate(agent: AgentView): void {
     const text =
         `${agent.base_branch} has moved on since you started (${agent.behind} new ${agent.behind === 1 ? 'commit' : 'commits'}). ` +
         `Bring this branch up to date: commit your work, run \`git rebase ${agent.base_branch}\`, resolve any conflicts keeping what both sides meant, and run the tests.` +
-        (clashes.length ? ` It changed some of the files you did: ${clashes.join(', ')}.` : '');
+        (clashes.length ? (agent.base_conflicts ? ` These files conflict: ${clashes.join(', ')}.` : ` It changed some of the files you did: ${clashes.join(', ')}.`) : '');
     call('send_to_agent', { id: agent.id, text }).catch(() => {});
 }
 

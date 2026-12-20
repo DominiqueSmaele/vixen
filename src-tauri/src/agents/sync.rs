@@ -37,10 +37,19 @@ impl AgentManager {
         }
         let (worktree, measured, base_branch) = (agent.worktree.clone(), agent.base_commit.clone(), agent.base_branch.clone());
         let base_commit = measured.clone();
-        let (standing, files) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (standing, files, snapshot, base_conflicts) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let standing = git::standing(&worktree, &measured, &base_branch)?;
             let files = git::changed_files(&worktree, &standing.merge_base)?;
-            Ok((standing, files))
+            let snapshot = git::snapshot(&worktree).unwrap_or_default();
+            // Only files both changed can conflict; git can't tell without a snapshot.
+            let base_conflicts = if !standing.base_files.iter().any(|file| files.contains(file)) {
+                Some(Vec::new())
+            } else if snapshot.is_empty() {
+                None
+            } else {
+                git::conflicts(&worktree, &snapshot, &base_branch).ok()
+            };
+            Ok((standing, files, snapshot, base_conflicts))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -53,13 +62,18 @@ impl AgentManager {
             if agent.base_commit != base_commit {
                 return false;
             }
-            let before = (agent.base_commit.clone(), agent.changed_files.clone(), agent.behind, agent.base_files.clone());
+            let state = |agent: &super::Agent| {
+                (agent.base_commit.clone(), agent.changed_files.clone(), agent.behind, agent.base_files.clone(), agent.snapshot.clone(), agent.base_conflicts.clone())
+            };
+            let before = state(agent);
             // It took in its base branch itself (a rebase or merge): its changes count from there.
             agent.base_commit.clone_from(&standing.merge_base);
             agent.changed_files = files;
             agent.behind = standing.behind;
             agent.base_files = standing.base_files;
-            let changed = before != (agent.base_commit.clone(), agent.changed_files.clone(), agent.behind, agent.base_files.clone());
+            agent.snapshot = snapshot;
+            agent.base_conflicts = base_conflicts;
+            let changed = before != state(agent);
             if changed {
                 self.persist(saved);
             }
@@ -67,6 +81,68 @@ impl AgentManager {
         })?;
         if changed {
             self.emit_agent(id);
+        }
+        self.find_conflicts(id).await
+    }
+
+    /// Merge the agent's work in memory with that of every other agent of its project that changed
+    /// some of the same files, and keep on both which files really conflict.
+    ///
+    /// Each pair is written only while both agents' snapshots are still the ones merged, checked
+    /// under one lock. Every measure saves its own snapshot before it reads the others', so of two
+    /// agents measured at once, at least one merges both latest snapshots and writes the pair.
+    async fn find_conflicts(&self, id: &str) -> Result<(), String> {
+        let (worktree, mine, others) = {
+            let agents = self.agents.lock().unwrap();
+            let me = &agents.get(id).ok_or_else(|| "That agent no longer exists.".to_string())?.agent;
+            let others: Vec<(String, String, bool)> = agents
+                .values()
+                .map(|saved| &saved.agent)
+                .filter(|other| other.id != me.id && other.project_id == me.project_id && other.role != Role::Reviewer && other.archived.is_none() && other.worktree != me.worktree)
+                .map(|other| (other.id.clone(), other.snapshot.clone(), other.changed_files.iter().any(|file| me.changed_files.contains(file))))
+                .collect();
+            (me.worktree.clone(), me.snapshot.clone(), others)
+        };
+        let mine_merged = mine.clone();
+        // None for an agent that shares no files, or when git can't tell: the screen then goes by
+        // the files both changed.
+        let found: Vec<(String, String, Option<Vec<String>>)> = tokio::task::spawn_blocking(move || {
+            others
+                .into_iter()
+                .map(|(other, theirs, overlaps)| {
+                    let conflicts = (overlaps && !mine_merged.is_empty() && !theirs.is_empty()).then(|| git::conflicts(&worktree, &mine_merged, &theirs).ok()).flatten();
+                    (other, theirs, conflicts)
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let mut changed = std::collections::BTreeSet::new();
+        {
+            let mut agents = self.agents.lock().unwrap();
+            for (other, theirs, conflicts) in found {
+                let current =
+                    |agents: &std::collections::HashMap<String, super::Saved>, id: &str, snapshot: &str| agents.get(id).is_some_and(|saved| saved.agent.snapshot == snapshot);
+                if !current(&agents, id, &mine) || !current(&agents, &other, &theirs) {
+                    continue;
+                }
+                for (one, two) in [(id, other.as_str()), (other.as_str(), id)] {
+                    let Some(saved) = agents.get_mut(one) else { continue };
+                    let before = saved.agent.conflicts.get(two).cloned();
+                    match &conflicts {
+                        Some(files) => saved.agent.conflicts.insert(two.to_string(), files.clone()),
+                        None => saved.agent.conflicts.remove(two),
+                    };
+                    if saved.agent.conflicts.get(two) != before.as_ref() {
+                        self.persist(saved);
+                        changed.insert(one.to_string());
+                    }
+                }
+            }
+        }
+        for one in changed {
+            self.emit_agent(&one);
         }
         Ok(())
     }
