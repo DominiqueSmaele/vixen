@@ -10,13 +10,14 @@ import { keysOf } from './shortcuts-logic.ts';
 
 /** What choosing an item does. */
 export type Target =
-    | { kind: 'action'; action: 'new-task' | 'add-project' | 'mail' | 'webhooks' | 'services' | 'settings' | 'setup' | 'shortcuts' | 'usage-history' }
+    | { kind: 'action'; action: 'new-task' | 'add-project' | 'new-project' | 'mail' | 'webhooks' | 'services' | 'settings' | 'setup' | 'shortcuts' | 'usage-history' }
     | { kind: 'project'; id: string }
     | { kind: 'task'; id: string }
     | { kind: 'entry'; id: string; entry: number }
     | { kind: 'code-map'; id: string; name: string }
     | { kind: 'found'; path: string }
     | { kind: 'folder'; path: string; repository: boolean }
+    | { kind: 'create'; path: string }
     | { kind: 'choose-folder' };
 
 export type Item = { key: string; group: string; label: string; hint: string; shortcut: string; target: Target };
@@ -35,6 +36,14 @@ const actions: Item[] = [
         hint: 'From Claude Code’s history or a folder',
         shortcut: '',
         target: { kind: 'action', action: 'add-project' },
+    },
+    {
+        key: 'new-project',
+        group: 'Actions',
+        label: 'New project…',
+        hint: 'A new folder with git',
+        shortcut: '',
+        target: { kind: 'action', action: 'new-project' },
     },
     { key: 'mail', group: 'Actions', label: 'Open Mail', hint: '', shortcut: keysOf('mail'), target: { kind: 'action', action: 'mail' } },
     {
@@ -102,8 +111,8 @@ function mainItems(projects: Project[], agents: AgentView[], query: string, arch
     const projectItems: Item[] = projects.map((project) => ({
         key: `project:${project.id}`,
         group: 'Projects',
-        label: `New task in ${project.name}`,
-        hint: project.base_branch,
+        label: project.scratch ? 'New chat without a project' : `New task in ${project.name}`,
+        hint: project.scratch ? 'Ask anything' : project.base_branch,
         shortcut: '',
         target: { kind: 'project', id: project.id },
     }));
@@ -169,8 +178,9 @@ function splitPath(query: string): { dir: string; prefix: string } {
 }
 
 /**
- * What Add project offers: while a path is typed, the folders in it; otherwise the projects
- * Claude Code worked in that match, and the macOS folder picker.
+ * What Add project offers: while a path is typed, the folders in it, or a new project of the
+ * typed name when none match; otherwise the projects Claude Code worked in that match, and
+ * the macOS folder picker.
  */
 function addItems(found: FoundProject[], query: string, folders: Folder[]): Item[] {
     const choose: Item = { key: 'choose', group: '', label: 'Choose a folder…', hint: 'In Finder', shortcut: '', target: { kind: 'choose-folder' } };
@@ -183,7 +193,22 @@ function addItems(found: FoundProject[], query: string, folders: Folder[]): Item
             shortcut: folder.repository ? '↵ Add' : '↵ Open',
             target: { kind: 'folder', path: folder.path, repository: folder.repository },
         }));
-        return [...folderItems.slice(0, MOST), choose];
+        // Only when no folder starts with the typed name, so it doesn't crowd the folders.
+        const { prefix } = splitPath(query);
+        const create: Item[] =
+            prefix && folders.length === 0
+                ? [
+                      {
+                          key: `create:${query}`,
+                          group: 'New project',
+                          label: `Create “${prefix}”`,
+                          hint: 'A new folder with git',
+                          shortcut: '↵ Create',
+                          target: { kind: 'create', path: query },
+                      },
+                  ]
+                : [];
+        return [...folderItems.slice(0, MOST), ...create, choose];
     }
     const foundItems = found.map((project): Item => ({
         key: `found:${project.path}`,

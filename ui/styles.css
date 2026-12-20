@@ -2017,6 +2017,11 @@ h1 {
     vertical-align: bottom;
 }
 
+/* No branch beside it, as for No project: the name has all the room. */
+.project-label-name:only-child {
+    max-width: 100%;
+}
+
 .dropdown-add .dropdown-button {
     min-width: 0;
     height: 28px;
@@ -3212,6 +3217,17 @@ svg.provider-icon.plain {
     font-size: 8.5px;
     font-weight: 750;
     letter-spacing: 0.02em;
+}
+
+/* No project: a speech bubble in the accent colour, as chats about nothing in particular. */
+.project-badge-scratch {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+}
+
+.project-badge-scratch svg {
+    width: 11px;
+    height: 11px;
 }
 
 .card-status {

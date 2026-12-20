@@ -14,6 +14,7 @@ test('before anything is typed ⌘K offers actions, a new task per project and t
     expect(items.map((item) => item.label)).toEqual([
         'New task',
         'Add project…',
+        'New project…',
         'Open Mail',
         'Open Webhooks',
         'Open Services',
@@ -37,6 +38,13 @@ test('typing keeps the items with every word, best matches of each group first',
     expect(labels('blog')).toEqual(['New task in blog', 'Code map of blog', 'Add an RSS feed']);
     expect(labels('set')).toEqual(['Open Settings', 'Open Setup']);
     expect(labels('nothing like this')).toEqual([]);
+});
+
+test('⌘K offers a chat without a project, named as such', () => {
+    const scratch = project({ id: 'scratch', name: 'No project', scratch: true });
+    const item = Palette.mainItems([...projects, scratch], [], '').find((candidate) => candidate.target.kind === 'project' && candidate.target.id === 'scratch');
+    expect(item?.label).toBe('New chat without a project');
+    expect(Palette.mainItems([...projects, scratch], [], 'without project').map((candidate) => candidate.label)).toContain('New chat without a project');
 });
 
 test('a match at the start, then at a word start, scores higher than one inside a word', () => {
@@ -78,6 +86,19 @@ test('Add project offers the projects Claude Code worked in, or the folders of a
         ['sites', '↵ Open'],
         ['Choose a folder…', ''],
     ]);
+    const fresh = Palette.addItems(found, '~/code/zoo', []);
+    expect(
+        fresh.map((item) => [item.label, item.shortcut]),
+        'a name no folder starts with',
+    ).toEqual([
+        ['Create “zoo”', '↵ Create'],
+        ['Choose a folder…', ''],
+    ]);
+    expect(fresh[0]?.target).toEqual({ kind: 'create', path: '~/code/zoo' });
+    expect(
+        Palette.addItems(found, '~/code/', []).map((item) => item.label),
+        'not before a name is typed',
+    ).toEqual(['Choose a folder…']);
 });
 
 test('moving through the list wraps around at either end', () => {

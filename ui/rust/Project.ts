@@ -5,4 +5,8 @@ export type Project = { id: string, name: string, path: string, base_branch: str
 /**
  * How its worktrees are set up and its app is run.
  */
-settings: ProjectSettings, };
+settings: ProjectSettings, 
+/**
+ * The scratch project behind chats started with No project, in Vixen's data folder.
+ */
+scratch?: boolean, };

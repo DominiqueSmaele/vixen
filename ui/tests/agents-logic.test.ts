@@ -615,6 +615,28 @@ test('the project menu lists projects with the latest tasks first, then the rest
     expect(logic.projectMenu(projects, agents, '').map((found) => found.name)).toEqual(['shop', 'blog', 'apple', 'zebra']);
 });
 
+test('the project menu lists No project first, found by its name and not its folder', () => {
+    const scratch = project({ id: 'scratch', name: 'No project', path: '/Users/me/Library/vixen/scratch', scratch: true });
+    const projects = [project({ id: 'shop', name: 'shop', path: '/Users/me/shop' }), scratch];
+    const agents = [agent({ project_id: 'shop', updated_at: '2026-12-16T10:00:00Z' })];
+    expect(logic.projectMenu(projects, agents, '').map((found) => found.id)).toEqual(['scratch', 'shop']);
+    expect(logic.projectMenu(projects, agents, 'no proj').map((found) => found.id)).toEqual(['scratch']);
+    expect(logic.projectMenu(projects, agents, 'library').map((found) => found.id)).toEqual([]);
+});
+
+test('a new task is for the project chosen, else the first of the user’s, else No project', () => {
+    const scratch = project({ id: 'scratch', name: 'No project', scratch: true });
+    const shop = project({ id: 'shop', name: 'shop' });
+    expect(logic.newTaskProject([shop, scratch], 'scratch')?.id).toBe('scratch');
+    expect(logic.newTaskProject([shop, scratch], null)?.id).toBe('shop');
+    expect(logic.newTaskProject([shop, scratch], 'removed')?.id, 'a chosen project that is gone').toBe('shop');
+    expect(logic.newTaskProject([scratch], null)?.id, 'only No project: just ask').toBe('scratch');
+    expect(logic.newTaskProject([], null)).toBeNull();
+    expect(logic.ownProjects([shop, scratch])).toEqual([shop]);
+    expect(logic.isScratch(scratch)).toBe(true);
+    expect(logic.isScratch(shop)).toBe(false);
+});
+
 test('the project menu finds projects by every word typed, in their name or folder', () => {
     const projects = [project({ id: 'a', name: 'shop', path: '/Users/me/work/shop' }), project({ id: 'b', name: 'blog', path: '/Users/me/home/blog' })];
     expect(logic.projectMenu(projects, [], 'SHO').map((found) => found.id)).toEqual(['a']);

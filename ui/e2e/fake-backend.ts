@@ -50,6 +50,10 @@ export type Scenario = {
     phoneRefuses?: string | null;
     /** Projects besides the shop, which the scenario's tasks are in. */
     projects?: Project[];
+    /** No project is listed after the others, as Vixen lists it. */
+    scratch?: boolean;
+    /** What the dialog that names a new project answers; null is Cancel. */
+    newProjectPath?: string | null;
     /** The providers set up in Settings, and what Vixen knows of their kinds. */
     providers?: Provider[];
     kinds?: Kind[];
@@ -399,7 +403,11 @@ const state = {
             ? { session: { utilization: 0.12, resets_at: now + 2580, status: 'allowed' }, weekly: { utilization: 0.4, resets_at: now + 4 * 86400, status: 'allowed' } }
             : scenario.usage,
     preferences: { ...preferences, ...scenario.preferences },
-    projects: scenario.noProjects ? [] : [shop, ...(scenario.projects ?? [])],
+    projects: [
+        ...(scenario.noProjects ? [] : [shop]),
+        ...(scenario.projects ?? []),
+        ...(scenario.scratch ? [project({ id: 'scratch', name: 'No project', path: '/Users/me/Library/Application Support/be.vulpo.vixen/scratch', scratch: true })] : []),
+    ],
     providers: scenario.providers ?? [],
     /** What each agent's pretend shell has been typed since its last Enter. */
     lines: {} as Record<string, string>,
@@ -834,6 +842,17 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             const added = project({ id: `p-${state.projects.length}`, name: path.split('/').at(-1) ?? path, path });
             state.projects = [...state.projects, added];
             return added;
+        }
+        case 'is_git_repository':
+            // A pretend disk: folders called plain aren't repositories yet.
+            return !String(args.path).includes('/plain');
+        case 'choose_new_project_folder':
+            return scenario.newProjectPath ?? null;
+        case 'create_project': {
+            const path = String(args.path).replace(/^~(?=\/|$)/, '/Users/me');
+            const created = project({ id: `p-${state.projects.length}`, name: path.split('/').at(-1) ?? path, path });
+            state.projects = [...state.projects, created];
+            return created;
         }
         case 'add_provider_from_shell': {
             const kind = String(args.kind);

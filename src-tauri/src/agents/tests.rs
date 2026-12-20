@@ -325,6 +325,82 @@ async fn adds_projects_once_and_rejects_folders_without_git() {
 }
 
 #[tokio::test]
+async fn a_new_project_gets_its_folder_a_repository_and_a_first_commit() {
+    let fixture = Fixture::new("new-project");
+    let path = fixture.test.root.join("code").join("brand-new");
+
+    let project = fixture.manager.create_project(&path).unwrap();
+
+    assert_eq!(project.name, "brand-new");
+    assert_eq!(project.base_branch, "main");
+    assert!(!project.scratch);
+    assert_eq!(git::run(&path, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "1", "agents need a commit to branch from");
+    assert!(fixture.manager.projects().iter().any(|known| known.id == project.id));
+    let created = fixture.manager.create(&project.id, "Make a readme").unwrap();
+    fixture.wait_for(&created.agent.id, AgentStatus::Idle).await;
+
+    assert!(fixture.manager.create_project(Path::new("relative/folder")).unwrap_err().contains("whole path"));
+}
+
+#[tokio::test]
+async fn a_folder_without_git_becomes_a_project_with_its_files_in_the_first_commit() {
+    let fixture = Fixture::new("make-repository");
+    let folder = fixture.test.root.join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("ideas.md"), "Ship it.\n").unwrap();
+
+    let project = fixture.manager.create_project(&folder).unwrap();
+
+    assert_eq!(git::run(&folder, &["ls-files"]).unwrap().trim(), "ideas.md");
+    assert!(!git::has_uncommitted_changes(&folder));
+    let again = fixture.manager.create_project(&folder).unwrap();
+    assert_eq!(again.id, project.id, "an existing repository is only added");
+    assert_eq!(git::run(&folder, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "1", "and gets no second first commit");
+}
+
+#[tokio::test]
+async fn a_chat_without_a_project_runs_in_vixens_own_scratch_repository() {
+    let fixture = Fixture::new("scratch");
+    let listed = fixture.manager.projects_with_scratch();
+    let scratch = listed.iter().find(|project| project.scratch).expect("No project is offered before its first chat");
+    assert_eq!(scratch.id, SCRATCH_ID);
+    assert!(!scratch.path.exists(), "its repository waits for a chat that needs it");
+    assert_eq!(fixture.manager.projects().len(), 1, "nor is it saved yet");
+
+    let created = fixture.manager.create(SCRATCH_ID, "What's a good name for a cat?").unwrap();
+    let view = fixture.wait_for(&created.agent.id, AgentStatus::Idle).await;
+
+    assert_eq!(view.agent.project_id, SCRATCH_ID);
+    assert!(git::is_repository(&fixture.test.root.join("data").join("scratch")));
+    let log = fixture.log();
+    assert!(log.contains("isn't about any project"), "{log}");
+    assert!(!log.contains(&fixture.test.repo.display().to_string()), "it hears nothing of the user's projects: {log}");
+    assert_eq!(fixture.manager.projects_with_scratch().iter().filter(|project| project.scratch).count(), 1);
+    assert!(fixture.manager.remove_project(SCRATCH_ID).is_err());
+
+    let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
+    assert!(reopened.projects().iter().any(|project| project.scratch), "it's saved with the others");
+    let second = reopened.create(SCRATCH_ID, "And for a dog?").unwrap();
+    assert!(second.agent.branch.starts_with("vixen/"), "the repository is used again: {}", second.agent.branch);
+    reopened.stop_all();
+}
+
+#[tokio::test]
+async fn projects_saved_before_scratch_existed_still_load() {
+    let fixture = Fixture::new("old-projects");
+    let data = fixture.test.root.join("data");
+    let old = format!(r#"[{{"id":"p1","name":"shop","path":"{}","base_branch":"main"}}]"#, fixture.test.repo.display());
+    std::fs::write(data.join("projects.json"), old).unwrap();
+
+    let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
+
+    let projects = reopened.projects();
+    assert_eq!(projects.len(), 1);
+    assert!(!projects[0].scratch);
+    reopened.stop_all();
+}
+
+#[tokio::test]
 async fn creates_an_agent_in_its_own_prepared_worktree_and_runs_the_prompt() {
     let fixture = Fixture::new("create");
     let created = fixture.manager.create(&fixture.project.id, "Fix the mail filter").unwrap();
