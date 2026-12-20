@@ -452,20 +452,30 @@ async function saveSearchKey(service: string, key: string): Promise<void> {
     if (key) toast('Key saved in the Keychain');
 }
 
-function soundMenuHtml(view: SettingsView): string {
-    const groups = ['macOS', 'Fun'].map((group) => ({
+/** The two sounds: for a task that finished, and for one that needs you. */
+type SoundPreference = 'sound' | 'needs_you_sound';
+
+/** A sound's play button and menu. Its menu, toggle and choices are named after the preference. */
+function soundControlHtml(view: SettingsView, key: SoundPreference): string {
+    const name = key.replaceAll('_', '-');
+    const value = view.preferences[key];
+    const groups = ['macOS', 'Vixen'].map((group) => ({
         label: group,
         options: view.sounds.filter((sound) => sound.group === group).map((sound) => ({ value: sound.value, label: sound.label })),
     }));
-    const current = view.sounds.find((sound) => sound.value === view.preferences.sound);
-    return choiceMenuHtml({
-        toggle: 'dropdown-sound',
-        option: 'sound-choice',
-        value: view.preferences.sound,
-        label: current?.label ?? Settings.soundLabel(view.preferences.sound),
+    const current = view.sounds.find((sound) => sound.value === value);
+    const menu = choiceMenuHtml({
+        toggle: `dropdown-${name}`,
+        option: `${name}-choice`,
+        value,
+        label: current?.label ?? Settings.soundLabel(value),
         groups,
-        open: settingsState.openMenu === 'sound',
+        open: settingsState.openMenu === name,
     });
+    return `<div class="control-group">
+                <button class="icon-button" data-preview-sound="${key}" title="Play" ${value ? '' : 'disabled'}>${settingsIcons.play}</button>
+                ${menu}
+            </div>`;
 }
 
 function notificationsSectionHtml(view: SettingsView): string {
@@ -473,14 +483,8 @@ function notificationsSectionHtml(view: SettingsView): string {
     return sectionHtml(
         'Notifications',
         rowHtml('Banners', 'Notify when an agent needs you or finishes.', toggleHtml('banners', preferences.banners)) +
-            rowHtml(
-                'Sound',
-                '',
-                `<div class="control-group">
-                     <button class="icon-button" data-action="preview-sound" title="Play" ${preferences.sound ? '' : 'disabled'}>${settingsIcons.play}</button>
-                     ${soundMenuHtml(view)}
-                 </div>`,
-            ) +
+            rowHtml('Sound when done', 'A task finished, or a mail was caught.', soundControlHtml(view, 'sound')) +
+            rowHtml('Sound when it needs you', 'A task asks for permission, has a plan, or failed.', soundControlHtml(view, 'needs_you_sound')) +
             rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)) +
             phoneRowsHtml(view),
     );
@@ -1305,7 +1309,7 @@ function bindSettingsEvents() {
         if (data.section) return showSection(data.section);
         if (data.sectionLink) return showSection(data.sectionLink);
 
-        const menus: Record<string, string> = { dropdownModel: 'model', dropdownAddProvider: 'add-provider', dropdownSound: 'sound' };
+        const menus: Record<string, string> = { dropdownModel: 'model', dropdownAddProvider: 'add-provider', dropdownSound: 'sound', dropdownNeedsYouSound: 'needs-you-sound' };
         const menu = data.dropdown ?? Object.entries(menus).find(([attribute]) => data[attribute])?.[1];
         if (menu) {
             settingsState.openMenu = settingsState.openMenu === menu ? null : menu;
@@ -1319,11 +1323,17 @@ function bindSettingsEvents() {
             void savePreferences({ ...loaded().preferences, provider: choice.provider, model: choice.model });
             return;
         }
-        if (data.soundChoice !== undefined) {
+        const sounds: [SoundPreference, string | undefined][] = [
+            ['sound', data.soundChoice],
+            ['needs_you_sound', data.needsYouSoundChoice],
+        ];
+        const picked = sounds.find(([, choice]) => choice !== undefined);
+        if (picked) {
+            const [key, choice = ''] = picked;
             settingsState.openMenu = null;
-            void savePreference('sound', data.soundChoice);
+            void savePreference(key, choice);
             // Hear what you picked.
-            if (data.soundChoice) call('play_sound', { name: data.soundChoice }).catch(() => {});
+            if (choice) call('play_sound', { name: choice }).catch(() => {});
             return;
         }
         if (data.addProvider) return addProvider(data.addProvider).catch(() => {});
@@ -1422,7 +1432,7 @@ function bindSettingsEvents() {
         if (button.hasAttribute('data-clean-up')) void cleanUpArchived();
         if (data.deleteLeftover) void deleteLeftover(data.deleteLeftover);
         if (data.relaySecurity) pickRelaySecurity(data.relaySecurity);
-        if (data.action === 'preview-sound') void call('play_sound', { name: loaded().preferences.sound });
+        if (data.previewSound === 'sound' || data.previewSound === 'needs_you_sound') void call('play_sound', { name: loaded().preferences[data.previewSound] });
     });
 
     root.addEventListener('submit', (event) => {

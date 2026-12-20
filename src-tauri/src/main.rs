@@ -75,9 +75,9 @@ fn window_is_in_front(app: &AppHandle) -> bool {
     app.get_webview_window("main").map(|window| window.is_focused().unwrap_or(false) && window.is_visible().unwrap_or(false)).unwrap_or(false)
 }
 
-fn notify(app: &AppHandle, title: &str, body: &str, about: phone::About) {
+fn notify(app: &AppHandle, alert: config::Alert, title: &str, body: &str, about: phone::About) {
     let preferences = preferences(app);
-    settings::run_notification(settings::notification(window_is_in_front(app), &preferences, title, body, &fun_sounds(app)));
+    settings::run_notification(settings::notification(window_is_in_front(app), &preferences, alert, title, body, &vixen_sounds(app)));
     notify_phone(app, &preferences, title, body, about);
 }
 
@@ -165,7 +165,7 @@ async fn test_phone(app: AppHandle) -> Result<PhoneView, String> {
 }
 
 /// Where Vixen's own sounds are: in the app bundle's resources.
-fn fun_sounds(app: &AppHandle) -> PathBuf {
+fn vixen_sounds(app: &AppHandle) -> PathBuf {
     app.path().resource_dir().map(|dir| dir.join("sounds")).unwrap_or_default()
 }
 
@@ -553,8 +553,8 @@ impl agents::Host for TauriHost {
         let _ = self.app.emit(event, payload);
     }
 
-    fn notify(&self, title: &str, body: &str) {
-        notify(&self.app, title, body, phone::About::Task);
+    fn notify(&self, alert: config::Alert, title: &str, body: &str) {
+        notify(&self.app, alert, title, body, phone::About::Task);
     }
 
     fn attention_changed(&self) {
@@ -1035,11 +1035,11 @@ struct SoundOption {
     group: &'static str,
 }
 
-/// macOS's own sounds first, then Vixen's fun ones.
+/// macOS's own sounds first, then Vixen's.
 fn sound_options() -> Vec<SoundOption> {
-    let system = config::SOUNDS.iter().map(|name| SoundOption { value: name, label: if name.is_empty() { "None" } else { name }, group: "macOS" });
-    let fun = config::FUN_SOUNDS.iter().map(|(value, label)| SoundOption { value, label, group: "Fun" });
-    system.chain(fun).collect()
+    let system = config::SOUNDS.iter().map(|(value, label)| SoundOption { value, label, group: "macOS" });
+    let vixens = config::VIXEN_SOUNDS.iter().map(|(value, label)| SoundOption { value, label, group: "Vixen" });
+    system.chain(vixens).collect()
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -1370,10 +1370,10 @@ fn set_open_at_login(app: AppHandle, enabled: bool) -> Result<(), String> {
 
 #[tauri::command]
 fn play_sound(app: AppHandle, name: String) -> Result<(), String> {
-    if name.is_empty() || !(config::SOUNDS.contains(&name.as_str()) || config::is_fun_sound(&name)) {
+    if name.is_empty() || !config::is_sound(&name) {
         return Err(format!("Unknown sound: {name}"));
     }
-    settings::run_notification(settings::Notification { banner: None, sound: settings::sound_steps(&name, &fun_sounds(&app)) });
+    settings::run_notification(settings::Notification { banner: None, sound: settings::sound_files(&name, &vixen_sounds(&app)) });
     Ok(())
 }
 
@@ -1538,7 +1538,7 @@ async fn start_mail_server(app: &AppHandle, port: u16) {
                 if preferences(&handle).mail_notifications && !window_is_in_front(&handle) {
                     let from = if summary.from.is_empty() { "Unknown sender".to_string() } else { format!("From {}", summary.from) };
                     let subject = if summary.subject.is_empty() { "(no subject)" } else { summary.subject.as_str() };
-                    notify(&handle, subject, &from, phone::About::Mail);
+                    notify(&handle, config::Alert::Finished, subject, &from, phone::About::Mail);
                 }
                 let _ = handle.emit("mail-received", summary);
                 update_badge(&handle);
