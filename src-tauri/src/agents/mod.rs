@@ -1290,11 +1290,16 @@ impl AgentManager {
 
     /// Send a follow-up. A stopped agent (after a restart, or a crash) is resumed first.
     pub fn send(self: &Arc<Self>, id: &str, text: &str) -> Result<(), String> {
-        self.send_with(id, text, &[])
+        self.send_message(id, text, &[], false)
     }
 
-    /// Send a follow-up with images.
-    pub fn send_with(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload]) -> Result<(), String> {
+    /// Send what the user wrote, with any images. Only this gives the check its tries again:
+    /// a lead, reviewer or pull request telling the agent to fix it doesn't.
+    pub fn send_from_user(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload]) -> Result<(), String> {
+        self.send_message(id, text, uploads, true)
+    }
+
+    fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], by_user: bool) -> Result<(), String> {
         let text = match text.trim() {
             "" if uploads.is_empty() => return Ok(()),
             "" => "Look at the attached image.",
@@ -1340,8 +1345,7 @@ impl AgentManager {
             saved.agent.error = None;
             saved.agent.unseen = false;
             saved.agent.interrupted = false;
-            // The check gets its tries again with any message besides its own.
-            if !text.starts_with(check::PREFIX) {
+            if by_user {
                 saved.agent.check.failures = 0;
             }
             (saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone())

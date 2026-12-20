@@ -1861,8 +1861,14 @@ async fn a_failed_check_goes_back_to_the_agent_until_it_has_failed_as_often_as_t
     assert!(entry_texts(&transcript).contains("The check failed 2 times in a row."), "{transcript:?}");
     assert_eq!(view.agent.check.failures, 2);
 
-    // The user's own message gives the check its tries again.
+    // A lead or reviewer telling it to fix it doesn't give the check more tries.
     fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).unwrap().check.failures == 3).await;
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(transcript.iter().filter(|entry| matches!(entry, Entry::User { text, .. } if text.starts_with(check::PREFIX))).count(), 1, "nor is it sent the failure again");
+
+    // The user's own message does.
+    fixture.manager.send_from_user(&id, "please-write", &[]).unwrap();
     fixture.wait_until(|| fixture.manager.agent(&id).unwrap().check.failures == 1).await;
 }
 
@@ -5310,7 +5316,7 @@ async fn an_image_goes_to_claude_code_with_the_message_and_stays_in_the_conversa
     let fixture = Fixture::new("images-claude");
     let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
-    fixture.manager.send_with(&id, "What's wrong here?", &[png()]).unwrap();
+    fixture.manager.send_from_user(&id, "What's wrong here?", &[png()]).unwrap();
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
     let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
@@ -5350,10 +5356,10 @@ async fn only_a_few_small_images_of_known_types_can_be_attached() {
     let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
     let tiff = Upload { media_type: "image/tiff".into(), data: "AAAA".into() };
-    assert!(fixture.manager.send_with(&id, "Look", &[tiff]).unwrap_err().contains("PNG, JPEG, GIF and WebP"));
-    assert!(fixture.manager.send_with(&id, "Look", &vec![png(); 7]).unwrap_err().contains("up to 6 images"));
+    assert!(fixture.manager.send_from_user(&id, "Look", &[tiff]).unwrap_err().contains("PNG, JPEG, GIF and WebP"));
+    assert!(fixture.manager.send_from_user(&id, "Look", &vec![png(); 7]).unwrap_err().contains("up to 6 images"));
     let broken = Upload { media_type: "image/png".into(), data: "not base64!".into() };
-    assert!(fixture.manager.send_with(&id, "Look", &[broken]).unwrap_err().contains("couldn't read"));
+    assert!(fixture.manager.send_from_user(&id, "Look", &[broken]).unwrap_err().contains("couldn't read"));
 }
 
 /// A `gh` that answers `pr view` and `api` with what's in pr.json and inline.json, and logs each call.

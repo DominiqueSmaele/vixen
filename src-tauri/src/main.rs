@@ -745,7 +745,7 @@ fn project_branches(manager: State<Arc<AgentManager>>, project_id: String) -> Re
 
 #[tauri::command]
 fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String, images: Option<Vec<agents::Upload>>) -> Result<(), String> {
-    manager.send_with(&id, &text, &images.unwrap_or_default())
+    manager.send_from_user(&id, &text, &images.unwrap_or_default())
 }
 
 #[tauri::command]
