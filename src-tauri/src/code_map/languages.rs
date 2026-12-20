@@ -460,9 +460,14 @@ fn last_row(node: Node) -> usize {
     if end.column == 0 && end.row > node.start_position().row { end.row - 1 } else { end.row }
 }
 
+/// The first line of the docstring that opens `body`, a Python class's or function's.
 fn docstring(body: Node, source: &str) -> Option<String> {
-    let first = body.named_child(0)?;
-    let string = if first.kind() == "expression_statement" { first.named_child(0)? } else { first };
+    string_summary(body.named_child(0)?, source)
+}
+
+/// The first line of `statement`, if it is a string on its own: a docstring where it opens a body.
+fn string_summary(statement: Node, source: &str) -> Option<String> {
+    let string = if statement.kind() == "expression_statement" { statement.named_child(0)? } else { statement };
     (string.kind() == "string").then(|| summary(string.utf8_text(source.as_bytes()).ok()?)).flatten()
 }
 
@@ -486,7 +491,8 @@ fn about(lang: Lang, root: Node, source: &str) -> Option<String> {
                     break;
                 }
             }
-            "expression_statement" if lang == Lang::Python && comments.is_empty() => return docstring(root, source),
+            // Past any licence comment above it, so not necessarily the file's first statement.
+            "expression_statement" if lang == Lang::Python && comments.is_empty() => return string_summary(child, source),
             _ => break,
         }
     }

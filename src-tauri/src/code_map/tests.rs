@@ -163,6 +163,12 @@ fn a_summary_runs_over_wrapped_lines_up_to_its_first_full_stop() {
 }
 
 #[test]
+fn a_python_docstring_after_a_licence_comment_is_what_the_file_is_for() {
+    let python = languages::read(Lang::Python, "# Copyright 2026 Vulpo. Licensed under the MIT license.\n\n\"\"\"Import the shop's orders.\"\"\"\nimport os\n");
+    assert_eq!(python.about.as_deref(), Some("Import the shop's orders."));
+}
+
+#[test]
 fn knows_each_language_by_its_files_and_leaves_templates_out() {
     assert_eq!(Lang::of("src/main.rs"), Some(Lang::Rust));
     assert_eq!(Lang::of("ui/app.tsx"), Some(Lang::Tsx));
