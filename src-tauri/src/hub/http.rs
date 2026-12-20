@@ -163,11 +163,15 @@ async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R, max_body: usiz
             let size = read_line_within(reader, MAX_HEAD).await.map_err(head_too_big)?.ok_or_else(|| invalid("The request broke off."))?;
             let size = String::from_utf8_lossy(&size);
             let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or_default(), 16).map_err(|_| invalid("Bad chunk size."))?;
-            if request.body.len() + size > max_body {
+            // A size near usize::MAX must not wrap around and pass.
+            if request.body.len().checked_add(size).is_none_or(|total| total > max_body) {
                 return Err(too_big());
             }
             let mut chunk = vec![0; size + 2];
             reader.read_exact(&mut chunk).await?;
+            if size > 0 && !chunk.ends_with(b"\r\n") {
+                return Err(invalid("A chunk is longer than its size says."));
+            }
             if size == 0 {
                 // Trailers, if any, end with an empty line.
                 if chunk != b"\r\n" {
@@ -311,6 +315,18 @@ mod tests {
         let answer = answer_to(&request).await;
 
         assert!(answer.starts_with("HTTP/1.1 400") && answer.contains("The request head is too big."), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_size_that_would_wrap_around_is_too_big_not_a_crash() {
+        let answer = answer_to(b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\nb\r\n0\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_longer_than_its_size_is_refused() {
+        let answer = answer_to(b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabcde\r\n0\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 400") && answer.contains("longer than its size"), "{answer}");
     }
 
     #[tokio::test]
