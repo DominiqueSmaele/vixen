@@ -2016,12 +2016,44 @@ impl AgentManager {
             endpoint.cloned().zip(model)
         };
         if let Some((endpoint, model)) = picked {
-            engine::ask_once(endpoint, model, system, question).await.ok()
+            engine::ask_once(endpoint, model, system, question, engine::SHORT_ANSWER).await.ok()
         } else {
             let launch = self.launch.clone();
             let launch = tokio::task::spawn_blocking(move || launch.wait().clone()).await.ok()?;
-            ask_claude_once(&launch, &self.data_dir, system, question).await
+            ask_claude_once(&launch, &self.data_dir, Some(SMALL_CLAUDE_MODEL), system, question).await
         }
+    }
+
+    /// Ask the agent's own model one question about its work, outside its conversation, so
+    /// the agent and its transcript are left alone: its provider's model in the engine, or a
+    /// one-off Claude Code on its model. None when the model couldn't answer in `room`, and
+    /// for agents in Codex or Gemini, whose CLIs only take questions inside a session.
+    async fn ask_own_model(&self, id: &str, system: &str, question: &str, room: engine::Room) -> Option<String> {
+        let choice = self.with_agent(id, |saved| saved.agent.choice.clone()).ok()?;
+        let (endpoint, model, runtime) = {
+            let options = self.options.lock().unwrap();
+            let (endpoint, model, _) = options.resolve(choice.as_ref());
+            (endpoint.cloned(), model, options.runtime(choice.as_ref()))
+        };
+        match (runtime, endpoint, model) {
+            (Runtime::Engine, Some(endpoint), Some(model)) => engine::ask_once(endpoint, model, system, question, room).await.ok(),
+            // Without a model of its own, the agent runs on Claude Code's default, and so does the question.
+            (Runtime::ClaudeCode, _, model) => {
+                let launch = self.launch.clone();
+                let launch = tokio::task::spawn_blocking(move || launch.wait().clone()).await.ok()?;
+                tokio::time::timeout(room.timeout, ask_claude_once(&launch, &self.data_dir, model.as_deref(), system, question)).await.ok().flatten()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the agent's small model is its own model, as it is on a provider's API: then
+    /// asking the small model after its own one failed would only ask the same model again.
+    fn small_model_is_own(&self, id: &str) -> bool {
+        let Ok(choice) = self.with_agent(id, |saved| saved.agent.choice.clone()) else { return false };
+        let options = self.options.lock().unwrap();
+        let (endpoint, model, _) = options.resolve(choice.as_ref());
+        endpoint.is_some() && model.is_some()
     }
 
     /// Before the worktree exists: take the model's title, and a branch and folder named after it.
@@ -3327,13 +3359,7 @@ fn environment_prompt(env: &AgentEnv) -> String {
 /// the rest its description.
 fn create_pull_request(launch: &Launch, agent: &Agent, message: &str) -> Result<String, String> {
     let gh = pull_request::gh(launch)?;
-    let (title, body) = message.split_once('\n').map(|(title, body)| (title.trim(), body.trim())).unwrap_or((message, ""));
-    // A task from an issue closes it.
-    let body = match &agent.closes {
-        Some(closes) if body.is_empty() => closes.clone(),
-        Some(closes) => format!("{body}\n\n{closes}"),
-        None => body.to_string(),
-    };
+    let (title, body) = pull_request_title_and_body(message, agent.closes.as_deref());
     let output = std::process::Command::new(gh)
         .args(["pr", "create", "--base", &agent.base_branch, "--head", &agent.branch, "--title", title, "--body", &body])
         .current_dir(&agent.worktree)
@@ -3359,13 +3385,43 @@ fn create_pull_request(launch: &Launch, agent: &Agent, message: &str) -> Result<
     Err(stderr.trim().lines().last().unwrap_or("gh failed.").to_string())
 }
 
-/// Where new agents start unless another branch is picked: main, or master in older
-/// repositories, else the branch that's checked out.
+/// A pull request's title, the message's first line, and its description, the rest. A task
+/// from an issue closes it: `closes` goes at the end on a line of its own, unless the
+/// description has it already.
+fn pull_request_title_and_body<'a>(message: &'a str, closes: Option<&str>) -> (&'a str, String) {
+    let (title, body) = message.split_once('\n').map(|(title, body)| (title.trim(), body.trim())).unwrap_or((message.trim(), ""));
+    let body = match closes {
+        Some(closes) if body.is_empty() => closes.to_string(),
+        Some(closes) if body.lines().any(|line| line.trim() == closes) => body.to_string(),
+        Some(closes) => format!("{body}\n\n{closes}"),
+        None => body.to_string(),
+    };
+    (title, body)
+}
+
+#[cfg(test)]
+#[test]
+fn a_pull_request_description_ends_with_the_line_that_closes_its_issue_once() {
+    let structured = "Fix Safari login\n\n## Summary\n\nIt sent the wrong cookie.\n\n## How to test\n\n- Sign in on Safari.";
+    let closes = Some("Closes https://github.com/acme/app/issues/12");
+    let (title, body) = pull_request_title_and_body(structured, closes);
+    assert_eq!(title, "Fix Safari login");
+    assert_eq!(body, "## Summary\n\nIt sent the wrong cookie.\n\n## How to test\n\n- Sign in on Safari.\n\nCloses https://github.com/acme/app/issues/12");
+    assert_eq!(
+        pull_request_title_and_body(&format!("Fix it\n\n{}\n\nCloses https://github.com/acme/app/issues/12", "Done."), closes).1,
+        "Done.\n\nCloses https://github.com/acme/app/issues/12"
+    );
+    assert_eq!(pull_request_title_and_body("Fix it", closes), ("Fix it", "Closes https://github.com/acme/app/issues/12".to_string()));
+    assert_eq!(pull_request_title_and_body("Fix it\n\nDone.", None), ("Fix it", "Done.".to_string()));
+}
+
 /// The remotes' branches a new agent can start from: agents' own branches are left out.
 fn remote_bases(repo: &Path) -> Vec<String> {
     git::remote_branches(repo).unwrap_or_default().into_iter().filter(|branch| git::local_name(branch).is_some_and(|name| !name.starts_with(BRANCH_PREFIX))).collect()
 }
 
+/// Where new agents start unless another branch is picked: main, or master in older
+/// repositories, else the branch that's checked out.
 fn default_base(branches: &[String], current: Option<&str>, project: &Project) -> String {
     ["main", "master"]
         .into_iter()
@@ -3397,12 +3453,20 @@ fn naming_question(prompt: &str) -> String {
     )
 }
 
-/// Ask Claude Code's Haiku one question. Its own system prompt, tools, settings and MCP
-/// servers are left out: they'd make a one-line answer slow and cost a hundred times more.
-async fn ask_claude_once(launch: &Launch, cwd: &Path, system: &str, question: &str) -> Option<String> {
+/// The model Claude Code answers small one-off questions with, such as naming a task.
+const SMALL_CLAUDE_MODEL: &str = "haiku";
+
+/// Ask Claude Code one question, on `model` or else its default. Its own system prompt,
+/// tools, settings and MCP servers are left out: they'd make a one-line answer slow and cost
+/// a hundred times more.
+async fn ask_claude_once(launch: &Launch, cwd: &Path, model: Option<&str>, system: &str, question: &str) -> Option<String> {
     use tokio::io::AsyncBufReadExt;
-    let mut child = tokio::process::Command::new(&launch.claude)
-        .args(["-p", "--model", "haiku", "--output-format", "json", "--no-session-persistence"])
+    let mut command = tokio::process::Command::new(&launch.claude);
+    command.args(["-p", "--output-format", "json", "--no-session-persistence"]);
+    if let Some(model) = model {
+        command.args(["--model", model]);
+    }
+    let mut child = command
         .args(["--tools", "", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#])
         .args(["--system-prompt", system, question])
         .current_dir(cwd)
@@ -3411,6 +3475,7 @@ async fn ask_claude_once(launch: &Launch, cwd: &Path, system: &str, question: &s
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .ok()?;

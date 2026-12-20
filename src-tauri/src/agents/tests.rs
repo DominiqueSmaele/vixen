@@ -22,6 +22,15 @@ case "$*" in *"--output-format json"*)
       # Held while the test says so, as a slow model.
       while [ -f "$FAKE_CLAUDE_LOG.hold-commit" ]; do sleep 0.05; done
       printf '%s\n' '{"type":"result","is_error":false,"result":"```\nAdd made.txt.\n\nThe task needed the file to exist.\n```"}' ;;
+    *"titles and descriptions of GitHub pull requests"*)
+      # Describing a pull request: a title with a label, then markdown sections. The model
+      # called broken fails, as the agent's own model may; every model does while the test says so.
+      echo "$@" >> "$FAKE_CLAUDE_LOG.pull-request"
+      if [ -f "$FAKE_CLAUDE_LOG.models-fail" ] || echo "$*" | grep -q -e "--model broken"; then
+        echo '{"type":"result","is_error":true,"result":"Model not found"}'
+      else
+        printf '%s\n' '{"type":"result","is_error":false,"result":"Title: **Add made.txt.**\n\n## Summary\n\nThe task needed the file to exist.\n\n## Changes\n\n### Files\n\n- `made.txt`: a new file, which the task asked for.\n  - It holds one line.\n\n## How to test\n\n```sh\ncat made.txt\n```"}'
+      fi ;;
     *name-this*) echo '{"type":"result","is_error":false,"result":"\"Mail filter: ignore case.\""}' ;;
     *name-late*) sleep 4; echo '{"type":"result","is_error":false,"result":"Late but fitting name"}' ;;
     *"research subagent"*)
@@ -1890,20 +1899,108 @@ async fn push_commits_with_a_written_message_and_pushes_the_branch_without_a_pul
 }
 
 #[tokio::test]
-async fn a_pull_request_takes_its_title_and_description_from_a_written_message() {
-    let fixture = Fixture::new("pull-request-written");
+async fn a_single_commit_still_gets_a_short_message_from_the_small_model() {
+    let fixture = Fixture::new("commit-short");
+    fixture.manager.set_options(AgentOptions { model: Some("opus".into()), ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(fixture.manager.write_commit_message(&id, false).await.unwrap(), "Add made.txt\n\nThe task needed the file to exist.");
+    fixture.manager.commit(&id, "").await.unwrap();
+    assert_eq!(git::run(&view.agent.worktree, &["log", "-1", "--format=%B"]).unwrap().trim(), "Add made.txt\n\nThe task needed the file to exist.");
+    let asked = std::fs::read_to_string(fixture.test.root.join("claude.log.commit")).unwrap();
+    assert!(asked.contains("--model haiku") && !asked.contains("--model opus"), "the small model, not the agent's: {asked}");
+    assert!(asked.contains("a short body"), "{asked}");
+    assert!(!fixture.test.root.join("claude.log.pull-request").exists(), "no pull request's description");
+    fixture.manager.stop_all();
+}
+
+/// The description the fake Claude Code writes for a pull request, as it should reach GitHub.
+const STRUCTURED_DESCRIPTION: &str = "## Summary\n\nThe task needed the file to exist.\n\n## Changes\n\n### Files\n\n- `made.txt`: a new file, which the task asked for.\n  - It holds one line.\n\n## How to test\n\n```sh\ncat made.txt\n```";
+
+/// A fixture whose project has a remote to push to and a fake `gh`; returns where `gh` notes what it's asked.
+fn with_remote_and_gh(fixture: &Fixture) -> PathBuf {
     let remote = fixture.test.root.join("remote.git");
     git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
     git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
-    let gh_log = fake_gh(&fixture);
+    fake_gh(fixture)
+}
+
+#[tokio::test]
+async fn a_pull_request_gets_a_structured_description_from_the_agents_own_model() {
+    let fixture = Fixture::new("pull-request-written");
+    fixture.manager.set_options(AgentOptions { model: Some("opus".into()), ..AgentOptions::default() });
+    let gh_log = with_remote_and_gh(&fixture);
     let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
     let branch = fixture.wait_for(&id, AgentStatus::Idle).await.agent.branch;
+    let entries = fixture.manager.transcript(&id).unwrap().len();
+    let sessions = fixture.log().lines().filter(|line| line.starts_with("-p")).count();
 
     let written = fixture.manager.write_commit_message(&id, true).await.unwrap();
-    assert_eq!(written, "Add made.txt\n\nThe task needed the file to exist.", "the message to show before it's used");
+    assert_eq!(written, format!("Add made.txt\n\n{STRUCTURED_DESCRIPTION}"), "the message to show before it's used");
+    let asked = std::fs::read_to_string(fixture.test.root.join("claude.log.pull-request")).unwrap();
+    assert!(asked.contains("--model opus") && !asked.contains("--model haiku"), "the agent's own model: {asked}");
+    assert!(asked.contains("please-write a file") && asked.contains("Wrote made.txt") && asked.contains("+made"), "the task, the replies and the patch: {asked}");
+    assert!(!fixture.test.root.join("claude.log.commit").exists(), "not a commit message's question");
+    assert_eq!(fixture.manager.transcript(&id).unwrap().len(), entries, "asked outside the agent's conversation");
+    assert_eq!(fixture.log().lines().filter(|line| line.starts_with("-p")).count(), sessions, "and without starting its session");
+
     fixture.manager.open_pull_request(&id, "").await.unwrap();
-    let asked = std::fs::read_to_string(&gh_log).unwrap();
-    assert_eq!(asked.trim(), format!("pr|create|--base|main|--head|{branch}|--title|Add made.txt|--body|The task needed the file to exist.|"));
+    let sent = std::fs::read_to_string(&gh_log).unwrap();
+    assert_eq!(sent.trim(), format!("pr|create|--base|main|--head|{branch}|--title|Add made.txt|--body|{STRUCTURED_DESCRIPTION}|"));
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_pull_request_falls_back_to_the_small_model_and_then_to_the_tasks_title() {
+    let fixture = Fixture::new("pull-request-fallback");
+    fixture.manager.set_options(AgentOptions { model: Some("broken".into()), ..AgentOptions::default() });
+    let gh_log = with_remote_and_gh(&fixture);
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(fixture.manager.write_commit_message(&id, true).await.unwrap(), format!("Add made.txt\n\n{STRUCTURED_DESCRIPTION}"));
+    let asked = std::fs::read_to_string(fixture.test.root.join("claude.log.pull-request")).unwrap();
+    let models: Vec<&str> = asked.lines().filter_map(|line| line.split("--model ").nth(1)?.split(' ').next()).collect();
+    assert_eq!(models, ["broken", "haiku"], "the agent's own model, then the small one");
+
+    std::fs::write(fixture.test.root.join("claude.log.models-fail"), "").unwrap();
+    fixture.manager.open_pull_request(&id, "").await.unwrap();
+    let sent = std::fs::read_to_string(&gh_log).unwrap();
+    assert_eq!(sent.trim(), format!("pr|create|--base|main|--head|{}|--title|{}|--body||", view.agent.branch, view.agent.title), "no model answered: the task's title");
+    assert_eq!(git::run(&view.agent.worktree, &["log", "-1", "--format=%s"]).unwrap().trim(), view.agent.title, "and committed all the same");
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn an_engine_agents_pull_request_is_described_by_its_own_model_outside_its_conversation() {
+    let answer = format!("Add made.txt\n\n{STRUCTURED_DESCRIPTION}");
+    let api = MockApi::start(vec![
+        (200, tool_reply("Writing the file.", "Write", json!({ "file_path": "made.txt", "content": "hello\n" }))),
+        (200, text_reply("Created made.txt.")),
+        (200, text_reply(&answer)),
+    ])
+    .await;
+    let fixture = Fixture::new("pull-request-engine");
+    fixture.manager.set_options(api.options());
+    let gh_log = with_remote_and_gh(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "Make a file", Some(on_test("m")), None).unwrap().agent.id;
+    let branch = fixture.wait_for(&id, AgentStatus::Idle).await.agent.branch;
+    let entries = fixture.manager.transcript(&id).unwrap().len();
+
+    fixture.manager.open_pull_request(&id, "").await.unwrap();
+    assert_eq!(api.count(), 3, "one question after the agent's turn");
+    let asked = api.request(2);
+    assert_eq!(asked["model"], "m");
+    let messages = asked["messages"].as_array().cloned().unwrap_or_default();
+    assert_eq!(messages.len(), 2, "no conversation, only the question: {messages:?}");
+    assert_eq!(messages[0]["content"], super::commit::PULL_REQUEST_SYSTEM);
+    let question = messages[1]["content"].as_str().unwrap_or_default();
+    assert!(question.contains("Make a file") && question.contains("Created made.txt.") && question.contains("+hello"), "{question}");
+    let sent = std::fs::read_to_string(&gh_log).unwrap();
+    assert_eq!(sent.trim(), format!("pr|create|--base|main|--head|{branch}|--title|Add made.txt|--body|{STRUCTURED_DESCRIPTION}|"));
+    assert_eq!(fixture.manager.transcript(&id).unwrap().len(), entries + 1, "only the notice that it opened");
+    assert!(!fixture.log().contains("-p"), "Claude Code was never asked: {}", fixture.log());
     fixture.manager.stop_all();
 }
 
