@@ -761,10 +761,17 @@ impl ServiceManager {
         let instance = instance.clone();
 
         Some(tauri::async_runtime::spawn(async move {
-            let mut lines = BufReader::new(stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stream);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                // Bytes, not text: one line that isn't UTF-8 mustn't end the log.
+                if !matches!(reader.read_until(b'\n', &mut line).await, Ok(read) if read > 0) {
+                    return;
+                }
+                let text = String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']).to_string();
                 if let Some(manager) = me.upgrade() {
-                    manager.log(&instance, line);
+                    manager.log(&instance, text);
                 }
             }
         }))
@@ -1047,6 +1054,18 @@ esac"#
         brew.manager.install("mongodb").await.unwrap();
 
         assert_eq!(brew.calls(), ["install mongodb/brew/mongodb-community", "trust --formula mongodb/brew/mongodb-database-tools", "install mongodb/brew/mongodb-community"]);
+    }
+
+    #[tokio::test]
+    async fn a_line_that_isnt_utf8_is_logged_and_the_lines_after_it_too() {
+        let brew = FakeHomebrew::new("utf8");
+        let script = brew.dir.join("prints");
+        write_script(&script, r"printf 'over \351 there\r\n'; echo after");
+        let instance = Instance::parse("redis").unwrap();
+
+        brew.manager.run_logged(&instance, &mut Command::new(&script)).await.unwrap();
+
+        assert_eq!(brew.manager.logs("redis").unwrap(), ["over \u{fffd} there", "after"]);
     }
 
     #[tokio::test]
