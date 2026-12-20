@@ -1974,6 +1974,19 @@ test('a new Vixen opens on setup, finds the projects Claude Code worked in and a
     expect(await page.eval<boolean>(covered)).toBe(false);
 });
 
+test('Add projects clicked twice on setup adds each project once', async () => {
+    const found = (name: string) => ({ path: `/Users/me/code/${name}`, name, remote: '', last_used: new Date().toISOString() });
+    const page = await open({ needsSetup: true, found: [found('blog'), found('api')] });
+    await page.click('[data-setup-action="find-projects"]');
+    await page.waitFor(`document.querySelectorAll('.setup-found').length === 2`, 'the found projects');
+    await page.eval(`window.vixenFake.hold('add_project')`);
+    await page.click('[data-setup-action="add-found"]');
+    await page.click('[data-setup-action="add-found"]');
+    await page.eval(`window.vixenFake.release('add_project')`);
+    await page.waitFor(`document.querySelectorAll('.setup-found').length === 0`, 'the projects to be added');
+    expect((await page.calls('add_project')).map((args) => args.path)).toEqual(['/Users/me/code/blog', '/Users/me/code/api']);
+});
+
 test('a key in the login shell sets up its provider in one click, and Claude Code signed out says how to sign in', async () => {
     const page = await open({
         needsSetup: true,
