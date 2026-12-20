@@ -168,6 +168,8 @@ impl AgentManager {
             self.with_agent(id, |saved| saved.agent.project_id.clone()).ok().and_then(|project| self.project(&project).ok()).map_or(3, |project| project.settings.check_tries);
         match outcome {
             Outcome::Unchanged => {
+                // Back to files that passed, or to none changed: the failures are behind it.
+                let _ = self.change(id, true, |saved| saved.agent.check.failures = 0);
                 self.finish_turn(id, None, "Finished. Ready for review.");
                 self.ready(id);
             }

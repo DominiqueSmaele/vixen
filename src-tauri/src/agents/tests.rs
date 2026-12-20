@@ -2315,6 +2315,28 @@ async fn a_message_refused_during_a_check_leaves_the_check_to_end_the_turn() {
 }
 
 #[tokio::test]
+async fn a_check_that_finds_the_files_that_passed_again_lets_the_task_merge() {
+    let fixture = Fixture::new("check-unchanged-merge");
+    with_check(&fixture, "true", 3);
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Finished. The check passes.")).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    // A failed check since, then the agent went back to the files that passed.
+    fixture
+        .manager
+        .update(&id, |saved| {
+            saved.agent.check.failures = 1;
+            saved.agent.status = AgentStatus::Working;
+        })
+        .unwrap();
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+
+    fixture.manager.check_after_turn(&id, "true".into());
+    fixture.wait_until(|| fixture.manager.agent(&id).is_err()).await;
+    assert_eq!(std::fs::read_to_string(fixture.test.repo.join("made.txt")).unwrap(), "made\n", "merged");
+}
+
+#[tokio::test]
 async fn merging_a_pull_request_when_ready_needs_pull_requests_watched() {
     let fixture = Fixture::new("merge-unwatched");
     let remote = fixture.test.root.join("remote.git");
