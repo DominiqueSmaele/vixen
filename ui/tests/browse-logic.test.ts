@@ -71,3 +71,7 @@ test('a page of documents says which ones it shows and where the others start', 
 test('MongoDB databases show their size on disk', () => {
     expect(Browse.mongoPlaces([{ name: 'shop', size: 81_920 }])).toEqual([{ id: 'shop', label: 'shop', detail: '80.0 KB', empty: false }]);
 });
+
+test('a json value keeps its numbers as they were saved', () => {
+    expect(Browse.prettyText('{"user":9007199254740993,"score":2.50}')).toBe('{\n  "user": 9007199254740993,\n  "score": 2.50\n}');
+});

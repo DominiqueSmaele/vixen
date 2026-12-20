@@ -111,3 +111,7 @@ test('arrivals keep the list as long as the store keeps webhooks, newest first',
     const full = Array.from({ length: Logic.MAX_KEPT }, (_, at) => summary({ id: String(at) }));
     expect(Logic.withArrival(full, summary({ id: 'new' }))).toHaveLength(Logic.MAX_KEPT);
 });
+
+test('a json body keeps ids too large for JavaScript to count exactly', () => {
+    expect(Logic.readBody('{"id":9007199254740993}', 'application/json')).toStrictEqual({ kind: 'json', text: '{\n  "id": 9007199254740993\n}' });
+});

@@ -1,6 +1,7 @@
 // Pure helpers for the Browse drawer, which shows what's in Redis and MongoDB: no DOM, no
 // Tauri, so they can be tested without a browser.
 import { sizeText } from './database-logic.ts';
+import { prettyJson } from './json-logic.ts';
 import type { MongoDatabase } from './rust/MongoDatabase.ts';
 import type { MongoDocuments } from './rust/MongoDocuments.ts';
 import type { RedisDatabase } from './rust/RedisDatabase.ts';
@@ -99,11 +100,7 @@ function valueSummary(value: RedisValue): string {
 function prettyText(text: string): string {
     const trimmed = text.trim();
     if (!/^[[{]/.test(trimmed)) return text;
-    try {
-        return JSON.stringify(JSON.parse(trimmed), null, 2);
-    } catch {
-        return text;
-    }
+    return prettyJson(trimmed) ?? text;
 }
 
 /** Which page of a collection is shown: "1–50 of 120". */
