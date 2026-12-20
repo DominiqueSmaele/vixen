@@ -399,10 +399,18 @@ pub struct Branches {
     pub remote: Vec<String>,
 }
 
+/// The model an agent works with: the one its CLI said, else the one it was started on.
+fn model_of(agent: &Agent) -> String {
+    agent.model.clone().or_else(|| agent.choice.as_ref().map(|choice| choice.model.clone())).unwrap_or_default()
+}
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     agent: Agent,
     transcript: Transcript,
+    /// What the code map saved it, kept so a restart neither forgets nor repeats credits.
+    #[serde(default)]
+    savings: savings::Savings,
 }
 
 /// An agent's app, running for a preview.
@@ -488,8 +496,6 @@ pub struct AgentManager {
     /// Held while `spending.json` is written, so the last write holds the latest totals. Taken
     /// before `spending`, never after it.
     spending_file: Mutex<()>,
-    /// What the code map saved each agent while Vixen runs. Never held while taking `agents`.
-    code_savings: Mutex<HashMap<String, savings::Savings>>,
     /// Agents' apps running for a preview. Never locked while `agents` is wanted.
     dev: Mutex<HashMap<String, DevServer>>,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
@@ -716,7 +722,6 @@ impl AgentManager {
             usage: Mutex::new(usage),
             spending: Mutex::new(ledger),
             spending_file: Mutex::new(()),
-            code_savings: Mutex::new(HashMap::new()),
             dev: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
@@ -1116,7 +1121,7 @@ impl AgentManager {
         let images = self.store_images(&id, &images)?;
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images });
-        let saved = Saved { agent, transcript };
+        let saved = Saved { agent, transcript, savings: savings::Savings::default() };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(id.clone(), saved);
@@ -2516,9 +2521,9 @@ impl AgentManager {
         let mut spent = None;
         let mut turn = None;
         if let Event::ToolUse { name, input, .. } = &event
-            && name.strip_prefix("mcp__vixen__").unwrap_or(name) == "Read"
+            && let tool @ ("Read" | "Bash") = name.strip_prefix("mcp__vixen__").unwrap_or(name)
         {
-            self.note_read(id, input);
+            self.note_read(id, tool, input);
         }
         // Text still being written changes many times a second; only the finished text is saved.
         // So is a message's id: the events that come with it save it.
@@ -2555,8 +2560,7 @@ impl AgentManager {
                     saved.agent.cost_usd += cost_usd;
                     saved.agent.tokens += *tokens;
                     spent = Some((saved.agent.project_id.clone(), saved.agent.choice.clone(), *cost_usd));
-                    let model = saved.agent.model.clone().or_else(|| saved.agent.choice.as_ref().map(|choice| choice.model.clone())).unwrap_or_default();
-                    turn = Some((saved.agent.project_id.clone(), model));
+                    turn = Some(saved.agent.project_id.clone());
                     if saved.transcript.pending_permissions() > 0 {
                         check = None;
                     }
@@ -2599,8 +2603,8 @@ impl AgentManager {
         if let Some((project_id, choice, cost)) = spent {
             self.record_spending(id, &project_id, choice.as_ref(), cost);
         }
-        if let Some((project_id, model)) = turn {
-            self.settle_savings(id, &project_id, &model);
+        if let Some(project_id) = turn {
+            self.settle_savings(id, &project_id);
         }
         if let Some(command) = check {
             self.refresh_standing(id);
@@ -3011,7 +3015,6 @@ impl AgentManager {
     fn forget(&self, id: &str) {
         self.close_terminal(id);
         self.agents.lock().unwrap().remove(id);
-        self.code_savings.lock().unwrap().remove(id);
         self.start_queued();
         let _ = std::fs::remove_file(self.agent_file(id));
         let _ = std::fs::remove_file(self.history_file(id));

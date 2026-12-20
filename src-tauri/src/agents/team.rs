@@ -186,7 +186,7 @@ impl AgentManager {
         let id = agent.id.clone();
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new() });
-        let saved = Saved { agent, transcript };
+        let saved = Saved { agent, transcript, savings: super::savings::Savings::default() };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(id.clone(), saved);

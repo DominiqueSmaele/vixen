@@ -194,7 +194,7 @@ impl AgentManager {
             super::write_atomically(&self.history_file(&fork_id), &json);
         }
 
-        let saved = Saved { agent, transcript };
+        let saved = Saved { agent, transcript, savings: super::savings::Savings::default() };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(fork_id.clone(), saved);

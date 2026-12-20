@@ -1,41 +1,60 @@
 //! What the code map saved: the files agents didn't read because a lookup told them enough.
 //! An outline stands in for reading its file, a search for definitions for reading the files
-//! they're in. Reading such a file in full after all takes the credit back, and reading part
-//! of it takes back that part. At each turn's end what was saved is priced as input to the
-//! agent's model, so it shows in dollars where Vixen knows what that model charges.
+//! they're in. Reading such a file after all takes the credit back, with Read or a shell
+//! command that names it, and reading part of it takes back that part. Each credit is priced
+//! as input to the agent's model when it's given, and taken back at that same price, so it
+//! shows in dollars where Vixen knows what that model charges. It's saved with the agent, so
+//! what a restart forgot can't be credited twice.
 
 use super::{AgentManager, Value};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// About how many characters of code make a token: a cautious guess, as code runs denser.
 const CHARS_PER_TOKEN: u64 = 4;
 
-/// A file a lookup stood in for: the tokens credited for it, and how long its lines are.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A file a lookup stood in for: the tokens credited for it, how long its lines are, and what
+/// a token cost when it was credited.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Credit {
     tokens: u64,
     bytes_per_line: u64,
+    #[serde(default)]
+    per_token: f64,
 }
 
-/// One agent's savings while Vixen runs.
-#[derive(Debug, Default)]
+/// One agent's savings.
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Savings {
+    #[serde(default)]
     credited: HashMap<String, Credit>,
     /// Files the agent read in full: they're in its context already, so a lookup saves nothing.
+    #[serde(default)]
     read: HashSet<String>,
     /// Tokens saved since the last turn ended; negative when credited files were read after all.
+    #[serde(default)]
     pending: i64,
+    /// What those tokens cost, each at the price it was credited at.
+    #[serde(default)]
+    pending_usd: f64,
 }
 
 fn signed(tokens: u64) -> i64 {
     i64::try_from(tokens).unwrap_or(i64::MAX)
 }
 
+#[expect(clippy::cast_precision_loss, reason = "token counts stay far below 2^52")]
+fn priced(tokens: u64, per_token: f64) -> f64 {
+    tokens as f64 * per_token
+}
+
 impl Savings {
     /// A lookup answered in `answer_chars` characters in place of reading `files`: each its path,
-    /// size in bytes and number of lines. Files read or credited before save nothing.
-    pub fn lookup(&mut self, files: &[(String, u64, u64)], answer_chars: usize) {
+    /// size in bytes and number of lines, priced at `per_token` dollars a token where the model's
+    /// input price is known. Files read or credited before save nothing.
+    pub fn lookup(&mut self, files: &[(String, u64, u64)], answer_chars: usize, per_token: Option<f64>) {
+        let per_token = per_token.filter(|price| price.is_finite()).unwrap_or(0.0);
         let new: Vec<&(String, u64, u64)> = files.iter().filter(|(path, ..)| !self.read.contains(path) && !self.credited.contains_key(path)).collect();
         let whole: u64 = new.iter().map(|(_, bytes, _)| bytes / CHARS_PER_TOKEN).sum();
         let answer = u64::try_from(answer_chars).unwrap_or(u64::MAX) / CHARS_PER_TOKEN;
@@ -46,9 +65,10 @@ impl Savings {
         for (path, bytes, lines) in new {
             // The answer's own tokens come off each file's share.
             let tokens = (bytes / CHARS_PER_TOKEN).saturating_mul(gain) / whole;
-            self.credited.insert(path.clone(), Credit { tokens, bytes_per_line: bytes / (*lines).max(1) });
+            self.credited.insert(path.clone(), Credit { tokens, bytes_per_line: bytes / (*lines).max(1), per_token });
         }
         self.pending += signed(gain);
+        self.pending_usd += priced(gain, per_token);
     }
 
     /// The agent read `path`: all of it, or `limit` lines. What it read of a credited file
@@ -57,7 +77,7 @@ impl Savings {
         match limit {
             None => {
                 if let Some(credit) = self.credited.remove(path) {
-                    self.pending -= signed(credit.tokens);
+                    self.take_back(credit.tokens, credit.per_token);
                 }
                 self.read.insert(path.to_string());
             }
@@ -65,19 +85,31 @@ impl Savings {
                 if let Some(credit) = self.credited.get_mut(path) {
                     let taken = credit.tokens.min(lines.saturating_mul(credit.bytes_per_line) / CHARS_PER_TOKEN);
                     credit.tokens -= taken;
-                    self.pending -= signed(taken);
+                    let per_token = credit.per_token;
+                    self.take_back(taken, per_token);
                 }
             }
         }
     }
 
-    /// The tokens saved since the last time, priced at `per_token` dollars each where the model's
-    /// input price is known. Not the turn's average: that includes output, which costs far more.
-    pub fn settle(&mut self, per_token: Option<f64>) -> (i64, f64) {
-        let saved = std::mem::take(&mut self.pending);
-        #[expect(clippy::cast_precision_loss, reason = "token counts stay far below 2^52")]
-        let cost = per_token.filter(|price| price.is_finite()).map_or(0.0, |price| saved as f64 * price);
-        (saved, cost)
+    /// The agent ran a shell `command`. One that names a credited file may well have printed
+    /// it, with cat or sed say, so to be safe that file counts as read.
+    pub fn ran(&mut self, command: &str) {
+        let named: Vec<String> = self.credited.keys().filter(|path| command.contains(path.as_str())).cloned().collect();
+        for path in named {
+            self.read(&path, None);
+        }
+    }
+
+    fn take_back(&mut self, tokens: u64, per_token: f64) {
+        self.pending -= signed(tokens);
+        self.pending_usd -= priced(tokens, per_token);
+    }
+
+    /// The tokens saved since the last time, and what they cost as input: not the turn's
+    /// average price, which includes output and costs far more.
+    pub fn settle(&mut self) -> (i64, f64) {
+        (std::mem::take(&mut self.pending), std::mem::take(&mut self.pending_usd))
     }
 }
 
@@ -93,25 +125,37 @@ impl AgentManager {
     pub fn credit_lookup(&self, id: &str, files: &[String], answer_chars: usize) {
         let Ok(folder) = self.workplace(id) else { return };
         let measured: Vec<(String, u64, u64)> = files.iter().filter_map(|path| measure(&folder, path)).collect();
-        self.code_savings.lock().unwrap().entry(id.to_string()).or_default().lookup(&measured, answer_chars);
+        let _ = self.change(id, false, |saved| {
+            let per_token = crate::engine::prices::input_per_token(&super::model_of(&saved.agent));
+            saved.savings.lookup(&measured, answer_chars, per_token);
+        });
     }
 
-    /// Agent `id` used Read: what it read of a file a lookup stood in for wasn't saved.
-    pub(super) fn note_read(&self, id: &str, input: &Value) {
+    /// Agent `id` used Read, or Bash: what it read of a file a lookup stood in for wasn't saved.
+    pub(super) fn note_read(&self, id: &str, tool: &str, input: &Value) {
+        if tool == "Bash" {
+            let Some(command) = input["command"].as_str() else { return };
+            let _ = self.change(id, false, |saved| saved.savings.ran(command));
+            return;
+        }
         let Some(path) = input["file_path"].as_str() else { return };
         let Ok(folder) = self.workplace(id) else { return };
         let relative = Path::new(path).strip_prefix(&folder).map_or_else(|_| path.trim_start_matches("./").to_string(), |inside| inside.to_string_lossy().into_owned());
         let limit = input["limit"].as_u64();
-        self.code_savings.lock().unwrap().entry(id.to_string()).or_default().read(&relative, limit);
+        let _ = self.change(id, false, |saved| saved.savings.read(&relative, limit));
     }
 
-    /// At a turn's end: what the code map saved agent `id` since the last, priced as input to
-    /// `model`.
-    pub(super) fn settle_savings(&self, id: &str, project_id: &str, model: &str) {
-        let per_token = crate::engine::prices::input_per_token(model);
-        let (saved, cost) = match self.code_savings.lock().unwrap().get_mut(id) {
-            Some(savings) => savings.settle(per_token),
-            None => return,
+    /// At a turn's end: what the code map saved agent `id` since the last. It's saved with the
+    /// agent before it's counted, so a crash in between counts it less, never twice.
+    pub(super) fn settle_savings(&self, id: &str, project_id: &str) {
+        let Ok((saved, cost)) = self.change(id, false, |saved| {
+            let settled = saved.savings.settle();
+            if settled.0 != 0 {
+                self.persist(saved);
+            }
+            settled
+        }) else {
+            return;
         };
         if saved != 0 {
             self.record_saving(project_id, saved, cost);
@@ -130,35 +174,75 @@ mod tests {
     #[test]
     fn a_lookup_saves_the_files_it_stands_in_for_less_its_own_answer() {
         let mut savings = Savings::default();
-        savings.lookup(&[file("src/cart.rs", 40_000, 1000), file("src/money.rs", 8_000, 200)], 2_000);
-        assert_eq!(savings.settle(None).0, 11_500, "12,000 tokens of files, 500 of answer");
-        savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 400);
-        assert_eq!(savings.settle(None).0, 0, "a file is only saved once");
-        savings.lookup(&[file("tiny.rs", 100, 5)], 2_000);
-        assert_eq!(savings.settle(None).0, 0, "an answer longer than the file saves nothing");
+        savings.lookup(&[file("src/cart.rs", 40_000, 1000), file("src/money.rs", 8_000, 200)], 2_000, None);
+        assert_eq!(savings.settle().0, 11_500, "12,000 tokens of files, 500 of answer");
+        savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 400, None);
+        assert_eq!(savings.settle().0, 0, "a file is only saved once");
+        savings.lookup(&[file("tiny.rs", 100, 5)], 2_000, None);
+        assert_eq!(savings.settle().0, 0, "an answer longer than the file saves nothing");
     }
 
     #[test]
     fn reading_a_file_after_all_takes_back_what_its_lookup_saved() {
         let mut savings = Savings::default();
-        savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0);
+        savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0, None);
         savings.read("src/cart.rs", Some(50));
-        assert_eq!(savings.settle(None).0, 10_000 - 500, "fifty lines of forty bytes read");
+        assert_eq!(savings.settle().0, 10_000 - 500, "fifty lines of forty bytes read");
         savings.read("src/cart.rs", None);
-        assert_eq!(savings.settle(None).0, -9_500, "the rest read too: nothing was saved");
-        savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0);
-        assert_eq!(savings.settle(None).0, 0, "an outline of a file it has read saves nothing");
+        assert_eq!(savings.settle().0, -9_500, "the rest read too: nothing was saved");
+        savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0, None);
+        assert_eq!(savings.settle().0, 0, "an outline of a file it has read saves nothing");
     }
 
     #[test]
     fn what_was_saved_is_priced_as_input_to_the_model() {
         let mut savings = Savings::default();
-        savings.lookup(&[file("a.rs", 40_000, 100)], 0);
-        let (tokens, cost) = savings.settle(crate::engine::prices::input_per_token("claude-opus-5-5"));
+        savings.lookup(&[file("a.rs", 40_000, 100)], 0, crate::engine::prices::input_per_token("claude-opus-5-5"));
+        let (tokens, cost) = savings.settle();
         assert_eq!(tokens, 10_000);
         assert!((cost - 0.04).abs() < 1e-12, "ten thousand tokens at $4 a million: {cost}");
-        assert_eq!(savings.settle(Some(0.000_004)), (0, 0.0), "and only once");
-        savings.lookup(&[file("b.rs", 400, 10)], 0);
-        assert_eq!(savings.settle(crate::engine::prices::input_per_token("some-other-model")), (100, 0.0), "a model whose price isn't known shows tokens only");
+        assert_eq!(savings.settle(), (0, 0.0), "and only once");
+        savings.lookup(&[file("b.rs", 400, 10)], 0, crate::engine::prices::input_per_token("some-other-model"));
+        assert_eq!(savings.settle(), (100, 0.0), "a model whose price isn't known shows tokens only");
+    }
+
+    #[test]
+    fn a_file_read_after_a_model_change_is_taken_back_at_the_price_it_was_credited_at() {
+        let mut savings = Savings::default();
+        savings.lookup(&[file("a.rs", 40_000, 100)], 0, Some(0.000_004));
+        let (_, credited) = savings.settle();
+        // The model changed to a cheaper one before the file was read after all.
+        savings.read("a.rs", None);
+        let (tokens, taken) = savings.settle();
+        assert_eq!(tokens, -10_000);
+        assert!((credited + taken).abs() < 1e-12, "credited {credited}, taken back {taken}: nothing saved in all");
+    }
+
+    #[test]
+    fn a_shell_command_that_names_a_credited_file_takes_its_credit_back() {
+        let mut savings = Savings::default();
+        savings.lookup(&[file("src/cart.rs", 40_000, 1000), file("src/money.rs", 8_000, 200)], 0, None);
+        savings.settle();
+        savings.ran("sed -n '1,400p' /Users/me/shop/src/cart.rs");
+        assert_eq!(savings.settle().0, -10_000, "cart.rs counts as read");
+        savings.ran("cargo test");
+        assert_eq!(savings.settle().0, 0, "a command naming no credited file takes nothing back");
+        savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0, None);
+        assert_eq!(savings.settle().0, 0, "nor is it credited again");
+    }
+
+    #[test]
+    fn savings_saved_with_an_agent_come_back_after_a_restart() {
+        let mut savings = Savings::default();
+        savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0, Some(0.000_004));
+        savings.read("src/money.rs", None);
+        savings.settle();
+        let mut back: Savings = serde_json::from_str(&serde_json::to_string(&savings).unwrap()).unwrap();
+        back.lookup(&[file("src/money.rs", 8_000, 200), file("src/cart.rs", 40_000, 1000)], 0, None);
+        assert_eq!(back.settle().0, 0, "neither a file read nor one credited before saves again");
+        back.read("src/cart.rs", None);
+        let (tokens, cost) = back.settle();
+        assert_eq!(tokens, -10_000, "the credit from before the restart is still taken back");
+        assert!((cost + 0.04).abs() < 1e-12, "at its price: {cost}");
     }
 }

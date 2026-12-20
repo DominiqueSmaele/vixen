@@ -3303,6 +3303,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 updated_at: now,
             },
             transcript,
+            savings: super::savings::Savings::default(),
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
     };
@@ -4828,6 +4829,49 @@ async fn an_outline_in_place_of_reading_a_file_counts_as_saved_until_the_agent_r
     fixture.manager.handle_event(&id, Event::ToolUse { id: "r1".into(), name: "mcp__vixen__Read".into(), input: json!({"file_path": worktree.join("big.rs")}) });
     fixture.manager.handle_event(&id, turn(1.0));
     assert_eq!(fixture.manager.usage_history(7).code_map, spending::CodeMapSaved::default(), "read in full after all, nothing was saved");
+}
+
+#[tokio::test]
+async fn a_credit_from_before_vixen_restarted_is_taken_back_when_a_shell_command_prints_the_file() {
+    let fixture = Fixture::new("code-map-saved-restart");
+    let body: String = (0..400).map(|line| format!("pub fn step_{line}(total: u32) -> u32 {{ total + {line} }}\n")).collect();
+    std::fs::write(fixture.test.repo.join("big.rs"), body).unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Steps"]).unwrap();
+    let (hub, port) = with_hub(&fixture, false).await;
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let turn = || Event::TurnEnded {
+        is_error: false,
+        cost_usd: 1.0,
+        tokens: Tokens { input: 0, cache_read: 1_000_000, cache_write: 0, output: 0 },
+        duration_ms: 1,
+        summary: String::new(),
+    };
+    let outline = mcp(port, &hub.token_for(&id), "tools/call", json!({"name": "code_outline", "arguments": {"path": "big.rs"}})).await;
+    assert_eq!(outline["result"]["isError"], false, "{outline}");
+    fixture.manager.handle_event(&id, turn());
+    assert!(fixture.manager.usage_history(7).code_map.tokens > 0, "the outline saved reading the file");
+    fixture.manager.stop_all();
+
+    // Vixen starts again on the same data, as after quitting.
+    let (claude, env) = {
+        let launch = fixture.manager.launch.wait();
+        (launch.claude.clone(), launch.env.clone())
+    };
+    let restarted = AgentManager::new(Arc::new(RecordingHost::default()), fixture.test.root.join("data"), fixture.test.root.join("worktrees"), move || Launch { claude, env });
+    let worktree = restarted.with_agent(&id, |saved| saved.agent.worktree.clone()).unwrap();
+    restarted
+        .handle_event(&id, Event::ToolUse { id: "b1".into(), name: "Bash".into(), input: json!({"command": format!("sed -n '1,400p' {}", worktree.join("big.rs").display())}) });
+    restarted.handle_event(&id, turn());
+    assert_eq!(restarted.usage_history(7).code_map, spending::CodeMapSaved::default(), "printed in full after all, nothing was saved");
+}
+
+#[test]
+fn an_agent_saved_before_code_map_savings_loads_with_none() {
+    let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
+    let mut saved: Saved = serde_json::from_str(saved).unwrap();
+    assert_eq!(saved.savings.settle(), (0, 0.0));
 }
 
 #[tokio::test]
