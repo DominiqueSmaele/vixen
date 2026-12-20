@@ -2181,6 +2181,84 @@ async fn a_pull_request_that_needs_a_persons_approval_says_so_once_and_merges_on
     assert!(std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"), "merged once approved");
 }
 
+/// A bare repository as the project's origin, with main pushed to it.
+fn with_remote(fixture: &Fixture) -> PathBuf {
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
+    remote
+}
+
+/// A lead with one worker, both idle, the lead having heard of the worker's turn.
+async fn lead_with_worker(fixture: &Fixture) -> (String, String) {
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    (lead, worker)
+}
+
+#[tokio::test]
+async fn a_lead_that_merges_when_ready_waits_for_its_workers_and_merges_once_they_are_gone() {
+    let fixture = Fixture::new("merge-lead-workers");
+    let (lead, worker) = lead_with_worker(&fixture).await;
+    fixture.manager.set_merge_when_ready(&lead, true, false).unwrap();
+    fixture.manager.send(&lead, "please-write").unwrap();
+    let waits = "Vixen merges this task once its workers are merged or discarded.";
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&lead).unwrap()).contains(waits)).await;
+    let view = fixture.agent(&lead).agent;
+    assert!(view.merge_when_ready.on, "it waits rather than giving up");
+    assert!(!fixture.test.repo.join("made.txt").exists(), "nothing merged without the worker's work");
+    assert!(fixture.manager.agent(&worker).is_ok_and(|worker| worker.archived.is_none()), "the worker is left working");
+
+    fixture.manager.ready(&lead);
+    fixture.manager.advance(&lead).await;
+    assert_eq!(entry_texts(&fixture.manager.transcript(&lead).unwrap()).matches(waits).count(), 1, "said once");
+
+    fixture.manager.discard(&worker).await.unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&lead).is_err()).await;
+    assert_eq!(std::fs::read_to_string(fixture.test.repo.join("made.txt")).unwrap(), "made\n", "merged once its worker was gone");
+}
+
+#[tokio::test]
+async fn a_leads_green_pull_request_isnt_merged_on_its_own_while_a_worker_is_open() {
+    let fixture = Fixture::new("merge-lead-workers-pr");
+    let remote = with_remote(&fixture);
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    std::fs::write(root.join("pr.json"), json!({"state": "OPEN", "headRefOid": "abc", "reviews": [], "comments": [], "statusCheckRollup": []}).to_string()).unwrap();
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&lead, true, false).unwrap();
+    fixture.manager.send(&lead, "please-write").unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&lead).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+
+    // A worker started after the push, as for a review comment.
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    fixture.wait_for(&worker, AgentStatus::Idle).await;
+    fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 3).await;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let head = git::run(&remote, &["rev-parse", &fixture.manager.agent(&lead).unwrap().branch]).unwrap().trim().to_string();
+    std::fs::write(
+        root.join("pr.json"),
+        json!({"state": "OPEN", "headRefOid": head, "reviews": [], "comments": [], "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]}).to_string(),
+    )
+    .unwrap();
+
+    fixture.manager.check_pull_requests().await;
+    assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"), "not merged without the worker's work");
+    assert!(fixture.manager.agent(&worker).is_ok_and(|worker| worker.archived.is_none() && worker.status == AgentStatus::Idle), "the worker is left alone");
+    assert!(fixture.manager.agent(&lead).unwrap().merge_when_ready.on);
+
+    fixture.manager.discard(&worker).await.unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert!(std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"), "merged once the worker was gone");
+}
+
 #[tokio::test]
 async fn merging_a_pull_request_when_ready_needs_pull_requests_watched() {
     let fixture = Fixture::new("merge-unwatched");

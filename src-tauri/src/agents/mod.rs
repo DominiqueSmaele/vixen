@@ -1667,11 +1667,21 @@ impl AgentManager {
     /// Throw the agent's work away: process, worktree and branch. Returns a sentence to show
     /// when its teardown script failed; the rest is cleaned up all the same.
     pub async fn discard(&self, id: &str) -> Result<Option<String>, String> {
+        let lead = self.with_agent(id, |saved| saved.agent.parent_id.clone().filter(|_| saved.agent.role == Role::Worker))?;
+        let warning = self.discard_with_children(id).await?;
+        if let Some(lead) = lead {
+            self.worker_left(&lead);
+        }
+        Ok(warning)
+    }
+
+    /// `discard`, with the agent's workers and reviewers.
+    async fn discard_with_children(&self, id: &str) -> Result<Option<String>, String> {
         let agent = self.with_agent(id, |saved| saved.agent.clone())?;
         let mut warnings = Vec::new();
         // Its workers and reviewers go with it.
         for child in self.children(id) {
-            warnings.extend(Box::pin(self.discard(&child.id)).await?);
+            warnings.extend(Box::pin(self.discard_with_children(&child.id)).await?);
         }
         if agent.role == Role::Reviewer {
             // The worktree is its author's.

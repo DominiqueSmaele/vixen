@@ -7,10 +7,13 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{AgentManager, AgentStatus, Entry, Role, git, pull_request};
+use super::{Agent, AgentManager, AgentStatus, Entry, Role, git, pull_request};
 
 /// How many reviews may ask for changes before Vixen leaves the merge to the user.
 pub const MAX_ROUNDS: u32 = 3;
+
+/// What merging when ready says while a lead's workers are still open.
+const WAITS_FOR_WORKERS: &str = "Vixen merges this task once its workers are merged or discarded.";
 
 /// A task's wish to be merged once ready, and how far it got.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -156,6 +159,10 @@ impl AgentManager {
         if !wish.on || agent.status != AgentStatus::Idle || agent.archived.is_some() || agent.looking || agent.base_commit.is_empty() || agent.check.failures > 0 {
             return;
         }
+        // A lead's workers' work isn't in its branch yet.
+        if self.waits_for_workers(&agent) {
+            return;
+        }
         let Ok(project) = self.project(&agent.project_id) else { return };
         let (worktree, base) = (agent.worktree.clone(), agent.base_commit.clone());
         let Ok(Some((files, base_files))) = tokio::task::spawn_blocking(move || {
@@ -296,6 +303,10 @@ impl AgentManager {
         if !wish.on || agent.status != AgentStatus::Idle || wish.pushed.is_none() || view["state"] != "OPEN" {
             return false;
         }
+        // A lead's workers' work isn't in its branch yet.
+        if self.waits_for_workers(&agent) {
+            return false;
+        }
         let verdict = checks(view, wish.quiet_head.as_deref());
         if wish.blocked.is_some() && !matches!(verdict, Checks::Blocked(_)) {
             let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.blocked = None);
@@ -360,6 +371,28 @@ impl AgentManager {
                 self.give_up(id, &format!("Vixen couldn't merge the pull request: {error}"));
                 false
             }
+        }
+    }
+
+    /// A lead's workers' work isn't in its branch yet: merging it waits until they're merged or
+    /// discarded, which is said once.
+    fn waits_for_workers(&self, lead: &Agent) -> bool {
+        let waits = self.children(&lead.id).iter().any(|child| child.role == Role::Worker);
+        let said = lead.merge_when_ready.blocked.as_deref() == Some(WAITS_FOR_WORKERS);
+        if waits && !said {
+            let _ = self.change(&lead.id, true, |saved| saved.agent.merge_when_ready.blocked = Some(WAITS_FOR_WORKERS.into()));
+            self.say(&lead.id, WAITS_FOR_WORKERS, false);
+        } else if !waits && said {
+            let _ = self.change(&lead.id, true, |saved| saved.agent.merge_when_ready.blocked = None);
+        }
+        waits
+    }
+
+    /// A worker of `lead` was discarded: a lead that only waited on its workers merges now.
+    pub(super) fn worker_left(&self, lead: &str) {
+        let waiting = self.agent(lead).is_ok_and(|lead| lead.merge_when_ready.on && lead.merge_when_ready.blocked.as_deref() == Some(WAITS_FOR_WORKERS));
+        if waiting && !self.children(lead).iter().any(|child| child.role == Role::Worker) {
+            self.ready(lead);
         }
     }
 
