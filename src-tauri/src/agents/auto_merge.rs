@@ -399,8 +399,13 @@ impl AgentManager {
 
     /// Stop merging on its own, and say why in the conversation and a notification.
     fn give_up(&self, id: &str, why: &str) {
-        let _ = self.update(id, |saved| saved.agent.merge_when_ready.on = false);
-        self.say(id, why, true);
+        // In one go: whoever sees it stopped sees why.
+        if let Ok(index) = self.update(id, |saved| {
+            saved.agent.merge_when_ready.on = false;
+            saved.transcript.push(Entry::Notice { text: why.to_string(), is_error: true })
+        }) {
+            self.emit_entry(id, index);
+        }
         if let Ok(title) = self.with_agent(id, |saved| saved.agent.title.clone()) {
             self.host.notify(&title, why);
         }
