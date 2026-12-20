@@ -340,6 +340,7 @@ const preferences: Preferences = {
     subagent_model: '',
     clear_leftover_folders: true,
     code_map: true,
+    pull_base_branch: true,
     editor: 'Visual Studio Code',
     terminal: 'Terminal',
     sound: '',

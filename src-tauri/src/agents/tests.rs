@@ -417,6 +417,78 @@ async fn a_new_agent_starts_from_what_was_merged_on_origin_when_the_local_main_l
     assert_eq!(git::run(&remote, &["log", "--format=%s", "-2", "main"]).unwrap().lines().collect::<Vec<_>>(), ["Add made.txt", "Merged on GitHub"]);
 }
 
+/// Give the fixture's project an origin, and merge a pull request adding merged.txt there
+/// that the project's checkout hasn't fetched. Returns the origin's folder.
+fn merged_on_origin(fixture: &Fixture) -> PathBuf {
+    let repo = fixture.project.path.clone();
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&repo, &["push", "-q", "--set-upstream", "origin", "main"]).unwrap();
+    let elsewhere = fixture.test.root.join("elsewhere");
+    git::run(&fixture.test.root, &["clone", "-q", remote.to_str().unwrap(), elsewhere.to_str().unwrap()]).unwrap();
+    std::fs::write(elsewhere.join("merged.txt"), "merged\n").unwrap();
+    git::run(&elsewhere, &["add", "merged.txt"]).unwrap();
+    git::run(&elsewhere, &["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "commit", "-q", "-m", "Merged on GitHub"]).unwrap();
+    git::run(&elsewhere, &["push", "-q", "origin", "main"]).unwrap();
+    remote
+}
+
+#[tokio::test]
+async fn a_new_task_pulls_the_local_main_first_when_it_only_lags_behind_origin() {
+    let fixture = Fixture::new("pull-base");
+    fixture.manager.set_options(AgentOptions { pull_base: true, ..AgentOptions::default() });
+    let repo = fixture.project.path.clone();
+    let remote = merged_on_origin(&fixture);
+
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(repo.join("merged.txt").is_file(), "the project's checkout has what was merged on origin");
+    assert!(view.agent.worktree.join("merged.txt").is_file(), "and so does the task");
+    let texts = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(texts.contains("Pulled origin/main into your local main first."), "{texts}");
+    assert!(!texts.contains("Started from origin/main"));
+    let changed: Vec<String> = fixture.manager.diff(&id).await.unwrap().into_iter().map(|file| file.path).collect();
+    assert_eq!(changed, ["made.txt"], "what was pulled isn't counted as the agent's work");
+
+    assert_eq!(fixture.manager.merge(&id, "Add made.txt").await.unwrap(), "Merged into main and pushed.");
+    assert_eq!(git::run(&remote, &["log", "--format=%s", "-2", "main"]).unwrap().lines().collect::<Vec<_>>(), ["Add made.txt", "Merged on GitHub"]);
+}
+
+#[tokio::test]
+async fn a_new_task_leaves_the_checkout_alone_when_pulling_would_overwrite_uncommitted_files() {
+    let fixture = Fixture::new("pull-base-dirty");
+    fixture.manager.set_options(AgentOptions { pull_base: true, ..AgentOptions::default() });
+    let repo = fixture.project.path.clone();
+    merged_on_origin(&fixture);
+    std::fs::write(repo.join("merged.txt"), "the user's own\n").unwrap();
+    let main_before = git::run(&repo, &["rev-parse", "main"]).unwrap();
+
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(std::fs::read_to_string(repo.join("merged.txt")).unwrap(), "the user's own\n", "the user's file is untouched");
+    assert_eq!(git::run(&repo, &["rev-parse", "main"]).unwrap(), main_before, "and so is their main");
+    assert_eq!(std::fs::read_to_string(view.agent.worktree.join("merged.txt")).unwrap(), "merged\n", "the task still starts from origin's main");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Started from origin/main"), "and says the checkout wasn't pulled");
+}
+
+#[tokio::test]
+async fn a_new_task_pulls_a_base_branch_that_is_not_checked_out() {
+    let fixture = Fixture::new("pull-base-elsewhere");
+    fixture.manager.set_options(AgentOptions { pull_base: true, ..AgentOptions::default() });
+    let repo = fixture.project.path.clone();
+    merged_on_origin(&fixture);
+    git::run(&repo, &["switch", "-q", "-c", "other"]).unwrap();
+
+    let picks = Picks { base_branch: Some("main".into()), ..Picks::default() };
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-write a file", picks).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    git::run(&repo, &["fetch", "-q", "origin"]).unwrap();
+    assert_eq!(git::run(&repo, &["rev-parse", "main"]).unwrap(), git::run(&repo, &["rev-parse", "origin/main"]).unwrap(), "the local main moved up to origin's");
+    assert_eq!(git::current_branch(&repo).unwrap(), "other", "the checkout stays on its own branch");
+    assert!(view.agent.worktree.join("merged.txt").is_file());
+}
+
 #[tokio::test]
 async fn a_branch_moved_onto_what_was_merged_on_origin_counts_only_its_own_changes() {
     let fixture = Fixture::new("moved-onto-origin");

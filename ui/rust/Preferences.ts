@@ -65,7 +65,11 @@ clear_leftover_folders: boolean,
 /**
  * Agents look up the project's code in Vixen's code map instead of reading whole files.
  */
-code_map: boolean, editor: string, terminal: string, sound: string, 
+code_map: boolean, 
+/**
+ * A new task pulls the base branch first when the local one is only behind the remote's.
+ */
+pull_base_branch: boolean, editor: string, terminal: string, sound: string, 
 /**
  * Show a macOS banner when an agent needs you and Vixen is in the background.
  */

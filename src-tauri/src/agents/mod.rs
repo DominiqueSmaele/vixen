@@ -529,6 +529,9 @@ pub struct AgentOptions {
     pub clear_leftover_folders: bool,
     /// Agents get the code map's tools, and Vixen keeps a map of each project's code.
     pub code_map: bool,
+    /// When the local base branch is only behind the remote one, a new task pulls it first,
+    /// so the user's own checkout has what the task starts from.
+    pub pull_base: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
 }
@@ -553,6 +556,7 @@ impl Default for AgentOptions {
             subagents_pick_model: true,
             clear_leftover_folders: true,
             code_map: true,
+            pull_base: false,
             linear: None,
         }
     }
@@ -1834,6 +1838,7 @@ impl AgentManager {
         let repo = project.path.clone();
         let settings = project.settings.clone();
         let target = worktree.clone();
+        let pull_base = self.options.lock().unwrap().pull_base;
         let (commit, copied, notice) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, Option<Entry>), String> {
             let (commit, notice) = match (branch_from, fork) {
                 (archive::Branch::Existing { work }, _) => (git::add_worktree(&repo, &target, &branch)?, work.map(|work| archive::put_back_work(&target, &work))),
@@ -1845,11 +1850,19 @@ impl AgentManager {
                 // Vixen's own. Otherwise what was merged on the remote isn't left out.
                 (archive::Branch::New, None) if picked || base.starts_with(BRANCH_PREFIX) => (git::create_worktree(&repo, &target, &branch, &base)?, None),
                 (archive::Branch::New, None) => {
-                    let start = git::freshest_start(&repo, &base);
-                    let note = (start != base).then(|| Entry::Notice {
-                        text: format!("Started from {start}, which has commits your local {base} doesn't have yet. Pull {base} to get them in your own checkout too."),
-                        is_error: false,
-                    });
+                    let mut start = git::freshest_start(&repo, &base);
+                    let mut text = None;
+                    if start != base {
+                        // Pulled, both start from the same commit; if git refuses, the task still starts from the remote's.
+                        text = Some(if pull_base && git::fast_forward(&repo, &base, &start).is_ok() {
+                            let pulled = format!("Pulled {start} into your local {base} first.");
+                            start.clone_from(&base);
+                            pulled
+                        } else {
+                            format!("Started from {start}, which has commits your local {base} doesn't have yet. Pull {base} to get them in your own checkout too.")
+                        });
+                    }
+                    let note = text.map(|text| Entry::Notice { text, is_error: false });
                     (git::create_worktree(&repo, &target, &branch, &start)?, note)
                 }
             };
