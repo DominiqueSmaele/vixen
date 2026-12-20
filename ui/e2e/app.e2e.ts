@@ -1406,6 +1406,35 @@ test('a message that can’t be sent goes back in the composer with its image', 
     await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
 });
 
+test('Enter pressed twice in the new-task composer starts one task', async () => {
+    const page = await open();
+    await page.eval(`window.vixenFake.hold('create_agent')`);
+    await page.click('#new-agent-input');
+    await page.type('Add a sitemap.');
+    await page.press('Enter');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the task to start');
+    await page.eval(`window.vixenFake.release('create_agent')`);
+    await page.waitFor(`document.querySelector('.crumb-title')`, 'the new task to open');
+    expect(await page.calls('create_agent')).toHaveLength(1);
+});
+
+test('Send comment clicked twice sends the comments on the diff once', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.activeElement?.id === 'comment-input'`, 'the comment box');
+    await page.type('Use the port from the environment.');
+    await page.click('[data-action="add-comment"]');
+    await page.eval(`window.vixenFake.hold('send_to_agent')`);
+    await page.click('[data-action="send-comments"]');
+    await page.click('[data-action="send-comments"]');
+    await page.eval(`window.vixenFake.release('send_to_agent')`);
+    await page.waitFor(`!document.querySelector('[data-action="send-comments"]')`, 'the comments to be sent');
+    expect(await page.calls('send_to_agent')).toHaveLength(1);
+});
+
 test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
     const page = await open();
     await page.eval(`(async () => {

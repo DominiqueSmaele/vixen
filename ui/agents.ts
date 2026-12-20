@@ -2377,12 +2377,16 @@ async function removeProject(id: string | undefined): Promise<void> {
 /** Runs an action unless the same one, such as `send:` and an agent's id, is still under way, as when Enter is pressed twice. */
 const once = Agents.oneAtATime();
 
-async function startAgent(projectId: string | undefined, prompt: string): Promise<void> {
-    if (!prompt.trim()) return;
+function startAgent(projectId: string | undefined, prompt: string): Promise<void> {
+    if (!prompt.trim()) return Promise.resolve();
     if (!projectId) {
         toast('Choose a project below the box first, or No project to just ask.', 'error');
-        return;
+        return Promise.resolve();
     }
+    return once(`start:${projectId}`, () => createAgent(projectId, prompt));
+}
+
+async function createAgent(projectId: string, prompt: string): Promise<void> {
     const images = uploads(`new:${projectId}`);
     const choice = agentState.modelChoice ? Settings.parseChoice(agentState.modelChoice) : null;
     const effort = agentState.effortChoice;
@@ -2573,13 +2577,16 @@ function addDiffComment(agent: AgentView): void {
 }
 
 /** Send the comments on the diff as one follow-up, and go back to the conversation. */
-async function sendDiffComments(agent: AgentView): Promise<void> {
-    const comments = agentState.diffComments[agent.id] ?? [];
-    if (!comments.length) return;
-    await call('send_to_agent', { id: agent.id, text: Agents.commentsMessage(comments) });
-    agentState.diffComments[agent.id] = [];
-    agentState.view = 'chat';
-    renderAgentMain();
+function sendDiffComments(agent: AgentView): Promise<void> {
+    return once(`comments:${agent.id}`, async () => {
+        const comments = agentState.diffComments[agent.id] ?? [];
+        if (!comments.length) return;
+        await call('send_to_agent', { id: agent.id, text: Agents.commentsMessage(comments) });
+        // Only the ones sent: a comment added meanwhile waits for the next Send.
+        agentState.diffComments[agent.id] = (agentState.diffComments[agent.id] ?? []).filter((comment) => !comments.includes(comment));
+        agentState.view = 'chat';
+        renderAgentMain();
+    });
 }
 
 /** Open the new-task composer with an agent's task, to change and start again. */
