@@ -2223,6 +2223,21 @@ async fn a_pull_request_that_couldnt_be_aimed_at_the_new_base_says_so() {
     fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("Change its base on GitHub.")).await;
 }
 
+#[tokio::test]
+async fn a_task_others_build_on_stays_out_of_the_archive_and_a_fork_builds_on_the_same_task() {
+    let fixture = Fixture::new("stack-archive-fork");
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "please-write", stacked_on(&below)).unwrap().agent.id;
+    fixture.wait_for(&above, AgentStatus::Idle).await;
+    let refused = fixture.manager.archive(&below).await.unwrap_err();
+    assert!(refused.contains("builds on this task, so it can't be archived yet"), "{refused}");
+
+    let entry = fixture.manager.transcript(&above).unwrap().iter().position(|entry| matches!(entry, Entry::User { .. })).unwrap();
+    let fork = fixture.manager.fork(&above, Some(entry)).unwrap().agent;
+    assert_eq!(fork.stacked_on.as_deref(), Some(below.as_str()), "it moves with the task it was forked from");
+}
+
 fn stacked_on(id: &str) -> Picks {
     Picks { stacked_on: Some(id.to_string()), ..Picks::default() }
 }
