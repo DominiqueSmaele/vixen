@@ -108,13 +108,15 @@ pub fn gh(launch: &Launch) -> Result<PathBuf, String> {
 
 /// Merge the pull request at `url` on GitHub: as a merge commit, or squashed or rebased where the
 /// repository only allows those. Its branch stays: deleting it would touch the worktree's checkout.
-/// True when its commits went in as they are, false when they were squashed or rebased.
-pub fn merge(launch: &Launch, url: &str) -> Result<bool, String> {
+/// Only while its head is still `head`, the commit its checks ran on. True when its commits
+/// went in as they are, false when they were squashed or rebased.
+pub fn merge(launch: &Launch, url: &str, head: &str) -> Result<bool, String> {
     let gh = gh(launch)?;
     let mut refused = String::new();
     for method in ["--merge", "--squash", "--rebase"] {
+        // Only the head whose checks passed: GitHub refuses if anything was pushed since.
         let output = std::process::Command::new(&gh)
-            .args(["pr", "merge", url, method])
+            .args(["pr", "merge", url, method, "--match-head-commit", head])
             .env_clear()
             .envs(launch.env.clone())
             .stdin(Stdio::null())

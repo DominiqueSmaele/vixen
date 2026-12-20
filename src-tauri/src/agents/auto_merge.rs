@@ -289,9 +289,18 @@ impl AgentManager {
         if files != wish.pushed || (wish.review && wish.approved != wish.pushed) {
             return false;
         }
+        // Only what Vixen pushed: commits from elsewhere, such as GitHub's Update branch, weren't
+        // reviewed or checked here.
+        let head = view["headRefOid"].as_str().unwrap_or_default().to_string();
+        let worktree = agent.worktree.clone();
+        let ours = tokio::task::spawn_blocking(move || git::run(&worktree, &["rev-parse", "HEAD"]).ok()).await.ok().flatten();
+        if head.is_empty() || ours.as_deref().map(str::trim) != Some(head.as_str()) {
+            self.give_up(id, "The pull request has commits Vixen didn't push, so it stopped merging it on its own. Look at it on GitHub, and merge it there.");
+            return false;
+        }
         let launch = self.launch.clone();
         let target = url.to_string();
-        let merged = tokio::task::spawn_blocking(move || pull_request::merge(launch.wait(), &target)).await.map_err(|e| e.to_string()).and_then(|merged| merged);
+        let merged = tokio::task::spawn_blocking(move || pull_request::merge(launch.wait(), &target, &head)).await.map_err(|e| e.to_string()).and_then(|merged| merged);
         match merged {
             Ok(kept) => {
                 let _ = self.update(id, |saved| {
@@ -311,6 +320,8 @@ impl AgentManager {
                 let _ = self.archive(id).await;
                 true
             }
+            // Pushed to since it was looked at: the next look sees what changed.
+            Err(error) if error.to_lowercase().contains("head branch was modified") => false,
             Err(error) => {
                 self.give_up(id, &format!("Vixen couldn't merge the pull request: {error}"));
                 false

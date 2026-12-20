@@ -2094,8 +2094,8 @@ async fn a_task_with_a_remote_gets_a_pull_request_that_is_merged_once_its_checks
     git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
     git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
     let root = merging_gh(&fixture);
-    let pr = |rollup: Value| json!({"state": "OPEN", "headRefOid": "abc", "reviews": [], "comments": [], "reviewDecision": "", "statusCheckRollup": rollup});
-    std::fs::write(root.join("pr.json"), pr(json!([{"name": "tests", "status": "IN_PROGRESS", "conclusion": ""}])).to_string()).unwrap();
+    let pr = |head: &str, rollup: Value| json!({"state": "OPEN", "headRefOid": head, "reviews": [], "comments": [], "reviewDecision": "", "statusCheckRollup": rollup});
+    std::fs::write(root.join("pr.json"), pr("abc", json!([{"name": "tests", "status": "IN_PROGRESS", "conclusion": ""}])).to_string()).unwrap();
     std::fs::write(root.join("inline.json"), "[]").unwrap();
 
     fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
@@ -2108,14 +2108,47 @@ async fn a_task_with_a_remote_gets_a_pull_request_that_is_merged_once_its_checks
     assert!(agent.pull_request.is_some(), "a pull request was opened");
     assert!(git::run(&remote, &["rev-parse", "--verify", &agent.branch]).is_ok(), "the branch was pushed");
 
+    let head = git::run(&remote, &["rev-parse", &agent.branch]).unwrap().trim().to_string();
+    std::fs::write(root.join("pr.json"), pr(&head, json!([{"name": "tests", "status": "IN_PROGRESS", "conclusion": ""}])).to_string()).unwrap();
     fixture.manager.check_pull_requests().await;
     assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"), "not while a check runs");
 
-    std::fs::write(root.join("pr.json"), pr(json!([{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}])).to_string()).unwrap();
+    // Pushed to between the look and the merge: GitHub refuses, and Vixen looks again.
+    std::fs::write(root.join("pr.json"), pr(&head, json!([{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}])).to_string()).unwrap();
+    std::fs::write(root.join("pushed-since"), "").unwrap();
     fixture.manager.check_pull_requests().await;
-    assert!(std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge https://github.com/acme/app/pull/7 --merge"), "merged once green");
+    assert!(fixture.manager.agent(&id).unwrap().merge_when_ready.on, "it still merges when ready");
+    std::fs::remove_file(root.join("pushed-since")).unwrap();
+
+    fixture.manager.check_pull_requests().await;
+    let asked = std::fs::read_to_string(root.join("gh.log")).unwrap();
+    assert!(asked.contains(&format!("pr merge https://github.com/acme/app/pull/7 --merge --match-head-commit {head}")), "merged once green, only as checked: {asked}");
     fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.archived.is_some())).await;
     assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Merged the pull request on its own"));
+}
+
+#[tokio::test]
+async fn a_pull_request_with_commits_vixen_didnt_push_isnt_merged_on_its_own() {
+    let fixture = Fixture::new("merge-foreign-head");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    // GitHub's Update branch, say, put a commit on top that Vixen never saw.
+    let pr = json!({"state": "OPEN", "headRefOid": "0123456789abcdef0123456789abcdef01234567", "reviews": [], "comments": [], "reviewDecision": "", "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]});
+    std::fs::write(root.join("pr.json"), pr.to_string()).unwrap();
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+
+    fixture.manager.check_pull_requests().await;
+    assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"), "not merged");
+    assert!(!fixture.manager.agent(&id).unwrap().merge_when_ready.on, "it stopped merging on its own");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("has commits Vixen didn't push"));
 }
 
 #[tokio::test]
@@ -2159,6 +2192,14 @@ async fn a_task_squashed_when_merged_on_its_own_has_its_commits_taken_off_the_ta
     let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
     std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
 
+    let pushed = fixture.manager.agent(&below).unwrap().branch;
+    let head = git::run(&remote, &["rev-parse", &pushed]).unwrap().trim().to_string();
+    std::fs::write(
+        root.join("pr.json"),
+        json!({"state": "OPEN", "headRefOid": head, "reviews": [], "comments": [], "reviewDecision": "", "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]})
+            .to_string(),
+    )
+    .unwrap();
     fixture.manager.check_pull_requests().await;
     assert!(std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge https://github.com/acme/app/pull/7 --squash"), "squashed, as the repository only allows");
     fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty() && agent.base_branch == "main")).await;
@@ -5463,7 +5504,7 @@ fn merging_gh(fixture: &Fixture) -> PathBuf {
     let (bin, root) = (fixture.test.root.join("bin"), fixture.test.root.clone());
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        "#!/bin/sh\necho \"$*\" >> '{root}/gh.log'\ncase \"$1 $2\" in\n  'pr create') echo 'https://github.com/acme/app/pull/7' ;;\n  'pr view') cat '{root}/pr.json' ;;\n  'pr merge') if [ -f '{root}/squash-only' ] && [ \"$4\" = --merge ]; then echo 'Merge commits are not allowed on this repository' >&2; exit 1; fi ;;\n  api*) cat '{root}/inline.json' ;;\nesac\n",
+        "#!/bin/sh\necho \"$*\" >> '{root}/gh.log'\ncase \"$1 $2\" in\n  'pr create') echo 'https://github.com/acme/app/pull/7' ;;\n  'pr view') cat '{root}/pr.json' ;;\n  'pr merge') if [ \"$5 $6\" != \"--match-head-commit $(sed -n 's/.*\"headRefOid\": *\"\\([^\"]*\\)\".*/\\1/p' '{root}/pr.json')\" ] || [ -f '{root}/pushed-since' ]; then echo 'GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)' >&2; exit 1; fi; if [ -f '{root}/squash-only' ] && [ \"$4\" = --merge ]; then echo 'Merge commits are not allowed on this repository' >&2; exit 1; fi ;;\n  api*) cat '{root}/inline.json' ;;\nesac\n",
         root = root.display()
     );
     std::fs::write(bin.join("gh"), script).unwrap();
