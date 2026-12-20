@@ -37,12 +37,14 @@ pub struct MergeWhenReady {
     pub quiet_head: Option<String>,
 }
 
-/// What a reviewer concluded, from the verdict line its instructions ask it to end with.
+/// What a reviewer concluded, from the verdict line its instructions ask it to end with. Only
+/// exactly "ready to merge" approves: "almost ready to merge" or "isn't ready to merge" don't.
 pub fn verdict(review: &str) -> Option<bool> {
-    let line = review.lines().rev().map(|line| line.trim().trim_matches(|c| c == '*' || c == '_' || c == '`').trim()).find(|line| !line.is_empty())?;
+    let markup = |c: char| matches!(c, '*' | '_' | '`');
+    let line = review.lines().rev().map(|line| line.trim().trim_matches(markup).trim()).find(|line| !line.is_empty())?;
     let said = line.to_lowercase();
-    let said = said.strip_prefix("verdict")?.trim_start_matches([':', '*', ' ']);
-    if said.contains("not ready") || said.contains("needs changes") || said.contains("need changes") { Some(false) } else { Some(said.contains("ready to merge")) }
+    let said = said.strip_prefix("verdict")?.trim_start_matches(|c: char| c == ':' || c == ' ' || markup(c));
+    Some(said.trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()) == "ready to merge")
 }
 
 /// Whether a pull request may be merged now, as `gh pr view` describes it.
@@ -346,6 +348,10 @@ mod tests {
         assert_eq!(verdict("1. A bug.\n\n**Verdict: needs changes**"), Some(false));
         assert_eq!(verdict("Verdict: not ready to merge\n"), Some(false));
         assert_eq!(verdict("It's ready to merge."), None, "only the verdict line counts");
+        assert_eq!(verdict("**Verdict:** Ready to merge."), Some(true));
+        assert_eq!(verdict("Verdict: isn't ready to merge"), Some(false));
+        assert_eq!(verdict("Verdict: almost ready to merge"), Some(false));
+        assert_eq!(verdict("Verdict: ready to merge after one fix"), Some(false));
         assert_eq!(verdict(""), None);
     }
 
