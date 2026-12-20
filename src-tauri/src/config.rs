@@ -117,16 +117,26 @@ fn default_smtp_port() -> u16 {
     DEFAULT_SMTP_PORT
 }
 
-/// What's saved at `path`, if it's there and reads. One that doesn't read is moved aside as
-/// `<name>.unreadable-<time>`, so saving afresh doesn't destroy what someone may yet recover.
+/// What's saved at `path`, if it's there and reads. One that is there but doesn't read (cut
+/// short, not UTF-8, not allowed to be read) is moved aside as `<name>.unreadable-<time>`, so
+/// saving afresh doesn't destroy what someone may yet recover. Only a missing file is None
+/// without more ado.
 pub(crate) fn read_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let json = std::fs::read_to_string(path).ok()?;
-    if let Ok(saved) = serde_json::from_str(&json) {
-        return Some(saved);
-    }
+    let problem = match std::fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => error.to_string(),
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(saved) => return Some(saved),
+            Err(error) => error.to_string(),
+        },
+    };
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or_default();
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let _ = std::fs::rename(path, path.with_file_name(format!("{name}.unreadable-{stamp}")));
+    let aside = path.with_file_name(format!("{name}.unreadable-{stamp}"));
+    match std::fs::rename(path, &aside) {
+        Ok(()) => eprintln!("Vixen couldn't read {} ({problem}), so it starts afresh. The old file is kept as {}.", path.display(), aside.display()),
+        Err(error) => eprintln!("Vixen couldn't read {} ({problem}), nor move it aside ({error}).", path.display()),
+    }
     None
 }
 
@@ -517,6 +527,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(old.as_deref(), Some(r#"{"smtp_port": 2600, "schedules": [ broken"#), "what it had is kept beside it: {kept:?}");
         assert!(kept.contains(&"config.json".to_string()), "and the new one saved");
+    }
+
+    #[test]
+    fn a_config_that_cant_be_read_at_all_is_moved_aside_not_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("vixen-config-unopenable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (not_utf8, locked) = (folder.join("not-utf8.json"), folder.join("locked.json"));
+        std::fs::write(&not_utf8, b"{\"smtp_port\": 2600, \"preferences\": {\"instructions\": \"\xff\"}}").unwrap();
+        std::fs::write(&locked, r#"{"smtp_port": 2600}"#).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        Config::load(&not_utf8).save();
+        Config::load(&locked).save();
+
+        let kept: Vec<String> = std::fs::read_dir(&folder).unwrap().filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        for entry in std::fs::read_dir(&folder).unwrap().filter_map(Result::ok) {
+            let _ = std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(kept.iter().any(|name| name.starts_with("not-utf8.json.unreadable-")), "a file that isn't UTF-8 is kept: {kept:?}");
+        assert!(kept.iter().any(|name| name.starts_with("locked.json.unreadable-")), "so is one Vixen may not open: {kept:?}");
     }
 
     #[test]
