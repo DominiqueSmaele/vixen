@@ -260,7 +260,8 @@ impl AgentManager {
             .as_ref()
             .map(|_| format!("origin/{}", agent.branch))
             .into_iter()
-            .chain(agent.restack.drop.as_ref().and_then(|dropped| dropped.onto.clone()))
+            // Another task's branch, as the one below in a stack of three, is here already.
+            .chain(agent.restack.drop.as_ref().and_then(|dropped| dropped.onto.clone()).filter(|onto| onto.starts_with("origin/")))
             .collect();
         if !wanted.is_empty() {
             let worktree = agent.worktree.clone();
@@ -294,6 +295,7 @@ impl AgentManager {
                 }
             });
             let _ = self.note(id, format!("Took the commits of “{title}” off this branch."), false);
+            self.rewritten(&agent, &title);
         }
         if let Some(title) = agent.restack.pull.clone() {
             let (worktree, branch, own) = (agent.worktree.clone(), agent.branch.clone(), agent.title.clone());
@@ -307,6 +309,26 @@ impl AgentManager {
         }
         self.emit_agent(id);
         self.measure(id).await
+    }
+
+    /// Task `below`'s branch was rewritten without the commits of “`title`”: the tasks built on
+    /// it still have them, and its old copies of its own. They go on top of the new branch.
+    fn rewritten(&self, below: &Agent, title: &str) {
+        for id in self.above(&below.id) {
+            let marked = self.update(&id, |saved| {
+                if saved.agent.base_commit.is_empty() {
+                    return None;
+                }
+                saved.agent.restack.drop = Some(Dropped { title: title.to_string(), upto: saved.agent.base_commit.clone(), onto: Some(below.branch.clone()) });
+                saved.agent.restack.told = false;
+                let text = format!("“{}”, which this task builds on, lost the commits of “{title}”. Vixen takes them off this branch too.", below.title);
+                Some(saved.transcript.push(Entry::Notice { text, is_error: false }))
+            });
+            if let Ok(Some(index)) = marked {
+                self.emit_entry(&id, index);
+                self.settle_soon(&id);
+            }
+        }
     }
 
     /// Whether Vixen is changing task `id`'s branch for its stack right now.

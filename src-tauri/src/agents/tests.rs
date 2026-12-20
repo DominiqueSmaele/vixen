@@ -2414,6 +2414,31 @@ async fn in_a_stack_of_three_merging_the_middle_task_leaves_the_top_one_building
 }
 
 #[tokio::test]
+async fn in_a_stack_of_three_discarding_the_bottom_task_keeps_its_work_off_the_top_one_too() {
+    let fixture = Fixture::new("stack-three-discarded");
+    let bottom = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&bottom, AgentStatus::Idle).await;
+    let middle = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&bottom)).unwrap().agent.id;
+    let middle_worktree = fixture.wait_for(&middle, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(middle_worktree.join("middle.txt"), "middle\n").unwrap();
+    let top = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&middle)).unwrap().agent.id;
+    let top_worktree = fixture.wait_for(&top, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(top_worktree.join("top.txt"), "top\n").unwrap();
+
+    fixture.manager.discard(&bottom).await.unwrap();
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&top).unwrap()).contains("Took the commits of")).await;
+    fixture.wait_until(|| [&middle, &top].iter().all(|id| fixture.manager.agent(id).is_ok_and(|agent| agent.restack.is_empty()))).await;
+    assert!(!top_worktree.join("made.txt").exists(), "the discarded work is gone from the top task too");
+    assert!(top_worktree.join("middle.txt").is_file() && top_worktree.join("top.txt").is_file(), "the work of the two left stays");
+
+    fixture.manager.merge(&top, "Add top").await.unwrap();
+    assert!(!middle_worktree.join("made.txt").exists(), "merging the top task doesn't bring it back below");
+    fixture.manager.merge(&middle, "Add middle and top").await.unwrap();
+    assert!(fixture.test.repo.join("middle.txt").is_file() && fixture.test.repo.join("top.txt").is_file());
+    assert!(!fixture.test.repo.join("made.txt").exists(), "the discarded task's work never reaches main");
+}
+
+#[tokio::test]
 async fn a_stacked_task_is_not_merged_or_pushed_while_the_task_below_works() {
     let fixture = Fixture::new("stack-below-busy");
     let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
