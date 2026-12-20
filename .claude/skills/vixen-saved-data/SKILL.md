@@ -10,7 +10,7 @@ People upgrade Vixen and keep their files. A file the new version can't read is 
 | File | Read by | When it doesn't parse |
 |---|---|---|
 | `config.json` (`Config`, `Preferences`) | `Config::load` via `config::read_or_set_aside` | Moved aside as `config.json.unreadable-<time>`; **every setting goes back to default** |
-| `agents/<id>.json` (`Saved` in `agents/mod.rs`) | `AgentManager::new` | **The task disappears** from the list (skipped with `continue`) |
+| `agents/<id>.json` (`Saved` in `agents/mod.rs`) | `AgentManager::new` | Logged and left as it is; **the task disappears** from the list, and leftover folders stop being cleared by themselves |
 | `projects.json` | `AgentManager::new` via `config::read_or_set_aside` | Set aside; **every project disappears** from the list |
 | Spending ledger | `config::read_or_set_aside` | Set aside; spending starts from zero |
 

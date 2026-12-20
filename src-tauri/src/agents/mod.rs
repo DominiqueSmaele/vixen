@@ -729,8 +729,18 @@ impl AgentManager {
 
         let mut agents = HashMap::new();
         for entry in std::fs::read_dir(data_dir.join("agents")).into_iter().flatten().flatten() {
-            let Some(mut saved) = std::fs::read_to_string(entry.path()).ok().and_then(|json| serde_json::from_str::<Saved>(&json).ok()) else {
+            if !is_task_file(&entry.path()) {
                 continue;
+            }
+            // One that doesn't read stays as it is, for a newer Vixen that wrote it or for
+            // recovering by hand: only tasks that loaded are ever saved, so nothing overwrites it.
+            let read = std::fs::read(entry.path()).map_err(|e| e.to_string()).and_then(|json| serde_json::from_slice::<Saved>(&json).map_err(|e| e.to_string()));
+            let mut saved = match read {
+                Ok(saved) => saved,
+                Err(error) => {
+                    eprintln!("Vixen couldn't read the task in {} ({error}), so it leaves it out.", entry.path().display());
+                    continue;
+                }
             };
             saved.transcript.expire_permissions();
             match saved.agent.status {
@@ -3289,6 +3299,12 @@ fn check_effort(effort: Option<&str>) -> Result<(), String> {
 
 /// Where the spending ledger is kept in the data folder.
 const SPENDING_FILE: &str = "spending.json";
+
+/// Whether a file in the data folder's `agents` is a task: `<id>.json`, not its engine's
+/// conversation `<id>.engine.json`, nor an unfinished save an older Vixen left as `<id>.tmpN`.
+pub(super) fn is_task_file(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "json") && path.file_stem().is_some_and(|stem| !stem.to_string_lossy().contains('.'))
+}
 
 /// Where the projects are kept in the data folder.
 const PROJECTS_FILE: &str = "projects.json";

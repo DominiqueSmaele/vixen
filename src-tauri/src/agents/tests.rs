@@ -7030,3 +7030,32 @@ fn a_save_that_fails_says_why_and_leaves_the_old_file_and_no_temporary_one() {
     names.sort();
     assert_eq!(names, ["blocked.json", "projects.json"], "and no temporary file is left behind");
 }
+
+#[tokio::test]
+async fn only_task_files_load_and_one_that_doesnt_read_is_left_alone_with_the_folders_it_may_own() {
+    let fixture = Fixture::new("task-files");
+    let created = fixture.manager.create(&fixture.project.id, "Fix the mail filter").unwrap();
+    let id = created.agent.id.clone();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.stop_all();
+    let agents = fixture.test.root.join("data").join("agents");
+    let saved = std::fs::read_to_string(agents.join(format!("{id}.json"))).unwrap();
+    // An unfinished save an older Vixen left beside the task, holding an older version of it.
+    std::fs::write(agents.join(format!("{id}.tmp7")), saved.replace("Fix the mail filter", "An older title")).unwrap();
+    // A task a newer Vixen wrote, working in a clean worktree that has been left alone a while.
+    let theirs = created.agent.worktree.parent().unwrap().join("theirs");
+    git::run(&fixture.test.repo, &["worktree", "add", "-b", "vixen/theirs", &theirs.to_string_lossy()]).unwrap();
+    std::fs::File::open(&theirs).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_hours(2)).unwrap();
+    let newer = json!({"agent": {"id": "newer", "title": "From a newer Vixen", "worktree": theirs, "status": "dreaming"}}).to_string();
+    std::fs::write(agents.join("newer.json"), &newer).unwrap();
+
+    let reopened = Fixture::manager(&fixture.test, fixture.host.clone());
+    let views = reopened.views();
+    let cleared = reopened.clear_leftover_folders().await;
+    reopened.stop_all();
+
+    assert_eq!(views.iter().map(|view| view.agent.title.as_str()).collect::<Vec<_>>(), ["Fix the mail filter"], "the task loads from its own file only");
+    assert_eq!(std::fs::read_to_string(agents.join("newer.json")).unwrap(), newer, "a task that doesn't read stays as it was, for the Vixen that wrote it");
+    assert_eq!(cleared, 0, "nobody can tell which folders it owns");
+    assert!(theirs.exists());
+}
