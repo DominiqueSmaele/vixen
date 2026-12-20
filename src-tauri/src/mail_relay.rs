@@ -177,6 +177,10 @@ async fn release_trusting(
     if sender.is_empty() {
         return Err("This mail has no sender. Enter one under Sender in Settings > Mail.".into());
     }
+    // The mail's own From is whatever the app wrote, and goes into the MAIL FROM command.
+    if check_address(&sender).is_err() {
+        return Err(format!("This mail's sender, “{sender}”, isn't an email address. Enter one under Sender in Settings > Mail."));
+    }
     // The stored bytes, not the text shown: a mail in Latin-1 or with 8-bit parts goes on unchanged.
     let raw = store.source(id)?;
     deliver(relay, password, &raw, &sender, &addresses, trusted).await?;
@@ -552,6 +556,27 @@ mod tests {
         assert!(commands.contains(&"MAIL FROM:<shop@example.com> BODY=8BITMIME".to_string()), "{commands:?}");
         let dotted = b"From: shop@example.com\r\nSubject: \xe9t\xe9\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\xe9t\xe9 \xff\xfe\x80\r\n..dot\r\n\r\n";
         assert_eq!(message, dotted, "{}", String::from_utf8_lossy(&message));
+    }
+
+    #[tokio::test]
+    async fn a_mail_whose_sender_isnt_an_address_is_not_sent_on() {
+        let dir = std::env::temp_dir().join(format!("vixen-relay-bad-sender-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = MailStore::open(dir);
+        let id = store.add(b"From: Shop <shop at example>\r\nSubject: Hi\r\n\r\nHi\r\n".to_vec(), vec![], None).unwrap().id;
+        let (port, heard) = recording_server().await;
+        let relay = Relay { host: "127.0.0.1".into(), port, security: "none".into(), ..Relay::default() };
+
+        let error = release(&store, &relay, None, &id, "me@real.example").await.unwrap_err();
+
+        assert!(error.contains("isn't an email address") && error.contains("Settings > Mail"), "{error}");
+        assert!(!heard.is_finished(), "nothing reached the server");
+        heard.abort();
+
+        let (port, heard) = recording_server().await;
+        let with_sender = Relay { port, from: "qa@company.example".into(), ..relay };
+        release(&store, &with_sender, None, &id, "me@real.example").await.unwrap();
+        assert!(heard.await.unwrap().0.contains(&"MAIL FROM:<qa@company.example>".to_string()), "the sender from Settings stands in");
     }
 
     #[test]
