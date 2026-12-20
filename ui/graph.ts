@@ -313,6 +313,8 @@ function bindOnce(): void {
         showTip(event);
     });
     const letGo = () => {
+        // Closed, the graph's insides are gone, and there's nothing to let go of.
+        if (box.hidden) return;
         graphState.drag = null;
         graphState.hovered = null;
         need('#graph-tip').hidden = true;

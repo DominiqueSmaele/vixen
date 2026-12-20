@@ -1796,6 +1796,12 @@ test('a drag on the code map released outside the window, or a pointer that leav
     await page.eval(`document.querySelector('#graph-tip').hidden = false`);
     await page.eval(`document.documentElement.dispatchEvent(new MouseEvent('mouseleave'))`);
     expect(await page.eval<boolean>(`document.querySelector('#graph-tip').hidden`), 'the tip goes with the pointer').toBe(true);
+
+    // Closed, there's nothing to let go of: leaving the window then is no error.
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#code-graph').hidden`, 'the graph to close');
+    await page.eval(`window.dispatchEvent(new Event('blur')); document.documentElement.dispatchEvent(new MouseEvent('mouseleave'))`);
+    expect(await page.problems()).toEqual([]);
 });
 
 test('a task chosen from ⌘K over the code map closes the map, so the task shows', async () => {
