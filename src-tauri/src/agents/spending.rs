@@ -3,6 +3,8 @@
 //! An agent only keeps what it spent in all, without dates; this ledger dates each turn's
 //! cost as it comes, from the version that started keeping it.
 
+use std::collections::{HashMap, HashSet};
+
 use jiff::ToSpan;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,9 @@ pub struct Spent {
     /// Empty is the provider's default model.
     #[serde(default)]
     pub model: String,
+    /// The task it was spent on; empty in ledgers saved before tasks were dated.
+    #[serde(default)]
+    pub task_id: String,
     pub cost_usd: f64,
 }
 
@@ -183,11 +188,20 @@ impl Ledger {
         if cost.cost_usd <= 0.0 || !cost.cost_usd.is_finite() {
             return;
         }
-        let same = |spent: &&mut Spent| spent.day == today && spent.project_id == cost.project_id && spent.provider == cost.provider && spent.model == cost.model;
+        let same = |spent: &&mut Spent| {
+            spent.day == today && spent.project_id == cost.project_id && spent.provider == cost.provider && spent.model == cost.model && spent.task_id == cost.task_id
+        };
         if let Some(spent) = self.days.iter_mut().find(same) {
             spent.cost_usd += cost.cost_usd;
         } else {
-            self.days.push(Spent { day: today.into(), project_id: cost.project_id.into(), provider: cost.provider.into(), model: cost.model.into(), cost_usd: cost.cost_usd });
+            self.days.push(Spent {
+                day: today.into(),
+                project_id: cost.project_id.into(),
+                provider: cost.provider.into(),
+                model: cost.model.into(),
+                task_id: cost.task_id.into(),
+                cost_usd: cost.cost_usd,
+            });
         }
         let task = self.task(today, cost.task_id, cost.title, cost.project_id);
         task.cost_usd += cost.cost_usd;
@@ -299,8 +313,24 @@ impl Ledger {
                 day = next;
             }
         }
-        let mut tasks: Vec<&TaskRecord> = self.tasks.iter().filter(|task| task.cost_usd > 0.0 && in_range(&task.last_day)).collect();
-        tasks.sort_by(|a, b| b.cost_usd.total_cmp(&a.cost_usd).then_with(|| a.id.cmp(&b.id)));
+        // What each task spent on these days, not in all: one that spent weeks ago and ended
+        // today spent nothing this week. A task from before tasks were dated counts as it did.
+        let mut spent_in_range: HashMap<&str, f64> = HashMap::new();
+        for spent in counted.iter().filter(|spent| !spent.task_id.is_empty()) {
+            *spent_in_range.entry(spent.task_id.as_str()).or_default() += spent.cost_usd;
+        }
+        let dated: HashSet<&str> = self.days.iter().map(|spent| spent.task_id.as_str()).filter(|id| !id.is_empty()).collect();
+        let cost_of = |task: &TaskRecord| {
+            if dated.contains(task.id.as_str()) {
+                spent_in_range.get(task.id.as_str()).copied().unwrap_or(0.0)
+            } else if in_range(&task.last_day) {
+                task.cost_usd
+            } else {
+                0.0
+            }
+        };
+        let mut tasks: Vec<(&TaskRecord, f64)> = self.tasks.iter().map(|task| (task, cost_of(task))).filter(|(_, cost)| *cost > 0.0).collect();
+        tasks.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
         let ended = |outcome: Outcome| {
             let count = self.tasks.iter().filter(|task| task.outcome == Some(outcome) && task.ended_on.as_deref().is_some_and(in_range)).count();
             u32::try_from(count).unwrap_or(u32::MAX)
@@ -315,7 +345,7 @@ impl Ledger {
             tasks: tasks
                 .into_iter()
                 .take(TOP_TASKS)
-                .map(|task| TaskCost { id: task.id.clone(), title: task.title.clone(), project_id: task.project_id.clone(), cost_usd: task.cost_usd, outcome: task.outcome })
+                .map(|(task, cost_usd)| TaskCost { id: task.id.clone(), title: task.title.clone(), project_id: task.project_id.clone(), cost_usd, outcome: task.outcome })
                 .collect(),
             merged: ended(Outcome::Merged),
             discarded: ended(Outcome::Discarded),
@@ -390,6 +420,31 @@ mod tests {
         );
         assert_eq!((history.merged, history.discarded), (2, 1), "a task's first ending counts, and one that spent nothing counts too");
         assert_eq!(ledger.history("2026-12-18", 30).tasks.len(), 3, "older tasks show for a longer stretch");
+    }
+
+    #[test]
+    fn a_task_counts_what_it_spent_in_the_days_shown_not_in_all() {
+        let mut ledger = Ledger::default();
+        let cost = |task_id, cost_usd| Turn { project_id: "shop", provider: "claude_code", model: "", task_id, title: "Long job", cost_usd };
+        ledger.add("2026-11-27", &cost("long", 40.0));
+        ledger.add("2026-12-17", &cost("long", 1.5));
+        ledger.end("2026-12-18", "long", "", "shop", Outcome::Merged);
+        let week = ledger.history("2026-12-18", 7);
+        assert_eq!(week.tasks.iter().map(|task| task.cost_usd).collect::<Vec<_>>(), [1.5], "this week's part, under the week's total");
+        assert!((week.total_usd - 1.5).abs() < 1e-9);
+        assert!((ledger.history("2026-12-18", 30).tasks[0].cost_usd - 41.5).abs() < 1e-9);
+
+        ledger.add("2026-11-27", &cost("old-only", 3.0));
+        assert!(ledger.history("2026-12-18", 7).tasks.iter().all(|task| task.id != "old-only"), "it spent nothing this week");
+    }
+
+    #[test]
+    fn a_task_in_a_ledger_saved_before_tasks_were_dated_counts_its_whole_cost_while_it_was_busy() {
+        let saved = r#"{"days":[{"day":"2026-12-17","project_id":"shop","provider":"claude_code","model":"","cost_usd":2.0}],
+            "tasks":[{"id":"cart","title":"Fix the cart","project_id":"shop","cost_usd":2.0,"last_day":"2026-12-17"}]}"#;
+        let read: Ledger = serde_json::from_str(saved).unwrap();
+        assert_eq!(read.days[0].task_id, "");
+        assert_eq!(read.history("2026-12-18", 7).tasks.iter().map(|task| (task.id.as_str(), task.cost_usd)).collect::<Vec<_>>(), [("cart", 2.0)]);
     }
 
     #[test]
