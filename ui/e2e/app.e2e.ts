@@ -1130,6 +1130,19 @@ test('the Webhooks view switches the tunnel on, gives each app its address, and 
     expect(await page.calls('replay_webhook')).toEqual([{ id: 'w1' }]);
 });
 
+test('agent instructions typed just before a setting is switched stay, and are saved with it', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('#settings-instructions');
+    await page.type('Run the tests first.');
+    await page.click('[data-toggle-pref="keep_awake"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the setting to be saved');
+    expect(await page.eval<string>(`document.querySelector('#settings-instructions').value`)).toBe('Run the tests first.');
+    const saved = (await page.calls('save_preferences')).at(0) as { preferences: { instructions: string; keep_awake: boolean } };
+    expect(saved.preferences).toMatchObject({ instructions: 'Run the tests first.', keep_awake: false });
+});
+
 test('Settings picks ngrok as the tunnel and saves its key in the Keychain', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

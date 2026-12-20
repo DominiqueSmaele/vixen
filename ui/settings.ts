@@ -1127,9 +1127,10 @@ async function setOpenAtLogin(enabled: boolean): Promise<void> {
 }
 
 function saveInstructionsSoon(text: string): void {
+    // Kept at once, so a setting changed meanwhile draws and saves them as typed.
+    loaded().preferences = Settings.withPreference(loaded().preferences, 'instructions', text);
     clearTimeout(settingsState.instructionsTimer);
     settingsState.instructionsTimer = window.setTimeout(async () => {
-        loaded().preferences = Settings.withPreference(loaded().preferences, 'instructions', text);
         await call('save_preferences', { preferences: loaded().preferences }).catch(() => {});
         const hint = $('#instructions-saved');
         if (hint) {
