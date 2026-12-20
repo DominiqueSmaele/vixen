@@ -642,8 +642,8 @@ function sectionAgents(agents: AgentView[]): Record<'attention' | 'working' | 'r
 }
 
 /**
- * Agents with the agents they started (a lead's workers, an author's reviewers) under
- * them, in the list's sections. A family goes where its most urgent member belongs.
+ * Agents with the agents they started (a lead's workers, an author's reviewers, and the
+ * workers' own reviewers) under them, in the list's sections. A family goes where its most urgent member belongs.
  * An agent whose parent isn't shown stands on its own.
  */
 function sectionFamilies(agents: AgentView[]): Sections {
@@ -651,7 +651,11 @@ function sectionFamilies(agents: AgentView[]): Sections {
     const byCreated = (a: AgentView, b: AgentView) => a.created_at.localeCompare(b.created_at);
     const families = agents
         .filter((agent) => !agent.parent_id || !shown.has(agent.parent_id))
-        .map((agent) => ({ agent, children: agents.filter((child) => child.parent_id === agent.id).sort(byCreated) }));
+        .map((agent) => {
+            // A worker's reviewer is the lead's grandchild: every descendant goes in the family.
+            const descendants = new Set(goingWith(agents, agent.id).slice(1));
+            return { agent, children: agents.filter((child) => descendants.has(child.id)).sort(byCreated) };
+        });
     const sections: Sections = { attention: [], working: [], queued: [], ready: [], settled: [] };
     for (const family of families) {
         const members = [family.agent, ...family.children];

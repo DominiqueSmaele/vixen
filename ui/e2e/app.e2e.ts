@@ -1755,6 +1755,25 @@ test('shift tab in the message box starts the next task in Plan, and again turns
     expect((await page.calls('create_agent'))[0].permissionMode).toBe('plan');
 });
 
+test("a worker's reviewer shows under the lead and is reached with ⌘⇧]", async () => {
+    const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', status: 'working', base_commit: 'abc123' });
+    const worker = agent({ id: 'points', role: 'worker', parent_id: 'lead', project_id: 'shop', title: 'Award points for each order', status: 'working', base_commit: 'abc123' });
+    const reviewer = agent({
+        id: 'points-review',
+        role: 'reviewer',
+        parent_id: 'points',
+        project_id: 'shop',
+        title: 'Review the points',
+        status: 'working',
+        base_commit: 'abc123',
+    });
+    const page = await open({ agents: [lead, worker, reviewer] });
+    await page.waitFor(`document.querySelector('.task-child[data-agent="points-review"]')`, 'the reviewer under the lead');
+    await openTask(page, 'points');
+    await page.press('}', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('.task-card.selected')?.dataset.agent === 'points-review'`, '⌘⇧] to reach the reviewer');
+});
+
 test('a lead and each of its workers show their own mode on the bar', async () => {
     const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', branch: 'vixen/build-the-loyalty-programme', base_commit: 'abc123' });
     const worker = (id: string, title: string, permission_mode: string | null) =>

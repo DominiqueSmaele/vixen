@@ -447,6 +447,24 @@ test('agents started by another agent are listed under it, in its most urgent se
     expect(logic.roleLabel(agents[3])).toBe('');
 });
 
+test("a worker's reviewer is listed in its lead's family, and keeps the family in sight when selected", () => {
+    const at = (minute: number) => `2026-12-15T10:${String(minute).padStart(2, '0')}:00`;
+    const agents = [
+        agent({ id: 'lead', role: 'lead', status: 'idle', unseen: false, created_at: at(0), updated_at: at(1) }),
+        agent({ id: 'worker', role: 'worker', parent_id: 'lead', status: 'idle', unseen: false, created_at: at(2), updated_at: at(2) }),
+        agent({ id: 'reviewer', role: 'reviewer', parent_id: 'worker', status: 'idle', unseen: false, created_at: at(3), updated_at: at(3) }),
+    ];
+    const sections = logic.sectionFamilies(agents);
+    expect(sections.settled.map((family) => family.agent.id)).toStrictEqual(['lead']);
+    expect(sections.settled[0]?.children.map((child) => child.id)).toStrictEqual(['worker', 'reviewer']);
+
+    const layout = logic.sidebarLayout(sections, false, 'reviewer', { working: true, settled: false });
+    expect(
+        layout.top.map((family) => family.agent.id),
+        'the reviewer brings its family out of the closed group',
+    ).toStrictEqual(['lead']);
+});
+
 test('agents changing the same files are warned about, reviewers aside', () => {
     const mine = agent({ id: 'a', project_id: 'p', worktree: '/w/a', changed_files: ['src/app.js', 'README.md'], base_files: ['README.md', 'other.txt'] });
     const agents = [
