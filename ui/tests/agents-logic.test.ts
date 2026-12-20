@@ -965,3 +965,13 @@ test("the box for a comment shows only on the line and the agent's diff it was o
     expect(logic.writingCommentOn(draft, 'a', 'cart.js', { number: 2, side: 'new' })).toBe(false);
     expect(logic.writingCommentOn(null, 'a', 'server.js', { number: 2, side: 'new' })).toBe(false);
 });
+
+test('the pictures of a conversation are its messages’ images and its tools’ screenshots', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Like this.', images: ['/data/a.png', '/data/b.png'] },
+        { kind: 'tool', id: 't1', name: 'browser_screenshot', summary: '', input: {}, output: 'Taken', is_error: false, image: '/data/shot.png' },
+        { kind: 'tool', id: 't2', name: 'Read', summary: 'cart.js', input: {}, output: 'Read', is_error: false },
+        { kind: 'assistant', text: 'Done.' },
+    ];
+    expect(logic.imagePaths(entries)).toStrictEqual(['/data/a.png', '/data/b.png', '/data/shot.png']);
+});

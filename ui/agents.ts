@@ -1658,7 +1658,7 @@ function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView): s
     // Screenshots show without opening the group: they're what the agent saw.
     const images = Agents.toolImages(entries, indices);
     const shots = images.length
-        ? `<div class="tool-images">${images.map((path) => `<img class="tool-image" data-attachment="${escapeHtml(path)}" alt="Screenshot the agent took" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>`
+        ? `<div class="tool-images">${images.map((path) => `<img class="tool-image" data-attachment="${escapeHtml(path)}" alt="Screenshot the agent took">`).join('')}</div>`
         : '';
     return `
         <div class="block tool-group ${open ? 'open' : ''}">
@@ -1692,7 +1692,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
             return `
                 <div class="block message-user" data-entry="${index}">
                     <div class="message-user-body">
-                        ${images.length ? `<div class="message-images">${images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>` : ''}
+                        ${images.length ? `<div class="message-images">${images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image">`).join('')}</div>` : ''}
                         <div class="bubble">${escapeHtml(entry.text)}</div>
                     </div>
                     ${copyButtonHtml(index, 'Copy Message')}
@@ -2508,10 +2508,23 @@ function readImage(file: File): Promise<Upload> {
     });
 }
 
+/** Let go of an agent's conversation and its pictures, once it's archived or gone. */
+function forgetConversation(id: string): void {
+    for (const path of Agents.imagePaths(agentState.transcripts[id] ?? [])) delete agentState.imageUrls[path];
+    delete agentState.transcripts[id];
+}
+
 /** Fill in the conversation's images, which Vixen keeps as files. */
 function loadImages(root: ParentNode): void {
+    // The pictures are put in here rather than in the conversation's HTML, which is built again
+    // on every entry and would otherwise carry each picture's whole data each time.
     root.querySelectorAll<HTMLImageElement>('img[data-attachment]:not([src])').forEach((image) => {
         const path = image.dataset.attachment ?? '';
+        const loaded = agentState.imageUrls[path];
+        if (loaded) {
+            image.src = loaded;
+            return;
+        }
         call<string>('attachment_data', { path })
             .then((url) => {
                 agentState.imageUrls[path] = url;
@@ -3411,6 +3424,8 @@ async function listenToAgents(): Promise<void> {
         agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
         // Workers and reviewers come back with their lead, so only the lead is listed.
         if (!payload.parent_id) agentState.archived = Agents.upsertById(agentState.archived, payload);
+        // Opening it from the archive loads it again.
+        if (agentState.selectedAgentId !== payload.id) forgetConversation(payload.id);
         if (agentState.selectedAgentId === payload.id) renderAgentMain();
         renderTaskList();
     });
@@ -3419,7 +3434,7 @@ async function listenToAgents(): Promise<void> {
         const removed = agentState.agents.find((agent) => agent.id === payload.id) ?? agentState.archived.find((task) => task.id === payload.id);
         agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
         agentState.archived = Archive.without(agentState.archived, payload.id);
-        delete agentState.transcripts[payload.id];
+        forgetConversation(payload.id);
         if (agentState.selectedAgentId === payload.id) {
             agentState.selectedAgentId = null;
             agentState.newTaskProjectId = removed?.project_id ?? agentState.newTaskProjectId;

@@ -2470,6 +2470,21 @@ test('the model menu finds a model as you type, picks one with ⌘ and a digit, 
     expect((await page.calls('create_agent'))[0]).toMatchObject({ effort: 'max', choice: { provider: 'or', model: 'anthropic/claude-haiku' } });
 });
 
+test('a screenshot in the conversation is loaded once and still shows when its group is opened', async () => {
+    const shooter = agent({ id: 'shooter', project_id: 'shop', title: 'Check the header', status: 'idle' });
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Check the header.' },
+        { kind: 'tool', id: 't1', name: 'browser_screenshot', summary: 'browser_screenshot', input: {}, output: 'Taken', is_error: false, image: '/attachments/shooter/shot.png' },
+        { kind: 'assistant', text: 'It looks right.' },
+    ];
+    const page = await open({ agents: [shooter], transcripts: { shooter: transcript } });
+    await openTask(page, 'shooter');
+    await page.waitFor(`document.querySelector('.tool-image')?.naturalWidth > 0`, 'the screenshot');
+    await page.click('.tool-group-row');
+    await page.waitFor(`document.querySelector('.tool-group.open .tool-image')?.naturalWidth > 0`, 'the screenshot in the opened group');
+    expect(await page.calls('attachment_data'), 'loaded once').toHaveLength(1);
+});
+
 test('an image in the conversation opens large on a click, and Escape or a click closes it', async () => {
     const shared = agent({ id: 'shared', project_id: 'shop', title: 'Fix the header', status: 'idle' });
     const transcript: Entry[] = [{ kind: 'user', text: 'The header overlaps here.', images: ['/attachments/shared/header.png'] }];

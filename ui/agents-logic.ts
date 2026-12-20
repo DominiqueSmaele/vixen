@@ -660,6 +660,15 @@ function toolNames(entries: Entry[], indices: number[]): string {
     return [...new Set(indices.flatMap((index) => (entries[index]?.kind === 'tool' ? [toolLabel(entries[index].name)] : [])))].join(', ');
 }
 
+/** Every picture in a conversation: the images sent with messages, and the screenshots tools took. */
+function imagePaths(entries: Entry[]): string[] {
+    return entries.flatMap((entry) => {
+        if (entry?.kind === 'user') return entry.images ?? [];
+        if (entry?.kind === 'tool' && entry.image) return [entry.image];
+        return [];
+    });
+}
+
 /** The screenshots tools took in a group, in order. */
 function toolImages(entries: Entry[], indices: number[]): string[] {
     return indices.flatMap((index) => {
@@ -1066,6 +1075,7 @@ export {
     toolNames,
     toolLabel,
     toolImages,
+    imagePaths,
     sectionAgents,
     sectionFamilies,
     sidebarLayout,
