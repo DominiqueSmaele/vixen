@@ -1773,6 +1773,31 @@ test('a project’s code map opens as a graph from ⌘K, finds a file, and lists
     await page.waitFor(`document.querySelector('#code-graph').hidden`, 'the graph to close');
 });
 
+test('a drag on the code map released outside the window, or a pointer that leaves it, lets go', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.type('code map shop');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Code map of shop')`, 'the code map in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#graph-stats')?.innerText === '8 files · 7 imports'`, 'the graph to load');
+
+    // Pressed on the graph, released outside the window: the next move has no button held.
+    const moved = await page.eval<string>(`(() => {
+        const canvas = document.querySelector('#graph-canvas');
+        const box = canvas.getBoundingClientRect();
+        const at = { clientX: box.left + 5, clientY: box.top + 5, bubbles: true };
+        canvas.dispatchEvent(new MouseEvent('mousedown', { ...at, buttons: 1 }));
+        canvas.style.cursor = '';
+        canvas.dispatchEvent(new MouseEvent('mousemove', { ...at, buttons: 0 }));
+        return canvas.style.cursor;
+    })()`);
+    expect(moved, 'the pointer points again instead of turning the graph').not.toBe('');
+
+    await page.eval(`document.querySelector('#graph-tip').hidden = false`);
+    await page.eval(`document.documentElement.dispatchEvent(new MouseEvent('mouseleave'))`);
+    expect(await page.eval<boolean>(`document.querySelector('#graph-tip').hidden`), 'the tip goes with the pointer').toBe(true);
+});
+
 test('a task chosen from ⌘K over the code map closes the map, so the task shows', async () => {
     const page = await open();
     await page.press('k', { meta: true });

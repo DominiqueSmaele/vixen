@@ -289,7 +289,9 @@ function bindOnce(): void {
     window.addEventListener('mousemove', (event) => {
         if (box.hidden) return;
         const drag = graphState.drag;
-        if (drag) {
+        // Released outside the window, the drag ended there.
+        if (drag && event.buttons === 0) graphState.drag = null;
+        else if (drag) {
             const [dx, dy] = [event.clientX - drag.x, event.clientY - drag.y];
             if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
             graphState.camera.yaw += dx * 0.006;
@@ -310,6 +312,15 @@ function bindOnce(): void {
         view.style.cursor = graphState.hovered === null ? 'grab' : 'pointer';
         showTip(event);
     });
+    const letGo = () => {
+        graphState.drag = null;
+        graphState.hovered = null;
+        need('#graph-tip').hidden = true;
+    };
+    // Gone from the window, straight from a node say: nothing is held or pointed at, so the
+    // tip goes and the graph turns again.
+    window.addEventListener('blur', letGo);
+    document.documentElement.addEventListener('mouseleave', letGo);
     window.addEventListener('mouseup', (event) => {
         const drag = graphState.drag;
         graphState.drag = null;
