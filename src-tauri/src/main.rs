@@ -808,9 +808,7 @@ fn list_schedules(state: State<AppState>) -> Vec<schedules::ScheduleView> {
 
 #[tauri::command]
 fn save_schedule(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>, schedule: schedules::ScheduleInput) -> Result<Vec<schedules::ScheduleView>, String> {
-    if !manager.projects().iter().any(|project| project.id == schedule.project_id) {
-        return Err("Pick a project for the schedule.".into());
-    }
+    schedule.check_project(manager.projects().iter().any(|project| project.id == schedule.project_id))?;
     let mut config = state.config.lock().unwrap();
     schedules::save(&mut config.schedules, schedule)?;
     config.save();

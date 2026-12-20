@@ -105,7 +105,7 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
         prompt: value('#sch-prompt').trim(),
         repeat: value('#sch-repeat') as ScheduleInput['repeat'],
         weekday: Number(value('#sch-weekday') || 1),
-        time: value('#sch-time') || '09:00',
+        time: value('#sch-time'),
     };
     // Refused: ask again, with what was typed, until it can be saved.
     const problem = scheduleProblem(

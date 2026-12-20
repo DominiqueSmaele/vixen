@@ -76,6 +76,12 @@ pub struct ScheduleInput {
     pub on: bool,
 }
 
+/// The schedules that read back, leaving out any that don't, such as one a newer Vixen saved.
+pub fn readable<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Schedule>, D::Error> {
+    let saved = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(saved.into_iter().filter_map(|schedule| serde_json::from_value(schedule).ok()).collect())
+}
+
 /// The hour and minute of a time written as `09:00`.
 fn hour_minute(time: &str) -> Option<(i8, i8)> {
     let (hour, minute) = time.trim().split_once(':')?;
@@ -140,6 +146,15 @@ impl Schedule {
 }
 
 impl ScheduleInput {
+    /// A schedule needs a project that's still there to run, but one whose project was removed
+    /// can still be switched off.
+    pub fn check_project(&self, exists: bool) -> Result<(), String> {
+        if self.on && !exists {
+            return Err("Pick a project for the schedule.".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() || self.name.trim().chars().count() > 60 {
             return Err("Give the schedule a name of up to 60 characters.".into());
@@ -166,24 +181,29 @@ pub fn save(schedules: &mut Vec<Schedule>, input: ScheduleInput) -> Result<Strin
         return Err("That schedule is gone. Close this and make it again.".into());
     }
     let kept = existing.map(|index| schedules[index].clone());
+    let (hour, minute) = hour_minute(&input.time).unwrap_or_default();
     // Switched on again, or moved to other times, it starts from now: what it missed while off,
     // or a moment of the new times that passed before they were picked, is left alone.
+    let same_times = |old: &Schedule| old.repeat == input.repeat && hour_minute(&old.time) == Some((hour, minute)) && old.weekday == input.weekday;
     let created_at = match &kept {
-        Some(old) if (old.on || !input.on) && old.repeat == input.repeat && old.time == input.time.trim() && old.weekday == input.weekday => old.created_at,
+        Some(old) if (old.on || !input.on) && same_times(old) => old.created_at,
         _ => Stamp::now(),
     };
+    // Why the last run failed says nothing about a schedule changed since.
+    let last_error =
+        kept.as_ref().filter(|old| old.created_at == created_at && old.project_id == input.project_id && old.prompt == input.prompt.trim()).and_then(|old| old.last_error.clone());
     let schedule = Schedule {
         id: id.clone(),
         name: input.name.trim().to_string(),
         project_id: input.project_id,
         prompt: input.prompt.trim().to_string(),
         repeat: input.repeat,
-        time: input.time.trim().to_string(),
+        time: format!("{hour:02}:{minute:02}"),
         weekday: input.weekday,
         on: input.on,
         created_at,
         last_run: kept.as_ref().and_then(|old| old.last_run),
-        last_error: kept.as_ref().and_then(|old| old.last_error.clone()),
+        last_error,
         last_agent: kept.and_then(|old| old.last_agent),
     };
     match existing {
@@ -363,7 +383,8 @@ mod tests {
     #[test]
     fn a_schedule_moved_to_a_time_that_already_passed_today_waits_for_it_tomorrow() {
         let now = ZonedDateTime::now();
-        let mut ran = schedule(Repeat::Daily, "09:00");
+        // Its old time is half a day off, so never the same as five minutes ago.
+        let mut ran = schedule(Repeat::Daily, &now.checked_add(12.hours()).unwrap().strftime("%H:%M").to_string());
         ran.last_run = Stamp::from_millis(now.timestamp().as_millisecond() - 10 * 60 * 1000);
         let mut schedules = vec![ran];
         let earlier = now.checked_sub(5.minutes()).unwrap().strftime("%H:%M").to_string();
@@ -405,6 +426,64 @@ mod tests {
         let id = save(&mut schedules, input).unwrap();
         assert_eq!(schedules.len(), 2);
         assert_eq!(schedules[0].id, id, "sorted by name");
+        assert_eq!(schedules[0].time, "07:05", "kept as the screen writes it");
+    }
+
+    #[test]
+    fn a_schedule_whose_project_was_removed_can_still_be_switched_off() {
+        let mut input = ScheduleInput {
+            id: "s".into(),
+            name: "Nightly".into(),
+            project_id: "gone".into(),
+            prompt: "Update the dependencies".into(),
+            repeat: Repeat::Daily,
+            time: "09:00".into(),
+            weekday: 1,
+            on: true,
+        };
+        assert!(input.check_project(false).is_err(), "it can't be switched on");
+        input.on = false;
+        assert_eq!(input.check_project(false), Ok(()));
+        assert_eq!(input.check_project(true), Ok(()));
+    }
+
+    #[test]
+    fn a_failed_run_stops_showing_once_the_schedule_is_changed() {
+        let mut failed = schedule(Repeat::Daily, "09:00");
+        failed.last_error = Some("That project is gone.".into());
+        let input = |name: &str, project: &str, time: &str| ScheduleInput {
+            id: "s".into(),
+            name: name.into(),
+            project_id: project.into(),
+            prompt: "Update the dependencies".into(),
+            repeat: Repeat::Daily,
+            time: time.into(),
+            weekday: 1,
+            on: true,
+        };
+        let mut schedules = vec![failed.clone()];
+        save(&mut schedules, input("Renamed", "shop", "9:00")).unwrap();
+        assert_eq!(schedules[0].last_error, failed.last_error, "a new name, and the same time written differently, change nothing that failed");
+        save(&mut schedules, input("Renamed", "blog", "09:00")).unwrap();
+        assert_eq!(schedules[0].last_error, None, "another project may well work");
+        let mut schedules = vec![failed];
+        save(&mut schedules, input("Nightly", "shop", "10:00")).unwrap();
+        assert_eq!(schedules[0].last_error, None, "nor does a new time keep it");
+    }
+
+    #[test]
+    fn one_schedule_vixen_cant_read_leaves_the_others_and_the_rest_of_the_settings() {
+        let good = serde_json::to_value(schedule(Repeat::Daily, "09:00")).unwrap();
+        let mut newer = good.clone();
+        newer["repeat"] = serde_json::json!("monthly");
+        let json = serde_json::json!({ "smtp_port": 2600, "schedules": [newer, good] }).to_string();
+        let path = std::env::temp_dir().join(format!("vixen-schedules-{}", std::process::id())).join("config.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, json).unwrap();
+        let config = Config::load(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(config.smtp_port, 2600, "the rest of the settings stay");
+        assert_eq!(config.schedules, vec![schedule(Repeat::Daily, "09:00")]);
     }
 
     #[test]

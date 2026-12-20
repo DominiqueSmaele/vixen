@@ -78,5 +78,6 @@ test('a schedule is refused here for what Vixen would refuse it for, so the dial
     expect(scheduleProblem({ ...good, prompt: '' }, ['shop'])).toContain('prompt');
     expect(scheduleProblem({ ...good, time: '24:00' }, ['shop'])).toContain('09:00');
     expect(scheduleProblem({ ...good, time: '9:05' }, ['shop'])).toBeNull();
+    expect(scheduleProblem({ ...good, time: '' }, ['shop']), 'a cleared time is asked for, not made 09:00').toContain('Write the time');
     expect(scheduleProblem({ ...good, weekday: 0 }, ['shop'])).toContain('day of the week');
 });

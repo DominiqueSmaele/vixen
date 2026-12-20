@@ -45,8 +45,9 @@ pub struct Config {
     /// Prompts saved to start agents with.
     #[serde(default)]
     pub templates: Vec<Template>,
-    /// Tasks that start on their own, on a schedule.
-    #[serde(default)]
+    /// Tasks that start on their own, on a schedule. One Vixen can't read is left out, not the
+    /// whole config.
+    #[serde(default, deserialize_with = "crate::schedules::readable")]
     pub schedules: Vec<crate::schedules::Schedule>,
     /// The server caught mail is sent on through, when the user asks.
     #[serde(default)]
