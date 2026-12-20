@@ -34,8 +34,8 @@ impl AgentManager {
         if words.iter().map(|word| word.chars().count()).sum::<usize>() < SHORTEST {
             return Vec::new();
         }
-        // The newest task first; each conversation is searched under its own short lock, so
-        // agents writing meanwhile aren't held up for the whole search.
+        // The newest task first. Each conversation's texts are copied out under a short lock
+        // and searched after it, so agents writing meanwhile aren't held up by the search.
         let mut tasks: Vec<_> = self
             .agents
             .lock()
@@ -49,20 +49,15 @@ impl AgentManager {
         let mut hits = Vec::new();
         for (_, id) in tasks {
             let room = (MOST - hits.len()).min(MOST_PER_TASK);
-            let found = self.with_agent(&id, |saved| {
-                saved
-                    .transcript
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, entry)| {
-                        let (who, text) = searchable(entry)?;
-                        Some(ConversationHit { id: id.clone(), entry: index, who, snippet: snippet(text, &words)? })
-                    })
-                    .take(room)
-                    .collect::<Vec<_>>()
+            let texts = self.with_agent(&id, |saved| {
+                saved.transcript.entries.iter().enumerate().filter_map(|(index, entry)| searchable(entry).map(|(who, text)| (index, who, text.to_string()))).collect::<Vec<_>>()
             });
-            hits.extend(found.unwrap_or_default());
+            let found = texts
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(index, who, text)| Some(ConversationHit { id: id.clone(), entry: index, who, snippet: snippet(&text, &words)? }))
+                .take(room);
+            hits.extend(found);
             if hits.len() >= MOST {
                 break;
             }
