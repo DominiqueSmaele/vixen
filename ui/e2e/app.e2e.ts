@@ -2307,6 +2307,19 @@ test('an archived task waits under Archived, a search finds it by what was said,
     expect(await page.visible('.task-group-archive'), 'the archive is empty again').toBe(false);
 });
 
+test('an archived task’s conversation offers no Fork From Here, Restore Files, Allow or Deny', async () => {
+    const old = archivedTask({ id: 'old', project_id: 'shop', title: 'Speed up the cart', status: 'idle', checkpoints: [{ entry: 0, commit: 'a' }] });
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Speed up the cart.' },
+        { kind: 'permission', request_id: 'r1', tool_name: 'Bash', summary: 'npm install', input: { command: 'npm install' }, decision: null },
+    ];
+    const page = await open({ archived: [old], transcripts: { old: transcript } });
+    await page.click('[data-toggle-group="archived"]');
+    await page.click('.archived-card[data-archived="old"]');
+    await page.waitFor(`document.querySelector('#agent-body')?.innerText.includes('Speed up the cart.')`, 'the archived conversation');
+    expect(await page.eval<number>(`document.querySelectorAll('#agent-body :is([data-fork-from], [data-restore], [data-permission])').length`)).toBe(0);
+});
+
 test('Add project lists the projects Claude Code worked in and adds the one picked', async () => {
     const page = await open({ found: [{ path: '/Users/me/code/blog', name: 'blog', remote: 'github.com/me/blog', last_used: new Date().toISOString() }] });
     await page.click('[data-action="add-project"]');

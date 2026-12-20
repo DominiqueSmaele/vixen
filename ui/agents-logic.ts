@@ -589,12 +589,12 @@ function budgetState(agent: Pick<AgentView, 'budget_usd' | 'cost_usd'> | null | 
 
 /** Whether the files can go back to before the user message at `index`: Vixen took a snapshot then, and the agent is between turns. */
 function canRestore(agent: AgentView | null | undefined, index: number): boolean {
-    return !!agent && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
+    return !!agent && !agent.archived && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
 }
 
 /** Whether a new task can start from this one: a review has nothing of its own, and a task still to start or being set up has nothing yet. */
 function canFork(agent: AgentView | null | undefined): boolean {
-    return !!agent && agent.role !== 'reviewer' && !['queued', 'preparing'].includes(agent.status);
+    return !!agent && !agent.archived && agent.role !== 'reviewer' && !['queued', 'preparing'].includes(agent.status);
 }
 
 /** Whether a new task can start from before the user message at `index`: Vixen took a snapshot then. It works while the agent does. */

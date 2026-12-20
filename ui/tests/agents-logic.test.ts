@@ -560,6 +560,7 @@ test('files can be restored to before a message with a snapshot, between turns',
     expect(logic.canRestore(idle, 2), 'no snapshot for that message').toBe(false);
     expect(logic.canRestore({ ...idle, status: 'working' }, 4), 'not while it works').toBe(false);
     expect(logic.canRestore(agent({ status: 'idle' }), 0), 'an agent saved before checkpoints has none').toBe(false);
+    expect(logic.canRestore({ ...idle, archived: { at: '2026-12-20T10:00:00+01:00', work: null } }, 4), 'an archived task has no worktree').toBe(false);
 });
 
 test('a task can be forked once it has started, and from before any message with a snapshot, even while it works', () => {
@@ -570,6 +571,7 @@ test('a task can be forked once it has started, and from before any message with
     expect(logic.canFork(agent({ status: 'queued' }))).toBe(false);
     expect(logic.canFork(agent({ status: 'preparing' }))).toBe(false);
     expect(logic.canForkFrom(agent({ role: 'reviewer', checkpoints: [{ entry: 0, commit: 'a' }] }), 0), 'a review has nothing of its own').toBe(false);
+    expect(logic.canForkFrom({ ...working, archived: { at: '2026-12-20T10:00:00+01:00', work: null } }, 0), 'not from an archived task').toBe(false);
 });
 
 test('a fork from a message starts with that message in its composer', () => {

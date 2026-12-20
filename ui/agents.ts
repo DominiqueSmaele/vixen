@@ -1726,7 +1726,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                     ${Agents.leavesSandbox(entry.input) ? `<div class="permission-warning">${agentIcons.alert}<span>Outside the sandbox: it can change files anywhere and sign in with your Keychain.</span></div>` : ''}
                     <pre class="tool-input">${escapeHtml(Agents.describeInput(entry.input))}</pre>
                     ${
-                        decided
+                        decided || agent.archived
                             ? ''
                             : `<div class="permission-actions">
                                    <button class="button" data-permission="${escapeHtml(entry.request_id)}" data-allow="false">Deny</button>
@@ -1794,12 +1794,13 @@ function planCardHtml(entry: Agents.PermissionEntry, agent: AgentView): string {
             <span><strong>Plan</strong></span>
             ${outcome ? `<span class="plan-outcome ${outcome.tone}">${escapeHtml(outcome.label)}</span>` : ''}
         </div>`;
-    if (outcome) {
+    // An archived task's plan can only be read: the agent that asked has stopped.
+    if (outcome || agent.archived) {
         return `
             <div class="block permission plan-card decided">
                 ${head}
                 <div class="plan-text markdown">${Agents.renderMarkdown(text || 'The agent handed over an empty plan.')}</div>
-                ${outcome.feedback ? `<blockquote class="plan-feedback-sent">${escapeHtml(outcome.feedback)}</blockquote>` : ''}
+                ${outcome?.feedback ? `<blockquote class="plan-feedback-sent">${escapeHtml(outcome.feedback)}</blockquote>` : ''}
             </div>`;
     }
     const draft = planDraft(agent.id, entry.request_id);
