@@ -1026,9 +1026,18 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     let given = Path::new(path.trim());
     let joined = if given.is_absolute() { given.to_path_buf() } else { root.join(given) };
 
-    // Normalise without touching the disk, so new files work too.
+    let outside = || format!("{path} is outside the project. Tools only work inside the agent's worktree.");
+    let real = real_path(&normalized(&joined), MAX_LINKS).ok_or_else(outside)?;
+    if real.starts_with(&root) { Ok(real) } else { Err(outside()) }
+}
+
+/// The most links `resolve` follows in one path, as the system's own limit for a loop of links.
+const MAX_LINKS: u32 = 32;
+
+/// A path with `.` and `..` worked out without touching the disk, so new files work too.
+fn normalized(path: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
-    for part in joined.components() {
+    for part in path.components() {
         match part {
             Component::ParentDir => {
                 clean.pop();
@@ -1037,10 +1046,18 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
             other => clean.push(other),
         }
     }
-    // Follow symlinks of the part that exists, so a link can't point outside.
-    let mut existing = clean.clone();
+    clean
+}
+
+/// Where an absolute, normalized path really leads, its links followed, so a link can't
+/// point outside: the part that exists is resolved and the rest added. A link whose target
+/// doesn't exist yet counts as its target, since writing to it would create that. None for
+/// a loop of links.
+fn real_path(path: &Path, links_left: u32) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
-    while !existing.exists() {
+    // `symlink_metadata`, unlike `exists`, sees a link whose target is missing.
+    while std::fs::symlink_metadata(&existing).is_err() {
         match (existing.file_name().map(std::ffi::OsStr::to_os_string), existing.parent()) {
             (Some(name), Some(parent)) => {
                 rest.push(name);
@@ -1049,11 +1066,23 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
             _ => break,
         }
     }
-    let mut real = std::fs::canonicalize(&existing).unwrap_or(existing);
+    let mut real = match (std::fs::canonicalize(&existing), std::fs::read_link(&existing)) {
+        (Ok(real), _) => real,
+        // A dangling link, or a loop: follow it by hand, one link at a time.
+        (Err(_), Ok(target)) => {
+            let links_left = links_left.checked_sub(1)?;
+            let parent = match existing.parent() {
+                Some(parent) => real_path(parent, links_left)?,
+                None => PathBuf::from("/"),
+            };
+            real_path(&normalized(&parent.join(target)), links_left)?
+        }
+        (Err(_), Err(_)) => existing,
+    };
     for name in rest.into_iter().rev() {
         real.push(name);
     }
-    if real.starts_with(&root) { Ok(real) } else { Err(format!("{path} is outside the project. Tools only work inside the agent's worktree.")) }
+    Some(real)
 }
 
 /// A picture in the project, shown to the model as one; copied into `pictures` when given.
@@ -1113,8 +1142,16 @@ fn write(root: &Path, path: &str, content: &str) -> Result<String, String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let existed = file.exists();
-    std::fs::write(&file, content).map_err(|e| format!("Couldn't write {path}: {e}"))?;
+    write_no_follow(&file, content.as_bytes()).map_err(|e| format!("Couldn't write {path}: {e}"))?;
     Ok(format!("{} {path} ({} lines).", if existed { "Replaced" } else { "Created" }, content.lines().count()))
+}
+
+/// Write a file `resolve` found, without following a link put in its place since: that
+/// could lead outside the worktree.
+fn write_no_follow(file: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(file)?.write_all(content)
 }
 
 /// One change Edit makes: `old` replaced by `new`, everywhere when `all`.
@@ -1156,7 +1193,7 @@ fn edit(root: &Path, path: &str, replacements: &[Replacement]) -> Result<String,
         };
         total += count;
     }
-    std::fs::write(&file, text).map_err(|e| format!("Couldn't write {path}: {e}"))?;
+    write_no_follow(&file, text.as_bytes()).map_err(|e| format!("Couldn't write {path}: {e}"))?;
     Ok(format!("Edited {path} ({total} {}).", if total == 1 { "replacement" } else { "replacements" }))
 }
 
@@ -1556,6 +1593,40 @@ mod tests {
         }
         std::os::unix::fs::symlink("/etc", root.join("sneaky")).unwrap();
         assert!(resolve(&root, "sneaky/passwd").is_err(), "symlinks out are refused");
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_file_that_doesnt_exist_yet_cant_lead_writes_outside_the_worktree() {
+        let root = project("dangling");
+        let outside = root.parent().unwrap().join(format!("vixen-tools-dangling-target-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        std::os::unix::fs::symlink("../../escape", root.join("src/relative")).unwrap();
+        std::os::unix::fs::symlink("loop-b", root.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink("loop-a", root.join("loop-b")).unwrap();
+        for bad in ["link", "src/relative", "src/relative/deeper.txt", "loop-a"] {
+            assert!(resolve(&root, bad).is_err(), "{bad} leads outside");
+        }
+        let written = run("Write", &json!({"file_path": "link", "content": "planted"}), &tools(&root)).await;
+        assert!(written.is_error && written.output.contains("outside the project"), "{}", written.output);
+        assert!(!outside.exists(), "nothing was written outside");
+
+        std::os::unix::fs::symlink("notes/new.md", root.join("inside")).unwrap();
+        assert_eq!(resolve(&root, "inside").unwrap(), root.join("notes/new.md"), "a link to a new file inside is that file");
+        let inside = run("Write", &json!({"file_path": "inside", "content": "fine\n"}), &tools(&root)).await;
+        assert!(!inside.is_error, "{}", inside.output);
+        assert_eq!(std::fs::read_to_string(root.join("notes/new.md")).unwrap(), "fine\n");
+    }
+
+    #[test]
+    fn writing_never_follows_a_link_put_in_place_of_the_file() {
+        let root = project("no-follow");
+        let outside = root.parent().unwrap().join(format!("vixen-tools-no-follow-target-{}", std::process::id()));
+        std::fs::write(&outside, "theirs").unwrap();
+        // As if the link appeared after the path was checked.
+        std::os::unix::fs::symlink(&outside, root.join("swapped")).unwrap();
+        assert!(write_no_follow(&root.join("swapped"), b"mine").is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "theirs");
     }
 
     #[tokio::test]
