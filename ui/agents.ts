@@ -2374,6 +2374,9 @@ async function removeProject(id: string | undefined): Promise<void> {
     renderAgentsAll();
 }
 
+/** Runs an action unless the same one, such as `send:` and an agent's id, is still under way, as when Enter is pressed twice. */
+const once = Agents.oneAtATime();
+
 async function startAgent(projectId: string | undefined, prompt: string): Promise<void> {
     if (!prompt.trim()) return;
     if (!projectId) {
@@ -2411,18 +2414,38 @@ async function startAgent(projectId: string | undefined, prompt: string): Promis
     await selectAgent(created.id);
 }
 
-async function sendToAgent(text: string): Promise<void> {
+function sendToAgent(text: string): Promise<void> {
     const agent = selectedAgent();
-    const images = uploads(agent?.id);
-    if (!agent || (!text.trim() && !images.length)) return;
+    if (!agent) return Promise.resolve();
+    return once(`send:${agent.id}`, () => sendMessage(agent, text));
+}
+
+/** Send what was typed and attached; if it can't go, put it back in the composer. */
+async function sendMessage(agent: AgentView, text: string): Promise<void> {
+    // Taken now: images attached while this one is on its way go with the next message.
+    const attached = agentState.attachments[agent.id] ?? [];
+    const images = uploads(agent.id);
+    if (!text.trim() && !images.length) return;
     agentState.drafts[agent.id] = '';
+    agentState.attachments[agent.id] = [];
+    showComposer(agent.id);
+    try {
+        await call('send_to_agent', { id: agent.id, text, images });
+    } catch {
+        agentState.drafts[agent.id] = Agents.restoredDraft(text, agentState.drafts[agent.id] ?? '');
+        agentState.attachments[agent.id] = [...attached, ...(agentState.attachments[agent.id] ?? [])];
+        showComposer(agent.id);
+    }
+}
+
+/** Show agent `id`'s draft and attached images in the composer, if it's the one open. */
+function showComposer(id: string): void {
+    if (selectedAgent()?.id !== id) return;
     const input = $<HTMLTextAreaElement>('#agent-input');
     if (input) {
-        input.value = '';
+        input.value = agentState.drafts[id] ?? '';
         autosize(input);
     }
-    await call('send_to_agent', { id: agent.id, text, images });
-    agentState.attachments[agent.id] = [];
     const form = $('#agent-composer');
     if (form) refreshAttachments(form);
 }

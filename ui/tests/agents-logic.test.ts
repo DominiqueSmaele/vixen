@@ -936,3 +936,23 @@ test('what an agent is doing is still told when its conversation has a gap', () 
     const ending = logic.applyEntry(entries, 3, { kind: 'thinking', text: '', duration_ms: 0, live: true });
     expect(() => logic.activity(ending, 'working')).not.toThrow();
 });
+
+test('a message that could not be sent goes back in the composer, above what was typed since', () => {
+    expect(logic.restoredDraft('Fix the cart.', '')).toBe('Fix the cart.');
+    expect(logic.restoredDraft('Fix the cart.', '  ')).toBe('Fix the cart.');
+    expect(logic.restoredDraft('Fix the cart.', 'And the tests.')).toBe('Fix the cart.\nAnd the tests.');
+});
+
+test('an action started again while it is under way does nothing, and can run again once it has finished or failed', async () => {
+    const once = logic.oneAtATime();
+    const ran: string[] = [];
+    let finish = () => {};
+    const first = once('send:a', () => new Promise<void>((done) => ((finish = done), ran.push('first'))));
+    await once('send:a', async () => void ran.push('again'));
+    await once('send:b', async () => void ran.push('other agent'));
+    finish();
+    await first;
+    await once('send:a', () => Promise.reject(new Error('refused'))).catch(() => ran.push('failed'));
+    await once('send:a', async () => void ran.push('after'));
+    expect(ran).toStrictEqual(['first', 'other agent', 'failed', 'after']);
+});

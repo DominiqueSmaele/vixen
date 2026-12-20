@@ -1360,6 +1360,52 @@ test('opened in a plain browser, as an agent previews its worktree, the UI shows
     expect(await page.text('#task-pane')).toContain('Add a confirmation page after signing up');
 });
 
+/** Paste a small picture into the composer `form`, as a screenshot is pasted, and wait for its thumbnail. */
+async function pasteImage(page: Page, form: string): Promise<void> {
+    const before = await page.eval<number>(`document.querySelectorAll('${form} .composer-image').length`);
+    await page.eval(`(async () => {
+        const canvas = Object.assign(document.createElement('canvas'), { width: 40, height: 20 });
+        canvas.getContext('2d').fillRect(0, 0, 40, 20);
+        const blob = await new Promise((done) => canvas.toBlob(done, 'image/png'));
+        const data = new DataTransfer();
+        data.items.add(new File([blob], 'screenshot.png', { type: 'image/png' }));
+        document.querySelector('${form} textarea').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true }));
+    })()`);
+    await page.waitFor(`document.querySelectorAll('${form} .composer-image').length === ${before + 1}`, 'the thumbnail');
+}
+
+test('Enter pressed twice sends a message and its image once, and an image attached meanwhile waits for the next message', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await pasteImage(page, '#agent-composer');
+    await page.click('#agent-input');
+    await page.type('Link it from the footer too.');
+    await page.eval(`window.vixenFake.hold('send_to_agent')`);
+    await page.press('Enter');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to go');
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`), 'the box empties at once').toBe('');
+    await pasteImage(page, '#agent-composer');
+    await page.eval(`window.vixenFake.release('send_to_agent')`);
+    await page.waitFor(`document.querySelectorAll('#agent-composer .composer-image').length === 1`, 'the image attached meanwhile to stay');
+    const sent = (await page.calls('send_to_agent')) as { text: string; images: unknown[] }[];
+    expect(sent.map((call) => [call.text, call.images.length])).toEqual([['Link it from the footer too.', 1]]);
+});
+
+test('a message that can’t be sent goes back in the composer with its image', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await pasteImage(page, '#agent-composer');
+    await page.click('#agent-input');
+    await page.type('Link it from the footer too.');
+    await page.eval(`window.vixenFake.refuse('send_to_agent', 'The agent is being set up. Try again in a moment.')`);
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#agent-input').value === 'Link it from the footer too.'`, 'the message back in the box');
+    expect(await page.eval<number>(`document.querySelectorAll('#agent-composer .composer-image').length`), 'its image back too').toBe(1);
+    expect(await page.text('.toast.error')).toContain('The agent is being set up.');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
 test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
     const page = await open();
     await page.eval(`(async () => {

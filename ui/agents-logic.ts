@@ -299,6 +299,28 @@ function applyEntry(entries: Entry[], index: number, entry: Entry): Entry[] {
     return next;
 }
 
+/**
+ * A runner of actions that does nothing while the action of the same `key` is still under way,
+ * so a second click or Enter doesn't send or start something twice.
+ */
+function oneAtATime(): (key: string, action: () => Promise<void>) => Promise<void> {
+    const underWay = new Set<string>();
+    return async (key, action) => {
+        if (underWay.has(key)) return;
+        underWay.add(key);
+        try {
+            await action();
+        } finally {
+            underWay.delete(key);
+        }
+    };
+}
+
+/** The composer's text after a message couldn't be sent: the message back, above anything typed since. */
+function restoredDraft(sent: string, typedSince: string): string {
+    return typedSince.trim() ? `${sent}\n${typedSince}` : sent;
+}
+
 /** An entry the backend reported, at its index in the transcript. */
 export type ReportedEntry = { index: number; entry: Entry };
 
@@ -1018,6 +1040,8 @@ export {
     changesView,
     applyEntry,
     replayEntries,
+    restoredDraft,
+    oneAtATime,
     upsertById,
     describeInput,
     leavesSandbox,

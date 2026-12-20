@@ -440,6 +440,8 @@ const calls: Call[] = [];
 /** Commands a test holds back, as slow ones are in Rust, with the calls waiting on each. */
 const held = new Map<string, (() => void)[]>();
 const unhandled: string[] = [];
+/** Commands a test makes fail, with the message Rust would give. */
+const refused = new Map<string, string>();
 const handlers = new Map<string, Set<Handler>>();
 
 function emit(event: string, payload: unknown): void {
@@ -490,6 +492,7 @@ const quiet = new Set([
     'play_sound',
     'open_url',
     'stop_agent',
+    'send_to_agent',
     'mark_all_read',
     'delete_mail',
     'clear_mails',
@@ -503,6 +506,8 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
     calls.push({ command, args });
     const waiting = held.get(command);
     if (waiting) await new Promise<void>((done) => waiting.push(done));
+    const refusal = refused.get(command);
+    if (refusal) throw refusal;
     const id = typeof args.id === 'string' ? args.id : '';
     switch (command) {
         case 'list_projects':
@@ -979,6 +984,11 @@ if (!page.__TAURI__) {
         /** Keep calls of `command` from finishing until `release`, as a slow one in Rust. */
         hold: (command: string) => {
             held.set(command, held.get(command) ?? []);
+        },
+        /** Make calls of `command` fail with `message`, as Rust refusing them, until called again with null. */
+        refuse: (command: string, message: string | null) => {
+            if (message) refused.set(command, message);
+            else refused.delete(command);
         },
         /** Let held calls of `command` finish, oldest first unless `newestFirst`, as answers that cross. */
         release: (command: string, newestFirst = false) => {
