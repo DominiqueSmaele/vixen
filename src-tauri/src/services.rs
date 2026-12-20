@@ -21,6 +21,8 @@ use tokio::process::Command;
 const MAX_LOG_LINES: usize = 1000;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a finished command's last output may take to reach the log.
+const PIPE_DRAIN: Duration = Duration::from_secs(5);
 /// How many formulae from a service's own tap Vixen trusts, one by one, while installing it.
 const MAX_TRUST_ROUNDS: usize = 5;
 
@@ -741,26 +743,31 @@ impl ServiceManager {
             .spawn()
             .map_err(|e| e.to_string())?;
 
-        self.pipe_logs(instance, child.stdout.take());
-        self.pipe_logs(instance, child.stderr.take());
+        let pipes = [self.pipe_logs(instance, child.stdout.take()), self.pipe_logs(instance, child.stderr.take())];
 
         let status = child.wait().await.map_err(|e| e.to_string())?;
+        // What it printed last may still be on its way to the log, and callers read the log to
+        // learn why it failed. A process it left running could keep the pipe open, so not for ever.
+        for pipe in pipes.into_iter().flatten() {
+            let _ = tokio::time::timeout(PIPE_DRAIN, pipe).await;
+        }
         if status.success() { Ok(()) } else { Err(format!("Command failed ({status}). Check the log.")) }
     }
 
-    fn pipe_logs<R: AsyncRead + Unpin + Send + 'static>(&self, instance: &Instance, stream: Option<R>) {
-        let Some(stream) = stream else { return };
+    /// Copy what `stream` prints into the service log, line by line, until it ends.
+    fn pipe_logs<R: AsyncRead + Unpin + Send + 'static>(&self, instance: &Instance, stream: Option<R>) -> Option<tauri::async_runtime::JoinHandle<()>> {
+        let stream = stream?;
         let me = self.me.clone();
         let instance = instance.clone();
 
-        tauri::async_runtime::spawn(async move {
+        Some(tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stream).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(manager) = me.upgrade() {
                     manager.log(&instance, line);
                 }
             }
-        });
+        }))
     }
 
     fn log(&self, instance: &Instance, line: String) {
@@ -944,6 +951,16 @@ mod tests {
         fn logged(&self, _id: &str, _line: &str) {}
     }
 
+    /// A screen that takes its time with each log line, so a log falls behind what it copies.
+    struct Slow;
+
+    impl ServiceEvents for Slow {
+        fn changed(&self, _view: &ServiceView) {}
+        fn logged(&self, _id: &str, _line: &str) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// A Homebrew made of shell scripts in a fresh folder, and a manager that uses it. Each
     /// script can note that it ran in `calls`, one line per run.
     pub(super) struct FakeHomebrew {
@@ -954,11 +971,16 @@ mod tests {
     impl FakeHomebrew {
         /// The name stays short: a server's socket may live in its folder, and macOS caps those paths.
         pub fn new(name: &str) -> Self {
+            Self::telling(name, Arc::new(Quiet))
+        }
+
+        /// One that tells `events` what changed.
+        pub fn telling(name: &str, events: Arc<dyn ServiceEvents>) -> Self {
             let dir = std::env::temp_dir().join(format!("vx-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let config = Config::load(&dir.join("config.json"));
-            let manager = ServiceManager::with_homebrew(Arc::new(Quiet), dir.join("services"), Arc::new(Mutex::new(config)), Some(dir.join("bin/brew")), dir.clone());
+            let manager = ServiceManager::with_homebrew(events, dir.join("services"), Arc::new(Mutex::new(config)), Some(dir.join("bin/brew")), dir.clone());
             Self { dir, manager }
         }
 
@@ -967,6 +989,22 @@ mod tests {
             let bin = self.dir.join("opt").join(formula).join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             write_script(&bin.join(program), script);
+        }
+
+        /// Write `script` as `brew` itself.
+        pub fn brew(&self, script: &str) {
+            std::fs::create_dir_all(self.dir.join("bin")).unwrap();
+            write_script(&self.dir.join("bin/brew"), script);
+        }
+
+        /// Where scripts note that they ran: `echo initdb >> {calls}`.
+        pub fn calls_file(&self) -> String {
+            self.dir.join("calls").display().to_string()
+        }
+
+        /// The lines scripts noted.
+        pub fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("calls")).unwrap_or_default().lines().map(String::from).collect()
         }
     }
 
@@ -985,6 +1023,30 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installing_trusts_a_formula_its_own_tap_needs_and_tries_again() {
+        let brew = FakeHomebrew::telling("trust", Arc::new(Slow));
+        let (calls, prefix) = (brew.calls_file(), brew.dir.display().to_string());
+        // A long install log before the refusal, which reaches the log last.
+        brew.brew(&format!(
+            r#"echo "$*" >> {calls}
+case "$1" in
+  trust) touch {prefix}/trusted ;;
+  install)
+    if [ ! -f {prefix}/trusted ]; then
+      i=0; while [ $i -lt 300 ]; do echo "==> Fetching part $i" >&2; i=$((i+1)); done
+      echo "Error: Refusing to load formula mongodb/brew/mongodb-database-tools from untrusted tap mongodb/brew." >&2
+      exit 1
+    fi
+    mkdir -p {prefix}/opt/mongodb-community/bin && touch {prefix}/opt/mongodb-community/bin/mongod ;;
+esac"#
+        ));
+
+        brew.manager.install("mongodb").await.unwrap();
+
+        assert_eq!(brew.calls(), ["install mongodb/brew/mongodb-community", "trust --formula mongodb/brew/mongodb-database-tools", "install mongodb/brew/mongodb-community"]);
     }
 
     #[tokio::test]
