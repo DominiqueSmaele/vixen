@@ -830,14 +830,14 @@ fn delete_schedule(app: AppHandle, state: State<AppState>, id: String) -> Vec<sc
 /// Start a schedule's task now, as if its time had come.
 #[tauri::command]
 fn run_schedule_now(state: State<AppState>, manager: State<Arc<AgentManager>>, id: String) -> Result<AgentView, String> {
-    let schedule = state.config.lock().unwrap().schedules.iter().find(|schedule| schedule.id == id).cloned().ok_or("That schedule is gone.")?;
-    let started = manager.create_picked(&schedule.project_id, &schedule.prompt, Picks::default());
-    let mut config = state.config.lock().unwrap();
-    if let Some(saved) = config.schedules.iter_mut().find(|saved| saved.id == id) {
-        schedules::note_run(saved, started.as_ref().map(|view| view.agent.id.clone()).map_err(Clone::clone));
-    }
-    config.save();
-    started
+    let mut view = None;
+    schedules::run_now(&state.config, &id, &jiff::ZonedDateTime::now(), |schedule| {
+        let started = manager.create_picked(&schedule.project_id, &schedule.prompt, Picks::default());
+        let id = started.as_ref().map(|started| started.agent.id.clone()).map_err(Clone::clone);
+        view = started.ok();
+        id
+    })?;
+    view.ok_or_else(|| "The schedule's task couldn't start. Its row in Settings says why.".into())
 }
 
 #[tauri::command]

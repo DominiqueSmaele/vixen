@@ -744,9 +744,14 @@ test('a schedule is made in Settings, switched off, run at once and removed', as
 
     await page.click('[data-schedule-toggle="schedule-1"]');
     await page.waitFor(`document.querySelector('#settings-schedules')?.innerText.includes('· off')`, 'the schedule to be off');
+    await page.eval(`window.vixenFake.hold('run_schedule_now')`);
     await page.click('[data-schedule-run="schedule-1"]');
     await page.waitFor(`window.vixenFake.callsOf('run_schedule_now').length === 1`, 'it to run now');
+    expect(await page.eval<boolean>(`document.querySelector('[data-schedule-run="schedule-1"]').disabled`), 'no second press while it starts').toBe(true);
+    await page.eval(`document.querySelector('[data-schedule-run="schedule-1"]').click()`);
+    await page.eval(`window.vixenFake.release('run_schedule_now')`);
     await page.waitFor(`document.querySelector('.toast')?.innerText.includes('Started “Weekly tidy”')`, 'a toast to name the task');
+    expect(await page.calls('run_schedule_now'), 'one task started').toHaveLength(1);
     await page.waitFor(`!document.querySelector('.toast')`, 'the toast to go');
 
     await page.click('[data-schedule-edit="schedule-1"]');

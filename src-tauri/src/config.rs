@@ -60,6 +60,10 @@ pub struct Config {
     pub setup_done: bool,
     #[serde(skip)]
     path: PathBuf,
+    /// Schedules this Vixen can't read, such as ones a newer Vixen saved: written back as they
+    /// were, so going back to an older Vixen doesn't lose them.
+    #[serde(skip)]
+    unread_schedules: Vec<serde_json::Value>,
 }
 
 /// A prompt saved to start agents with.
@@ -116,8 +120,17 @@ impl Config {
             webhooks: crate::webhooks::TunnelSettings::default(),
             setup_done: false,
             path: PathBuf::new(),
+            unread_schedules: Vec::new(),
         });
         config.path = path.to_path_buf();
+        config.unread_schedules = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+            .and_then(|saved| saved.get("schedules").and_then(serde_json::Value::as_array).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|schedule| serde_json::from_value::<crate::schedules::Schedule>(schedule.clone()).is_err())
+            .collect();
         config.providers.retain(|provider| providers::kind(&provider.kind).is_some());
         // The coding CLIs (Claude Code, Codex, Gemini) are always there, and always first.
         for (at, kind) in providers::KINDS.iter().filter(|kind| kind.builtin).enumerate() {
@@ -134,7 +147,11 @@ impl Config {
     }
 
     pub fn save(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
+        let Ok(mut saved) = serde_json::to_value(self) else { return };
+        if let Some(schedules) = saved.get_mut("schedules").and_then(serde_json::Value::as_array_mut) {
+            schedules.extend(self.unread_schedules.iter().cloned());
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&saved) {
             let _ = std::fs::write(&self.path, json);
         }
     }

@@ -480,6 +480,9 @@ function notificationsSectionHtml(view: SettingsView): string {
     );
 }
 
+/** Schedules whose Run Now is starting a task. */
+const startingSchedules = new Set<string>();
+
 /** The phone: which app it hears through, where to, and when. */
 function phoneRowsHtml(view: SettingsView): string {
     const service = view.preferences.phone;
@@ -1333,12 +1336,21 @@ function bindSettingsEvents() {
             return;
         }
         if (data.scheduleRun) {
-            void call<AgentView>('run_schedule_now', { id: data.scheduleRun })
+            // One task per press: a second press while it starts does nothing.
+            const id = data.scheduleRun;
+            if (startingSchedules.has(id)) return;
+            startingSchedules.add(id);
+            button.disabled = true;
+            void call<AgentView>('run_schedule_now', { id })
                 .then(async (started) => {
                     toast(`Started “${started.title}”.`);
                     takeSchedules(await call<ScheduleView[]>('list_schedules'));
                 })
-                .catch(() => {});
+                .catch(() => {})
+                .finally(() => {
+                    startingSchedules.delete(id);
+                    button.disabled = false;
+                });
             return;
         }
         if (data.deleteTemplate) {

@@ -51,6 +51,12 @@ pub struct Schedule {
     /// The task its last run started.
     #[serde(default)]
     pub last_agent: Option<String>,
+    /// The moment its last run on its own stood for. A run missed while the Mac slept starts
+    /// late, and stands for the next moment instead when that's nearer, so it doesn't start
+    /// twice in a few minutes.
+    #[serde(default)]
+    #[ts(skip)]
+    pub last_slot: Option<Stamp>,
 }
 
 /// A schedule as the screen shows it: with when it next starts.
@@ -136,8 +142,20 @@ impl Schedule {
     /// it was made and since it last ran.
     pub fn is_due(&self, now: &ZonedDateTime) -> bool {
         let Some(due) = self.latest_due(now).map(|due| due.timestamp().as_millisecond()) else { return false };
-        let since = self.last_run.map_or(self.created_at.millis(), |last| last.millis().max(self.created_at.millis()));
+        let since = [Some(self.created_at), self.last_run, self.last_slot].into_iter().flatten().map(Stamp::millis).max().unwrap_or_default();
         self.on && due > since
+    }
+
+    /// The moment a run starting at `now` stands for: the one it's due for, or the next when
+    /// that's nearer, as after the Mac slept through the last.
+    fn slot(&self, now: &ZonedDateTime) -> Option<ZonedDateTime> {
+        let due = self.latest_due(now)?;
+        let next = self.moments(now, true).into_iter().find(|moment| moment > now);
+        let since = |moment: &ZonedDateTime| (now.timestamp().as_millisecond() - moment.timestamp().as_millisecond()).abs();
+        Some(match next {
+            Some(next) if since(&next) < since(&due) => next,
+            _ => due,
+        })
     }
 
     pub fn view(&self, now: &ZonedDateTime) -> ScheduleView {
@@ -204,6 +222,8 @@ pub fn save(schedules: &mut Vec<Schedule>, input: ScheduleInput) -> Result<Strin
         created_at,
         last_run: kept.as_ref().and_then(|old| old.last_run),
         last_error,
+        // Moved to other times, the moment the last run stood for says nothing about the new ones.
+        last_slot: kept.as_ref().filter(|old| old.created_at == created_at).and_then(|old| old.last_slot),
         last_agent: kept.and_then(|old| old.last_agent),
     };
     match existing {
@@ -215,8 +235,8 @@ pub fn save(schedules: &mut Vec<Schedule>, input: ScheduleInput) -> Result<Strin
 }
 
 /// Note a run of the schedule: the task it started, or why it couldn't.
-pub fn note_run(schedule: &mut Schedule, started: Result<String, String>) {
-    schedule.last_run = Some(Stamp::now());
+pub fn note_run(schedule: &mut Schedule, at: Stamp, started: Result<String, String>) {
+    schedule.last_run = Some(at);
     match started {
         Ok(agent) => {
             schedule.last_agent = Some(agent);
@@ -230,19 +250,52 @@ pub fn note_run(schedule: &mut Schedule, started: Result<String, String>) {
 /// and gives its id, and save when they ran. True when any ran. The config isn't held while
 /// tasks start, so a schedule removed meanwhile stays removed.
 pub fn run_due(config: &Mutex<Config>, now: &ZonedDateTime, mut start: impl FnMut(&Schedule) -> Result<String, String>) -> bool {
-    let due: Vec<Schedule> = config.lock().unwrap().schedules.iter().filter(|schedule| schedule.is_due(now)).cloned().collect();
-    if due.is_empty() {
-        return false;
-    }
+    let due: Vec<Schedule> = {
+        let mut config = config.lock().unwrap();
+        let due: Vec<Schedule> = config
+            .schedules
+            .iter_mut()
+            .filter(|schedule| schedule.is_due(now))
+            .map(|schedule| {
+                // Taken before it starts, so Run Now meanwhile doesn't start it a second time.
+                schedule.last_slot = schedule.slot(now).and_then(|slot| Stamp::from_millis(slot.timestamp().as_millisecond()));
+                schedule.last_run = Stamp::from_millis(now.timestamp().as_millisecond());
+                schedule.clone()
+            })
+            .collect();
+        if due.is_empty() {
+            return false;
+        }
+        due
+    };
     let results: Vec<(String, Result<String, String>)> = due.iter().map(|schedule| (schedule.id.clone(), start(schedule))).collect();
     let mut saved = config.lock().unwrap();
     for (id, started) in results {
         if let Some(schedule) = saved.schedules.iter_mut().find(|schedule| schedule.id == id) {
-            note_run(schedule, started);
+            note_run(schedule, Stamp::from_millis(now.timestamp().as_millisecond()).unwrap_or_else(Stamp::now), started);
         }
     }
     saved.save();
     true
+}
+
+/// Start schedule `id`'s task now with `start`, as Run Now does: the task's id, or why it
+/// couldn't start. It's marked as run first, so the ticker doesn't start it meanwhile too.
+pub fn run_now(config: &Mutex<Config>, id: &str, now: &ZonedDateTime, start: impl FnOnce(&Schedule) -> Result<String, String>) -> Result<String, String> {
+    let at = Stamp::from_millis(now.timestamp().as_millisecond()).unwrap_or_else(Stamp::now);
+    let schedule = {
+        let mut config = config.lock().unwrap();
+        let schedule = config.schedules.iter_mut().find(|schedule| schedule.id == id).ok_or("That schedule is gone.")?;
+        schedule.last_run = Some(at);
+        schedule.clone()
+    };
+    let started = start(&schedule);
+    let mut config = config.lock().unwrap();
+    if let Some(saved) = config.schedules.iter_mut().find(|saved| saved.id == id) {
+        note_run(saved, at, started.clone());
+    }
+    config.save();
+    started
 }
 
 /// Look for due schedules every `INTERVAL` for as long as Vixen runs, starting their tasks with
@@ -289,6 +342,7 @@ mod tests {
             last_run: None,
             last_error: None,
             last_agent: None,
+            last_slot: None,
         }
     }
 
@@ -430,6 +484,49 @@ mod tests {
     }
 
     #[test]
+    fn a_run_missed_while_the_mac_slept_starts_once_not_again_minutes_later() {
+        let mut daily = schedule(Repeat::Daily, "09:00");
+        daily.last_run = Stamp::from_millis(at("2026-12-16T09:00").timestamp().as_millisecond());
+        let config = config_with(vec![daily]);
+        let mut started = Vec::new();
+        for tick in ["2026-12-18T08:45", "2026-12-18T08:45:30", "2026-12-18T09:00", "2026-12-18T09:00:30", "2026-12-19T09:00:30"] {
+            run_due(&config, &at(tick), |_| {
+                started.push(tick);
+                Ok("task".into())
+            });
+        }
+        assert_eq!(started, ["2026-12-18T08:45", "2026-12-19T09:00:30"], "yesterday's missed run stands for today's");
+
+        let mut hourly = schedule(Repeat::Hourly, "00:55");
+        hourly.last_run = Stamp::from_millis(at("2026-12-18T09:55").timestamp().as_millisecond());
+        let config = config_with(vec![hourly]);
+        let mut started = Vec::new();
+        for tick in ["2026-12-18T12:20", "2026-12-18T12:50", "2026-12-18T12:55", "2026-12-18T13:55"] {
+            run_due(&config, &at(tick), |_| {
+                started.push(tick);
+                Ok("task".into())
+            });
+        }
+        assert_eq!(started, ["2026-12-18T12:20", "2026-12-18T12:55", "2026-12-18T13:55"], "nearer the missed run, the next still starts");
+    }
+
+    #[test]
+    fn run_now_as_the_schedule_comes_due_starts_one_task_not_two() {
+        let config = config_with(vec![schedule(Repeat::Daily, "09:00")]);
+        let now = at("2026-12-18T09:00:10");
+        let mut ticker_started = false;
+        let started = run_now(&config, "s", &now, |_| {
+            // The ticker looks while Run Now's task is starting.
+            ticker_started = run_due(&config, &now, |_| Ok("second".into()));
+            Ok("first".into())
+        });
+        assert_eq!(started, Ok("first".into()));
+        assert!(!ticker_started);
+        assert_eq!(config.lock().unwrap().schedules[0].last_agent.as_deref(), Some("first"));
+        assert!(run_now(&config, "gone", &now, |_| Ok("x".into())).unwrap_err().contains("gone"));
+    }
+
+    #[test]
     fn a_schedule_whose_project_was_removed_can_still_be_switched_off() {
         let mut input = ScheduleInput {
             id: "s".into(),
@@ -481,9 +578,23 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, json).unwrap();
         let config = Config::load(&path);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
         assert_eq!(config.smtp_port, 2600, "the rest of the settings stay");
         assert_eq!(config.schedules, vec![schedule(Repeat::Daily, "09:00")]);
+        config.save();
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(written["schedules"].as_array().map(Vec::len), Some(2), "saving keeps the one it couldn't read: {written}");
+        assert!(written["schedules"].as_array().unwrap().contains(&newer));
+    }
+
+    #[test]
+    fn a_schedule_saved_before_slots_were_kept_loads_and_counts_from_its_last_run() {
+        let mut json = serde_json::to_value(schedule(Repeat::Daily, "09:00")).unwrap();
+        json.as_object_mut().unwrap().remove("last_slot");
+        json["last_run"] = serde_json::json!(Stamp::from_millis(at("2026-12-18T09:00").timestamp().as_millisecond()));
+        let old: Schedule = serde_json::from_value(json).unwrap();
+        assert_eq!(old.last_slot, None);
+        assert!(!old.is_due(&at("2026-12-18T10:00")) && old.is_due(&at("2026-12-19T09:01")));
     }
 
     #[test]
