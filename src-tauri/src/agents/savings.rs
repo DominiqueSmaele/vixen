@@ -106,6 +106,13 @@ impl Savings {
         self.pending_usd -= priced(tokens, per_token);
     }
 
+    /// What a fork that carries this agent's conversation starts with: the files read, and
+    /// those a lookup stood in for, are in that conversation already, so a lookup of them saves
+    /// the fork nothing. Their credit stays this agent's.
+    pub fn carried(&self) -> Savings {
+        Savings { read: self.read.iter().chain(self.credited.keys()).cloned().collect(), ..Savings::default() }
+    }
+
     /// The tokens saved since the last time, and what they cost as input: not the turn's
     /// average price, which includes output and costs far more.
     pub fn settle(&mut self) -> (i64, f64) {
@@ -192,6 +199,21 @@ mod tests {
         assert_eq!(savings.settle().0, -9_500, "the rest read too: nothing was saved");
         savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0, None);
         assert_eq!(savings.settle().0, 0, "an outline of a file it has read saves nothing");
+    }
+
+    #[test]
+    fn a_fork_with_the_conversation_isnt_credited_again_for_files_already_in_it() {
+        let mut source = Savings::default();
+        source.lookup(&[file("src/cart.rs", 40_000, 1000)], 0, None);
+        source.read("src/money.rs", None);
+        source.settle();
+        let mut fork = source.carried();
+        fork.lookup(&[file("src/cart.rs", 40_000, 1000), file("src/money.rs", 8_000, 200)], 0, None);
+        assert_eq!(fork.settle().0, 0, "both are in the conversation it carries");
+        fork.read("src/cart.rs", None);
+        assert_eq!(fork.settle().0, 0, "the source's credit isn't the fork's to take back");
+        fork.lookup(&[file("src/new.rs", 4_000, 100)], 0, None);
+        assert_eq!(fork.settle().0, 1_000, "a file new to it still counts");
     }
 
     #[test]
