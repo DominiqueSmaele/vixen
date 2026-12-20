@@ -1,0 +1,81 @@
+// The usage history: a dialog with what agents spent over a stretch of days, by day, project,
+// provider, model and task, and how often tasks were merged.
+
+import { $, call, escapeHtml, showDialog, spendingNames } from './app.ts';
+import type { History } from './rust/History.ts';
+import { type Row, type Summary, Usage } from './usage-logic.ts';
+
+/** The stretch shown last, kept while Vixen runs. */
+let shownDays = 30;
+
+function rowsHtml(title: string, rows: Row[]): string {
+    if (!rows.length) return '';
+    return `<div class="spending-group"><div class="usage-reset">${escapeHtml(title)}</div>${rows
+        .map(
+            (row) => `
+            <div class="spending-row">
+                <span class="spending-name" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}${row.detail ? ` <span class="spending-detail">${escapeHtml(row.detail)}</span>` : ''}</span>
+                <span class="spending-cost">${escapeHtml(row.cost)}</span>
+                <div class="usage-bar"><span style="width:${row.percent}%"></span></div>
+            </div>`,
+        )
+        .join('')}</div>`;
+}
+
+function historyHtml(summary: Summary): string {
+    const bars = summary.bars
+        .map(
+            (bar) =>
+                `<span class="usage-chart-bar" title="${escapeHtml(`${bar.label}: ${bar.cost}`)}"><span style="height:${Math.max(bar.percent, bar.percent > 0 ? 3 : 0)}%"></span></span>`,
+        )
+        .join('');
+    const first = summary.bars[0]?.label ?? '';
+    const last = summary.bars.at(-1)?.label ?? '';
+    return `
+        <div class="usage-history-head">
+            <span class="usage-history-total" id="usage-history-total">${escapeHtml(summary.total)}</span>
+            ${summary.merges ? `<span class="usage-history-merges">${escapeHtml(summary.merges)}</span>` : ''}
+        </div>
+        <div class="usage-chart" id="usage-chart">${bars}</div>
+        <div class="usage-chart-axis"><span>${escapeHtml(first)}</span><span>${escapeHtml(last)}</span></div>
+        <div class="usage-history-columns">
+            <div>${rowsHtml('Costliest tasks', summary.tasks)}</div>
+            <div>${rowsHtml('By project', summary.projects)}${rowsHtml('By provider', summary.providers)}${rowsHtml('By model', summary.models)}</div>
+        </div>
+        ${summary.saved ? `<div class="usage-saved" id="usage-history-saved" title="Files agents didn’t read because a code map lookup told them enough.">${escapeHtml(summary.saved)}</div>` : ''}
+        <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>`;
+}
+
+/** Counts the asks for the history, so only the newest answer shows. */
+let historyAsked = 0;
+
+async function renderHistory(): Promise<void> {
+    if (!$('#usage-history')) return;
+    const asked = ++historyAsked;
+    const history = await call<History>('usage_history', { days: shownDays });
+    const { projects, providers } = spendingNames();
+    // Asked again while this one loaded, even for the same days: that answer is the one to show.
+    const box = $('#usage-history');
+    if (asked !== historyAsked || !box) return;
+    box.innerHTML = historyHtml(Usage.summary(history, projects, providers));
+}
+
+/** Open the usage history on the stretch of days shown last. */
+async function openUsageHistory(): Promise<void> {
+    const options = Usage.RANGES.map((range) => `<option value="${range.days}" ${range.days === shownDays ? 'selected' : ''}>${escapeHtml(range.label)}</option>`).join('');
+    const closed = showDialog({
+        title: 'Usage history',
+        wide: true,
+        body: `<select class="input usage-range" id="usage-range" aria-label="Days shown">${options}</select><div class="usage-history" id="usage-history"></div>`,
+        actions: [{ label: 'Close', value: null }],
+    });
+    const range = $<HTMLSelectElement>('#usage-range');
+    range?.addEventListener('change', () => {
+        shownDays = Number(range.value);
+        void renderHistory().catch(() => {});
+    });
+    await renderHistory().catch(() => {});
+    await closed;
+}
+
+export { openUsageHistory };

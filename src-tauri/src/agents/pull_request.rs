@@ -106,6 +106,34 @@ pub fn gh(launch: &Launch) -> Result<PathBuf, String> {
         .ok_or_else(|| "Pull requests need GitHub's gh tool. Install it with `brew install gh`, then sign in with `gh auth login`.".to_string())
 }
 
+/// Merge the pull request at `url` on GitHub: as a merge commit, or squashed or rebased where the
+/// repository only allows those. Its branch stays: deleting it would touch the worktree's checkout.
+/// Only while its head is still `head`, the commit its checks ran on. True when its commits
+/// went in as they are, false when they were squashed or rebased.
+pub fn merge(launch: &Launch, url: &str, head: &str) -> Result<bool, String> {
+    let gh = gh(launch)?;
+    let mut refused = String::new();
+    for method in ["--merge", "--squash", "--rebase"] {
+        // Only the head whose checks passed: GitHub refuses if anything was pushed since.
+        let output = std::process::Command::new(&gh)
+            .args(["pr", "merge", url, method, "--match-head-commit", head])
+            .env_clear()
+            .envs(launch.env.clone())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Couldn't run gh: {e}"))?;
+        if output.status.success() {
+            return Ok(method == "--merge");
+        }
+        refused = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        // Only a method the repository doesn't allow is worth another try.
+        if !refused.to_lowercase().contains("not allowed") {
+            break;
+        }
+    }
+    Err(refused)
+}
+
 /// Ask `gh` about the pull request at `url`, as JSON.
 fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
     let gh = gh(launch)?;
@@ -116,7 +144,7 @@ fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
         }
         serde_json::from_slice(&output.stdout).map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))
     };
-    let view = run(&["pr", "view", url, "--json", "state,headRefOid,statusCheckRollup,reviews,comments"])?;
+    let view = run(&["pr", "view", url, "--json", "state,headRefOid,statusCheckRollup,reviews,comments,reviewDecision"])?;
     // https://github.com/OWNER/REPO/pull/N → repos/OWNER/REPO/pulls/N/comments
     let parts: Vec<&str> = url.trim_end_matches('/').rsplit('/').take(4).collect();
     let inline = match parts.as_slice() {
@@ -153,6 +181,23 @@ impl AgentManager {
             };
             if changed {
                 self.emit_agent(&id);
+                // Merged on GitHub: the task it built on takes it in, and the tasks that built on
+                // it build on its base branch now.
+                if state == "MERGED"
+                    && let Ok(agent) = self.agent(&id)
+                {
+                    // Squashed or rebased by hand on GitHub: the tasks built on it drop its own
+                    // commits, as its base has them in another form.
+                    let squashed = if self.above(&id).is_empty() { None } else { self.squashed_onto(&agent, view["headRefOid"].as_str().unwrap_or_default()).await };
+                    self.landed(&agent);
+                    match squashed {
+                        Some(onto) => self.ended_as(&agent, &super::stack::Left::Squashed { onto }),
+                        None => self.ended(&agent, true),
+                    }
+                }
+            }
+            if self.merge_if_green(&id, &url, &view).await {
+                continue;
             }
             let Some(message) = message else { continue };
             if let Err(error) = self.send(&id, &message) {

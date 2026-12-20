@@ -11,6 +11,7 @@
 //! The map runs in Vixen, outside an agent's sandbox, so it only reads a folder's own regular
 //! files: never through a symbolic link, which could point anywhere on the Mac.
 
+pub mod graph;
 mod imports;
 pub mod languages;
 pub mod lookup;

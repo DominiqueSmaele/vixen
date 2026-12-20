@@ -51,6 +51,22 @@ pub fn checkpoint(worktree: &Path, agent: &str) -> Result<String, String> {
     saved.map_err(|error: String| format!("Vixen couldn't save a snapshot of the files: {error}"))
 }
 
+/// What the worktree holds now, every file git doesn't ignore, as one id: the tree git would
+/// commit, through a copy of the index so nothing in the worktree changes. Equal ids, equal files.
+pub fn fingerprint(worktree: &Path) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let index = run(worktree, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let temp = std::env::temp_dir().join(format!("vixen-fingerprint-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::copy(index.trim(), &temp);
+    let tree = (|| {
+        let env = [("GIT_INDEX_FILE", temp.as_path())];
+        run_with(worktree, &["add", "-A"], &env)?;
+        run_with(worktree, &["write-tree"], &env)
+    })();
+    let _ = std::fs::remove_file(&temp);
+    tree.map(|tree| tree.trim().to_string())
+}
+
 /// Put the worktree's files and branch back as `checkpoint` saved them. Files created since
 /// are removed; files git ignores stay as they are.
 pub fn restore(worktree: &Path, checkpoint: &str) -> Result<(), String> {
@@ -167,19 +183,22 @@ pub fn remote_of(repo: &Path, branch: &str) -> Option<String> {
     })
 }
 
-/// Fetch one remote branch, such as origin/main, giving up quietly after a while.
-pub fn fetch_branch(repo: &Path, remote_branch: &str) {
-    let Some((remote, branch)) = remote_branch.split_once('/') else { return };
-    let Ok(mut child) = fetch_command(repo, &[remote, branch]).spawn() else { return };
+/// Fetch one remote branch, such as origin/main, giving up quietly after a while. True when
+/// it was fetched.
+pub fn fetch_branch(repo: &Path, remote_branch: &str) -> bool {
+    let Some((remote, branch)) = remote_branch.split_once('/') else { return false };
+    let Ok(mut child) = fetch_command(repo, &[remote, branch]).spawn() else { return false };
     let deadline = std::time::Instant::now() + FETCH_BRANCH_TIMEOUT;
     while std::time::Instant::now() < deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return false,
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     crate::process::signal_group(child.id(), libc::SIGKILL);
     let _ = child.wait();
+    false
 }
 
 /// Where a new agent's branch off `branch` starts: what is pushed to the remote branch it
@@ -283,13 +302,23 @@ pub fn standing(worktree: &Path, base_commit: &str, base_branch: &str) -> Result
 /// committed for the rebase and uncommitted again after. On a conflict nothing changes and
 /// the error names the files.
 pub fn rebase_onto(worktree: &Path, base_branch: &str) -> Result<String, String> {
+    replay(worktree, base_branch, &["rebase", base_branch])
+}
+
+/// Like `rebase_onto`, leaving out the commits `upstream` has: they belonged to a task that was
+/// thrown away. Only what came after them goes on top of `base_branch`.
+pub fn rebase_without(worktree: &Path, base_branch: &str, upstream: &str) -> Result<String, String> {
+    replay(worktree, base_branch, &["rebase", "--onto", base_branch, upstream])
+}
+
+fn replay(worktree: &Path, base_branch: &str, rebase: &[&str]) -> Result<String, String> {
     let parked = commit_all(worktree, "Vixen: work in progress")?;
     let unpark = || {
         if parked {
             let _ = run(worktree, &["reset", "--mixed", "--quiet", "HEAD~1"]);
         }
     };
-    if let Err(error) = run(worktree, &["rebase", base_branch]) {
+    if let Err(error) = run(worktree, rebase) {
         let conflicted = run(worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
         let _ = run(worktree, &["rebase", "--abort"]);
         unpark();
@@ -337,6 +366,20 @@ pub fn commits_ahead(repo: &Path, base: &str, branch: &str) -> Result<u32, Strin
 /// Push a branch to origin and track it there.
 pub fn push_branch(repo: &Path, branch: &str) -> Result<(), String> {
     run(repo, &["push", "--set-upstream", "origin", branch]).map(|_| ())
+}
+
+/// Push `branch`, replacing what origin has when Vixen rewrote the branch from `replacing`:
+/// only while origin still has that, so a push from somewhere else is never lost.
+pub fn push_branch_over(repo: &Path, branch: &str, replacing: Option<&str>) -> Result<(), String> {
+    match replacing {
+        Some(old) => run(repo, &["push", "--set-upstream", &format!("--force-with-lease={branch}:{old}"), "origin", branch]).map(|_| ()),
+        None => push_branch(repo, branch),
+    }
+}
+
+/// The commit origin's copy of `branch` was at when last fetched or pushed, if it has one.
+pub fn remote_tip(repo: &Path, branch: &str) -> Option<String> {
+    run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]).ok().map(|tip| tip.trim().to_string()).filter(|tip| !tip.is_empty())
 }
 
 pub fn push(repo: &Path, branch: &str) -> Result<(), String> {

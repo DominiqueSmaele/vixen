@@ -223,6 +223,14 @@ test('collapses consecutive tool calls into one block', () => {
     expect(logic.toolNames(entries, [1, 2, 3])).toBe('Read, Edit');
 });
 
+test('an entry is found in its own block, or in its group of tool calls', () => {
+    const entries: Entry[] = [{ kind: 'user', text: 'Look around' }, tool('Read'), tool('Edit'), { kind: 'assistant', text: 'Done' }];
+    expect(logic.blockOf(entries, 0)).toStrictEqual({ position: 0, group: null });
+    expect(logic.blockOf(entries, 2)).toStrictEqual({ position: 1, group: 1 });
+    expect(logic.blockOf(entries, 3)).toStrictEqual({ position: 2, group: null });
+    expect(logic.blockOf(entries, 9)).toBeNull();
+});
+
 test('thoughts among tool calls join their block, and a thought among messages stands alone', () => {
     const entries: Entry[] = [
         { kind: 'user', text: 'Fix it' },
@@ -273,6 +281,7 @@ test('a working agent is writing while its reply grows', () => {
 test('a tool call without a result says what it is doing with its summary', () => {
     const doing = (name: string, summary: string) => logic.activityText(logic.activity([{ kind: 'user', text: 'Go' }, call(name, summary)], 'working')!);
     expect(doing('Bash', 'npm test')).toBe('Running npm test…');
+    expect(doing('Check', 'npm run check'), 'the project’s check after a turn').toBe('Checking with npm run check…');
     expect(doing('Read', 'src/app.ts')).toBe('Reading src/app.ts…');
     expect(doing('Edit', 'ui/agents.ts')).toBe('Editing ui/agents.ts…');
     expect(doing('mcp__vixen__Write', 'notes.md')).toBe('Writing notes.md…');
@@ -716,10 +725,66 @@ test('a message’s Copy button copies the user’s words or the agent’s Markd
     expect(logic.copyableText(undefined)).toBeNull();
 });
 
+test('a reply still being written gets no Copy button until the agent stops', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Hi' },
+        { kind: 'assistant', text: 'Writ' },
+    ];
+    expect(logic.isLiveReply(entries, 1, 'working')).toBe(true);
+    expect(logic.isLiveReply(entries, 1, 'idle')).toBe(false);
+    expect(logic.isLiveReply([...entries, { kind: 'notice', text: 'Done.', is_error: false }], 1, 'working')).toBe(false);
+    expect(logic.isLiveReply(entries, 0, 'working')).toBe(false);
+});
+
+test('scrolling up stops following new text, and scrolling back to the bottom follows again', () => {
+    expect(logic.followsAfterScroll(true, 900, 880, 40), 'a small scroll up is enough').toBe(false);
+    expect(logic.followsAfterScroll(false, 500, 600, 300), 'scrolling down but not to the bottom').toBe(false);
+    expect(logic.followsAfterScroll(false, 500, 880, logic.AT_BOTTOM_PX), 'back at the bottom').toBe(true);
+    expect(logic.followsAfterScroll(true, 800, 900, 200), 'Vixen scrolling down keeps following').toBe(true);
+});
+
+test('a new task builds only on a task of its project that changed something and is between turns', () => {
+    const tasks = [
+        agent({ id: 'done', project_id: 'shop', base_commit: 'abc', status: 'idle' }),
+        agent({ id: 'busy', project_id: 'shop', base_commit: 'abc', status: 'working' }),
+        agent({ id: 'looking', project_id: 'shop', base_commit: '', looking: true, status: 'idle' }),
+        agent({ id: 'worker', project_id: 'shop', base_commit: 'abc', role: 'worker', parent_id: 'done', status: 'idle' }),
+        agent({ id: 'elsewhere', project_id: 'blog', base_commit: 'abc', status: 'idle' }),
+    ];
+    expect(logic.stackable(tasks, 'shop').map((task) => task.id)).toEqual(['done']);
+    expect(logic.stackChoiceShown(tasks, 'shop', 'done')).toBe('done');
+    expect(logic.stackChoiceShown(tasks, 'shop', 'busy'), 'one that started working is no longer shown, so not sent').toBeNull();
+    expect(logic.stackChoiceShown(tasks, 'blog', 'done'), 'nor one of another project').toBeNull();
+    expect(logic.afterChoiceShown(tasks, 'shop', 'busy')).toBe('busy');
+    expect(logic.afterChoiceShown(tasks, 'shop', 'worker'), 'a worker is never waited for').toBeNull();
+});
+
+test('the Commit row says what a task that merges on its own waits for', () => {
+    const wish = { on: true, review: false, rounds: 0, reviewer: null };
+    expect(logic.mergeWhenReadyLabel(agent())).toBeNull();
+    expect(logic.mergeWhenReadyLabel(agent({ merge_when_ready: wish }))).toBe('Merges when ready');
+    expect(logic.mergeWhenReadyLabel(agent({ merge_when_ready: { ...wish, review: true } }))).toBe('Merges after review');
+    expect(logic.mergeWhenReadyLabel(agent({ merge_when_ready: { ...wish, review: true, reviewer: 'r1' } }))).toBe('Being reviewed');
+    expect(logic.mergeWhenReadyLabel(agent({ merge_when_ready: wish, pull_request: 'https://github.com/acme/app/pull/7' }))).toBe('Merges when green');
+    expect(logic.mergesWhenReady(agent({ merge_when_ready: { ...wish, review: true } }), true)).toBe(true);
+    expect(logic.mergesWhenReady(agent({ merge_when_ready: { ...wish, review: true } }), false)).toBe(false);
+});
+
 test('discarding a lead takes its workers and theirs along, and nothing else', () => {
     const agents = [agent({ id: 'lead' }), agent({ id: 'worker', parent_id: 'lead' }), agent({ id: 'reviewer', parent_id: 'worker' }), agent({ id: 'other' })];
     expect(logic.goingWith(agents, 'lead')).toEqual(['lead', 'worker', 'reviewer']);
     expect(logic.goingWith(agents, 'other')).toEqual(['other']);
     expect(logic.removingLabel(true)).toBe('Deleting');
     expect(logic.removingLabel(false)).toBe('Discarding');
+});
+
+test('only a stacked task or a worker is offered a merge, which names where the work goes', () => {
+    const below = agent({ id: 'below', title: 'Add login', branch: 'vixen/add-login' });
+    expect(logic.mergeWording(agent({ base_branch: 'main' }), [below]), 'not into the base branch').toBeNull();
+    const stacked = logic.mergeWording(agent({ stacked_on: 'below', base_branch: 'vixen/add-login' }), [below]);
+    expect(stacked?.menu).toBe('Commit & Merge into the Task Below');
+    expect(stacked?.into).toBe('“Add login”, which it builds on');
+    // The task below was merged since: it builds on the base branch, which isn't offered.
+    expect(logic.mergeWording(agent({ stacked_on: 'below', base_branch: 'main' }), [below])).toBeNull();
+    expect(logic.mergeWording(agent({ role: 'worker' }), [below])?.menu).toBe('Commit & Merge into Lead');
 });

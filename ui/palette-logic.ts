@@ -2,6 +2,7 @@
 
 import type { AgentView } from './rust/AgentView.ts';
 import type { ArchivedTask } from './rust/ArchivedTask.ts';
+import type { ConversationHit } from './rust/ConversationHit.ts';
 import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
 import type { Project } from './rust/Project.ts';
@@ -9,9 +10,11 @@ import { keysOf } from './shortcuts-logic.ts';
 
 /** What choosing an item does. */
 export type Target =
-    | { kind: 'action'; action: 'new-task' | 'add-project' | 'mail' | 'webhooks' | 'services' | 'settings' | 'setup' | 'shortcuts' }
+    | { kind: 'action'; action: 'new-task' | 'add-project' | 'mail' | 'webhooks' | 'services' | 'settings' | 'setup' | 'shortcuts' | 'usage-history' }
     | { kind: 'project'; id: string }
     | { kind: 'task'; id: string }
+    | { kind: 'entry'; id: string; entry: number }
+    | { kind: 'code-map'; id: string; name: string }
     | { kind: 'found'; path: string }
     | { kind: 'folder'; path: string; repository: boolean }
     | { kind: 'choose-folder' };
@@ -45,6 +48,14 @@ const actions: Item[] = [
     { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: keysOf('services'), target: { kind: 'action', action: 'services' } },
     { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: keysOf('settings'), target: { kind: 'action', action: 'settings' } },
     { key: 'setup', group: 'Actions', label: 'Open Setup', hint: 'Agents, projects and tools on this Mac', shortcut: '', target: { kind: 'action', action: 'setup' } },
+    {
+        key: 'usage-history',
+        group: 'Actions',
+        label: 'Usage history',
+        hint: 'Spending by day, project, model and task',
+        shortcut: '',
+        target: { kind: 'action', action: 'usage-history' },
+    },
     { key: 'shortcuts', group: 'Actions', label: 'Keyboard shortcuts', hint: '', shortcut: keysOf('shortcuts'), target: { kind: 'action', action: 'shortcuts' } },
 ];
 
@@ -75,8 +86,18 @@ function narrow(items: Item[], query: string): Item[] {
         .slice(0, MOST);
 }
 
-/** What ⌘K offers: actions, a new task in each project, and the tasks themselves. Archived tasks only show for a search. */
-function mainItems(projects: Project[], agents: AgentView[], query: string, archived: ArchivedTask[] = []): Item[] {
+/** Who said what a search found, or what the agent used: "You", "Agent", or a tool's name. */
+function speaker(who: string): string {
+    if (who === 'user') return 'You';
+    if (who === 'assistant') return 'Agent';
+    return who;
+}
+
+/**
+ * What ⌘K offers: actions, a new task in each project, and the tasks themselves. Archived tasks,
+ * and the places in conversations that mention the query, only show for a search.
+ */
+function mainItems(projects: Project[], agents: AgentView[], query: string, archived: ArchivedTask[] = [], hits: ConversationHit[] = []): Item[] {
     const projectName = (id: string) => projects.find((project) => project.id === id)?.name ?? '';
     const projectItems: Item[] = projects.map((project) => ({
         key: `project:${project.id}`,
@@ -96,6 +117,14 @@ function mainItems(projects: Project[], agents: AgentView[], query: string, arch
         target: { kind: 'task', id: agent.id },
     }));
     if (!query.trim()) return [...actions, ...projectItems, ...taskItems.slice(0, RECENT_TASKS)];
+    const codeMapItems: Item[] = projects.map((project) => ({
+        key: `code-map:${project.id}`,
+        group: 'Projects',
+        label: `Code map of ${project.name}`,
+        hint: 'Its files and imports as a graph',
+        shortcut: '',
+        target: { kind: 'code-map', id: project.id, name: project.name },
+    }));
     const archivedItems: Item[] = archived.map((task) => ({
         key: `task:${task.id}`,
         group: 'Archived',
@@ -104,8 +133,27 @@ function mainItems(projects: Project[], agents: AgentView[], query: string, arch
         shortcut: '',
         target: { kind: 'task', id: task.id },
     }));
-    // Grouped as they are, each group narrowed and ordered by how well it matches.
-    return [...narrow(actions, query), ...narrow(projectItems, query), ...narrow(taskItems, query), ...narrow(archivedItems, query)].slice(0, MOST);
+    const titleOf = (id: string) => [...agents, ...archived].find((task) => task.id === id)?.title;
+    const hitItems: Item[] = hits.flatMap((hit) => {
+        const title = titleOf(hit.id);
+        if (title === undefined) return [];
+        return [
+            {
+                key: `entry:${hit.id}:${hit.entry}`,
+                group: 'In conversations',
+                label: title || 'Untitled task',
+                hint: `${speaker(hit.who)}: ${hit.snippet}`,
+                shortcut: '',
+                target: { kind: 'entry', id: hit.id, entry: hit.entry },
+            },
+        ];
+    });
+    // Grouped as they are, each group narrowed and ordered by how well it matches. The places in
+    // conversations were found by every word already, so they keep their order: newest task first.
+    return [...narrow(actions, query), ...narrow([...projectItems, ...codeMapItems], query), ...narrow(taskItems, query), ...narrow(archivedItems, query), ...hitItems].slice(
+        0,
+        MOST,
+    );
 }
 
 /** A typed path rather than a name: it starts at the top or at home. */
@@ -154,4 +202,4 @@ function move(index: number, step: number, count: number): number {
     return (((index + step) % count) + count) % count;
 }
 
-export const Palette = { addItems, isPath, mainItems, move, narrow, score, splitPath };
+export const Palette = { addItems, isPath, mainItems, move, narrow, score, speaker, splitPath };

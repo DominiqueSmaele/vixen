@@ -5,7 +5,9 @@
 
 mod archive;
 mod attachments;
+pub mod auto_merge;
 pub mod awake;
+pub mod check;
 mod checkpoint;
 pub mod cli;
 mod codex;
@@ -20,9 +22,12 @@ mod plan;
 pub mod pull_request;
 mod queue;
 mod review;
+mod savings;
+mod search;
 pub mod setup;
 pub mod shell_env;
 pub mod spending;
+mod stack;
 pub mod stream;
 mod sync;
 pub mod team;
@@ -39,6 +44,7 @@ pub use attachments::Upload;
 pub use checkpoint::Checkpoint;
 use environment::{AgentEnv, Database};
 pub use fork::{ForkedFrom, SessionFork};
+pub use search::ConversationHit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setup::ProjectSettings;
@@ -292,6 +298,20 @@ pub struct Agent {
     /// The line that closes the issue it started from, for its pull request's description.
     #[serde(default)]
     pub closes: Option<String>,
+    /// How it fares with its project's check.
+    #[serde(default)]
+    pub check: check::CheckState,
+    /// Merged on its own once ready.
+    #[serde(default)]
+    pub merge_when_ready: auto_merge::MergeWhenReady,
+    /// The open task it builds on: it started from that task's branch, which is its base until
+    /// that task is merged.
+    #[serde(default)]
+    pub stacked_on: Option<String>,
+    /// How its branch has to change since its stack changed, once it isn't working.
+    #[serde(default)]
+    #[ts(skip)]
+    pub restack: stack::Owed,
     pub created_at: Stamp,
     pub updated_at: Stamp,
 }
@@ -358,6 +378,8 @@ pub struct Picks {
     pub lead: bool,
     /// Start only once this agent is merged.
     pub after: Option<String>,
+    /// Build on this task's work: start from its branch and merge into it while it's open.
+    pub stacked_on: Option<String>,
     /// Images attached to the task.
     pub images: Vec<Upload>,
 }
@@ -378,10 +400,33 @@ pub struct Branches {
     pub remote: Vec<String>,
 }
 
+/// What a message to a task hears while Vixen merges it.
+const FINISHING: &str = "Vixen is merging this task. Send your message again if the merge doesn't go through.";
+
+/// Marks a task Vixen is merging, until dropped.
+pub(super) struct Finishing<'a> {
+    manager: &'a AgentManager,
+    id: String,
+}
+
+impl Drop for Finishing<'_> {
+    fn drop(&mut self) {
+        self.manager.finishing.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// The model an agent works with: the one its CLI said, else the one it was started on.
+fn model_of(agent: &Agent) -> String {
+    agent.model.clone().or_else(|| agent.choice.as_ref().map(|choice| choice.model.clone())).unwrap_or_default()
+}
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     agent: Agent,
     transcript: Transcript,
+    /// What the code map saved it, kept so a restart neither forgets nor repeats credits.
+    #[serde(default)]
+    savings: savings::Savings,
 }
 
 /// An agent's app, running for a preview.
@@ -473,6 +518,15 @@ pub struct AgentManager {
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     /// One setup at a time per agent that is only looking, while its first changes come in.
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Checks running after agents' turns, each stopped by sending whether it was superseded,
+    /// with its generation, so a finished check never takes a newer one's stop.
+    checks: Mutex<HashMap<String, check::RunningCheck>>,
+    /// Tasks that merging when ready is moving on now: one step at a time each.
+    advancing: Mutex<std::collections::HashSet<String>>,
+    /// Tasks whose branch Vixen is changing because their stack changed: nothing starts them meanwhile.
+    settling: Mutex<std::collections::HashSet<String>>,
+    /// Tasks Vixen is merging: nothing starts them meanwhile, so what's merged is what was checked.
+    finishing: Mutex<std::collections::HashSet<String>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
@@ -672,7 +726,7 @@ impl AgentManager {
         stop_leftover_processes(&data_dir);
 
         let usage = std::fs::read_to_string(data_dir_usage(&data_dir)).ok().and_then(|json| serde_json::from_str(&json).ok());
-        let ledger = std::fs::read_to_string(data_dir.join(SPENDING_FILE)).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        let ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
         let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let launch_slot = Arc::new(OnceLock::new());
         let slot = launch_slot.clone();
@@ -697,6 +751,10 @@ impl AgentManager {
             dev: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
+            checks: Mutex::new(HashMap::new()),
+            advancing: Mutex::new(std::collections::HashSet::new()),
+            settling: Mutex::new(std::collections::HashSet::new()),
+            finishing: Mutex::new(std::collections::HashSet::new()),
             tools: OnceLock::new(),
             code_maps,
         })
@@ -749,28 +807,91 @@ impl AgentManager {
         self.spending.lock().unwrap().week(&crate::clock::today())
     }
 
-    /// Date what an agent just spent: on its project and the provider it ran on.
-    fn record_spending(&self, project_id: &str, choice: Option<&ModelChoice>, cost_usd: f64) {
+    /// The spending of the last `days` days and how its tasks ended, for the usage history.
+    pub fn usage_history(&self, days: i64) -> spending::History {
+        self.spending.lock().unwrap().history(&crate::clock::today(), days)
+    }
+
+    /// Date what an agent just spent: on its task, its project and the provider and model it ran on.
+    fn record_spending(&self, id: &str, project_id: &str, choice: Option<&ModelChoice>, cost_usd: f64) {
         if cost_usd <= 0.0 {
             return;
         }
         let provider = self.options.lock().unwrap().provider_of(choice);
+        let model = choice.map(|choice| choice.model.clone()).unwrap_or_default();
+        // A worker's or reviewer's spending is its task's.
+        let (task_id, title) = self.task_of(id);
         let today = crate::clock::today();
         let week = {
             let mut ledger = self.spending.lock().unwrap();
-            ledger.add(&today, project_id, &provider, cost_usd);
+            ledger.add(&today, &spending::Turn { project_id, provider: &provider, model: &model, task_id: &task_id, title: &title, cost_usd });
             ledger.week(&today)
         };
-        {
-            // Two agents finishing at once: whichever writes last writes both their spending,
-            // not an older total it read before the other added its own.
-            let _writing = self.spending_file.lock().unwrap();
-            let json = serde_json::to_string(&*self.spending.lock().unwrap());
-            if let Ok(json) = json {
-                write_atomically(&self.data_dir.join(SPENDING_FILE), &json);
+        self.save_spending();
+        self.host.emit("spending-changed", json!(week));
+    }
+
+    /// The task an agent works for: its own, or the one at the top of the agents that started
+    /// it, such as the lead of a worker whose reviewer this is. Its id and title.
+    fn task_of(&self, id: &str) -> (String, String) {
+        let Ok(mut top) = self.agent(id) else { return (id.to_string(), String::new()) };
+        // A few levels at most; the limit only guards against a loop in saved data.
+        for _ in 0..8 {
+            match top.parent_id.as_deref().and_then(|parent| self.agent(parent).ok()) {
+                Some(parent) => top = parent,
+                None => break,
             }
         }
+        (top.id, top.title)
+    }
+
+    /// `agent` left: merged, or thrown away. The usage history counts it, and the tasks built
+    /// on it move onto its base branch.
+    fn ended(&self, agent: &Agent, merged: bool) {
+        self.ended_as(agent, if merged { &stack::Left::Merged } else { &stack::Left::Discarded });
+    }
+
+    /// `agent` left as `left` says, squashed on GitHub, say.
+    fn ended_as(&self, agent: &Agent, left: &stack::Left) {
+        self.record_ending(agent, *left != stack::Left::Discarded);
+        self.restack(agent, left);
+    }
+
+    /// Note how a task ended, for the usage history: merged, or thrown away. Workers and
+    /// reviewers are part of their task, and a task that only looked had nothing to merge.
+    fn record_ending(&self, agent: &Agent, merged: bool) {
+        if agent.parent_id.is_some() || agent.role == Role::Reviewer || agent.looking {
+            return;
+        }
+        // Merged on GitHub, then thrown away here: it was merged.
+        if !merged && agent.pull_request_watch.state == "MERGED" {
+            return;
+        }
+        let outcome = if merged { spending::Outcome::Merged } else { spending::Outcome::Discarded };
+        self.spending.lock().unwrap().end(&crate::clock::today(), &agent.id, &agent.title, &agent.project_id, outcome);
+        self.save_spending();
+    }
+
+    /// Date what the code map saved an agent in `project_id`, and tell the usage card.
+    fn record_saving(&self, project_id: &str, tokens: i64, cost_usd: f64) {
+        let today = crate::clock::today();
+        let week = {
+            let mut ledger = self.spending.lock().unwrap();
+            ledger.add_saved(&today, project_id, tokens, cost_usd);
+            ledger.week(&today)
+        };
+        self.save_spending();
         self.host.emit("spending-changed", json!(week));
+    }
+
+    fn save_spending(&self) {
+        // Two agents finishing at once: whichever writes last writes both their spending,
+        // not an older total it read before the other added its own.
+        let _writing = self.spending_file.lock().unwrap();
+        let json = serde_json::to_string(&*self.spending.lock().unwrap());
+        if let Ok(json) = json {
+            write_atomically(&self.data_dir.join(SPENDING_FILE), &json);
+        }
     }
 
     /// The Claude Code binary, once the login shell has been read.
@@ -927,7 +1048,13 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, images } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images } = picks;
+        // Built on another task: its branch, with its work so far committed, is where this one starts.
+        let below = match stacked_on.filter(|id| !id.is_empty()) {
+            Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
+            _ => None,
+        };
+        let base_branch = below.as_ref().map(|below| below.branch.clone()).or(base_branch);
         if let Some(after) = &after {
             let first = self.agent(after).map_err(|_| "The task it should follow no longer exists.".to_string())?;
             if first.project_id != project_id || first.role == Role::Reviewer {
@@ -959,6 +1086,11 @@ impl AgentManager {
             Some(branch) => return Err(format!("There's no branch '{branch}' in {}.", project.name)),
             None => (default_base(&local, git::current_branch(&project.path).ok().as_deref(), &project), None),
         };
+        // Only now that nothing else refuses the task: committing changes the task below.
+        if let Some(below) = &below {
+            self.commit_below(below)?;
+        }
+        let stacked_on = below.map(|below| below.id);
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None);
         let starts_now = after.is_none() && self.has_room();
@@ -1005,6 +1137,10 @@ impl AgentManager {
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: pull_request::Watch::default(),
             closes: None,
+            check: check::CheckState::default(),
+            merge_when_ready: auto_merge::MergeWhenReady::default(),
+            stacked_on,
+            restack: stack::Owed::default(),
             created_at: now,
             updated_at: now,
         };
@@ -1012,7 +1148,7 @@ impl AgentManager {
         let images = self.store_images(&id, &images)?;
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images });
-        let saved = Saved { agent, transcript };
+        let saved = Saved { agent, transcript, savings: savings::Savings::default() };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(id.clone(), saved);
@@ -1163,28 +1299,46 @@ impl AgentManager {
 
     /// Send a follow-up. A stopped agent (after a restart, or a crash) is resumed first.
     pub fn send(self: &Arc<Self>, id: &str, text: &str) -> Result<(), String> {
-        self.send_with(id, text, &[])
+        self.send_message(id, text, &[], false)
     }
 
-    /// Send a follow-up with images.
-    pub fn send_with(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload]) -> Result<(), String> {
+    /// Send what the user wrote, with any images. Only this gives the check its tries again:
+    /// a lead, reviewer or pull request telling the agent to fix it doesn't.
+    pub fn send_from_user(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload]) -> Result<(), String> {
+        self.send_message(id, text, uploads, true)
+    }
+
+    fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], by_user: bool) -> Result<(), String> {
         let text = match text.trim() {
             "" if uploads.is_empty() => return Ok(()),
             "" => "Look at the attached image.",
             text => text,
         };
-        let status = self.with_agent(id, |saved| saved.agent.status)?;
+        // Its branch is being changed under it: a turn now would work in a half-done rebase.
+        if self.is_settling(id) {
+            return Err(stack::SETTLING.into());
+        }
+        // Being merged: a turn now would have its half-written files merged with the rest.
+        if self.finishing.lock().unwrap().contains(id) {
+            return Err(FINISHING.into());
+        }
+        // Refused before a check is stopped for it: that check still ends the turn.
         if self.is_archived(id) {
             return Err(ARCHIVED.into());
         }
+        if let Some(budget) = self.with_agent(id, |saved| saved.agent.budget_usd.filter(|budget| saved.agent.cost_usd >= *budget))? {
+            return Err(format!("This agent has spent its ${budget:.2} limit. Allow it more to keep going."));
+        }
+        // A message while the check runs takes the turn over: the check runs again after it.
+        if self.stop_check(id, true) {
+            let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
+        }
+        let status = self.with_agent(id, |saved| saved.agent.status)?;
         if status == AgentStatus::Preparing {
             return Err("The agent is still being set up. Try again in a moment.".into());
         }
         if status == AgentStatus::Queued {
             return Err("This task hasn't started yet. Start it now, or wait for its turn.".into());
-        }
-        if let Some(budget) = self.with_agent(id, |saved| saved.agent.budget_usd.filter(|budget| saved.agent.cost_usd >= *budget))? {
-            return Err(format!("This agent has spent its ${budget:.2} limit. Allow it more to keep going."));
         }
         // Between turns, a run started before a change to its model, effort or permission mode makes way for one with it.
         let stale = self.running.lock().unwrap().get(id).is_some_and(|process| process.stale);
@@ -1201,6 +1355,9 @@ impl AgentManager {
             saved.agent.error = None;
             saved.agent.unseen = false;
             saved.agent.interrupted = false;
+            if by_user {
+                saved.agent.check.failures = 0;
+            }
             (saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone())
         })?;
         self.keep_checkpoint(id, index, snapshot, after);
@@ -1276,26 +1433,52 @@ impl AgentManager {
         if !git::has_remote(&project.path) {
             return Err("This project has no remote called origin to push to.".into());
         }
+        // The task below is pushed too, so it changes as its stack asks first; that can change
+        // what this one owes, so this one comes after.
+        if let Some(below) = self.idle_below(&agent)?.filter(|below| !below.restack.is_empty()) {
+            self.settle_before_finishing(&below).await.map_err(|error| format!("“{}”, which this task builds on, has to change first. {error}", below.title))?;
+        }
+        let agent = self.agent(id)?;
+        self.settle_before_finishing(&agent).await?;
+        let agent = self.agent(id)?;
         // An empty message is written from the changes: from the whole branch for a new pull
         // request, whose title and description it becomes.
         let message = self.message_or_written(&agent, message, agent.pull_request.is_none()).await;
         let launch = self.launch.clone();
         let existing = agent.pull_request.clone();
         let had_one = existing.is_some();
-        let outcome = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let launch = launch.wait();
-            git::commit_all(&agent.worktree, &message)?;
-            if git::commits_ahead(&agent.worktree, &agent.base_branch, &agent.branch)? == 0 {
-                return Err(format!("There's nothing on this branch that {} doesn't have yet.", agent.base_branch));
-            }
-            git::push_branch(&agent.worktree, &agent.branch)?;
-            if let Some(url) = existing {
-                return Ok(url);
-            }
-            create_pull_request(launch, &agent, &message)
+        let below = self.idle_below(&agent)?;
+        let below_id = below.as_ref().map(|below| below.id.clone());
+        let (pushed, outcome) = tokio::task::spawn_blocking(move || {
+            let mut pushed = (false, false);
+            let outcome = (|| -> Result<String, String> {
+                let launch = launch.wait();
+                if let Some(below) = &below {
+                    stack::push_below(below)?;
+                    pushed.0 = true;
+                }
+                git::commit_all(&agent.worktree, &message)?;
+                if git::commits_ahead(&agent.worktree, &agent.base_branch, &agent.branch)? == 0 {
+                    return Err(format!("There's nothing on this branch that {} doesn't have yet.", agent.base_branch));
+                }
+                git::push_branch_over(&agent.worktree, &agent.branch, agent.restack.replaces.as_deref())?;
+                pushed.1 = true;
+                if let Some(url) = existing {
+                    return Ok(url);
+                }
+                create_pull_request(launch, &agent, &message)
+            })();
+            (pushed, outcome)
         })
         .await
         .map_err(|e| e.to_string())?;
+        // What a rewritten branch replaced on origin is gone once it's pushed.
+        if let Some(below) = below_id.filter(|_| pushed.0) {
+            self.pushed(&below);
+        }
+        if pushed.1 {
+            self.pushed(id);
+        }
 
         let (text, is_error) = match &outcome {
             Ok(url) if had_one => (format!("Pushed to the pull request: {url}"), false),
@@ -1370,6 +1553,9 @@ impl AgentManager {
 
     /// Interrupt the current turn; the agent stays available for follow-ups.
     pub fn stop(&self, id: &str) -> Result<(), String> {
+        if self.stop_check(id, false) {
+            return Ok(());
+        }
         if !self.running.lock().unwrap().contains_key(id) {
             return Err("The agent isn't running.".into());
         }
@@ -1397,14 +1583,37 @@ impl AgentManager {
     /// Commit everything with `message`, or one written for it when it's empty, put it on top
     /// of the base branch, push, and clean up.
     pub async fn merge(&self, id: &str, message: &str) -> Result<String, String> {
+        let _finishing = self.start_finishing(id).ok_or("Vixen is merging this task already.")?;
+        Box::pin(self.merge_finishing(id, message)).await
+    }
+
+    /// Mark task `id` as being merged until the guard is dropped; None when it is already.
+    pub(super) fn start_finishing(&self, id: &str) -> Option<Finishing<'_>> {
+        self.finishing.lock().unwrap().insert(id.to_string()).then(|| Finishing { manager: self, id: id.to_string() })
+    }
+
+    /// `merge`, for a caller that marked the task as being merged already.
+    pub(super) async fn merge_finishing(&self, id: &str, message: &str) -> Result<String, String> {
         let (agent, project) = self.finishable(id)?;
         if agent.role == Role::Reviewer {
             return Err("A reviewer changes nothing, so there's nothing to merge.".into());
         }
+        // The task below takes the work in, so nothing starts it meanwhile either.
+        let below_id = if agent.role == Role::Worker { None } else { self.below(&agent).map(|below| below.id) };
+        let _below_finishing = match &below_id {
+            Some(below) => Some(self.start_finishing(below).ok_or("Vixen is merging the task this one builds on. Try again once that's done.")?),
+            None => None,
+        };
+        let below = if agent.role == Role::Worker { None } else { self.idle_below(&agent)? };
+        self.settle_before_finishing(&agent).await?;
+        let agent = self.agent(id)?;
         // An empty message is written from the changes.
         let message = self.message_or_written(&agent, message, false).await;
         if agent.role == Role::Worker {
             return self.merge_into_parent(id, &message).await;
+        }
+        if let Some(below) = below {
+            return self.merge_into(id, &below, &message).await;
         }
         self.clear_children_for_merge(id).await?;
         self.kill(id);
@@ -1413,29 +1622,36 @@ impl AgentManager {
 
         let repo = project.path.clone();
         let merging = agent.clone();
-        let merged = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
             let agent = merging;
             git::commit_all(&agent.worktree, &message)?;
+            let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
             git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch)?;
-            Ok(if git::has_remote(&repo) {
+            // Rebased onto a base that moved on, its commits went in as new ones.
+            let rebased = git::run(&repo, &["merge-base", "--is-ancestor", &tip, &agent.base_branch]).is_err();
+            let pushed = if git::has_remote(&repo) {
                 match git::push(&repo, &agent.base_branch) {
                     Ok(()) => format!("Merged into {} and pushed.", agent.base_branch),
                     Err(error) => format!("Merged into {}, but the push failed: {error}", agent.base_branch),
                 }
             } else {
                 format!("Merged into {}. There's no remote to push to.", agent.base_branch)
-            })
+            };
+            Ok((pushed, rebased))
         })
         .await
         .map_err(|e| e.to_string())?;
+        let mut rebased = false;
         let outcome = match merged {
-            Ok(pushed) => {
+            Ok((pushed, moved)) => {
+                rebased = moved;
                 // Only once the work is safely merged: teardown may throw away what's in the worktree.
                 let teardown = self.run_teardown_scripts(id).await;
                 let repo = project.path.clone();
+                let leaving = agent.clone();
                 tokio::task::spawn_blocking(move || {
-                    git::drop_checkpoints(&repo, &agent.id);
-                    git::remove_worktree(&repo, &agent.worktree, &agent.branch)
+                    git::drop_checkpoints(&repo, &leaving.id);
+                    git::remove_worktree(&repo, &leaving.worktree, &leaving.branch)
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -1451,6 +1667,7 @@ impl AgentManager {
             Ok(summary) => {
                 self.release(id).await;
                 self.followers_go(id);
+                self.ended_as(&agent, if rebased { &stack::Left::Rebased } else { &stack::Left::Merged });
                 self.forget(id);
                 self.refresh_project(&project.id);
                 Ok(summary)
@@ -1466,11 +1683,21 @@ impl AgentManager {
     /// Throw the agent's work away: process, worktree and branch. Returns a sentence to show
     /// when its teardown script failed; the rest is cleaned up all the same.
     pub async fn discard(&self, id: &str) -> Result<Option<String>, String> {
+        let lead = self.with_agent(id, |saved| saved.agent.parent_id.clone().filter(|_| saved.agent.role == Role::Worker))?;
+        let warning = self.discard_with_children(id).await?;
+        if let Some(lead) = lead {
+            self.worker_left(&lead);
+        }
+        Ok(warning)
+    }
+
+    /// `discard`, with the agent's workers and reviewers.
+    async fn discard_with_children(&self, id: &str) -> Result<Option<String>, String> {
         let agent = self.with_agent(id, |saved| saved.agent.clone())?;
         let mut warnings = Vec::new();
         // Its workers and reviewers go with it.
         for child in self.children(id) {
-            warnings.extend(Box::pin(self.discard(&child.id)).await?);
+            warnings.extend(Box::pin(self.discard_with_children(&child.id)).await?);
         }
         if agent.role == Role::Reviewer {
             // The worktree is its author's.
@@ -1493,6 +1720,9 @@ impl AgentManager {
         }
         self.release(id).await;
         self.followers_held(id);
+        if let Ok(gone) = self.agent(id) {
+            self.ended(&gone, false);
+        }
         self.forget(id);
         Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
     }
@@ -1729,6 +1959,10 @@ impl AgentManager {
         let terminals: Vec<String> = self.terminals.lock().unwrap().keys().cloned().collect();
         for id in terminals {
             self.close_terminal(&id);
+        }
+        let checks: Vec<String> = self.checks.lock().unwrap().keys().cloned().collect();
+        for id in checks {
+            self.stop_check(&id, true);
         }
     }
 
@@ -2372,9 +2606,20 @@ impl AgentManager {
     fn record_event(&self, id: &str, event: Event) {
         let mut notification = None;
         let mut spent = None;
+        let mut turn = None;
+        if let Event::ToolUse { name, input, .. } = &event
+            && let tool @ ("Read" | "Bash") = name.strip_prefix("mcp__vixen__").unwrap_or(name)
+        {
+            self.note_read(id, tool, input);
+        }
         // Text still being written changes many times a second; only the finished text is saved.
         // So is a message's id: the events that come with it save it.
         let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Message { .. });
+        // A turn that ends well is checked first, if the project has a check: it isn't done till then.
+        let mut check = match &event {
+            Event::TurnEnded { is_error: false, .. } => self.check_command(id),
+            _ => None,
+        };
         let outcome = self.change(id, save, |saved| {
             let before = saved.agent.status;
             let worktree = saved.agent.worktree.to_string_lossy().into_owned();
@@ -2399,10 +2644,18 @@ impl AgentManager {
                     });
                 }
                 Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
-                    saved.agent.unreported = saved.agent.reports;
                     saved.agent.cost_usd += cost_usd;
                     saved.agent.tokens += *tokens;
                     spent = Some((saved.agent.project_id.clone(), saved.agent.choice.clone(), *cost_usd));
+                    turn = Some(saved.agent.project_id.clone());
+                    if saved.transcript.pending_permissions() > 0 {
+                        check = None;
+                    }
+                    if check.is_some() {
+                        saved.agent.status = AgentStatus::Working;
+                        return (index, settled, before != saved.agent.status);
+                    }
+                    saved.agent.unreported = saved.agent.reports;
                     saved.agent.unseen = true;
                     saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
                     let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
@@ -2435,12 +2688,23 @@ impl AgentManager {
             self.host.notify(&title, &body);
         }
         if let Some((project_id, choice, cost)) = spent {
-            self.record_spending(&project_id, choice.as_ref(), cost);
+            self.record_spending(id, &project_id, choice.as_ref(), cost);
         }
-        if matches!(event, Event::TurnEnded { .. }) {
+        if let Some(project_id) = turn {
+            self.settle_savings(id, &project_id);
+        }
+        if let Some(command) = check {
+            self.refresh_standing(id);
+            self.check_after_turn(id, command);
+        } else if matches!(event, Event::TurnEnded { .. }) {
             self.report_after_turn(id);
             self.refresh_standing(id);
             self.start_queued();
+            if matches!(event, Event::TurnEnded { is_error: false, .. }) && self.with_agent(id, |saved| saved.agent.status == AgentStatus::Idle).unwrap_or(false) {
+                self.ready(id);
+            } else if matches!(event, Event::TurnEnded { is_error: true, .. }) {
+                self.review_failed(id);
+            }
         }
     }
 
@@ -2491,6 +2755,7 @@ impl AgentManager {
             if let Ok(title) = self.with_agent(id, |saved| saved.agent.title.clone()) {
                 self.host.notify(&title, "The agent failed.");
             }
+            self.review_failed(id);
             self.report_after_turn(id);
             self.start_queued();
         }
@@ -2537,6 +2802,16 @@ impl AgentManager {
                 let _ = tauri::async_runtime::spawn_blocking(move || manager.code_maps.unload_idle()).await;
             }
         });
+    }
+
+    /// A project's code as a graph, from the code map brought up to date with its folder.
+    pub async fn code_graph(&self, project_id: &str) -> Result<crate::code_map::graph::CodeGraph, String> {
+        if !self.code_map_on() {
+            return Err("The code map is off. Turn it on in Settings, under Tasks.".into());
+        }
+        let folder = self.project(project_id)?.path;
+        let snapshot = self.code_maps.snapshot(project_id, &folder).await?;
+        tauri::async_runtime::spawn_blocking(move || crate::code_map::graph::graph(&snapshot)).await.map_err(|e| e.to_string())
     }
 
     /// The code agent `id` works on as Vixen's code map knows it, brought up to date with the
@@ -2769,7 +3044,7 @@ impl AgentManager {
             (saved.agent.project_id.clone(), saved.agent.choice.clone())
         }) {
             self.emit_agent(id);
-            self.record_spending(&project_id, choice.as_ref(), cost);
+            self.record_spending(id, &project_id, choice.as_ref(), cost);
         }
         let text = answer["result"].as_str().unwrap_or_default().trim().to_string();
         if answer["is_error"] == true {
@@ -2788,6 +3063,7 @@ impl AgentManager {
 
     fn kill(&self, id: &str) {
         self.forget_plans(id);
+        self.stop_check(id, true);
         let process = self.running.lock().unwrap().remove(id);
         if let Some(process) = process {
             if let Some(abort) = process.abort {

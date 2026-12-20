@@ -9,11 +9,13 @@ mod instance;
 mod mail;
 mod mail_check;
 mod mail_relay;
+mod phone;
 mod process;
 mod providers;
 mod pty;
 mod real_path;
 mod reports;
+mod schedules;
 mod screenshot;
 mod secrets;
 mod services;
@@ -73,8 +75,93 @@ fn window_is_in_front(app: &AppHandle) -> bool {
     app.get_webview_window("main").map(|window| window.is_focused().unwrap_or(false) && window.is_visible().unwrap_or(false)).unwrap_or(false)
 }
 
-fn notify(app: &AppHandle, title: &str, body: &str) {
-    settings::run_notification(settings::notification(window_is_in_front(app), &preferences(app), title, body, &fun_sounds(app)));
+fn notify(app: &AppHandle, title: &str, body: &str, about: phone::About) {
+    let preferences = preferences(app);
+    settings::run_notification(settings::notification(window_is_in_front(app), &preferences, title, body, &fun_sounds(app)));
+    notify_phone(app, &preferences, title, body, about);
+}
+
+/// Send the notification to the phone too, when Settings says so: by default only while the
+/// user is away from the Mac, and never for caught mail.
+fn notify_phone(app: &AppHandle, preferences: &Preferences, title: &str, body: &str, about: phone::About) {
+    if !phone::wanted(&preferences.phone, about) {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let request = match phone::request(&preferences.phone, |account| state.key_of(account), title, body) {
+        Ok(request) => request,
+        // Half set up, say: Settings says why nothing arrives.
+        Err(error) => return phone::note_error(&preferences.phone, error),
+    };
+    let away_only = preferences.phone_when.is_empty();
+    tauri::async_runtime::spawn(async move {
+        if away_only && !tokio::task::spawn_blocking(phone::is_away).await.unwrap_or(true) {
+            return;
+        }
+        // Settings shows why it didn't get there.
+        let _ = phone::send_noted(request).await;
+    });
+}
+
+/// Where phone notifications go on each service, as far as Settings may show it, so switching
+/// services shows the right one.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct PhoneView {
+    ntfy: PhoneService,
+    pushover: PhoneService,
+}
+
+/// Where one service sends, and why its last notification didn't get there.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct PhoneService {
+    hint: String,
+    error: String,
+}
+
+fn phone_view(app: &AppHandle) -> PhoneView {
+    let state = app.state::<AppState>();
+    let service = |id: &str| PhoneService { hint: phone::hint(id, |account| state.key_of(account)), error: phone::last_error(id) };
+    PhoneView { ntfy: service("ntfy"), pushover: service("pushover") }
+}
+
+/// Save where phone notifications go in the Keychain: ntfy's topic, or Pushover's user key and
+/// app token. An empty address removes what's saved for the service.
+#[tauri::command]
+fn set_phone_address(app: AppHandle, service: String, address: String, token: String) -> Result<PhoneView, String> {
+    let saved: Vec<(&str, Option<String>)> = match service.as_str() {
+        "ntfy" if address.trim().is_empty() => vec![(phone::NTFY_TOPIC, None)],
+        "ntfy" => {
+            let (server, topic) = phone::ntfy_address(&address)?;
+            vec![(phone::NTFY_TOPIC, Some(format!("{server}/{topic}")))]
+        }
+        "pushover" if address.trim().is_empty() => vec![(phone::PUSHOVER_USER, None), (phone::PUSHOVER_TOKEN, None)],
+        "pushover" => vec![(phone::PUSHOVER_USER, Some(phone::pushover_key(&address, "user key")?)), (phone::PUSHOVER_TOKEN, Some(phone::pushover_key(&token, "app token")?))],
+        _ => return Err(format!("Unknown phone notification service: {service}")),
+    };
+    let state = app.state::<AppState>();
+    for (account, secret) in saved {
+        match &secret {
+            Some(secret) => secrets::set(account, secret)?,
+            None => secrets::delete(account),
+        }
+        state.keys.lock().unwrap().insert(account.to_string(), secret);
+    }
+    // A failure was for what was saved before.
+    phone::note_error(&service, String::new());
+    Ok(phone_view(&app))
+}
+
+/// Send a notification to the phone now, whether or not the user is away, to see it arrive.
+#[tauri::command]
+async fn test_phone(app: AppHandle) -> Result<PhoneView, String> {
+    let request = {
+        let state = app.state::<AppState>();
+        phone::request(&preferences(&app).phone, |account| state.key_of(account), "Vixen", "Notifications from Vixen reach this phone.")?
+    };
+    phone::send_noted(request).await?;
+    Ok(phone_view(&app))
 }
 
 /// Where Vixen's own sounds are: in the app bundle's resources.
@@ -467,7 +554,7 @@ impl agents::Host for TauriHost {
     }
 
     fn notify(&self, title: &str, body: &str) {
-        notify(&self.app, title, body);
+        notify(&self.app, title, body, phone::About::Task);
     }
 
     fn attention_changed(&self) {
@@ -558,11 +645,18 @@ fn create_agent(
     base_branch: Option<String>,
     lead: Option<bool>,
     after: Option<String>,
+    stacked_on: Option<String>,
     images: Option<Vec<agents::Upload>>,
 ) -> Result<AgentView, String> {
     let after = after.filter(|id| !id.is_empty());
     let images = images.unwrap_or_default();
-    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, images })
+    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images })
+}
+
+/// Merge the task on its own once it's ready, with or without a reviewer's approval first.
+#[tauri::command]
+fn set_merge_when_ready(manager: State<Arc<AgentManager>>, id: String, on: bool, review: bool) -> Result<(), String> {
+    manager.set_merge_when_ready(&id, on, review)
 }
 
 #[tauri::command]
@@ -651,7 +745,7 @@ fn project_branches(manager: State<Arc<AgentManager>>, project_id: String) -> Re
 
 #[tauri::command]
 fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String, images: Option<Vec<agents::Upload>>) -> Result<(), String> {
-    manager.send_with(&id, &text, &images.unwrap_or_default())
+    manager.send_from_user(&id, &text, &images.unwrap_or_default())
 }
 
 #[tauri::command]
@@ -702,6 +796,50 @@ fn delete_template(state: State<AppState>, name: String) -> Vec<config::Template
     config.templates.clone()
 }
 
+fn schedule_views(config: &Config) -> Vec<schedules::ScheduleView> {
+    let now = jiff::ZonedDateTime::now();
+    config.schedules.iter().map(|schedule| schedule.view(&now)).collect()
+}
+
+#[tauri::command]
+fn list_schedules(state: State<AppState>) -> Vec<schedules::ScheduleView> {
+    schedule_views(&state.config.lock().unwrap())
+}
+
+#[tauri::command]
+fn save_schedule(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>, schedule: schedules::ScheduleInput) -> Result<Vec<schedules::ScheduleView>, String> {
+    schedule.check_project(manager.projects().iter().any(|project| project.id == schedule.project_id))?;
+    let mut config = state.config.lock().unwrap();
+    schedules::save(&mut config.schedules, schedule)?;
+    config.save();
+    // The composer makes schedules too: Settings shows them at once.
+    let _ = app.emit("schedules-changed", ());
+    Ok(schedule_views(&config))
+}
+
+#[tauri::command]
+fn delete_schedule(app: AppHandle, state: State<AppState>, id: String) -> Vec<schedules::ScheduleView> {
+    let mut config = state.config.lock().unwrap();
+    config.schedules.retain(|schedule| schedule.id != id);
+    config.save();
+    // Removed from the composer's dialog too: Settings shows it at once.
+    let _ = app.emit("schedules-changed", ());
+    schedule_views(&config)
+}
+
+/// Start a schedule's task now, as if its time had come.
+#[tauri::command]
+fn run_schedule_now(state: State<AppState>, manager: State<Arc<AgentManager>>, id: String) -> Result<AgentView, String> {
+    let mut view = None;
+    schedules::run_now(&state.config, &id, &jiff::ZonedDateTime::now(), |schedule| {
+        let started = manager.create_picked(&schedule.project_id, &schedule.prompt, Picks::default());
+        let id = started.as_ref().map(|started| started.agent.id.clone()).map_err(Clone::clone);
+        view = started.ok();
+        id
+    })?;
+    view.ok_or_else(|| "The schedule's task couldn't start. Its row in Settings says why.".into())
+}
+
 #[tauri::command]
 fn raise_budget(manager: State<Arc<AgentManager>>, id: String, more: f64) -> Result<(), String> {
     manager.raise_budget(&id, more)
@@ -742,6 +880,12 @@ fn set_agent_permission_mode(manager: State<Arc<AgentManager>>, id: String, perm
 #[tauri::command]
 fn spending(manager: State<Arc<AgentManager>>) -> agents::spending::Spending {
     manager.spending()
+}
+
+/// The spending of the last `days` days and how its tasks ended, for the usage history.
+#[tauri::command]
+fn usage_history(manager: State<Arc<AgentManager>>, days: i64) -> agents::spending::History {
+    manager.usage_history(days)
 }
 
 #[tauri::command]
@@ -796,6 +940,20 @@ async fn discard_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Res
 #[tauri::command]
 fn list_archived(manager: State<Arc<AgentManager>>) -> Vec<agents::ArchivedTask> {
     manager.archived()
+}
+
+/// A project's code as a graph: its files, their definitions, and which import which.
+#[tauri::command]
+async fn code_graph(manager: State<'_, Arc<AgentManager>>, project_id: String) -> Result<code_map::graph::CodeGraph, String> {
+    manager.code_graph(&project_id).await
+}
+
+/// The places in conversations that mention every word of `query`, for ⌘K.
+#[tauri::command]
+async fn search_conversations(manager: State<'_, Arc<AgentManager>>, query: String) -> Result<Vec<agents::ConversationHit>, String> {
+    // Off the main thread: long conversations take a while to read through.
+    let manager = manager.inner().clone();
+    tokio::task::spawn_blocking(move || manager.search_conversations(&query)).await.map_err(|e| format!("Searching the conversations failed: {e}"))
 }
 
 #[tauri::command]
@@ -883,8 +1041,11 @@ struct SettingsView {
     data_dir: String,
     version: String,
     templates: Vec<config::Template>,
+    schedules: Vec<schedules::ScheduleView>,
     /// The end of the saved Linear API key; empty when there's none.
     linear_key_hint: String,
+    /// Where phone notifications go.
+    phone: PhoneView,
     /// The browser agents use to try their app.
     browser: browser::BrowserStatus,
     /// Where test suites read caught mail; empty until the hub listens.
@@ -932,9 +1093,9 @@ fn get_settings(
 ) -> Result<SettingsView, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     let roots = settings::application_roots(&home);
-    let (preferences, providers, templates) = {
+    let (preferences, providers, templates, schedules) = {
         let config = state.config.lock().unwrap();
-        (config.preferences.clone(), config.providers.clone(), config.templates.clone())
+        (config.preferences.clone(), config.providers.clone(), config.templates.clone(), schedule_views(&config))
     };
     // Keep the chosen app in the list even if it was uninstalled since.
     let with_chosen = |mut apps: Vec<String>, chosen: &str| {
@@ -958,7 +1119,9 @@ fn get_settings(
         version: app.package_info().version.to_string(),
         preferences,
         templates,
+        schedules,
         linear_key_hint: state.key_of(config::LINEAR_ACCOUNT).map(|key| providers::key_hint(&key)).unwrap_or_default(),
+        phone: phone_view(&app),
         browser: browser.status(),
         mail_api: match hub.port() {
             0 => String::new(),
@@ -1355,7 +1518,7 @@ async fn start_mail_server(app: &AppHandle, port: u16) {
                 if preferences(&handle).mail_notifications && !window_is_in_front(&handle) {
                     let from = if summary.from.is_empty() { "Unknown sender".to_string() } else { format!("From {}", summary.from) };
                     let subject = if summary.subject.is_empty() { "(no subject)" } else { summary.subject.as_str() };
-                    notify(&handle, subject, &from);
+                    notify(&handle, subject, &from, phone::About::Mail);
                 }
                 let _ = handle.emit("mail-received", summary);
                 update_badge(&handle);
@@ -1512,6 +1675,15 @@ fn main() {
             agents.refresh_all();
             agents.watch_pull_requests();
             agents.keep_awake();
+            let starter = agents.clone();
+            let told = app.handle().clone();
+            schedules::watch(
+                config.clone(),
+                move |schedule| starter.create_picked(&schedule.project_id, &schedule.prompt, Picks::default()).map(|view| view.agent.id),
+                move || {
+                    let _ = told.emit("schedules-changed", ());
+                },
+            );
             let tidy = agents.clone();
             tauri::async_runtime::spawn(async move {
                 tidy.clear_leftover_folders().await;
@@ -1627,13 +1799,21 @@ fn main() {
             raise_budget,
             attachment_data,
             set_linear_key,
+            set_phone_address,
+            test_phone,
             list_templates,
             save_template,
             delete_template,
+            set_merge_when_ready,
+            list_schedules,
+            save_schedule,
+            delete_schedule,
+            run_schedule_now,
             stop_agent,
             mark_agent_seen,
             claude_usage,
             spending,
+            usage_history,
             set_agent_effort,
             set_agent_model,
             project_branches,
@@ -1664,6 +1844,8 @@ fn main() {
             write_commit_message,
             discard_agent,
             list_archived,
+            search_conversations,
+            code_graph,
             archive_agent,
             restore_agent,
             task_sizes,

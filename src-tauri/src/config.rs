@@ -45,6 +45,10 @@ pub struct Config {
     /// Prompts saved to start agents with.
     #[serde(default)]
     pub templates: Vec<Template>,
+    /// Tasks that start on their own, on a schedule. One Vixen can't read is left out, not the
+    /// whole config.
+    #[serde(default, deserialize_with = "crate::schedules::readable")]
+    pub schedules: Vec<crate::schedules::Schedule>,
     /// The server caught mail is sent on through, when the user asks.
     #[serde(default)]
     pub relay: crate::mail_relay::Relay,
@@ -56,6 +60,10 @@ pub struct Config {
     pub setup_done: bool,
     #[serde(skip)]
     path: PathBuf,
+    /// Schedules this Vixen can't read, such as ones a newer Vixen saved: written back as they
+    /// were, so going back to an older Vixen doesn't lose them.
+    #[serde(skip)]
+    unread_schedules: Vec<serde_json::Value>,
 }
 
 /// A prompt saved to start agents with.
@@ -98,21 +106,44 @@ fn default_smtp_port() -> u16 {
     DEFAULT_SMTP_PORT
 }
 
+/// What's saved at `path`, if it's there and reads. One that doesn't read is moved aside as
+/// `<name>.unreadable-<time>`, so saving afresh doesn't destroy what someone may yet recover.
+pub(crate) fn read_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let json = std::fs::read_to_string(path).ok()?;
+    if let Ok(saved) = serde_json::from_str(&json) {
+        return Some(saved);
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or_default();
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let _ = std::fs::rename(path, path.with_file_name(format!("{name}.unreadable-{stamp}")));
+    None
+}
+
 impl Config {
     pub fn load(path: &Path) -> Self {
-        let mut config = std::fs::read_to_string(path).ok().and_then(|json| serde_json::from_str::<Config>(&json).ok()).unwrap_or(Config {
+        let mut config = read_or_set_aside::<Config>(path).unwrap_or(Config {
             smtp_port: DEFAULT_SMTP_PORT,
             services: HashMap::new(),
             service_versions: Vec::new(),
             preferences: Preferences::default(),
             providers: Vec::new(),
             templates: Vec::new(),
+            schedules: Vec::new(),
             relay: crate::mail_relay::Relay::default(),
             webhooks: crate::webhooks::TunnelSettings::default(),
             setup_done: false,
             path: PathBuf::new(),
+            unread_schedules: Vec::new(),
         });
         config.path = path.to_path_buf();
+        config.unread_schedules = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+            .and_then(|saved| saved.get("schedules").and_then(serde_json::Value::as_array).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|schedule| serde_json::from_value::<crate::schedules::Schedule>(schedule.clone()).is_err())
+            .collect();
         config.providers.retain(|provider| providers::kind(&provider.kind).is_some());
         // The coding CLIs (Claude Code, Codex, Gemini) are always there, and always first.
         for (at, kind) in providers::KINDS.iter().filter(|kind| kind.builtin).enumerate() {
@@ -129,8 +160,13 @@ impl Config {
     }
 
     pub fn save(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(&self.path, json);
+        let Ok(mut saved) = serde_json::to_value(self) else { return };
+        if let Some(schedules) = saved.get_mut("schedules").and_then(serde_json::Value::as_array_mut) {
+            schedules.extend(self.unread_schedules.iter().cloned());
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&saved) {
+            // Never half written: a crash mid-write would lose every setting on the next start.
+            crate::agents::write_atomically(&self.path, &json);
         }
     }
 
@@ -268,6 +304,12 @@ pub struct Preferences {
     pub banners: bool,
     /// Also notify when a mail is caught.
     pub mail_notifications: bool,
+    /// Also notify on the phone, through `ntfy` or `pushover`; empty doesn't.
+    #[serde(default)]
+    pub phone: String,
+    /// When the phone hears: empty is only while the user is away from the Mac, `always` is always.
+    #[serde(default)]
+    pub phone_when: String,
     /// Send reports of crashes and errors, without code, prompts or keys, to the people making Vixen.
     #[serde(default = "yes")]
     pub error_reports: bool,
@@ -303,6 +345,8 @@ impl Default for Preferences {
             sound: "Glass".into(),
             banners: true,
             mail_notifications: false,
+            phone: String::new(),
+            phone_when: String::new(),
             error_reports: true,
             check_for_updates: true,
         }
@@ -342,6 +386,8 @@ impl Preferences {
         check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
+        check(&self.phone, crate::phone::SERVICES, "phone notification service")?;
+        check(&self.phone_when, crate::phone::WHEN, "time to notify the phone")?;
         if !is_fun_sound(&self.sound) {
             check(&self.sound, SOUNDS, "sound")?;
         }
@@ -366,6 +412,24 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_that_wont_read_is_moved_aside_not_overwritten() {
+        let folder = std::env::temp_dir().join(format!("vixen-config-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("config.json");
+        std::fs::write(&path, r#"{"smtp_port": 2600, "schedules": [ broken"#).unwrap();
+        let config = Config::load(&path);
+        assert_eq!(config.smtp_port, DEFAULT_SMTP_PORT, "it starts from the defaults");
+        config.save();
+        let kept: Vec<String> = std::fs::read_dir(&folder).unwrap().filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        let aside = kept.iter().find(|name| name.starts_with("config.json.unreadable-")).cloned();
+        let old = aside.map(|name| std::fs::read_to_string(folder.join(name)).unwrap());
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(old.as_deref(), Some(r#"{"smtp_port": 2600, "schedules": [ broken"#), "what it had is kept beside it: {kept:?}");
+        assert!(kept.contains(&"config.json".to_string()), "and the new one saved");
+    }
 
     #[test]
     fn debug_builds_keep_their_data_beside_the_installed_apps() {
@@ -440,6 +504,7 @@ mod tests {
         assert!(preferences.split_requests, "and big requests split into tasks");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert!(preferences.check_for_updates, "and Vixen looking for updates");
+        assert_eq!((preferences.phone.as_str(), preferences.phone_when.as_str()), ("", ""), "and nothing sent to a phone");
         assert_eq!(preferences.sound, "Glass");
     }
 

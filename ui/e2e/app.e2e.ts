@@ -426,6 +426,7 @@ test('the usage card adds up the week’s spending by project and provider, even
             { id: 'claude_code', cost_usd: 8 },
             { id: 'openrouter', cost_usd: 4.5 },
         ],
+        code_map: { tokens: 1_234_000, cost_usd: 3.4 },
     };
     const page = await open({ usage: null, spending, projects: [project({ id: 'blog', name: 'blog', path: '/Users/me/code/blog' })] });
     await page.waitFor(`!document.querySelector('#usage').hidden`, 'the card’s button, with spending alone');
@@ -435,11 +436,62 @@ test('the usage card adds up the week’s spending by project and provider, even
     expect(rows).toEqual(['Shop $10.00', 'Blog $2.50', 'Claude Code $8.00', 'openrouter $4.50']);
     expect(await page.text('#usage-spending')).toContain('Spent in the last 7 days');
     expect(await page.text('#usage-spending')).toContain('$12.50');
+    expect(await page.text('#usage-spending')).toContain('The code map saved about 1.2M tokens, about $3.40.');
     expect(await page.text('#usage-card'), 'no plan to show').not.toContain('This session');
     expect(await page.clipped('#usage-card')).toEqual([]);
 
     await page.emit('spending-changed', { ...spending, total_usd: 13, projects: [{ id: 'shop', cost_usd: 13 }], providers: [{ id: 'claude_code', cost_usd: 13 }] });
     await page.waitFor(`document.querySelector('#usage-spending')?.innerText.includes('$13.00')`, 'a new turn’s cost to add up');
+});
+
+test('the usage history charts each day, lists the costliest tasks and models, says how often tasks were merged, and changes its range', async () => {
+    const page = await open();
+    await page.click('#usage-ring');
+    await page.click('[data-usage-history]');
+    await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 30`, 'a bar for each of the last 30 days');
+    expect(await page.visible('#usage-card'), 'the card makes way').toBe(false);
+    expect(await page.text('#dialog-title')).toBe('Usage history');
+    expect(await page.text('#usage-history-total')).toBe('$465.00');
+    expect(await page.text('#usage-history')).toContain('Merged 3 of 4 finished tasks (75%)');
+    expect(await page.text('#usage-history-saved')).toBe('The code map saved about 2.5M tokens, about $6.25.');
+    const rows = await page.eval<string[]>(`[...document.querySelectorAll('#usage-history .spending-row')].map((row) => row.innerText.replace(/\\s+/g, ' ').trim())`);
+    expect(rows).toEqual([
+        'Add a confirmation page Shop · Merged $3.00',
+        'Try a new font Shop · Discarded $1.00',
+        'Shop $465.00',
+        'Claude Code $465.00',
+        'claude-opus-5-5 $464.00',
+        'Claude Code default $1.00',
+    ]);
+    expect(await page.eval<string>(`document.querySelector('#usage-chart .usage-chart-bar:last-child span').style.height`), 'the costliest day is the tallest').toBe('100%');
+    expect(await page.clipped('.dialog')).toEqual([]);
+
+    await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '365'; range.dispatchEvent(new Event('change')); })()`);
+    await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 53`, 'a bar a week for a year');
+    expect((await page.calls('usage_history')).map((call) => call.days)).toEqual([30, 365]);
+
+    // A slow year answers after the week picked next: the week stays.
+    await page.eval(`window.vixenFake.hold('usage_history')`);
+    await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '30'; range.dispatchEvent(new Event('change')); })()`);
+    await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '7'; range.dispatchEvent(new Event('change')); })()`);
+    await page.waitFor(`window.vixenFake.callsOf('usage_history').length === 4`, 'both ranges to be asked for');
+    await page.eval(`window.vixenFake.release('usage_history', true)`);
+    await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 7`, 'the week, not the month that answered after it');
+
+    // The month, a quarter, the month again: the first month's answer, come last, is old.
+    await page.eval(`window.vixenFake.hold('usage_history')`);
+    for (const days of ['30', '90', '30']) {
+        await page.eval(`(() => { const range = document.querySelector('#usage-range'); range.value = '${days}'; range.dispatchEvent(new Event('change')); })()`);
+    }
+    await page.waitFor(`window.vixenFake.callsOf('usage_history').length === 7`, 'the three ranges to be asked for');
+    await page.eval(
+        `window.usageShown = 0; new MutationObserver((changes) => { window.usageShown += changes.length; }).observe(document.querySelector('#usage-history'), { childList: true })`,
+    );
+    await page.eval(`window.vixenFake.release('usage_history', true)`);
+    await page.waitFor(`document.querySelectorAll('#usage-chart .usage-chart-bar').length === 30`, 'the month');
+    expect(await page.eval<number>(`window.usageShown`), 'only the newest answer shows').toBe(1);
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
 });
 
 test('opening the usage card keeps the window’s content', async () => {
@@ -612,6 +664,52 @@ test('error reports can be turned off in Settings', async () => {
     expect(saved.preferences.error_reports).toBe(false);
 });
 
+test('notifications reach a phone through ntfy once its topic is saved, and a test that doesn’t arrive says why', async () => {
+    const page = await open({ phoneRefuses: 'ntfy refused the notification (403 Forbidden).' });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="notifications"]');
+    expect(await page.text('#phone-row')).toContain('Also notify about tasks on your phone with ntfy or Pushover.');
+    await page.click('[data-dropdown="phone"]');
+    await page.click('.dropdown.open [data-pref="phone"][data-value="ntfy"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.phone === 'ntfy')`, 'ntfy to be chosen');
+    await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('Subscribe to a hard-to-guess topic')`, 'how to set it up');
+    expect(await page.visible('[data-test-phone]'), 'nothing to test before a topic').toBe(false);
+
+    await page.click('[data-phone-form="ntfy"] input[name="address"]');
+    await page.type('vixen-x7Q');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('Sends to ntfy.sh/…x7Q.')`, 'where it sends');
+    expect((await page.calls('set_phone_address')).at(-1)).toEqual({ service: 'ntfy', address: 'vixen-x7Q', token: '' });
+    await page.waitFor(`!document.querySelector('.toast')`, 'the toast to go');
+
+    await page.eval(`window.vixenFake.hold('test_phone')`);
+    await page.click('[data-test-phone]');
+    await page.waitFor(`document.querySelector('[data-test-phone]')?.disabled`, 'no second test while one is on its way');
+    await page.eval(`window.vixenFake.release('test_phone')`);
+    await page.waitFor(
+        `document.querySelector('#phone-row')?.innerText.includes('The last one didn’t arrive: ntfy refused the notification (403 Forbidden).')`,
+        'why it didn’t arrive',
+    );
+
+    await page.click('[data-dropdown="phone"]');
+    await page.click('.dropdown.open [data-pref="phone"][data-value="pushover"]');
+    await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('pushover.net')`, 'Pushover’s own setup');
+    expect(await page.text('#phone-row'), 'ntfy’s topic and error stay with ntfy').not.toContain('ntfy.sh');
+    expect(await page.visible('[data-test-phone]'), 'nothing to test before Pushover’s keys').toBe(false);
+    await page.click('[data-dropdown="phone"]');
+    await page.click('.dropdown.open [data-pref="phone"][data-value="ntfy"]');
+    await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('The last one didn’t arrive')`, 'ntfy’s error back');
+    await page.click('[data-phone-form="ntfy"] input[name="address"]');
+    await page.type('vixen-y8R');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('Sends to ntfy.sh/…y8R.')`, 'a new topic to clear the old error');
+
+    await page.click('[data-dropdown="phone_when"]');
+    await page.click('.dropdown.open [data-pref="phone_when"][data-value="always"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.phone_when === 'always')`, 'always to be saved');
+    expect(await page.clipped('#view-settings')).toEqual([]);
+});
+
 test('keeping the Mac awake while tasks work is on until turned off in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
@@ -645,6 +743,156 @@ test('the subagent model and clearing leftover folders can be changed in Setting
     await page.click('[data-section="storage"]');
     await page.click('[data-toggle-pref="clear_leftover_folders"]');
     await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.clear_leftover_folders === false)`, 'clearing to be turned off');
+});
+
+test('a schedule is made in Settings, switched off, run at once and removed', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('[data-schedule-new]');
+    await page.waitFor(`!!document.querySelector('#sch-name')`, 'the schedule dialog');
+    expect(await page.visible('#sch-weekday-field'), 'no day to pick for a daily one').toBe(false);
+    await page.eval(`(() => {
+        document.querySelector('#sch-name').value = 'Weekly tidy';
+        document.querySelector('#sch-prompt').value = 'Update the dependencies and fix what breaks.';
+        const repeat = document.querySelector('#sch-repeat');
+        repeat.value = 'weekly';
+        repeat.dispatchEvent(new Event('change', { bubbles: true }));
+        document.querySelector('#sch-time').value = '17:30';
+    })()`);
+    expect(await page.visible('#sch-weekday-field'), 'a weekly one picks its day').toBe(true);
+    await page.eval(`document.querySelector('#sch-weekday').value = '5'`);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog button', 'Add Schedule');
+    await page.waitFor(`document.querySelector('#settings-schedules')?.innerText.includes('Weekly tidy')`, 'the schedule to show');
+    const [saved] = await page.calls('save_schedule');
+    expect(saved.schedule).toMatchObject({ id: '', name: 'Weekly tidy', project_id: 'shop', repeat: 'weekly', weekday: 5, time: '17:30', on: true });
+    expect(await page.text('#settings-schedules')).toContain('Every Friday at 17:30 · shop · next');
+
+    await page.click('[data-schedule-toggle="schedule-1"]');
+    await page.waitFor(`document.querySelector('#settings-schedules')?.innerText.includes('· off')`, 'the schedule to be off');
+    await page.eval(`window.vixenFake.hold('run_schedule_now')`);
+    await page.click('[data-schedule-run="schedule-1"]');
+    await page.waitFor(`window.vixenFake.callsOf('run_schedule_now').length === 1`, 'it to run now');
+    expect(await page.eval<boolean>(`document.querySelector('[data-schedule-run="schedule-1"]').disabled`), 'no second press while it starts').toBe(true);
+    await page.eval(`document.querySelector('[data-schedule-run="schedule-1"]').click()`);
+    await page.eval(`window.vixenFake.release('run_schedule_now')`);
+    await page.waitFor(`document.querySelector('.toast')?.innerText.includes('Started “Weekly tidy”')`, 'a toast to name the task');
+    expect(await page.calls('run_schedule_now'), 'one task started').toHaveLength(1);
+    await page.waitFor(`!document.querySelector('.toast')`, 'the toast to go');
+
+    await page.click('[data-schedule-edit="schedule-1"]');
+    await page.waitFor(`document.querySelector('#sch-name')?.value === 'Weekly tidy'`, 'the dialog to open on it');
+    await page.clickText('#dialog button', 'Remove');
+    await page.waitFor(`!document.querySelector('#settings-schedules')?.innerText.includes('Weekly tidy')`, 'the schedule to go');
+});
+
+test('a schedule whose project was removed is only saved once another project is picked', async () => {
+    const orphan = {
+        id: 'schedule-1',
+        name: 'Nightly tidy',
+        project_id: 'gone',
+        prompt: 'Tidy up.',
+        repeat: 'daily' as const,
+        time: '09:00',
+        weekday: 1,
+        on: true,
+        created_at: '2026-12-18T10:00:00+01:00',
+        next_run: '2026-12-19T09:00:00+01:00',
+        last_run: null,
+        last_error: null,
+        last_agent: null,
+    };
+    const page = await open({ schedules: [orphan] });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('[data-schedule-edit="schedule-1"]');
+    await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open on it');
+    expect(await page.eval<string>(`document.querySelector('#sch-project').selectedOptions[0].textContent`)).toBe('Project removed');
+
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Pick a project for the schedule.')`, 'a toast to ask for a project');
+    await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open again');
+    expect(await page.calls('save_schedule')).toEqual([]);
+
+    await page.eval(`document.querySelector('#sch-project').value = 'shop'`);
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'it to save');
+    const [saved] = await page.calls('save_schedule');
+    expect(saved.schedule).toMatchObject({ id: 'schedule-1', project_id: 'shop' });
+    // Seen as expected: the check after each test is for errors nobody expected.
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((shown) => shown.remove())`);
+});
+
+test('a schedule that is off keeps its removed project when it is changed and saved', async () => {
+    const orphan = {
+        id: 'schedule-1',
+        name: 'Nightly tidy',
+        project_id: 'gone',
+        prompt: 'Tidy up.',
+        repeat: 'daily' as const,
+        time: '09:00',
+        weekday: 1,
+        on: false,
+        created_at: '2026-12-18T10:00:00+01:00',
+        next_run: null,
+        last_run: null,
+        last_error: null,
+        last_agent: null,
+    };
+    const page = await open({ schedules: [orphan] });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('[data-schedule-edit="schedule-1"]');
+    await page.waitFor(`document.querySelector('#sch-name')?.value === 'Nightly tidy'`, 'the dialog to open on it');
+    await page.eval(`document.querySelector('#sch-name').value = 'Weekly tidy'`);
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'it to save');
+    const [saved] = await page.calls('save_schedule');
+    expect(saved.schedule).toMatchObject({ id: 'schedule-1', name: 'Weekly tidy', project_id: 'gone', on: false });
+});
+
+test('a schedule that can’t be saved yet keeps what was typed and asks again', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('[data-schedule-new]');
+    await page.waitFor(`!!document.querySelector('#sch-prompt')`, 'the schedule dialog');
+    await page.eval(`document.querySelector('#sch-prompt').value = 'Update the dependencies and fix what breaks.'`);
+    await page.clickText('#dialog button', 'Add Schedule');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Give the schedule a name')`, 'a toast to ask for a name');
+    await page.waitFor(`document.querySelector('#sch-prompt')?.value === 'Update the dependencies and fix what breaks.'`, 'the dialog again, with the prompt');
+    expect(await page.calls('save_schedule')).toEqual([]);
+
+    await page.eval(`document.querySelector('#sch-name').value = 'Dependencies'`);
+    await page.clickText('#dialog button', 'Add Schedule');
+    await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'it to save');
+    // Seen as expected: the check after each test is for errors nobody expected.
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((shown) => shown.remove())`);
+});
+
+test('without projects there is nothing to schedule in', async () => {
+    const page = await open({ noProjects: true });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.waitFor(`!!document.querySelector('[data-schedule-new]')`, 'the schedules');
+    expect(await page.eval<boolean>(`document.querySelector('[data-schedule-new]').disabled`)).toBe(true);
+    expect(await page.text('#settings-schedules')).toContain('Add a project first, to schedule tasks in it.');
+});
+
+test('the composer’s + menu makes a schedule from what is typed', async () => {
+    const page = await open();
+    await page.click('#new-agent-input');
+    await page.type('Triage failing tests');
+    await page.click('[data-action="composer-more"]');
+    await page.clickText('.context-menu button', 'Schedule…');
+    await page.waitFor(`document.querySelector('#sch-name')?.value === 'Triage failing tests'`, 'the dialog to take what was typed');
+    expect(await page.eval<string>(`document.querySelector('#sch-prompt').value`)).toBe('Triage failing tests');
+    await page.clickText('#dialog button', 'Add Schedule');
+    await page.waitFor(`document.querySelector('#new-agent-input').value === ''`, 'the composer to empty');
+    await page.waitFor(`document.querySelector('.toast')?.innerText.includes('Scheduled every day at 09:00.')`, 'a toast to say when it runs');
+    const [saved] = await page.calls('save_schedule');
+    expect(saved.schedule).toMatchObject({ name: 'Triage failing tests', project_id: 'shop', repeat: 'daily', time: '09:00' });
 });
 
 test('a downloaded update shows a notice in the sidebar that restarts at once while no agent works', async () => {
@@ -704,6 +952,26 @@ test('a caught mail opens with its message and its links', async () => {
     await page.waitFor(`window.vixenFake.callsOf('get_mail').length > 0`);
     await page.waitFor(`document.querySelector('#view-mail')?.innerText.includes('Confirm your email address')`);
     expect(await page.clipped('#view-mail')).toEqual([]);
+});
+
+test('keys pressed in the code map graph leave the mail underneath alone', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`window.vixenFake.callsOf('get_mail').length > 0`, 'the mail to open');
+    await page.press('k', { meta: true });
+    await page.type('code map shop');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Code map of shop')`, 'the code map in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#graph-stats')?.innerText === '8 files · 7 imports'`, 'the graph to load');
+
+    await page.click('#graph-canvas');
+    for (const key of ['Backspace', 'j', 'ArrowDown']) await page.press(key);
+    // With nothing focused, too.
+    await page.eval(`document.activeElement?.blur()`);
+    for (const key of ['Backspace', 'k']) await page.press(key);
+    expect(await page.calls('delete_mail'), 'nothing deleted').toEqual([]);
+    expect(await page.eval<string | null>(`document.querySelector('.mail-item.selected')?.dataset.id ?? null`), 'the same mail selected').toBe('m1');
 });
 
 test('the Webhooks view switches the tunnel on, gives each app its address, and shows a caught Mollie webhook with the app’s answer', async () => {
@@ -1204,6 +1472,81 @@ test('a working agent says what it is doing in the status line alone, and its th
     expect(await page.visible('.task-card[data-agent="busy"] .task-activity')).toBe(false);
 });
 
+test('while the agent writes, the reader can scroll up and stay there, and its reply gets Copy once done', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Explain the cart', status: 'working', running: true });
+    const long = Array.from({ length: 60 }, (_, line) => `Line ${line} of what came before.`).join('\n\n');
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Explain the cart.' },
+        { kind: 'assistant', text: long },
+        { kind: 'user', text: 'And the checkout?' },
+        { kind: 'assistant', text: 'The checkout' },
+    ];
+    const page = await open({ agents: [busy], transcripts: { busy: transcript } }, { width: 1000, height: 600 });
+    await openTask(page, 'busy');
+    const fromBottom = `(() => { const body = document.querySelector('#agent-body'); return body.scrollHeight - body.scrollTop - body.clientHeight; })()`;
+    await page.waitFor(`${fromBottom} < 2`, 'the conversation to open at its newest words');
+    expect(await page.eval<number>(`document.querySelectorAll('.message-assistant:last-child .message-copy').length`), 'no Copy on the reply being written').toBe(0);
+
+    // Scroll the conversation the way the reader does: a wheel turn, then the scroll it makes.
+    const scrollTo = (top: string, deltaY: number) =>
+        page.eval(`new Promise((done) => {
+            const body = document.querySelector('#agent-body');
+            body.addEventListener('scroll', () => done(true), { once: true });
+            body.dispatchEvent(new WheelEvent('wheel', { deltaY: ${deltaY}, bubbles: true }));
+            body.scrollTop = ${top};
+        })`);
+    // A small scroll up, well inside where Vixen used to pull the reader back.
+    await scrollTo('body.scrollTop - 40', -40);
+    for (const [index, text] of ['The checkout takes', 'The checkout takes the cart', 'The checkout takes the cart and pays.'].entries()) {
+        await page.emit('agent-entry', { agent_id: 'busy', index: 3, entry: { kind: 'assistant', text } });
+        await page.waitFor(`document.querySelector('.message-assistant:last-child')?.innerText.includes(${JSON.stringify(text)})`, `words ${index} to show`);
+    }
+    expect(await page.eval<number>(fromBottom), 'the reader stays where they scrolled').toBeGreaterThan(30);
+
+    // Back at the bottom, it follows again.
+    await scrollTo('body.scrollHeight', 40);
+    await page.emit('agent-entry', { agent_id: 'busy', index: 3, entry: { kind: 'assistant', text: `The checkout takes the cart and pays.\n\n${long}` } });
+    await page.waitFor(`${fromBottom} < 2`, 'the conversation to follow the new words');
+
+    await page.emit('agent-changed', { ...busy, status: 'idle', running: false });
+    await page.waitFor(`document.querySelectorAll('.message-assistant:last-child .message-copy').length === 1`, 'the finished reply to get its Copy button');
+});
+
+test('a project’s check is set in its settings, says when it runs, and a failure reads as the check’s', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Fix the cart', branch: 'vixen/fix-the-cart', base_commit: 'abc123', status: 'working', running: true });
+    const check: Entry = { kind: 'tool', id: 'c1', name: 'Check', summary: 'npm test', input: { command: 'npm test' }, output: null, is_error: false };
+    const transcript: Entry[] = [{ kind: 'user', text: 'Fix the cart.' }, { kind: 'assistant', text: 'Fixed it.' }, check];
+    const page = await open({ agents: [busy], transcripts: { busy: transcript } }, { width: 1100, height: 800 });
+    await openTask(page, 'busy');
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Checking with npm test…'`, 'the status line to say the check runs');
+
+    await page.emit('agent-entry', { agent_id: 'busy', index: 2, entry: { ...check, output: '1 failing\nExit code 1.', is_error: true } });
+    await page.emit('agent-entry', {
+        agent_id: 'busy',
+        index: 3,
+        entry: {
+            kind: 'user',
+            text: "[Check] The project's check `npm test` failed after your turn (try 1 of 3). Its output:\n\n```\n1 failing\n```\n\nFix what it reports, then finish your turn.",
+        },
+    });
+    await page.waitFor(`document.querySelector('.message-report')?.innerText.includes('From the check')`, 'the failure to show as the check’s');
+    expect(await page.text('.message-report')).not.toContain('[Check]');
+
+    await page.click('[data-action="project-settings"]');
+    await page.waitFor(`!!document.querySelector('#ps-check')`, 'the project settings to open');
+    expect(await page.eval<string>(`document.querySelector('#ps-check-tries').value`), 'three tries unless changed').toBe('3');
+    await page.eval(`(() => {
+        document.querySelector('#ps-check').value = 'npm run lint\\nnpm test';
+        const tries = document.querySelector('#ps-check-tries');
+        tries.value = '5';
+    })()`);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the settings to be saved');
+    const [saved] = await page.calls('save_project_settings');
+    expect(saved.settings).toMatchObject({ check_command: 'npm run lint\nnpm test', check_tries: 5 });
+});
+
 test('a plan reads as Markdown and is approved in the mode picked, edited, or sent back with what should change', async () => {
     const planning = agent({
         id: 'planning',
@@ -1427,6 +1770,166 @@ test('⌘K finds a task as you type and opens it with Enter', async () => {
     await page.press('Enter');
     await page.waitFor(`document.querySelector('#palette').hidden`, 'the palette to close');
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Explain how checkout works')`, 'the task to open');
+});
+
+test('⌘K finds what was said or done inside conversations and opens the task right there', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.waitFor(`document.activeElement?.id === 'palette-input'`, 'the palette to take the keyboard');
+    await page.type('server.js');
+    await page.waitFor(`[...document.querySelectorAll('.palette-group')].some((group) => group.innerText === 'In conversations')`, 'places in conversations');
+    const found = await page.eval<string[]>(`[...document.querySelectorAll('.palette-item')].map((item) => item.innerText.replace(/\\s+/g, ' '))`);
+    expect(found).toEqual([
+        'Add a confirmation page after signing up Edit: server.js',
+        'Explain how checkout works Agent: Checkout totals the cart in `cart.js` and charges in `server.js`.',
+    ]);
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task to open');
+    await page.waitFor(`document.querySelector('.transcript > .found.tool-group.open')`, 'its tool calls to open, lit up');
+});
+
+test('a project’s code map opens as a graph from ⌘K, finds a file, and lists what it imports and what imports it', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.type('code map shop');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Code map of shop')`, 'the code map in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#graph-stats')?.innerText === '8 files · 7 imports'`, 'the graph to load');
+    expect((await page.calls('code_graph'))[0]).toEqual({ projectId: 'shop' });
+    expect(await page.text('.code-graph-title')).toContain('Shop');
+    expect(await page.text('#graph-legend'), 'coloured by folder').toContain('src/cart');
+    // Something is drawn: the canvas isn't empty.
+    await page.waitFor(
+        `(() => { const canvas = document.querySelector('#graph-canvas'); const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data; for (let at = 3; at < data.length; at += 4) if (data[at] > 0) return true; return false; })()`,
+        'dots and lines on the canvas',
+    );
+
+    await page.type('cart/cart');
+    await page.waitFor(`!document.querySelector('#graph-panel').hidden`, 'the file found');
+    const panel = await page.text('#graph-panel');
+    expect(panel).toContain('src/cart/cart.ts');
+    expect(panel).toContain('What a customer is about to buy.');
+    expect(panel).toContain('Imports 2');
+    expect(panel).toContain('Imported by 2');
+    expect(panel).toContain('Defines 2');
+    await page.clickText('.code-graph-link', 'src/money.ts');
+    await page.waitFor(`document.querySelector('.code-graph-path')?.innerText === 'src/money.ts'`, 'the imported file to be shown');
+    expect(await page.text('#graph-panel')).toContain('Imported by 2');
+    expect(await page.clipped('#code-graph')).toEqual([]);
+
+    await page.click('#graph-definitions');
+    await page.waitFor(`document.querySelector('#graph-panel').hidden`, 'the graph drawn again, with definitions');
+    // A click on the graph keeps the keyboard there: Escape still closes it.
+    await page.click('.code-graph-title');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#code-graph').hidden`, 'the graph to close');
+});
+
+test('a drag on the code map released outside the window, or a pointer that leaves it, lets go', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.type('code map shop');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Code map of shop')`, 'the code map in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#graph-stats')?.innerText === '8 files · 7 imports'`, 'the graph to load');
+
+    // Pressed on the graph, released outside the window: the next move has no button held.
+    const moved = await page.eval<string>(`(() => {
+        const canvas = document.querySelector('#graph-canvas');
+        const box = canvas.getBoundingClientRect();
+        const at = { clientX: box.left + 5, clientY: box.top + 5, bubbles: true };
+        canvas.dispatchEvent(new MouseEvent('mousedown', { ...at, buttons: 1 }));
+        canvas.style.cursor = '';
+        canvas.dispatchEvent(new MouseEvent('mousemove', { ...at, buttons: 0 }));
+        return canvas.style.cursor;
+    })()`);
+    expect(moved, 'the pointer points again instead of turning the graph').not.toBe('');
+
+    await page.eval(`document.querySelector('#graph-tip').hidden = false`);
+    await page.eval(`document.documentElement.dispatchEvent(new MouseEvent('mouseleave'))`);
+    expect(await page.eval<boolean>(`document.querySelector('#graph-tip').hidden`), 'the tip goes with the pointer').toBe(true);
+
+    // Closed, there's nothing to let go of: leaving the window then is no error.
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#code-graph').hidden`, 'the graph to close');
+    await page.eval(`window.dispatchEvent(new Event('blur')); document.documentElement.dispatchEvent(new MouseEvent('mouseleave'))`);
+    expect(await page.problems()).toEqual([]);
+});
+
+test('a task chosen from ⌘K over the code map closes the map, so the task shows', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.type('code map shop');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Code map of shop')`, 'the code map in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#graph-stats')?.innerText === '8 files · 7 imports'`, 'the graph to load');
+
+    await page.press('k', { meta: true });
+    await page.type('Add a confirmation page');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Add a confirmation page')`, 'the task in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#code-graph').hidden`, 'the graph to close');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task to show');
+});
+
+test('a code map closed before it fails to load stays closed without an error', async () => {
+    const page = await open({ codeGraphError: 'The code map of shop is still being made. Try again in a moment.' });
+    await page.eval(`window.vixenFake.hold('code_graph')`);
+    // From the project's own menu, which nothing waits on, so an error would go unhandled.
+    await page.click('[data-agent-project-menu]');
+    await page.rightClick('#project-menu-list [data-choose-project="shop"]');
+    await page.clickText('.context-item', 'Code Map');
+    await page.waitFor(`window.vixenFake.callsOf('code_graph').length === 1`, 'the graph to be asked for');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#code-graph').hidden`, 'the graph to close');
+    await page.eval(`window.vixenFake.release('code_graph')`);
+    // The failure arrives after the close: nothing to show, and nothing thrown.
+    await page.waitFor(`document.querySelector('#code-graph').innerHTML === ''`, 'the graph to stay empty');
+    expect(page.errors).toEqual([]);
+});
+
+test('a new task is built on top of another from its Commit menu, says so on a chip, and its panel names the task below', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    await page.click('[data-panel-menu="finish"]');
+    expect(await page.text('.context-menu'), 'a task of its own isn’t merged from the menu').not.toContain('Merge into');
+    await page.clickText('.context-item', 'New Task on Top…');
+    await page.waitFor(`document.querySelector('.composer-chip[data-action="unstack"]')?.innerText.includes('On Add a confirmation page')`, 'a chip to name the task below');
+    expect(await page.clipped('.composer')).toEqual([]);
+    await page.click('#new-agent-input');
+    await page.type('Send the confirmation mail too');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the task to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ projectId: 'shop', stackedOn: 'ready' });
+
+    await page.waitFor(`document.querySelector('[data-open-agent="ready"]')?.innerText.includes('Builds on')`, 'its panel to name the task below');
+    await page.click('[data-panel-menu="finish"]');
+    expect(await page.text('.context-menu'), 'a stacked task merges into the task below').toContain('Commit & Merge into the Task Below');
+    await page.press('Escape');
+    await page.click('[data-open-agent="ready"]');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task below to open');
+});
+
+test('the Commit menu switches merging when ready on, after a review, and the row says what it waits for', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Merge When Ready, After a Review');
+    await page.waitFor(`window.vixenFake.callsOf('set_merge_when_ready').length === 1`, 'merging when ready to be switched on');
+    const [asked] = await page.calls('set_merge_when_ready');
+    expect(asked).toMatchObject({ id: 'ready', on: true, review: true });
+
+    const ready = await page.eval<Record<string, unknown>>(`window.__TAURI__.core.invoke('list_agents').then((agents) => agents.find((agent) => agent.id === 'ready'))`);
+    await page.emit('agent-changed', { ...ready, merge_when_ready: { on: true, review: true, rounds: 0, reviewer: null } });
+    await page.waitFor(`document.querySelector('[data-panel-menu="finish"]')?.innerText.includes('Merges after review')`, 'the row to say it waits for a review');
+    await page.click('[data-panel-menu="finish"]');
+    await page.waitFor(
+        `[...document.querySelectorAll('.context-item')].some((item) => item.innerText.includes('After a Review') && item.getAttribute('aria-checked') === 'true')`,
+        'the menu to tick it',
+    );
+    await page.clickText('.context-item', 'Merge When Ready, After a Review');
+    await page.waitFor(`window.vixenFake.callsOf('set_merge_when_ready').length === 2`, 'a second pick to switch it off');
+    expect((await page.calls('set_merge_when_ready'))[1]).toMatchObject({ on: false, review: true });
 });
 
 test('an archived task waits under Archived, a search finds it by what was said, and Restore brings it back', async () => {

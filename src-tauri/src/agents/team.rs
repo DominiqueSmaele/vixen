@@ -91,6 +91,7 @@ impl AgentManager {
             base_branch: Some(lead.branch.clone()),
             lead: false,
             after: None,
+            stacked_on: None,
             images: Vec::new(),
         };
         let role = if reviewer { Role::Reviewer } else { Role::Worker };
@@ -199,13 +200,17 @@ impl AgentManager {
             budget_usd: None,
             pull_request_watch: super::pull_request::Watch::default(),
             closes: None,
+            check: super::check::CheckState::default(),
+            merge_when_ready: super::auto_merge::MergeWhenReady::default(),
+            stacked_on: None,
+            restack: super::stack::Owed::default(),
             created_at: now,
             updated_at: now,
         };
         let id = agent.id.clone();
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new() });
-        let saved = Saved { agent, transcript };
+        let saved = Saved { agent, transcript, savings: super::savings::Savings::default() };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(id.clone(), saved);
@@ -235,6 +240,13 @@ impl AgentManager {
     pub(super) async fn merge_into_parent(&self, id: &str, message: &str) -> Result<String, String> {
         let worker = self.agent(id)?;
         let lead = self.agent(worker.parent_id.as_deref().ok_or("This worker has no lead.")?).map_err(|_| "Its lead is gone.".to_string())?;
+        self.merge_into(id, &lead, message).await
+    }
+
+    /// Commit an agent's work and merge its branch into another agent's, in that agent's worktree:
+    /// a worker's into its lead's, a stacked task's into the one it builds on.
+    pub(super) async fn merge_into(&self, id: &str, lead: &Agent, message: &str) -> Result<String, String> {
+        let worker = self.agent(id)?;
         let project = self.project(&worker.project_id)?;
         self.clear_children_for_merge(id).await?;
         self.kill(id);
@@ -243,13 +255,16 @@ impl AgentManager {
         let message = message.to_string();
         let (repo, from, into, branch) = (project.path.clone(), worker.worktree.clone(), lead.worktree.clone(), worker.branch.clone());
         let worktree = from.clone();
+        let conflict = if worker.parent_id.as_deref() == Some(lead.id.as_str()) {
+            "Its branch conflicts with yours, so nothing was merged. Ask it to merge your branch into its own and resolve the conflicts, then try again.".to_string()
+        } else {
+            format!("This task conflicts with “{}”, which it builds on, so nothing was merged. Update it from {}, or ask its agent to, then try again.", lead.title, lead.branch)
+        };
         let merged = tokio::task::spawn_blocking(move || -> Result<(), String> {
             git::commit_all(&from, &message)?;
             if let Err(error) = git::run(&into, &["merge", "--no-edit", &branch]) {
                 let _ = git::run(&into, &["merge", "--abort"]);
-                return Err(format!(
-                    "Its branch conflicts with yours, so nothing was merged. Ask it to merge your branch into its own and resolve the conflicts, then try again.\n\n{error}"
-                ));
+                return Err(format!("{conflict}\n\n{error}"));
             }
             Ok(())
         })
@@ -275,6 +290,7 @@ impl AgentManager {
                 self.emit_entry(&lead.id, index);
                 self.release(id).await;
                 self.followers_go(id);
+                self.ended(&worker, true);
                 self.forget(id);
                 self.refresh_project(&project.id);
                 Ok(summary)

@@ -9,12 +9,17 @@ import type { CliView } from './rust/CliView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
+import type { PhoneView } from './rust/PhoneView.ts';
 import type { Preferences } from './rust/Preferences.ts';
 import type { Provider } from './rust/Provider.ts';
 import type { ProvidersView } from './rust/ProvidersView.ts';
 import type { SearchService } from './rust/SearchService.ts';
 import type { SettingsView } from './rust/SettingsView.ts';
 import type { Template } from './rust/Template.ts';
+import type { AgentView } from './rust/AgentView.ts';
+import type { ScheduleView } from './rust/ScheduleView.ts';
+import { draftSchedule } from './schedules-logic.ts';
+import { bindScheduleDialog, editSchedule, inputOf, schedulesHtml } from './schedules.ts';
 import type { TaskSize } from './rust/TaskSize.ts';
 import type { CleanUp } from './rust/CleanUp.ts';
 import { Archive } from './archive-logic.ts';
@@ -265,6 +270,20 @@ function templatesHtml(templates: Template[]): string {
         .join('');
 }
 
+/** Show the schedules as saved now. */
+function takeSchedules(schedules: ScheduleView[]): void {
+    if (!settingsState.view) return;
+    settingsState.view.schedules = schedules;
+    // Only its own section: a schedule that ran on its own mustn't take the caret from a field.
+    const section = $('#settings-schedules');
+    if (section) section.outerHTML = sectionHtml('Schedules', schedulesHtml(schedules, agentState.projects), 'settings-schedules');
+}
+
+/** Schedules ran on their own: show when they ran and when they next start. */
+async function refreshSchedules(): Promise<void> {
+    if (settingsState.view) takeSchedules(await invoke<ScheduleView[]>('list_schedules'));
+}
+
 function agentsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
     const usable = view.providers.some((provider) => provider.id !== Settings.CLAUDE_CODE);
@@ -334,7 +353,8 @@ function agentsSectionHtml(view: SettingsView): string {
                  </div>
                  <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
              </div>` + templatesHtml(view.templates ?? []),
-        )
+        ) +
+        sectionHtml('Schedules', schedulesHtml(view.schedules ?? [], agentState.projects), 'settings-schedules')
     );
 }
 
@@ -461,8 +481,70 @@ function notificationsSectionHtml(view: SettingsView): string {
                      ${soundMenuHtml(view)}
                  </div>`,
             ) +
-            rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)),
+            rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)) +
+            phoneRowsHtml(view),
     );
+}
+
+/** A test notification is on its way to the phone. */
+let phoneTesting = false;
+
+/** Schedules whose Run Now is starting a task. */
+const startingSchedules = new Set<string>();
+
+/** The phone: which app it hears through, where to, and when. */
+function phoneRowsHtml(view: SettingsView): string {
+    const service = view.preferences.phone;
+    const phone = Settings.phoneServiceOf(view.phone, service);
+    const row = rowHtml('Phone', escapeHtml(Settings.phoneHelp(service, phone)), dropdownHtml('phone', service, Settings.phoneServices));
+    if (!service) return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ');
+    const saved = !!phone.hint;
+    const fields =
+        service === 'ntfy'
+            ? `<input type="text" class="input input-key" name="address" placeholder="${saved ? 'Replace topic' : 'Topic, or its address'}" autocomplete="off" spellcheck="false">`
+            : `<input type="password" class="input input-key" name="address" placeholder="User key" autocomplete="off" spellcheck="false">
+               <input type="password" class="input input-key" name="token" placeholder="App token" autocomplete="off" spellcheck="false">`;
+    const address = rowHtml(
+        service === 'ntfy' ? 'Topic' : 'Keys',
+        service === 'ntfy' ? 'Anyone who knows the topic can read it, so make it hard to guess.' : 'Kept in the Keychain.',
+        `<form class="inline-form" data-phone-form="${escapeHtml(service)}">
+             ${fields}
+             <button class="button" type="submit">Save</button>
+             ${saved ? `<button class="button button-ghost" type="button" data-remove-phone="${escapeHtml(service)}">Remove</button>` : ''}
+         </form>`,
+    );
+    const when = rowHtml(
+        'When',
+        'Away means this Mac went unused for five minutes.',
+        `<div class="control-group">
+             ${saved ? `<button class="button button-ghost" type="button" data-test-phone ${phoneTesting ? 'disabled' : ''}>Send Test</button>` : ''}
+             ${dropdownHtml('phone_when', view.preferences.phone_when, Settings.phoneWhen)}
+         </div>`,
+    );
+    return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ') + address + when;
+}
+
+async function savePhoneAddress(service: string, address: string, token: string): Promise<void> {
+    loaded().phone = await call<PhoneView>('set_phone_address', { service, address, token });
+    renderSettings();
+    if (address) toast('Saved in the Keychain');
+}
+
+async function testPhone(): Promise<void> {
+    // One test at a time, and its error stays with the service it was sent through.
+    if (phoneTesting) return;
+    const service = loaded().preferences.phone;
+    phoneTesting = true;
+    renderSettings();
+    try {
+        loaded().phone = await invoke<PhoneView>('test_phone');
+        toast('Sent. Check your phone.');
+    } catch (error) {
+        if (service === 'ntfy' || service === 'pushover') loaded().phone[service] = { ...loaded().phone[service], error: String(error) };
+    } finally {
+        phoneTesting = false;
+    }
+    renderSettings();
 }
 
 function mailSectionHtml(): string {
@@ -1250,6 +1332,42 @@ function bindSettingsEvents() {
             void savePreference(data.pref, data.value ?? '');
             return;
         }
+        if (data.scheduleNew !== undefined || data.scheduleEdit) {
+            const shown = loaded().schedules.find((schedule) => schedule.id === data.scheduleEdit);
+            const input = shown ? inputOf(shown) : draftSchedule(agentState.projects[0]?.id ?? '', '');
+            void editSchedule(input, agentState.projects)
+                .then((schedules) => {
+                    if (schedules) takeSchedules(schedules);
+                })
+                .catch(() => {});
+            return;
+        }
+        if (data.scheduleToggle) {
+            const shown = loaded().schedules.find((schedule) => schedule.id === data.scheduleToggle);
+            if (shown)
+                void call<ScheduleView[]>('save_schedule', { schedule: { ...inputOf(shown), on: !shown.on } })
+                    .then(takeSchedules)
+                    .catch(() => {});
+            return;
+        }
+        if (data.scheduleRun) {
+            // One task per press: a second press while it starts does nothing.
+            const id = data.scheduleRun;
+            if (startingSchedules.has(id)) return;
+            startingSchedules.add(id);
+            button.disabled = true;
+            void call<AgentView>('run_schedule_now', { id })
+                .then(async (started) => {
+                    toast(`Started “${started.title}”.`);
+                    takeSchedules(await call<ScheduleView[]>('list_schedules'));
+                })
+                .catch(() => {})
+                .finally(() => {
+                    startingSchedules.delete(id);
+                    button.disabled = false;
+                });
+            return;
+        }
         if (data.deleteTemplate) {
             void call<Template[]>('delete_template', { name: data.deleteTemplate }).then((templates) => {
                 loaded().templates = templates;
@@ -1275,6 +1393,8 @@ function bindSettingsEvents() {
         if (data.refreshModels) return refreshModels(data.refreshModels);
         if (data.removeKey) return removeProviderKey(data.removeKey).catch(() => {});
         if (data.removeSearchKey) return saveSearchKey(data.removeSearchKey, '').catch(() => {});
+        if (data.removePhone) return savePhoneAddress(data.removePhone, '', '').catch(() => {});
+        if (data.testPhone !== undefined) return testPhone();
         if (data.removeLinearKey !== undefined) return saveLinearKey('').catch(() => {});
         if (data.removeProvider) return removeProvider(data.removeProvider).catch(() => {});
         if (data.openUrl) return call('open_url', { url: data.openUrl }).catch(() => {});
@@ -1318,6 +1438,7 @@ function bindSettingsEvents() {
         if (form.id === 'relay-form') saveRelay(form).catch(() => {});
         if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, field('key')).catch(() => {});
         if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
+        if (form.dataset.phoneForm && field('address').trim()) savePhoneAddress(form.dataset.phoneForm, field('address'), field('token')).catch(() => {});
         if (form.dataset.linearKeyForm !== undefined && key) saveLinearKey(key).catch(() => {});
         if (form.dataset.modelForm) addCustomModel(form.dataset.modelForm, field('model'));
     });
@@ -1416,6 +1537,8 @@ async function initSettings(): Promise<void> {
         if (settingsState.section === 'general') renderSettings();
     });
     await listen<BrowserStatus>('browser-changed', ({ payload }) => showBrowserStatus(payload));
+    await listen('schedules-changed', () => void refreshSchedules().catch(() => {}));
+    bindScheduleDialog();
     settingsState.view = await invoke<SettingsView>('get_settings');
     renderSettings();
     announceProviders();

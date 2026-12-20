@@ -19,6 +19,9 @@ const NAMES_PER_FILE: usize = 10;
 const MAX_OUTLINE: usize = 300;
 /// The most definitions a search shows.
 const MAX_FOUND: usize = 40;
+/// The files one search for definitions stands in for reading: the best match's only, the one
+/// the agent would have opened. Crediting every match's file would count reads it never needed.
+const STANDS_IN_FOR_FILES: usize = 1;
 /// The most uses `references` shows.
 const MAX_REFERENCES: usize = 80;
 /// The longest line of code `references` quotes.
@@ -132,6 +135,27 @@ pub fn outline(snapshot: &Snapshot, path: &str) -> Result<String, String> {
 /// `Type.method`) looks for `method` inside `Type`.
 pub fn symbols(snapshot: &Snapshot, query: &str, kind: Option<Kind>) -> Result<String, String> {
     let query = query.trim();
+    let found = matches(snapshot, query, kind)?;
+    if found.is_empty() {
+        return Ok(format!("Nothing named like “{query}” is defined in the mapped files. Grep finds it in other files and in text."));
+    }
+    let mut out = String::new();
+    for (_, path, symbols, symbol) in found.iter().take(MAX_FOUND) {
+        let inside = symbol
+            .parent
+            .and_then(|index| symbols.symbols.get(usize::try_from(index).ok()?))
+            .map(|parent| format!(" (in {} {})", parent.kind.name(), parent.name))
+            .unwrap_or_default();
+        out.push_str(&format!("{path}:{} {}{inside}{}\n", lines(symbol), symbol.signature, doc(symbol)));
+    }
+    if found.len() > MAX_FOUND {
+        out.push_str(&format!("… and {} more. Give more of the name, or a kind.\n", found.len() - MAX_FOUND));
+    }
+    Ok(out)
+}
+
+/// The definitions named like `query`, best matches first: how well, in which file, and where.
+fn matches<'a>(snapshot: &'a Snapshot, query: &str, kind: Option<Kind>) -> Result<Vec<(u8, &'a str, &'a FileSymbols, &'a Symbol)>, String> {
     let (container, name) = match query.rfind(['.', ':', '\\', '>']) {
         Some(at) => (Some(query[..at].trim_end_matches([':', '-', '.', '\\']).rsplit([':', '.', '\\', '>']).next().unwrap_or_default().to_lowercase()), &query[at + 1..]),
         None => (None, query),
@@ -167,23 +191,33 @@ pub fn symbols(snapshot: &Snapshot, query: &str, kind: Option<Kind>) -> Result<S
             found.push((rank, &file.path, &file.symbols, symbol));
         }
     }
-    if found.is_empty() {
-        return Ok(format!("Nothing named like “{query}” is defined in the mapped files. Grep finds it in other files and in text."));
-    }
     found.sort_by(|a, b| (a.0, a.1, a.3.start).cmp(&(b.0, b.1, b.3.start)));
-    let mut out = String::new();
-    for (_, path, symbols, symbol) in found.iter().take(MAX_FOUND) {
-        let inside = symbol
-            .parent
-            .and_then(|index| symbols.symbols.get(usize::try_from(index).ok()?))
-            .map(|parent| format!(" (in {} {})", parent.kind.name(), parent.name))
-            .unwrap_or_default();
-        out.push_str(&format!("{path}:{} {}{inside}{}\n", lines(symbol), symbol.signature, doc(symbol)));
+    Ok(found)
+}
+
+/// The files an agent would have read without a lookup: the file an outline or its imports
+/// describe, and the files the best definitions found are in, up to three. Nothing for the map
+/// of a folder or the uses of a name: listing folders and grepping cost about as much.
+pub fn stands_in_for(snapshot: &Snapshot, tool: &str, path: &str, name: &str, kind: Option<Kind>) -> Vec<String> {
+    match tool {
+        "code_outline" | "code_related" => {
+            let path = clean(snapshot, path);
+            find(snapshot, &path).filter(|file| !file.symbols.too_big).map(|file| vec![file.path.clone()]).unwrap_or_default()
+        }
+        "code_symbols" => {
+            let mut files: Vec<String> = Vec::new();
+            for (_, path, symbols, _) in matches(snapshot, name.trim(), kind).unwrap_or_default() {
+                if !symbols.too_big && !files.iter().any(|file| file == path) {
+                    files.push(path.to_string());
+                }
+                if files.len() == STANDS_IN_FOR_FILES {
+                    break;
+                }
+            }
+            files
+        }
+        _ => Vec::new(),
     }
-    if found.len() > MAX_FOUND {
-        out.push_str(&format!("… and {} more. Give more of the name, or a kind.\n", found.len() - MAX_FOUND));
-    }
-    Ok(out)
 }
 
 /// Where `name` is used in code: each line with the definition it's in. Mentions in comments

@@ -19,6 +19,7 @@ test('before anything is typed ⌘K offers actions, a new task per project and t
         'Open Services',
         'Open Settings',
         'Open Setup',
+        'Usage history',
         'Keyboard shortcuts',
         'New task in shop',
         'New task in blog',
@@ -33,7 +34,7 @@ test('typing keeps the items with every word, best matches of each group first',
     const labels = (query: string) => Palette.mainItems(projects, agents, query).map((item) => item.label);
     expect(labels('checkout')).toEqual(['Fix the checkout total', 'Explain how checkout works']);
     expect(labels('explain checkout')).toEqual(['Explain how checkout works']);
-    expect(labels('blog')).toEqual(['New task in blog', 'Add an RSS feed']);
+    expect(labels('blog')).toEqual(['New task in blog', 'Code map of blog', 'Add an RSS feed']);
     expect(labels('set')).toEqual(['Open Settings', 'Open Setup']);
     expect(labels('nothing like this')).toEqual([]);
 });
@@ -92,4 +93,27 @@ test('⌘K finds archived tasks once something is typed, after the tasks in the 
     const items = Palette.mainItems(projects, agents, 'checkout', archived);
     expect(items.map((item) => item.label)).toEqual(['Fix the checkout total', 'Explain how checkout works', 'Old checkout experiment']);
     expect(items.at(-1)).toMatchObject({ group: 'Archived', hint: 'shop · vixen/old-checkout', target: { kind: 'task', id: 'old' } });
+});
+
+test('⌘K lists the places in conversations a search found last, saying who said it, and skips tasks it doesn’t know', () => {
+    const archived = [archivedTask({ id: 'old', project_id: 'shop', title: 'Old checkout experiment' })];
+    const hits = [
+        { id: agents[0]!.id, entry: 4, who: 'Edit', snippet: 'database/migrations/billing.sql' },
+        { id: 'old', entry: 0, who: 'user', snippet: 'Change the billing migration' },
+        { id: 'gone', entry: 1, who: 'assistant', snippet: 'billing' },
+    ];
+    const items = Palette.mainItems(projects, agents, 'billing', archived, hits);
+    expect(items.map((item) => [item.group, item.label, item.hint])).toEqual([
+        ['In conversations', agents[0]!.title, 'Edit: database/migrations/billing.sql'],
+        ['In conversations', 'Old checkout experiment', 'You: Change the billing migration'],
+    ]);
+    expect(items[1]?.target).toEqual({ kind: 'entry', id: 'old', entry: 0 });
+    expect(Palette.speaker('assistant')).toBe('Agent');
+});
+
+test('⌘K offers each project’s code map once something is typed', () => {
+    expect(Palette.mainItems(projects, agents, '').some((item) => item.target.kind === 'code-map')).toBe(false);
+    const items = Palette.mainItems(projects, agents, 'code map shop');
+    expect(items.map((item) => item.label)).toEqual(['Code map of shop']);
+    expect(items[0]?.target).toEqual({ kind: 'code-map', id: 'shop', name: 'shop' });
 });

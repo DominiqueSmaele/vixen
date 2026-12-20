@@ -2,8 +2,10 @@
 import type { AgentEnv } from "./AgentEnv.ts";
 import type { AgentStatus } from "./AgentStatus.ts";
 import type { Archived } from "./Archived.ts";
+import type { CheckState } from "./CheckState.ts";
 import type { Checkpoint } from "./Checkpoint.ts";
 import type { ForkedFrom } from "./ForkedFrom.ts";
+import type { MergeWhenReady } from "./MergeWhenReady.ts";
 import type { ModelChoice } from "./ModelChoice.ts";
 import type { Role } from "./Role.ts";
 import type { Runtime } from "./Runtime.ts";
@@ -128,4 +130,17 @@ pull_request_watch: Watch,
 /**
  * The line that closes the issue it started from, for its pull request's description.
  */
-closes: string | null, created_at: Stamp, updated_at: Stamp, };
+closes: string | null, 
+/**
+ * How it fares with its project's check.
+ */
+check: CheckState, 
+/**
+ * Merged on its own once ready.
+ */
+merge_when_ready: MergeWhenReady, 
+/**
+ * The open task it builds on: it started from that task's branch, which is its base until
+ * that task is merged.
+ */
+stacked_on: string | null, created_at: Stamp, updated_at: Stamp, };

@@ -309,6 +309,18 @@ function groupEntries(entries: Entry[]): Block[] {
     return blocks;
 }
 
+/**
+ * Where entry `index` shows in the conversation: the position of its block, and the first entry
+ * of its group of tool calls when it's in one. Null when there's no such entry.
+ */
+function blockOf(entries: Entry[], index: number): { position: number; group: number | null } | null {
+    const blocks = groupEntries(entries);
+    const position = blocks.findIndex((block) => (block.kind === 'entry' ? block.index === index : block.indices.includes(index)));
+    const block = blocks[position];
+    if (!block) return null;
+    return { position, group: block.kind === 'tools' ? (block.indices[0] ?? null) : null };
+}
+
 // ---- What an agent is doing -------------------------------------------------
 
 /**
@@ -325,6 +337,7 @@ const ACTIVITY_DETAIL = 60;
 const TOOL_VERBS: Record<string, string> = {
     Bash: 'Running',
     Setup: 'Running',
+    Check: 'Checking with',
     Read: 'Reading',
     Write: 'Writing',
     Edit: 'Editing',
@@ -694,6 +707,28 @@ function followable(agents: AgentView[], projectId: string): AgentView[] {
     return agents.filter((agent) => agent.project_id === projectId && !agent.parent_id && agent.role !== 'reviewer');
 }
 
+/** The task picked to build on, while the composer still shows it as a choice; else none. */
+function stackChoiceShown(agents: AgentView[], projectId: string, choice: string | null): string | null {
+    return stackable(agents, projectId).some((agent) => agent.id === choice) ? choice : null;
+}
+
+/** The task picked to wait for, while the composer still shows it as a choice; else none. */
+function afterChoiceShown(agents: AgentView[], projectId: string, choice: string | null): string | null {
+    return followable(agents, projectId).some((agent) => agent.id === choice) ? choice : null;
+}
+
+/** Tasks of a project a new task can build on: started by the user, with changes, between turns. */
+function stackable(agents: AgentView[], projectId: string): AgentView[] {
+    return agents.filter(
+        (agent) =>
+            agent.project_id === projectId &&
+            (agent.role === 'solo' || agent.role === 'lead') &&
+            !!agent.base_commit &&
+            !agent.looking &&
+            (agent.status === 'idle' || agent.status === 'failed'),
+    );
+}
+
 /** The short label a card shows for what an agent is, if anything. */
 function roleLabel(agent: Pick<AgentView, 'role'> | null | undefined): string {
     const labels: Record<string, string> = { lead: 'Lead', worker: 'Worker', reviewer: 'Review' };
@@ -906,6 +941,7 @@ export {
     describeInput,
     leavesSandbox,
     groupEntries,
+    blockOf,
     activity,
     activityText,
     steadyActivity,
@@ -919,6 +955,9 @@ export {
     sidebarLayout,
     roleLabel,
     followable,
+    stackable,
+    stackChoiceShown,
+    afterChoiceShown,
     overlaps,
     baseClashes,
     fileList,
@@ -942,6 +981,47 @@ export function copyableText(entry: Entry | undefined): string | null {
     return entry.text.trim() ? entry.text : null;
 }
 
+/** Whether the task merges on its own once ready, the given way: after a review or without one. */
+export function mergesWhenReady(agent: Pick<AgentView, 'merge_when_ready'>, review: boolean): boolean {
+    const wish = agent.merge_when_ready;
+    return !!wish?.on && wish.review === review;
+}
+
+/** What the Commit row says while the task merges on its own: what it waits for. Null when it doesn't. */
+export function mergeWhenReadyLabel(agent: Pick<AgentView, 'merge_when_ready' | 'pull_request'>): string | null {
+    const wish = agent.merge_when_ready;
+    if (!wish?.on) return null;
+    if (wish.reviewer) return 'Being reviewed';
+    if (agent.pull_request) return 'Merges when green';
+    return wish.review ? 'Merges after review' : 'Merges when ready';
+}
+
+/** A message the project's check sent the agent starts with this. */
+export const CHECK_PREFIX = '[Check] ';
+
+/** How often a project's check may fail in a row, as the project settings offer it. */
+export const CHECK_TRIES = [1, 2, 3, 5, 10];
+
+/** Whether an agent's reply is still being written: the last entry while it works. It gets its Copy button once it ends. */
+export function isLiveReply(entries: Entry[], index: number, status: AgentView['status']): boolean {
+    return entries[index]?.kind === 'assistant' && index === entries.length - 1 && status === 'working';
+}
+
+// ---- Following the conversation -------------------------------------------
+
+/** How close to the bottom, in pixels, counts as reading the newest text. */
+export const AT_BOTTOM_PX = 24;
+
+/**
+ * Whether the conversation keeps scrolling to new text after the reader scrolled from `previousTop`
+ * to `top`: scrolling up stops it, and coming back down to the bottom starts it again.
+ */
+export function followsAfterScroll(following: boolean, previousTop: number, top: number, fromBottom: number): boolean {
+    if (fromBottom <= AT_BOTTOM_PX) return true;
+    if (top < previousTop) return false;
+    return following;
+}
+
 /** The tasks that go when `id` is discarded or deleted: it, and the agents it started, theirs too. */
 export function goingWith(agents: Pick<AgentView, 'id' | 'parent_id'>[], id: string): string[] {
     const going = [id];
@@ -954,4 +1034,24 @@ export function goingWith(agents: Pick<AgentView, 'id' | 'parent_id'>[], id: str
 /** How a task being removed shows while Vixen clears it away: what is said, by whether it's archived. */
 export function removingLabel(archived: boolean): string {
     return archived ? 'Deleting' : 'Discarding';
+}
+
+/** Where “merge” puts a task's work: its lead's branch, or the branch of the task it builds on. */
+export interface MergeWording {
+    /** The finish menus' item. */
+    menu: string;
+    title: string;
+    button: string;
+    /** Into what, as a sentence's end, such as “the task it builds on, “Add login””. */
+    into: string;
+}
+
+/** Null for a task of its own: the menus don't offer merging it into its base branch. */
+export function mergeWording(agent: Pick<AgentView, 'role' | 'stacked_on' | 'base_branch'>, agents: Pick<AgentView, 'id' | 'title' | 'branch'>[]): MergeWording | null {
+    if (agent.role === 'worker') {
+        return { menu: 'Commit & Merge into Lead', title: 'Commit & merge into lead', button: 'Commit & merge', into: "its lead's branch" };
+    }
+    const below = agent.stacked_on ? agents.find((candidate) => candidate.id === agent.stacked_on && candidate.branch === agent.base_branch) : undefined;
+    if (!below) return null;
+    return { menu: 'Commit & Merge into the Task Below', title: 'Commit & merge into the task below', button: 'Commit & merge', into: `“${below.title}”, which it builds on` };
 }

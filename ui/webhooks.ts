@@ -4,7 +4,7 @@
 // Uses the helpers app.ts defines ($, need, closest, call, invoke, listen, toast, escapeHtml,
 // relativeTime, copyText, setView, showDialog, state).
 
-import { $, call, closest, copyText, escapeHtml, invoke, listen, need, relativeTime, setView, showDialog, state, toast } from './app.ts';
+import { $, call, closest, copyText, escapeHtml, invoke, listen, need, pageCovered, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { TargetView } from './rust/TargetView.ts';
 import type { TunnelProvider } from './rust/TunnelProvider.ts';
@@ -477,7 +477,7 @@ function bindEvents(): void {
 
     document.addEventListener('keydown', (event) => {
         const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName ?? '');
-        if (typing || !need('#dialog').hidden || state.view !== 'webhooks') return;
+        if (typing || pageCovered() || state.view !== 'webhooks') return;
         if (event.key === 'ArrowDown' || event.key === 'j') {
             event.preventDefault();
             moveSelection(1);

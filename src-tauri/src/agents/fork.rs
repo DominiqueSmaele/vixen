@@ -75,7 +75,7 @@ impl AgentManager {
     /// with `entry`, as they were before that user message. It is set up in the background and
     /// then waits for the user's next message.
     pub fn fork(self: &Arc<Self>, id: &str, entry: Option<usize>) -> Result<AgentView, String> {
-        let (source, entries) = self.with_agent(id, |saved| (saved.agent.clone(), saved.transcript.entries.clone()))?;
+        let (source, entries, carried) = self.with_agent(id, |saved| (saved.agent.clone(), saved.transcript.entries.clone(), saved.savings.carried()))?;
         let title = &source.title;
         match source.status {
             AgentStatus::Queued => return Err(format!("“{title}” hasn't started yet, so there's nothing to fork. Start it, or run it again instead.")),
@@ -101,6 +101,8 @@ impl AgentManager {
             (snapshot, entries.len())
         };
         let carry = self.carry_over(&source, &entries, cut);
+        // Without the conversation, nothing the source read is in the fork's context.
+        let savings = if carry == CarryOver::Fresh { super::savings::Savings::default() } else { carried };
 
         let fork_title = format!("{title} (fork)");
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&fork_title), None);
@@ -176,6 +178,13 @@ impl AgentManager {
             pull_request_watch: super::pull_request::Watch::default(),
             // The issue is the source's to close.
             closes: None,
+            check: super::check::CheckState::default(),
+            merge_when_ready: super::auto_merge::MergeWhenReady::default(),
+            // Built on the same task: it moves with the source when that task leaves.
+            stacked_on: source.stacked_on.clone(),
+            // It starts from the source's commits, so a discarded task's still come off. What was
+            // merged into the source's branch on GitHub is the source's to take in.
+            restack: super::stack::Owed { drop: source.restack.drop.clone(), ..super::stack::Owed::default() },
             created_at: now,
             updated_at: now,
         };
@@ -189,7 +198,7 @@ impl AgentManager {
             super::write_atomically(&self.history_file(&fork_id), &json);
         }
 
-        let saved = Saved { agent, transcript };
+        let saved = Saved { agent, transcript, savings };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(fork_id.clone(), saved);
@@ -205,6 +214,7 @@ impl AgentManager {
             if manager.update(&fork_id, |saved| saved.agent.status = AgentStatus::Idle).is_ok() {
                 manager.emit_agent(&fork_id);
                 manager.refresh_standing(&fork_id);
+                manager.settle_soon(&fork_id);
                 manager.start_queued();
             }
         });

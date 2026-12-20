@@ -2,9 +2,11 @@
 import type { BrowserStatus } from "./BrowserStatus.ts";
 import type { CliView } from "./CliView.ts";
 import type { Kind } from "./Kind.ts";
+import type { PhoneView } from "./PhoneView.ts";
 import type { Preferences } from "./Preferences.ts";
 import type { Provider } from "./Provider.ts";
 import type { Relay } from "./Relay.ts";
+import type { ScheduleView } from "./ScheduleView.ts";
 import type { SearchService } from "./SearchService.ts";
 import type { SoundOption } from "./SoundOption.ts";
 import type { Template } from "./Template.ts";
@@ -17,11 +19,15 @@ search_services: Array<SearchService>, claude_path: string | null,
 /**
  * The other coding CLIs agents can run in, and where the login shell finds them.
  */
-clis: Array<CliView>, worktree_root: string, data_dir: string, version: string, templates: Array<Template>, 
+clis: Array<CliView>, worktree_root: string, data_dir: string, version: string, templates: Array<Template>, schedules: Array<ScheduleView>, 
 /**
  * The end of the saved Linear API key; empty when there's none.
  */
 linear_key_hint: string, 
+/**
+ * Where phone notifications go.
+ */
+phone: PhoneView, 
 /**
  * The browser agents use to try their app.
  */

@@ -445,6 +445,7 @@ test('the week’s spending reads by project and provider, by the names the user
             { id: 'gone', cost_usd: 1 },
         ],
         providers: [{ id: 'claude_code', cost_usd: 4 }],
+        code_map: { tokens: 0, cost_usd: 0 },
     };
     const summary = logic.spendingSummary(spending, { shop: 'Shop' }, { claude_code: 'Claude Code' });
     expect(summary).toEqual({
@@ -457,4 +458,21 @@ test('the week’s spending reads by project and provider, by the names the user
     });
     expect(logic.spendingSummary({ ...spending, total_usd: 0, projects: [], providers: [] }, {}, {}), 'nothing spent shows nothing').toBeNull();
     expect(logic.spendingSummary(null, {}, {})).toBeNull();
+});
+
+test('the phone row says how to set it up, where it sends, and why the last one didn’t arrive', () => {
+    const none = { hint: '', error: '' };
+    expect(logic.phoneHelp('', none)).toBe('Also notify about tasks on your phone with ntfy or Pushover.');
+    expect(logic.phoneHelp('ntfy', none)).toContain('hard-to-guess topic');
+    expect(logic.phoneHelp('pushover', none)).toContain('pushover.net');
+    expect(logic.phoneHelp('ntfy', { hint: 'ntfy.sh/…x7Q', error: '' })).toBe('Sends to ntfy.sh/…x7Q.');
+    expect(logic.phoneHelp('ntfy', { hint: 'ntfy.sh/…x7Q', error: 'Couldn’t reach ntfy.' })).toBe('The last one didn’t arrive: Couldn’t reach ntfy.');
+});
+
+test('the phone row shows the chosen service’s own address and error, not the other one’s', () => {
+    const view = { ntfy: { hint: 'ntfy.sh/…x7Q', error: 'Couldn’t reach ntfy.' }, pushover: { hint: '', error: '' } };
+    expect(logic.phoneServiceOf(view, 'ntfy')).toEqual(view.ntfy);
+    expect(logic.phoneServiceOf(view, 'pushover')).toEqual(view.pushover);
+    expect(logic.phoneServiceOf(view, '')).toEqual({ hint: '', error: '' });
+    expect(logic.phoneHelp('pushover', logic.phoneServiceOf(view, 'pushover'))).toContain('pushover.net');
 });

@@ -37,4 +37,13 @@ clone_build_output: boolean,
 /**
  * What its agents may do without asking, and what they may never do.
  */
-rules: Rules, };
+rules: Rules, 
+/**
+ * Shell commands run in the worktree when an agent's turn ends, such as `npm test`: a
+ * failure goes back to the agent. Empty runs no check.
+ */
+check_command: string, 
+/**
+ * How many times in a row the check may fail before Vixen stops sending it back. One of `CHECK_TRIES`.
+ */
+check_tries: number, };

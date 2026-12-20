@@ -33,6 +33,10 @@ pub const SCRIPT_TIMEOUT: Duration = Duration::from_mins(15);
 pub const TEARDOWN_TIMEOUT: Duration = Duration::from_mins(2);
 /// The longest script a project's settings keep.
 const MAX_SCRIPT_LENGTH: usize = 20_000;
+/// What a script stopped before it finished says.
+pub const STOPPED: &str = "Stopped.";
+/// How many times in a row the check may fail before Vixen stops sending it back to the agent.
+pub const CHECK_TRIES: &[u32] = &[1, 2, 3, 5, 10];
 const MAX_SCRIPT_OUTPUT: usize = 20_000;
 
 /// How a project's worktrees are set up and its app run. Kept per project in Vixen.
@@ -56,6 +60,11 @@ pub struct ProjectSettings {
     pub clone_build_output: bool,
     /// What its agents may do without asking, and what they may never do.
     pub rules: Rules,
+    /// Shell commands run in the worktree when an agent's turn ends, such as `npm test`: a
+    /// failure goes back to the agent. Empty runs no check.
+    pub check_command: String,
+    /// How many times in a row the check may fail before Vixen stops sending it back. One of `CHECK_TRIES`.
+    pub check_tries: u32,
 }
 
 impl Default for ProjectSettings {
@@ -69,6 +78,8 @@ impl Default for ProjectSettings {
             dev_command: String::new(),
             clone_build_output: true,
             rules: Rules::default(),
+            check_command: String::new(),
+            check_tries: 3,
         }
     }
 }
@@ -81,8 +92,15 @@ impl ProjectSettings {
                 return Err(format!("“{path}” must be a path inside the project."));
             }
         }
-        if self.setup_script.len() > MAX_SCRIPT_LENGTH || self.teardown_script.len() > MAX_SCRIPT_LENGTH || self.dev_command.len() > 5_000 {
+        if self.setup_script.len() > MAX_SCRIPT_LENGTH
+            || self.teardown_script.len() > MAX_SCRIPT_LENGTH
+            || self.check_command.len() > MAX_SCRIPT_LENGTH
+            || self.dev_command.len() > 5_000
+        {
             return Err("That script is too long.".into());
+        }
+        if !CHECK_TRIES.contains(&self.check_tries) {
+            return Err("Pick how many tries the check gets from the list.".into());
         }
         self.rules.validate()
     }
@@ -229,6 +247,20 @@ pub fn scripts(label: &str, steps: &str, project: &Path, file: &'static str) -> 
 /// variables, for at most `timeout`. A script from a file gets its name, relative to the
 /// worktree, as `$0`, as if it ran from there.
 pub async fn run_script(script: &str, file: Option<&str>, worktree: &Path, env: &[(String, String)], timeout: Duration) -> ScriptRun {
+    run_script_until(script, file, worktree, env, timeout, |_| {}, std::future::pending()).await
+}
+
+/// `run_script`, stopped with everything it started once `stop` resolves. `started` hears its
+/// process group, so a caller can stop it at once without waiting for this to run again.
+pub async fn run_script_until(
+    script: &str,
+    file: Option<&str>,
+    worktree: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+    started: impl FnOnce(u32),
+    stop: impl Future<Output = ()>,
+) -> ScriptRun {
     let child = tokio::process::Command::new("/bin/bash")
         .args(["-c", script])
         .args(file)
@@ -246,7 +278,19 @@ pub async fn run_script(script: &str, file: Option<&str>, worktree: &Path, env: 
         Err(error) => return ScriptRun { ok: false, output: format!("Couldn't start bash: {error}") },
     };
     let pid = child.id();
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    if let Some(pid) = pid {
+        started(pid);
+    }
+    let finished = tokio::select! {
+        finished = tokio::time::timeout(timeout, child.wait_with_output()) => finished,
+        () = stop => {
+            if let Some(pid) = pid {
+                crate::process::signal_group(pid, libc::SIGKILL);
+            }
+            return ScriptRun { ok: false, output: STOPPED.into() };
+        }
+    };
+    match finished {
         Ok(Ok(output)) => {
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -302,6 +346,15 @@ fn clone_folder(source: &Path, target: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_saved_before_the_check_load_without_one_and_three_tries() {
+        let old: ProjectSettings = serde_json::from_str(r#"{"copy_files":[".env"],"setup_script":"npm ci","own_database":false}"#).unwrap();
+        assert_eq!(old.check_command, "");
+        assert_eq!(old.check_tries, 3);
+        assert!(old.validate().is_ok());
+        assert!(ProjectSettings { check_tries: 4, ..ProjectSettings::default() }.validate().is_err(), "tries come from the list");
+    }
 
     #[test]
     fn files_in_the_way_of_a_worktree_are_moved_aside_and_put_back_on_top() {

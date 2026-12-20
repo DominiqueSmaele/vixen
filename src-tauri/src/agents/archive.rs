@@ -81,6 +81,10 @@ impl AgentManager {
             Role::Worker => return Err("A worker goes into the archive with its lead. Merge or discard it instead.".into()),
             Role::Solo | Role::Lead => {}
         }
+        // Its branch would go from under them, and they'd no longer move on when it's merged.
+        if let Some(above) = self.above(id).first().and_then(|above| self.agent(above).ok()) {
+            return Err(format!("“{}” builds on this task, so it can't be archived yet. Merge or discard “{}” first.", above.title, above.title));
+        }
         let children = self.children(id);
         if let Some(busy) = std::iter::once(&agent).chain(&children).find(|agent| agent.status == AgentStatus::Preparing) {
             return Err(format!("“{}” is still being set up. Archive the task once it's ready.", busy.title));
@@ -291,6 +295,8 @@ impl AgentManager {
         let _ = self.update(id, |saved| saved.agent.status = AgentStatus::Idle);
         self.emit_agent(id);
         self.refresh_standing(id);
+        // Its stack may have changed while it was archived.
+        self.settle_soon(id);
     }
 }
 

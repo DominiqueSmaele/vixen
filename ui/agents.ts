@@ -6,6 +6,7 @@ import * as Agents from './agents-logic.ts';
 import { Archive } from './archive-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
+import { scheduleFromComposer } from './schedules.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
 import { showShortcuts } from './shortcuts.ts';
 import type { MenuEntry } from './context-menu.ts';
@@ -32,6 +33,7 @@ import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
 import { providerIcon } from './provider-icons.ts';
 import { focusTerminal, mountTerminal } from './terminal.ts';
+import { openCodeGraph } from './graph.ts';
 
 /** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
 type Upload = { media_type: string; data: string; url: string };
@@ -86,6 +88,8 @@ type AgentState = {
     permissionChoice: string | null;
     leadChoice: boolean;
     afterChoice: string | null;
+    /** The task the next one builds on, from the + menu. */
+    stackChoice: string | null;
     openMenu: Menu | null;
     /** The provider the model menu shows the models of; null is the picked model's. */
     modelProvider: string | null;
@@ -155,6 +159,7 @@ const agentState: AgentState = {
     leadChoice: false,
     /** The task the next new agent follows: it starts once that one is merged. */
     afterChoice: null,
+    stackChoice: null,
     /** The composer menu that is open: 'model', 'effort', 'permission' or null. */
     openMenu: null,
     modelProvider: null,
@@ -216,6 +221,7 @@ const agentIcons = {
     search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
     bot: '<svg viewBox="0 0 24 24"><path d="M12 3v3M8.5 4.5 10 7M15.5 4.5 14 7"/><rect x="4" y="8" width="16" height="12" rx="4"/><circle cx="9.5" cy="14" r="1.2"/><circle cx="14.5" cy="14" r="1.2"/></svg>',
     branch: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-11.5 7.5"/></svg>',
+    layers: '<svg viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></svg>',
     send: '<svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
     pullRequest:
         '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17V9a3 3 0 0 0-3-3h-4M13 3l-3 3 3 3"/></svg>',
@@ -656,11 +662,19 @@ function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<
     const changed = totals && (totals.additions || totals.deletions);
     return `
             <div class="panel-row static" title="${escapeHtml(agent.branch)}, branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
+            ${belowRowHtml(agent)}
             ${finishRowHtml(agent, finish)}
             ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(Agents.pullRequestLabel(agent))}</span></a>` : ''}
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${changed ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : totals ? 'None' : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
             </button>`;
+}
+
+/** For a stacked task, the task it builds on, to open; it merges into that task's branch. */
+function belowRowHtml(agent: AgentView): string {
+    const below = agent.stacked_on ? agentState.agents.find((candidate) => candidate.id === agent.stacked_on) : null;
+    if (!below) return '';
+    return `<button class="panel-row" data-open-agent="${escapeHtml(below.id)}" title="Merges into ${escapeHtml(below.branch)} until that task is merged">${agentIcons.layers}<span>Builds on</span><span class="panel-value panel-text">${escapeHtml(below.title)}</span></button>`;
 }
 
 /** A panel row that opens a menu of what can be done there. */
@@ -674,6 +688,8 @@ function finishRowHtml(agent: AgentView, finish: boolean): string {
         return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.trash}<span>${agent.role === 'reviewer' ? 'Review' : 'Commit'}</span><span class="panel-value"><span class="spinner"></span> Discarding…</span></button>`;
     }
     if (agent.role === 'reviewer') return menuRowHtml('finish', agentIcons.send, 'Review', false, finish ? '<span class="panel-value">Ready</span>' : '');
+    const auto = Agents.mergeWhenReadyLabel(agent);
+    if (auto) return menuRowHtml('finish', agentIcons.merge, 'Commit', false, `<span class="panel-value merge-when-ready">${escapeHtml(auto)}</span>`);
     return menuRowHtml('finish', agentIcons.merge, 'Commit', false, finish ? '' : '<span class="panel-value">After it finishes</span>');
 }
 
@@ -714,8 +730,13 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                 { label: 'Commit', disabled: !finish, run: run('commit') },
                 { label: 'Commit and Push', disabled: !finish, run: run('push') },
                 { label: agent.pull_request ? 'Commit and Push to Pull Request' : 'Commit, Push and Open Pull Request', disabled: !finish, run: run('pull-request') },
-                { label: 'Commit, Merge and Push', disabled: !finish, run: run('merge') },
+                { label: Agents.mergeWording(agent, agentState.agents)?.menu ?? '', hidden: !Agents.mergeWording(agent, agentState.agents), disabled: !finish, run: run('merge') },
                 { label: 'Review Changes', disabled: !finish, run: run('review') },
+                ContextMenu.SEPARATOR,
+                { label: 'New Task on Top…', disabled: !Agents.stackable([agent], agent.project_id).length, run: run('new-task-on-top') },
+                ContextMenu.SEPARATOR,
+                { label: 'Merge When Ready', checked: Agents.mergesWhenReady(agent, false), run: () => setMergeWhenReady(agent, false) },
+                { label: 'Merge When Ready, After a Review', checked: Agents.mergesWhenReady(agent, true), run: () => setMergeWhenReady(agent, true) },
                 ContextMenu.SEPARATOR,
                 archive,
                 discard('Discard'),
@@ -723,6 +744,16 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
         default:
             return [];
     }
+}
+
+/** Switch merging when ready on with or without a review, or off when that's what it does already. */
+function setMergeWhenReady(agent: AgentView, review: boolean): void {
+    const on = !Agents.mergesWhenReady(agent, review);
+    call('set_merge_when_ready', { id: agent.id, on, review })
+        .then(() => {
+            if (on) toast(review ? 'Merges once a reviewer approves and the checks pass.' : 'Merges once its checks pass.');
+        })
+        .catch(() => {});
 }
 
 /** Show on a menu row that its action is under way; the panel's next render clears it. */
@@ -859,6 +890,16 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                     <span class="field-help">Runs before a worktree is removed. ${repoTeardown ? 'Then <code>.vixen/teardown.sh</code> runs.' : 'So does a <code>.vixen/teardown.sh</code>.'}</span>
                 </label>
                 <label class="field">
+                    <span class="field-label">Check</span>
+                    <textarea class="input mono" id="ps-check" rows="2" spellcheck="false" placeholder="npm test">${escapeHtml(settings.check_command ?? '')}</textarea>
+                    <span class="field-help">Runs after each turn that changed files; failures go back to the agent.</span>
+                </label>
+                <label class="field">
+                    <span class="field-label">Tries</span>
+                    <select class="input" id="ps-check-tries">${Agents.CHECK_TRIES.map((tries) => `<option value="${tries}" ${tries === (settings.check_tries ?? 3) ? 'selected' : ''}>${tries === 1 ? 'Once' : `${tries} times`}</option>`).join('')}</select>
+                    <span class="field-help">How often the check may fail in a row before Vixen hands it to you.</span>
+                </label>
+                <label class="field">
                     <span class="field-label">Dev command</span>
                     <input class="input mono" id="ps-dev" spellcheck="false" value="${escapeHtml(settings.dev_command)}" placeholder="Guessed from the project, such as npm run dev">
                     <span class="field-help">How Preview runs the app on the agent's own <code>$PORT</code>.</span>
@@ -906,6 +947,8 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
             clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
             rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
+            check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',
+            check_tries: Number($<HTMLSelectElement>('#ps-check-tries')?.value ?? 3),
         },
     });
     agentState.projects = Agents.upsertById(agentState.projects, saved);
@@ -1269,7 +1312,11 @@ function projectMenuListHtml(project: Project | null): string {
 /** What's switched on in the + menu, each with a way to switch it off. */
 function composerChipsHtml(project: Project | null): string {
     const after = Agents.followable(agentState.agents, project?.id ?? '').find((agent) => agent.id === agentState.afterChoice);
+    const below = Agents.stackable(agentState.agents, project?.id ?? '').find((agent) => agent.id === agentState.stackChoice);
     return [
+        below
+            ? `<button type="button" class="composer-chip" data-action="unstack" title="Start from the project's branch instead">${agentIcons.branch}<span class="composer-chip-label">On ${escapeHtml(below.title)}</span>${agentIcons.cross}</button>`
+            : '',
         agentState.leadChoice
             ? `<span class="hint-anchor"><button type="button" class="composer-chip" data-action="toggle-lead" aria-describedby="lead-hint" aria-label="Lead a team (click to turn off)">${agentIcons.team}<span>Lead</span>${agentIcons.cross}</button><span class="hover-card" id="lead-hint" role="tooltip">${agentIcons.team}<span>${escapeHtml(Agents.LEAD_NOTE)}</span></span></span>`
             : '',
@@ -1285,13 +1332,50 @@ function openComposerMore(button: HTMLElement | null): void {
     if (!button || !form) return;
     const box = button.getBoundingClientRect();
     const followable = Agents.followable(agentState.agents, newTaskProject()?.id ?? '');
+    const stackable = Agents.stackable(agentState.agents, newTaskProject()?.id ?? '');
     ContextMenu.open(box.left, box.bottom + 4, [
         { label: 'Attach images…', run: () => pickImages(form) },
         { label: 'Templates…', run: () => openTemplates(button) },
+        { label: 'Schedule…', disabled: !newTaskProject(), run: () => void scheduleTyped().catch(() => {}) },
         ContextMenu.SEPARATOR,
         { label: 'Lead a team', checked: agentState.leadChoice, run: () => handleAction('toggle-lead', null) },
         { label: 'Start after another task…', hidden: followable.length === 0, run: () => openStartAfter(button, followable) },
+        { label: 'Build on another task…', hidden: stackable.length === 0, run: () => openBuildOn(button, stackable) },
     ]);
+}
+
+/** Pick the task the new one builds on: it starts from that task's branch, with its work so far. */
+function openBuildOn(button: HTMLElement, stackable: AgentView[]): void {
+    const box = button.getBoundingClientRect();
+    const choose = (id: string | null) => {
+        agentState.stackChoice = id;
+        renderPickers();
+        $<HTMLTextAreaElement>('#new-agent-input')?.focus();
+    };
+    ContextMenu.open(box.left, box.bottom + 4, [
+        { label: 'Start from the project’s branch', checked: !agentState.stackChoice, run: () => choose(null) },
+        ContextMenu.SEPARATOR,
+        ...stackable.map((agent) => ({ label: `On top of “${agent.title}”`, checked: agent.id === agentState.stackChoice, run: () => choose(agent.id) })),
+    ]);
+}
+
+/** A new task on top of this one, in the composer. */
+function newTaskOnTop(agent: AgentView): void {
+    showNewTask(agent.project_id);
+    agentState.stackChoice = agent.id;
+    renderPickers();
+}
+
+/** Make a schedule from what's typed in the composer, for the project picked there. */
+async function scheduleTyped(): Promise<void> {
+    const project = newTaskProject();
+    if (!project) return;
+    const input = $<HTMLTextAreaElement>('#new-agent-input');
+    const saved = await scheduleFromComposer(project.id, input?.value ?? '', agentState.projects);
+    if (saved && input) {
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
 }
 
 function openStartAfter(button: HTMLElement, followable: AgentView[]): void {
@@ -1531,6 +1615,10 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                 // News from the agent's pull request, passed on by Vixen.
                 return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.pullRequest} From GitHub</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(9))}</div></div>`;
             }
+            if (entry.text.startsWith(Agents.CHECK_PREFIX)) {
+                // The project's check failed, and Vixen passed it on.
+                return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.alert} From the check</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(Agents.CHECK_PREFIX.length))}</div></div>`;
+            }
             if (entry.text.startsWith('[Vixen] ')) {
                 // A report from one of its agents, sent by Vixen.
                 return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.team} From your team</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(8))}</div></div>`;
@@ -1552,7 +1640,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
             return `
                 <div class="block message-assistant" data-entry="${index}">
                     <div class="markdown">${markdownOf(entry)}</div>
-                    <div class="message-actions">${copyButtonHtml(index, 'Copy Reply')}</div>
+                    <div class="message-actions">${Agents.isLiveReply(agentState.transcripts[agent.id] ?? [], index, agent.status) ? '' : copyButtonHtml(index, 'Copy Reply')}</div>
                 </div>`;
         case 'thinking': {
             // A thought still going on is the status line's "Thinking…"; it shows once it ends.
@@ -1734,7 +1822,8 @@ function renderTranscript(jumpToBottom = false): void {
     if (!body || !agent || agentState.view !== 'chat') return;
 
     const entries = agentState.transcripts[agent.id] ?? [];
-    const stick = jumpToBottom || body.scrollHeight - body.scrollTop - body.clientHeight < 120;
+    if (jumpToBottom) following.on = true;
+    const stick = following.on;
     const previousScroll = body.scrollTop;
     const blocks = Agents.groupEntries(entries).map((block) => {
         const html = block.kind === 'tools' ? toolGroupHtml(entries, block.indices, agent) : entryHtml(entries[block.index], block.index, agent);
@@ -1760,6 +1849,7 @@ function renderTranscript(jumpToBottom = false): void {
     }
     shownTranscript.blocks = blocks;
     body.scrollTop = stick ? body.scrollHeight : previousScroll;
+    following.top = body.scrollTop;
     loadImages(body);
     if (planBox) {
         const again = body.querySelector<HTMLTextAreaElement>(planBox);
@@ -1767,6 +1857,18 @@ function renderTranscript(jumpToBottom = false): void {
         again?.focus();
         again?.setSelectionRange(caret[0], caret[1]);
     }
+}
+
+/**
+ * Whether the conversation scrolls to new text, and where it was last: the reader scrolling up
+ * stops it, so they can read back while the agent writes.
+ */
+const following = { on: true, top: 0 };
+
+function noteScroll(body: HTMLElement): void {
+    if (agentState.view !== 'chat') return;
+    following.on = Agents.followsAfterScroll(following.on, following.top, body.scrollTop, body.scrollHeight - body.scrollTop - body.clientHeight);
+    following.top = body.scrollTop;
 }
 
 /** Timers that look again once a step that just began has lasted long enough to show, by agent. */
@@ -2064,12 +2166,32 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
     $<HTMLTextAreaElement>('#agent-input')?.focus();
 }
 
+/** Open a task's conversation at one of its entries, opening its group of tool calls if it's in one. */
+async function showEntry(id: string, entry: number): Promise<void> {
+    await selectAgent(id);
+    if (agentState.selectedAgentId !== id) return;
+    const found = Agents.blockOf(agentState.transcripts[id] ?? [], entry);
+    if (!found) return;
+    if (found.group !== null) {
+        agentState.expanded.add(`${id}:g${found.group}`);
+        renderTranscript();
+    }
+    const block = $('#agent-body .transcript')?.children[found.position];
+    if (!(block instanceof HTMLElement)) return;
+    following.on = false;
+    block.scrollIntoView({ block: 'center' });
+    // Taken off first and put back on the next frame, so the same place shown twice lights up again.
+    block.classList.remove('found');
+    requestAnimationFrame(() => block.classList.add('found'));
+}
+
 function showNewTask(projectId?: string | null): void {
     setView('agents');
     agentState.selectedAgentId = null;
     if (projectId && projectId !== agentState.newTaskProjectId) {
         agentState.baseChoice = null;
         agentState.afterChoice = null;
+        agentState.stackChoice = null;
     }
     if (projectId) agentState.newTaskProjectId = projectId;
     renderTaskList();
@@ -2126,6 +2248,7 @@ async function startAgent(projectId: string | undefined, prompt: string): Promis
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
     const baseBranch = agentState.baseChoice;
+    // Only what the composer showed: a task that started working, say, is no longer a choice.
     const created = await call<AgentView>('create_agent', {
         projectId,
         prompt,
@@ -2134,12 +2257,14 @@ async function startAgent(projectId: string | undefined, prompt: string): Promis
         permissionMode,
         baseBranch,
         lead: agentState.leadChoice,
-        after: agentState.afterChoice,
+        after: Agents.afterChoiceShown(agentState.agents, projectId, agentState.afterChoice),
+        stackedOn: Agents.stackChoiceShown(agentState.agents, projectId, agentState.stackChoice),
         images,
     });
     agentState.attachments[`new:${projectId}`] = [];
     agentState.baseChoice = null;
     agentState.afterChoice = null;
+    agentState.stackChoice = null;
     agentState.leadChoice = false;
     agentState.drafts[`new:${projectId}`] = '';
     agentState.modelChoice = null;
@@ -2253,18 +2378,17 @@ async function commitAgent(push: boolean): Promise<void> {
 async function mergeAgent(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
-    const worker = agent.role === 'worker';
+    const wording = Agents.mergeWording(agent, agentState.agents);
+    if (!wording) return;
     const written = writeCommitMessage(agent, false);
     const result = await showDialog({
-        title: worker ? 'Commit & merge into lead' : 'Commit, merge & push',
-        body: worker
-            ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into its lead's branch <code>${escapeHtml(agent.base_branch)}</code>, and removes the worktree.</p>`
-            : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, puts it on top of <code>${escapeHtml(agent.base_branch)}</code>, pushes, and removes the worktree.</p>`,
+        title: wording.title,
+        body: `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into ${escapeHtml(wording.into)} (<code>${escapeHtml(agent.base_branch)}</code>), and removes the worktree.</p>`,
         input: { value: '', placeholder: 'Commit message', waiting: 'Writing the commit message from the changes…', multiline: true },
         filling: written,
         actions: [
             { label: 'Cancel', value: null },
-            { label: worker ? 'Commit & merge' : 'Commit, merge & push', value: 'merge', className: 'button-primary' },
+            { label: wording.button, value: 'merge', className: 'button-primary' },
         ],
     });
     if (!result) return;
@@ -2308,6 +2432,7 @@ function runAgain(agent: AgentView): void {
     agentState.permissionChoice = draft.permission;
     agentState.baseChoice = draft.base;
     agentState.afterChoice = null;
+    agentState.stackChoice = null;
     agentState.leadChoice = draft.lead;
     showNewTask(draft.projectId);
 }
@@ -2582,6 +2707,13 @@ function handleAction(action: string, agent: AgentView | null): void {
             agentState.afterChoice = null;
             renderPickers();
             break;
+        case 'unstack':
+            agentState.stackChoice = null;
+            renderPickers();
+            break;
+        case 'new-task-on-top':
+            if (agent) newTaskOnTop(agent);
+            break;
         case 'add-comment':
             if (agent) addDiffComment(agent);
             break;
@@ -2662,6 +2794,24 @@ function bindAgentEvents(): void {
     });
 
     const main = need('#agent-main');
+
+    // Scroll doesn't bubble, so it's caught on the way down; the wheel stops following at once,
+    // before a reply's next words can pull the reader back.
+    main.addEventListener(
+        'scroll',
+        (event) => {
+            if (event.target instanceof HTMLElement && event.target.id === 'agent-body') noteScroll(event.target);
+        },
+        { capture: true, passive: true },
+    );
+    main.addEventListener(
+        'wheel',
+        (event) => {
+            const body = $('#agent-body');
+            if (event.deltaY < 0 && event.target instanceof Node && body?.contains(event.target) && body.scrollTop > 0) following.on = false;
+        },
+        { passive: true },
+    );
 
     main.addEventListener('click', (event) => {
         const parent = closest(event, '.crumb-link[data-agent], [data-open-agent]');
@@ -3010,7 +3160,10 @@ async function listenToAgents(): Promise<void> {
         renderTaskList();
 
         // What any agent changed can make or end an overlap with the one shown.
-        const standingMoved = String(previous?.changed_files) !== String(payload.changed_files) || previous?.behind !== payload.behind;
+        const standingMoved =
+            String(previous?.changed_files) !== String(payload.changed_files) ||
+            previous?.behind !== payload.behind ||
+            Agents.mergeWhenReadyLabel(previous ?? payload) !== Agents.mergeWhenReadyLabel(payload);
         if (payload.id !== agentState.selectedAgentId) {
             if (standingMoved) renderSidePanel();
             return;
@@ -3151,8 +3304,8 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
             run: () => withAgent(agent.id, () => commitAgent(true).catch(() => {})),
         },
         {
-            label: agent.role === 'worker' ? 'Commit & Merge into Lead…' : 'Commit, Merge & Push…',
-            hidden: agent.role === 'reviewer',
+            label: `${Agents.mergeWording(agent, agentState.agents)?.menu ?? ''}…`,
+            hidden: !Agents.mergeWording(agent, agentState.agents),
             disabled: !finish,
             run: () => withAgent(agent.id, mergeAgent),
         },
@@ -3191,6 +3344,7 @@ ContextMenu.register('[data-choose-project]', (chip) => {
         ...openInItems((target) => call('open_project_in', { projectId: project.id, target })),
         { label: 'Copy Path', run: () => copyText(project.path) },
         { label: 'Project Settings…', run: () => editProjectSettings(project.id) },
+        { label: 'Code Map', run: () => void openCodeGraph(project.id, Agents.projectTitle(project.name)) },
         ContextMenu.SEPARATOR,
         { label: hasAgents ? 'Remove from Vixen (has agents)' : 'Remove from Vixen…', danger: true, disabled: hasAgents, run: () => removeProject(project.id) },
     ];
@@ -3263,4 +3417,4 @@ ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
         : [];
 });
 
-export { addProjectAt, agentState, initAgents, selectAgent, showNewTask, takeProject };
+export { addProjectAt, agentState, initAgents, selectAgent, showEntry, showNewTask, takeProject };

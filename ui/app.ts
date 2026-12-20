@@ -19,6 +19,9 @@ import * as SettingsLogic from './settings-logic.ts';
 import { openBrowser } from './browse.ts';
 import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
+import { openUsageHistory } from './usage.ts';
+import { closeCodeGraph } from './graph.ts';
+import { Usage as UsageLogic } from './usage-logic.ts';
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -81,6 +84,11 @@ function need<T extends HTMLElement = HTMLElement>(selector: string): T {
     const element = document.querySelector<T>(selector);
     if (!element) throw new Error(`Vixen's page has no ${selector}.`);
     return element;
+}
+
+/** Whether something covers the page, so a list's keys mustn't act on the view underneath. */
+function pageCovered(): boolean {
+    return !need('#dialog').hidden || !need('#code-graph').hidden;
 }
 
 /**
@@ -349,15 +357,19 @@ function showDialog({
     input,
     filling,
     actions,
+    wide = false,
 }: {
     title: string;
     body?: string;
+    /** Room for a chart or a table rather than a sentence. */
+    wide?: boolean;
     input?: Partial<HTMLInputElement> & { multiline?: boolean; waiting?: string };
     filling?: Promise<string>;
     actions: DialogAction[];
 }): Promise<DialogResult> {
     return new Promise((resolve) => {
         const dialog = need('#dialog');
+        dialog.querySelector('.dialog')?.classList.toggle('wide', wide);
         need('#dialog-title').textContent = title;
         need('#dialog-body').innerHTML = body ?? '';
 
@@ -439,6 +451,8 @@ function fillWhenWritten(field: HTMLInputElement | HTMLTextAreaElement, text: Pr
 
 function setView(view: string): void {
     if (!SettingsLogic.isView(view)) return;
+    // The code map covers the whole window: what changes behind it is shown.
+    closeCodeGraph();
     state.view = view;
     document.querySelectorAll<HTMLElement>('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
     document.querySelectorAll('.view').forEach((section) => section.classList.toggle('active', section.id === `view-${view}`));
@@ -1013,6 +1027,11 @@ function bindEvents() {
     // Only the buttons that name a view switch to it; the usage ring opens its card instead.
     document.querySelectorAll<HTMLElement>('.nav-item[data-view]').forEach((item) => item.addEventListener('click', () => setView(item.dataset.view ?? '')));
     need('#usage-ring').addEventListener('click', () => toggleUsageCard());
+    need('#usage-card').addEventListener('click', (event) => {
+        if (!closest(event, '[data-usage-history]')) return;
+        toggleUsageCard(false);
+        void openUsageHistory();
+    });
     document.addEventListener('mousedown', (event) => {
         if (!need('#usage-card').hidden && !closest(event, '#usage')) toggleUsageCard(false);
     });
@@ -1159,7 +1178,7 @@ function bindEvents() {
     document.addEventListener('keydown', (event) => {
         const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName ?? '');
         if (event.key === 'Escape' && state.logServiceId) closeLogs();
-        if (typing || !need('#dialog').hidden || state.view !== 'mail') return;
+        if (typing || pageCovered() || state.view !== 'mail') return;
 
         if (event.key === 'ArrowDown' || event.key === 'j') {
             event.preventDefault();
@@ -1220,9 +1239,9 @@ function renderUsage() {
     const usage = need('#usage');
     const meters = SettingsLogic.usageMeters(state.usage, Date.now() / 1000);
     const ring = SettingsLogic.usageRing(meters);
-    const projects = Object.fromEntries(agentState.projects.map((project) => [project.id, projectTitle(project.name)]));
-    const providers = { [SettingsLogic.CLAUDE_CODE]: 'Claude Code', ...Object.fromEntries(agentState.modelGroups.map((group) => [group.provider, group.label])) };
+    const { projects, providers } = spendingNames();
     const spent = SettingsLogic.spendingSummary(state.spending, projects, providers);
+    const saved = UsageLogic.savedText(state.spending?.code_map);
     usage.hidden = !ring && !spent;
     if (!ring && !spent) return;
     const button = need('#usage-ring');
@@ -1261,10 +1280,20 @@ function renderUsage() {
                <div class="usage-text usage-card-title"><span>Spent in the last 7 days</span><span>${escapeHtml(spent.total)}</span></div>
                ${shares('By project', spent.projects)}
                ${shares('By provider', spent.providers)}
+               ${saved ? `<div class="usage-saved" title="Files agents didn’t read because a code map lookup told them enough.">${escapeHtml(saved)}</div>` : ''}
                <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>
            </div>`
         : '';
-    need('#usage-card').innerHTML = plan + spending;
+    const history = `<button type="button" class="link-button usage-history-link" data-usage-history>Usage history…</button>`;
+    need('#usage-card').innerHTML = plan + spending + history;
+}
+
+/** Projects and providers by id, named as the user knows them, for what was spent. */
+function spendingNames(): { projects: Record<string, string>; providers: Record<string, string> } {
+    return {
+        projects: Object.fromEntries(agentState.projects.map((project) => [project.id, projectTitle(project.name)])),
+        providers: { [SettingsLogic.CLAUDE_CODE]: 'Claude Code', ...Object.fromEntries(agentState.modelGroups.map((group) => [group.provider, group.label])) },
+    };
 }
 
 function toggleUsageCard(open = need('#usage-card').hidden): void {
@@ -1399,6 +1428,7 @@ ContextMenu.register('.code-view', (view) => [{ label: 'Copy All', run: () => co
 export type { Choice, DialogResult };
 export {
     $,
+    pageCovered,
     appendLog,
     call,
     closest,
@@ -1414,6 +1444,7 @@ export {
     renderSmtp,
     setView,
     showDialog,
+    spendingNames,
     stackEnvHtml,
     state,
     toast,

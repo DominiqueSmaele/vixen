@@ -15,6 +15,8 @@ import type { MailSummary } from '../rust/MailSummary.ts';
 import type { Preferences } from '../rust/Preferences.ts';
 import type { Project } from '../rust/Project.ts';
 import type { Provider } from '../rust/Provider.ts';
+import type { ScheduleInput } from '../rust/ScheduleInput.ts';
+import type { ScheduleView } from '../rust/ScheduleView.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { SetupView } from '../rust/SetupView.ts';
@@ -44,6 +46,8 @@ export type Scenario = {
     /** Redis is installed and running, and so is MongoDB, both with data to browse. */
     browsable?: boolean;
     preferences?: Partial<Preferences>;
+    /** What the phone's service answers a test with: null is that it arrived. */
+    phoneRefuses?: string | null;
     /** Projects besides the shop, which the scenario's tasks are in. */
     projects?: Project[];
     /** The providers set up in Settings, and what Vixen knows of their kinds. */
@@ -61,6 +65,12 @@ export type Scenario = {
     update?: Partial<UpdateStatus>;
     /** The newer version Check Now finds; none by default. */
     updateFound?: string;
+    /** Tasks that start on their own. */
+    schedules?: ScheduleView[];
+    /** No projects at all, not even shop. */
+    noProjects?: boolean;
+    /** Why the code map can't be drawn; drawn by default. */
+    codeGraphError?: string;
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -347,6 +357,8 @@ const preferences: Preferences = {
     sound: '',
     banners: true,
     mail_notifications: true,
+    phone: '',
+    phone_when: '',
     error_reports: true,
     check_for_updates: true,
 };
@@ -367,7 +379,9 @@ function settingsView(): SettingsView {
         data_dir: '/Users/me/Library/Application Support/be.vulpo.vixen',
         version: '0.0.0-test',
         templates: [],
+        schedules: state.schedules,
         linear_key_hint: '',
+        phone: state.phone,
         browser: { version: null, downloading: null, error: null },
         mail_api: 'http://127.0.0.1:2580/api/mails',
         relay: { host: '', port: 587, security: 'starttls', username: '', from: '', last_to: '' },
@@ -385,12 +399,14 @@ const state = {
             ? { session: { utilization: 0.12, resets_at: now + 2580, status: 'allowed' }, weekly: { utilization: 0.4, resets_at: now + 4 * 86400, status: 'allowed' } }
             : scenario.usage,
     preferences: { ...preferences, ...scenario.preferences },
-    projects: [shop, ...(scenario.projects ?? [])],
+    projects: scenario.noProjects ? [] : [shop, ...(scenario.projects ?? [])],
     providers: scenario.providers ?? [],
     /** What each agent's pretend shell has been typed since its last Enter. */
     lines: {} as Record<string, string>,
     /** Leftover folders deleted from Settings › Storage. */
     deletedFolders: [] as string[],
+    schedules: scenario.schedules ?? [],
+    phone: { ntfy: { hint: '', error: '' }, pushover: { hint: '', error: '' } },
 };
 
 function setupView(): SetupView {
@@ -466,6 +482,7 @@ const quiet = new Set([
     'install_update',
     'reveal_folder',
     'open_agent_in',
+    'set_merge_when_ready',
 ]);
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -480,6 +497,16 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return state.agents;
         case 'list_archived':
             return state.archived;
+        case 'search_conversations': {
+            const words = String(args.query).toLowerCase().split(/\s+/).filter(Boolean);
+            return Object.entries(state.transcripts).flatMap(([task, entries]) =>
+                entries.flatMap((entry, index) => {
+                    const said = entry.kind === 'user' || entry.kind === 'assistant' ? entry.text : entry.kind === 'tool' ? entry.summary : null;
+                    if (said === null || !words.every((word) => said.toLowerCase().includes(word))) return [];
+                    return [{ id: task, entry: index, who: entry.kind === 'tool' ? entry.name : entry.kind, snippet: said }];
+                }),
+            );
+        }
         case 'take_screenshot':
             return true;
         case 'attachment_data':
@@ -610,8 +637,95 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         }
         case 'mail_server_status':
             return { port: 2525, running: true, error: null };
+        case 'code_graph': {
+            if (scenario.codeGraphError) throw scenario.codeGraphError;
+            // A small shop: its entry point imports the rest, which share the money helpers.
+            const paths = [
+                'src/main.ts',
+                'src/cart/cart.ts',
+                'src/cart/items.ts',
+                'src/checkout/pay.ts',
+                'src/checkout/receipt.ts',
+                'src/money.ts',
+                'tests/cart.test.ts',
+                'docs/build.ts',
+            ];
+            const at = (path: string) => paths.indexOf(path);
+            const imports = [
+                ['src/main.ts', 'src/cart/cart.ts'],
+                ['src/main.ts', 'src/checkout/pay.ts'],
+                ['src/cart/cart.ts', 'src/cart/items.ts'],
+                ['src/cart/cart.ts', 'src/money.ts'],
+                ['src/checkout/pay.ts', 'src/money.ts'],
+                ['src/checkout/pay.ts', 'src/checkout/receipt.ts'],
+                ['tests/cart.test.ts', 'src/cart/cart.ts'],
+            ];
+            return {
+                files: paths.map((path) => ({
+                    path,
+                    lang: 'TypeScript',
+                    lines: 40,
+                    about: path === 'src/cart/cart.ts' ? 'What a customer is about to buy.' : null,
+                    definitions:
+                        path === 'src/cart/cart.ts'
+                            ? [
+                                  { name: 'Cart', kind: 'class', line: 3 },
+                                  { name: 'emptyCart', kind: 'function', line: 20 },
+                              ]
+                            : [],
+                })),
+                imports: imports.map(([from, to]) => ({ from: at(from ?? ''), to: at(to ?? ''), names: [to?.split('/').at(-1)?.replace('.ts', '') ?? ''] })),
+                left_out: 0,
+            };
+        }
+        case 'set_phone_address': {
+            const address = String(args.address).trim();
+            if (address.includes(' ')) throw 'A topic’s name is letters, digits, - and _, up to 64 of them.';
+            const hint = !address ? '' : args.service === 'ntfy' ? `ntfy.sh/…${address.slice(-3)}` : `Pushover …${address.slice(-3)}`;
+            state.phone = { ...state.phone, [String(args.service)]: { hint, error: '' } };
+            return state.phone;
+        }
+        case 'test_phone':
+            state.phone = { ...state.phone, ntfy: { ...state.phone.ntfy, error: scenario.phoneRefuses ?? '' } };
+            if (scenario.phoneRefuses) throw scenario.phoneRefuses;
+            return state.phone;
+        case 'usage_history': {
+            // Each day costs a dollar more than the one before, ending today.
+            const count = Number(args.days);
+            const days = Array.from({ length: count }, (_, index) => ({
+                day: `2026-${String(1 + Math.floor(index / 28)).padStart(2, '0')}-${String(1 + (index % 28)).padStart(2, '0')}`,
+                cost_usd: index + 1,
+            }));
+            const total = days.reduce((sum, day) => sum + day.cost_usd, 0);
+            return {
+                since: days[0]?.day ?? '',
+                days,
+                total_usd: total,
+                projects: [{ id: 'shop', cost_usd: total }],
+                providers: [{ id: 'claude_code', cost_usd: total }],
+                models: [
+                    { id: 'claude_code/claude-opus-5-5', cost_usd: total - 1 },
+                    { id: 'claude_code/', cost_usd: 1 },
+                ],
+                tasks: [
+                    { id: 'ready', title: 'Add a confirmation page', project_id: 'shop', cost_usd: 3, outcome: 'merged' },
+                    { id: 'gone', title: 'Try a new font', project_id: 'shop', cost_usd: 1, outcome: 'discarded' },
+                ],
+                merged: 3,
+                discarded: 1,
+                code_map: { tokens: 2_500_000, cost_usd: 6.25 },
+            };
+        }
         case 'spending':
-            return scenario.spending ?? { since: '2026-12-12', total_usd: 0.45, projects: [{ id: 'shop', cost_usd: 0.45 }], providers: [{ id: 'claude_code', cost_usd: 0.45 }] };
+            return (
+                scenario.spending ?? {
+                    since: '2026-12-12',
+                    total_usd: 0.45,
+                    projects: [{ id: 'shop', cost_usd: 0.45 }],
+                    providers: [{ id: 'claude_code', cost_usd: 0.45 }],
+                    code_map: { tokens: 1_234_000, cost_usd: 3.4 },
+                }
+            );
         case 'claude_usage':
             return state.usage;
         case 'webhook_status':
@@ -637,11 +751,15 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'get_settings':
             return settingsView();
         case 'create_agent': {
+            // As Rust does: a stacked task starts from the branch of the task below.
+            const below = state.agents.find((candidate) => candidate.id === args.stackedOn);
             const created = agent({
                 id: `new-${state.agents.length}`,
                 project_id: String(args.projectId),
                 title: String(args.prompt),
                 status: args.after ? 'queued' : 'preparing',
+                stacked_on: below?.id ?? null,
+                ...(below ? { base_branch: below.branch } : {}),
             });
             state.agents = [...state.agents, created];
             return created;
@@ -729,6 +847,41 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return scenario.updateFound ?? null;
         case 'refresh_provider_models':
             return { providers: state.providers, preferences: state.preferences };
+        case 'list_schedules':
+            return state.schedules;
+        case 'save_schedule': {
+            const input = args.schedule as ScheduleInput;
+            const id = input.id || `schedule-${state.schedules.length + 1}`;
+            const kept = state.schedules.find((schedule) => schedule.id === id);
+            const saved: ScheduleView = {
+                created_at: '2026-12-18T10:00:00+01:00',
+                last_run: null,
+                last_error: null,
+                last_agent: null,
+                ...kept,
+                ...input,
+                id,
+                next_run: input.on ? '2026-12-19T09:00:00+01:00' : null,
+            };
+            state.schedules = [...state.schedules.filter((schedule) => schedule.id !== id), saved];
+            return state.schedules;
+        }
+        case 'delete_schedule':
+            state.schedules = state.schedules.filter((schedule) => schedule.id !== args.id);
+            return state.schedules;
+        case 'run_schedule_now': {
+            const schedule = state.schedules.find((candidate) => candidate.id === args.id);
+            return agent({ id: 'scheduled', project_id: schedule?.project_id ?? 'shop', title: schedule?.name ?? 'Scheduled' });
+        }
+        case 'project_settings': {
+            const project = state.projects.find((candidate) => candidate.id === args.projectId);
+            return { settings: project?.settings, repo_script: false, repo_teardown: false };
+        }
+        case 'save_project_settings': {
+            const project = state.projects.find((candidate) => candidate.id === args.projectId);
+            if (project) project.settings = args.settings as Project['settings'];
+            return project;
+        }
         default:
             if (quiet.has(command)) return null;
             unhandled.push(command);
@@ -758,8 +911,10 @@ if (!page.__TAURI__) {
         hold: (command: string) => {
             held.set(command, held.get(command) ?? []);
         },
-        release: (command: string) => {
-            for (const done of held.get(command) ?? []) done();
+        /** Let held calls of `command` finish, oldest first unless `newestFirst`, as answers that cross. */
+        release: (command: string, newestFirst = false) => {
+            const waiting = held.get(command) ?? [];
+            for (const done of newestFirst ? waiting.toReversed() : waiting) done();
             held.delete(command);
         },
     };

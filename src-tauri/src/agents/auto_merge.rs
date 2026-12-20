@@ -1,0 +1,466 @@
+//! Merge when ready: a task the user trusts is merged once its turn ends well, its project's
+//! check passes and, if asked, a reviewer agent approves. A project with a remote gets a pull
+//! request, merged once GitHub's checks are green; one without is merged into its base branch.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{Agent, AgentManager, AgentStatus, Entry, Role, git, pull_request};
+
+/// How many reviews may ask for changes before Vixen leaves the merge to the user.
+pub const MAX_ROUNDS: u32 = 3;
+
+/// What merging when ready says while a lead's workers are still open.
+const WAITS_FOR_WORKERS: &str = "Vixen merges this task once its workers are merged or discarded.";
+
+/// A task's wish to be merged once ready, and how far it got.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(default)]
+pub struct MergeWhenReady {
+    pub on: bool,
+    /// A reviewer agent approves the changes first.
+    pub review: bool,
+    /// Reviews that asked for changes since it was switched on.
+    pub rounds: u32,
+    /// The reviewer looking now.
+    pub reviewer: Option<String>,
+    /// The files a reviewer approved (`git::fingerprint`).
+    #[ts(skip)]
+    pub approved: Option<String>,
+    /// The files the reviewer looking now was given: what its approval covers.
+    #[ts(skip)]
+    pub reviewing: Option<String>,
+    /// The files last pushed to its pull request.
+    #[ts(skip)]
+    pub pushed: Option<String>,
+    /// Its pull request's head commit, seen once without any checks: seen so again, there are none to wait for.
+    #[ts(skip)]
+    pub quiet_head: Option<String>,
+    /// What GitHub waits for that only a person can give, as said in the conversation once.
+    #[ts(skip)]
+    pub blocked: Option<String>,
+}
+
+/// What a reviewer concluded, from the verdict line its instructions ask it to end with. Only
+/// exactly "ready to merge" approves: "almost ready to merge" or "isn't ready to merge" don't.
+pub fn verdict(review: &str) -> Option<bool> {
+    let markup = |c: char| matches!(c, '*' | '_' | '`');
+    let line = review.lines().rev().map(|line| line.trim().trim_matches(markup).trim()).find(|line| !line.is_empty())?;
+    let said = line.to_lowercase();
+    let said = said.strip_prefix("verdict")?.trim_start_matches(|c: char| c == ':' || c == ' ' || markup(c));
+    Some(said.trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()) == "ready to merge")
+}
+
+/// Whether a pull request may be merged now, as `gh pr view` describes it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Checks {
+    /// Every check passed, or there are none.
+    Green,
+    /// Checks still run or failed, or someone asked for changes: the agent hears of failures.
+    Wait,
+    /// No checks yet on this head commit: maybe none, maybe not started. Looked at again later.
+    NoneYet(String),
+    /// Waiting on something only a person can do on GitHub, which this says.
+    Blocked(String),
+}
+
+pub fn checks(view: &Value, quiet_head: Option<&str>) -> Checks {
+    let outcome = |check: &Value| check["conclusion"].as_str().filter(|value| !value.is_empty()).or_else(|| check["state"].as_str()).unwrap_or_default().to_string();
+    let rollup = view["statusCheckRollup"].as_array().cloned().unwrap_or_default();
+    let name = |check: &Value| check["name"].as_str().or_else(|| check["context"].as_str()).unwrap_or("a check").to_string();
+    // Nobody runs a cancelled check again on their own, and the agent can't.
+    if let Some(check) = rollup.iter().find(|check| matches!(outcome(check).as_str(), "CANCELLED" | "ACTION_REQUIRED")) {
+        return Checks::Blocked(format!("The check “{}” needs someone on GitHub, as it was cancelled or waits for approval. Vixen merges once it passes.", name(check)));
+    }
+    match view["reviewDecision"].as_str() {
+        Some("REVIEW_REQUIRED") => return Checks::Blocked("GitHub needs someone to approve the pull request before Vixen can merge it.".into()),
+        Some("CHANGES_REQUESTED") => return Checks::Wait,
+        _ => {}
+    }
+    if rollup.is_empty() {
+        let head = view["headRefOid"].as_str().unwrap_or_default().to_string();
+        return if quiet_head == Some(head.as_str()) { Checks::Green } else { Checks::NoneYet(head) };
+    }
+    let passed = rollup.iter().all(|check| matches!(outcome(check).as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED"));
+    if passed { Checks::Green } else { Checks::Wait }
+}
+
+impl AgentManager {
+    /// Switch merging when ready on or off for a task the user started, with or without a review first.
+    pub fn set_merge_when_ready(self: &Arc<Self>, id: &str, on: bool, review: bool) -> Result<(), String> {
+        let agent = self.agent(id)?;
+        if !matches!(agent.role, Role::Solo | Role::Lead) {
+            return Err("Only a task you started can merge on its own: its lead merges a worker.".into());
+        }
+        if agent.archived.is_some() {
+            return Err(super::ARCHIVED.into());
+        }
+        self.update(id, |saved| {
+            let wish = &mut saved.agent.merge_when_ready;
+            if on {
+                // Switched on again: a reviewer looking or a pull request pushed still counts.
+                wish.on = true;
+                wish.review = review;
+                wish.rounds = 0;
+            } else {
+                *wish = MergeWhenReady { review, ..MergeWhenReady::default() };
+            }
+        })?;
+        self.emit_agent(id);
+        if on {
+            self.ready(id);
+        }
+        Ok(())
+    }
+
+    /// A turn ended well and its check, if any, passed: move a task that merges when ready on,
+    /// or take a reviewer's verdict on one.
+    pub(super) fn ready(&self, id: &str) {
+        let Some(this) = self.this.upgrade() else { return };
+        let Ok(agent) = self.agent(id) else { return };
+        let id = id.to_string();
+        if agent.role == Role::Reviewer {
+            tauri::async_runtime::spawn(async move { this.reviewed(&id).await });
+        } else if agent.merge_when_ready.on || !agent.restack.is_empty() {
+            tauri::async_runtime::spawn(async move {
+                // Its stack changed while it worked: its branch changes first.
+                this.settle_when_idle(&id).await;
+                this.advance(&id).await;
+            });
+        }
+    }
+
+    /// The next step to a merge: a review, a push to the pull request, or the merge itself.
+    pub(super) async fn advance(self: &Arc<Self>, id: &str) {
+        // One step at a time: a second would start another reviewer, or merge twice.
+        if !self.advancing.lock().unwrap().insert(id.to_string()) {
+            return;
+        }
+        Box::pin(self.advance_once(id)).await;
+        self.advancing.lock().unwrap().remove(id);
+    }
+
+    /// `advance`, in the background.
+    pub(super) fn advance_soon(&self, id: &str) {
+        let Some(this) = self.this.upgrade() else { return };
+        let id = id.to_string();
+        tauri::async_runtime::spawn(async move { this.advance(&id).await });
+    }
+
+    async fn advance_once(self: &Arc<Self>, id: &str) {
+        // Its branch is changing for its stack: that settle moves merging along when it's done.
+        if self.is_settling(id) {
+            return;
+        }
+        let Ok(agent) = self.agent(id) else { return };
+        let wish = agent.merge_when_ready.clone();
+        if !wish.on || agent.status != AgentStatus::Idle || agent.archived.is_some() || agent.looking || agent.base_commit.is_empty() || agent.check.failures > 0 {
+            return;
+        }
+        // Its stack changes its branch first, which said what got in the way if it couldn't.
+        if !agent.restack.is_empty() || self.waits_for_workers(&agent) {
+            return;
+        }
+        let Ok(project) = self.project(&agent.project_id) else { return };
+        let (worktree, base) = (agent.worktree.clone(), agent.base_commit.clone());
+        let Ok(Some((files, base_files))) = tokio::task::spawn_blocking(move || {
+            let files = git::fingerprint(&worktree).ok()?;
+            Some((files, git::run(&worktree, &["rev-parse", &format!("{base}^{{tree}}")]).ok()?.trim().to_string()))
+        })
+        .await
+        else {
+            return;
+        };
+        // Nothing to merge yet: it answered without changing anything.
+        if files == base_files {
+            return;
+        }
+
+        if wish.review && wish.approved.as_ref() != Some(&files) {
+            let looking = wish
+                .reviewer
+                .as_deref()
+                .and_then(|reviewer| self.agent(reviewer).ok())
+                // Waiting for room to start, or on a question, it's still looking.
+                .is_some_and(|reviewer| !matches!(reviewer.status, AgentStatus::Idle | AgentStatus::Failed));
+            if looking {
+                return;
+            }
+            match self.review(id) {
+                Ok(reviewer) => {
+                    let _ = self.update(id, |saved| {
+                        let wish = &mut saved.agent.merge_when_ready;
+                        wish.reviewer = Some(reviewer.agent.id.clone());
+                        wish.reviewing = Some(files);
+                    });
+                    self.say(id, "A reviewer looks at the changes before Vixen merges them.", false);
+                }
+                Err(error) => self.give_up(id, &format!("Vixen couldn't start a reviewer: {error}")),
+            }
+            return;
+        }
+
+        if git::has_remote(&project.path) && wish.pushed.as_ref() == Some(&files) {
+            return;
+        }
+        // From here on nothing starts the task, and it's looked at again: a message may have
+        // started a turn while the fingerprint was taken.
+        let Some(_finishing) = self.start_finishing(id) else { return };
+        let still = self.agent(id).is_ok_and(|now| now.status == AgentStatus::Idle && now.merge_when_ready.on);
+        let worktree = agent.worktree.clone();
+        let now = tokio::task::spawn_blocking(move || git::fingerprint(&worktree).ok()).await.ok().flatten();
+        if !still || now.as_ref() != Some(&files) {
+            return;
+        }
+
+        if git::has_remote(&project.path) {
+            if !self.options.lock().unwrap().watch_pull_requests {
+                self.give_up(id, "Vixen merges a pull request once it watches it. Turn on watching pull requests in Settings.");
+                return;
+            }
+            match self.open_pull_request(id, "").await {
+                Ok(_) => {
+                    let _ = self.update(id, |saved| {
+                        saved.agent.merge_when_ready.pushed = Some(files);
+                        saved.agent.merge_when_ready.quiet_head = None;
+                    });
+                    self.say(id, "Vixen merges the pull request once its checks pass.", false);
+                }
+                Err(error) => self.give_up(id, &format!("Vixen couldn't push to a pull request: {error}")),
+            }
+            return;
+        }
+
+        let title = agent.title.clone();
+        match self.merge_finishing(id, "").await {
+            Ok(summary) => self.host.notify(&title, &format!("Merged on its own. {summary}")),
+            Err(error) => self.give_up(id, &format!("Vixen couldn't merge it: {error}")),
+        }
+    }
+
+    /// A reviewer that merging when ready started finished: approve, or send its review back.
+    async fn reviewed(self: &Arc<Self>, reviewer: &str) {
+        let Ok(review) = self.agent(reviewer) else { return };
+        let Some(author) = review.parent_id.clone() else { return };
+        let Ok(task) = self.agent(&author) else { return };
+        if task.merge_when_ready.reviewer.as_deref() != Some(reviewer) || !task.merge_when_ready.on {
+            return;
+        }
+        let said = self.last_message(reviewer).unwrap_or_default();
+        if verdict(&said) == Some(true) {
+            // Only what it was given: changes made while it looked need a review of their own.
+            let _ = self.update(&author, |saved| {
+                let wish = &mut saved.agent.merge_when_ready;
+                wish.approved = wish.reviewing.take();
+                wish.reviewer = None;
+            });
+            self.say(&author, "The reviewer approved the changes.", false);
+            self.advance(&author).await;
+            return;
+        }
+        let rounds = self
+            .update(&author, |saved| {
+                let wish = &mut saved.agent.merge_when_ready;
+                wish.rounds += 1;
+                wish.reviewer = None;
+                wish.reviewing = None;
+                wish.rounds
+            })
+            .unwrap_or(MAX_ROUNDS);
+        if rounds >= MAX_ROUNDS {
+            self.give_up(&author, &format!("The reviewer asked for changes {MAX_ROUNDS} times. Merging is over to you."));
+            return;
+        }
+        if let Err(error) = self.send_review(reviewer) {
+            self.give_up(&author, &format!("Vixen couldn't pass the review on: {error}"));
+        }
+    }
+
+    /// A reviewer's turn ended with an error, or it stopped: a task waiting on it to merge
+    /// would wait for ever, so merging is left to the user.
+    pub(super) fn review_failed(&self, reviewer: &str) {
+        let Ok(review) = self.agent(reviewer) else { return };
+        let Some(author) = review.parent_id.as_deref().filter(|_| review.role == Role::Reviewer) else { return };
+        let waiting = self.with_agent(author, |saved| saved.agent.merge_when_ready.on && saved.agent.merge_when_ready.reviewer.as_deref() == Some(reviewer)).unwrap_or(false);
+        if waiting {
+            let _ = self.update(author, |saved| {
+                saved.agent.merge_when_ready.reviewer = None;
+                saved.agent.merge_when_ready.reviewing = None;
+            });
+            self.give_up(author, "The reviewer stopped with an error. Merging is over to you.");
+        }
+    }
+
+    /// A pull request of a task that merges when ready, as the watcher just saw it: merge it
+    /// once its checks are green and it holds what the task has now. True when it was merged.
+    pub(super) async fn merge_if_green(self: &Arc<Self>, id: &str, url: &str, view: &Value) -> bool {
+        // Nothing starts the task while it's checked, merged and archived.
+        let Some(_finishing) = self.start_finishing(id) else { return false };
+        let Ok(agent) = self.agent(id) else { return false };
+        let wish = agent.merge_when_ready.clone();
+        if !wish.on || agent.status != AgentStatus::Idle || wish.pushed.is_none() || view["state"] != "OPEN" {
+            return false;
+        }
+        // Until its branch changed as its stack asks, the pull request may still hold a
+        // discarded or squashed task's commits.
+        if !agent.restack.is_empty() || self.is_settling(id) || self.waits_for_workers(&agent) {
+            return false;
+        }
+        let verdict = checks(view, wish.quiet_head.as_deref());
+        if wish.blocked.is_some() && !matches!(verdict, Checks::Blocked(_)) {
+            let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.blocked = None);
+        }
+        match verdict {
+            Checks::Wait => return false,
+            Checks::NoneYet(head) => {
+                let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.quiet_head = Some(head));
+                return false;
+            }
+            Checks::Blocked(why) => {
+                // Said once: it may take a person a while.
+                if wish.blocked.as_ref() != Some(&why) {
+                    let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.blocked = Some(why.clone()));
+                    self.say(id, &why, false);
+                    self.host.notify(&agent.title, &why);
+                }
+                return false;
+            }
+            Checks::Green => {}
+        }
+        // Only what was pushed: the agent may have changed more since.
+        let worktree = agent.worktree.clone();
+        let files = tokio::task::spawn_blocking(move || git::fingerprint(&worktree).ok()).await.ok().flatten();
+        if files != wish.pushed || (wish.review && wish.approved != wish.pushed) {
+            return false;
+        }
+        // Only what Vixen pushed: commits from elsewhere, such as GitHub's Update branch, weren't
+        // reviewed or checked here.
+        let head = view["headRefOid"].as_str().unwrap_or_default().to_string();
+        let worktree = agent.worktree.clone();
+        let ours = tokio::task::spawn_blocking(move || git::run(&worktree, &["rev-parse", "HEAD"]).ok()).await.ok().flatten();
+        if head.is_empty() || ours.as_deref().map(str::trim) != Some(head.as_str()) {
+            self.give_up(id, "The pull request has commits Vixen didn't push, so it stopped merging it on its own. Look at it on GitHub, and merge it there.");
+            return false;
+        }
+        let launch = self.launch.clone();
+        let target = url.to_string();
+        let merged = tokio::task::spawn_blocking(move || pull_request::merge(launch.wait(), &target, &head)).await.map_err(|e| e.to_string()).and_then(|merged| merged);
+        match merged {
+            Ok(kept) => {
+                let _ = self.update(id, |saved| {
+                    saved.agent.pull_request_watch.state = "MERGED".into();
+                    saved.agent.merge_when_ready.on = false;
+                });
+                self.say(id, &format!("Merged the pull request on its own: {url}"), false);
+                self.landed(&agent);
+                if kept {
+                    self.ended(&agent, true);
+                } else {
+                    // Squashed or rebased: the tasks built on it drop its own commits.
+                    self.ended_as(&agent, &super::stack::Left::Squashed { onto: format!("origin/{}", agent.base_branch) });
+                }
+                self.host.notify(&agent.title, "Its pull request was merged on its own.");
+                // Its work is in: the worktree, app and database go, the conversation stays.
+                let _ = self.archive(id).await;
+                true
+            }
+            // Pushed to since it was looked at: the next look sees what changed.
+            Err(error) if error.to_lowercase().contains("head branch was modified") => false,
+            Err(error) => {
+                self.give_up(id, &format!("Vixen couldn't merge the pull request: {error}"));
+                false
+            }
+        }
+    }
+
+    /// A lead's workers' work isn't in its branch yet: merging it waits until they're merged or
+    /// discarded, which is said once.
+    fn waits_for_workers(&self, lead: &Agent) -> bool {
+        let waits = self.children(&lead.id).iter().any(|child| child.role == Role::Worker);
+        let said = lead.merge_when_ready.blocked.as_deref() == Some(WAITS_FOR_WORKERS);
+        if waits && !said {
+            let _ = self.change(&lead.id, true, |saved| saved.agent.merge_when_ready.blocked = Some(WAITS_FOR_WORKERS.into()));
+            self.say(&lead.id, WAITS_FOR_WORKERS, false);
+        } else if !waits && said {
+            let _ = self.change(&lead.id, true, |saved| saved.agent.merge_when_ready.blocked = None);
+        }
+        waits
+    }
+
+    /// A worker of `lead` was discarded: a lead that only waited on its workers merges now.
+    pub(super) fn worker_left(&self, lead: &str) {
+        let waiting = self.agent(lead).is_ok_and(|lead| lead.merge_when_ready.on && lead.merge_when_ready.blocked.as_deref() == Some(WAITS_FOR_WORKERS));
+        if waiting && !self.children(lead).iter().any(|child| child.role == Role::Worker) {
+            self.ready(lead);
+        }
+    }
+
+    /// Stop merging on its own, and say why in the conversation and a notification.
+    fn give_up(&self, id: &str, why: &str) {
+        // In one go: whoever sees it stopped sees why.
+        if let Ok(index) = self.update(id, |saved| {
+            saved.agent.merge_when_ready.on = false;
+            saved.transcript.push(Entry::Notice { text: why.to_string(), is_error: true })
+        }) {
+            self.emit_entry(id, index);
+        }
+        if let Ok(title) = self.with_agent(id, |saved| saved.agent.title.clone()) {
+            self.host.notify(&title, why);
+        }
+        self.emit_agent(id);
+    }
+
+    /// Say in the conversation how merging goes, and show the task as it is now.
+    fn say(&self, id: &str, text: &str, is_error: bool) {
+        if let Ok(index) = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: text.to_string(), is_error })) {
+            self.emit_entry(id, index);
+        }
+        self.emit_agent(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_reviews_last_line_says_whether_it_is_ready_to_merge() {
+        assert_eq!(verdict("Looks good.\n\nVerdict: ready to merge"), Some(true));
+        assert_eq!(verdict("1. A bug.\n\n**Verdict: needs changes**"), Some(false));
+        assert_eq!(verdict("Verdict: not ready to merge\n"), Some(false));
+        assert_eq!(verdict("It's ready to merge."), None, "only the verdict line counts");
+        assert_eq!(verdict("**Verdict:** Ready to merge."), Some(true));
+        assert_eq!(verdict("Verdict: isn't ready to merge"), Some(false));
+        assert_eq!(verdict("Verdict: almost ready to merge"), Some(false));
+        assert_eq!(verdict("Verdict: ready to merge after one fix"), Some(false));
+        assert_eq!(verdict(""), None);
+    }
+
+    #[test]
+    fn a_pull_request_is_green_once_every_check_passed_and_nobody_asked_for_changes() {
+        let view = |rollup: Value, decision: &str| json!({ "state": "OPEN", "headRefOid": "abc", "statusCheckRollup": rollup, "reviewDecision": decision });
+        let passed =
+            json!([{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"context": "ci/legacy", "state": "SUCCESS"}, {"name": "docs", "conclusion": "SKIPPED"}]);
+        assert_eq!(checks(&view(passed.clone(), ""), None), Checks::Green);
+        assert_eq!(checks(&view(passed.clone(), "CHANGES_REQUESTED"), None), Checks::Wait);
+        assert!(matches!(checks(&view(passed, "REVIEW_REQUIRED"), None), Checks::Blocked(why) if why.contains("approve the pull request")));
+        let cancelled = checks(&view(json!([{"name": "tests", "status": "COMPLETED", "conclusion": "CANCELLED"}]), "APPROVED"), None);
+        assert!(matches!(&cancelled, Checks::Blocked(why) if why.contains("“tests”")), "{cancelled:?}");
+        assert_eq!(checks(&view(json!([{"name": "tests", "status": "IN_PROGRESS", "conclusion": ""}]), "APPROVED"), None), Checks::Wait, "still running");
+        assert_eq!(checks(&view(json!([{"name": "tests", "conclusion": "FAILURE"}]), ""), None), Checks::Wait);
+
+        // No checks: maybe none start, maybe they haven't yet. Seen twice on one commit, there are none.
+        assert_eq!(checks(&view(json!([]), ""), None), Checks::NoneYet("abc".into()));
+        assert_eq!(checks(&view(json!([]), ""), Some("abc")), Checks::Green);
+        assert_eq!(checks(&view(json!([]), ""), Some("older")), Checks::NoneYet("abc".into()));
+    }
+
+    #[test]
+    fn tasks_saved_before_merging_when_ready_load_with_it_off() {
+        let wish: MergeWhenReady = serde_json::from_str("{}").unwrap();
+        assert!(!wish.on && !wish.review && wish.rounds == 0);
+    }
+}
