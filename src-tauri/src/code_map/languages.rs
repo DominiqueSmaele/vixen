@@ -329,7 +329,13 @@ fn imports(lang: Lang, root: Node, source: &str) -> Vec<String> {
         for capture in found_match.captures().iter().filter(|capture| query.capture_names().get(usize::try_from(capture.index).unwrap_or(usize::MAX)) == Some(&"import")) {
             let Ok(text) = capture.node.utf8_text(source.as_bytes()) else { continue };
             let text = text.trim().trim_matches(['"', '\'', '`']);
-            let written = if capture.node.kind() == "identifier" && lang == Lang::Rust { vec![format!("self::{text}")] } else { expand(lang, text) };
+            let written = if capture.node.kind() == "identifier" && lang == Lang::Rust {
+                vec![format!("self::{text}")]
+            } else if lang == Lang::Python && !text.is_empty() && text.chars().all(|character| character == '.') {
+                python_from_package(capture.node, text, source)
+            } else {
+                expand(lang, text)
+            };
             for import in written {
                 if !import.is_empty() && !imports.contains(&import) {
                     imports.push(import);
@@ -338,6 +344,20 @@ fn imports(lang: Lang, root: Node, source: &str) -> Vec<String> {
         }
     }
     imports
+}
+
+/// What Python's `from . import a, b as c` imports: `.a` and `.b`, each a module of the package
+/// `dots` names or else something its `__init__.py` defines. `from . import *` is the package.
+fn python_from_package(module: Node, dots: &str, source: &str) -> Vec<String> {
+    let Some(statement) = module.parent() else { return vec![dots.to_string()] };
+    let mut cursor = statement.walk();
+    let names: Vec<String> = statement
+        .children_by_field_name("name", &mut cursor)
+        .filter_map(|name| if name.kind() == "aliased_import" { name.child_by_field_name("name") } else { Some(name) })
+        .filter_map(|name| name.utf8_text(source.as_bytes()).ok())
+        .map(|name| format!("{dots}{name}"))
+        .collect();
+    if names.is_empty() { vec![dots.to_string()] } else { names }
 }
 
 /// One import as the separate paths it names: Rust's `a::{b, c::d}` is `a::b` and `a::c::d`,

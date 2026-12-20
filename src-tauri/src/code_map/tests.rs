@@ -184,6 +184,22 @@ fn each_constant_of_a_declaration_that_defines_several_is_listed() {
 }
 
 #[test]
+fn a_python_import_from_its_own_package_names_the_modules_it_imports() {
+    let source = "from . import utils, money as m\nfrom .. import *\nfrom .cart import Cart\n";
+    assert_eq!(languages::read(Lang::Python, source).imports, [".utils", ".money", "..", ".cart"]);
+
+    let file = |path: &str, source: &str| IndexedFile { path: path.into(), symbols: Arc::new(languages::read(Lang::Python, source)) };
+    let snapshot = Snapshot {
+        folder: PathBuf::from("/nowhere"),
+        files: vec![file("shop/__init__.py", "def helper(): pass\n"), file("shop/checkout.py", "from . import utils, helper\n"), file("shop/utils.py", "")],
+        left_out: 0,
+        fresh: 0,
+    };
+    let links: Vec<(u32, u32, Vec<String>)> = graph::graph(&snapshot).imports.into_iter().map(|import| (import.from, import.to, import.names)).collect();
+    assert_eq!(links, [(1, 0, vec!["helper".to_string()]), (1, 2, vec!["utils".to_string()])], "the module, or what the package's __init__.py defines");
+}
+
+#[test]
 fn a_python_docstring_after_a_licence_comment_is_what_the_file_is_for() {
     let python = languages::read(Lang::Python, "# Copyright 2026 Vulpo. Licensed under the MIT license.\n\n\"\"\"Import the shop's orders.\"\"\"\nimport os\n");
     assert_eq!(python.about.as_deref(), Some("Import the shop's orders."));

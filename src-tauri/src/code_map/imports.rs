@@ -324,7 +324,9 @@ mod tests {
         let files = Files::new(&snapshot);
         assert_eq!(files.resolve("shop/cart.py", Lang::Python, ".utils.slug"), ["shop/utils/slug.py"]);
         assert_eq!(files.resolve("shop/utils/slug.py", Lang::Python, "..cart"), ["shop/cart.py"]);
-        assert_eq!(files.resolve("shop/cart.py", Lang::Python, "."), ["shop/__init__.py"]);
+        assert_eq!(files.resolve("shop/cart.py", Lang::Python, "."), ["shop/__init__.py"], "`from . import *`; `from . import x` is `.x`");
+        assert_eq!(files.resolve("shop/utils/slug.py", Lang::Python, "..cart"), ["shop/cart.py"], "`from .. import cart`");
+        assert_eq!(files.resolve("shop/cart.py", Lang::Python, ".helper"), ["shop/__init__.py"], "something the package's __init__.py defines");
         assert_eq!(files.resolve("main.py", Lang::Python, "billing.invoice"), ["src/billing/invoice.py"]);
         assert_eq!(files.resolve("main.py", Lang::Python, "shop"), ["shop/__init__.py"]);
         assert!(files.resolve("main.py", Lang::Python, "os").is_empty());
