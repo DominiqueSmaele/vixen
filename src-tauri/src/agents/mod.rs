@@ -1671,7 +1671,7 @@ impl AgentManager {
         if base.is_empty() {
             return Ok(Vec::new());
         }
-        let raw = tokio::task::spawn_blocking(move || git::diff(&worktree, &base)).await.map_err(|e| e.to_string())??;
+        let (raw, _) = tokio::task::spawn_blocking(move || git::diff(&worktree, &base)).await.map_err(|e| e.to_string())??;
         Ok(diff::parse(&raw))
     }
 

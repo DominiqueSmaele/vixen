@@ -289,20 +289,31 @@ pub fn create_worktree(repo: &Path, worktree: &Path, branch: &str, base: &str) -
     Ok(run(worktree, &["rev-parse", "HEAD"])?.trim().to_string())
 }
 
-/// Everything the agent changed since `base_commit`: its commits, uncommitted edits and new files.
-pub fn diff(worktree: &Path, base_commit: &str) -> Result<String, String> {
-    // Intent-to-add makes new files show up in `git diff` without staging their content.
-    run(worktree, &["add", "--all", "--intent-to-add"])?;
-    run(worktree, &["diff", "--find-renames", "--no-color", base_commit])
+/// Everything the agent changed since `base_commit`: its commits, uncommitted edits and new
+/// files. With the patch comes the `fingerprint` of the files it shows: the patch is taken
+/// from exactly those, so merging can check nothing changed since the user looked.
+pub fn diff(worktree: &Path, base_commit: &str) -> Result<(String, String), String> {
+    let tree = fingerprint(worktree)?;
+    let patch = diff_trees(worktree, &["--find-renames"], base_commit, &tree)?;
+    Ok((patch, tree))
 }
 
 /// The changes since `from`, new files included, for a model to describe: the list of files
 /// changed with their counts of lines, and the patch.
 pub fn described_changes(worktree: &Path, from: &str) -> Result<(String, String), String> {
-    run(worktree, &["add", "--all", "--intent-to-add"])?;
-    let files = run(worktree, &["diff", "--stat=120", "--find-renames", "--no-color", from])?;
-    let patch = run(worktree, &["diff", "--find-renames", "--no-color", from])?;
+    let tree = fingerprint(worktree)?;
+    let files = diff_trees(worktree, &["--stat=120", "--find-renames"], from, &tree)?;
+    let patch = diff_trees(worktree, &["--find-renames"], from, &tree)?;
     Ok((files, patch))
+}
+
+/// `git diff` from the commit `from` to `tree`. Only reads: the worktree's own index is never
+/// touched, so this can run while the agent or a merge uses git there.
+pub fn diff_trees(worktree: &Path, options: &[&str], from: &str, tree: &str) -> Result<String, String> {
+    let mut args = vec!["--no-optional-locks", "diff", "--no-color"];
+    args.extend_from_slice(options);
+    args.extend_from_slice(&[from, tree]);
+    run(worktree, &args)
 }
 
 /// The files the agent changed since `base_commit`, new ones included.
@@ -605,10 +616,15 @@ pub mod tests {
         std::fs::write(worktree.join("readme.md"), "hello world\n").unwrap();
         std::fs::write(worktree.join("new.txt"), "brand new\n").unwrap();
 
-        let diff = diff(&worktree, &base).unwrap();
+        let index = run(&worktree, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).unwrap();
+        let index_before = std::fs::read(index.trim()).unwrap();
+        let (diff, files) = diff(&worktree, &base).unwrap();
         assert!(diff.contains("+hello world"), "{diff}");
         assert!(diff.contains("new.txt"), "{diff}");
         assert!(diff.contains("+brand new"), "{diff}");
+        assert_eq!(files, fingerprint(&worktree).unwrap(), "the diff names the files it shows");
+        assert_eq!(std::fs::read(index.trim()).unwrap(), index_before, "the worktree's index isn't touched, so a merge never meets its lock");
+        assert!(run(&worktree, &["status", "--porcelain"]).unwrap().contains("?? new.txt"), "the new file stays untracked");
     }
 
     #[test]
@@ -619,7 +635,7 @@ pub mod tests {
         std::fs::write(worktree.join("committed.txt"), "done\n").unwrap();
         assert!(commit_all(&worktree, "Agent commit").unwrap());
 
-        assert!(diff(&worktree, &base).unwrap().contains("+done"));
+        assert!(diff(&worktree, &base).unwrap().0.contains("+done"));
     }
 
     #[test]

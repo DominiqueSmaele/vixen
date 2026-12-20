@@ -81,8 +81,8 @@ impl AgentManager {
             return Ok("Not set up yet.".into());
         }
         tokio::task::spawn_blocking(move || {
-            git::run(&worktree, &["add", "--all", "--intent-to-add"])?;
-            let stat = git::run(&worktree, &["diff", "--stat", &base])?;
+            let tree = git::fingerprint(&worktree)?;
+            let stat = git::diff_trees(&worktree, &["--stat"], &base, &tree)?;
             Ok(if stat.trim().is_empty() { "No changes.".to_string() } else { stat.trim_end().to_string() })
         })
         .await
