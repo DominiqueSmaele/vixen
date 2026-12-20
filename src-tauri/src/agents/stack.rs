@@ -287,12 +287,32 @@ impl AgentManager {
             .collect();
         if !wanted.is_empty() {
             let worktree = agent.worktree.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for remote in &wanted {
-                    git::fetch_branch(&worktree, remote);
-                }
-            })
-            .await;
+            let fetched = tokio::task::spawn_blocking(move || wanted.iter().map(|remote| (remote.clone(), git::fetch_branch(&worktree, remote))).collect::<Vec<_>>())
+                .await
+                .unwrap_or_default();
+            // Without the fresh copy, taking in what GitHub merged would take in nothing.
+            let branch = format!("origin/{}", agent.branch);
+            if let Some(title) = &agent.restack.pull
+                && !fetched.iter().any(|(remote, done)| *remote == branch && *done)
+            {
+                return Err(format!(
+                    "Vixen couldn't fetch {} from GitHub, so it can't take in “{title}” yet. Check this Mac's connection; Vixen tries again after the next turn.",
+                    agent.branch
+                ));
+            }
+        }
+        let settling = self.start_settling(id);
+        if settling.is_none() {
+            // One under way already looks again when it's done.
+            return Ok(());
+        }
+        Box::pin(self.settle_marked(id)).await?;
+        drop(settling);
+        // A change to its stack that came meanwhile waited for this one, and so did merging it.
+        match self.agent(id) {
+            Ok(agent) if !agent.restack.is_empty() => self.settle_soon(id),
+            Ok(agent) if agent.merge_when_ready.on => self.advance_soon(id),
+            _ => {}
         }
         Ok(())
     }

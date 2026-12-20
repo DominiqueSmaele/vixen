@@ -2458,6 +2458,40 @@ async fn a_stacked_pull_request_merged_on_github_is_taken_in_below_so_merging_th
 }
 
 #[tokio::test]
+async fn work_merged_on_github_that_cant_be_fetched_waits_to_be_taken_in_and_says_why() {
+    let fixture = Fixture::new("stack-landed-unfetched");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let below_view = fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let above_view = fixture.wait_for(&above, AgentStatus::Idle).await;
+    std::fs::write(above_view.agent.worktree.join("more.txt"), "more\n").unwrap();
+    fixture.manager.open_pull_request(&above, "Add more").await.unwrap();
+
+    // GitHub merges the pull request into the branch below, but the network is down.
+    let (top, base) = (above_view.agent.branch.clone(), below_view.agent.branch.clone());
+    git::run(&remote, &["update-ref", &format!("refs/heads/{base}"), &top]).unwrap();
+    let away = fixture.test.root.join("away.git");
+    std::fs::rename(&remote, &away).unwrap();
+    std::fs::write(root.join("pr.json"), json!({"state": "MERGED", "headRefOid": "abc", "reviews": [], "comments": [], "statusCheckRollup": []}).to_string()).unwrap();
+    fixture.manager.check_pull_requests().await;
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&below).unwrap()).contains("couldn't fetch")).await;
+    assert!(fixture.manager.agent(&below).unwrap().restack.pull.is_some(), "still owed");
+    assert!(!entry_texts(&fixture.manager.transcript(&below).unwrap()).contains("Took in"), "nothing said to be taken in");
+    assert!(fixture.manager.merge(&below, "Add made.txt").await.is_err(), "nor merged without it");
+
+    std::fs::rename(&away, &remote).unwrap();
+    fixture.manager.settle_when_idle(&below).await;
+    assert!(below_view.agent.worktree.join("more.txt").is_file(), "taken in once it can be fetched");
+    assert!(fixture.manager.agent(&below).unwrap().restack.is_empty());
+}
+
+#[tokio::test]
 async fn discarding_the_task_below_takes_its_commits_off_the_task_above_so_they_never_reach_main() {
     let fixture = Fixture::new("stack-discarded");
     let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
