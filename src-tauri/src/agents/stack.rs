@@ -255,11 +255,22 @@ impl AgentManager {
         if agent.restack.is_empty() {
             return Ok(());
         }
-        if busy(agent) {
-            return Err("A task in its stack changed, so its branch has to change first. Try again once its turn is over.".into());
+        // A settle under way, as one in the background, is waited for, and what it left is done
+        // after it: five seconds at most.
+        for _ in 0..100 {
+            let now = self.agent(&agent.id)?;
+            if now.restack.is_empty() {
+                return Ok(());
+            }
+            if busy(&now) {
+                return Err("A task in its stack changed, so its branch has to change first. Try again once its turn is over.".into());
+            }
+            self.settle_stack(&agent.id).await?;
+            if self.is_settling(&agent.id) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
         }
-        self.settle_stack(&agent.id).await?;
-        if self.agent(&agent.id)?.restack.is_empty() { Ok(()) } else { Err("A task in its stack changed, so Vixen is updating its branch. Try again in a moment.".into()) }
+        Err("A task in its stack changed, so Vixen is updating its branch. Try again in a moment.".into())
     }
 
     /// Mark task `id` as having its branch changed, unless that's under way already.

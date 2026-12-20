@@ -1424,6 +1424,12 @@ impl AgentManager {
         if !git::has_remote(&project.path) {
             return Err("This project has no remote called origin to push to.".into());
         }
+        // The task below is pushed too, so it changes as its stack asks first; that can change
+        // what this one owes, so this one comes after.
+        if let Some(below) = self.idle_below(&agent)?.filter(|below| !below.restack.is_empty()) {
+            self.settle_before_finishing(&below).await.map_err(|error| format!("“{}”, which this task builds on, has to change first. {error}", below.title))?;
+        }
+        let agent = self.agent(id)?;
         self.settle_before_finishing(&agent).await?;
         let agent = self.agent(id)?;
         // An empty message is written from the changes: from the whole branch for a new pull

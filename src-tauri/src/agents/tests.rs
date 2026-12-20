@@ -2488,12 +2488,17 @@ async fn nothing_starts_a_task_while_its_branch_changes_for_its_stack() {
     fixture.manager.settling.lock().unwrap().insert(id.clone());
     assert_eq!(fixture.manager.send(&id, "Go on").unwrap_err(), stack::SETTLING);
 
-    // Merging waits for it too: a second change of the branch would undo the first.
+    // Merging waits for it to end, then makes what's still owed itself: a second change of the
+    // branch at the same time would undo the first.
     fixture.manager.update(&id, |saved| saved.agent.restack.drop = Some(stack::Dropped { title: "Below".into(), upto: base_commit, onto: None })).unwrap();
-    let refused = fixture.manager.merge(&id, "Merge it").await.unwrap_err();
-    assert!(refused.contains("Try again in a moment"), "{refused}");
-    fixture.manager.settling.lock().unwrap().remove(&id);
-    fixture.manager.send(&id, "Go on").unwrap();
+    let settled = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fixture.manager.agent(&id).is_ok(), "not merged while its branch changes");
+        fixture.manager.settling.lock().unwrap().remove(&id);
+    };
+    let (merged, ()) = tokio::join!(fixture.manager.merge(&id, "Merge it"), settled);
+    merged.unwrap();
+    assert_eq!(std::fs::read_to_string(fixture.test.repo.join("made.txt")).unwrap(), "made\n");
 }
 
 #[tokio::test]
@@ -2842,6 +2847,32 @@ async fn an_archived_task_on_top_follows_its_stack_and_catches_up_once_restored(
     assert_eq!(std::fs::read_to_string(worktree.join("more.txt")).unwrap(), "more\n", "its own work is back");
     fixture.manager.merge(&above, "Add more").await.unwrap();
     assert!(!fixture.test.repo.join("made.txt").exists(), "the discarded task's work never reaches main");
+}
+
+#[tokio::test]
+async fn a_stacked_pull_request_pushes_the_task_below_only_once_that_task_dropped_discarded_work() {
+    let fixture = Fixture::new("stack-push-below-owed");
+    let remote = with_remote(&fixture);
+    fake_gh(&fixture);
+    let bottom = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&bottom, AgentStatus::Idle).await;
+    let middle = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&bottom)).unwrap().agent.id;
+    let middle_view = fixture.wait_for(&middle, AgentStatus::Idle).await.agent;
+    std::fs::write(middle_view.worktree.join("middle.txt"), "middle\n").unwrap();
+    let top = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&middle)).unwrap().agent.id;
+    let top_view = fixture.wait_for(&top, AgentStatus::Idle).await.agent;
+    std::fs::write(top_view.worktree.join("top.txt"), "top\n").unwrap();
+    // The middle task works while the bottom one is discarded, so it still owes the change.
+    fixture.manager.update(&middle, |saved| saved.agent.status = AgentStatus::Working).unwrap();
+    fixture.manager.discard(&bottom).await.unwrap();
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&middle).unwrap()).contains("was discarded")).await;
+    fixture.manager.update(&middle, |saved| saved.agent.status = AgentStatus::Idle).unwrap();
+
+    fixture.manager.open_pull_request(&top, "Add top").await.unwrap();
+    let pushed = |branch: &str| git::run(&remote, &["ls-tree", "--name-only", branch]).unwrap();
+    assert!(!pushed(&middle_view.branch).contains("made.txt"), "the discarded work never went to GitHub: {}", pushed(&middle_view.branch));
+    let top_files = pushed(&top_view.branch);
+    assert!(top_files.contains("top.txt") && top_files.contains("middle.txt") && !top_files.contains("made.txt"), "{top_files}");
 }
 
 #[tokio::test]
