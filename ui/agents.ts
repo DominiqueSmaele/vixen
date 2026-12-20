@@ -2231,6 +2231,7 @@ async function loadTranscript(id: string): Promise<Entry[]> {
 async function selectAgent(id: string | null | undefined): Promise<void> {
     if (!id) return;
     setView('agents');
+    const switching = agentState.selectedAgentId !== id;
     agentState.selectedAgentId = id;
     agentState.view = 'chat';
     if (agentState.commentDraft?.agentId !== id) agentState.commentDraft = null;
@@ -2240,6 +2241,9 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
         agentState.diffError = null;
     }
     renderTaskList();
+    // Show the task at once, with what is known of its conversation, so nothing typed or sent
+    // while it loads goes to the task shown before.
+    if (switching) renderAgentMain();
     agentState.transcripts[id] = await loadTranscript(id);
     noteActivity(id, null);
     if (agentState.selectedAgentId !== id) return;

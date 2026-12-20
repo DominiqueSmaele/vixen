@@ -1320,6 +1320,20 @@ test('a reply that arrives while the conversation loads shows once it has loaded
     expect(await page.text('#agent-body .transcript')).toContain('confirmation page');
 });
 
+test('a task shows at once while its conversation loads, so what is typed goes to it', async () => {
+    const page = await open();
+    await openTask(page, 'looking');
+    await page.eval(`window.vixenFake.hold('agent_transcript')`);
+    await page.click('.task-card[data-agent="ready"]');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task to show while it loads');
+    await page.click('#agent-input');
+    await page.type('Link it from the footer too.');
+    await page.press('Enter');
+    await page.eval(`window.vixenFake.release('agent_transcript')`);
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to go');
+    expect((await page.calls('send_to_agent'))[0]?.id).toBe('ready');
+});
+
 test('a task waiting on a permission question says so and takes the answer', async () => {
     const asking = agent({
         id: 'asking',
