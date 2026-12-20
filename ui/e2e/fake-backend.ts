@@ -897,6 +897,11 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             const project = state.projects.find((candidate) => candidate.id === args.projectId);
             return { settings: project?.settings, repo_script: false, repo_teardown: false };
         }
+        case 'rename_project': {
+            const project = state.projects.find((candidate) => candidate.id === args.id);
+            if (project) project.name = String(args.name).trim();
+            return project;
+        }
         case 'save_project_settings': {
             const project = state.projects.find((candidate) => candidate.id === args.projectId);
             if (project) project.settings = args.settings as Project['settings'];

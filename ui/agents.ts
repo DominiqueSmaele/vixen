@@ -78,7 +78,7 @@ type AgentState = {
     panelOpen: boolean;
     /** The built-in terminal shows beside the conversation. */
     terminalOpen: boolean;
-    groupsOpen: { working: boolean; settled: boolean; archived: boolean };
+    groupsOpen: { working: boolean; settled: boolean; archived: boolean; projects: boolean };
     modelGroups: ChoiceGroup[];
     defaultModel: string;
     modelChoice: string | null;
@@ -137,11 +137,12 @@ const agentState: AgentState = {
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
     terminalOpen: localStorage.getItem('vixen.terminal') === 'open',
-    /** Which of the sidebar's pinned groups are open: Working is unless closed, Settled and Archived aren't unless opened. */
+    /** Which of the sidebar's pinned groups are open: Working and Projects are unless closed, Settled and Archived aren't unless opened. */
     groupsOpen: {
         working: localStorage.getItem('vixen.working') !== 'closed',
         settled: localStorage.getItem('vixen.settled') === 'open',
         archived: localStorage.getItem('vixen.archived') === 'open',
+        projects: localStorage.getItem('vixen.projects') !== 'closed',
     },
     /** What agents can run on, from the Settings page; Claude Code's sign-in until it has loaded. */
     modelGroups: Settings.modelChoices([], []),
@@ -249,7 +250,7 @@ const agentIcons = {
     globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3Z"/></svg>',
     database: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></svg>',
     mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>',
-    gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>',
+    gear: '<svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>',
     play: '<svg viewBox="0 0 24 24"><path d="M7 5v14l11-7Z"/></svg>',
     stopSquare: '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
     logs: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13"/></svg>',
@@ -366,15 +367,16 @@ function renderTaskList(): void {
         return;
     }
     const visible = Agents.filterAgents(agentState.agents, agentState.projects, agentState.search);
-    const archive = archiveGroupHtml();
+    // The archive and the projects always show, whatever the list holds.
+    const lastGroups = archiveGroupHtml() + projectsGroupHtml();
     if (agentState.agents.length === 0) {
         list.innerHTML = '<div class="task-quiet">No agents yet.</div>';
-        groups.innerHTML = archive;
+        groups.innerHTML = lastGroups;
         return;
     }
     if (visible.length === 0) {
         list.innerHTML = '<div class="task-quiet">No agents match your search.</div>';
-        groups.innerHTML = archive;
+        groups.innerHTML = lastGroups;
         return;
     }
 
@@ -392,7 +394,7 @@ function renderTaskList(): void {
                 ${open ? `<div class="task-group-list">${families.map(familyHtml).join('')}</div>` : ''}
             </div>`;
     };
-    groups.innerHTML = group('working', 'Working', layout.working) + group('settled', 'Settled', layout.settled) + archive;
+    groups.innerHTML = group('working', 'Working', layout.working) + group('settled', 'Settled', layout.settled) + lastGroups;
 }
 
 /** The Archived group: closed unless opened, and open on its own for a search it has hits for. */
@@ -408,6 +410,32 @@ function archiveGroupHtml(): string {
                 <span class="task-group-chevron">${agentIcons.chevron}</span>
             </button>
             ${open ? `<div class="task-group-list">${found.map(archivedCard).join('')}</div>` : ''}
+        </div>`;
+}
+
+/** The Projects group: every project of the user's, to start an agent in or change its settings. */
+function projectsGroupHtml(): string {
+    const rows = Agents.sidebarProjects(agentState.projects, agentState.agents, agentState.search);
+    if (rows.length === 0) return '';
+    const open = agentState.groupsOpen.projects || !!agentState.search.trim();
+    // The project the composer is open for, while no task is.
+    const composing = agentState.selectedAgentId === null ? newTaskProject()?.id : undefined;
+    const row = ({ project, tasks }: Agents.ProjectRow) => `
+        <div class="project-row ${project.id === composing ? 'selected' : ''}" data-sidebar-project="${escapeHtml(project.id)}">
+            <button class="project-row-main" data-new-agent-in="${escapeHtml(project.id)}" title="New agent in ${escapeHtml(project.name)}">
+                ${projectBadgeHtml(project)}
+                <span class="project-row-name">${escapeHtml(project.name)}</span>
+                ${tasks ? `<span class="project-row-count" title="${tasks === 1 ? '1 task' : `${tasks} tasks`}">${tasks}</span>` : ''}
+            </button>
+            <button class="icon-button project-row-action" data-project-settings="${escapeHtml(project.id)}" title="${escapeHtml(project.name)} settings">${agentIcons.gear}</button>
+        </div>`;
+    return `
+        <div class="task-group task-group-projects ${open ? 'open' : ''}">
+            <button class="task-group-head" data-toggle-group="projects" aria-expanded="${open}">
+                ${agentIcons.folder}<span>Projects</span><span class="task-group-count">${rows.length}</span>
+                <span class="task-group-chevron">${agentIcons.chevron}</span>
+            </button>
+            ${open ? `<div class="task-group-list">${rows.map(row).join('')}</div>` : ''}
         </div>`;
 }
 
@@ -2277,6 +2305,25 @@ function takeAddedProject(project: Project, verb: 'Added' | 'Created'): void {
     toast(`${verb} ${project.name}`);
 }
 
+async function renameProject(id: string | undefined): Promise<void> {
+    const project = agentState.projects.find((candidate) => candidate.id === id);
+    if (!project) return;
+    const result = await showDialog({
+        title: `Rename ${project.name}`,
+        body: 'Its folder keeps its own name.',
+        input: { value: project.name, placeholder: 'Project name', spellcheck: false },
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Rename', value: 'rename', className: 'button-primary' },
+        ],
+    });
+    const name = result?.value?.trim();
+    if (!name || name === project.name) return;
+    const renamed = await call<Project>('rename_project', { id: project.id, name });
+    agentState.projects = Agents.upsertById(agentState.projects, renamed);
+    renderAgentsAll();
+}
+
 async function removeProject(id: string | undefined): Promise<void> {
     const project = agentState.projects.find((candidate) => candidate.id === id);
     if (!project) return;
@@ -2840,10 +2887,20 @@ function bindAgentEvents(): void {
         }
         const toggle = closest(event, '[data-toggle-group]');
         const key = toggle?.dataset.toggleGroup;
-        if (key === 'working' || key === 'settled' || key === 'archived') {
+        if (key === 'working' || key === 'settled' || key === 'archived' || key === 'projects') {
             agentState.groupsOpen[key] = !agentState.groupsOpen[key];
             localStorage.setItem(`vixen.${key}`, agentState.groupsOpen[key] ? 'open' : 'closed');
             renderTaskList();
+            return;
+        }
+        const settings = closest(event, '[data-project-settings]');
+        if (settings) {
+            editProjectSettings(settings.dataset.projectSettings).catch(() => {});
+            return;
+        }
+        const project = closest(event, '[data-new-agent-in]');
+        if (project) {
+            showNewTask(project.dataset.newAgentIn);
             return;
         }
         const button = closest(event, 'button');
@@ -3398,22 +3455,28 @@ ContextMenu.register('.archived-card[data-archived]', (card) => {
     ];
 });
 
-ContextMenu.register('[data-choose-project]', (chip) => {
-    const project = agentState.projects.find((candidate) => candidate.id === chip.dataset.chooseProject);
+/** What right-clicking a project offers, in the project menu and the sidebar alike. */
+function projectMenuEntries(id: string | undefined): MenuEntry[] {
+    const project = agentState.projects.find((candidate) => candidate.id === id);
     if (!project) return [];
     const hasAgents = agentState.agents.some((agent) => agent.project_id === project.id);
-    if (Agents.isScratch(project)) return [{ label: 'New Chat Without a Project', hidden: newTaskProject()?.id === project.id, run: () => showNewTask(project.id) }];
+    const composing = agentState.selectedAgentId === null && newTaskProject()?.id === project.id;
+    if (Agents.isScratch(project)) return [{ label: 'New Chat Without a Project', hidden: composing, run: () => showNewTask(project.id) }];
     return [
-        { label: `New Agent in ${project.name}`, hidden: newTaskProject()?.id === project.id, run: () => showNewTask(project.id) },
+        { label: `New Agent in ${project.name}`, hidden: composing, run: () => showNewTask(project.id) },
         ContextMenu.SEPARATOR,
         ...openInItems((target) => call('open_project_in', { projectId: project.id, target })),
         { label: 'Copy Path', run: () => copyText(project.path) },
+        { label: 'Rename…', run: () => renameProject(project.id).catch(() => {}) },
         { label: 'Project Settings…', run: () => editProjectSettings(project.id) },
         { label: 'Code Map', run: () => void openCodeGraph(project.id, Agents.projectTitle(project.name)) },
         ContextMenu.SEPARATOR,
         { label: hasAgents ? 'Remove from Vixen (has agents)' : 'Remove from Vixen…', danger: true, disabled: hasAgents, run: () => removeProject(project.id) },
     ];
-});
+}
+
+ContextMenu.register('[data-choose-project]', (chip) => projectMenuEntries(chip.dataset.chooseProject));
+ContextMenu.register('[data-sidebar-project]', (row) => projectMenuEntries(row.dataset.sidebarProject));
 
 /** The transcript entry a chat message shows. */
 function entryOf(block: HTMLElement): Entry | null {

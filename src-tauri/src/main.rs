@@ -642,6 +642,11 @@ fn remove_project(manager: State<Arc<AgentManager>>, id: String) -> Result<(), S
 }
 
 #[tauri::command]
+fn rename_project(manager: State<Arc<AgentManager>>, id: String, name: String) -> Result<Project, String> {
+    manager.rename_project(&id, &name)
+}
+
+#[tauri::command]
 fn list_agents(manager: State<Arc<AgentManager>>, hub: State<Arc<hub::Hub>>) -> Vec<AgentView> {
     hub.ui_loaded();
     manager.views()
@@ -1809,6 +1814,7 @@ fn main() {
             create_project,
             is_git_repository,
             remove_project,
+            rename_project,
             list_agents,
             agent_transcript,
             create_agent,
