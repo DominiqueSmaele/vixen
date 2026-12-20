@@ -2,11 +2,18 @@
 
 use crate::mail::{MailStore, MailSummary};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+/// The biggest message accepted, as advertised in EHLO's SIZE.
 const MAX_MESSAGE_SIZE: usize = 50 * 1024 * 1024;
+/// The longest command line; a longer one ends the connection.
 const MAX_LINE_LENGTH: usize = 64 * 1024;
+/// How much of a message line is read at a time: lines in a message may be any length.
+const DATA_PIECE: u64 = 64 * 1024;
+/// How long a client may stay silent before the connection is closed, as RFC 5321 suggests.
+const IDLE: Duration = Duration::from_mins(5);
 
 pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(("127.0.0.1", port)).await
@@ -14,6 +21,14 @@ pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
 
 /// Accept connections forever; `on_mail` runs for every stored message.
 pub async fn serve<F>(listener: TcpListener, store: Arc<MailStore>, on_mail: F)
+where
+    F: Fn(MailSummary) + Send + Sync + Clone + 'static,
+{
+    serve_idle(listener, store, on_mail, IDLE).await;
+}
+
+/// `serve`, closing connections that stay silent for `idle`.
+async fn serve_idle<F>(listener: TcpListener, store: Arc<MailStore>, on_mail: F, idle: Duration)
 where
     F: Fn(MailSummary) + Send + Sync + Clone + 'static,
 {
@@ -25,17 +40,17 @@ where
         let on_mail = on_mail.clone();
 
         tokio::spawn(async move {
-            let _ = handle(stream, store, on_mail).await;
+            let _ = handle(stream, store, on_mail, idle).await;
         });
     }
 }
 
-async fn handle<F>(stream: TcpStream, store: Arc<MailStore>, on_mail: F) -> std::io::Result<()>
+async fn handle<F>(stream: TcpStream, store: Arc<MailStore>, on_mail: F, idle: Duration) -> std::io::Result<()>
 where
     F: Fn(MailSummary),
 {
     let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
+    let mut reader = Idle { inner: BufReader::new(reader), idle };
     let mut recipients: Vec<String> = Vec::new();
     // The username the client signed in with: Vixen gives each agent's app its own.
     let mut user: Option<String> = None;
@@ -43,7 +58,7 @@ where
     writer.write_all(b"220 vixen ESMTP ready\r\n").await?;
 
     loop {
-        let Some(line) = read_line(&mut reader).await? else {
+        let Some(line) = reader.line().await? else {
             return Ok(());
         };
         let line = String::from_utf8_lossy(&line).trim_end().to_string();
@@ -103,9 +118,9 @@ where
 }
 
 /// Walk through the AUTH exchange without checking the password; returns the username.
-async fn authenticate<R, W>(argument: &str, reader: &mut R, writer: &mut W) -> std::io::Result<Option<String>>
+async fn authenticate<R, W>(argument: &str, reader: &mut Idle<R>, writer: &mut W) -> std::io::Result<Option<String>>
 where
-    R: AsyncBufReadExt + Unpin,
+    R: AsyncBufRead + Unpin,
     W: AsyncWriteExt + Unpin,
 {
     let mut parts = argument.split_whitespace();
@@ -114,7 +129,7 @@ where
 
     let mut ask = async |prompt: &[u8]| -> std::io::Result<String> {
         writer.write_all(prompt).await?;
-        Ok(read_line(reader).await?.map(|line| String::from_utf8_lossy(&line).trim().to_string()).unwrap_or_default())
+        Ok(reader.line().await?.map(|line| String::from_utf8_lossy(&line).trim().to_string()).unwrap_or_default())
     };
     let user = match mechanism.as_str() {
         "PLAIN" => {
@@ -143,47 +158,58 @@ fn decode(text: &str) -> Option<String> {
     base64::engine::general_purpose::STANDARD.decode(text.trim()).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-async fn read_line<R>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>>
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    let mut line = Vec::new();
-    let read = reader.read_until(b'\n', &mut line).await?;
+/// A client's side of the connection, closed when the client stays silent too long.
+struct Idle<R> {
+    inner: R,
+    idle: Duration,
+}
 
-    if read == 0 || line.len() > MAX_LINE_LENGTH {
-        return Ok(None);
+impl<R: AsyncBufRead + Unpin> Idle<R> {
+    /// One command line: None at the end of the stream, an error when it's too long or late.
+    async fn line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        let read = crate::hub::http::read_line_within(&mut self.inner, MAX_LINE_LENGTH);
+        tokio::time::timeout(self.idle, read).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
     }
 
-    Ok(Some(line))
+    /// Up to `DATA_PIECE` bytes of a message line, ending at its `\n` if that comes first.
+    async fn piece(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut piece = Vec::new();
+        let mut limited = (&mut self.inner).take(DATA_PIECE);
+        if tokio::time::timeout(self.idle, limited.read_until(b'\n', &mut piece)).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(piece)
+    }
 }
 
 /// Read the message up to the lone `.` line, undoing dot-stuffing.
 /// Returns `None` when it is larger than the advertised size.
-async fn read_data<R>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>>
-where
-    R: AsyncBufReadExt + Unpin,
-{
+async fn read_data<R: AsyncBufRead + Unpin>(reader: &mut Idle<R>) -> std::io::Result<Option<Vec<u8>>> {
     let mut message = Vec::new();
     let mut too_big = false;
+    // A line longer than a piece comes in several; only its first piece starts the line.
+    let mut at_line_start = true;
 
     loop {
-        let mut line = Vec::new();
-        if reader.read_until(b'\n', &mut line).await? == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
+        let piece = reader.piece().await?;
+        let starts_line = at_line_start;
+        at_line_start = piece.ends_with(b"\n");
 
-        if line == b".\r\n" || line == b".\n" {
+        if starts_line && (piece == b".\r\n" || piece == b".\n") {
             break;
         }
 
-        let line = if line.starts_with(b"..") { &line[1..] } else { &line[..] };
+        let piece = if starts_line && piece.starts_with(b"..") { &piece[1..] } else { &piece[..] };
 
-        if message.len() + line.len() > MAX_MESSAGE_SIZE {
-            too_big = true;
+        if too_big || message.len() + piece.len() > MAX_MESSAGE_SIZE {
+            if !too_big {
+                too_big = true;
+                message = Vec::new();
+            }
             continue;
         }
 
-        message.extend_from_slice(line);
+        message.extend_from_slice(piece);
     }
 
     Ok((!too_big).then_some(message))
@@ -241,11 +267,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A catcher on a free port, with its store in a fresh folder, closing silent clients after `idle`.
+    async fn catcher(name: &str, idle: Duration) -> (Arc<MailStore>, u16) {
+        let dir = std::env::temp_dir().join(format!("vixen-smtp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(MailStore::open(dir));
+        let listener = bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_idle(listener, store.clone(), |_| {}, idle));
+        (store, port)
+    }
+
+    /// Everything the server says until it closes the connection, failing after 10 seconds.
+    async fn until_closed(client: &mut TcpStream) -> String {
+        let mut response = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response)).await;
+        assert!(read.is_ok(), "the server kept the connection open: {}", String::from_utf8_lossy(&response));
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_command_line_that_never_ends_closes_the_connection() {
+        let (store, port) = catcher("endless", IDLE).await;
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let endless = format!("EHLO {}", "x".repeat(MAX_LINE_LENGTH * 2));
+        // The server may hang up before it has all of it.
+        let _ = client.write_all(endless.as_bytes()).await;
+
+        let response = until_closed(&mut client).await;
+
+        assert!(!response.contains("250"), "{response}");
+        assert!(store.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_with_a_very_long_line_is_caught_whole_with_its_dots_undone() {
+        let (store, port) = catcher("long-line", IDLE).await;
+        let long = "y".repeat(usize::try_from(DATA_PIECE).unwrap() * 3 + 7);
+        let script = format!("EHLO test\r\nMAIL FROM:<a@example.com>\r\nRCPT TO:<b@example.com>\r\nDATA\r\nSubject: Long\r\n\r\n{long}..\r\n..dotted\r\n.\r\nQUIT\r\n");
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(script.as_bytes()).await.unwrap();
+
+        let response = until_closed(&mut client).await;
+
+        assert!(response.contains("caught by vixen"), "{response}");
+        let text = store.peek(&store.list()[0].id).unwrap().text.unwrap();
+        assert_eq!(text, format!("{long}..\r\n.dotted\r\n"), "only a dot that starts a line is undone");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_goes_silent_is_disconnected() {
+        let (_store, port) = catcher("silent", Duration::from_millis(200)).await;
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(b"EHLO test\r\n").await.unwrap();
+
+        let response = until_closed(&mut client).await;
+
+        assert!(response.starts_with("220") && response.contains("250 HELP"), "{response}");
+    }
+
     #[tokio::test]
     async fn reads_the_username_from_auth_plain() {
         let (client, server) = tokio::io::duplex(4096);
         let (server_read, mut server_write) = tokio::io::split(server);
-        let mut reader = BufReader::new(server_read);
+        let mut reader = Idle { inner: BufReader::new(server_read), idle: IDLE };
         drop(client);
         // "\0agent-fix-login\0secret"
         let user = authenticate("PLAIN AGFnZW50LWZpeC1sb2dpbgBzZWNyZXQ=", &mut reader, &mut server_write).await.unwrap();

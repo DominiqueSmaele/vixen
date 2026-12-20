@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 const MAX_HEAD: usize = 64 * 1024;
@@ -104,6 +104,21 @@ where
             return Ok(());
         }
     }
+}
+
+/// Read one line, `\n` included, of at most `limit` bytes: None at the end of the stream, an
+/// error once the line runs longer. A longer line is never held in memory whole, so a client
+/// can't fill the memory by never ending one.
+pub(crate) async fn read_line_within<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let cap = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
+    if reader.take(cap).read_until(b'\n', &mut line).await? == 0 {
+        return Ok(None);
+    }
+    if line.len() > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "The line is too long."));
+    }
+    Ok(Some(line))
 }
 
 async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R, max_body: usize) -> std::io::Result<Option<Request>> {
@@ -266,6 +281,18 @@ mod tests {
         assert_eq!(percent_decode("a%40b.com"), "a@b.com");
         assert_eq!(percent_decode("Reset+your%20password"), "Reset your password");
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[tokio::test]
+    async fn a_line_that_never_ends_is_refused_once_it_passes_the_limit() {
+        let mut endless = BufReader::new(tokio::io::repeat(b'x'));
+        let read = tokio::time::timeout(Duration::from_secs(10), read_line_within(&mut endless, 1024)).await.expect("it stops reading at the limit");
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+
+        let mut two = BufReader::new(&b"short\nlast"[..]);
+        assert_eq!(read_line_within(&mut two, 1024).await.unwrap().as_deref(), Some(&b"short\n"[..]));
+        assert_eq!(read_line_within(&mut two, 1024).await.unwrap().as_deref(), Some(&b"last"[..]));
+        assert_eq!(read_line_within(&mut two, 1024).await.unwrap(), None);
     }
 
     #[tokio::test]
