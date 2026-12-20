@@ -14,6 +14,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::tools;
+
 /// Where an agent reads its project's rules, each time: a change applies straight away.
 pub type Source = Arc<dyn Fn() -> Rules + Send + Sync>;
 
@@ -59,8 +61,9 @@ impl Rules {
         if let Some(rule) = self.deny.iter().find(|rule| parts.iter().any(|part| matching(rule, part))) {
             return Some(Ruling::Deny(rule.clone()));
         }
-        // A command inside a command ($(…), `…`, <(…)) could be anything: the mode decides.
-        let hidden = name == "Bash" && ["$(", "`", "<(", ">("].iter().any(|mark| command.contains(mark));
+        // A command inside a command ($(…), `…`, <(…)) could be anything, and one that writes
+        // or reads a file (>, >>, <) could reach any file: the mode decides.
+        let hidden = name == "Bash" && ["$(", "`", ">", "<"].iter().any(|mark| command.contains(mark));
         let allowed = !hidden && !parts.is_empty() && parts.iter().all(|part| self.allow.iter().any(|rule| matching(rule, part)));
         allowed.then_some(Ruling::Allow)
     }
@@ -118,8 +121,15 @@ impl Rule<'_> {
         let text = |key: &str| input[key].as_str().unwrap_or_default().trim().to_string();
         match name {
             "Bash" => {
-                let pattern = pattern.strip_suffix(":*").map_or_else(|| pattern.to_string(), |prefix| format!("{prefix}*"));
-                glob(&pattern, &text("command"), false)
+                let command = text("command");
+                match pattern.strip_suffix(":*") {
+                    // A prefix of whole words: `npm test:*` is `npm test` and `npm test -- x`, never `npm testevil`.
+                    Some(prefix) => {
+                        let prefix = prefix.trim_end();
+                        glob(prefix, &command, false) || glob(&format!("{prefix} *"), &command, false)
+                    }
+                    None => glob(pattern, &command, false),
+                }
             }
             "WebFetch" => {
                 let url = text("url");
@@ -154,13 +164,18 @@ fn file_parts(input: &Value) -> Vec<Value> {
     input["file_path"].as_str().into_iter().chain(paths.iter().filter_map(Value::as_str)).map(|path| json!({ "file_path": path })).collect()
 }
 
-/// A path as the rules see it: relative to the worktree, without `./`.
+/// A path as the rules see it: relative to the worktree, as the tools will find it, so
+/// `x/../.env`, `config//secrets.yml` or the worktree's path through a link (/var is
+/// /private/var) name the same file as the plain path does.
 fn relative(path: &str, root: &Path) -> String {
-    let path = Path::new(path);
-    let path = path.strip_prefix(root).unwrap_or(path);
+    let resolved = tools::resolve(root, path).ok().zip(std::fs::canonicalize(root).ok()).and_then(|(full, root)| full.strip_prefix(root).ok().map(Path::to_path_buf));
+    // A path the tools would refuse, or a worktree that isn't there: worked out on paper.
+    let path = resolved.unwrap_or_else(|| {
+        let path = tools::normalized(Path::new(path.trim()));
+        path.strip_prefix(tools::normalized(root)).map(Path::to_path_buf).unwrap_or(path)
+    });
     let path = path.to_string_lossy();
-    let path = path.trim_start_matches("./");
-    if path.is_empty() { ".".into() } else { path.to_string() }
+    if path.is_empty() { ".".into() } else { path.into_owned() }
 }
 
 fn host(url: &str) -> Option<String> {
@@ -211,6 +226,40 @@ mod tests {
         assert_eq!(bash(&rules, "git status --short"), None, "without :* or * the command must match whole");
         assert_eq!(bash(&rules, "npm test $(rm -rf ~)"), None, "a command inside a command could be anything");
         assert_eq!(bash(&rules, "npm test `whoami`"), None);
+    }
+
+    #[test]
+    fn a_prefix_rule_matches_whole_words_and_never_allows_writing_or_reading_files_on_its_own() {
+        let rules = rules(&["Bash(npm test:*)", "Bash(cat:*)"], &["Bash(git push:*)"]);
+        assert_eq!(bash(&rules, "npm test"), Some(Ruling::Allow));
+        assert_eq!(bash(&rules, "npm test --watch"), Some(Ruling::Allow));
+        assert_eq!(bash(&rules, "npm testevil"), None, "a longer word isn't the prefix");
+        assert_eq!(bash(&rules, "npm test > ~/.zshrc"), None, "a redirect could write anywhere");
+        assert_eq!(bash(&rules, "npm test >> ~/.zshrc"), None);
+        assert_eq!(bash(&rules, "cat < ~/.ssh/id_ed25519"), None, "or read anywhere");
+        assert_eq!(bash(&rules, "git push origin main > /dev/null"), Some(Ruling::Deny("Bash(git push:*)".into())), "deny rules still catch it");
+        assert_eq!(bash(&rules, "git pushy"), None);
+    }
+
+    #[test]
+    fn path_rules_see_through_dots_doubled_slashes_and_links_to_the_worktree() {
+        let rules = rules(&[], &["Read(config/secrets.yml)"]);
+        let denied = Some(Ruling::Deny("Read(config/secrets.yml)".into()));
+        for path in ["x/../config/secrets.yml", "config//secrets.yml", "./config/./secrets.yml", "/work/src/../config/secrets.yml"] {
+            assert_eq!(rules.decide("Read", &json!({ "file_path": path }), Path::new("/work")), denied, "{path}");
+        }
+
+        // The temporary folder is under /var, which is a link to /private/var.
+        let root = std::env::temp_dir().join(format!("vixen-rules-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let real = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(real, root, "the test needs a worktree reached through a link");
+        for (path, root) in [(real.join("config/secrets.yml"), &root), (root.join("config/secrets.yml"), &real)] {
+            assert_eq!(rules.decide("Read", &json!({ "file_path": path }), root), denied, "{}", path.display());
+        }
+        let _ = std::fs::remove_file(root.join("settings"));
+        std::os::unix::fs::symlink("config", root.join("settings")).unwrap();
+        assert_eq!(rules.decide("Read", &json!({ "file_path": "settings/secrets.yml" }), &root), denied, "a link inside the worktree too");
     }
 
     #[test]

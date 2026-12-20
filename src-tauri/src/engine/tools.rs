@@ -1035,7 +1035,7 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
 const MAX_LINKS: u32 = 32;
 
 /// A path with `.` and `..` worked out without touching the disk, so new files work too.
-fn normalized(path: &Path) -> PathBuf {
+pub(super) fn normalized(path: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
     for part in path.components() {
         match part {
