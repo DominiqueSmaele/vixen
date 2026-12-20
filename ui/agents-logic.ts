@@ -503,6 +503,16 @@ function commentOn(comment: DiffComment, path: string, line: LineSpot): boolean 
     return comment.path === path && comment.line === line.number && comment.side === line.side;
 }
 
+/** Whether the box to write a comment is open on this line of agent `agentId`'s diff: a box opened on another agent's diff stays there. */
+function writingCommentOn(
+    draft: { agentId: string; path: string; line: number; side: LineSpot['side'] } | null,
+    agentId: string | undefined,
+    path: string,
+    line: LineSpot,
+): boolean {
+    return !!draft && draft.agentId === agentId && draft.path === path && draft.line === line.number && draft.side === line.side;
+}
+
 /** Where a diff line is, for comments: its number in the new file, or the old one for a removed line. */
 function lineSpot(line: Line): LineSpot {
     return line.new_number != null ? { number: line.new_number, side: 'new' } : { number: line.old_number, side: 'old' };
@@ -1003,6 +1013,7 @@ export {
     modelMenuProvider,
     attachable,
     commentOn,
+    writingCommentOn,
     commentsMessage,
     lineSpot,
     pullRequestLabel,

@@ -1435,6 +1435,19 @@ test('Send comment clicked twice sends the comments on the diff once', async () 
     expect(await page.calls('send_to_agent')).toHaveLength(1);
 });
 
+test('a comment box opened on one task’s diff doesn’t follow to another task’s', async () => {
+    const task = (id: string, title: string) => agent({ id, project_id: 'shop', title, base_commit: 'abc123', changed_files: ['server.js'] });
+    const page = await open({ agents: [task('first', 'Serve the confirmation page'), task('other', 'Tidy the server')] });
+    await openTask(page, 'first');
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.querySelector('#comment-input')`, 'the comment box');
+    await openTask(page, 'other');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-comment-add')`, 'the other task’s diff');
+    expect(await page.eval<boolean>(`!!document.querySelector('#comment-input')`), 'no box on the other diff').toBe(false);
+});
+
 test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
     const page = await open();
     await page.eval(`(async () => {

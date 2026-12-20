@@ -956,3 +956,12 @@ test('an action started again while it is under way does nothing, and can run ag
     await once('send:a', async () => void ran.push('after'));
     expect(ran).toStrictEqual(['first', 'other agent', 'failed', 'after']);
 });
+
+test("the box for a comment shows only on the line and the agent's diff it was opened on", () => {
+    const draft = { agentId: 'a', path: 'server.js', line: 2, side: 'new' as const };
+    expect(logic.writingCommentOn(draft, 'a', 'server.js', { number: 2, side: 'new' })).toBe(true);
+    expect(logic.writingCommentOn(draft, 'b', 'server.js', { number: 2, side: 'new' }), "another agent's diff").toBe(false);
+    expect(logic.writingCommentOn(draft, 'a', 'server.js', { number: 2, side: 'old' })).toBe(false);
+    expect(logic.writingCommentOn(draft, 'a', 'cart.js', { number: 2, side: 'new' })).toBe(false);
+    expect(logic.writingCommentOn(null, 'a', 'server.js', { number: 2, side: 'new' })).toBe(false);
+});

@@ -2111,8 +2111,7 @@ function renderDiff(): void {
 function lineCommentsHtml(file: FileDiff, line: Line, comments: DiffComment[]): string {
     const spot = Agents.lineSpot(line);
     const here = comments.map((comment, index) => ({ comment, index })).filter(({ comment }) => Agents.commentOn(comment, file.path, spot));
-    const draft = agentState.commentDraft;
-    const writing = draft && draft.path === file.path && draft.line === spot.number && draft.side === spot.side;
+    const writing = Agents.writingCommentOn(agentState.commentDraft, selectedAgent()?.id, file.path, spot);
     if (!here.length && !writing) return '';
     return `
         <tr class="diff-comments"><td colspan="4">
@@ -2234,6 +2233,7 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
     setView('agents');
     agentState.selectedAgentId = id;
     agentState.view = 'chat';
+    if (agentState.commentDraft?.agentId !== id) agentState.commentDraft = null;
     if (agentState.diffFor !== id) {
         agentState.diff = null;
         agentState.diffFor = null;
