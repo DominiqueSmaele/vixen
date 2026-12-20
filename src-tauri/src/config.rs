@@ -208,6 +208,9 @@ pub fn search_account(service: &str) -> String {
     format!("search_{service}")
 }
 
+/// The longest instructions for every agent, in bytes.
+const MAX_INSTRUCTIONS: usize = 10_000;
+
 /// Claude Code's `--effort` levels; empty leaves it to Claude Code.
 pub const EFFORTS: &[&str] = &["", "low", "medium", "high", "xhigh", "max"];
 /// Editors Settings offers, when they're installed: for every stack, not one.
@@ -399,6 +402,31 @@ impl Preferences {
             if allowed.contains(&value) { Ok(()) } else { Err(format!("Unknown {what}: {value}")) }
         };
         check(&self.appearance, APPEARANCES, "appearance")?;
+        self.check_provider(providers)?;
+        check(&self.permission_mode, PERMISSION_MODES, "permission mode")?;
+        check(&self.claude_code_tools, CLAUDE_CODE_TOOLS, "choice of tools")?;
+        check(&self.effort, EFFORTS, "effort")?;
+        check(&self.web_search, WEB_SEARCH, "web search")?;
+        check(&self.max_agents, MAX_AGENTS, "number of agents")?;
+        check(&self.agent_budget, BUDGETS, "spending limit")?;
+        check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
+        check(&self.editor, EDITORS, "editor")?;
+        check(&self.terminal, TERMINALS, "terminal")?;
+        check(&self.phone, crate::phone::SERVICES, "phone notification service")?;
+        check(&self.phone_when, crate::phone::WHEN, "time to notify the phone")?;
+        for sound in [&self.sound, &self.needs_you_sound] {
+            if !is_sound(sound) {
+                return Err(format!("Unknown sound: {sound}"));
+            }
+        }
+        if self.instructions.len() > MAX_INSTRUCTIONS {
+            return Err("Keep the instructions under 10,000 characters.".into());
+        }
+        Ok(())
+    }
+
+    /// Whether the default provider can run agents, on a model it offers.
+    fn check_provider(&self, providers: &[Provider]) -> Result<(), String> {
         if providers::is_builtin(&self.provider) {
             // Empty runs the CLI's own default; anything else must be switched on.
             let id = if providers::is_claude_code(&self.provider) { providers::CLAUDE_CODE } else { self.provider.as_str() };
@@ -416,45 +444,48 @@ impl Preferences {
                 return Err(format!("Unknown model for {}: {}", provider.name, self.model));
             }
         }
-        check(&self.permission_mode, PERMISSION_MODES, "permission mode")?;
-        check(&self.claude_code_tools, CLAUDE_CODE_TOOLS, "choice of tools")?;
-        check(&self.effort, EFFORTS, "effort")?;
-        check(&self.web_search, WEB_SEARCH, "web search")?;
-        check(&self.max_agents, MAX_AGENTS, "number of agents")?;
-        check(&self.agent_budget, BUDGETS, "spending limit")?;
-        check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
-        check(&self.editor, EDITORS, "editor")?;
-        check(&self.terminal, TERMINALS, "terminal")?;
-        check(&self.phone, crate::phone::SERVICES, "phone notification service")?;
-        check(&self.phone_when, crate::phone::WHEN, "time to notify the phone")?;
-        for sound in [&self.sound, &self.needs_you_sound] {
-            if !is_sound(sound) {
-                return Err(format!("Unknown sound: {sound}"));
-            }
-        }
-        if self.instructions.len() > 10_000 {
-            return Err("Keep the instructions under 10,000 characters.".into());
-        }
         Ok(())
     }
 
-    /// Go back to Claude Code's own sign-in if the default provider or model went away, and
-    /// to the default sound if Vixen no longer has the one picked. Returns whether anything changed.
+    /// Put each setting a newer or older Vixen left with a value this one doesn't offer back
+    /// to its default, leaving the others as they are: Claude Code's own sign-in if the
+    /// default provider or model went away, the default sound if Vixen no longer has the one
+    /// picked. Afterwards `validate` passes. Returns whether anything changed.
     pub fn repair(&mut self, providers: &[Provider]) -> bool {
         let defaults = Self::default();
         let mut changed = false;
-        for (sound, default) in [(&mut self.sound, defaults.sound), (&mut self.needs_you_sound, defaults.needs_you_sound)] {
-            if !is_sound(sound) {
-                *sound = default;
+        let mut keep_offered = |value: &mut String, offered: &dyn Fn(&str) -> bool, default: String| {
+            if !offered(value) {
+                *value = default;
                 changed = true;
             }
+        };
+        let listed = |allowed: &'static [&'static str]| move |value: &str| allowed.contains(&value);
+        keep_offered(&mut self.appearance, &listed(APPEARANCES), defaults.appearance);
+        keep_offered(&mut self.permission_mode, &listed(PERMISSION_MODES), defaults.permission_mode);
+        keep_offered(&mut self.claude_code_tools, &listed(CLAUDE_CODE_TOOLS), defaults.claude_code_tools);
+        keep_offered(&mut self.effort, &listed(EFFORTS), defaults.effort);
+        keep_offered(&mut self.web_search, &listed(WEB_SEARCH), defaults.web_search);
+        keep_offered(&mut self.max_agents, &listed(MAX_AGENTS), defaults.max_agents);
+        keep_offered(&mut self.agent_budget, &listed(BUDGETS), defaults.agent_budget);
+        keep_offered(&mut self.subagent_model, &listed(SUBAGENT_MODELS), defaults.subagent_model);
+        keep_offered(&mut self.editor, &listed(EDITORS), defaults.editor);
+        keep_offered(&mut self.terminal, &listed(TERMINALS), defaults.terminal);
+        keep_offered(&mut self.phone, &listed(crate::phone::SERVICES), defaults.phone);
+        keep_offered(&mut self.phone_when, &listed(crate::phone::WHEN), defaults.phone_when);
+        keep_offered(&mut self.sound, &is_sound, defaults.sound);
+        keep_offered(&mut self.needs_you_sound, &is_sound, defaults.needs_you_sound);
+        if self.instructions.len() > MAX_INSTRUCTIONS {
+            let end = (0..=MAX_INSTRUCTIONS).rev().find(|end| self.instructions.is_char_boundary(*end)).unwrap_or(0);
+            self.instructions.truncate(end);
+            changed = true;
         }
-        if self.validate(providers).is_ok() {
-            return changed;
+        if self.check_provider(providers).is_err() {
+            self.provider = providers::CLAUDE_CODE.into();
+            self.model.clear();
+            changed = true;
         }
-        self.provider = providers::CLAUDE_CODE.into();
-        self.model.clear();
-        true
+        changed
     }
 
     /// The sound to play for this kind of notification; empty is silence.
@@ -703,6 +734,35 @@ mod tests {
         assert_eq!((preferences.sound.as_str(), preferences.needs_you_sound.as_str()), ("Glass", "ding-ding"));
         assert_eq!(preferences.model, "sonnet", "the model stays: only the sounds were wrong");
         assert!(!preferences.repair(&[]));
+    }
+
+    #[test]
+    fn a_setting_this_vixen_doesnt_offer_goes_back_to_its_default_and_leaves_the_rest() {
+        let openrouter = Provider::new("or".into(), providers::kind("openrouter").unwrap(), &[]);
+        // As a newer Vixen might write it: an effort, editor and limit this one doesn't know.
+        let saved = r#"{"provider": "or", "model": "openai/gpt-5", "effort": "ultra", "editor": "Emacs", "max_agents": "12",
+            "permission_mode": "yolo", "terminal": "Ghostty", "instructions": "Use tabs."}"#;
+        let mut preferences: Preferences = serde_json::from_str(saved).unwrap();
+        assert!(preferences.validate(std::slice::from_ref(&openrouter)).is_err());
+
+        assert!(preferences.repair(std::slice::from_ref(&openrouter)));
+
+        assert_eq!(preferences.validate(std::slice::from_ref(&openrouter)), Ok(()), "so the next save of the settings works");
+        let defaults = Preferences::default();
+        assert_eq!(
+            (preferences.effort, preferences.editor, preferences.max_agents, preferences.permission_mode),
+            (defaults.effort, defaults.editor, defaults.max_agents, defaults.permission_mode)
+        );
+        assert_eq!((preferences.provider.as_str(), preferences.model.as_str()), ("or", "openai/gpt-5"), "the provider and model were fine, so they stay");
+        assert_eq!((preferences.terminal.as_str(), preferences.instructions.as_str()), ("Ghostty", "Use tabs."));
+    }
+
+    #[test]
+    fn instructions_too_long_to_save_are_cut_at_the_limit_on_a_whole_character() {
+        let mut preferences = Preferences { instructions: format!("{}é", "x".repeat(9_999)), ..Preferences::default() };
+        assert!(preferences.repair(&[]));
+        assert_eq!(preferences.instructions, "x".repeat(9_999));
+        assert_eq!(preferences.validate(&[]), Ok(()));
     }
 
     #[test]
