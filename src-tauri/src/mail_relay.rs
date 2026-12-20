@@ -13,6 +13,9 @@ pub const SECURITY: &[&str] = &["starttls", "tls", "none"];
 pub const PASSWORD_ACCOUNT: &str = "mail_relay";
 /// How long the server may take to answer one step.
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How much of a mail is written at a time; each piece gets `STEP_TIMEOUT`, so a big mail on a
+/// slow line still goes, while a server that stops reading is given up on.
+const WRITE_PIECE: usize = 64 * 1024;
 
 /// The outgoing server, saved in `config.json`; its password is in the Keychain.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -90,6 +93,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 struct Session {
     stream: BufReader<Box<dyn Stream>>,
     host: String,
+    /// How long one step may take: `STEP_TIMEOUT`, shorter in tests.
+    patience: Duration,
 }
 
 impl Session {
@@ -97,7 +102,7 @@ impl Session {
     async fn reply(&mut self) -> Result<(u16, String), String> {
         loop {
             let mut line = String::new();
-            let read = tokio::time::timeout(STEP_TIMEOUT, self.stream.read_line(&mut line)).await.map_err(|_| format!("{} stopped answering.", self.host))?;
+            let read = tokio::time::timeout(self.patience, self.stream.read_line(&mut line)).await.map_err(|_| format!("{} stopped answering.", self.host))?;
             if read.map_err(|error| format!("The connection to {} broke: {error}.", self.host))? == 0 {
                 return Err(format!("{} closed the connection.", self.host));
             }
@@ -108,19 +113,30 @@ impl Session {
         }
     }
 
+    /// Write `bytes` to the server, giving up when it stops taking them.
+    async fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+        for piece in bytes.chunks(WRITE_PIECE) {
+            tokio::time::timeout(self.patience, self.stream.write_all(piece))
+                .await
+                .map_err(|_| format!("{} stopped answering.", self.host))?
+                .map_err(|error| format!("The connection to {} broke: {error}.", self.host))?;
+        }
+        Ok(())
+    }
+
     /// Send `command` and expect an answer starting with `expected`; `what` names the step in errors.
     async fn step(&mut self, command: &str, expected: u16, what: &str) -> Result<String, String> {
-        self.stream.write_all(format!("{command}\r\n").as_bytes()).await.map_err(|error| format!("The connection to {} broke: {error}.", self.host))?;
+        self.send(format!("{command}\r\n").as_bytes()).await?;
         let (code, text) = self.reply().await?;
         if code / 100 == expected / 100 { Ok(text) } else { Err(format!("{} refused {what}: {code} {text}", self.host)) }
     }
 
     async fn hello(&mut self) -> Result<Vec<String>, String> {
-        self.stream.write_all(b"EHLO vixen.local\r\n").await.map_err(|error| error.to_string())?;
+        self.send(b"EHLO vixen.local\r\n").await?;
         let mut extensions = Vec::new();
         loop {
             let mut line = String::new();
-            tokio::time::timeout(STEP_TIMEOUT, self.stream.read_line(&mut line))
+            tokio::time::timeout(self.patience, self.stream.read_line(&mut line))
                 .await
                 .map_err(|_| format!("{} stopped answering.", self.host))?
                 .map_err(|error| error.to_string())?;
@@ -136,13 +152,15 @@ impl Session {
 }
 
 /// Secure the connection, trusting the certificates macOS trusts and, in tests, `trusted` too.
-async fn tls(host: &str, stream: Box<dyn Stream>, trusted: &[native_tls::Certificate]) -> Result<Box<dyn Stream>, String> {
+async fn tls(host: &str, stream: Box<dyn Stream>, trusted: &[native_tls::Certificate], patience: Duration) -> Result<Box<dyn Stream>, String> {
     let mut builder = native_tls::TlsConnector::builder();
     for certificate in trusted {
         builder.add_root_certificate(certificate.clone());
     }
     let connector = builder.build().map_err(|error| error.to_string())?;
-    let stream = tokio_native_tls::TlsConnector::from(connector).connect(host, stream).await.map_err(|error| {
+    let connector = tokio_native_tls::TlsConnector::from(connector);
+    let handshake = connector.connect(host, stream);
+    let stream = tokio::time::timeout(patience, handshake).await.map_err(|_| format!("{host} stopped answering."))?.map_err(|error| {
         let error = error.to_string();
         let error = error.trim_end_matches('.');
         if error.to_lowercase().contains("trust") || error.to_lowercase().contains("certificate") {
@@ -183,28 +201,28 @@ async fn release_trusting(
     }
     // The stored bytes, not the text shown: a mail in Latin-1 or with 8-bit parts goes on unchanged.
     let raw = store.source(id)?;
-    deliver(relay, password, &raw, &sender, &addresses, trusted).await?;
+    deliver(relay, password, &raw, &sender, &addresses, trusted, STEP_TIMEOUT).await?;
     Ok(addresses.join(", "))
 }
 
 /// Send the message `raw` to `to`, from `sender`, through `relay`.
 #[cfg(test)]
 async fn send(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str, to: &[String]) -> Result<(), String> {
-    deliver(relay, password, raw, sender, to, &[]).await
+    deliver(relay, password, raw, sender, to, &[], STEP_TIMEOUT).await
 }
 
-async fn deliver(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str, to: &[String], trusted: &[native_tls::Certificate]) -> Result<(), String> {
+async fn deliver(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str, to: &[String], trusted: &[native_tls::Certificate], patience: Duration) -> Result<(), String> {
     let host = relay.host.trim().to_string();
     let connect = TcpStream::connect((host.as_str(), relay.port));
-    let tcp = tokio::time::timeout(STEP_TIMEOUT, connect)
+    let tcp = tokio::time::timeout(patience, connect)
         .await
         .map_err(|_| format!("{host} didn't answer on port {}.", relay.port))?
         .map_err(|error| format!("Vixen couldn't reach {host} on port {}: {error}. Check the server and port in Settings > Mail.", relay.port))?;
     let mut stream: Box<dyn Stream> = Box::new(tcp);
     if relay.security == "tls" {
-        stream = tls(&host, stream, trusted).await?;
+        stream = tls(&host, stream, trusted, patience).await?;
     }
-    let mut session = Session { stream: BufReader::new(stream), host: host.clone() };
+    let mut session = Session { stream: BufReader::new(stream), host: host.clone(), patience };
     let (code, text) = session.reply().await?;
     if code != 220 {
         return Err(format!("{host} isn't taking mail: {code} {text}"));
@@ -216,7 +234,7 @@ async fn deliver(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str
         }
         session.step("STARTTLS", 220, "to secure the connection").await?;
         let plain = session.stream.into_inner();
-        session = Session { stream: BufReader::new(tls(&host, plain, trusted).await?), host: host.clone() };
+        session = Session { stream: BufReader::new(tls(&host, plain, trusted, patience).await?), host: host.clone(), patience };
         extensions = session.hello().await?;
     }
     if !relay.username.is_empty() {
@@ -233,7 +251,7 @@ async fn deliver(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str
         session.step(&format!("RCPT TO:<{address}>"), 250, &format!("the address {address}")).await?;
     }
     session.step("DATA", 354, "the mail").await?;
-    session.stream.write_all(&dot_stuffed(raw)).await.map_err(|error| error.to_string())?;
+    session.send(&dot_stuffed(raw)).await?;
     session.step(".", 250, "the mail").await?;
     let _ = session.step("QUIT", 221, "to say goodbye").await;
     Ok(())
@@ -577,6 +595,34 @@ mod tests {
         let with_sender = Relay { port, from: "qa@company.example".into(), ..relay };
         release(&store, &with_sender, None, &id, "me@real.example").await.unwrap();
         assert!(heard.await.unwrap().0.contains(&"MAIL FROM:<qa@company.example>".to_string()), "the sender from Settings stands in");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_reading_the_mail_is_given_up_on() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            stream.write_all(b"220 stuck ready\r\n").await.unwrap();
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let data = line.starts_with("DATA");
+                stream.write_all(if data { b"354 Go on\r\n" } else { b"250 OK\r\n" }).await.unwrap();
+                if data {
+                    // Takes nothing more, but keeps the connection open.
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+        let relay = Relay { username: String::new(), ..relay(port, "none") };
+        let big = vec![b'x'; 32 * 1024 * 1024];
+
+        let sent = tokio::time::timeout(Duration::from_secs(10), deliver(&relay, None, &big, "a@b.example", &["c@d.example".into()], &[], Duration::from_millis(300))).await;
+
+        assert_eq!(sent.expect("it gives up by itself").unwrap_err(), "127.0.0.1 stopped answering.");
+        server.abort();
     }
 
     #[test]
