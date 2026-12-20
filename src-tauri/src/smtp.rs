@@ -12,6 +12,8 @@ const MAX_MESSAGE_SIZE: usize = 50 * 1024 * 1024;
 const MAX_LINE_LENGTH: usize = 64 * 1024;
 /// How much of a message line is read at a time: lines in a message may be any length.
 const DATA_PIECE: u64 = 64 * 1024;
+/// How many commands it doesn't know a client may send before the connection is closed.
+const MAX_UNKNOWN_COMMANDS: usize = 3;
 /// How long a client may stay silent before the connection is closed, as RFC 5321 suggests.
 const IDLE: Duration = Duration::from_mins(5);
 
@@ -54,6 +56,10 @@ where
     let mut recipients: Vec<String> = Vec::new();
     // The username the client signed in with: Vixen gives each agent's app its own.
     let mut user: Option<String> = None;
+    // A web page can post to this port: the browser's HTTP lines come first, and the commands
+    // it smuggles in the body after. Mail clients say hello first, and know their commands.
+    let mut greeted = false;
+    let mut unknown = 0;
 
     writer.write_all(b"220 vixen ESMTP ready\r\n").await?;
 
@@ -67,6 +73,9 @@ where
             None => (line.to_ascii_uppercase(), String::new()),
         };
 
+        if matches!(verb.as_str(), "EHLO" | "HELO") {
+            greeted = true;
+        }
         let reply: &[u8] = match verb.as_str() {
             "EHLO" => b"250-vixen\r\n250-SIZE 52428800\r\n250-8BITMIME\r\n250-SMTPUTF8\r\n250-AUTH PLAIN LOGIN\r\n250 HELP\r\n",
             "HELO" => b"250 vixen\r\n",
@@ -115,7 +124,14 @@ where
                 writer.write_all(b"221 2.0.0 Bye\r\n").await?;
                 return Ok(());
             }
-            _ => b"502 5.5.2 Command not recognized\r\n",
+            _ => {
+                unknown += 1;
+                if !greeted || unknown >= MAX_UNKNOWN_COMMANDS {
+                    writer.write_all(b"500 5.5.1 Not a mail client; closing the connection\r\n").await?;
+                    return Ok(());
+                }
+                b"502 5.5.2 Command not recognized\r\n"
+            }
         };
 
         writer.write_all(reply).await?;
@@ -376,6 +392,32 @@ mod tests {
         assert!(response.contains("552 5.3.4"), "{response}");
         assert!(response.contains("503 5.5.1 RCPT first") && !response.ends_with("354"), "{response}");
         assert!(store.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_web_page_posting_to_the_mail_port_cant_smuggle_in_a_mail() {
+        let (store, port) = catcher("cross-protocol", IDLE).await;
+        let body = "EHLO evil\r\nMAIL FROM:<a@example.com>\r\nRCPT TO:<b@example.com>\r\nDATA\r\nSubject: Smuggled\r\n\r\nHi\r\n.\r\nQUIT\r\n";
+        let post = format!("POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let _ = client.write_all(post.as_bytes()).await;
+
+        let response = until_closed(&mut client).await;
+
+        assert!(response.contains("500 5.5.1") && !response.contains("250"), "{response}");
+        assert!(store.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mail_client_may_mistype_a_command_but_not_keep_on() {
+        let (_store, port) = catcher("unknown", IDLE).await;
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(b"EHLO test\r\nXFOO\r\nNOOP\r\nXBAR\r\nXBAZ\r\nNOOP\r\n").await.unwrap();
+
+        let response = until_closed(&mut client).await;
+
+        let codes: Vec<&str> = response.lines().map(|line| &line[..3]).filter(|code| *code != "250").collect();
+        assert_eq!(codes, ["220", "502", "502", "500"], "{response}");
     }
 
     #[tokio::test]
