@@ -172,10 +172,20 @@ impl AgentManager {
             return;
         }
 
+        if git::has_remote(&project.path) && wish.pushed.as_ref() == Some(&files) {
+            return;
+        }
+        // From here on nothing starts the task, and it's looked at again: a message may have
+        // started a turn while the fingerprint was taken.
+        let Some(_finishing) = self.start_finishing(id) else { return };
+        let still = self.agent(id).is_ok_and(|now| now.status == AgentStatus::Idle && now.merge_when_ready.on);
+        let worktree = agent.worktree.clone();
+        let now = tokio::task::spawn_blocking(move || git::fingerprint(&worktree).ok()).await.ok().flatten();
+        if !still || now.as_ref() != Some(&files) {
+            return;
+        }
+
         if git::has_remote(&project.path) {
-            if wish.pushed.as_ref() == Some(&files) {
-                return;
-            }
             if !self.options.lock().unwrap().watch_pull_requests {
                 self.give_up(id, "Vixen merges a pull request once it watches it. Turn on watching pull requests in Settings.");
                 return;
@@ -194,7 +204,7 @@ impl AgentManager {
         }
 
         let title = agent.title.clone();
-        match self.merge(id, "").await {
+        match self.merge_finishing(id, "").await {
             Ok(summary) => self.host.notify(&title, &format!("Merged on its own. {summary}")),
             Err(error) => self.give_up(id, &format!("Vixen couldn't merge it: {error}")),
         }
@@ -256,6 +266,8 @@ impl AgentManager {
     /// A pull request of a task that merges when ready, as the watcher just saw it: merge it
     /// once its checks are green and it holds what the task has now. True when it was merged.
     pub(super) async fn merge_if_green(self: &Arc<Self>, id: &str, url: &str, view: &Value) -> bool {
+        // Nothing starts the task while it's checked, merged and archived.
+        let Some(_finishing) = self.start_finishing(id) else { return false };
         let Ok(agent) = self.agent(id) else { return false };
         let wish = agent.merge_when_ready.clone();
         if !wish.on || agent.status != AgentStatus::Idle || wish.pushed.is_none() || view["state"] != "OPEN" {

@@ -399,6 +399,21 @@ pub struct Branches {
     pub remote: Vec<String>,
 }
 
+/// What a message to a task hears while Vixen merges it.
+const FINISHING: &str = "Vixen is merging this task. Send your message again if the merge doesn't go through.";
+
+/// Marks a task Vixen is merging, until dropped.
+pub(super) struct Finishing<'a> {
+    manager: &'a AgentManager,
+    id: String,
+}
+
+impl Drop for Finishing<'_> {
+    fn drop(&mut self) {
+        self.manager.finishing.lock().unwrap().remove(&self.id);
+    }
+}
+
 /// The model an agent works with: the one its CLI said, else the one it was started on.
 fn model_of(agent: &Agent) -> String {
     agent.model.clone().or_else(|| agent.choice.as_ref().map(|choice| choice.model.clone())).unwrap_or_default()
@@ -509,6 +524,8 @@ pub struct AgentManager {
     advancing: Mutex<std::collections::HashSet<String>>,
     /// Tasks whose branch Vixen is changing because their stack changed: nothing starts them meanwhile.
     settling: Mutex<std::collections::HashSet<String>>,
+    /// Tasks Vixen is merging: nothing starts them meanwhile, so what's merged is what was checked.
+    finishing: Mutex<std::collections::HashSet<String>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
@@ -728,6 +745,7 @@ impl AgentManager {
             checks: Mutex::new(HashMap::new()),
             advancing: Mutex::new(std::collections::HashSet::new()),
             settling: Mutex::new(std::collections::HashSet::new()),
+            finishing: Mutex::new(std::collections::HashSet::new()),
             tools: OnceLock::new(),
             code_maps,
         })
@@ -1286,6 +1304,10 @@ impl AgentManager {
         if self.is_settling(id) {
             return Err(stack::SETTLING.into());
         }
+        // Being merged: a turn now would have its half-written files merged with the rest.
+        if self.finishing.lock().unwrap().contains(id) {
+            return Err(FINISHING.into());
+        }
         // A message while the check runs takes the turn over: the check runs again after it.
         if self.stop_check(id, true) {
             let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
@@ -1541,10 +1563,27 @@ impl AgentManager {
     /// Commit everything with `message`, or one written for it when it's empty, put it on top
     /// of the base branch, push, and clean up.
     pub async fn merge(&self, id: &str, message: &str) -> Result<String, String> {
+        let _finishing = self.start_finishing(id).ok_or("Vixen is merging this task already.")?;
+        Box::pin(self.merge_finishing(id, message)).await
+    }
+
+    /// Mark task `id` as being merged until the guard is dropped; None when it is already.
+    pub(super) fn start_finishing(&self, id: &str) -> Option<Finishing<'_>> {
+        self.finishing.lock().unwrap().insert(id.to_string()).then(|| Finishing { manager: self, id: id.to_string() })
+    }
+
+    /// `merge`, for a caller that marked the task as being merged already.
+    pub(super) async fn merge_finishing(&self, id: &str, message: &str) -> Result<String, String> {
         let (agent, project) = self.finishable(id)?;
         if agent.role == Role::Reviewer {
             return Err("A reviewer changes nothing, so there's nothing to merge.".into());
         }
+        // The task below takes the work in, so nothing starts it meanwhile either.
+        let below_id = if agent.role == Role::Worker { None } else { self.below(&agent).map(|below| below.id) };
+        let _below_finishing = match &below_id {
+            Some(below) => Some(self.start_finishing(below).ok_or("Vixen is merging the task this one builds on. Try again once that's done.")?),
+            None => None,
+        };
         let below = if agent.role == Role::Worker { None } else { self.idle_below(&agent)? };
         self.settle_before_finishing(&agent).await?;
         let agent = self.agent(id)?;

@@ -19,6 +19,8 @@ case "$*" in *"--output-format json"*)
     *"You write git commit messages"*)
       # Writing a commit message: in a code block, as models sometimes do.
       echo "$@" >> "$FAKE_CLAUDE_LOG.commit"
+      # Held while the test says so, as a slow model.
+      while [ -f "$FAKE_CLAUDE_LOG.hold-commit" ]; do sleep 0.05; done
       printf '%s\n' '{"type":"result","is_error":false,"result":"```\nAdd made.txt.\n\nThe task needed the file to exist.\n```"}' ;;
     *name-this*) echo '{"type":"result","is_error":false,"result":"\"Mail filter: ignore case.\""}' ;;
     *name-late*) sleep 4; echo '{"type":"result","is_error":false,"result":"Late but fitting name"}' ;;
@@ -2015,6 +2017,26 @@ async fn a_task_that_merges_when_ready_is_merged_once_its_check_passes() {
     fixture.wait_until(|| fixture.manager.agent(&id).is_err()).await;
     assert_eq!(std::fs::read_to_string(fixture.test.repo.join("made.txt")).unwrap(), "made\n", "merged into main");
     assert!(fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body.starts_with("Merged on its own.")));
+}
+
+#[tokio::test]
+async fn a_message_while_a_task_merges_on_its_own_waits_so_only_what_was_checked_is_merged() {
+    let fixture = Fixture::new("merge-when-ready-message");
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    // The commit message takes its time, as a small model's answer can.
+    let hold = fixture.test.root.join("claude.log.hold-commit");
+    std::fs::write(&hold, "").unwrap();
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.wait_until(|| fixture.test.root.join("claude.log.commit").exists()).await;
+
+    let refused = fixture.manager.send(&id, "please-crash now").unwrap_err();
+    assert!(refused.contains("Vixen is merging this task"), "{refused}");
+    assert!(fixture.manager.merge(&id, "Twice").await.unwrap_err().contains("already"), "nor does it merge twice");
+    std::fs::remove_file(&hold).unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).is_err()).await;
+    assert_eq!(std::fs::read_to_string(fixture.test.repo.join("made.txt")).unwrap(), "made\n", "merged as it was checked");
+    assert_eq!(fixture.log().matches("please-crash").count(), 0, "the message never started a turn");
 }
 
 #[tokio::test]
