@@ -2547,6 +2547,39 @@ async fn in_a_stack_of_three_discarding_the_bottom_task_keeps_its_work_off_the_t
 }
 
 #[tokio::test]
+async fn a_stack_change_that_comes_while_a_branch_is_rebased_is_made_after_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("stack-two-changes");
+    // A rebase in a worktree whose git folder holds `hold-rebase` waits until it's gone.
+    let hook = fixture.test.repo.join(".git/hooks/pre-rebase");
+    std::fs::write(&hook, "#!/bin/sh\nhere=$(git rev-parse --absolute-git-dir)\nwhile [ -f \"$here/hold-rebase\" ]; do touch \"$here/rebasing\"; sleep 0.05; done\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bottom = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&bottom, AgentStatus::Idle).await;
+    let middle = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&bottom)).unwrap().agent.id;
+    let middle_worktree = fixture.wait_for(&middle, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(middle_worktree.join("middle.txt"), "middle\n").unwrap();
+    let top = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&middle)).unwrap().agent.id;
+    let top_worktree = fixture.wait_for(&top, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(top_worktree.join("top.txt"), "top\n").unwrap();
+    let git_dir = PathBuf::from(git::run(&top_worktree, &["rev-parse", "--absolute-git-dir"]).unwrap().trim());
+    std::fs::write(git_dir.join("hold-rebase"), "").unwrap();
+
+    // The bottom task goes: the top one drops its commits, and waits in the middle of that.
+    fixture.manager.discard(&bottom).await.unwrap();
+    fixture.wait_until(|| git_dir.join("rebasing").exists()).await;
+    // Meanwhile the middle task goes too.
+    fixture.manager.discard(&middle).await.unwrap();
+    std::fs::remove_file(git_dir.join("hold-rebase")).unwrap();
+
+    fixture.wait_until(|| fixture.manager.agent(&top).is_ok_and(|agent| agent.restack.is_empty() && !fixture.manager.is_settling(&top))).await;
+    assert!(!top_worktree.join("made.txt").exists() && !top_worktree.join("middle.txt").exists(), "neither discarded task's work is left");
+    assert_eq!(std::fs::read_to_string(top_worktree.join("top.txt")).unwrap(), "top\n", "its own work stays");
+    fixture.manager.merge(&top, "Add top").await.unwrap();
+    assert!(!fixture.test.repo.join("middle.txt").exists() && !fixture.test.repo.join("made.txt").exists(), "nor does it reach main");
+}
+
+#[tokio::test]
 async fn a_task_merged_after_main_moved_on_has_its_old_commits_taken_off_the_tasks_built_on_it() {
     let fixture = Fixture::new("stack-merged-rebased");
     let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;

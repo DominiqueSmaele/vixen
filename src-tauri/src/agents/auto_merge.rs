@@ -129,7 +129,18 @@ impl AgentManager {
         self.advancing.lock().unwrap().remove(id);
     }
 
+    /// `advance`, in the background.
+    pub(super) fn advance_soon(&self, id: &str) {
+        let Some(this) = self.this.upgrade() else { return };
+        let id = id.to_string();
+        tauri::async_runtime::spawn(async move { this.advance(&id).await });
+    }
+
     async fn advance_once(self: &Arc<Self>, id: &str) {
+        // Its branch is changing for its stack: that settle moves merging along when it's done.
+        if self.is_settling(id) {
+            return;
+        }
         let Ok(agent) = self.agent(id) else { return };
         let wish = agent.merge_when_ready.clone();
         if !wish.on || agent.status != AgentStatus::Idle || agent.archived.is_some() || agent.looking || agent.base_commit.is_empty() || agent.check.failures > 0 {

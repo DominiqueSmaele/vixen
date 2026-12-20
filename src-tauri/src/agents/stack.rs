@@ -294,7 +294,11 @@ impl AgentManager {
             })
             .await;
         }
-        let Some(_settling) = self.start_settling(id) else { return Ok(()) };
+        Ok(())
+    }
+
+    /// `settle_stack`, once the task is marked as having its branch changed.
+    async fn settle_marked(&self, id: &str) -> Result<(), String> {
         // Marked, nothing can start it working now; it might have started meanwhile.
         let agent = self.agent(id)?;
         if busy(&agent) {
@@ -303,18 +307,26 @@ impl AgentManager {
         if let Some(dropped) = agent.restack.drop.clone() {
             let (worktree, base, branch) = (agent.worktree.clone(), agent.base_branch.clone(), agent.branch.clone());
             let title = dropped.title.clone();
-            let (commit, replaced) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), String> {
+            let handled = dropped.clone();
+            let (commit, replaced, tip) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>, String), String> {
                 let pushed = git::remote_tip(&worktree, &branch);
                 let commit = drop_discarded(&worktree, &base, &dropped)?;
                 // Origin's copy has commits the branch no longer has: its next push replaces them.
                 let replaced = pushed.filter(|tip| git::run(&worktree, &["merge-base", "--is-ancestor", tip, "HEAD"]).is_err());
-                Ok((commit, replaced))
+                let tip = git::run(&worktree, &["rev-parse", "HEAD"])?.trim().to_string();
+                Ok((commit, replaced, tip))
             })
             .await
             .map_err(|e| e.to_string())??;
             let _ = self.update(id, |saved| {
+                match &mut saved.agent.restack.drop {
+                    Some(owed) if *owed == handled => saved.agent.restack.drop = None,
+                    // Another change came while this one was made. Where its own work starts
+                    // moved with this rebase, so what comes off moves with it.
+                    Some(owed) if owed.upto == saved.agent.base_commit => owed.upto.clone_from(&commit),
+                    _ => {}
+                }
                 saved.agent.base_commit = commit;
-                saved.agent.restack.drop = None;
                 saved.agent.restack.told = false;
                 // The oldest is what origin still has, if it was rewritten twice before a push.
                 if saved.agent.restack.replaces.is_none() {
@@ -322,14 +334,17 @@ impl AgentManager {
                 }
             });
             let _ = self.note(id, format!("Took the commits of “{title}” off this branch."), false);
-            self.rewritten(&agent, &title);
+            self.rewritten(&agent, &title, &tip);
         }
         if let Some(title) = agent.restack.pull.clone() {
             let (worktree, branch, own) = (agent.worktree.clone(), agent.branch.clone(), agent.title.clone());
             let shown = title.clone();
             tokio::task::spawn_blocking(move || take_merged(&worktree, &branch, &own, &shown)).await.map_err(|e| e.to_string())??;
             let _ = self.update(id, |saved| {
-                saved.agent.restack.pull = None;
+                // Only what was taken in: another merge on GitHub meanwhile is fetched next time.
+                if saved.agent.restack.pull.as_ref() == Some(&title) {
+                    saved.agent.restack.pull = None;
+                }
                 saved.agent.restack.told = false;
             });
             let _ = self.note(id, format!("Took in “{title}”, which was merged into this branch on GitHub."), false);
@@ -338,15 +353,16 @@ impl AgentManager {
         self.measure(id).await
     }
 
-    /// Task `below`'s branch was rewritten without the commits of “`title`”: the tasks built on
-    /// it still have them, and its old copies of its own. They go on top of the new branch.
-    fn rewritten(&self, below: &Agent, title: &str) {
+    /// Task `below`'s branch was rewritten without the commits of “`title`”, to `tip`: the tasks
+    /// built on it still have them, and its old copies of its own. They go on top of `tip`,
+    /// which stays there should that task's branch go meanwhile.
+    fn rewritten(&self, below: &Agent, title: &str, tip: &str) {
         for id in self.above(&below.id) {
             let marked = self.update(&id, |saved| {
                 if saved.agent.base_commit.is_empty() {
                     return None;
                 }
-                saved.agent.restack.drop = Some(Dropped { title: title.to_string(), upto: saved.agent.base_commit.clone(), onto: Some(below.branch.clone()) });
+                saved.agent.restack.drop = Some(Dropped { title: title.to_string(), upto: saved.agent.base_commit.clone(), onto: Some(tip.to_string()) });
                 saved.agent.restack.told = false;
                 let text = format!("“{}”, which this task builds on, lost the commits of “{title}”. Vixen takes them off this branch too.", below.title);
                 Some(saved.transcript.push(Entry::Notice { text, is_error: false }))
