@@ -5,7 +5,8 @@
 //!
 //! The installed Vixen and its debug build keep their worktrees under the same root, and
 //! neither knows the other's tasks: a folder counts as left over only when no task of either
-//! owns it.
+//! owns it. A Vixen started on another data folder has a worktree root of its own (see
+//! `config::worktree_root`), so it never mistakes their tasks for leftovers.
 
 use super::{AgentManager, Role, Stamp, git};
 use serde::{Deserialize, Serialize};

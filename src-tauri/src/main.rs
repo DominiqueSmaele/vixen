@@ -1653,8 +1653,9 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let data_dir: PathBuf = match std::env::var_os("VIXEN_DATA_DIR") {
-                Some(dir) => PathBuf::from(dir),
+            let custom_data_dir = std::env::var_os("VIXEN_DATA_DIR").map(PathBuf::from);
+            let data_dir: PathBuf = match &custom_data_dir {
+                Some(dir) => dir.clone(),
                 None => config::data_folder(&app.path().app_data_dir()?),
             };
             std::fs::create_dir_all(&data_dir)?;
@@ -1680,7 +1681,8 @@ fn main() {
             app.manage(browser.clone());
 
             let home = app.path().home_dir()?;
-            let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), home.join(".vixen").join("worktrees"), move || {
+            let worktree_root = config::worktree_root(&home, custom_data_dir.as_deref());
+            let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), worktree_root, move || {
                 let env = agents::shell_env::login_environment();
                 let fallback = home.join(".local").join("bin").join("claude");
                 let claude = agents::shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback);

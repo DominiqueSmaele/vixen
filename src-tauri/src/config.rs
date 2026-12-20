@@ -15,6 +15,17 @@ pub fn data_folder(standard: &Path) -> PathBuf {
     with_suffix(standard, BUILD_SUFFIX)
 }
 
+/// Where this Vixen makes its tasks' worktrees. The installed app and its debug build share
+/// `~/.vixen/worktrees`, and each spares the other's tasks when it clears leftover folders. A
+/// data folder given with `VIXEN_DATA_DIR` (the app tests, or a second Vixen) can't tell
+/// whose tasks are whose there, so it keeps its worktrees inside itself.
+pub fn worktree_root(home: &Path, custom_data_dir: Option<&Path>) -> PathBuf {
+    match custom_data_dir {
+        Some(data_dir) => data_dir.join("worktrees"),
+        None => home.join(".vixen").join("worktrees"),
+    }
+}
+
 fn with_suffix(folder: &Path, suffix: &str) -> PathBuf {
     let mut name = folder.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
@@ -483,6 +494,17 @@ mod tests {
         assert_eq!(with_suffix(standard, ""), standard, "the installed app keeps the folder macOS gives it");
         assert_eq!(with_suffix(standard, ".dev"), Path::new("/Users/me/Library/Application Support/be.vulpo.vixen.dev"));
         assert_eq!(data_folder(standard), Path::new("/Users/me/Library/Application Support/be.vulpo.vixen.dev"), "tests are a debug build");
+    }
+
+    #[test]
+    fn a_data_folder_given_by_hand_keeps_its_worktrees_apart_from_the_installed_vixens() {
+        let home = Path::new("/Users/me");
+        assert_eq!(worktree_root(home, None), Path::new("/Users/me/.vixen/worktrees"), "installs keep the root they always had");
+        assert_eq!(
+            worktree_root(home, Some(Path::new("/tmp/smoke/fresh"))),
+            Path::new("/tmp/smoke/fresh/worktrees"),
+            "so clearing leftovers can't reach the installed Vixen's tasks"
+        );
     }
 
     #[test]
