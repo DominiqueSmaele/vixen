@@ -3,6 +3,7 @@
 
 import { $, call, escapeHtml, showDialog, spendingNames } from './app.ts';
 import type { History } from './rust/History.ts';
+import { selectMenuHtml } from './select-menu.ts';
 import { type Row, type Summary, Usage } from './usage-logic.ts';
 
 /** The stretch shown last, kept while Vixen runs. */
@@ -64,16 +65,22 @@ async function renderHistory(): Promise<void> {
 
 /** Open the usage history on the stretch of days shown last. */
 async function openUsageHistory(): Promise<void> {
-    const options = Usage.RANGES.map((range) => `<option value="${range.days}" ${range.days === shownDays ? 'selected' : ''}>${escapeHtml(range.label)}</option>`).join('');
+    const range = selectMenuHtml({
+        id: 'usage-range',
+        name: 'Days shown',
+        value: String(shownDays),
+        options: Usage.RANGES.map((choice) => ({ value: String(choice.days), label: choice.label })),
+        className: 'usage-range',
+    });
     const closed = showDialog({
         title: 'Usage history',
         wide: true,
-        body: `<select class="input usage-range" id="usage-range" aria-label="Days shown">${options}</select><div class="usage-history" id="usage-history"></div>`,
+        body: `${range}<div class="usage-history" id="usage-history"></div>`,
         actions: [{ label: 'Close', value: null }],
     });
-    const range = $<HTMLSelectElement>('#usage-range');
-    range?.addEventListener('change', () => {
-        shownDays = Number(range.value);
+    const picked = $<HTMLInputElement>('#usage-range');
+    picked?.addEventListener('change', () => {
+        shownDays = Number(picked.value);
         void renderHistory().catch(() => {});
     });
     await renderHistory().catch(() => {});

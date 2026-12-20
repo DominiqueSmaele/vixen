@@ -325,6 +325,43 @@ export class Page {
         return this.eval<boolean>('document.documentElement.scrollWidth > window.innerWidth');
     }
 
+    /** Click open the form dropdown that keeps its value in `#id`, and wait until its menu is in place, its pick highlighted. */
+    async openMenu(id: string): Promise<void> {
+        await this.click(`#${id} ~ [data-select-toggle]`);
+        await this.waitFor(
+            `!!document.activeElement?.matches('.select-menu.open [data-select-value]') && document.activeElement.closest('.select-menu').querySelector(':scope > input').id === '${id}'`,
+            `the menu of #${id} to open`,
+        );
+    }
+
+    /** How far the open form dropdown's menu is from its button: its left edges, and the gap between them, above or below. */
+    async menuOffset(): Promise<{ left: number; gap: number }> {
+        return this.eval(`(() => {
+            const open = document.querySelector('.select-menu.open');
+            const button = open.querySelector('[data-select-toggle]').getBoundingClientRect();
+            const menu = open.querySelector('[role="listbox"]').getBoundingClientRect();
+            return { left: Math.round(menu.left - button.left), gap: Math.round(menu.top >= button.bottom ? menu.top - button.bottom : button.top - menu.bottom) };
+        })()`);
+    }
+
+    /** Pick `value` in the form dropdown that keeps it in `#id` (select-menu.ts), with the mouse as a person would. */
+    async pick(id: string, value: string): Promise<void> {
+        await this.openMenu(id);
+        await this.click(`.select-menu.open > [role="listbox"] [data-select-value="${value}"]`);
+        await this.waitFor(`document.querySelector('#${id}').value === '${value}' && !document.querySelector('.select-menu.open')`, `${value} to be picked in #${id}`);
+    }
+
+    /** Whether the middle of what `selector` matches is what a click there would reach: nothing covers it or cuts it off. */
+    async onTop(selector: string): Promise<boolean> {
+        return this.eval<boolean>(`(() => {
+            const element = document.querySelector(${JSON.stringify(selector)});
+            if (!element) return false;
+            const box = element.getBoundingClientRect();
+            const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+            return !!hit && (hit === element || element.contains(hit));
+        })()`);
+    }
+
     async visible(selector: string): Promise<boolean> {
         return this.eval<boolean>(
             `(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return false; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; })()`,

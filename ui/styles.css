@@ -327,22 +327,6 @@ h1 {
     box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-/* A dropdown that looks like the other fields, with a chevron in the theme's colours:
-   WebKit's own is a bevelled macOS button that ignores the dark theme. */
-select.input {
-    -webkit-appearance: none;
-    appearance: none;
-    padding-right: 30px;
-    background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
-    background-position:
-        right 15px center,
-        right 10px center;
-    background-size: 5px 5px;
-    background-repeat: no-repeat;
-    font: inherit;
-    cursor: pointer;
-}
-
 .input-port {
     width: 92px;
     font-family: var(--mono);
@@ -2343,6 +2327,50 @@ svg.provider-icon.plain {
     color: #fff;
 }
 
+/* Form dropdowns (select-menu.ts), in place of WebKit's own, which ignores the theme. As wide
+   as the field, with the menu over the window, so a dialog that scrolls doesn't cut it off. */
+.select-menu .dropdown-button {
+    width: 100%;
+    min-width: 0;
+    border-radius: 7px;
+    outline: none;
+    transition:
+        border-color 0.15s,
+        box-shadow 0.15s;
+}
+
+.select-menu .dropdown-button:focus-visible {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.select-menu .dropdown-menu {
+    position: fixed;
+    right: auto;
+}
+
+/* The pointer and the arrow keys move one highlight. */
+.select-menu .dropdown-option:focus {
+    outline: none;
+    background: var(--accent);
+    color: #fff;
+}
+
+.select-menu .dropdown-option:focus svg {
+    color: #fff;
+}
+
+/* Every option has the check, shown on the picked one: the menu keeps its width as the pick changes. */
+.select-menu .dropdown-option:not(.selected) svg {
+    visibility: hidden;
+}
+
+.select-menu .dropdown-option:disabled,
+.select-menu .dropdown-option:disabled:hover {
+    background: transparent;
+    color: var(--faint);
+}
+
 /* ---- Drawer -------------------------------------------------------------- */
 
 .drawer-backdrop {
@@ -2810,9 +2838,13 @@ svg.provider-icon.plain {
 }
 
 /* The usage history: a chart of each day's spending over the breakdowns. */
-.input.usage-range {
-    width: auto;
+.select-menu.usage-range {
+    display: inline-block;
     margin-bottom: 14px;
+}
+
+.usage-range .dropdown-button {
+    min-width: 150px;
 }
 
 .usage-history {
