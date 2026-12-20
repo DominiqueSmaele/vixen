@@ -183,19 +183,22 @@ pub fn remote_of(repo: &Path, branch: &str) -> Option<String> {
     })
 }
 
-/// Fetch one remote branch, such as origin/main, giving up quietly after a while.
-pub fn fetch_branch(repo: &Path, remote_branch: &str) {
-    let Some((remote, branch)) = remote_branch.split_once('/') else { return };
-    let Ok(mut child) = fetch_command(repo, &[remote, branch]).spawn() else { return };
+/// Fetch one remote branch, such as origin/main, giving up quietly after a while. True when
+/// it was fetched.
+pub fn fetch_branch(repo: &Path, remote_branch: &str) -> bool {
+    let Some((remote, branch)) = remote_branch.split_once('/') else { return false };
+    let Ok(mut child) = fetch_command(repo, &[remote, branch]).spawn() else { return false };
     let deadline = std::time::Instant::now() + FETCH_BRANCH_TIMEOUT;
     while std::time::Instant::now() < deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return false,
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     crate::process::signal_group(child.id(), libc::SIGKILL);
     let _ = child.wait();
+    false
 }
 
 /// Where a new agent's branch off `branch` starts: what is pushed to the remote branch it

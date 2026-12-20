@@ -123,7 +123,13 @@ impl AgentManager {
 
     /// The open tasks built on task `id`.
     pub(super) fn above(&self, id: &str) -> Vec<String> {
-        self.agents.lock().unwrap().values().filter(|saved| saved.agent.stacked_on.as_deref() == Some(id)).map(|saved| saved.agent.id.clone()).collect()
+        self.agents
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|saved| saved.agent.stacked_on.as_deref() == Some(id) && saved.agent.archived.is_none())
+            .map(|saved| saved.agent.id.clone())
+            .collect()
     }
 
     /// `below` left: merged into its base branch, squashed into it on GitHub, or thrown away.
@@ -132,8 +138,15 @@ impl AgentManager {
     pub(super) fn restack(&self, below: &Agent, left: &Left) {
         // In a stack of three, the top task builds on the bottom one now.
         let under = self.below(below).map(|under| under.id);
-        let above: Vec<Agent> =
-            self.agents.lock().unwrap().values().filter(|saved| saved.agent.stacked_on.as_deref() == Some(below.id.as_str())).map(|saved| saved.agent.clone()).collect();
+        // An archived one has no worktree to change: it's left as it was.
+        let above: Vec<Agent> = self
+            .agents
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|saved| saved.agent.stacked_on.as_deref() == Some(below.id.as_str()) && saved.agent.archived.is_none())
+            .map(|saved| saved.agent.clone())
+            .collect();
         let base = &below.base_branch;
         for agent in above {
             let dropping = *left != Left::Merged && !agent.base_commit.is_empty();
@@ -185,7 +198,10 @@ impl AgentManager {
         let repo = self.project(&agent.project_id).ok()?.path;
         let (base, head) = (format!("origin/{}", agent.base_branch), if head.is_empty() { agent.branch.clone() } else { head.to_string() });
         tokio::task::spawn_blocking(move || {
-            git::fetch_branch(&repo, &base);
+            // An old copy of the base can't tell a merge from a squash: left as it is.
+            if !git::fetch_branch(&repo, &base) {
+                return None;
+            }
             git::run(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{base}")]).ok()?;
             // A head Vixen doesn't have can't be told apart: left as it is.
             git::run(&repo, &["cat-file", "-e", &format!("{head}^{{commit}}")]).ok()?;
@@ -271,7 +287,12 @@ impl AgentManager {
             .collect();
         if !wanted.is_empty() {
             let worktree = agent.worktree.clone();
-            let _ = tokio::task::spawn_blocking(move || wanted.iter().for_each(|remote| git::fetch_branch(&worktree, remote))).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                for remote in &wanted {
+                    git::fetch_branch(&worktree, remote);
+                }
+            })
+            .await;
         }
         let Some(_settling) = self.start_settling(id) else { return Ok(()) };
         // Marked, nothing can start it working now; it might have started meanwhile.

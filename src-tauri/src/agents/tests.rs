@@ -2200,6 +2200,35 @@ async fn a_task_squashed_by_hand_on_github_has_its_commits_taken_off_the_tasks_b
 }
 
 #[tokio::test]
+async fn a_merge_on_github_vixen_cant_fetch_is_taken_as_a_merge_not_a_squash() {
+    let fixture = Fixture::new("stack-merged-unfetched");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let below_view = fixture.wait_for(&below, AgentStatus::Idle).await;
+    fixture.manager.open_pull_request(&below, "Add made.txt").await.unwrap();
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+
+    // Merged on GitHub as it was, but the network is down: Vixen's copy of main is old.
+    let head = git::run(&fixture.test.repo, &["rev-parse", &below_view.agent.branch]).unwrap().trim().to_string();
+    git::run(&remote, &["update-ref", "refs/heads/main", &head]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "set-url", "origin", fixture.test.root.join("unreachable.git").to_str().unwrap()]).unwrap();
+    std::fs::write(root.join("pr.json"), json!({"state": "MERGED", "headRefOid": head, "reviews": [], "comments": [], "statusCheckRollup": []}).to_string()).unwrap();
+    fixture.manager.check_pull_requests().await;
+
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.base_branch == "main")).await;
+    let said = entry_texts(&fixture.manager.transcript(&above).unwrap());
+    assert!(said.contains("was merged, so this task builds on main") && !said.contains("squashed"), "{said}");
+    assert!(fixture.manager.agent(&above).unwrap().restack.drop.is_none(), "nothing comes off its branch");
+    assert!(git::run(&worktree, &["merge-base", "--is-ancestor", &head, "HEAD"]).is_ok());
+}
+
+#[tokio::test]
 async fn after_the_task_below_is_discarded_the_task_on_top_still_pushes_to_its_pull_request() {
     let fixture = Fixture::new("stack-discarded-push");
     let remote = fixture.test.root.join("remote.git");
@@ -2290,6 +2319,12 @@ async fn a_task_others_build_on_stays_out_of_the_archive_and_a_fork_builds_on_th
     let entry = fixture.manager.transcript(&above).unwrap().iter().position(|entry| matches!(entry, Entry::User { .. })).unwrap();
     let fork = fixture.manager.fork(&above, Some(entry)).unwrap().agent;
     assert_eq!(fork.stacked_on.as_deref(), Some(below.as_str()), "it moves with the task it was forked from");
+
+    // Once the tasks on top are archived themselves, nothing builds on it any more.
+    fixture.wait_until(|| fixture.manager.agent(&fork.id).is_ok_and(|agent| agent.status != AgentStatus::Preparing)).await;
+    fixture.manager.archive(&fork.id).await.unwrap();
+    fixture.manager.archive(&above).await.unwrap();
+    fixture.manager.archive(&below).await.unwrap();
 }
 
 fn stacked_on(id: &str) -> Picks {
