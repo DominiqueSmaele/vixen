@@ -1666,20 +1666,29 @@ impl AgentManager {
         Ok(())
     }
 
-    pub async fn diff(&self, id: &str) -> Result<Vec<diff::FileDiff>, String> {
+    /// The agent's changes, and the fingerprint of the files they show, which `merge_reviewed` takes.
+    pub async fn diff(&self, id: &str) -> Result<diff::AgentDiff, String> {
         let (worktree, base) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone()))?;
         if base.is_empty() {
-            return Ok(Vec::new());
+            return Ok(diff::AgentDiff { files: Vec::new(), fingerprint: String::new() });
         }
-        let (raw, _) = tokio::task::spawn_blocking(move || git::diff(&worktree, &base)).await.map_err(|e| e.to_string())??;
-        Ok(diff::parse(&raw))
+        let (raw, fingerprint) = tokio::task::spawn_blocking(move || git::diff(&worktree, &base)).await.map_err(|e| e.to_string())??;
+        Ok(diff::AgentDiff { files: diff::parse(&raw), fingerprint })
     }
 
     /// Commit everything with `message`, or one written for it when it's empty, put it on top
     /// of the base branch, push, and clean up.
     pub async fn merge(&self, id: &str, message: &str) -> Result<String, String> {
         let _finishing = self.start_finishing(id).ok_or("Vixen is merging this task already.")?;
-        Box::pin(self.merge_finishing(id, message)).await
+        Box::pin(self.merge_finishing(id, message, None)).await
+    }
+
+    /// `merge`, of only the files the user looked at: `reviewed` is the fingerprint `diff` gave.
+    /// When the files changed since, as an agent told something while the merge dialog was
+    /// open, nothing is merged.
+    pub async fn merge_reviewed(&self, id: &str, message: &str, reviewed: &str) -> Result<String, String> {
+        let _finishing = self.start_finishing(id).ok_or("Vixen is merging this task already.")?;
+        Box::pin(self.merge_finishing(id, message, Some(reviewed.to_string()))).await
     }
 
     /// Mark task `id` as being merged until the guard is dropped; None when it is already.
@@ -1687,8 +1696,9 @@ impl AgentManager {
         self.finishing.lock().unwrap().insert(id.to_string()).then(|| Finishing { manager: self, id: id.to_string() })
     }
 
-    /// `merge`, for a caller that marked the task as being merged already.
-    pub(super) async fn merge_finishing(&self, id: &str, message: &str) -> Result<String, String> {
+    /// `merge`, for a caller that marked the task as being merged already. With `reviewed`, only
+    /// while the files are still those (`git::fingerprint`).
+    pub(super) async fn merge_finishing(&self, id: &str, message: &str, reviewed: Option<String>) -> Result<String, String> {
         let (agent, project) = self.finishable(id)?;
         if agent.role == Role::Reviewer {
             return Err("A reviewer changes nothing, so there's nothing to merge.".into());
@@ -1705,10 +1715,10 @@ impl AgentManager {
         // An empty message is written from the changes.
         let message = self.message_or_written(&agent, message, false).await;
         if agent.role == Role::Worker {
-            return self.merge_into_parent(id, &message).await;
+            return self.merge_into_parent(id, &message, reviewed).await;
         }
         if let Some(below) = below {
-            return self.merge_into(id, &below, &message).await;
+            return self.merge_into(id, &below, &message, reviewed).await;
         }
         self.clear_children_for_merge(id).await?;
         self.kill(id);
@@ -1719,7 +1729,7 @@ impl AgentManager {
         let merging = agent.clone();
         let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
             let agent = merging;
-            git::commit_all(&agent.worktree, &message)?;
+            git::commit_reviewed(&agent.worktree, &message, reviewed.as_deref())?;
             let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
             git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch)?;
             // Rebased onto a base that moved on, its commits went in as new ones.

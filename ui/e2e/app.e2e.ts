@@ -2502,6 +2502,21 @@ test('a new task is built on top of another from its Commit menu, says so on a c
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task below to open');
 });
 
+test('merging sends back the files the user saw as the dialog opened, so later changes are not merged', async () => {
+    const lead = agent({ id: 'cart', project_id: 'shop', title: 'Speed up the cart', role: 'lead', base_commit: 'abc', status: 'idle' });
+    const worker = agent({ id: 'cart-worker', project_id: 'shop', title: 'Cache the prices', role: 'worker', parent_id: 'cart', base_commit: 'abc', status: 'idle' });
+    const page = await open({ agents: [lead, worker], transcripts: { cart: [{ kind: 'user', text: 'Speed up the cart.' }], 'cart-worker': [] } });
+    await openTask(page, 'cart-worker');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Commit and Merge into Lead');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the merge dialog');
+    expect(await page.calls('agent_diff'), 'the files as they are when the dialog opens').not.toEqual([]);
+    await page.clickText('#dialog button', 'Commit & merge');
+    await page.waitFor(`window.vixenFake.callsOf('merge_agent').length === 1`, 'the merge');
+    const [merged] = await page.calls('merge_agent');
+    expect(merged).toMatchObject({ id: 'cart-worker', reviewed: 'reviewed-files' });
+});
+
 test('review changes is greyed out while a reviewer of the task is at work, and offered again once it is done', async () => {
     const author = agent({ id: 'cart', project_id: 'shop', title: 'Speed up the cart', base_commit: 'abc', status: 'idle' });
     const reviewer = agent({

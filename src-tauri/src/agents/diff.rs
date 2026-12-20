@@ -45,6 +45,16 @@ pub struct FileDiff {
     pub hunks: Vec<Hunk>,
 }
 
+/// What the diff view shows: the agent's changes, and which files they are of.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct AgentDiff {
+    pub files: Vec<FileDiff>,
+    /// The files shown (`git::fingerprint`), which merging gets back: it merges only these.
+    /// Empty when there's no worktree yet.
+    pub fingerprint: String,
+}
+
 pub fn parse(diff: &str) -> Vec<FileDiff> {
     let mut files: Vec<FileDiff> = Vec::new();
     let (mut old_number, mut new_number) = (0u32, 0u32);

@@ -238,7 +238,8 @@ impl AgentManager {
         }
 
         let title = agent.title.clone();
-        match self.merge_finishing(id, "").await {
+        // Only the files checked and reviewed above, also once the message is written.
+        match self.merge_finishing(id, "", Some(files)).await {
             Ok(summary) => self.host.notify(Alert::Finished, &title, &format!("Merged on its own. {summary}")),
             Err(error) => self.give_up(id, &format!("Vixen couldn't merge it: {error}")),
         }

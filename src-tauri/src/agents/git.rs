@@ -396,6 +396,27 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Why a merge refuses files that changed after the user looked at them.
+pub const CHANGED_SINCE_REVIEW: &str = "The files changed since you looked at them, so nothing was merged. Look at the changes again, then merge.";
+
+/// `commit_all`, only while the worktree holds the files `reviewed` names (a `fingerprint`), so
+/// what is committed is what was looked at. Otherwise nothing is committed and the files stay.
+pub fn commit_reviewed(worktree: &Path, message: &str, reviewed: Option<&str>) -> Result<bool, String> {
+    let Some(reviewed) = reviewed else { return commit_all(worktree, message) };
+    if fingerprint(worktree)? != reviewed {
+        return Err(CHANGED_SINCE_REVIEW.into());
+    }
+    let committed = commit_all(worktree, message)?;
+    // Changed between the look and the commit: the commit is undone, the files stay as they are.
+    if run(worktree, &["rev-parse", "HEAD^{tree}"])?.trim() != reviewed {
+        if committed {
+            run(worktree, &["reset", "--soft", "--quiet", "HEAD~1"])?;
+        }
+        return Err(CHANGED_SINCE_REVIEW.into());
+    }
+    Ok(committed)
+}
+
 /// Replay the agent's branch onto `target` and fast-forward the main checkout to it.
 pub fn merge(repo: &Path, worktree: &Path, branch: &str, target: &str) -> Result<(), String> {
     let checked_out = current_branch(repo)?;
@@ -636,6 +657,24 @@ pub mod tests {
         assert!(commit_all(&worktree, "Agent commit").unwrap());
 
         assert!(diff(&worktree, &base).unwrap().0.contains("+done"));
+    }
+
+    #[test]
+    fn a_reviewed_commit_holds_exactly_the_reviewed_files_and_refuses_files_added_since() {
+        let test = TestRepo::new("commit-reviewed");
+        let worktree = test.worktree("one");
+        create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        std::fs::write(worktree.join("a.txt"), "a\n").unwrap();
+        let reviewed = fingerprint(&worktree).unwrap();
+        assert!(commit_reviewed(&worktree, "Add a", Some(&reviewed)).unwrap());
+        assert_eq!(run(&worktree, &["rev-parse", "HEAD^{tree}"]).unwrap().trim(), reviewed, "the commit holds exactly the reviewed files");
+
+        // A file that turned up after the look is never committed.
+        std::fs::write(worktree.join("b.txt"), "b\n").unwrap();
+        let tip = run(&worktree, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(commit_reviewed(&worktree, "Add b", Some(&reviewed)).unwrap_err(), CHANGED_SINCE_REVIEW);
+        assert_eq!(run(&worktree, &["rev-parse", "HEAD"]).unwrap(), tip);
+        assert!(worktree.join("b.txt").exists());
     }
 
     #[test]

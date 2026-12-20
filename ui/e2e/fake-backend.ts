@@ -7,6 +7,7 @@ import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
 import type { CliView } from '../rust/CliView.ts';
 import type { Entry } from '../rust/Entry.ts';
+import type { AgentDiff } from '../rust/AgentDiff.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
 import type { FoundProject } from '../rust/FoundProject.ts';
 import type { Kind } from '../rust/Kind.ts';
@@ -865,7 +866,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'agent_transcript':
             return state.transcripts[id] ?? [];
         case 'agent_diff':
-            return diff;
+            return { files: diff, fingerprint: 'reviewed-files' } satisfies AgentDiff;
         case 'agent_dev_server':
             return { running: false, url: null, command: null, logs: [] };
         case 'project_branches':

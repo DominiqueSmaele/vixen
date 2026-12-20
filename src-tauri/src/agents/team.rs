@@ -275,15 +275,16 @@ impl AgentManager {
     }
 
     /// Commit a worker's work and merge its branch into its lead's, in the lead's worktree.
-    pub(super) async fn merge_into_parent(&self, id: &str, message: &str) -> Result<String, String> {
+    pub(super) async fn merge_into_parent(&self, id: &str, message: &str, reviewed: Option<String>) -> Result<String, String> {
         let worker = self.agent(id)?;
         let lead = self.agent(worker.parent_id.as_deref().ok_or("This worker has no lead.")?).map_err(|_| "Its lead is gone.".to_string())?;
-        self.merge_into(id, &lead, message).await
+        self.merge_into(id, &lead, message, reviewed).await
     }
 
     /// Commit an agent's work and merge its branch into another agent's, in that agent's worktree:
-    /// a worker's into its lead's, a stacked task's into the one it builds on.
-    pub(super) async fn merge_into(&self, id: &str, lead: &Agent, message: &str) -> Result<String, String> {
+    /// a worker's into its lead's, a stacked task's into the one it builds on. With `reviewed`,
+    /// only while its files are still those (`git::fingerprint`).
+    pub(super) async fn merge_into(&self, id: &str, lead: &Agent, message: &str, reviewed: Option<String>) -> Result<String, String> {
         let worker = self.agent(id)?;
         let project = self.project(&worker.project_id)?;
         self.clear_children_for_merge(id).await?;
@@ -299,7 +300,7 @@ impl AgentManager {
             format!("This task conflicts with “{}”, which it builds on, so nothing was merged. Update it from {}, or ask its agent to, then try again.", lead.title, lead.branch)
         };
         let merged = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            git::commit_all(&from, &message)?;
+            git::commit_reviewed(&from, &message, reviewed.as_deref())?;
             if let Err(error) = git::run(&into, &["merge", "--no-edit", &branch]) {
                 let _ = git::run(&into, &["merge", "--abort"]);
                 return Err(format!("{conflict}\n\n{error}"));
