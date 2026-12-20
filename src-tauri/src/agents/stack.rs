@@ -53,6 +53,9 @@ pub(super) enum Left {
     Squashed {
         onto: String,
     },
+    /// Merged here after a rebase onto a base branch that had moved on: its commits went in
+    /// as new ones.
+    Rebased,
     Discarded,
 }
 
@@ -138,6 +141,9 @@ impl AgentManager {
                 Left::Merged => format!("“{}” was merged, so this task builds on {base} now.", below.title),
                 Left::Squashed { .. } => {
                     format!("“{}” was squashed into {base} on GitHub, so this task builds on {base} now. Vixen takes its original commits off this branch.", below.title)
+                }
+                Left::Rebased => {
+                    format!("“{}” was merged into {base} as new commits, so this task builds on {base} now. Vixen takes its old commits off this branch.", below.title)
                 }
                 Left::Discarded => format!("“{}” was discarded, so this task builds on {base} now. Vixen takes that task's commits off this branch.", below.title),
             };

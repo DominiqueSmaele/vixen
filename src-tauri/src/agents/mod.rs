@@ -1606,23 +1606,29 @@ impl AgentManager {
 
         let repo = project.path.clone();
         let merging = agent.clone();
-        let merged = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
             let agent = merging;
             git::commit_all(&agent.worktree, &message)?;
+            let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
             git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch)?;
-            Ok(if git::has_remote(&repo) {
+            // Rebased onto a base that moved on, its commits went in as new ones.
+            let rebased = git::run(&repo, &["merge-base", "--is-ancestor", &tip, &agent.base_branch]).is_err();
+            let pushed = if git::has_remote(&repo) {
                 match git::push(&repo, &agent.base_branch) {
                     Ok(()) => format!("Merged into {} and pushed.", agent.base_branch),
                     Err(error) => format!("Merged into {}, but the push failed: {error}", agent.base_branch),
                 }
             } else {
                 format!("Merged into {}. There's no remote to push to.", agent.base_branch)
-            })
+            };
+            Ok((pushed, rebased))
         })
         .await
         .map_err(|e| e.to_string())?;
+        let mut rebased = false;
         let outcome = match merged {
-            Ok(pushed) => {
+            Ok((pushed, moved)) => {
+                rebased = moved;
                 // Only once the work is safely merged: teardown may throw away what's in the worktree.
                 let teardown = self.run_teardown_scripts(id).await;
                 let repo = project.path.clone();
@@ -1645,7 +1651,7 @@ impl AgentManager {
             Ok(summary) => {
                 self.release(id).await;
                 self.followers_go(id);
-                self.ended(&agent, true);
+                self.ended_as(&agent, if rebased { &stack::Left::Rebased } else { &stack::Left::Merged });
                 self.forget(id);
                 self.refresh_project(&project.id);
                 Ok(summary)

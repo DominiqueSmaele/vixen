@@ -2445,6 +2445,27 @@ async fn in_a_stack_of_three_discarding_the_bottom_task_keeps_its_work_off_the_t
 }
 
 #[tokio::test]
+async fn a_task_merged_after_main_moved_on_has_its_old_commits_taken_off_the_tasks_built_on_it() {
+    let fixture = Fixture::new("stack-merged-rebased");
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+    // Main moves on, so merging the task below rebases its commits into new ones.
+    std::fs::write(fixture.test.repo.join("other.txt"), "other\n").unwrap();
+    git::run(&fixture.test.repo, &["add", "other.txt"]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Other work"]).unwrap();
+
+    fixture.manager.merge(&below, "Add made.txt").await.unwrap();
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("Took the commits of")).await;
+    assert!(entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("as new commits"));
+    assert_eq!(git::run(&worktree, &["rev-list", "--count", "main..HEAD"]).unwrap().trim(), "0", "none of the old copies are left");
+    assert!(worktree.join("made.txt").is_file() && worktree.join("other.txt").is_file(), "it builds on main as it is now");
+    assert_eq!(std::fs::read_to_string(worktree.join("more.txt")).unwrap(), "more\n", "its own work stays");
+}
+
+#[tokio::test]
 async fn a_stacked_task_is_not_merged_or_pushed_while_the_task_below_works() {
     let fixture = Fixture::new("stack-below-busy");
     let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
