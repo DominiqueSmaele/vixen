@@ -61,10 +61,27 @@ function groupFor(path: string, groups: string[]): string {
 function groupFolders(paths: string[]): string[] {
     const top = (path: string) => folderOf(path).split('/')[0] ?? '';
     let groups = [...new Set(paths.map(top))];
+    // How many files each group holds, counted once per change rather than in every comparison.
+    const counts = () => {
+        const held = new Map<string, number>();
+        for (const path of paths) held.set(groupFor(path, groups), (held.get(groupFor(path, groups)) ?? 0) + 1);
+        return held;
+    };
+    const biggestFirst = (held: Map<string, number>) => (a: string, b: string) => (held.get(b) ?? 0) - (held.get(a) ?? 0) || a.localeCompare(b);
+    if (groups.length > MOST_GROUPS) {
+        // More top folders than colours: the smallest share the top's, so no two look alike.
+        const held = counts();
+        groups = [
+            ...groups
+                .filter((group) => group !== '')
+                .sort(biggestFirst(held))
+                .slice(0, MOST_GROUPS - 1),
+            '',
+        ];
+    }
     const done = new Set<string>();
-    const count = (group: string) => paths.filter((path) => groupFor(path, groups) === group).length;
     for (;;) {
-        const candidates = groups.filter((group) => !done.has(group)).sort((a, b) => count(b) - count(a) || a.localeCompare(b));
+        const candidates = groups.filter((group) => !done.has(group)).sort(biggestFirst(counts()));
         const group = candidates[0];
         if (group === undefined) break;
         done.add(group);
@@ -95,7 +112,7 @@ function groupFolders(paths: string[]): string[] {
             groups = [...groups, ...children.slice(0, room)];
         }
     }
-    return groups.sort((a, b) => count(b) - count(a) || a.localeCompare(b));
+    return groups.sort(biggestFirst(counts()));
 }
 
 /** The colour of a group. */

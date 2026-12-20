@@ -27,6 +27,12 @@ test('files are coloured by folder, the biggest split into the folders inside wh
     const groups = GraphLogic.groupFolders(many);
     expect(groups, 'no more than a dozen colours').toHaveLength(12);
     expect(groups, 'the folders without a colour of their own keep their parent’s').toContain('app');
+    const wide = Array.from({ length: 20 }, (_, index) => Array.from({ length: index + 1 }, (_, file) => `top${String(index).padStart(2, '0')}/f${file}.ts`)).flat();
+    const tops = GraphLogic.groupFolders(wide);
+    expect(tops, 'twenty top folders still get no more than a dozen colours').toHaveLength(12);
+    expect(tops, 'the biggest keep their own').toEqual(expect.arrayContaining(['top19', 'top18', 'top09']));
+    expect(tops, 'the smallest share the top’s').toContain('');
+    expect(tops).not.toContain('top00');
 });
 
 test('the graph has a node per file, linked by imports, and its definitions only when asked', () => {
