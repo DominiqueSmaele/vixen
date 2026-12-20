@@ -3006,15 +3006,24 @@ async fn what_agents_spend_adds_up_by_project_and_provider_for_the_week_and_is_k
     let second = fixture.manager.create(&fixture.project.id, "Fix the footer").unwrap().agent.id;
     fixture.wait_for(&first, AgentStatus::Idle).await;
     fixture.wait_for(&second, AgentStatus::Idle).await;
-    // Spending is recorded just after a turn's end shows.
-    fixture.wait_until(|| (fixture.manager.spending().total_usd - 0.02).abs() < 1e-9).await;
+    // Spending is recorded just after a turn's end shows, then saved, then the screen hears.
+    fixture
+        .wait_until(|| {
+            fixture
+                .host
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(event, payload)| event == "spending-changed" && payload["total_usd"].as_f64().is_some_and(|total| (total - 0.02).abs() < 1e-9))
+        })
+        .await;
 
     let week = fixture.manager.spending();
     assert!((week.total_usd - 0.02).abs() < 1e-9, "both turns: {week:?}");
     assert_eq!(week.projects.len(), 1);
     assert_eq!(week.projects[0].id, fixture.project.id);
     assert_eq!(week.providers.iter().map(|share| share.id.as_str()).collect::<Vec<_>>(), ["claude_code"]);
-    assert!(fixture.host.events.lock().unwrap().iter().any(|(event, payload)| event == "spending-changed" && payload["total_usd"].as_f64().is_some_and(|total| total > 0.0)));
 
     let again = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
     assert!((again.spending().total_usd - 0.02).abs() < 1e-9, "read back from spending.json");
