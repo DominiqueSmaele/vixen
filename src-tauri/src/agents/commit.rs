@@ -132,21 +132,21 @@ impl AgentManager {
             _ => {}
         }
         if !git::has_remote(&project.path) {
-            return Err("This project has no remote called origin to push to.".into());
+            return Err("This project has no remote to push to. Add one, then push again.".into());
         }
         // Its stack changed: the branch changes first, so a discarded task's commits aren't pushed.
         self.settle_before_finishing(&agent).await?;
         let agent = self.agent(id)?;
         let message = self.message_or_written(&agent, message, false).await;
         let (pushing, committing) = (agent.clone(), message.clone());
-        let pushed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let pushed = tokio::task::spawn_blocking(move || -> Result<(bool, String), String> {
             git::check_worktree(&pushing.worktree, &pushing.branch)?;
             let committed = git::commit_all(&pushing.worktree, &committing)?;
             if git::commits_ahead(&pushing.worktree, &pushing.base_branch, &pushing.branch)? == 0 {
                 return Err(format!("There's nothing on this branch that {} doesn't have yet.", pushing.base_branch));
             }
-            git::push_branch_over(&pushing.worktree, &pushing.branch, pushing.restack.replaces.as_deref())?;
-            Ok(committed)
+            let remote = git::push_branch_over(&pushing.worktree, &pushing.branch, pushing.restack.replaces.as_deref())?;
+            Ok((committed, remote))
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -154,11 +154,11 @@ impl AgentManager {
             self.pushed(id);
         }
         match pushed {
-            Ok(committed) => {
+            Ok((committed, remote)) => {
                 let text = if committed {
-                    format!("Committed “{}” and pushed {} to origin.", subject_of(&message), agent.branch)
+                    format!("Committed “{}” and pushed {} to {remote}.", subject_of(&message), agent.branch)
                 } else {
-                    format!("Pushed {} to origin.", agent.branch)
+                    format!("Pushed {} to {remote}.", agent.branch)
                 };
                 self.note(id, text.clone(), false)?;
                 Ok(text)

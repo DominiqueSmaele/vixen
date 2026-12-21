@@ -1570,7 +1570,7 @@ impl AgentManager {
             _ => {}
         }
         if !git::has_remote(&project.path) {
-            return Err("This project has no remote called origin to push to.".into());
+            return Err("This project has no remote to push to. Add one, then open the pull request again.".into());
         }
         // The task below is pushed too, so it changes as its stack asks first; that can change
         // what this one owes, so this one comes after.
@@ -1836,7 +1836,7 @@ impl AgentManager {
             let rebased = git::run(&repo, &["merge-base", "--is-ancestor", &tip, &agent.base_branch]).is_err();
             let pushed = if git::has_remote(&repo) {
                 match git::push(&repo, &agent.base_branch) {
-                    Ok(()) => format!("Merged into {} and pushed.", agent.base_branch),
+                    Ok(_) => format!("Merged into {} and pushed.", agent.base_branch),
                     Err(error) => format!("Merged into {}, but the push failed: {error}", agent.base_branch),
                 }
             } else {

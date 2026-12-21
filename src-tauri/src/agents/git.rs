@@ -513,8 +513,37 @@ fn merged_tree(dir: &Path, ours: &str, theirs: &str) -> Option<String> {
     tree.lines().next().map(str::to_string)
 }
 
+/// Whether the repository has a remote to push to.
 pub fn has_remote(repo: &Path) -> bool {
-    run(repo, &["remote"]).map(|remotes| remotes.lines().any(|line| line.trim() == "origin")).unwrap_or(false)
+    !remotes(repo).is_empty()
+}
+
+fn remotes(repo: &Path) -> Vec<String> {
+    run(repo, &["remote"]).map(|remotes| remotes.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// The remote `branch` is pushed to: the one it follows, else origin, else the only remote
+/// there is. None when there's none to pick.
+pub fn push_remote(repo: &Path, branch: &str) -> Option<String> {
+    let configured = run(repo, &["config", "--get", &format!("branch.{branch}.remote")]).ok().map(|remote| remote.trim().to_string());
+    // "." follows a branch of this same repository: nothing to push to there.
+    if let Some(remote) = configured.filter(|remote| !remote.is_empty() && remote != ".") {
+        return Some(remote);
+    }
+    let remotes = remotes(repo);
+    if remotes.iter().any(|remote| remote == "origin") {
+        return Some("origin".into());
+    }
+    match remotes.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// `push_remote`, or an error saying why there's none.
+fn push_remote_or_error(repo: &Path, branch: &str) -> Result<String, String> {
+    push_remote(repo, branch)
+        .ok_or_else(|| format!("Vixen can't tell which remote to push {branch} to. Set the remote it follows (git branch --set-upstream-to), or add one called origin."))
 }
 
 /// How many commits `branch` has that `base` doesn't.
@@ -522,27 +551,30 @@ pub fn commits_ahead(repo: &Path, base: &str, branch: &str) -> Result<u32, Strin
     run(repo, &["rev-list", "--count", &format!("{base}..{branch}")])?.trim().parse().map_err(|_| "Couldn't count the branch's commits.".to_string())
 }
 
-/// Push a branch to origin and track it there.
-pub fn push_branch(repo: &Path, branch: &str) -> Result<(), String> {
-    run(repo, &["push", "--set-upstream", "origin", branch]).map(|_| ())
+/// Push `branch` to its remote (`push_remote`) and track it there, replacing what the remote has
+/// when Vixen rewrote the branch from `replacing`: only while the remote still has that, so a
+/// push from somewhere else is never lost. Returns the remote's name.
+pub fn push_branch_over(repo: &Path, branch: &str, replacing: Option<&str>) -> Result<String, String> {
+    let remote = push_remote_or_error(repo, branch)?;
+    let lease = replacing.map(|old| format!("--force-with-lease={branch}:{old}"));
+    let mut args = vec!["push", "--set-upstream"];
+    args.extend(lease.as_deref());
+    args.extend_from_slice(&[&remote, branch]);
+    run(repo, &args)?;
+    Ok(remote)
 }
 
-/// Push `branch`, replacing what origin has when Vixen rewrote the branch from `replacing`:
-/// only while origin still has that, so a push from somewhere else is never lost.
-pub fn push_branch_over(repo: &Path, branch: &str, replacing: Option<&str>) -> Result<(), String> {
-    match replacing {
-        Some(old) => run(repo, &["push", "--set-upstream", &format!("--force-with-lease={branch}:{old}"), "origin", branch]).map(|_| ()),
-        None => push_branch(repo, branch),
-    }
-}
-
-/// The commit origin's copy of `branch` was at when last fetched or pushed, if it has one.
+/// The commit the remote's copy of `branch` was at when last fetched or pushed, if it has one.
 pub fn remote_tip(repo: &Path, branch: &str) -> Option<String> {
-    run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]).ok().map(|tip| tip.trim().to_string()).filter(|tip| !tip.is_empty())
+    let remote = push_remote(repo, branch)?;
+    run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{remote}/{branch}")]).ok().map(|tip| tip.trim().to_string()).filter(|tip| !tip.is_empty())
 }
 
-pub fn push(repo: &Path, branch: &str) -> Result<(), String> {
-    run(repo, &["push", "origin", branch]).map(|_| ())
+/// Push `branch` to the remote it follows, else origin. Returns the remote's name.
+pub fn push(repo: &Path, branch: &str) -> Result<String, String> {
+    let remote = push_remote_or_error(repo, branch)?;
+    run(repo, &["push", &remote, branch])?;
+    Ok(remote)
 }
 
 /// Remove the worktree folder and its branch, ignoring parts that are already gone.
@@ -984,11 +1016,39 @@ pub mod tests {
     }
 
     #[test]
-    fn detects_the_origin_remote() {
+    fn pushes_to_the_remote_a_branch_follows_else_origin_else_the_only_one() {
         let test = TestRepo::new("remote");
         assert!(!has_remote(&test.repo));
+        assert_eq!(push_remote(&test.repo, "main"), None);
+        run(&test.repo, &["remote", "add", "upstream", "https://example.com/upstream.git"]).unwrap();
+        assert!(has_remote(&test.repo), "any remote counts, not only origin");
+        assert_eq!(push_remote(&test.repo, "main").as_deref(), Some("upstream"), "the only one");
         run(&test.repo, &["remote", "add", "origin", "https://example.com/repo.git"]).unwrap();
-        assert!(has_remote(&test.repo));
+        assert_eq!(push_remote(&test.repo, "main").as_deref(), Some("origin"), "origin, of several");
+        run(&test.repo, &["config", "branch.main.remote", "upstream"]).unwrap();
+        assert_eq!(push_remote(&test.repo, "main").as_deref(), Some("upstream"), "the one it follows");
+        run(&test.repo, &["remote", "add", "fork", "https://example.com/fork.git"]).unwrap();
+        run(&test.repo, &["remote", "remove", "origin"]).unwrap();
+        assert_eq!(push_remote(&test.repo, "other"), None, "can't tell between two");
+        assert!(push(&test.repo, "other").unwrap_err().contains("which remote"));
+    }
+
+    #[test]
+    fn pushes_to_the_remote_the_branch_follows() {
+        let test = TestRepo::new("push-upstream");
+        let (origin, upstream) = (test.root.join("origin.git"), test.root.join("upstream.git"));
+        for remote in [&origin, &upstream] {
+            run(&test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+        }
+        run(&test.repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        run(&test.repo, &["remote", "add", "upstream", upstream.to_str().unwrap()]).unwrap();
+        run(&test.repo, &["push", "--quiet", "--set-upstream", "upstream", "main"]).unwrap();
+        std::fs::write(test.repo.join("more.txt"), "more\n").unwrap();
+        commit_all(&test.repo, "More").unwrap();
+
+        assert_eq!(push(&test.repo, "main").unwrap(), "upstream");
+        assert_eq!(run(&upstream, &["log", "-1", "--format=%s", "main"]).unwrap().trim(), "More");
+        assert!(run(&origin, &["rev-parse", "--verify", "--quiet", "main"]).is_err(), "origin isn't pushed to");
     }
 
     #[test]

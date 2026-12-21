@@ -475,6 +475,7 @@ pub(super) fn push_below(below: &Agent) -> Result<(), String> {
     git::check_worktree(&below.worktree, &below.branch)?;
     git::park_all(&below.worktree, &format!("Work so far on “{}”", below.title))?;
     git::push_branch_over(&below.worktree, &below.branch, below.restack.replaces.as_deref())
+        .map(|_| ())
         .map_err(|error| format!("Couldn't push “{}”, which this task builds on: {error}", below.title))
 }
 
