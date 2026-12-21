@@ -1091,6 +1091,29 @@ test('a link to a place inside a mail scrolls its preview there instead of openi
     expect(await page.calls('open_url')).toEqual([]);
 });
 
+test('the window runs under the app’s content security policy, and a mail still shows its pictures and styles', async () => {
+    const dot = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const page = await open({ mailHtml: `<style>.title{color:rgb(200,0,0)}</style><h1 class="title">Sale</h1><img src="${dot}" alt="dot" style="width:20px">` });
+    // A script put into the page, as injected HTML would, is refused: only Vixen's own files run.
+    const refused = await page.eval<string>(`new Promise((done) => {
+        document.addEventListener('securitypolicyviolation', (event) => done(event.effectiveDirective), { once: true });
+        const script = document.createElement('script');
+        script.textContent = 'window.injected = true';
+        document.head.append(script);
+    })`);
+    expect(refused).toBe('script-src-elem');
+    expect(await page.eval<boolean>('window.injected === true')).toBe(false);
+    // Chrome logs the refusal as an error, which is what this test wants.
+    page.errors.splice(0);
+
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    const frame = `document.querySelector('#detail-body iframe')?.contentDocument`;
+    await page.waitFor(`${frame}?.querySelector('img')?.naturalWidth > 0`, 'the mail’s picture');
+    expect(await page.eval<string>(`getComputedStyle(${frame}.querySelector('.title')).color`)).toBe('rgb(200, 0, 0)');
+    expect(await page.eval<string>(`getComputedStyle(${frame}.querySelector('img')).width`)).toBe('20px');
+});
+
 test('keys pressed in the code map graph leave the mail underneath alone', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');
