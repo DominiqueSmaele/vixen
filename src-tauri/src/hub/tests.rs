@@ -495,3 +495,41 @@ async fn waits_at_once_never_get_the_same_mail_and_forget_deleted_ones() {
     assert!(hub.wait_for_mail(Duration::from_millis(10), |_| true).await.is_none());
     assert!(hub.waited.lock().unwrap().is_empty(), "a deleted mail's id is let go");
 }
+
+#[tokio::test]
+async fn a_research_token_stops_working_when_its_task_is_cancelled_midway() {
+    let (hub, port, client) = started("research-cancelled").await;
+    let (handed, revoked) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let hub = hub.clone();
+        async move {
+            let token = hub.research_token("agent-1");
+            let _ = handed.send(token.to_string());
+            // A research session that runs until the Task is cancelled.
+            std::future::pending::<()>().await;
+        }
+    });
+    let token = revoked.await.unwrap();
+    assert_eq!(rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).await.0, 200);
+
+    task.abort();
+    let _ = task.await;
+
+    assert_eq!(rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})).await.0, 401);
+}
+
+#[tokio::test]
+async fn a_deleted_agents_tokens_stop_working() {
+    let (hub, port, client) = started("agent-deleted").await;
+    let main = hub.token_for("agent-1");
+    let research = hub.research_token("agent-1");
+    let other = hub.token_for("agent-2");
+
+    HubTools(hub.clone()).removed("agent-1");
+
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    assert_eq!(rpc(&client, port, &main, ping.clone()).await.0, 401);
+    assert_eq!(rpc(&client, port, &research, ping.clone()).await.0, 401);
+    assert_eq!(rpc(&client, port, &other, ping).await.0, 200, "other agents keep theirs");
+    assert_ne!(hub.token_for("agent-1"), main, "a new token, if it's ever brought back");
+}

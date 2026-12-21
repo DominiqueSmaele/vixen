@@ -6977,3 +6977,17 @@ fn an_agent_with_an_app_hears_about_webhooks_even_while_the_tunnel_is_off() {
     assert!(!environment_prompt(&only_the_address).contains("keep them"));
     assert!(!environment_prompt(&AgentEnv::default()).contains("Webhooks"), "an agent without an app of its own gets no webhooks");
 }
+
+#[tokio::test]
+async fn a_discarded_agents_hub_token_stops_working() {
+    let fixture = Fixture::new("discarded-token");
+    let (hub, port) = with_hub(&fixture, false).await;
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let token = hub.token_for(&id);
+    assert!(mcp(port, &token, "ping", json!({})).await["result"].is_object());
+
+    fixture.manager.discard(&id).await.unwrap();
+
+    assert_eq!(mcp(port, &token, "ping", json!({})).await["error"], "This MCP server is only for Vixen's agents.");
+}

@@ -68,6 +68,26 @@ pub struct Hub {
 /// asks, it's often there.
 const RECENT_MAIL: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
+/// A research session's token, which stops working once this is dropped.
+pub(crate) struct ResearchToken<'a> {
+    hub: &'a Hub,
+    token: String,
+}
+
+impl std::ops::Deref for ResearchToken<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.token
+    }
+}
+
+impl Drop for ResearchToken<'_> {
+    fn drop(&mut self) {
+        self.hub.revoke(&self.token);
+    }
+}
+
 /// A tool call still running.
 struct RunningCall {
     agent: String,
@@ -247,15 +267,22 @@ impl Hub {
         token
     }
 
-    /// A token for one of an agent's research sessions; revoke it when the session ends.
-    pub(crate) fn research_token(&self, agent_id: &str) -> String {
+    /// A token for one of an agent's research sessions, revoked when it's dropped: also when
+    /// the Task that holds it is cancelled midway.
+    pub(crate) fn research_token(&self, agent_id: &str) -> ResearchToken<'_> {
         let token = random_token();
         self.tokens.lock().unwrap().insert(token.clone(), Caller { agent: agent_id.to_string(), research: true });
-        token
+        ResearchToken { hub: self, token }
     }
 
     fn revoke(&self, token: &str) {
         self.tokens.lock().unwrap().remove(token);
+    }
+
+    /// The agent is gone: its tokens stop working and its calls still running end.
+    pub fn forget_agent(&self, agent_id: &str) {
+        self.tokens.lock().unwrap().retain(|_, caller| caller.agent != agent_id);
+        self.cancel_calls(agent_id);
     }
 
     /// The caller's token and who it belongs to.
@@ -458,6 +485,10 @@ impl AgentTools for HubTools {
 
     fn stopped(&self, agent_id: &str) {
         self.0.cancel_calls(agent_id);
+    }
+
+    fn removed(&self, agent_id: &str) {
+        self.0.forget_agent(agent_id);
     }
 
     fn browser(&self) -> Option<Arc<crate::browser::Browser>> {
