@@ -101,7 +101,7 @@ fn list(hub: &Hub, agent: &str, input: &Value) -> String {
     let found: Vec<&Report> = all.iter().filter(|report| path.is_none_or(|path| report.url.contains(path)) && (!errors || failed(report))).take(limit).collect();
     if found.is_empty() {
         return if all.is_empty() {
-            "Vixen has recorded no requests from this worktree's app yet. Start it with dev_server and open a page. If it was already running when runtime context was switched on, stop and start it again. Only Laravel apps report for now.".into()
+            "Vixen has recorded no requests from this worktree's app yet. Start it with dev_server and open a page. If it was already running when runtime context was switched on, stop and start it again. PHP, Node, Python and Ruby apps report by themselves; an app on another stack reports by posting to the address in VIXEN_RUNTIME_URL.".into()
         } else {
             "No recorded request matches.".into()
         };
