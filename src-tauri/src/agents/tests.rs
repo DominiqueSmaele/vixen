@@ -6518,6 +6518,27 @@ async fn files_are_not_restored_when_vixen_cant_keep_a_copy_of_them_as_they_are_
 }
 
 #[tokio::test]
+async fn restoring_files_from_before_an_update_shows_only_the_agents_own_changes() {
+    let fixture = Fixture::new("checkpoint-update");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "please-write a file").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let entry = fixture.agent(&id).agent.checkpoints[1].entry;
+    std::fs::write(fixture.test.repo.join("other.txt"), "main moved\n").unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Main moved"]).unwrap();
+    fixture.manager.update_from_base(&id).await.unwrap();
+    std::fs::write(fixture.agent(&id).agent.worktree.join("later.txt"), "later\n").unwrap();
+
+    fixture.manager.restore_checkpoint(&id, entry).unwrap();
+    let files: Vec<String> = fixture.manager.diff(&id).await.unwrap().files.into_iter().map(|file| file.path).collect();
+    assert!(files.is_empty(), "main's newer commit isn't shown as undone: {files:?}");
+    let base = fixture.agent(&id).agent.base_commit;
+    assert!(git::run(&fixture.test.repo, &["merge-base", "--is-ancestor", &base, "main"]).is_ok());
+}
+
+#[tokio::test]
 async fn files_are_only_restored_between_turns() {
     let fixture = Fixture::new("checkpoint-busy");
     let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
