@@ -98,11 +98,22 @@ impl Updates {
             *downloading = Some(update.version.clone());
         }
         let downloaded = update.download(|_, _| {}, || {}).await;
-        *self.downloading.lock().unwrap() = None;
+        {
+            // A newer version may have started downloading meanwhile: that one is still on its way.
+            let mut downloading = self.downloading.lock().unwrap();
+            if downloading.as_deref() == Some(update.version.as_str()) {
+                *downloading = None;
+            }
+        }
         let bytes = downloaded.map_err(|error| download_error(&update.version, &error))?;
-        let ready = ready_update(&update);
-        *self.ready.lock().unwrap() = Some((update, bytes));
-        Ok(Some(ready))
+        let mut ready = self.ready.lock().unwrap();
+        // Downloads overlap: one of an older version that finishes last mustn't replace a newer one.
+        if !is_newer_than(&update.version, ready.as_ref().map(|(ready, _)| ready.version.as_str())) {
+            return Ok(None);
+        }
+        let view = ready_update(&update);
+        *ready = Some((update, bytes));
+        Ok(Some(view))
     }
 
     /// Put the downloaded update in place of the running app. Vixen keeps running the old
@@ -194,9 +205,20 @@ pub fn is_newer(current: &semver::Version, found: &semver::Version) -> bool {
     found > current
 }
 
-/// Whether to download `found`: not when that version is already downloaded or on its way.
+/// Whether to download `found`: only when it's newer than the version downloaded and the one
+/// on its way.
 fn should_download(found: &str, ready: Option<&str>, downloading: Option<&str>) -> bool {
-    ready != Some(found) && downloading != Some(found)
+    is_newer_than(found, ready) && is_newer_than(found, downloading)
+}
+
+/// Whether version `found` is newer than `other`; anything is newer than nothing. Versions
+/// that aren't semver only count as newer when they differ.
+fn is_newer_than(found: &str, other: Option<&str>) -> bool {
+    let Some(other) = other else { return true };
+    match (semver::Version::parse(found), semver::Version::parse(other)) {
+        (Ok(found), Ok(other)) => found > other,
+        _ => found != other,
+    }
 }
 
 /// Whether a background check is due, `CHECK_EVERY` after the last one that got an answer.
@@ -265,6 +287,15 @@ mod tests {
         assert!(!should_download("0.0.3", Some("0.0.3"), None));
         assert!(!should_download("0.0.3", None, Some("0.0.3")));
         assert!(should_download("0.0.4", Some("0.0.3"), None), "a newer release replaces the one waiting");
+    }
+
+    #[test]
+    fn an_older_version_is_never_fetched_over_a_newer_one_downloaded_or_on_its_way() {
+        assert!(!should_download("0.0.3", Some("0.0.4"), None), "a stale list doesn't replace the newer update waiting");
+        assert!(!should_download("0.0.3", None, Some("0.0.4")));
+        assert!(should_download("0.0.10", None, Some("0.0.9")), "versions compare as numbers");
+        assert!(!is_newer_than("0.0.9", Some("0.0.10")), "so an older one finishing last doesn't become the ready one");
+        assert!(is_newer_than("0.0.9", None));
     }
 
     #[test]

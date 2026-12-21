@@ -83,6 +83,11 @@ impl Pty {
         self.master.write_all(data).map_err(|error| format!("Couldn't type into the terminal: {error}"))
     }
 
+    /// Another handle on the same terminal, to type from another thread.
+    pub fn try_clone(&self) -> Result<Pty, String> {
+        Ok(Pty { master: self.master.try_clone().map_err(|error| format!("Couldn't open a terminal: {error}"))? })
+    }
+
     /// Tell the program the terminal's new size; it gets SIGWINCH.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         let size = winsize(cols, rows);

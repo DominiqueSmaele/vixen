@@ -249,7 +249,7 @@ impl Store {
         if let Some(parent) = saved.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        crate::agents::write_atomically(saved, &json);
+        crate::agents::write_atomically_or_log(saved, &json);
         // The project was removed while this lookup ran: its map goes with it. Checked after
         // writing, as `forget` deletes after setting the flag, so one of the two deletes it.
         if forgotten.load(Ordering::SeqCst) {

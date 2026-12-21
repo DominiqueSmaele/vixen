@@ -978,7 +978,7 @@ impl Engine {
     fn record(&mut self, item: Item) {
         self.history.push(item);
         if let Ok(json) = serde_json::to_string(&self.history) {
-            crate::agents::write_atomically(&self.setup.history_file, &json);
+            crate::agents::write_atomically_or_log(&self.setup.history_file, &json);
         }
     }
 }

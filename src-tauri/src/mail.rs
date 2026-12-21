@@ -62,6 +62,18 @@ pub struct MailStore {
     namer: OnceLock<InboxNamer>,
 }
 
+/// Remove the files in `dir` whose mail has no summary that reads, named in `kept`: what a
+/// crash left of a mail being caught, or of a summary being saved. Nothing would ever show them.
+fn remove_files_without_summary(dir: &Path, kept: &std::collections::HashSet<std::ffi::OsString>) {
+    for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
+        // A mail's files are `<id>.eml` and `<id>.json`; an unfinished save starts with a dot.
+        let id = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.split('.').next()).unwrap_or_default();
+        if path.is_file() && !kept.contains(std::ffi::OsStr::new(id)) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// Whether `mail` is in `inbox`: None means every inbox, and "" the mail of apps that didn't sign in.
 pub fn in_inbox(mail: &MailSummary, inbox: Option<&str>) -> bool {
     inbox.is_none_or(|inbox| mail.inbox.as_deref().unwrap_or_default() == inbox)
@@ -71,16 +83,22 @@ impl MailStore {
     pub fn open(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
 
+        let mut kept = std::collections::HashSet::new();
         let mut mails: Vec<MailSummary> = std::fs::read_dir(&dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .filter_map(|json| serde_json::from_str::<MailSummary>(&json).ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|path| {
+                let mail = serde_json::from_str::<MailSummary>(&std::fs::read_to_string(&path).ok()?).ok()?;
+                kept.insert(path.file_stem()?.to_os_string());
+                Some(mail)
+            })
             // Mail caught before inboxes goes in the inbox of the name its app signed in with.
             .map(|mail| MailSummary { inbox: mail.inbox.clone().or_else(|| mail.smtp_user.clone()), ..mail })
             .collect();
+        remove_files_without_summary(&dir, &kept);
         mails.sort_by(|a, b| b.received_at.cmp(&a.received_at));
 
         Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0), namer: OnceLock::new() }
@@ -122,7 +140,11 @@ impl MailStore {
         };
 
         std::fs::write(self.eml_path(&id), &raw)?;
-        self.write_summary(&summary)?;
+        if let Err(error) = self.write_summary(&summary) {
+            // A mail without its summary never shows up: only in the way.
+            let _ = std::fs::remove_file(self.eml_path(&id));
+            return Err(error);
+        }
         self.mails.lock().unwrap().insert(0, summary.clone());
 
         Ok(summary)
@@ -237,7 +259,8 @@ impl MailStore {
 
     fn write_summary(&self, summary: &MailSummary) -> std::io::Result<()> {
         let json = serde_json::to_string(summary)?;
-        std::fs::write(self.summary_path(&summary.id), json)
+        // The summary is what makes the mail show up: never half of one.
+        crate::agents::write_atomically(&self.summary_path(&summary.id), &json).map_err(std::io::Error::other)
     }
 
     fn eml_path(&self, id: &str) -> PathBuf {
@@ -416,6 +439,26 @@ mod tests {
 
         assert_eq!(mails.len(), 1);
         assert_eq!(mails[0].inbox.as_deref(), Some("agent-fix-login"));
+    }
+
+    #[test]
+    fn what_a_crash_left_of_a_mail_being_caught_is_cleared_when_the_inbox_opens() {
+        let dir = folder("crash");
+        let store = MailStore::open(dir.clone());
+        let kept = store.add(raw("Kept"), vec![], None).unwrap();
+        store.peek(&kept.id).unwrap();
+        // One cut off before its summary, one with its summary cut short, and an unfinished save.
+        std::fs::write(dir.join("1-7.eml"), raw("Lost")).unwrap();
+        std::fs::write(dir.join("1-8.eml"), raw("Cut")).unwrap();
+        std::fs::write(dir.join("1-8.json"), r#"{"id":"1-8","fr"#).unwrap();
+        std::fs::write(dir.join(".1-9.json.1-1.tmp"), "{").unwrap();
+
+        let reopened = MailStore::open(dir.clone());
+
+        assert_eq!(reopened.list().into_iter().map(|mail| mail.subject).collect::<Vec<_>>(), ["Kept"]);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, [format!("{}.eml", kept.id), format!("{}.json", kept.id)], "only the mail that shows is kept");
     }
 
     #[test]

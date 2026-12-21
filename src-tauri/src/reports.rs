@@ -106,10 +106,12 @@ fn scrub_value(value: &mut Value, home: &str, is_message: bool) {
     }
 }
 
-/// `text` with the home folder shown as `~` and keys as `[key]`. In a message, any long run
-/// of letters and digits counts as a key too; elsewhere, such as in debug ids, it's kept.
+/// `text` with the home folder shown as `~`, keys as `[key]`, the user name and password in an
+/// address as `[credentials]` and mail addresses as `[email]`. In a message, any long run of
+/// letters and digits counts as a key too; elsewhere, such as in debug ids, it's kept.
 fn scrub_text(text: &str, home: &str, is_message: bool) -> String {
     let text = if home.len() > 1 { text.replace(home, "~") } else { text.to_string() };
+    let text = scrub_emails(&scrub_credentials(&text));
     let mut scrubbed = String::with_capacity(text.len());
     let mut run = String::new();
     let mut after_bearer = false;
@@ -133,6 +135,52 @@ fn scrub_text(text: &str, home: &str, is_message: bool) -> String {
         }
     }
     flush(&mut run, &mut scrubbed, &mut after_bearer);
+    scrubbed
+}
+
+/// `text` with what comes between `scheme://` and `@` in an address, such as the user name
+/// and password in `postgres://root:secret@127.0.0.1`, as `[credentials]`.
+fn scrub_credentials(text: &str) -> String {
+    let mut scrubbed = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_end) = rest.find("://") {
+        let (before, after) = rest.split_at(scheme_end + 3);
+        scrubbed.push_str(before);
+        let host_end = after.find(|c: char| matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>') || c.is_whitespace()).unwrap_or(after.len());
+        match after[..host_end].rfind('@') {
+            Some(at) => {
+                scrubbed.push_str("[credentials]");
+                rest = &after[at..];
+            }
+            None => rest = after,
+        }
+    }
+    scrubbed.push_str(rest);
+    scrubbed
+}
+
+/// `text` with mail addresses as `[email]`. A name ending in a version, such as
+/// `serde@1.0.0`, isn't one: the domain must end in letters.
+fn scrub_emails(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let is_local = |byte: u8| byte.is_ascii_alphanumeric() || b"._%+-".contains(&byte);
+    let is_domain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-';
+    let mut scrubbed = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in text.match_indices('@') {
+        let start = (0..at).rev().take_while(|index| is_local(bytes[*index])).last().unwrap_or(at);
+        let end = (at + 1..bytes.len()).take_while(|index| is_domain(bytes[*index])).last().map_or(at + 1, |last| last + 1);
+        // A full stop after an address ends the sentence, not the address.
+        let domain = text[at + 1..end].trim_end_matches('.');
+        let top_level = domain.rsplit('.').next().unwrap_or_default();
+        let is_address = start < at && start >= copied && domain.contains('.') && top_level.len() >= 2 && top_level.bytes().all(|byte| byte.is_ascii_alphabetic());
+        if is_address {
+            scrubbed.push_str(&text[copied..start]);
+            scrubbed.push_str("[email]");
+            copied = at + 1 + domain.len();
+        }
+    }
+    scrubbed.push_str(&text[copied..]);
     scrubbed
 }
 
@@ -232,6 +280,17 @@ mod tests {
         let id = "123e4567-e89b-12d3-a456-426614174000";
         assert_eq!(scrub_text(&format!("No agent {id}."), HOME, true), format!("No agent {id}."), "an agent's id isn't a key");
         assert_eq!(scrub_text("Bearer  short", HOME, true), "Bearer  short", "a short word after Bearer is kept");
+    }
+
+    #[test]
+    fn mail_addresses_and_passwords_in_addresses_are_left_out_of_reports() {
+        let scrub = |text: &str| scrub_text(text, HOME, true);
+        assert_eq!(scrub("Couldn't send to ann.peeters+shop@example.co.uk."), "Couldn't send to [email].");
+        assert_eq!(scrub("git clone https://ann:hunter2@github.com/shop.git failed"), "git clone https://[credentials]@github.com/shop.git failed");
+        assert_eq!(scrub("No database at postgres://root@127.0.0.1:5432/shop"), "No database at postgres://[credentials]@127.0.0.1:5432/shop");
+        assert_eq!(scrub("Couldn't reach http://127.0.0.1:8101/login?next=/a@b"), "Couldn't reach http://127.0.0.1:8101/login?next=/a@b", "an @ after the host is no password");
+        assert_eq!(scrub("serde@1.0.0 and render@tauri://localhost/app.js"), "serde@1.0.0 and render@tauri://localhost/app.js", "versions and stack frames stay");
+        assert_eq!(scrub("Ünïcode bob@shop.test, then «x@y.be»"), "Ünïcode [email], then «[email]»");
     }
 
     #[test]

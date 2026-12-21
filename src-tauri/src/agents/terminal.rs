@@ -8,13 +8,16 @@ use serde::Serialize;
 use serde_json::json;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 /// How much of a terminal's output is kept for showing again.
 const HISTORY_BYTES: usize = 256 * 1024;
 
 pub(super) struct Terminal {
     pty: Pty,
+    /// What the user typed, for the thread that writes it to the terminal. Writing can block
+    /// while the shell doesn't read, so it never happens under the `terminals` lock.
+    typed: mpsc::Sender<Vec<u8>>,
     pid: u32,
     token: u64,
     history: String,
@@ -82,15 +85,27 @@ impl AgentManager {
         let spawned = pty::spawn(&shell, &["-l"], &worktree, &env, cols, rows)?;
         let pid = spawned.child.id();
         let token = new_token();
+        let mut child = spawned.child;
+        let mut writer = spawned.pty.try_clone()?;
+        let (typed, typing) = mpsc::channel::<Vec<u8>>();
         {
             let mut terminals = self.terminals.lock().unwrap();
             if let Some(running) = terminals.get(id) {
-                // Opened twice at once: keep the first shell.
+                // Opened twice at once: keep the first shell, and reap this one once it's gone.
                 crate::process::signal_group(pid, libc::SIGHUP);
+                std::thread::spawn(move || child.wait());
                 return Ok(running.history.clone());
             }
-            terminals.insert(id.to_string(), Terminal { pty: spawned.pty, pid, token, history: String::new() });
+            terminals.insert(id.to_string(), Terminal { pty: spawned.pty, typed, pid, token, history: String::new() });
         }
+        // Ends when the terminal is dropped, or the shell stops taking input for good.
+        std::thread::spawn(move || {
+            for data in typing {
+                if writer.write(&data).is_err() {
+                    break;
+                }
+            }
+        });
 
         let manager = self.clone();
         let agent = id.to_string();
@@ -118,7 +133,6 @@ impl AgentManager {
 
         let manager = self.clone();
         let agent = id.to_string();
-        let mut child = spawned.child;
         std::thread::spawn(move || {
             let _ = child.wait();
             let mut terminals = manager.terminals.lock().unwrap();
@@ -133,9 +147,10 @@ impl AgentManager {
 
     /// Type into the agent's terminal.
     pub fn write_terminal(&self, id: &str, data: &str) -> Result<(), String> {
-        let mut terminals = self.terminals.lock().unwrap();
-        let terminal = terminals.get_mut(id).ok_or("This terminal's shell has ended. Open the terminal again to start a new one.")?;
-        terminal.pty.write(data.as_bytes())
+        let ended = "This terminal's shell has ended. Open the terminal again to start a new one.";
+        let terminals = self.terminals.lock().unwrap();
+        let terminal = terminals.get(id).ok_or(ended)?;
+        terminal.typed.send(data.as_bytes().to_vec()).map_err(|_| ended.to_string())
     }
 
     /// Tell the agent's shell its terminal's new size.

@@ -107,8 +107,10 @@ pub fn sound_files(name: &str, vixen_sounds: &Path) -> Vec<Play> {
 
 /// Run a notification: the banner at once, the sound on its own thread.
 pub fn run_notification(notification: Notification) {
-    if let Some((program, args)) = notification.banner {
-        let _ = std::process::Command::new(program).args(args).spawn();
+    if let Some((program, args)) = notification.banner
+        && let Ok(child) = std::process::Command::new(program).args(args).spawn()
+    {
+        crate::process::reap_when_done(child);
     }
     if !notification.sound.is_empty() {
         std::thread::spawn(move || {
@@ -144,9 +146,21 @@ pub fn application_roots(home: &Path) -> Vec<PathBuf> {
     vec![PathBuf::from("/Applications"), PathBuf::from("/System/Applications"), PathBuf::from("/System/Applications/Utilities"), home.join("Applications")]
 }
 
-/// A launchd agent that opens Vixen when the user logs in.
-pub fn login_item_plist(executable: &Path) -> String {
-    let escaped = executable.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+/// What the login item runs. The installed app is opened by its bundle id, `installed_id`, so
+/// the item keeps working after the app moves, and never points into the temporary copy macOS
+/// runs an app from before it's moved out of Downloads. A debug build has no id of its own
+/// that macOS knows, so it runs its executable.
+pub fn login_item_program(executable: &Path, installed_id: Option<&str>) -> Vec<String> {
+    match installed_id {
+        Some(id) => vec!["/usr/bin/open".into(), "-b".into(), id.into()],
+        None => vec![executable.display().to_string()],
+    }
+}
+
+/// A launchd agent that runs `program` when the user logs in.
+pub fn login_item_plist(program: &[String]) -> String {
+    let arguments: String =
+        program.iter().map(|argument| format!("        <string>{}</string>\n", argument.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))).collect();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -156,8 +170,7 @@ pub fn login_item_plist(executable: &Path) -> String {
     <string>{LOGIN_ITEM_LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{escaped}</string>
-    </array>
+{arguments}    </array>
     <key>RunAtLoad</key>
     <true/>
 </dict>
@@ -170,13 +183,15 @@ pub fn login_item_path(home: &Path) -> PathBuf {
     home.join("Library").join("LaunchAgents").join(format!("{LOGIN_ITEM_LABEL}.plist"))
 }
 
-pub fn set_login_item(home: &Path, executable: &Path, enabled: bool) -> Result<(), String> {
+/// Turn the login item on, running `program`, or off.
+pub fn set_login_item(home: &Path, program: &[String], enabled: bool) -> Result<(), String> {
     let path = login_item_path(home);
     if enabled {
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&path, login_item_plist(executable)).map_err(|e| e.to_string())
+        let folder = home.join("Library").join("LaunchAgents");
+        std::fs::create_dir_all(&folder).map_err(|e| format!("Vixen couldn't make {}: {e}", folder.display()))?;
+        crate::agents::write_atomically(&path, &login_item_plist(program))
     } else if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| e.to_string())
+        std::fs::remove_file(&path).map_err(|e| format!("Vixen couldn't remove {}: {e}", path.display()))
     } else {
         Ok(())
     }
@@ -343,16 +358,26 @@ mod tests {
     #[test]
     fn writes_and_removes_the_login_item() {
         let home = temp_dir("login");
-        let executable = Path::new("/Applications/Vixen & Co.app/Contents/MacOS/vixen");
-        set_login_item(&home, executable, true).unwrap();
+        let program = login_item_program(Path::new("/Applications/Vixen & Co.app/Contents/MacOS/vixen"), None);
+        set_login_item(&home, &program, true).unwrap();
 
         let plist = std::fs::read_to_string(login_item_path(&home)).unwrap();
         assert!(plist.contains("<string>be.vulpo.vixen.dev</string>"), "a debug build's own: {plist}");
-        assert!(plist.contains("Vixen &amp; Co.app"), "escaped: {plist}");
+        assert!(plist.contains("<string>/Applications/Vixen &amp; Co.app/Contents/MacOS/vixen</string>"), "escaped: {plist}");
         assert!(plist.contains("<key>RunAtLoad</key>"));
 
-        set_login_item(&home, executable, false).unwrap();
+        set_login_item(&home, &program, false).unwrap();
         assert!(!login_item_path(&home).exists());
-        set_login_item(&home, executable, false).unwrap();
+        set_login_item(&home, &program, false).unwrap();
+    }
+
+    #[test]
+    fn the_installed_app_opens_at_login_by_its_id_wherever_it_was_started_from() {
+        let translocated = Path::new("/private/var/folders/x/AppTranslocation/1234/d/Vixen.app/Contents/MacOS/vixen");
+        let program = login_item_program(translocated, Some("be.vulpo.vixen"));
+        assert_eq!(program, ["/usr/bin/open", "-b", "be.vulpo.vixen"]);
+        let plist = login_item_plist(&program);
+        assert!(plist.contains("<array>\n        <string>/usr/bin/open</string>\n        <string>-b</string>\n        <string>be.vulpo.vixen</string>\n    </array>"), "{plist}");
+        assert!(!plist.contains("AppTranslocation"));
     }
 }

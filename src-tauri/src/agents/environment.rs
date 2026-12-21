@@ -333,7 +333,15 @@ pub fn identifier(text: &str) -> String {
 /// `<base>_<agent>`, kept within the 63 characters both MySQL and PostgreSQL allow.
 fn database_name(base: &str, token: &str) -> String {
     const MAX: usize = 63;
-    let token: String = token.chars().take(40).collect();
+    const TOKEN: usize = 40;
+    // A long token keeps its start and a hash of all of it: cut short, two agents whose names
+    // differ only at the end (a fork, a `-2` branch) would share a database.
+    let token: String = if token.chars().count() <= TOKEN {
+        token.to_string()
+    } else {
+        let hash = sha1_smol::Sha1::from(token).digest().to_string();
+        format!("{}_{}", token.chars().take(TOKEN - 9).collect::<String>().trim_end_matches('_'), &hash[..8])
+    };
     let room = MAX.saturating_sub(token.len() + 1).max(1);
     let base: String = base.chars().take(room).collect();
     format!("{}_{token}", base.trim_end_matches('_'))
@@ -469,6 +477,16 @@ mod tests {
         let long = LARAVEL.replace("DB_DATABASE=shop", &format!("DB_DATABASE={}", "x".repeat(60)));
         let plan = plan(&Inputs { slug: &"very-long-task-name-".repeat(4), ..inputs(&long) });
         assert!(plan.database.unwrap().name.len() <= 63);
+    }
+
+    #[test]
+    fn gives_long_named_agents_that_differ_only_at_the_end_their_own_databases() {
+        let base = "a-task-whose-name-fills-all-forty-chars";
+        let first = plan(&Inputs { slug: base, ..inputs(LARAVEL) }).database.unwrap().name;
+        let second = plan(&Inputs { slug: &format!("{base}-2"), ..inputs(LARAVEL) }).database.unwrap().name;
+        assert_ne!(first, second);
+        assert!(first.len() <= 63 && second.len() <= 63);
+        assert_eq!(database_name("shop", "fix_login"), "shop_fix_login");
     }
 
     #[test]

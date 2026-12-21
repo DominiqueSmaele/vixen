@@ -62,7 +62,10 @@ pub fn working(status: AgentStatus) -> bool {
 impl AgentManager {
     /// Whether the Mac should stay awake now: the setting is on and a task is working.
     pub fn wants_awake(&self) -> bool {
-        self.options.lock().unwrap().keep_awake && self.agents.lock().unwrap().values().any(|saved| working(saved.agent.status))
+        // Read the setting on its own line so its lock is released before `agents` is taken:
+        // `view()` takes `options` while holding `agents`, and the other order deadlocks.
+        let keep_awake = self.options.lock().unwrap().keep_awake;
+        keep_awake && self.agents.lock().unwrap().values().any(|saved| working(saved.agent.status))
     }
 
     /// Keep the Mac awake while tasks work, for as long as Vixen runs.
