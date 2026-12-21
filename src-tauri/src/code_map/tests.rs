@@ -513,7 +513,7 @@ async fn an_empty_file_says_so_and_one_too_big_is_left_out_of_every_lookup() {
 #[tokio::test]
 async fn a_project_with_more_files_than_the_map_holds_says_how_many_are_left_out() {
     let test = project("limit");
-    let maps = CodeMaps { folder: test.root.join("maps"), projects: Mutex::default(), max_files: 1, unload_after: UNLOAD_AFTER };
+    let maps = CodeMaps { folder: test.root.join("maps"), projects: Mutex::default(), max_files: 1, unload_after: UNLOAD_AFTER, settled_after: SETTLED_AFTER };
     let snapshot = maps.snapshot("shop", &test.repo).await.unwrap();
     assert_eq!((paths(&snapshot), snapshot.left_out), (vec!["src/cart.rs"], 1), "the first in path order");
     let map = lookup::map(&snapshot, "").unwrap();
@@ -588,6 +588,37 @@ async fn new_files_with_quotes_or_line_breaks_in_their_names_are_mapped() {
 }
 
 #[tokio::test]
+async fn a_changed_or_new_file_isnt_read_again_until_its_size_or_times_change() {
+    let test = project("stamps");
+    std::fs::write(test.repo.join("src/payment.rs"), "pub struct Payment;\n").unwrap();
+    let maps = CodeMaps { settled_after: Duration::ZERO, ..CodeMaps::new(test.root.join("maps")) };
+    maps.snapshot("shop", &test.repo).await.unwrap();
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+    // Say it held the cart's content: only a lookup that doesn't read it again believes that.
+    let cart = key(&blob_hash(CART.as_bytes()), Lang::Rust);
+    slot.store.lock().await.stamped.get_mut(&test.repo).unwrap().get_mut("src/payment.rs").unwrap().1.clone_from(&cart);
+    let again = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert!(lookup::symbols(&again, "Cart", None).unwrap().contains("src/payment.rs:"), "not read again");
+
+    std::fs::write(test.repo.join("src/payment.rs"), "pub struct Payment;\npub struct Refund;\n").unwrap();
+    let changed = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert!(lookup::symbols(&changed, "Refund", None).unwrap().starts_with("src/payment.rs:2"), "read again once it changed");
+    assert!(!lookup::symbols(&changed, "Cart", None).unwrap().contains("src/payment.rs:"));
+}
+
+#[tokio::test]
+async fn a_file_written_just_now_is_read_again_however_its_times_look() {
+    let test = project("unsettled");
+    std::fs::write(test.repo.join("src/payment.rs"), "pub struct Payment;\n").unwrap();
+    let maps = CodeMaps::new(test.root.join("maps"));
+    maps.snapshot("shop", &test.repo).await.unwrap();
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+    // On a disk that keeps times to the second, a second write within it would look unchanged.
+    assert!(slot.store.lock().await.stamped[&test.repo].is_empty());
+    assert!(Stamp::of(&std::fs::metadata(test.repo.join("src/payment.rs")).unwrap()).settled(SystemTime::now() + SETTLED_AFTER, SETTLED_AFTER));
+}
+
+#[tokio::test]
 async fn a_file_git_converts_on_checkout_is_parsed_once_not_at_every_lookup() {
     let test = project("crlf");
     std::fs::write(test.repo.join(".gitattributes"), "*.rs text eol=crlf\n").unwrap();
@@ -598,11 +629,13 @@ async fn a_file_git_converts_on_checkout_is_parsed_once_not_at_every_lookup() {
     assert!(std::fs::read_to_string(test.repo.join("src/cart.rs")).unwrap().contains("\r\n"), "checked out with CRLF");
     assert_eq!(git::run(&test.repo, &["status", "--porcelain"]).unwrap(), "", "and unchanged to git");
 
-    let maps = CodeMaps::new(test.root.join("maps"));
+    let maps = CodeMaps { settled_after: Duration::ZERO, ..CodeMaps::new(test.root.join("maps")) };
     assert_eq!(maps.snapshot("shop", &test.repo).await.unwrap().fresh, 2);
     let again = maps.snapshot("shop", &test.repo).await.unwrap();
     assert_eq!(again.fresh, 0, "known by what's on disk");
     assert!(lookup::symbols(&again, "total", None).unwrap().starts_with("src/cart.rs:"));
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+    assert!(slot.store.lock().await.stamped[&test.repo].contains_key("src/cart.rs"), "and not even read while it stays the same");
 }
 
 #[test]
@@ -676,7 +709,7 @@ async fn thousands_of_new_files_are_hashed_without_git_and_vixen_waiting_on_each
 #[tokio::test]
 async fn a_map_no_lookup_used_for_a_while_leaves_memory_and_comes_back_from_disk() {
     let test = project("unload");
-    let maps = CodeMaps { folder: test.root.join("maps"), projects: Mutex::default(), max_files: MAX_FILES, unload_after: Duration::ZERO };
+    let maps = CodeMaps { folder: test.root.join("maps"), projects: Mutex::default(), max_files: MAX_FILES, unload_after: Duration::ZERO, settled_after: SETTLED_AFTER };
     maps.snapshot("shop", &test.repo).await.unwrap();
     // Read just now and not saved yet: an edit right after the first save.
     std::fs::write(test.repo.join("src/cart.rs"), format!("{CART}\npub fn empty() {{}}\n")).unwrap();

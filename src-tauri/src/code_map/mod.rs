@@ -21,11 +21,11 @@ use languages::{FileSymbols, Lang};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The largest file the map reads: bigger ones are data or generated, not code to find one's way in.
 const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -40,6 +40,10 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 /// A project's map leaves memory once no lookup has used it for this long; it's read from
 /// disk again when one does.
 const UNLOAD_AFTER: Duration = Duration::from_mins(30);
+/// A changed or new file's hash is remembered by its size and times only once it was last
+/// written this long before it was read: some disks keep times to the second, so a file
+/// written twice within one could otherwise look unchanged.
+const SETTLED_AFTER: Duration = Duration::from_secs(2);
 
 /// The maps of all projects, by project id.
 pub struct CodeMaps {
@@ -50,6 +54,8 @@ pub struct CodeMaps {
     max_files: usize,
     /// How long a map stays in memory unused: `UNLOAD_AFTER`, less in tests.
     unload_after: Duration,
+    /// `SETTLED_AFTER`, less in tests.
+    settled_after: Duration,
 }
 
 /// One project's map, and whether the project is gone.
@@ -80,6 +86,33 @@ struct Store {
     /// Files read since the map was last saved.
     unsaved: usize,
     saved_at: Option<Instant>,
+    /// For each folder, the key of each changed or new file's content when it was last read,
+    /// with the stamp it had: while the stamp is the same, the file isn't read again.
+    stamped: HashMap<PathBuf, HashMap<String, (Stamp, String)>>,
+}
+
+/// What tells that a file changed without reading it: which file it is, its size, and when
+/// it was last written. Not saved: a file's times and number don't outlive much.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self { device: meta.dev(), inode: meta.ino(), size: meta.size(), modified: (meta.mtime(), meta.mtime_nsec()), changed: (meta.ctime(), meta.ctime_nsec()) }
+    }
+
+    /// Whether the file was last written at least `settled_after` before `now`.
+    fn settled(self, now: SystemTime, settled_after: Duration) -> bool {
+        let now = now.duration_since(UNIX_EPOCH).map_or(0, |since| i128::try_from(since.as_nanos()).unwrap_or(i128::MAX));
+        let changed = i128::from(self.changed.0) * 1_000_000_000 + i128::from(self.changed.1);
+        changed.saturating_add(i128::try_from(settled_after.as_nanos()).unwrap_or(i128::MAX)) <= now
+    }
 }
 
 /// A project's map as it is saved.
@@ -126,6 +159,8 @@ struct Listed {
 struct ReadFile {
     path: String,
     outcome: Outcome,
+    /// Its stamp, if it didn't change while it was read.
+    stamp: Option<Stamp>,
 }
 
 enum Outcome {
@@ -141,7 +176,7 @@ enum Outcome {
 
 impl CodeMaps {
     pub fn new(folder: PathBuf) -> Self {
-        Self { folder, projects: Mutex::new(HashMap::new()), max_files: MAX_FILES, unload_after: UNLOAD_AFTER }
+        Self { folder, projects: Mutex::new(HashMap::new()), max_files: MAX_FILES, unload_after: UNLOAD_AFTER, settled_after: SETTLED_AFTER }
     }
 
     /// Project `project_id`'s code as it is now in `folder`, the project's own or one of its worktrees.
@@ -149,8 +184,8 @@ impl CodeMaps {
         let slot = self.projects.lock().unwrap().entry(project_id.to_string()).or_default().clone();
         *slot.used_at.lock().unwrap() = Instant::now();
         let mut store = slot.store.lock_owned().await;
-        let (saved, folder, max_files) = (self.saved(project_id), folder.to_path_buf(), self.max_files);
-        tokio::task::spawn_blocking(move || store.refresh(&saved, &slot.forgotten, &folder, max_files))
+        let (saved, folder, max_files, settled_after) = (self.saved(project_id), folder.to_path_buf(), self.max_files, self.settled_after);
+        tokio::task::spawn_blocking(move || store.refresh(&saved, &slot.forgotten, &folder, max_files, settled_after))
             .await
             .map_err(|_| "Vixen's code map stopped while reading the project. Try again.".to_string())?
     }
@@ -196,18 +231,36 @@ impl CodeMaps {
 }
 
 impl Store {
-    fn refresh(&mut self, saved: &Path, forgotten: &AtomicBool, folder: &Path, max_files: usize) -> Result<Snapshot, String> {
+    fn refresh(&mut self, saved: &Path, forgotten: &AtomicBool, folder: &Path, max_files: usize, settled_after: Duration) -> Result<Snapshot, String> {
         if !self.loaded {
             self.files = load(saved);
             self.loaded = true;
         }
         let (listed, left_out) = list(folder, max_files)?;
-        // A file whose content git's index names, and the map knows, isn't read at all.
-        let to_read: Vec<&Listed> = listed.iter().filter(|file| file.indexed.as_ref().is_none_or(|key| !self.files.contains_key(key))).collect();
-        let read = parse_all(folder, &to_read, &self.files);
-        let mut fresh = 0;
-        // What each file read this time holds, by its path.
+        // A file whose content git's index names, and the map knows, isn't read at all; nor is
+        // one whose stamp is what it was when the map last read it.
+        let stamped_before = self.stamped.remove(folder).unwrap_or_default();
+        let mut stamped: HashMap<String, (Stamp, String)> = HashMap::new();
+        // What each file holds that the index doesn't say, by its path.
         let mut read_keys: HashMap<String, String> = HashMap::new();
+        let mut to_read: Vec<&Listed> = Vec::new();
+        for file in &listed {
+            if file.indexed.as_ref().is_some_and(|key| self.files.contains_key(key)) {
+                continue;
+            }
+            let unchanged = stamped_before.get(&file.path).filter(|(stamp, key)| {
+                self.files.contains_key(key) && std::fs::symlink_metadata(folder.join(&file.path)).is_ok_and(|meta| meta.file_type().is_file() && Stamp::of(&meta) == *stamp)
+            });
+            if let Some((stamp, key)) = unchanged {
+                read_keys.insert(file.path.clone(), key.clone());
+                stamped.insert(file.path.clone(), (*stamp, key.clone()));
+            } else {
+                to_read.push(file);
+            }
+        }
+        let read = parse_all(folder, &to_read, &self.files);
+        let now = SystemTime::now();
+        let mut fresh = 0;
         let mut too_big: HashMap<String, Arc<FileSymbols>> = HashMap::new();
         let mut gone: HashSet<String> = HashSet::new();
         for file in read {
@@ -216,12 +269,18 @@ impl Store {
                     gone.insert(file.path);
                 }
                 Outcome::Known(key) => {
+                    if let Some(stamp) = file.stamp.filter(|stamp| stamp.settled(now, settled_after)) {
+                        stamped.insert(file.path.clone(), (stamp, key.clone()));
+                    }
                     read_keys.insert(file.path, key);
                 }
                 Outcome::Parsed(key, symbols) => {
                     fresh += 1;
                     self.unsaved += 1;
                     self.files.insert(key.clone(), Arc::new(symbols));
+                    if let Some(stamp) = file.stamp.filter(|stamp| stamp.settled(now, settled_after)) {
+                        stamped.insert(file.path.clone(), (stamp, key.clone()));
+                    }
                     read_keys.insert(file.path, key);
                 }
                 Outcome::TooBig(symbols) => {
@@ -248,6 +307,8 @@ impl Store {
         // What a removed worktree used is no longer anyone's; what no folder uses goes.
         self.used.retain(|other, _| other.is_dir());
         self.used.insert(folder.to_path_buf(), keys);
+        self.stamped.retain(|other, _| other.is_dir());
+        self.stamped.insert(folder.to_path_buf(), stamped);
         let used: HashSet<&String> = self.used.values().flatten().collect();
         self.files.retain(|key, _| used.contains(key));
         if save_due(self.unsaved, self.saved_at.map(|at| at.elapsed())) {
@@ -384,7 +445,8 @@ fn parse_all(folder: &Path, missing: &[&Listed], known: &HashMap<String, Arc<Fil
 
 fn read_file(folder: &Path, root: &Path, file: &Listed, known: &HashMap<String, Arc<FileSymbols>>) -> ReadFile {
     let lang = file.lang;
-    let outcome = match read_inside(folder, root, &file.path) {
+    let (content, stamp) = read_stamped(folder, root, &file.path);
+    let outcome = match content {
         Content::Text(bytes) => {
             // Known by the content read, not by the index's key: that names other content when
             // the file changed since git listed it, or when git converts it on checkout (line
@@ -395,36 +457,45 @@ fn read_file(folder: &Path, root: &Path, file: &Listed, known: &HashMap<String, 
         Content::TooBig => Outcome::TooBig(FileSymbols { lang, lines: 0, too_big: true, about: None, symbols: Vec::new(), imports: Vec::new() }),
         Content::Unreadable => Outcome::Gone,
     };
-    ReadFile { path: file.path.clone(), outcome }
+    ReadFile { path: file.path.clone(), outcome, stamp }
 }
 
 /// Read file `path` of `folder` (whose real path is `root`), if it is a regular file inside it
 /// and no bigger than `MAX_FILE_BYTES`. Never through a symbolic link, the file's own or a
 /// folder's on the way: one could point anywhere on the Mac, outside what an agent may see.
 pub fn read_inside(folder: &Path, root: &Path, path: &str) -> Content {
+    read_stamped(folder, root, path).0
+}
+
+/// `read_inside`, with the file's stamp if it is a file and didn't change while it was read.
+fn read_stamped(folder: &Path, root: &Path, path: &str) -> (Content, Option<Stamp>) {
+    let content = |content: Content| (content, None);
     // Not a link itself, and not waiting on a pipe swapped in since it was listed.
     let Ok(mut opened) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(folder.join(path)) else {
-        return Content::Unreadable;
+        return content(Content::Unreadable);
     };
     // What was opened is inside the folder, at the depth asked for, only when no folder on
     // the way was a link out of it, even one swapped in while it was opened. Its real path may
     // spell the name otherwise than git does: in another case, or with accents decomposed.
     let inside = crate::real_path::of(&opened).is_some_and(|real| real.strip_prefix(root).is_ok_and(|rest| rest.components().count() == Path::new(path).components().count()));
     if !inside {
-        return Content::Unreadable;
+        return content(Content::Unreadable);
     }
-    match opened.metadata() {
-        Ok(meta) if !meta.file_type().is_file() => return Content::Unreadable,
-        Ok(meta) if meta.len() > MAX_FILE_BYTES => return Content::TooBig,
-        Ok(_) => {}
-        Err(_) => return Content::Unreadable,
-    }
+    let before = match opened.metadata() {
+        Ok(meta) if !meta.file_type().is_file() => return content(Content::Unreadable),
+        Ok(meta) if meta.len() > MAX_FILE_BYTES => return content(Content::TooBig),
+        Ok(meta) => Stamp::of(&meta),
+        Err(_) => return content(Content::Unreadable),
+    };
     let mut bytes = Vec::new();
     // One byte more than allowed tells a file that grew past the limit since.
     match (&mut opened).take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes) {
-        Ok(_) if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES => Content::TooBig,
-        Ok(_) => Content::Text(bytes),
-        Err(_) => Content::Unreadable,
+        Ok(_) if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES => content(Content::TooBig),
+        Ok(_) => {
+            let unchanged = opened.metadata().is_ok_and(|meta| Stamp::of(&meta) == before);
+            (Content::Text(bytes), unchanged.then_some(before))
+        }
+        Err(_) => content(Content::Unreadable),
     }
 }
 
