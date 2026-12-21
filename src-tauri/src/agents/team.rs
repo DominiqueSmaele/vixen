@@ -299,6 +299,8 @@ impl AgentManager {
         } else {
             format!("This task conflicts with “{}”, which it builds on, so nothing was merged. Update it from {}, or ask its agent to, then try again.", lead.title, lead.branch)
         };
+        // Another worker merged into the same lead at once waits: both merge in its worktree.
+        let checkout = self.merging_into(&lead.worktree).await;
         let merged = tokio::task::spawn_blocking(move || -> Result<(), String> {
             git::check_worktree(&from, &branch)?;
             git::check_worktree(&into, &lead_branch)?;
@@ -311,6 +313,7 @@ impl AgentManager {
         })
         .await
         .map_err(|e| e.to_string())?;
+        drop(checkout);
         let outcome = match merged {
             Ok(()) => {
                 let teardown = self.run_teardown_scripts(id).await;

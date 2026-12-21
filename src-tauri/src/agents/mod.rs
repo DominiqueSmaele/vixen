@@ -590,6 +590,10 @@ pub struct AgentManager {
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     /// One setup at a time per agent that is only looking, while its first changes come in.
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Checkouts tasks are merged into, by folder: the project's own, a lead's worktree, the
+    /// worktree of the task below. One merge into each at a time, as git's steps there (rebase,
+    /// fast-forward, push, merge) would otherwise trip over each other.
+    checkouts: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// Checks running after agents' turns, each stopped by sending whether it was superseded,
     /// with its generation, so a finished check never takes a newer one's stop.
     checks: Mutex<HashMap<String, check::RunningCheck>>,
@@ -841,6 +845,7 @@ impl AgentManager {
             dev: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
+            checkouts: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
             advancing: Mutex::new(std::collections::HashSet::new()),
             settling: Mutex::new(std::collections::HashSet::new()),
@@ -1741,6 +1746,12 @@ impl AgentManager {
         self.mark_git_work(id, FINISHING).map_err(|doing| if doing == FINISHING { "Vixen is merging this task already.".to_string() } else { doing })
     }
 
+    /// Wait until no other task is merged into `checkout`, and hold it until the guard is dropped.
+    pub(super) async fn merging_into(&self, checkout: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.checkouts.lock().unwrap().entry(checkout.to_path_buf()).or_default().clone();
+        lock.lock_owned().await
+    }
+
     /// Mark task `id` as being merged until the guard is dropped; None when it is already, or
     /// while Vixen changes its worktree with git otherwise. A change for its stack under way is
     /// waited for by merging itself (`settle_before_finishing`).
@@ -1813,6 +1824,8 @@ impl AgentManager {
 
         let repo = project.path.clone();
         let merging = agent.clone();
+        // Another task merged into the same base branch waits: both fast-forward the project's checkout.
+        let checkout = self.merging_into(&project.path).await;
         let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
             let agent = merging;
             git::check_worktree(&agent.worktree, &agent.branch)?;
@@ -1833,6 +1846,7 @@ impl AgentManager {
         })
         .await
         .map_err(|e| e.to_string())?;
+        drop(checkout);
         let mut rebased = false;
         let outcome = match merged {
             Ok((pushed, moved)) => {

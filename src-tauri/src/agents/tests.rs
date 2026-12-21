@@ -1967,6 +1967,50 @@ async fn one_git_step_runs_on_a_task_at_a_time_and_messages_wait_until_it_is_don
 }
 
 #[tokio::test]
+async fn two_tasks_merged_into_main_at_once_both_land_one_after_the_other() {
+    let fixture = Fixture::new("merge-two-at-once");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let mut ids = Vec::new();
+    for file in ["one.txt", "two.txt"] {
+        let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+        let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+        std::fs::write(worktree.join(file), "work\n").unwrap();
+        ids.push(id);
+    }
+
+    let (first, second) = tokio::join!(fixture.manager.merge(&ids[0], "Add one"), fixture.manager.merge(&ids[1], "Add two"));
+    assert_eq!(first.unwrap(), "Merged into main and pushed.");
+    assert_eq!(second.unwrap(), "Merged into main and pushed.");
+    assert!(fixture.test.repo.join("one.txt").exists() && fixture.test.repo.join("two.txt").exists());
+    let log = git::run(&remote, &["log", "--format=%s", "main"]).unwrap();
+    assert!(log.contains("Add one") && log.contains("Add two"), "both pushed: {log}");
+}
+
+#[tokio::test]
+async fn two_workers_merged_into_their_lead_at_once_both_land() {
+    let fixture = Fixture::new("merge-two-workers");
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let mut workers = Vec::new();
+    for file in ["one.txt", "two.txt"] {
+        let worker = fixture.manager.spawn(&lead, "Tidy a part", false).unwrap().agent.id;
+        let worktree = fixture.wait_for(&worker, AgentStatus::Idle).await.agent.worktree;
+        std::fs::write(worktree.join(file), "work\n").unwrap();
+        workers.push(worker);
+    }
+    fixture.wait_until(|| fixture.manager.agent(&lead).is_ok_and(|lead| lead.status == AgentStatus::Idle)).await;
+
+    let (first, second) = tokio::join!(fixture.manager.merge(&workers[0], "Add one"), fixture.manager.merge(&workers[1], "Add two"));
+    first.unwrap();
+    second.unwrap();
+    let lead_worktree = fixture.agent(&lead).agent.worktree;
+    assert!(lead_worktree.join("one.txt").exists() && lead_worktree.join("two.txt").exists());
+    assert_eq!(git::run(&lead_worktree, &["status", "--porcelain"]).unwrap(), "", "no merge left half-done");
+}
+
+#[tokio::test]
 async fn merging_pushes_when_there_is_a_remote() {
     let fixture = Fixture::new("merge-push");
     let remote = fixture.test.root.join("remote.git");
