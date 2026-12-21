@@ -134,12 +134,27 @@ impl AgentManager {
 
     /// The next step to a merge: a review, a push to the pull request, or the merge itself.
     pub(super) async fn advance(self: &Arc<Self>, id: &str) {
-        // One step at a time: a second would start another reviewer, or merge twice.
-        if !self.advancing.lock().unwrap().insert(id.to_string()) {
-            return;
+        // One step at a time: a second would start another reviewer, or merge twice. One asked
+        // for meanwhile isn't lost, though: the step under way may have looked before a turn
+        // ended, so it looks again once it's done.
+        {
+            let mut advancing = self.advancing.lock().unwrap();
+            if let Some(again) = advancing.get_mut(id) {
+                *again = true;
+                return;
+            }
+            advancing.insert(id.to_string(), false);
         }
-        Box::pin(self.advance_once(id)).await;
-        self.advancing.lock().unwrap().remove(id);
+        loop {
+            Box::pin(self.advance_once(id)).await;
+            let mut advancing = self.advancing.lock().unwrap();
+            if advancing.get(id) == Some(&true) {
+                advancing.insert(id.to_string(), false);
+            } else {
+                advancing.remove(id);
+                break;
+            }
+        }
     }
 
     /// `advance`, in the background.
@@ -183,8 +198,9 @@ impl AgentManager {
                 .reviewer
                 .as_deref()
                 .and_then(|reviewer| self.agent(reviewer).ok())
-                // Waiting for room to start, or on a question, it's still looking.
-                .is_some_and(|reviewer| !matches!(reviewer.status, AgentStatus::Idle | AgentStatus::Failed));
+                // Waiting for room to start, or on a question, it's still looking; done, until
+                // `reviewed` took its verdict, which forgets it.
+                .is_some_and(|reviewer| reviewer.status != AgentStatus::Failed);
             // A review the user started is still running, and only one runs at a time: when it
             // ends, `review_over` moves merging on.
             if looking || self.is_being_reviewed(id) {

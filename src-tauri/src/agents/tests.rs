@@ -28,6 +28,7 @@ case "$*" in *"--output-format json"*)
       # Describing a pull request: a title with a label, then markdown sections. The model
       # called broken fails, as the agent's own model may; every model does while the test says so.
       echo "$@" >> "$FAKE_CLAUDE_LOG.pull-request"
+      while [ -f "$FAKE_CLAUDE_LOG.hold-pull-request" ]; do sleep 0.05; done
       if [ -f "$FAKE_CLAUDE_LOG.models-fail" ] || echo "$*" | grep -q -e "--model broken"; then
         echo '{"type":"result","is_error":true,"result":"Model not found"}'
       else
@@ -2474,7 +2475,7 @@ async fn merging_when_ready_takes_one_step_at_a_time_so_it_starts_one_reviewer()
 
     tokio::join!(fixture.manager.advance(&id), fixture.manager.advance(&id));
     // A step started in the background may still be under way, holding the turn these two skipped.
-    fixture.wait_until(|| !fixture.manager.advancing.lock().unwrap().contains(&id)).await;
+    fixture.wait_until(|| !fixture.manager.advancing.lock().unwrap().contains_key(&id)).await;
     let reviewers = fixture.manager.children(&id).into_iter().filter(|child| child.role == Role::Reviewer).count();
     assert_eq!(reviewers, 1);
 }
@@ -2580,6 +2581,40 @@ async fn a_task_that_merges_after_a_review_sends_the_review_back_until_a_reviewe
     assert_eq!(sent.matches("Review the changes on this branch").count(), 2, "a second review after the fix: {sent}");
     assert_eq!(sent.matches("A reviewer looked at your changes").count(), 1);
     assert!(fixture.manager.views().is_empty(), "its reviewers went with it");
+}
+
+#[tokio::test]
+async fn a_merge_step_asked_for_while_one_runs_is_taken_after_it_not_lost() {
+    let fixture = Fixture::new("merge-asked-again");
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("pr.json"), json!({"state": "OPEN", "headRefOid": "abc", "reviews": [], "comments": [], "statusCheckRollup": []}).to_string()).unwrap();
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    // The push waits on its pull request's description, as a small model's answer can.
+    let hold = fixture.test.root.join("claude.log.hold-pull-request");
+    std::fs::write(&hold, "").unwrap();
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.wait_until(|| fixture.test.root.join("claude.log.pull-request").exists()).await;
+
+    // The files change after the step looked at them, and a step is asked for meanwhile.
+    let worktree = fixture.manager.agent(&id).unwrap().worktree;
+    std::fs::write(worktree.join("later.txt"), "later\n").unwrap();
+    fixture.manager.advance(&id).await;
+    std::fs::remove_file(&hold).unwrap();
+
+    fixture
+        .wait_until(|| {
+            let pushed = fixture.manager.agent(&id).ok().and_then(|agent| agent.merge_when_ready.pushed);
+            pushed.is_some() && pushed == git::fingerprint(&worktree).ok()
+        })
+        .await;
+    let branch = fixture.manager.agent(&id).unwrap().branch;
+    assert!(git::run(&remote, &["cat-file", "-e", &format!("{branch}:later.txt")]).is_ok(), "the later file was pushed too");
 }
 
 #[tokio::test]

@@ -602,8 +602,9 @@ pub struct AgentManager {
     /// Checks running after agents' turns, each stopped by sending whether it was superseded,
     /// with its generation, so a finished check never takes a newer one's stop.
     checks: Mutex<HashMap<String, check::RunningCheck>>,
-    /// Tasks that merging when ready is moving on now: one step at a time each.
-    advancing: Mutex<std::collections::HashSet<String>>,
+    /// Tasks that merging when ready is moving on now: one step at a time each. True when it was
+    /// asked again meanwhile, so the step is looked at once more after.
+    advancing: Mutex<HashMap<String, bool>>,
     /// Tasks whose branch Vixen is changing because their stack changed: nothing starts them meanwhile.
     settling: Mutex<std::collections::HashSet<String>>,
     /// Tasks whose worktree Vixen is changing with git (merging, committing, pushing, updating,
@@ -852,7 +853,7 @@ impl AgentManager {
             setup_gates: Mutex::new(HashMap::new()),
             checkouts: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
-            advancing: Mutex::new(std::collections::HashSet::new()),
+            advancing: Mutex::new(HashMap::new()),
             settling: Mutex::new(std::collections::HashSet::new()),
             finishing: Mutex::new(HashMap::new()),
             tools: OnceLock::new(),
