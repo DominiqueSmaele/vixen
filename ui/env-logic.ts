@@ -192,4 +192,11 @@ function serviceLines(chosen: string, serviceId: string, servicePort: number): E
     }
 }
 
-export { STACKS, stackOf, mailLines, serviceLines, kindOf };
+/** What the project's .env editor says above the text, if anything: a file still to create, or one changed while it was edited. */
+function envEditorNote(onDisk: string | null, changedWhileEditing: boolean): { text: string; warning: boolean } | null {
+    if (changedWhileEditing) return { text: 'The .env changed while you edited it. Saving replaces that change.', warning: true };
+    if (onDisk === null) return { text: 'There’s no .env yet. Saving creates one.', warning: false };
+    return null;
+}
+
+export { STACKS, stackOf, mailLines, serviceLines, kindOf, envEditorNote };

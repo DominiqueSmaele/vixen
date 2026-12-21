@@ -436,6 +436,8 @@ const state = {
         { client: 'Codex', file: '~/.codex/config.toml', state: 'not_installed', problem: null },
         { client: 'Cursor', file: '~/.cursor/mcp.json', state: 'not_added', problem: null },
     ] as ClientStatus[],
+    /** What each project's own .env holds; null when it has none. */
+    envs: { shop: 'APP_ENV=local\nAPP_KEY=base64:abc\n' } as Record<string, string | null>,
     /** The update Check Now started downloading, as Rust does. */
     updateDownloading: null as string | null,
 };
@@ -990,6 +992,17 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             if (project) project.name = String(args.name).trim();
             return project;
         }
+        case 'project_env': {
+            const project = state.projects.find((candidate) => candidate.id === args.projectId);
+            return { path: `${project?.path ?? ''}/.env`, text: state.envs[String(args.projectId)] ?? null };
+        }
+        case 'save_project_env': {
+            const key = String(args.projectId);
+            if ((state.envs[key] ?? null) !== args.expected)
+                throw "The .env changed since you opened it, so Vixen didn't save over it. Close the editor and open it again to see what it holds now.";
+            state.envs[key] = String(args.text);
+            return null;
+        }
         case 'save_project_settings': {
             const project = state.projects.find((candidate) => candidate.id === args.projectId);
             if (project) project.settings = args.settings as Project['settings'];
@@ -1018,6 +1031,11 @@ if (!page.__TAURI__) {
         calls,
         unhandled,
         emit,
+        /** What a project's own .env holds now, or change it as another editor would. */
+        env: (projectId: string, text?: string | null) => {
+            if (text !== undefined) state.envs[projectId] = text;
+            return state.envs[projectId] ?? null;
+        },
         /** The calls of one command, oldest first. */
         callsOf: (command: string) => calls.filter((call) => call.command === command),
         /** Keep calls of `command` from finishing until `release`, as a slow one in Rust. */
