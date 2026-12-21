@@ -1075,6 +1075,19 @@ test('j and k step through the mail, and shortcuts held with ⌘ leave the selec
     await page.waitFor(`document.querySelector('.mail-item.selected')?.dataset.id === 'm1'`, 'j to select the mail below');
 });
 
+test('Backspace pressed twice while a mail is being deleted deletes it once', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`window.vixenFake.callsOf('get_mail').length > 0`, 'the mail to open');
+    await page.eval(`window.vixenFake.hold('delete_mail')`);
+    await page.press('Backspace');
+    await page.press('Backspace');
+    await page.eval(`window.vixenFake.release('delete_mail')`);
+    await page.waitFor(`!document.querySelector('.mail-item[data-id="m1"]')`, 'the mail to go');
+    expect(await page.calls('delete_mail')).toEqual([{ id: 'm1' }]);
+});
+
 test('Backspace with ⌘K open over the mail leaves the selected mail alone', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');

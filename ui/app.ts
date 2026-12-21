@@ -827,8 +827,21 @@ async function deleteSelectedMail() {
     if (state.selectedId) await deleteMail(state.selectedId);
 }
 
+/** Mails being deleted: Backspace pressed again meanwhile deletes nothing more. */
+const deleting = new Set<string>();
+
 /** Delete a mail; deleting the open one moves on to the next. */
 async function deleteMail(id: string): Promise<void> {
+    if (deleting.has(id)) return;
+    deleting.add(id);
+    try {
+        await deleteMailNow(id);
+    } finally {
+        deleting.delete(id);
+    }
+}
+
+async function deleteMailNow(id: string): Promise<void> {
     if (id !== state.selectedId) {
         await call('delete_mail', { id });
         state.mails = state.mails.filter((mail) => mail.id !== id);
