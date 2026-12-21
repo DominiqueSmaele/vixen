@@ -18,6 +18,7 @@
         "check": "npm run lint && npm test",
         "test:terminal": "cd src-tauri && cargo nextest run --run-ignored only --no-capture real_terminal",
         "test:ui": "VIXEN_UI_TESTS=1 vp test run",
+        "test:runtimes": "cd src-tauri && cargo nextest run --run-ignored only runtime_context::tests::real_",
         "test:services": "cd src-tauri && cargo nextest run --run-ignored only real_services --test-threads 1",
         "test:app": "sh scripts/app-smoke.sh",
         "test:sentry": "cd src-tauri && cargo nextest run --run-ignored only --no-capture real_sentry",

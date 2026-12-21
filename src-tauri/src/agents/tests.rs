@@ -6517,6 +6517,7 @@ async fn an_agent_looks_up_the_code_in_its_own_worktree_without_asking() {
         assert!(start.contains(&format!("mcp__vixen__{name}")), "{name} runs without asking: {start}");
     }
     assert!(fixture.log().contains("code_map, code_outline, code_symbols, code_references and code_related look things up"), "the agent is told about them");
+    assert!(fixture.log().contains("Reach for them first, before Read, Grep or a shell command"), "and to look things up before reading");
 
     // A change the agent hasn't committed, in its worktree and not in the project's folder.
     let worktree = fixture.agent(&id).agent.worktree;

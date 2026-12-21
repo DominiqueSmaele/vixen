@@ -1,9 +1,9 @@
 //! Runtime context: what each task's app did on each request, so its agent can see the
 //! queries, log lines, queued jobs, dumps and outgoing HTTP calls behind a page. While the
-//! setting is on, a task's dev server gets a reporter (for Laravel, `reporter.php`, loaded
-//! through PHP's ini files) and a token; the reporter posts one report per request to the
-//! hub's `/runtime` endpoint on 127.0.0.1, and the hub keeps it here under the task it
-//! belongs to. Agents read only their own task's reports, through `request_list` and
+//! setting is on, a task's dev server gets a reporter for each runtime (PHP, Node, Python and
+//! Ruby, in `reporters/`), each loaded through that runtime's own environment variables, and
+//! a token; the reporter posts one report per request to the hub's `/runtime` endpoint on
+//! 127.0.0.1, and the hub keeps it here under the task it belongs to. Agents read only their own task's reports, through `request_list` and
 //! `request_read`. Reports live in memory only, a bounded number per task.
 //!
 //! Any stack can report the same way: POST a JSON report (see `Report`) to
@@ -15,8 +15,14 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The reporter Laravel apps load before each script.
-const REPORTER: &str = include_str!("reporter.php");
+/// The reporter PHP loads before each script.
+const PHP_REPORTER: &str = include_str!("reporters/reporter.php");
+/// The reporter Node loads into each process.
+const NODE_REPORTER: &str = include_str!("reporters/reporter.cjs");
+/// The reporter Python loads at start, as its `sitecustomize`.
+const PYTHON_REPORTER: &str = include_str!("reporters/sitecustomize.py");
+/// The reporter Ruby loads at start.
+const RUBY_REPORTER: &str = include_str!("reporters/vixen_runtime.rb");
 /// How many reports each task's app keeps; older ones are dropped.
 pub const MAX_REPORTS: usize = 100;
 /// At most this many queries, log lines, jobs, dumps or HTTP calls of each kind per report.
@@ -230,26 +236,31 @@ fn cut(text: &mut String, room: &mut usize) {
     *room = room.saturating_sub(text.len());
 }
 
-/// Write the files that load the reporter into a task's PHP processes, in `dir`, and return the
-/// variables its dev server gets: the reporter's address and token for any stack, and for PHP
-/// the ini folder added to those PHP already reads. `env` is the environment it starts from.
+/// Write the reporters for each runtime into `dir`, and return the variables a task's dev server
+/// gets so every process of its app loads the one for its language: the reporter's address and
+/// token, and each runtime's own way of loading a file first, added to what the app already
+/// set. `env` is the environment it starts from.
 pub fn reporter_env(dir: &Path, url: &str, token: &str, env: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
-    let ini_dir = dir.join("php");
-    let folder = ini_dir.display().to_string();
-    // A colon would split the list of folders PHP reads; quotes and `$` would break the ini line.
+    let folder = dir.display().to_string();
+    // A colon would split the lists of folders PHP, Python and Ruby read; quotes, `$` and
+    // backslashes would break the ini line or `NODE_OPTIONS`.
     if folder.contains([':', '"', '$', '\'', '\\']) {
-        return Err(format!("Vixen can't give PHP the reporter from a folder named “{folder}”."));
+        return Err(format!("Vixen can't load the reporter from a folder named “{folder}”."));
     }
     let token_ok = token.chars().all(|c| c.is_ascii_alphanumeric());
     let url_ok = url.chars().all(|c| c.is_ascii_alphanumeric() || ":/.-".contains(c));
     if !token_ok || !url_ok {
         return Err("The reporter's address or token has characters Vixen doesn't expect.".into());
     }
-    std::fs::create_dir_all(&ini_dir).map_err(|e| format!("Couldn't make {folder}: {e}"))?;
-    let reporter = ini_dir.join("reporter.php");
-    let start = ini_dir.join("start.php");
-    let write = |path: &Path, text: &str| std::fs::write(path, text).map_err(|e| format!("Couldn't write {}: {e}", path.display()));
-    write(&reporter, REPORTER)?;
+    let write = |path: &Path, text: &str| {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't make {}: {e}", parent.display()))?;
+        }
+        std::fs::write(path, text).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
+    };
+    let (php, node, python, ruby) = (dir.join("php"), dir.join("node"), dir.join("python"), dir.join("ruby"));
+    let start = php.join("start.php");
+    write(&php.join("reporter.php"), PHP_REPORTER)?;
     write(
         &start,
         &format!(
@@ -257,20 +268,35 @@ pub fn reporter_env(dir: &Path, url: &str, token: &str, env: &[(String, String)]
         ),
     )?;
     write(
-        &ini_dir.join("vixen-runtime.ini"),
+        &php.join("vixen-runtime.ini"),
         &format!("; Written by Vixen: loads its runtime reporter before each PHP script of this task's app.\nauto_prepend_file=\"{}\"\n", start.display()),
     )?;
+    let node_reporter = node.join("vixen-runtime.cjs");
+    write(&node_reporter, NODE_REPORTER)?;
+    write(&python.join("sitecustomize.py"), PYTHON_REPORTER)?;
+    write(&ruby.join("vixen_runtime.rb"), RUBY_REPORTER)?;
 
+    let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, value)| value.trim()).filter(|value| !value.is_empty());
     let mut out = vec![(URL_KEY.to_string(), url.to_string()), (TOKEN_KEY.to_string(), token.to_string())];
-    // An empty entry stands for PHP's own folder, so the app's other ini files still load.
-    let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, value)| value.as_str());
-    out.push(("PHP_INI_SCAN_DIR".into(), format!("{}:{folder}", get("PHP_INI_SCAN_DIR").unwrap_or_default())));
+    let php = php.display().to_string();
+    // PHP: an empty entry stands for PHP's own folder, so the app's other ini files still load.
+    out.push(("PHP_INI_SCAN_DIR".into(), format!("{}:{php}", get("PHP_INI_SCAN_DIR").unwrap_or_default())));
     // Herd's PHP reads its own variable instead, one per PHP version, and `artisan serve` passes it on.
     for (key, value) in env {
         if key.starts_with("HERD_PHP_") && key.ends_with("_INI_SCAN_DIR") {
-            out.push((key.clone(), format!("{}:{folder}", value.trim_end_matches(':'))));
+            out.push((key.clone(), format!("{}:{php}", value.trim_end_matches(':'))));
         }
     }
+    // Node: quoted, because Vixen's data folder has a space in its name.
+    let require = format!("--require \"{}\"", node_reporter.display());
+    out.push(("NODE_OPTIONS".into(), get("NODE_OPTIONS").map_or_else(|| require.clone(), |options| format!("{options} {require}"))));
+    // Python: first on the path, so its sitecustomize loads; that one loads the app's own after it.
+    let python = python.display().to_string();
+    out.push(("PYTHONPATH".into(), get("PYTHONPATH").map_or_else(|| python.clone(), |path| format!("{python}:{path}"))));
+    // Ruby: RUBYOPT can't quote a folder with a space, so the folder goes on RUBYLIB.
+    let ruby = ruby.display().to_string();
+    out.push(("RUBYLIB".into(), get("RUBYLIB").map_or_else(|| ruby.clone(), |path| format!("{ruby}:{path}"))));
+    out.push(("RUBYOPT".into(), get("RUBYOPT").map_or_else(|| "-rvixen_runtime".to_string(), |options| format!("{options} -rvixen_runtime"))));
     Ok(out)
 }
 
