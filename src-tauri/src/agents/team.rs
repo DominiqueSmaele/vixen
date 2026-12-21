@@ -321,7 +321,11 @@ impl AgentManager {
             Ok(()) => {
                 let teardown = self.run_teardown_scripts(id).await;
                 let branch = worker.branch.clone();
-                tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &worktree, &branch)).await.map_err(|e| e.to_string())?.map(|()| teardown)
+                let removed = tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &worktree, &branch)).await.map_err(|e| e.to_string()).and_then(|removed| removed);
+                // The work is merged already: a folder left behind is only a warning.
+                let left = removed.err().map(|error| super::worktree_left(&worker.worktree, &error));
+                let warnings: Vec<String> = teardown.into_iter().chain(left).collect();
+                Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
             }
             Err(error) => Err(error),
         };

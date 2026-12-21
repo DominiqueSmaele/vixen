@@ -472,6 +472,11 @@ pub(super) struct GitWork {
     pub(super) settle_after: bool,
 }
 
+/// What a merge that went through says when the task's worktree couldn't be removed after.
+pub(super) fn worktree_left(worktree: &Path, error: &str) -> String {
+    format!("Vixen couldn't remove its worktree, so delete the folder {} yourself. {error}", worktree.display())
+}
+
 /// The model an agent works with: the one its CLI said, else the one it was started on.
 fn model_of(agent: &Agent) -> String {
     agent.model.clone().or_else(|| agent.choice.as_ref().map(|choice| choice.model.clone())).unwrap_or_default()
@@ -1859,16 +1864,16 @@ impl AgentManager {
                 let teardown = self.run_teardown_scripts(id).await;
                 let repo = project.path.clone();
                 let leaving = agent.clone();
-                tokio::task::spawn_blocking(move || {
+                let removed = tokio::task::spawn_blocking(move || {
                     git::drop_checkpoints(&repo, &leaving.id);
                     git::remove_worktree(&repo, &leaving.worktree, &leaving.branch)
                 })
                 .await
-                .map_err(|e| e.to_string())?
-                .map(|()| match teardown {
-                    Some(warning) => format!("{pushed} {warning}"),
-                    None => pushed,
-                })
+                .map_err(|e| e.to_string())
+                .and_then(|removed| removed);
+                // The work is merged and pushed already: a folder left behind is only a warning.
+                let left = removed.err().map(|error| worktree_left(&agent.worktree, &error));
+                Ok([Some(pushed), teardown, left].into_iter().flatten().collect::<Vec<_>>().join(" "))
             }
             Err(error) => Err(error),
         };

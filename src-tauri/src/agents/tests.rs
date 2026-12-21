@@ -2011,6 +2011,27 @@ async fn two_workers_merged_into_their_lead_at_once_both_land() {
 }
 
 #[tokio::test]
+async fn a_merge_that_went_through_says_so_even_when_its_worktree_cant_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("merge-worktree-stays");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+    // A folder whose files can't be deleted.
+    let locked = worktree.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("kept.txt"), "kept\n").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let summary = fixture.manager.merge(&id, "Add the files").await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let summary = summary.unwrap();
+    assert!(summary.starts_with("Merged into main.") && summary.contains("couldn't remove its worktree"), "{summary}");
+    assert!(fixture.test.repo.join("made.txt").exists() && fixture.test.repo.join("locked/kept.txt").exists());
+    assert!(fixture.manager.views().is_empty(), "the merged task leaves the list");
+    assert!(!entry_texts(&fixture.manager.transcript(&id).unwrap_or_default()).contains("Merge failed"));
+}
+
+#[tokio::test]
 async fn merging_pushes_when_there_is_a_remote() {
     let fixture = Fixture::new("merge-push");
     let remote = fixture.test.root.join("remote.git");
