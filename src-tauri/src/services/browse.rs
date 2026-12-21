@@ -549,7 +549,7 @@ impl<'a> Bson<'a> {
     fn scalar(&mut self, kind: u8) -> Result<Value, String> {
         let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         Ok(match kind {
-            0x01 => json!(f64::from_le_bytes(self.array()?)),
+            0x01 => double(f64::from_le_bytes(self.array()?)),
             0x02 | 0x0D | 0x0E => json!(self.string()?),
             0x05 => {
                 let length = usize::try_from(self.i32()?).map_err(|_| "MongoDB sent a document Vixen can't read.")?;
@@ -573,11 +573,61 @@ impl<'a> Bson<'a> {
                 json!({ "$timestamp": { "t": seconds, "i": increment } })
             }
             0x12 => json!(i64::from_le_bytes(self.array()?)),
-            0x13 => json!({ "$numberDecimal": format!("0x{}", hex(self.take(16)?)) }),
+            0x13 => json!({ "$numberDecimal": decimal128(u128::from_le_bytes(self.array()?)) }),
             0xFF => json!({ "$minKey": 1 }),
             0x7F => json!({ "$maxKey": 1 }),
             other => return Err(format!("MongoDB sent a kind of value Vixen can't read (0x{other:02x}).")),
         })
+    }
+}
+
+/// A double as Extended JSON: JSON has no NaN or infinity, so those are spelled out.
+fn double(number: f64) -> Value {
+    if number.is_finite() {
+        json!(number)
+    } else if number.is_nan() {
+        json!({ "$numberDouble": "NaN" })
+    } else {
+        json!({ "$numberDouble": if number > 0.0 { "Infinity" } else { "-Infinity" } })
+    }
+}
+
+/// A BSON Decimal128 (IEEE 754 decimal, binary integer encoding) written as MongoDB writes it:
+/// `1.50`, `-0.001`, `1.2E+40`, `NaN`, `Infinity`.
+fn decimal128(bits: u128) -> String {
+    const BIAS: i64 = 6176;
+    let sign = if bits >> 127 == 1 { "-" } else { "" };
+    match (bits >> 122) & 0x1F {
+        0x1F => return "NaN".into(),
+        0x1E => return format!("{sign}Infinity"),
+        _ => {}
+    }
+    let (exponent, coefficient) = if (bits >> 125) & 0b11 == 0b11 {
+        // This form can only hold coefficients too big to be valid, which count as zero.
+        ((bits >> 111) & 0x3FFF, 0)
+    } else {
+        ((bits >> 113) & 0x3FFF, bits & ((1 << 113) - 1))
+    };
+    let coefficient = if coefficient >= 10u128.pow(34) { 0 } else { coefficient };
+    let exponent = i64::try_from(exponent).unwrap_or(0) - BIAS;
+    let digits = coefficient.to_string();
+    let count = i64::try_from(digits.len()).unwrap_or(1);
+    let adjusted = exponent + count - 1;
+    if exponent <= 0 && adjusted >= -6 {
+        // Plain notation, with the point where the exponent puts it.
+        let after = usize::try_from(-exponent).unwrap_or(0);
+        if after == 0 {
+            format!("{sign}{digits}")
+        } else if digits.len() > after {
+            let (whole, fraction) = digits.split_at(digits.len() - after);
+            format!("{sign}{whole}.{fraction}")
+        } else {
+            format!("{sign}0.{}{digits}", "0".repeat(after - digits.len()))
+        }
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() { String::new() } else { format!(".{rest}") };
+        format!("{sign}{first}{point}E{}{adjusted}", if adjusted >= 0 { "+" } else { "" })
     }
 }
 
@@ -828,6 +878,27 @@ mod tests {
         assert_eq!(read["at"], json!({ "$date": "2025-12-17T19:33:20Z" }));
         assert_eq!(read["blob"], json!({ "$binary": { "base64": "aGk=", "subType": "00" } }));
         assert!(read_bson(&document[..document.len() - 4]).is_err(), "a cut document fails instead of reading past its end");
+    }
+
+    #[test]
+    fn decimals_and_numbers_json_has_no_room_for_read_as_mongodb_writes_them() {
+        // The exponent sits above the 113 bits of the coefficient, biased by 6176.
+        let decimal = |negative: bool, exponent: i64, coefficient: u128| {
+            let biased = u128::try_from(exponent + 6176).unwrap();
+            decimal128((u128::from(negative) << 127) | (biased << 113) | coefficient)
+        };
+        assert_eq!(decimal(false, 0, 1), "1");
+        assert_eq!(decimal(false, -2, 150), "1.50");
+        assert_eq!(decimal(true, -3, 1), "-0.001");
+        assert_eq!(decimal(false, -9, 12), "1.2E-8");
+        assert_eq!(decimal(false, 39, 12), "1.2E+40");
+        assert_eq!(decimal(false, 3, 1), "1E+3");
+        assert_eq!(decimal(false, 0, 0), "0");
+        assert_eq!(decimal128(0x7C << 120), "NaN");
+        assert_eq!(decimal128((0xF8 << 120) | (1 << 127)), "-Infinity");
+        assert_eq!(double(f64::NAN), json!({ "$numberDouble": "NaN" }));
+        assert_eq!(double(f64::NEG_INFINITY), json!({ "$numberDouble": "-Infinity" }));
+        assert_eq!(double(2.5), json!(2.5));
     }
 
     #[test]
