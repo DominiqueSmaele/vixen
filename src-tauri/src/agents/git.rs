@@ -402,7 +402,7 @@ fn replay(worktree: &Path, branch: &str, base_branch: &str, rebase: &[&str], as_
     // A message of its own, to tell the parked commit after the rebase: one left empty there, as
     // when the base branch has the same changes, is dropped, and HEAD~1 is then a real commit.
     let message = format!("Vixen: work in progress {}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let parked = commit_all(worktree, &message)?;
+    let parked = park_all(worktree, &message)?;
     let unpark = || {
         let on_top = run(worktree, &["log", "-1", "--format=%B", "HEAD"]).is_ok_and(|said| said.trim() == message);
         if parked && on_top {
@@ -435,11 +435,24 @@ fn replay(worktree: &Path, branch: &str, base_branch: &str, rebase: &[&str], as_
 
 /// Stage and commit everything; `false` when there was nothing to commit.
 pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, String> {
+    commit_everything(worktree, message, &[])
+}
+
+/// `commit_all` for a commit Vixen makes only to carry the work through its own git steps, as
+/// before a rebase: the project's commit hooks, such as one that checks messages, don't run.
+pub fn park_all(worktree: &Path, message: &str) -> Result<bool, String> {
+    commit_everything(worktree, message, &["--no-verify"])
+}
+
+fn commit_everything(worktree: &Path, message: &str, options: &[&str]) -> Result<bool, String> {
     run(worktree, &["add", "--all"])?;
     if run(worktree, &["diff", "--cached", "--quiet"]).is_ok() {
         return Ok(false);
     }
-    run(worktree, &["commit", "--quiet", "-m", message])?;
+    let mut args = vec!["commit", "--quiet"];
+    args.extend_from_slice(options);
+    args.extend_from_slice(&["-m", message]);
+    run(worktree, &args)?;
     Ok(true)
 }
 
@@ -843,6 +856,27 @@ pub mod tests {
         assert_eq!(run(&worktree, &["log", "-1", "--format=%s"]).unwrap().trim(), "Own work", "the agent's commit stays committed");
         assert_eq!(run(&worktree, &["status", "--porcelain"]).unwrap(), "", "nothing of main's became uncommitted");
         assert!(worktree.join("same.txt").exists() && worktree.join("own.txt").exists());
+    }
+
+    #[test]
+    fn vixens_own_parking_commits_skip_the_projects_commit_hooks_but_real_commits_run_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = TestRepo::new("hooks");
+        let worktree = test.worktree("one");
+        create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        let hooks = test.repo.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("commit-msg"), "#!/bin/sh\necho 'subject must start with a ticket' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(hooks.join("commit-msg"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(test.repo.join("other.txt"), "main moved\n").unwrap();
+        run(&test.repo, &["add", "."]).unwrap();
+        run(&test.repo, &["commit", "--quiet", "--no-verify", "-m", "Main moved"]).unwrap();
+        std::fs::write(worktree.join("mine.txt"), "uncommitted\n").unwrap();
+
+        rebase_onto(&worktree, "vixen/one", "main").unwrap();
+        assert!(worktree.join("other.txt").exists());
+        assert!(run(&worktree, &["status", "--porcelain"]).unwrap().contains("?? mine.txt"), "the work is uncommitted again");
+        assert!(commit_all(&worktree, "No ticket").unwrap_err().contains("ticket"), "the user's own commits still run the hook");
     }
 
     #[test]

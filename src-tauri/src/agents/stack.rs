@@ -101,7 +101,7 @@ impl AgentManager {
     /// Commit the work so far of the task a new one stacks on, so the new task starts from all of it.
     pub(super) fn commit_below(&self, below: &Agent) -> Result<(), String> {
         git::check_worktree(&below.worktree, &below.branch)?;
-        let committed = git::commit_all(&below.worktree, &format!("Work so far on “{}”", below.title)).map_err(|error| format!("Couldn't commit the work to build on: {error}"))?;
+        let committed = git::park_all(&below.worktree, &format!("Work so far on “{}”", below.title)).map_err(|error| format!("Couldn't commit the work to build on: {error}"))?;
         if committed {
             let _ = self.note(&below.id, "Vixen committed the work so far, so another task can build on it.".into(), false);
         }
@@ -460,7 +460,7 @@ fn take_merged(worktree: &Path, branch: &str, own: &str, merged: &str) -> Result
         return Ok(());
     }
     git::check_worktree(worktree, branch)?;
-    git::commit_all(worktree, &format!("Work so far on “{own}”"))?;
+    git::park_all(worktree, &format!("Work so far on “{own}”"))?;
     if let Err(error) = git::run(worktree, &["merge", "--no-edit", &remote]) {
         let _ = git::run(worktree, &["merge", "--abort"]);
         return Err(format!(
@@ -473,7 +473,7 @@ fn take_merged(worktree: &Path, branch: &str, own: &str, merged: &str) -> Result
 /// Before a stacked task's pull request opens: the branch of the task below on GitHub too, as its base.
 pub(super) fn push_below(below: &Agent) -> Result<(), String> {
     git::check_worktree(&below.worktree, &below.branch)?;
-    git::commit_all(&below.worktree, &format!("Work so far on “{}”", below.title))?;
+    git::park_all(&below.worktree, &format!("Work so far on “{}”", below.title))?;
     git::push_branch_over(&below.worktree, &below.branch, below.restack.replaces.as_deref())
         .map_err(|error| format!("Couldn't push “{}”, which this task builds on: {error}", below.title))
 }
