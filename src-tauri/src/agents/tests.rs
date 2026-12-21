@@ -633,6 +633,32 @@ async fn a_new_task_pulls_the_local_main_first_when_it_only_lags_behind_origin()
 }
 
 #[tokio::test]
+async fn merging_pulls_what_was_merged_on_github_since_the_task_started_so_the_push_goes_through() {
+    let fixture = Fixture::new("pull-base-merge");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    // A pull request merged on GitHub after the task started.
+    let remote = merged_on_origin(&fixture);
+    fixture.manager.set_options(AgentOptions { pull_base: true, ..AgentOptions::default() });
+
+    assert_eq!(fixture.manager.merge(&id, "Add made.txt").await.unwrap(), "Merged into main and pushed.");
+    assert_eq!(git::run(&remote, &["log", "--format=%s", "-2", "main"]).unwrap().lines().collect::<Vec<_>>(), ["Add made.txt", "Merged on GitHub"]);
+    assert!(fixture.project.path.join("merged.txt").is_file() && fixture.project.path.join("made.txt").is_file());
+}
+
+#[tokio::test]
+async fn merging_without_pulling_first_leaves_the_local_main_as_it_was() {
+    let fixture = Fixture::new("no-pull-base-merge");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    merged_on_origin(&fixture);
+
+    let said = fixture.manager.merge(&id, "Add made.txt").await.unwrap();
+    assert!(said.starts_with("Merged into main, but the push failed"), "{said}");
+    assert!(!fixture.project.path.join("merged.txt").exists(), "nothing was pulled");
+}
+
+#[tokio::test]
 async fn a_new_task_leaves_the_checkout_alone_when_pulling_would_overwrite_uncommitted_files() {
     let fixture = Fixture::new("pull-base-dirty");
     fixture.manager.set_options(AgentOptions { pull_base: true, ..AgentOptions::default() });

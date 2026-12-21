@@ -381,7 +381,7 @@ function agentsSectionHtml(view: SettingsView): string {
                 rowHtml('Runtime context', 'Agents see each request’s queries, logs, jobs and HTTP calls.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
                 rowHtml(
                     'Pull before starting',
-                    'When your base branch is behind, a new task pulls it first.',
+                    'When your base branch is behind, new tasks and merges pull it first.',
                     toggleHtml('pull_base_branch', preferences.pull_base_branch ?? true),
                 ) +
                 rowHtml(

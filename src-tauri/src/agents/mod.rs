@@ -1915,11 +1915,17 @@ impl AgentManager {
 
         let repo = project.path.clone();
         let merging = agent.clone();
+        let pull_base = self.options.lock().unwrap().pull_base;
         // Another task merged into the same base branch waits: both fast-forward the project's checkout.
         let checkout = self.merging_into(&project.path).await;
         let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
             let agent = merging;
             git::check_worktree(&agent.worktree, &agent.branch)?;
+            // Pull requests merged on GitHub since: the base takes them first, as a new task's
+            // does, or else the push after the merge would be refused.
+            if pull_base {
+                git::catch_up(&repo, &agent.base_branch);
+            }
             let committed = git::commit_reviewed(&agent.worktree, &message, reviewed.as_deref())?;
             let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
             if let Err(error) = git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch) {

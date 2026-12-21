@@ -259,6 +259,16 @@ pub fn freshest_start(repo: &Path, branch: &str) -> String {
     if only_behind { remote } else { branch.to_string() }
 }
 
+/// Move the local `branch` up to the remote branch it follows when it's only behind it, as
+/// main is once pull requests are merged on GitHub. Left as it is when it has commits of its
+/// own, when the remote can't be reached, or when git won't overwrite uncommitted changes.
+pub fn catch_up(repo: &Path, branch: &str) {
+    let remote = freshest_start(repo, branch);
+    if remote != branch {
+        let _ = fast_forward(repo, branch, &remote);
+    }
+}
+
 /// Move the local `branch` up to `remote` (such as origin/main), the way `git pull --ff-only`
 /// would, when it's only behind. Where `repo` has it checked out, git refuses rather than
 /// overwrite changes there that aren't committed. A branch checked out in another worktree
