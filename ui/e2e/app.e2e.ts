@@ -2092,6 +2092,19 @@ test("a worker's reviewer shows under the lead and is reached with ⌘⇧]", asy
     await page.waitFor(`document.querySelector('.task-card.selected')?.dataset.agent === 'points-review'`, '⌘⇧] to reach the reviewer');
 });
 
+test('a worker archived with its lead while open leaves nothing selected, and isn’t picked again when it comes back', async () => {
+    const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', base_commit: 'abc123' });
+    const worker = agent({ id: 'points', role: 'worker', parent_id: 'lead', project_id: 'shop', title: 'Award points for each order', base_commit: 'abc123' });
+    const page = await open({ agents: [lead, worker] });
+    await openTask(page, 'points');
+    await page.emit('agent-archived', archivedTask({ ...worker, id: 'points', parent_id: 'lead' }));
+    await page.waitFor(`document.querySelector('#new-agent-input')`, 'the pane to go back to a new task');
+    await page.emit('agent-changed', worker);
+    await page.waitFor(`document.querySelector('.task-card[data-agent="points"]')`, 'the worker back in the list');
+    expect(await page.eval<boolean>(`!!document.querySelector('.task-card.selected')`), 'nothing picked by itself').toBe(false);
+    expect(await page.visible('#new-agent-input')).toBe(true);
+});
+
 test('a lead and each of its workers show their own mode on the bar', async () => {
     const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', branch: 'vixen/build-the-loyalty-programme', base_commit: 'abc123' });
     const worker = (id: string, title: string, permission_mode: string | null) =>

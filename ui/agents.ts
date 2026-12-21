@@ -3486,7 +3486,15 @@ async function listenToAgents(): Promise<void> {
         if (!payload.parent_id) agentState.archived = Agents.upsertById(agentState.archived, payload);
         // Opening it from the archive loads it again.
         if (agentState.selectedAgentId !== payload.id) forgetConversation(payload.id);
-        if (agentState.selectedAgentId === payload.id) renderAgentMain();
+        // A worker or reviewer isn't listed in the archive: the pane goes back to a new task, and
+        // it isn't picked again by itself once its lead is restored.
+        const shown = agentState.selectedAgentId === payload.id;
+        if (shown && payload.parent_id) {
+            agentState.selectedAgentId = null;
+            agentState.newTaskProjectId = payload.project_id;
+            forgetConversation(payload.id);
+        }
+        if (shown) renderAgentMain();
         renderTaskList();
     });
 
