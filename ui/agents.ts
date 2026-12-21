@@ -731,6 +731,9 @@ function finishRowHtml(agent: AgentView, finish: boolean): string {
     if (agentState.removing.has(agent.id)) {
         return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.trash}<span>${agent.role === 'reviewer' ? 'Review' : 'Commit'}</span><span class="panel-value"><span class="spinner"></span> Discarding…</span></button>`;
     }
+    const busy = finishingLabels.get(agent.id);
+    if (busy)
+        return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.merge}<span>Commit</span><span class="panel-value"><span class="spinner"></span> ${escapeHtml(busy)}</span></button>`;
     if (agent.role === 'reviewer') return menuRowHtml('finish', agentIcons.send, 'Review', false, finish ? '<span class="panel-value">Ready</span>' : '');
     const auto = Agents.mergeWhenReadyLabel(agent);
     if (auto) return menuRowHtml('finish', agentIcons.merge, 'Commit', false, `<span class="panel-value merge-when-ready">${escapeHtml(auto)}</span>`);
@@ -739,11 +742,11 @@ function finishRowHtml(agent: AgentView, finish: boolean): string {
 
 /** What each menu row offers. Items run the same actions the shortcuts and right-click menus do. */
 function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[] {
-    const finish = Agents.canFinish(agent);
+    const finish = canFinishNow(agent);
     const parent = parentOf(agent);
     const run = (action: string) => () => handleAction(action, agent);
     const discard = (label: string) => ({ label, danger: true, run: run('discard') });
-    const archive = { label: 'Archive…', hidden: !!agent.parent_id, run: run('archive') };
+    const archive = { label: 'Archive…', hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: run('archive') };
     // No project's repository is Vixen's own, with nowhere to push to.
     const scratch = Agents.isScratch(projectOf(agent));
     switch (menu) {
@@ -809,6 +812,8 @@ function setMergeWhenReady(agent: AgentView, review: boolean): void {
 
 /** Show on a menu row that its action is under way; the panel's next render clears it. */
 function showRowBusy(menu: string, text: string): void {
+    const id = selectedAgent()?.id;
+    if (menu === 'finish' && id && once.has(finishKey(id))) finishingLabels.set(id, text);
     const row = document.querySelector<HTMLButtonElement>(`[data-panel-menu="${menu}"]`);
     if (!row) return;
     row.disabled = true;
@@ -2551,8 +2556,48 @@ function writeCommitMessage(agent: AgentView, wholeBranch: boolean): Promise<str
     return call<string>('write_commit_message', { id: agent.id, wholeBranch }).catch(() => '');
 }
 
+/**
+ * One of the selected task's actions that finish its work: committing, pushing, merging, opening a
+ * pull request or archiving. Only one runs at a time, and the menus offer none while it does.
+ */
+function finishing<A extends unknown[]>(action: (...args: A) => Promise<void>): (...args: A) => Promise<void> {
+    return async (...args) => {
+        const id = selectedAgent()?.id;
+        if (!id) return;
+        let ran = false;
+        await once(finishKey(id), async () => {
+            ran = true;
+            try {
+                await action(...args);
+            } finally {
+                finishingLabels.delete(id);
+            }
+        });
+        // Once it's over, the menus and the Commit row offer finishing again.
+        if (ran && selectedAgent()?.id === id) renderSidePanel();
+    };
+}
+
+/** What each task's finishing action says it's doing while it runs, so the Commit row keeps saying so when the panel is drawn again. */
+const finishingLabels = new Map<string, string>();
+
+/** What a task's finishing action runs under, in `once`. */
+function finishKey(id: string): string {
+    return `finish:${id}`;
+}
+
+/** Whether a task can be committed, merged and the like now: it's between turns and isn't finishing already. */
+function canFinishNow(agent: AgentView): boolean {
+    return Agents.canFinish(agent) && !once.has(finishKey(agent.id));
+}
+
+const commitAgent = finishing(commitAgentNow);
+const mergeAgent = finishing(mergeAgentNow);
+const openPullRequest = finishing(openPullRequestNow);
+const archiveAgent = finishing(archiveAgentNow);
+
 /** Commit the agent's work on its branch, and with `push` push the branch, with a message written from the changes. */
-async function commitAgent(push: boolean): Promise<void> {
+async function commitAgentNow(push: boolean): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     showRowBusy('finish', push ? 'Pushing…' : 'Committing…');
@@ -2564,7 +2609,7 @@ async function commitAgent(push: boolean): Promise<void> {
     }
 }
 
-async function mergeAgent(): Promise<void> {
+async function mergeAgentNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const wording = Agents.mergeWording(agent, agentState.agents);
@@ -2691,7 +2736,7 @@ async function restoreFiles(agent: AgentView, entry: number): Promise<void> {
     toast('Files restored.');
 }
 
-async function openPullRequest(): Promise<void> {
+async function openPullRequestNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const pushing = !!agent.pull_request;
@@ -2779,7 +2824,7 @@ async function whileRemoving(ids: string[], remove: () => Promise<void>): Promis
     }
 }
 
-async function archiveAgent(): Promise<void> {
+async function archiveAgentNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent) return;
     const result = await showDialog({
@@ -3497,7 +3542,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
     const agent = agentState.agents.find((candidate) => candidate.id === card.dataset.agent);
     if (!agent) return [];
     const busy = agent.status === 'working' || agent.status === 'needs_you';
-    const finish = Agents.canFinish(agent);
+    const finish = canFinishNow(agent);
     const scratch = Agents.isScratch(projectOf(agent));
     return [
         { label: 'Open', hidden: agent.id === agentState.selectedAgentId, run: () => selectAgent(agent.id) },
@@ -3534,7 +3579,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
             run: () => withAgent(agent.id, openPullRequest),
         },
         ContextMenu.SEPARATOR,
-        { label: 'Archive…', hidden: !!agent.parent_id, run: () => withAgent(agent.id, archiveAgent) },
+        { label: 'Archive…', hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: () => withAgent(agent.id, archiveAgent) },
         { label: 'Discard…', danger: true, run: () => withAgent(agent.id, discardAgent) },
     ];
 });

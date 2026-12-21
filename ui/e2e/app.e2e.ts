@@ -2848,6 +2848,29 @@ test('deleting an archived task shows it being deleted until it is gone', async 
     await page.waitFor(`document.querySelector('#toasts')?.innerText.includes('Task deleted')`, 'the toast');
 });
 
+test('while a task commits, its menus offer no second commit, even once its panel is drawn again', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.eval(`window.vixenFake.hold('commit_agent')`);
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Commit');
+    await page.waitFor(`window.vixenFake.callsOf('commit_agent').length === 1`, 'the commit to start');
+    const ready = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_agents')`)).find((task) => task.id === 'ready');
+    await page.emit('agent-changed', ready);
+    await page.waitFor(`document.querySelector('[data-panel-menu="finish"]')?.innerText.includes('Committing…')`, 'the Commit row to still say it commits');
+    expect(await page.eval<boolean>(`document.querySelector('[data-panel-menu="finish"]').disabled`)).toBe(true);
+
+    await page.rightClick('.task-card[data-agent="ready"]');
+    await page.waitFor(`document.querySelector('.context-item')`, 'the card’s menu');
+    const disabled = await page.eval<string[]>(`[...document.querySelectorAll('.context-item:disabled')].map((item) => item.innerText.trim())`);
+    expect(disabled).toEqual(expect.arrayContaining(['Commit', 'Commit & Push', 'Archive…']));
+    await page.press('Escape');
+
+    await page.eval(`window.vixenFake.release('commit_agent')`);
+    await page.waitFor(`!document.querySelector('[data-panel-menu="finish"]').disabled`, 'the Commit row to be offered again');
+    expect(await page.calls('commit_agent')).toHaveLength(1);
+});
+
 test('Commit and Commit and Push need no message, and a pull request’s title and description are written for it', async () => {
     const page = await open();
     await openTask(page, 'ready');

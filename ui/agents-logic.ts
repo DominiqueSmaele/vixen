@@ -303,9 +303,9 @@ function applyEntry(entries: Entry[], index: number, entry: Entry): Entry[] {
  * A runner of actions that does nothing while the action of the same `key` is still under way,
  * so a second click or Enter doesn't send or start something twice.
  */
-function oneAtATime(): (key: string, action: () => Promise<void>) => Promise<void> {
+function oneAtATime(): ((key: string, action: () => Promise<void>) => Promise<void>) & { has: (key: string) => boolean } {
     const underWay = new Set<string>();
-    return async (key, action) => {
+    const run = async (key: string, action: () => Promise<void>): Promise<void> => {
         if (underWay.has(key)) return;
         underWay.add(key);
         try {
@@ -314,6 +314,8 @@ function oneAtATime(): (key: string, action: () => Promise<void>) => Promise<voi
             underWay.delete(key);
         }
     };
+    // Whether the action of `key` is under way, so its buttons can say so.
+    return Object.assign(run, { has: (key: string) => underWay.has(key) });
 }
 
 /** The composer's text after a message couldn't be sent: the message back, above anything typed since. */

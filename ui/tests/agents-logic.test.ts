@@ -952,11 +952,14 @@ test('an action started again while it is under way does nothing, and can run ag
     const first = once('send:a', () => new Promise<void>((done) => ((finish = done), ran.push('first'))));
     await once('send:a', async () => void ran.push('again'));
     await once('send:b', async () => void ran.push('other agent'));
+    expect(once.has('send:a'), 'under way').toBe(true);
+    expect(once.has('send:b'), 'finished').toBe(false);
     finish();
     await first;
     await once('send:a', () => Promise.reject(new Error('refused'))).catch(() => ran.push('failed'));
     await once('send:a', async () => void ran.push('after'));
     expect(ran).toStrictEqual(['first', 'other agent', 'failed', 'after']);
+    expect(once.has('send:a')).toBe(false);
 });
 
 test("the box for a comment shows only on the line and the agent's diff it was opened on", () => {
