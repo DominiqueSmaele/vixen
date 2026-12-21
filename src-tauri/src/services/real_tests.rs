@@ -87,6 +87,15 @@ async fn snapshot_round_trip(id: &str) {
     manager.restore_snapshot(id, "shop", &snapshot.id).await.unwrap();
     assert_eq!(sql(&manager, id, "shop", "SELECT COUNT(*) FROM orders;").await, "2", "the rows are back");
 
+    // A snapshot that doesn't load leaves the database as it was.
+    let broken = format!("1000000000000.{}", snapshot.id.rsplit('.').next().unwrap());
+    let folder = manager.snapshot_root(&manager.instance(id).unwrap()).join("shop");
+    std::fs::write(folder.join(&broken), "this is no snapshot").unwrap();
+    let error = manager.restore_snapshot(id, "shop", &broken).await.unwrap_err();
+    assert!(error.ends_with("“shop” is as it was."), "{error}");
+    assert_eq!(sql(&manager, id, "shop", "SELECT COUNT(*) FROM orders;").await, "2", "the rows are still there");
+    manager.delete_snapshot(id, "shop", &broken).unwrap();
+
     let databases = manager.databases(id).await.unwrap();
     let shop = databases.iter().find(|database| database.name == "shop").unwrap();
     assert!(shop.size.is_some_and(|size| size > 0) && shop.snapshots.len() == 1, "{shop:?}");
