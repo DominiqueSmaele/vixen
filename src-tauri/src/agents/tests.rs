@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 mod cli_agents;
+mod races;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
 /// such as the engine's pause before it asks again, and a busy machine runs them slower.
@@ -184,6 +185,8 @@ struct RecordingHost {
     smtp: std::sync::OnceLock<u16>,
     /// The webhook address agents get; None while the tunnel is off.
     webhook: Mutex<Option<String>>,
+    /// How long making a database takes, as on a busy server.
+    create_delay: Mutex<Duration>,
 }
 
 impl Host for RecordingHost {
@@ -203,7 +206,11 @@ impl Host for RecordingHost {
     }
     fn create_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<(), String>> {
         self.databases.lock().unwrap().push(format!("create {}", database.name));
-        Box::pin(async { Ok(()) })
+        let delay = *self.create_delay.lock().unwrap();
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        })
     }
     fn drop_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<(), String>> {
         self.databases.lock().unwrap().push(format!("drop {}", database.name));

@@ -189,6 +189,8 @@ impl Codex {
             params["effort"] = json!(effort);
         }
         self.turn = Turn::Running { id: None, stop: false };
+        // An error told outside the last turn isn't this turn's.
+        self.told_error = false;
         self.last_text.clear();
         vec![self.request("turn/start", params, Asked::Turn)]
     }
@@ -196,10 +198,11 @@ impl Codex {
     /// End a turn that can't go on: say why, and leave the agent ready for the next message.
     fn give_up(&mut self, text: String) -> Vec<Event> {
         self.turn = Turn::Free;
-        self.waiting.clear();
+        self.told_error = false;
+        let dropped = std::mem::take(&mut self.waiting).len();
         self.approvals.clear();
         vec![
-            Event::Notice { text, is_error: true },
+            Event::Notice { text: super::cli::with_dropped(text, dropped), is_error: true },
             Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: std::mem::take(&mut self.turn_tokens), duration_ms: 0, summary: String::new() },
         ]
     }
