@@ -1130,6 +1130,25 @@ test('the Webhooks view switches the tunnel on, gives each app its address, and 
     expect(await page.calls('replay_webhook')).toEqual([{ id: 'w1' }]);
 });
 
+test('what is typed in Settings stays while the mail catcher or the tunnel reports a change', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="mail"]');
+    await page.click('#relay-form input[name="host"]');
+    await page.type('smtp.example.com');
+    await page.emit('mail-server-changed', { port: 2525, running: true, error: null });
+    expect(await page.eval<string>(`document.querySelector('#relay-form input[name="host"]').value`), 'the server typed').toBe('smtp.example.com');
+    expect(await page.eval<boolean>(`document.activeElement === document.querySelector('#relay-form input[name="host"]')`), 'still being typed in').toBe(true);
+
+    await page.click('[data-section="webhooks"]');
+    await page.click('[data-tunnel-provider="ngrok"]');
+    await page.waitFor(`document.querySelector('#tunnel-form input[name="ngrok_key"]')`, 'ngrok’s fields');
+    await page.click('#tunnel-form input[name="ngrok_key"]');
+    await page.type('2abcSECRET');
+    await page.emit('webhooks-changed', await page.eval(`window.__TAURI__.core.invoke('webhook_status')`));
+    expect(await page.eval<string>(`document.querySelector('#tunnel-form input[name="ngrok_key"]').value`), 'the key typed').toBe('2abcSECRET');
+});
+
 test('agent instructions typed just before a setting is switched stay, and are saved with it', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

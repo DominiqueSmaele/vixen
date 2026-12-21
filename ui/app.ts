@@ -339,6 +339,36 @@ function extension(name: string): string {
     return match ? match[1] : 'file';
 }
 
+/**
+ * Draw `element` again as `html`, keeping what was typed in its fields and the caret of the one
+ * being typed in, for a part that redraws when the backend reports a change. Fields are told
+ * apart by their id, or their form's id and their name.
+ */
+function redrawKeepingTyped(element: Element, html: string): void {
+    const key = (field: HTMLInputElement | HTMLTextAreaElement) => field.id || `${field.form?.id ?? ''}:${field.name}`;
+    const fields = (root: Element) => [...root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea')];
+    // A field whose value is still the one it was drawn with holds nothing typed.
+    const typed = new Map(fields(element).flatMap((field) => (field.value !== field.defaultValue ? [[key(field), field.value] as const] : [])));
+    const active = document.activeElement;
+    const focused = (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) && element.contains(active) ? active : null;
+    const caret = focused ? { key: key(focused), start: focused.selectionStart, end: focused.selectionEnd } : null;
+
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const fresh = template.content.firstElementChild;
+    if (!fresh) return;
+    element.replaceWith(fresh);
+    for (const field of fields(fresh)) {
+        const value = typed.get(key(field));
+        if (value !== undefined) field.value = value;
+        if (caret && key(field) === caret.key) {
+            field.focus();
+            // Some inputs, such as numbers, have no caret to put back.
+            if (caret.start !== null && caret.end !== null) field.setSelectionRange(caret.start, caret.end);
+        }
+    }
+}
+
 // ---- Dialog -----------------------------------------------------------------
 
 /** A button of a dialog; a null value cancels it. */
@@ -1440,6 +1470,7 @@ export {
     listen,
     need,
     openLogDrawer,
+    redrawKeepingTyped,
     relativeTime,
     renderSmtp,
     setView,

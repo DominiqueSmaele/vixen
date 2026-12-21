@@ -4,7 +4,7 @@
 // Uses the helpers app.ts defines ($, need, closest, call, invoke, listen, toast, escapeHtml,
 // relativeTime, copyText, setView, showDialog, state).
 
-import { $, call, closest, copyText, escapeHtml, invoke, listen, need, pageCovered, relativeTime, setView, showDialog, state, toast } from './app.ts';
+import { $, call, closest, copyText, escapeHtml, invoke, listen, need, pageCovered, redrawKeepingTyped, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { TargetView } from './rust/TargetView.ts';
 import type { TunnelProvider } from './rust/TunnelProvider.ts';
@@ -384,9 +384,12 @@ function webhooksSectionHtml(mailApi?: string): string {
         </section>`;
 }
 
-function renderSettingsWebhooks(): void {
+/** Draw the Webhooks section of Settings again; with `keepTyped`, as the tunnel's status changes, without losing what is being typed in its form. */
+function renderSettingsWebhooks(keepTyped = false): void {
     const section = $('#settings-webhooks');
-    if (section) section.outerHTML = webhooksSectionHtml();
+    if (!section) return;
+    if (keepTyped) redrawKeepingTyped(section, webhooksSectionHtml());
+    else section.outerHTML = webhooksSectionHtml();
 }
 
 function settingsFromForm(form: HTMLFormElement | null, provider: TunnelProvider): TunnelSettings {
@@ -508,7 +511,7 @@ async function listenToBackend(): Promise<void> {
         hooks.status = payload;
         renderTunnel();
         if (!hooks.detail) renderDetail();
-        renderSettingsWebhooks();
+        renderSettingsWebhooks(true);
     });
 }
 

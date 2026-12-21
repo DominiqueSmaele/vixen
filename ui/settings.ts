@@ -27,7 +27,25 @@ import { sizeText } from './database-logic.ts';
 import type { KindInfo } from './settings-logic.ts';
 import { openSetup } from './setup.ts';
 import { showShortcuts } from './shortcuts.ts';
-import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, listen, relativeTime, renderSmtp, setView, showDialog, stackEnvHtml, state, toast } from './app.ts';
+import {
+    $,
+    call,
+    choiceMenuHtml,
+    closest,
+    need,
+    copyText,
+    escapeHtml,
+    invoke,
+    listen,
+    redrawKeepingTyped,
+    relativeTime,
+    renderSmtp,
+    setView,
+    showDialog,
+    stackEnvHtml,
+    state,
+    toast,
+} from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
 import { checkResult } from './updates-logic.ts';
@@ -1064,7 +1082,7 @@ function renderSettings() {
 /** The SMTP status changed: refresh only the mail section, so nothing else loses focus. */
 function renderSettingsMail() {
     const section = $('#settings-mail');
-    if (section) section.outerHTML = mailSectionHtml();
+    if (section) redrawKeepingTyped(section, mailSectionHtml());
 }
 
 /** Open Settings on one section, from another view. */
