@@ -225,8 +225,7 @@ async fn release_mail(state: State<'_, AppState>, store: State<'_, Arc<MailStore
 #[tauri::command]
 async fn check_mail_links(store: State<'_, Arc<MailStore>>, id: String, include_one_time: bool) -> Result<Vec<mail_check::LinkCheck>, String> {
     let links = store.peek(&id)?.links;
-    let client = reqwest::Client::builder().user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"), " (link check)")).build().map_err(|e| e.to_string())?;
-    Ok(mail_check::check_links(&client, &links, include_one_time).await)
+    Ok(mail_check::check_links(&mail_check::client()?, &links, include_one_time).await)
 }
 
 #[tauri::command]
