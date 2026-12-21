@@ -16,8 +16,10 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// How many keys a list shows, and how many items of one value.
 const MAX_KEYS: usize = 200;
 const MAX_ITEMS: usize = 200;
-/// How much of a string value is shown.
+/// How much of a string value is shown, in bytes.
 const MAX_TEXT: usize = 64 * 1024;
+/// How much of one item of a list, hash, set, sorted set or stream is read and shown, in bytes.
+const MAX_ITEM_TEXT: usize = 4 * 1024;
 /// How many documents a page of a collection shows.
 pub const PAGE: u64 = 50;
 /// MongoDB's own databases, left out of the list.
@@ -36,7 +38,10 @@ pub struct RedisDatabase {
 #[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct RedisKey {
+    /// The key's name as text; bytes that aren't UTF-8 are shown replaced.
     pub name: String,
+    /// The key's exact bytes in base64, which opens its value whatever bytes it holds.
+    pub key: String,
     pub kind: String,
     #[ts(type = "number")]
     pub ttl: i64,
@@ -58,12 +63,12 @@ pub struct RedisValue {
     pub kind: String,
     #[ts(type = "number")]
     pub ttl: i64,
-    /// Its length: characters of a string, items of the rest.
+    /// Its length: bytes of a string, items of the rest.
     #[ts(type = "number")]
     pub length: u64,
     pub text: Option<String>,
     pub rows: Vec<Vec<String>>,
-    /// Only part of it is shown.
+    /// Only part of it is shown: the first items, or the start of a long string or item.
     pub cut: bool,
 }
 
@@ -103,6 +108,8 @@ pub enum Resp {
     Error(String),
     Integer(i64),
     Bulk(Option<Vec<u8>>),
+    /// The start of a bulk string longer than Vixen reads.
+    Cut(Vec<u8>),
     Array(Option<Vec<Resp>>),
 }
 
@@ -112,6 +119,7 @@ impl Resp {
             Resp::Simple(text) | Resp::Error(text) => text.clone(),
             Resp::Integer(number) => number.to_string(),
             Resp::Bulk(Some(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+            Resp::Cut(bytes) => format!("{}…", whole_characters(bytes)),
             Resp::Bulk(None) | Resp::Array(None) => String::new(),
             Resp::Array(Some(items)) => items.iter().map(Resp::text).collect::<Vec<_>>().join(" "),
         }
@@ -124,6 +132,15 @@ impl Resp {
         }
     }
 
+    /// Whether some value in it is only the start of a longer one.
+    fn holds_cut(&self) -> bool {
+        match self {
+            Resp::Cut(_) => true,
+            Resp::Array(Some(items)) => items.iter().any(Resp::holds_cut),
+            _ => false,
+        }
+    }
+
     fn items(self) -> Vec<Resp> {
         match self {
             Resp::Array(Some(items)) => items,
@@ -133,18 +150,29 @@ impl Resp {
 }
 
 /// A command as Redis reads it: an array of bulk strings.
-pub fn resp_command(args: &[&str]) -> Vec<u8> {
+pub fn resp_command(args: &[impl AsRef<[u8]>]) -> Vec<u8> {
     let mut out = format!("*{}\r\n", args.len()).into_bytes();
     for arg in args {
+        let arg = arg.as_ref();
         out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
-        out.extend_from_slice(arg.as_bytes());
+        out.extend_from_slice(arg);
         out.extend_from_slice(b"\r\n");
     }
     out
 }
 
-/// Read one reply.
-pub fn read_resp(reader: &mut impl BufRead) -> Result<Resp, String> {
+/// `bytes` as text, without a character the end cut in two.
+fn whole_characters(bytes: &[u8]) -> String {
+    let whole = match std::str::from_utf8(bytes) {
+        Err(error) if error.error_len().is_none() => &bytes[..error.valid_up_to()],
+        _ => bytes,
+    };
+    String::from_utf8_lossy(whole).into_owned()
+}
+
+/// Read one reply, keeping only the first `limit` bytes of each bulk string in it and skipping
+/// the rest, so a value of hundreds of megabytes isn't held in memory.
+pub fn read_resp(reader: &mut impl BufRead, limit: usize) -> Result<Resp, String> {
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|e| format!("Redis stopped answering: {e}"))?;
     let line = line.trim_end_matches(['\r', '\n']);
@@ -157,18 +185,29 @@ pub fn read_resp(reader: &mut impl BufRead) -> Result<Resp, String> {
         "$" => match usize::try_from(length()?) {
             Err(_) => Ok(Resp::Bulk(None)),
             Ok(size) => {
-                let mut bytes = vec![0; size + 2];
+                let kept = size.min(limit);
+                let mut bytes = vec![0; kept];
                 reader.read_exact(&mut bytes).map_err(|e| format!("Redis stopped answering: {e}"))?;
-                bytes.truncate(size);
-                Ok(Resp::Bulk(Some(bytes)))
+                // The rest of the value, and the line break after it.
+                let rest = u64::try_from(size - kept + 2).unwrap_or(u64::MAX);
+                let skipped = std::io::copy(&mut reader.by_ref().take(rest), &mut std::io::sink()).map_err(|e| format!("Redis stopped answering: {e}"))?;
+                if skipped < rest {
+                    return Err("Redis stopped answering in the middle of a value.".into());
+                }
+                Ok(if kept < size { Resp::Cut(bytes) } else { Resp::Bulk(Some(bytes)) })
             }
         },
         "*" => match usize::try_from(length()?) {
             Err(_) => Ok(Resp::Array(None)),
-            Ok(count) => (0..count).map(|_| read_resp(reader)).collect::<Result<Vec<_>, _>>().map(|items| Resp::Array(Some(items))),
+            Ok(count) => (0..count).map(|_| read_resp(reader, limit)).collect::<Result<Vec<_>, _>>().map(|items| Resp::Array(Some(items))),
         },
         _ => Err(format!("Redis answered something Vixen can't read: {line}")),
     }
+}
+
+/// `command key rest…`, with the key as the bytes it is.
+fn key_command<'a>(command: &'a str, key: &'a [u8], rest: &[&'a str]) -> Vec<&'a [u8]> {
+    [command.as_bytes(), key].into_iter().chain(rest.iter().map(|arg| arg.as_bytes())).collect()
 }
 
 /// A connection to Redis on `port`, in database `db`.
@@ -187,8 +226,25 @@ impl Redis {
     }
 
     fn call(&mut self, args: &[&str]) -> Result<Resp, String> {
+        self.send(args, usize::MAX)
+    }
+
+    /// Call `command` on `key`, whose name may hold any bytes, followed by `rest`.
+    fn call_key(&mut self, command: &str, key: &[u8], rest: &[&str]) -> Result<Resp, String> {
+        self.send(&key_command(command, key, rest), usize::MAX)
+    }
+
+    /// Call for some of a value's items, keeping the start of each; `cut` becomes true when one was longer.
+    fn call_items(&mut self, command: &str, key: &[u8], rest: &[&str], cut: &mut bool) -> Result<Resp, String> {
+        let reply = self.send(&key_command(command, key, rest), MAX_ITEM_TEXT)?;
+        *cut |= reply.holds_cut();
+        Ok(reply)
+    }
+
+    /// Send a command, keeping only the first `limit` bytes of each value in the reply.
+    fn send(&mut self, args: &[impl AsRef<[u8]>], limit: usize) -> Result<Resp, String> {
         self.reader.get_mut().write_all(&resp_command(args)).map_err(|e| format!("Vixen couldn't reach Redis: {e}"))?;
-        match read_resp(&mut self.reader)? {
+        match read_resp(&mut self.reader, limit)? {
             Resp::Error(error) => Err(format!("Redis said: {error}")),
             reply => Ok(reply),
         }
@@ -238,7 +294,10 @@ fn redis_keys(port: u16, db: u32, pattern: &str) -> Result<RedisKeys, String> {
         let mut reply = redis.call(&["SCAN", &cursor, "MATCH", &pattern, "COUNT", "500"])?.items();
         let batch = if reply.len() == 2 { reply.pop().map(Resp::items).unwrap_or_default() } else { Vec::new() };
         cursor = reply.first().map(Resp::text).unwrap_or_default();
-        names.extend(batch.iter().map(Resp::text));
+        names.extend(batch.into_iter().filter_map(|name| match name {
+            Resp::Bulk(Some(bytes)) => Some(bytes),
+            _ => None,
+        }));
         if cursor == "0" || cursor.is_empty() || names.len() > MAX_KEYS {
             break;
         }
@@ -249,50 +308,81 @@ fn redis_keys(port: u16, db: u32, pattern: &str) -> Result<RedisKeys, String> {
     names.truncate(MAX_KEYS);
     let keys = names
         .into_iter()
-        .map(|name| {
-            let kind = redis.call(&["TYPE", &name])?.text();
-            let ttl = redis.call(&["TTL", &name])?.integer();
-            Ok(RedisKey { name, kind, ttl })
+        .map(|bytes| {
+            let kind = redis.call_key("TYPE", &bytes, &[])?.text();
+            let ttl = redis.call_key("TTL", &bytes, &[])?.integer();
+            Ok(RedisKey { name: String::from_utf8_lossy(&bytes).into_owned(), key: base64::engine::general_purpose::STANDARD.encode(&bytes), kind, ttl })
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(RedisKeys { keys, more })
 }
 
-fn redis_value(port: u16, db: u32, key: &str) -> Result<RedisValue, String> {
+/// At least `wanted` items of a hash or set, or all it has, scanned with `command` (HSCAN or
+/// SSCAN). One batch isn't enough: a big one can come back with few items, or none.
+fn scan_value(redis: &mut Redis, command: &str, key: &[u8], wanted: usize, cut: &mut bool) -> Result<Vec<Resp>, String> {
+    let count = MAX_ITEMS.to_string();
+    let mut items = Vec::new();
+    let mut cursor = "0".to_string();
+    loop {
+        let mut reply = redis.call_items(command, key, &[&cursor, "COUNT", &count], cut)?.items();
+        let batch = if reply.len() == 2 { reply.pop().map(Resp::items).unwrap_or_default() } else { Vec::new() };
+        cursor = reply.first().map(Resp::text).unwrap_or_default();
+        items.extend(batch);
+        if cursor == "0" || cursor.is_empty() || items.len() >= wanted {
+            return Ok(items);
+        }
+    }
+}
+
+fn redis_value(port: u16, db: u32, key: &[u8]) -> Result<RedisValue, String> {
     let mut redis = Redis::connect(port, Some(db))?;
-    let kind = redis.call(&["TYPE", key])?.text();
-    let ttl = redis.call(&["TTL", key])?.integer();
+    let kind = redis.call_key("TYPE", key, &[])?.text();
+    let ttl = redis.call_key("TTL", key, &[])?.integer();
     let last = (MAX_ITEMS - 1).to_string();
+    let mut cut_item = false;
+    let count = MAX_ITEMS.to_string();
+    let length = |reply: Resp| u64::try_from(reply.integer()).unwrap_or(0);
     let (length, text, rows) = match kind.as_str() {
         "none" => return Err("That key is gone: it may have expired. Refresh the list.".into()),
         "string" => {
-            let text = redis.call(&["GET", key])?.text();
-            (u64::try_from(text.chars().count()).unwrap_or(0), Some(text.chars().take(MAX_TEXT).collect()), Vec::new())
+            // Only the start is fetched: a string can hold 512 MB.
+            let length = length(redis.call_key("STRLEN", key, &[])?);
+            let end = (MAX_TEXT - 1).to_string();
+            let start = match redis.call_key("GETRANGE", key, &["0", &end])? {
+                Resp::Bulk(Some(bytes)) | Resp::Cut(bytes) => bytes,
+                _ => Vec::new(),
+            };
+            (length, Some(whole_characters(&start)), Vec::new())
         }
         "list" => {
-            let length = redis.call(&["LLEN", key])?.integer();
-            let items = redis.call(&["LRANGE", key, "0", &last])?.items();
-            (u64::try_from(length).unwrap_or(0), None, items.iter().enumerate().map(|(index, item)| vec![index.to_string(), item.text()]).collect())
+            let length = length(redis.call_key("LLEN", key, &[])?);
+            let items = redis.call_items("LRANGE", key, &["0", &last], &mut cut_item)?.items();
+            (length, None, items.iter().enumerate().map(|(index, item)| vec![index.to_string(), item.text()]).collect())
         }
         "hash" => {
-            let length = redis.call(&["HLEN", key])?.integer();
-            let reply = redis.call(&["HSCAN", key, "0", "COUNT", &MAX_ITEMS.to_string()])?.items();
-            (u64::try_from(length).unwrap_or(0), None, pairs(reply.into_iter().nth(1).map(Resp::items).unwrap_or_default()))
+            let length = length(redis.call_key("HLEN", key, &[])?);
+            let mut seen = std::collections::HashSet::new();
+            let mut rows = pairs(scan_value(&mut redis, "HSCAN", key, 2 * MAX_ITEMS, &mut cut_item)?);
+            // A scan may give a field twice.
+            rows.retain(|row| seen.insert(row.first().cloned()));
+            rows.truncate(MAX_ITEMS);
+            (length, None, rows)
         }
         "set" => {
-            let length = redis.call(&["SCARD", key])?.integer();
-            let reply = redis.call(&["SSCAN", key, "0", "COUNT", &MAX_ITEMS.to_string()])?.items();
-            let mut members: Vec<Vec<String>> = reply.into_iter().nth(1).map(Resp::items).unwrap_or_default().iter().map(|member| vec![member.text()]).collect();
+            let length = length(redis.call_key("SCARD", key, &[])?);
+            let mut members: Vec<Vec<String>> = scan_value(&mut redis, "SSCAN", key, MAX_ITEMS, &mut cut_item)?.iter().map(|member| vec![member.text()]).collect();
             members.sort();
-            (u64::try_from(length).unwrap_or(0), None, members)
+            members.dedup();
+            members.truncate(MAX_ITEMS);
+            (length, None, members)
         }
         "zset" => {
-            let length = redis.call(&["ZCARD", key])?.integer();
-            (u64::try_from(length).unwrap_or(0), None, pairs(redis.call(&["ZRANGE", key, "0", &last, "WITHSCORES"])?.items()))
+            let length = length(redis.call_key("ZCARD", key, &[])?);
+            (length, None, pairs(redis.call_items("ZRANGE", key, &["0", &last, "WITHSCORES"], &mut cut_item)?.items()))
         }
         "stream" => {
-            let length = redis.call(&["XLEN", key])?.integer();
-            let entries = redis.call(&["XRANGE", key, "-", "+", "COUNT", &MAX_ITEMS.to_string()])?.items();
+            let length = length(redis.call_key("XLEN", key, &[])?);
+            let entries = redis.call_items("XRANGE", key, &["-", "+", "COUNT", &count], &mut cut_item)?.items();
             let rows = entries
                 .into_iter()
                 .map(|entry| {
@@ -302,12 +392,15 @@ fn redis_value(port: u16, db: u32, key: &str) -> Result<RedisValue, String> {
                     vec![id, fields]
                 })
                 .collect();
-            (u64::try_from(length).unwrap_or(0), None, rows)
+            (length, None, rows)
         }
         other => return Err(format!("Vixen can't show a {other} value yet. Open Redis in TablePlus to see it.")),
     };
-    let shown = text.as_ref().map_or_else(|| u64::try_from(rows.len()).unwrap_or(0), |text: &String| u64::try_from(text.chars().count()).unwrap_or(0));
-    Ok(RedisValue { kind, ttl, length, text, rows, cut: shown < length })
+    let cut = match &text {
+        Some(_) => length > u64::try_from(MAX_TEXT).unwrap_or(u64::MAX),
+        None => u64::try_from(rows.len()).unwrap_or(u64::MAX) < length || cut_item,
+    };
+    Ok(RedisValue { kind, ttl, length, text, rows, cut })
 }
 
 // ---- MongoDB's protocol (OP_MSG with BSON) -----------------------------------------
@@ -456,7 +549,7 @@ impl<'a> Bson<'a> {
     fn scalar(&mut self, kind: u8) -> Result<Value, String> {
         let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         Ok(match kind {
-            0x01 => json!(f64::from_le_bytes(self.array()?)),
+            0x01 => double(f64::from_le_bytes(self.array()?)),
             0x02 | 0x0D | 0x0E => json!(self.string()?),
             0x05 => {
                 let length = usize::try_from(self.i32()?).map_err(|_| "MongoDB sent a document Vixen can't read.")?;
@@ -480,11 +573,61 @@ impl<'a> Bson<'a> {
                 json!({ "$timestamp": { "t": seconds, "i": increment } })
             }
             0x12 => json!(i64::from_le_bytes(self.array()?)),
-            0x13 => json!({ "$numberDecimal": format!("0x{}", hex(self.take(16)?)) }),
+            0x13 => json!({ "$numberDecimal": decimal128(u128::from_le_bytes(self.array()?)) }),
             0xFF => json!({ "$minKey": 1 }),
             0x7F => json!({ "$maxKey": 1 }),
             other => return Err(format!("MongoDB sent a kind of value Vixen can't read (0x{other:02x}).")),
         })
+    }
+}
+
+/// A double as Extended JSON: JSON has no NaN or infinity, so those are spelled out.
+fn double(number: f64) -> Value {
+    if number.is_finite() {
+        json!(number)
+    } else if number.is_nan() {
+        json!({ "$numberDouble": "NaN" })
+    } else {
+        json!({ "$numberDouble": if number > 0.0 { "Infinity" } else { "-Infinity" } })
+    }
+}
+
+/// A BSON Decimal128 (IEEE 754 decimal, binary integer encoding) written as MongoDB writes it:
+/// `1.50`, `-0.001`, `1.2E+40`, `NaN`, `Infinity`.
+fn decimal128(bits: u128) -> String {
+    const BIAS: i64 = 6176;
+    let sign = if bits >> 127 == 1 { "-" } else { "" };
+    match (bits >> 122) & 0x1F {
+        0x1F => return "NaN".into(),
+        0x1E => return format!("{sign}Infinity"),
+        _ => {}
+    }
+    let (exponent, coefficient) = if (bits >> 125) & 0b11 == 0b11 {
+        // This form can only hold coefficients too big to be valid, which count as zero.
+        ((bits >> 111) & 0x3FFF, 0)
+    } else {
+        ((bits >> 113) & 0x3FFF, bits & ((1 << 113) - 1))
+    };
+    let coefficient = if coefficient >= 10u128.pow(34) { 0 } else { coefficient };
+    let exponent = i64::try_from(exponent).unwrap_or(0) - BIAS;
+    let digits = coefficient.to_string();
+    let count = i64::try_from(digits.len()).unwrap_or(1);
+    let adjusted = exponent + count - 1;
+    if exponent <= 0 && adjusted >= -6 {
+        // Plain notation, with the point where the exponent puts it.
+        let after = usize::try_from(-exponent).unwrap_or(0);
+        if after == 0 {
+            format!("{sign}{digits}")
+        } else if digits.len() > after {
+            let (whole, fraction) = digits.split_at(digits.len() - after);
+            format!("{sign}{whole}.{fraction}")
+        } else {
+            format!("{sign}0.{}{digits}", "0".repeat(after - digits.len()))
+        }
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() { String::new() } else { format!(".{rest}") };
+        format!("{sign}{first}{point}E{}{adjusted}", if adjusted >= 0 { "+" } else { "" })
     }
 }
 
@@ -588,7 +731,8 @@ fn mongo_collections(port: u16, db: &str) -> Result<Vec<MongoCollection>, String
 
 fn mongo_documents(port: u16, db: &str, collection: &str, skip: u64) -> Result<MongoDocuments, String> {
     let total = count(port, db, collection)?;
-    let answer = mongo(port, db, &[("find", json!(collection)), ("skip", json!(skip)), ("limit", json!(PAGE)), ("batchSize", json!(PAGE))])?;
+    // Sorted, so pages follow on from each other: the order a collection is stored in can change between them.
+    let answer = mongo(port, db, &[("find", json!(collection)), ("sort", json!({ "_id": 1 })), ("skip", json!(skip)), ("limit", json!(PAGE)), ("batchSize", json!(PAGE))])?;
     let documents = first_batch(&answer).iter().map(|document| serde_json::to_string_pretty(document).unwrap_or_default()).collect();
     Ok(MongoDocuments { documents, total, skip })
 }
@@ -622,8 +766,10 @@ impl ServiceManager {
         Self::blocking(move || redis_keys(port, db, &pattern)).await
     }
 
+    /// The value of the key whose bytes are `key`, in base64 as the key list gives them.
     pub async fn redis_value(&self, id: &str, db: u32, key: String) -> Result<RedisValue, String> {
         let port = self.browsable(id, "redis")?;
+        let key = base64::engine::general_purpose::STANDARD.decode(key).map_err(|_| "Vixen doesn't know that key. Refresh the list.".to_string())?;
         Self::blocking(move || redis_value(port, db, &key)).await
     }
 
@@ -663,15 +809,36 @@ mod tests {
     #[test]
     fn redis_replies_are_read_as_it_sends_them() {
         let mut reply: &[u8] = b"*3\r\n$5\r\nhello\r\n:42\r\n*2\r\n+OK\r\n$-1\r\n";
-        let read = read_resp(&mut reply).unwrap();
+        let read = read_resp(&mut reply, usize::MAX).unwrap();
         assert_eq!(read, Resp::Array(Some(vec![Resp::Bulk(Some(b"hello".to_vec())), Resp::Integer(42), Resp::Array(Some(vec![Resp::Simple("OK".into()), Resp::Bulk(None)]))])));
         let mut error: &[u8] = b"-WRONGTYPE Operation against a key\r\n";
-        assert_eq!(read_resp(&mut error).unwrap(), Resp::Error("WRONGTYPE Operation against a key".into()));
+        assert_eq!(read_resp(&mut error, usize::MAX).unwrap(), Resp::Error("WRONGTYPE Operation against a key".into()));
         let mut binary: &[u8] = b"$4\r\na\r\nb\r\n";
-        assert_eq!(read_resp(&mut binary).unwrap().text(), "a\r\nb", "a value with line breaks in it is read by its length");
+        assert_eq!(read_resp(&mut binary, usize::MAX).unwrap().text(), "a\r\nb", "a value with line breaks in it is read by its length");
         let mut cut: &[u8] = b"$10\r\nabc";
-        assert!(read_resp(&mut cut).is_err());
+        assert!(read_resp(&mut cut, usize::MAX).is_err());
         assert_eq!(resp_command(&["GET", "a b"]), b"*2\r\n$3\r\nGET\r\n$3\r\na b\r\n", "a key with a space stays one argument");
+        assert_eq!(key_command("TYPE", b"key\xe9", &[]), [b"TYPE".as_slice(), b"key\xe9"], "a key that isn't UTF-8 goes as its bytes");
+        assert_eq!(resp_command(&key_command("TTL", b"\xff", &[])), b"*2\r\n$3\r\nTTL\r\n$1\r\n\xff\r\n");
+    }
+
+    #[test]
+    fn a_long_value_is_read_only_as_far_as_it_is_shown_and_the_next_reply_still_reads() {
+        let mut replies: &[u8] = b"*2\r\n$10\r\n0123456789\r\n$2\r\nok\r\n+NEXT\r\n";
+        let read = read_resp(&mut replies, 4).unwrap();
+        assert!(read.holds_cut());
+        assert_eq!(read, Resp::Array(Some(vec![Resp::Cut(b"0123".to_vec()), Resp::Bulk(Some(b"ok".to_vec()))])));
+        assert_eq!(read.text(), "0123… ok");
+        assert_eq!(read_resp(&mut replies, usize::MAX).unwrap(), Resp::Simple("NEXT".into()));
+        let mut short: &[u8] = b"$10\r\n0123";
+        assert!(read_resp(&mut short, 4).is_err(), "a reply that ends early fails");
+    }
+
+    #[test]
+    fn text_cut_in_the_middle_of_a_character_drops_that_character() {
+        assert_eq!(whole_characters("touché".as_bytes()), "touché");
+        assert_eq!(whole_characters(&"touché".as_bytes()[..6]), "touch");
+        assert_eq!(whole_characters(b"a\xffb"), "a\u{fffd}b", "bytes that aren't UTF-8 in the middle are shown replaced");
     }
 
     #[test]
@@ -711,6 +878,27 @@ mod tests {
         assert_eq!(read["at"], json!({ "$date": "2025-12-17T19:33:20Z" }));
         assert_eq!(read["blob"], json!({ "$binary": { "base64": "aGk=", "subType": "00" } }));
         assert!(read_bson(&document[..document.len() - 4]).is_err(), "a cut document fails instead of reading past its end");
+    }
+
+    #[test]
+    fn decimals_and_numbers_json_has_no_room_for_read_as_mongodb_writes_them() {
+        // The exponent sits above the 113 bits of the coefficient, biased by 6176.
+        let decimal = |negative: bool, exponent: i64, coefficient: u128| {
+            let biased = u128::try_from(exponent + 6176).unwrap();
+            decimal128((u128::from(negative) << 127) | (biased << 113) | coefficient)
+        };
+        assert_eq!(decimal(false, 0, 1), "1");
+        assert_eq!(decimal(false, -2, 150), "1.50");
+        assert_eq!(decimal(true, -3, 1), "-0.001");
+        assert_eq!(decimal(false, -9, 12), "1.2E-8");
+        assert_eq!(decimal(false, 39, 12), "1.2E+40");
+        assert_eq!(decimal(false, 3, 1), "1E+3");
+        assert_eq!(decimal(false, 0, 0), "0");
+        assert_eq!(decimal128(0x7C << 120), "NaN");
+        assert_eq!(decimal128((0xF8 << 120) | (1 << 127)), "-Infinity");
+        assert_eq!(double(f64::NAN), json!({ "$numberDouble": "NaN" }));
+        assert_eq!(double(f64::NEG_INFINITY), json!({ "$numberDouble": "-Infinity" }));
+        assert_eq!(double(2.5), json!(2.5));
     }
 
     #[test]

@@ -10,6 +10,9 @@ use std::collections::HashMap;
 const MAX_CHARS: usize = 25_000;
 /// The longest name or text shown for one element.
 const MAX_NAME: usize = 200;
+/// How deep the outline follows elements inside elements. Each level takes room on the
+/// stack, and a page nested deeper would crash Vixen; nobody reads that deep anyway.
+const MAX_DEPTH: usize = 250;
 
 /// Roles that only group or style what's inside them: their children take their place.
 const TRANSPARENT: &[&str] =
@@ -78,7 +81,7 @@ pub fn render(nodes: &[Value]) -> String {
     let title = clean(str_of(&root["name"]["value"]));
     let url = property(root, "url").and_then(Value::as_str).unwrap_or_default();
     let mut out = format!("Page: {}\nURL: {}\n\n", if title.is_empty() { "(no title)" } else { &title }, shorten(url, MAX_NAME));
-    let items = tree.children(root, false);
+    let items = tree.children(root, false, 0);
     if items.is_empty() {
         out.push_str("(nothing on the page)\n");
     }
@@ -92,17 +95,27 @@ pub fn render(nodes: &[Value]) -> String {
 }
 
 impl Tree<'_> {
-    fn children(&self, node: &Value, skip_text: bool) -> Vec<Item> {
-        node["childIds"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|id| self.nodes.get(id)).flat_map(|child| self.items(child, skip_text)).collect()
+    fn children(&self, node: &Value, skip_text: bool, depth: usize) -> Vec<Item> {
+        if depth >= MAX_DEPTH {
+            return vec![Item::Text("… (nested too deep to show)".into())];
+        }
+        node["childIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|id| self.nodes.get(id))
+            .flat_map(|child| self.items(child, skip_text, depth + 1))
+            .collect()
     }
 
-    fn items(&self, node: &Value, skip_text: bool) -> Vec<Item> {
+    fn items(&self, node: &Value, skip_text: bool, depth: usize) -> Vec<Item> {
         let role = str_of(&node["role"]["value"]);
         if HIDDEN.contains(&role) {
             return Vec::new();
         }
         if node["ignored"].as_bool().unwrap_or(false) || TRANSPARENT.contains(&role) {
-            return self.children(node, skip_text);
+            return self.children(node, skip_text, depth);
         }
         let name = clean(str_of(&node["name"]["value"]));
         if role == "StaticText" {
@@ -112,7 +125,7 @@ impl Tree<'_> {
         if FIELDS.contains(&role) {
             return vec![Item::Element(line, Vec::new())];
         }
-        let inside = merge_text(self.children(node, skip_text || NAMED_BY_CONTENT.contains(&role)));
+        let inside = merge_text(self.children(node, skip_text || NAMED_BY_CONTENT.contains(&role), depth));
         // A plain container of text reads as one line: "paragraph: It takes a minute."
         if let [Item::Text(text)] = inside.as_slice()
             && !ACTIONABLE.contains(&role)
@@ -278,6 +291,26 @@ mod tests {
             ]
             .join("\n"),
         );
+    }
+
+    /// A page of `depth` wrappers of `role`, each inside the last, with `text` at the bottom.
+    fn nested(depth: usize, role: &str, text: &str) -> Vec<Value> {
+        let mut nodes = vec![json!({ "nodeId": "0", "role": { "value": "RootWebArea" }, "name": { "value": "Deep" }, "childIds": ["1"] })];
+        for level in 1..=depth {
+            nodes.push(json!({ "nodeId": level.to_string(), "parentId": (level - 1).to_string(), "role": { "value": role }, "childIds": [(level + 1).to_string()] }));
+        }
+        nodes.push(json!({ "nodeId": (depth + 1).to_string(), "parentId": depth.to_string(), "role": { "value": "StaticText" }, "name": { "value": text } }));
+        nodes
+    }
+
+    #[test]
+    fn a_page_nested_very_deep_is_shown_down_to_a_limit_instead_of_crashing() {
+        assert!(render(&nested(100, "generic", "Found it")).contains("Found it"), "a page nested as deep as real ones is shown whole");
+        let deep = render(&nested(100_000, "generic", "Found it"));
+        assert!(deep.contains("nested too deep to show") && !deep.contains("Found it"), "{deep}");
+        let mut looping = nested(3, "generic", "Never");
+        looping[3]["childIds"] = json!(["1"]);
+        assert!(render(&looping).contains("nested too deep to show"), "a tree that points back up ends too");
     }
 
     #[test]

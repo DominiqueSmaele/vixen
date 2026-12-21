@@ -37,6 +37,11 @@ async function open(scenario: Scenario | null = {}, viewport?: Viewport): Promis
     return page;
 }
 
+/** Wait until the Databases drawer has finished sliding in or out. */
+async function drawerStill(page: Page): Promise<void> {
+    await page.waitFor(`document.querySelector('#db-drawer').getAnimations().length === 0`, 'the drawer to finish sliding');
+}
+
 /** Open the task `id`, opening the sidebar's Settled group first if it's there. */
 async function openTask(page: Page, id: string): Promise<void> {
     if (!(await page.visible(`.task-card[data-agent="${id}"]`))) await page.click('[data-toggle-group="settled"]');
@@ -558,6 +563,22 @@ test('a task with a worktree shows its branch, app and Changes', async () => {
     expect(await page.text('#agent-main')).toContain('confirmation page');
 });
 
+test('Changes keeps loading for the open task while the task before’s changes answer late', async () => {
+    const task = (id: string, title: string) => agent({ id, project_id: 'shop', title, base_commit: 'abc123', changed_files: ['server.js'] });
+    const page = await open({ agents: [task('first', 'Serve the confirmation page'), task('other', 'Tidy the server')] });
+    await page.eval(`window.vixenFake.hold('agent_diff')`);
+    await openTask(page, 'first');
+    await page.waitFor(`window.vixenFake.callsOf('agent_diff').length === 1`, 'the first task’s changes to load');
+    await openTask(page, 'other');
+    await page.waitFor(`window.vixenFake.callsOf('agent_diff').length === 2`, 'the other task’s changes to load');
+    await page.eval(`window.vixenFake.releaseOldest('agent_diff')`);
+    // What the late answer would change shows within a frame or two.
+    await sleep(200);
+    expect(await page.eval<boolean>(`!!document.querySelector('.panel-row[data-agent-view="changes"] .spinner')`), 'still loading').toBe(true);
+    await page.eval(`window.vixenFake.release('agent_diff')`);
+    await page.waitFor(`!document.querySelector('.panel-row[data-agent-view="changes"] .spinner')`, 'the changes to load');
+});
+
 test('Changes loads again while the agent works, once an edit finishes', async () => {
     const page = await open();
     await openTask(page, 'ready');
@@ -982,15 +1003,30 @@ test('Settings checks for updates now and can stop checking automatically', asyn
     await page.click('.nav-item[data-view="settings"]');
     expect(await page.text('#settings-content')).toContain('Vixen 0.0.0-test');
     await page.clickText('#settings-content button', 'Check Now');
-    await page.waitFor(`document.querySelector('#settings-content').textContent.includes('Vixen 0.0.3 is available.')`, 'the result of the check');
+    await page.waitFor(`document.querySelector('#settings-content').textContent.includes('Downloading Vixen 0.0.3…')`, 'the download the check started');
+    expect(
+        await page.eval(`[...document.querySelectorAll('#settings-content button')].some((button) => button.textContent === 'Downloading…' && button.disabled)`),
+        'Check Now waits for the download',
+    ).toBe(true);
 
     await page.emit('update-ready', { version: '0.0.3', notes: '' });
+    await page.emit('update-status', { supported: true, current: '0.0.0-test', ready: { version: '0.0.3', notes: '' }, downloading: null });
     await page.waitFor(`document.querySelector('[data-settings-restart]')`, 'Restart to Update in Settings');
 
     await page.click('[data-toggle-pref="check_for_updates"]');
     await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the setting to be saved');
     const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { check_for_updates: boolean } };
     expect(saved.preferences.check_for_updates).toBe(false);
+});
+
+test('the window still shows mail and services when the mail catcher’s status can’t be read at start', async () => {
+    const page = await open({ refuses: { mail_server_status: 'Vixen couldn’t read the mail catcher’s port. Restart Vixen.' } });
+    await page.waitFor(`[...document.querySelectorAll('.toast.error')].some((toast) => toast.innerText.includes('Restart Vixen.'))`, 'the problem to be told');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+    await page.click('.nav-item[data-view="mail"]');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail list');
+    await page.click('.nav-item[data-view="services"]');
+    await page.waitFor(`document.querySelector('[data-port="mysql"]')`, 'the services');
 });
 
 test('a caught mail opens with its message and its links', async () => {
@@ -1000,6 +1036,126 @@ test('a caught mail opens with its message and its links', async () => {
     await page.waitFor(`window.vixenFake.callsOf('get_mail').length > 0`);
     await page.waitFor(`document.querySelector('#view-mail')?.innerText.includes('Confirm your email address')`);
     expect(await page.clipped('#view-mail')).toEqual([]);
+});
+
+test('Enter on a dialog’s focused Cancel cancels, and Enter on its confirming button confirms', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail list');
+
+    await page.click('#clear-mails');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog');
+    await page.eval(`[...document.querySelectorAll('#dialog-actions button')].find((button) => button.textContent === 'Cancel').focus()`);
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
+    expect(await page.calls('clear_mails'), 'Cancel deletes nothing').toEqual([]);
+
+    await page.click('#clear-mails');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog again');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('clear_mails').length === 1`, 'the mail to be deleted');
+});
+
+/** A mail that arrives while the test runs, above the scenario's own. */
+const secondMail = {
+    id: 'm2',
+    from: 'Shop <hello@shop.test>',
+    to: ['ada@example.com'],
+    envelope_to: ['ada@example.com'],
+    subject: 'Your order has shipped',
+    preview: 'It arrives on Tuesday.',
+    received_at: new Date().toISOString(),
+    size: 1024,
+    has_attachments: false,
+    read: false,
+    smtp_user: null,
+    inbox: 'shop',
+};
+
+test('j and k step through the mail, and shortcuts held with ⌘ leave the selected mail alone', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.emit('mail-received', secondMail);
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`window.vixenFake.callsOf('get_mail').length === 1`, 'the mail to open');
+    const selected = () => page.eval<string | null>(`document.querySelector('.mail-item.selected')?.dataset.id ?? null`);
+
+    for (const shortcut of ['k', 'j', '/']) {
+        await page.press(shortcut, { meta: true });
+        await page.press('Escape');
+        await page.eval(`document.activeElement?.blur()`);
+    }
+    await page.press('ArrowUp', { meta: true, alt: true });
+    await page.click('.nav-item[data-view="mail"]');
+    expect(await selected(), 'the same mail selected').toBe('m1');
+    expect(await page.calls('get_mail'), 'no other mail opened').toHaveLength(1);
+
+    await page.press('k');
+    await page.waitFor(`document.querySelector('.mail-item.selected')?.dataset.id === 'm2'`, 'k to select the mail above');
+    await page.press('j');
+    await page.waitFor(`document.querySelector('.mail-item.selected')?.dataset.id === 'm1'`, 'j to select the mail below');
+});
+
+test('Backspace pressed twice while a mail is being deleted deletes it once', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`window.vixenFake.callsOf('get_mail').length > 0`, 'the mail to open');
+    await page.eval(`window.vixenFake.hold('delete_mail')`);
+    await page.press('Backspace');
+    await page.press('Backspace');
+    await page.eval(`window.vixenFake.release('delete_mail')`);
+    await page.waitFor(`!document.querySelector('.mail-item[data-id="m1"]')`, 'the mail to go');
+    expect(await page.calls('delete_mail')).toEqual([{ id: 'm1' }]);
+});
+
+test('Backspace with ⌘K open over the mail leaves the selected mail alone', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`window.vixenFake.callsOf('get_mail').length > 0`, 'the mail to open');
+    await page.press('k', { meta: true });
+    await page.waitFor(`!document.querySelector('#palette').hidden`, '⌘K to open');
+    await page.eval(`document.activeElement?.blur()`);
+    for (const key of ['Backspace', 'j']) await page.press(key);
+    expect(await page.calls('delete_mail'), 'nothing deleted').toEqual([]);
+    expect(await page.eval<string | null>(`document.querySelector('.mail-item.selected')?.dataset.id ?? null`), 'the same mail selected').toBe('m1');
+});
+
+test('a link to a place inside a mail scrolls its preview there instead of opening a browser', async () => {
+    const page = await open({ mailHtml: '<p><a href="#terms">Read the terms</a></p><div style="height:3000px"></div><h2 id="terms">Terms</h2><p><a href="#">Back to top</a></p>' });
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    const frame = `document.querySelector('#detail-body iframe')`;
+    await page.waitFor(`${frame}?.contentDocument?.querySelector('a[href="#terms"]')`, 'the mail’s preview');
+    await page.eval(`${frame}.contentDocument.querySelector('a[href="#terms"]').click()`);
+    await page.waitFor(`${frame}.contentWindow.scrollY > 1000`, 'the preview to scroll to the terms');
+    await page.eval(`${frame}.contentDocument.querySelector('a[href="#"]').click()`);
+    await page.waitFor(`${frame}.contentWindow.scrollY === 0`, 'the preview to scroll back to the top');
+    expect(await page.calls('open_url')).toEqual([]);
+});
+
+test('the window runs under the app’s content security policy, and a mail still shows its pictures and styles', async () => {
+    const dot = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const page = await open({ mailHtml: `<style>.title{color:rgb(200,0,0)}</style><h1 class="title">Sale</h1><img src="${dot}" alt="dot" style="width:20px">` });
+    // A script put into the page, as injected HTML would, is refused: only Vixen's own files run.
+    const refused = await page.eval<string>(`new Promise((done) => {
+        document.addEventListener('securitypolicyviolation', (event) => done(event.effectiveDirective), { once: true });
+        const script = document.createElement('script');
+        script.textContent = 'window.injected = true';
+        document.head.append(script);
+    })`);
+    expect(refused).toBe('script-src-elem');
+    expect(await page.eval<boolean>('window.injected === true')).toBe(false);
+    // Chrome logs the refusal as an error, which is what this test wants.
+    page.errors.splice(0);
+
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    const frame = `document.querySelector('#detail-body iframe')?.contentDocument`;
+    await page.waitFor(`${frame}?.querySelector('img')?.naturalWidth > 0`, 'the mail’s picture');
+    expect(await page.eval<string>(`getComputedStyle(${frame}.querySelector('.title')).color`)).toBe('rgb(200, 0, 0)');
+    expect(await page.eval<string>(`getComputedStyle(${frame}.querySelector('img')).width`)).toBe('20px');
 });
 
 test('keys pressed in the code map graph leave the mail underneath alone', async () => {
@@ -1057,6 +1213,38 @@ test('the Webhooks view switches the tunnel on, gives each app its address, and 
     await page.click('[data-webhook-replay="w1"]');
     await page.waitFor(`window.vixenFake.callsOf('replay_webhook').length > 0`, 'the replay');
     expect(await page.calls('replay_webhook')).toEqual([{ id: 'w1' }]);
+});
+
+test('what is typed in Settings stays while the mail catcher or the tunnel reports a change', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="mail"]');
+    await page.click('#relay-form input[name="host"]');
+    await page.type('smtp.example.com');
+    await page.emit('mail-server-changed', { port: 2525, running: true, error: null });
+    expect(await page.eval<string>(`document.querySelector('#relay-form input[name="host"]').value`), 'the server typed').toBe('smtp.example.com');
+    expect(await page.eval<boolean>(`document.activeElement === document.querySelector('#relay-form input[name="host"]')`), 'still being typed in').toBe(true);
+
+    await page.click('[data-section="webhooks"]');
+    await page.click('[data-tunnel-provider="ngrok"]');
+    await page.waitFor(`document.querySelector('#tunnel-form input[name="ngrok_key"]')`, 'ngrok’s fields');
+    await page.click('#tunnel-form input[name="ngrok_key"]');
+    await page.type('2abcSECRET');
+    await page.emit('webhooks-changed', await page.eval(`window.__TAURI__.core.invoke('webhook_status')`));
+    expect(await page.eval<string>(`document.querySelector('#tunnel-form input[name="ngrok_key"]').value`), 'the key typed').toBe('2abcSECRET');
+});
+
+test('agent instructions typed just before a setting is switched stay, and are saved with it', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.click('#settings-instructions');
+    await page.type('Run the tests first.');
+    await page.click('[data-toggle-pref="keep_awake"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the setting to be saved');
+    expect(await page.eval<string>(`document.querySelector('#settings-instructions').value`)).toBe('Run the tests first.');
+    const saved = (await page.calls('save_preferences')).at(0) as { preferences: { instructions: string; keep_awake: boolean } };
+    expect(saved.preferences).toMatchObject({ instructions: 'Run the tests first.', keep_awake: false });
 });
 
 test('Settings picks ngrok as the tunnel and saves its key in the Keychain', async () => {
@@ -1237,6 +1425,65 @@ test('Fork starts a new task beside its source, and Fork From Here puts the mess
     expect(await page.clipped('#agent-main')).toEqual([]);
 });
 
+test('a reply that arrives while the conversation loads shows once it has loaded', async () => {
+    const page = await open();
+    await page.eval(`window.vixenFake.hold('agent_transcript')`);
+    if (!(await page.visible('.task-card[data-agent="ready"]'))) await page.click('[data-toggle-group="settled"]');
+    await page.click('.task-card[data-agent="ready"]');
+    await page.waitFor(`window.vixenFake.callsOf('agent_transcript').length === 1`, 'the conversation to start loading');
+    await page.emit('agent-entry', { agent_id: 'ready', index: 4, entry: { kind: 'assistant', text: 'I also linked it from the footer.' } });
+    await page.eval(`window.vixenFake.release('agent_transcript')`);
+    await page.waitFor(`document.querySelector('#agent-body .transcript')?.innerText.includes('I also linked it from the footer.')`, 'the reply that came meanwhile');
+    expect(await page.text('#agent-body .transcript')).toContain('confirmation page');
+});
+
+test('a task shows at once while its conversation loads, so what is typed goes to it', async () => {
+    const page = await open();
+    await openTask(page, 'looking');
+    await page.eval(`window.vixenFake.hold('agent_transcript')`);
+    await page.click('.task-card[data-agent="ready"]');
+    await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task to show while it loads');
+    await page.click('#agent-input');
+    await page.type('Link it from the footer too.');
+    await page.press('Enter');
+    await page.eval(`window.vixenFake.release('agent_transcript')`);
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to go');
+    expect((await page.calls('send_to_agent'))[0]?.id).toBe('ready');
+});
+
+test('a permission question clicked twice, or Allow then Deny, is answered once', async () => {
+    const asking = agent({ id: 'asking', project_id: 'shop', title: 'Take card payments', base_commit: 'abc123', status: 'needs_you', pending_permissions: 1 });
+    const question: Entry = { kind: 'permission', request_id: 'r1', tool_name: 'Bash', summary: 'npm install stripe', input: { command: 'npm install stripe' }, decision: null };
+    const page = await open({ agents: [asking], transcripts: { asking: [{ kind: 'user', text: 'Take card payments.' }, question] } });
+    await openTask(page, 'asking');
+    await page.waitFor(`document.querySelector('[data-permission="r1"][data-allow="true"]')`, 'the question');
+    await page.eval(`window.vixenFake.hold('answer_permission')`);
+    await page.click('[data-permission="r1"][data-allow="true"]');
+    await page.click('[data-permission="r1"][data-allow="true"]');
+    await page.click('[data-permission="r1"][data-allow="false"]');
+    await page.eval(`window.vixenFake.release('answer_permission')`);
+    await page.waitFor(`window.vixenFake.callsOf('answer_permission').length === 1`, 'the answer to be sent');
+    expect(await page.calls('answer_permission')).toEqual([{ id: 'asking', requestId: 'r1', allow: true }]);
+    // The buttons stay until the agent's next update: a click now sends nothing either.
+    await page.click('[data-permission="r1"][data-allow="false"]');
+    await page.eval(`new Promise(resolve => setTimeout(resolve, 50))`);
+    expect(await page.calls('answer_permission')).toHaveLength(1);
+});
+
+test('a permission answer that could not be sent can be sent again', async () => {
+    const asking = agent({ id: 'asking', project_id: 'shop', title: 'Take card payments', base_commit: 'abc123', status: 'needs_you', pending_permissions: 1 });
+    const question: Entry = { kind: 'permission', request_id: 'r1', tool_name: 'Bash', summary: 'npm install stripe', input: { command: 'npm install stripe' }, decision: null };
+    const page = await open({ agents: [asking], transcripts: { asking: [{ kind: 'user', text: 'Take card payments.' }, question] } });
+    await openTask(page, 'asking');
+    await page.waitFor(`document.querySelector('[data-permission="r1"][data-allow="true"]')`, 'the question');
+    await page.eval(`window.vixenFake.refuse('answer_permission', 'The task stopped before the answer arrived.', 1)`);
+    await page.click('[data-permission="r1"][data-allow="true"]');
+    await page.waitFor(`document.querySelector('.toast')`, 'the refusal');
+    await page.eval(`document.querySelectorAll('.toast').forEach(toast => toast.remove())`);
+    await page.click('[data-permission="r1"][data-allow="true"]');
+    await page.waitFor(`window.vixenFake.callsOf('answer_permission').length === 2`, 'the second try');
+});
+
 test('a task waiting on a permission question says so and takes the answer', async () => {
     const asking = agent({
         id: 'asking',
@@ -1275,6 +1522,94 @@ test('opened in a plain browser, as an agent previews its worktree, the UI shows
     expect(await page.text('.preview-notice')).toContain('Sample data');
     await page.click('[data-toggle-group="settled"]');
     expect(await page.text('#task-pane')).toContain('Add a confirmation page after signing up');
+});
+
+/** Paste a small picture into the composer `form`, as a screenshot is pasted, and wait for its thumbnail. */
+async function pasteImage(page: Page, form: string): Promise<void> {
+    const before = await page.eval<number>(`document.querySelectorAll('${form} .composer-image').length`);
+    await page.eval(`(async () => {
+        const canvas = Object.assign(document.createElement('canvas'), { width: 40, height: 20 });
+        canvas.getContext('2d').fillRect(0, 0, 40, 20);
+        const blob = await new Promise((done) => canvas.toBlob(done, 'image/png'));
+        const data = new DataTransfer();
+        data.items.add(new File([blob], 'screenshot.png', { type: 'image/png' }));
+        document.querySelector('${form} textarea').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true }));
+    })()`);
+    await page.waitFor(`document.querySelectorAll('${form} .composer-image').length === ${before + 1}`, 'the thumbnail');
+}
+
+test('Enter pressed twice sends a message and its image once, and an image attached meanwhile waits for the next message', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await pasteImage(page, '#agent-composer');
+    await page.click('#agent-input');
+    await page.type('Link it from the footer too.');
+    await page.eval(`window.vixenFake.hold('send_to_agent')`);
+    await page.press('Enter');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to go');
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`), 'the box empties at once').toBe('');
+    await pasteImage(page, '#agent-composer');
+    await page.eval(`window.vixenFake.release('send_to_agent')`);
+    await page.waitFor(`document.querySelectorAll('#agent-composer .composer-image').length === 1`, 'the image attached meanwhile to stay');
+    const sent = (await page.calls('send_to_agent')) as { text: string; images: unknown[] }[];
+    expect(sent.map((call) => [call.text, call.images.length])).toEqual([['Link it from the footer too.', 1]]);
+});
+
+test('a message that can’t be sent goes back in the composer with its image', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await pasteImage(page, '#agent-composer');
+    await page.click('#agent-input');
+    await page.type('Link it from the footer too.');
+    await page.eval(`window.vixenFake.refuse('send_to_agent', 'The agent is being set up. Try again in a moment.')`);
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#agent-input').value === 'Link it from the footer too.'`, 'the message back in the box');
+    expect(await page.eval<number>(`document.querySelectorAll('#agent-composer .composer-image').length`), 'its image back too').toBe(1);
+    expect(await page.text('.toast.error')).toContain('The agent is being set up.');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
+test('Enter pressed twice in the new-task composer starts one task', async () => {
+    const page = await open();
+    await page.eval(`window.vixenFake.hold('create_agent')`);
+    await page.click('#new-agent-input');
+    await page.type('Add a sitemap.');
+    await page.press('Enter');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the task to start');
+    await page.eval(`window.vixenFake.release('create_agent')`);
+    await page.waitFor(`document.querySelector('.crumb-title')`, 'the new task to open');
+    expect(await page.calls('create_agent')).toHaveLength(1);
+});
+
+test('Send comment clicked twice sends the comments on the diff once', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.activeElement?.id === 'comment-input'`, 'the comment box');
+    await page.type('Use the port from the environment.');
+    await page.click('[data-action="add-comment"]');
+    await page.eval(`window.vixenFake.hold('send_to_agent')`);
+    await page.click('[data-action="send-comments"]');
+    await page.click('[data-action="send-comments"]');
+    await page.eval(`window.vixenFake.release('send_to_agent')`);
+    await page.waitFor(`!document.querySelector('[data-action="send-comments"]')`, 'the comments to be sent');
+    expect(await page.calls('send_to_agent')).toHaveLength(1);
+});
+
+test('a comment box opened on one task’s diff doesn’t follow to another task’s', async () => {
+    const task = (id: string, title: string) => agent({ id, project_id: 'shop', title, base_commit: 'abc123', changed_files: ['server.js'] });
+    const page = await open({ agents: [task('first', 'Serve the confirmation page'), task('other', 'Tidy the server')] });
+    await openTask(page, 'first');
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.querySelector('#comment-input')`, 'the comment box');
+    await openTask(page, 'other');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-comment-add')`, 'the other task’s diff');
+    expect(await page.eval<boolean>(`!!document.querySelector('#comment-input')`), 'no box on the other diff').toBe(false);
 });
 
 test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
@@ -1367,6 +1702,99 @@ test('storage shows what each task takes, and cleans up only tasks archived over
     expect(await page.clipped('#settings')).toEqual([]);
 });
 
+test('two snapshots taken at once each show on their own database until done', async () => {
+    const page = await open({ databases: true });
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-databases="mysql"]');
+    await page.waitFor(`document.querySelector('[data-snapshot="blog"]')`, 'MySQL’s databases');
+    await drawerStill(page);
+    await page.eval(`window.vixenFake.hold('take_snapshot')`);
+    await page.click('[data-snapshot="shop"]');
+    await page.click('[data-snapshot="blog"]');
+    await page.waitFor(`window.vixenFake.callsOf('take_snapshot').length === 2`, 'both snapshots to start');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('#db-list .db-detail')].map((detail) => detail.innerText)`)).toEqual([
+        'Taking a snapshot…',
+        'Taking a snapshot…',
+    ]);
+    await page.click('[data-snapshot="shop"]');
+    expect(await page.calls('take_snapshot'), 'a busy database takes no second snapshot').toHaveLength(2);
+    await page.eval(`window.vixenFake.release('take_snapshot')`);
+    await page.waitFor(`!document.querySelector('#db-list [data-snapshot]:disabled')`, 'both to finish');
+});
+
+test('a database list that arrives after another server’s drawer opened stays out of it', async () => {
+    const page = await open({ databases: true });
+    await page.click('.nav-item[data-view="services"]');
+    await page.eval(`window.vixenFake.hold('list_databases')`);
+    await page.click('[data-databases="mysql"]');
+    await drawerStill(page);
+    await page.click('#db-close');
+    await drawerStill(page);
+    await page.click('[data-databases="postgres"]');
+    await page.waitFor(`window.vixenFake.callsOf('list_databases').length === 2`, 'both lists to be asked for');
+    await page.eval(`window.vixenFake.release('list_databases', true)`);
+    await page.waitFor(`document.querySelector('[data-snapshot="analytics"]')`, 'PostgreSQL’s databases');
+    await drawerStill(page);
+    await page.eval(`window.vixenFake.hold('take_snapshot')`);
+    await page.click('[data-snapshot="analytics"]');
+    await page.waitFor(`window.vixenFake.callsOf('take_snapshot').length === 1`, 'the snapshot to start');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('#db-list .db-name')].map((name) => name.innerText)`)).toEqual(['analytics']);
+    await page.eval(`window.vixenFake.release('take_snapshot')`);
+    await page.waitFor(`!document.querySelector('#db-list [data-snapshot]:disabled')`, 'the snapshot to finish');
+});
+
+test('a service’s port and the outgoing server’s port are only saved when they are ports', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="services"]');
+    // Its port can only change while it's stopped.
+    const mysql = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_services')`)).find((service) => service.id === 'mysql');
+    await page.emit('service-changed', { ...mysql, status: { state: 'stopped' } });
+    await page.waitFor(`!document.querySelector('[data-port="mysql"]').disabled`, 'MySQL to stop');
+    await page.click('[data-port="mysql"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the port dialog');
+    await page.eval(`document.querySelector('#dialog-body input').value = ''`);
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Use a port between 1024 and 65535.')`, 'the port to be refused');
+    await page.click('[data-port="mysql"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the port dialog again');
+    await page.eval(`document.querySelector('#dialog-body input').value = '3307'`);
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('set_service_port').length === 1`, 'the port to be saved');
+    expect(await page.calls('set_service_port')).toEqual([{ id: 'mysql', port: 3307 }]);
+
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="mail"]');
+    await page.click('#relay-form input[name="host"]');
+    await page.type('smtp.example.com');
+    await page.eval(`document.querySelector('#relay-form input[name="port"]').value = '99999'`);
+    await page.click('#relay-form button[type="submit"]');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Use a port between 1 and 65535')`, 'the relay port to be refused');
+    expect(await page.calls('save_relay')).toEqual([]);
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+    await page.eval(`document.querySelector('#relay-form input[name="port"]').value = '25'`);
+    await page.click('#relay-form button[type="submit"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_relay').length === 1`, 'the outgoing server to be saved');
+    expect(((await page.calls('save_relay'))[0] as { relay: { port: number } }).relay.port).toBe(25);
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
+test('Refresh in the MongoDB browser stays on the page of documents shown', async () => {
+    const page = await open({ browsable: true });
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-browse="mongodb"]');
+    await page.waitFor(`getComputedStyle(document.querySelector('#browse-drawer')).transform === 'none'`, 'the drawer to slide in');
+    await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('orders')`, 'the collections');
+    await page.click('[data-item="orders"]');
+    await page.waitFor(`document.querySelector('#browse-page')?.innerText === '1–50 of 120'`, 'the first page');
+    await page.clickText('#browse-view button', 'Next');
+    await page.waitFor(`document.querySelector('#browse-page')?.innerText === '51–100 of 120'`, 'the next page');
+    const before = (await page.calls('mongo_documents')).length;
+    await page.click('#browse-refresh');
+    await page.waitFor(`window.vixenFake.callsOf('mongo_documents').length > ${before}`, 'the documents to load again');
+    await page.waitFor(`document.querySelector('#browse-page')?.innerText === '51–100 of 120'`, 'the same page after Refresh');
+});
+
 test('Redis shows its databases 0 to 15 with the task each belongs to, their keys and values, and MongoDB its documents a page at a time', async () => {
     const owner = agent({
         id: 'owner',
@@ -1390,15 +1818,15 @@ test('Redis shows its databases 0 to 15 with the task each belongs to, their key
     await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('session:abc')`, 'database 3’s keys');
     expect(await page.text('#browse-items')).toContain('String · Expires in 10 min');
 
-    await page.click('[data-item="session:abc"]');
+    await page.click(`[data-item="${btoa('session:abc')}"]`);
     await page.waitFor(`document.querySelector('#browse-view .browse-text')`, 'the value');
     expect(await page.text('#browse-view .browse-text'), 'JSON is laid out').toBe('{\n  "user": 1,\n  "cart": [\n    42\n  ]\n}');
-    await page.click('[data-item="user:1"]');
+    await page.click(`[data-item="${btoa('user:1')}"]`);
     await page.waitFor(`document.querySelector('#browse-view .browse-table')`, 'the hash');
     expect(await page.text('#browse-view .browse-table')).toBe('Field\tValue\nname\tAda\nplan\tpro');
     expect(await page.calls('redis_value')).toEqual([
-        { id: 'redis', db: 3, key: 'session:abc' },
-        { id: 'redis', db: 3, key: 'user:1' },
+        { id: 'redis', db: 3, key: btoa('session:abc') },
+        { id: 'redis', db: 3, key: btoa('user:1') },
     ]);
 
     await page.click('#browse-filter');
@@ -1690,6 +2118,38 @@ test('shift tab in the message box starts the next task in Plan, and again turns
     expect((await page.calls('create_agent'))[0].permissionMode).toBe('plan');
 });
 
+test("a worker's reviewer shows under the lead and is reached with ⌘⇧]", async () => {
+    const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', status: 'working', base_commit: 'abc123' });
+    const worker = agent({ id: 'points', role: 'worker', parent_id: 'lead', project_id: 'shop', title: 'Award points for each order', status: 'working', base_commit: 'abc123' });
+    const reviewer = agent({
+        id: 'points-review',
+        role: 'reviewer',
+        parent_id: 'points',
+        project_id: 'shop',
+        title: 'Review the points',
+        status: 'working',
+        base_commit: 'abc123',
+    });
+    const page = await open({ agents: [lead, worker, reviewer] });
+    await page.waitFor(`document.querySelector('.task-child[data-agent="points-review"]')`, 'the reviewer under the lead');
+    await openTask(page, 'points');
+    await page.press('}', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('.task-card.selected')?.dataset.agent === 'points-review'`, '⌘⇧] to reach the reviewer');
+});
+
+test('a worker archived with its lead while open leaves nothing selected, and isn’t picked again when it comes back', async () => {
+    const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', base_commit: 'abc123' });
+    const worker = agent({ id: 'points', role: 'worker', parent_id: 'lead', project_id: 'shop', title: 'Award points for each order', base_commit: 'abc123' });
+    const page = await open({ agents: [lead, worker] });
+    await openTask(page, 'points');
+    await page.emit('agent-archived', archivedTask({ ...worker, id: 'points', parent_id: 'lead' }));
+    await page.waitFor(`document.querySelector('#new-agent-input')`, 'the pane to go back to a new task');
+    await page.emit('agent-changed', worker);
+    await page.waitFor(`document.querySelector('.task-card[data-agent="points"]')`, 'the worker back in the list');
+    expect(await page.eval<boolean>(`!!document.querySelector('.task-card.selected')`), 'nothing picked by itself').toBe(false);
+    expect(await page.visible('#new-agent-input')).toBe(true);
+});
+
 test('a lead and each of its workers show their own mode on the bar', async () => {
     const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', branch: 'vixen/build-the-loyalty-programme', base_commit: 'abc123' });
     const worker = (id: string, title: string, permission_mode: string | null) =>
@@ -1776,6 +2236,19 @@ test('a new Vixen opens on setup, finds the projects Claude Code worked in and a
     expect(await page.eval<boolean>(covered)).toBe(false);
 });
 
+test('Add projects clicked twice on setup adds each project once', async () => {
+    const found = (name: string) => ({ path: `/Users/me/code/${name}`, name, remote: '', last_used: new Date().toISOString() });
+    const page = await open({ needsSetup: true, found: [found('blog'), found('api')] });
+    await page.click('[data-setup-action="find-projects"]');
+    await page.waitFor(`document.querySelectorAll('.setup-found').length === 2`, 'the found projects');
+    await page.eval(`window.vixenFake.hold('add_project')`);
+    await page.click('[data-setup-action="add-found"]');
+    await page.click('[data-setup-action="add-found"]');
+    await page.eval(`window.vixenFake.release('add_project')`);
+    await page.waitFor(`document.querySelectorAll('.setup-found').length === 0`, 'the projects to be added');
+    expect((await page.calls('add_project')).map((args) => args.path)).toEqual(['/Users/me/code/blog', '/Users/me/code/api']);
+});
+
 test('a key in the login shell sets up its provider in one click, and Claude Code signed out says how to sign in', async () => {
     const page = await open({
         needsSetup: true,
@@ -1801,6 +2274,30 @@ test('a key in the login shell sets up its provider in one click, and Claude Cod
     expect(await page.calls('add_provider_from_shell')).toEqual([{ kind: 'openai' }]);
     expect(await page.text('[data-setup-row="from-shell-openai"]')).toContain('API key …w0rd');
     expect(await page.visible('[data-setup-action="use-key"]'), 'the key is used').toBe(false);
+});
+
+test('a provider change that can’t be saved, nor the settings read again, leaves later changes saving', async () => {
+    const page = await open({ providers: [provider({ id: 'router', name: 'OpenRouter' })] });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="providers"]');
+    await page.click('[data-provider-open="router"]');
+    const rename = (name: string) =>
+        page.eval(`(() => {
+            const field = document.querySelector('[data-provider-field="name"][data-id="router"]');
+            field.value = ${JSON.stringify(name)};
+            field.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+    await page.waitFor(`document.querySelector('[data-provider-field="name"][data-id="router"]')`, 'the provider’s fields');
+    await page.eval(`window.vixenFake.refuse('save_provider', 'The Keychain is locked. Unlock it and try again.')`);
+    await page.eval(`window.vixenFake.refuse('get_settings', 'Vixen couldn’t read its settings.')`);
+    await rename('Router A');
+    await page.waitFor(`window.vixenFake.callsOf('get_settings').length > 1`, 'the settings to be read again, in vain');
+    await page.eval(`window.vixenFake.refuse('save_provider', null)`);
+    await page.eval(`window.vixenFake.refuse('get_settings', null)`);
+    await rename('Router B');
+    await page.waitFor(`window.vixenFake.callsOf('save_provider').length === 2`, 'the next change to be saved');
+    expect(((await page.calls('save_provider'))[1] as { provider: { name: string } }).provider.name).toBe('Router B');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
 });
 
 test('Settings opens setup again, and Escape closes it without finishing', async () => {
@@ -2016,6 +2513,21 @@ test('a new task is built on top of another from its Commit menu, says so on a c
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task below to open');
 });
 
+test('merging sends back the files the user saw as the dialog opened, so later changes are not merged', async () => {
+    const lead = agent({ id: 'cart', project_id: 'shop', title: 'Speed up the cart', role: 'lead', base_commit: 'abc', status: 'idle' });
+    const worker = agent({ id: 'cart-worker', project_id: 'shop', title: 'Cache the prices', role: 'worker', parent_id: 'cart', base_commit: 'abc', status: 'idle' });
+    const page = await open({ agents: [lead, worker], transcripts: { cart: [{ kind: 'user', text: 'Speed up the cart.' }], 'cart-worker': [] } });
+    await openTask(page, 'cart-worker');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Commit and Merge into Lead');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the merge dialog');
+    expect(await page.calls('agent_diff'), 'the files as they are when the dialog opens').not.toEqual([]);
+    await page.clickText('#dialog button', 'Commit & merge');
+    await page.waitFor(`window.vixenFake.callsOf('merge_agent').length === 1`, 'the merge');
+    const [merged] = await page.calls('merge_agent');
+    expect(merged).toMatchObject({ id: 'cart-worker', reviewed: 'reviewed-files' });
+});
+
 test('review changes is greyed out while a reviewer of the task is at work, and offered again once it is done', async () => {
     const author = agent({ id: 'cart', project_id: 'shop', title: 'Speed up the cart', base_commit: 'abc', status: 'idle' });
     const reviewer = agent({
@@ -2109,6 +2621,19 @@ test('an archived task waits under Archived, a search finds it by what was said,
     expect(await page.visible('.task-group-archive'), 'the archive is empty again').toBe(false);
 });
 
+test('an archived task’s conversation offers no Fork From Here, Restore Files, Allow or Deny', async () => {
+    const old = archivedTask({ id: 'old', project_id: 'shop', title: 'Speed up the cart', status: 'idle', checkpoints: [{ entry: 0, commit: 'a' }] });
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Speed up the cart.' },
+        { kind: 'permission', request_id: 'r1', tool_name: 'Bash', summary: 'npm install', input: { command: 'npm install' }, decision: null },
+    ];
+    const page = await open({ archived: [old], transcripts: { old: transcript } });
+    await page.click('[data-toggle-group="archived"]');
+    await page.click('.archived-card[data-archived="old"]');
+    await page.waitFor(`document.querySelector('#agent-body')?.innerText.includes('Speed up the cart.')`, 'the archived conversation');
+    expect(await page.eval<number>(`document.querySelectorAll('#agent-body :is([data-fork-from], [data-restore], [data-permission])').length`)).toBe(0);
+});
+
 test('Add project lists the projects Claude Code worked in and adds the one picked', async () => {
     const page = await open({ found: [{ path: '/Users/me/code/blog', name: 'blog', remote: 'github.com/me/blog', last_used: new Date().toISOString() }] });
     await page.click('[data-action="add-project"]');
@@ -2200,6 +2725,21 @@ test('a folder without git is made a repository once the user agrees, and a type
     await page.waitFor(`document.querySelector('#new-task-heading')?.innerText.includes('Zoo')`, 'a new task in it');
 });
 
+test('an effort that can’t be set doesn’t undo the one picked after it', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.eval(`window.vixenFake.refuse('set_agent_effort', 'The agent is being set up. Try again in a moment.', 1)`);
+    await page.eval(`window.vixenFake.hold('set_agent_effort')`);
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.click('[data-agent-effort="low"]');
+    await page.click('[data-agent-effort="max"]');
+    await page.waitFor(`window.vixenFake.callsOf('set_agent_effort').length === 2`, 'both efforts to be sent');
+    await page.eval(`window.vixenFake.release('set_agent_effort')`);
+    await page.waitFor(`document.querySelector('.toast.error')`, 'the first to be refused');
+    expect(await page.text('#model-slot .dropdown-button-detail')).toBe('Max');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
 test('the model menu finds a model as you type, picks one with ⌘ and a digit, and sets effort beside it', async () => {
     const claude = provider({
         id: 'claude_code',
@@ -2270,6 +2810,21 @@ test('the model menu finds a model as you type, picks one with ⌘ and a digit, 
     await page.press('Enter');
     await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
     expect((await page.calls('create_agent'))[0]).toMatchObject({ effort: 'max', choice: { provider: 'or', model: 'anthropic/claude-haiku' } });
+});
+
+test('a screenshot in the conversation is loaded once and still shows when its group is opened', async () => {
+    const shooter = agent({ id: 'shooter', project_id: 'shop', title: 'Check the header', status: 'idle' });
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Check the header.' },
+        { kind: 'tool', id: 't1', name: 'browser_screenshot', summary: 'browser_screenshot', input: {}, output: 'Taken', is_error: false, image: '/attachments/shooter/shot.png' },
+        { kind: 'assistant', text: 'It looks right.' },
+    ];
+    const page = await open({ agents: [shooter], transcripts: { shooter: transcript } });
+    await openTask(page, 'shooter');
+    await page.waitFor(`document.querySelector('.tool-image')?.naturalWidth > 0`, 'the screenshot');
+    await page.click('.tool-group-row');
+    await page.waitFor(`document.querySelector('.tool-group.open .tool-image')?.naturalWidth > 0`, 'the screenshot in the opened group');
+    expect(await page.calls('attachment_data'), 'loaded once').toHaveLength(1);
 });
 
 test('an image in the conversation opens large on a click, and Escape or a click closes it', async () => {
@@ -2403,6 +2958,29 @@ test('deleting an archived task shows it being deleted until it is gone', async 
     await page.eval(`window.vixenFake.release('discard_agent')`);
     await page.waitFor(`!document.querySelector('#archived-bar') && !document.querySelector('.archived-card')`, 'the task to go');
     await page.waitFor(`document.querySelector('#toasts')?.innerText.includes('Task deleted')`, 'the toast');
+});
+
+test('while a task commits, its menus offer no second commit, even once its panel is drawn again', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.eval(`window.vixenFake.hold('commit_agent')`);
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Commit');
+    await page.waitFor(`window.vixenFake.callsOf('commit_agent').length === 1`, 'the commit to start');
+    const ready = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_agents')`)).find((task) => task.id === 'ready');
+    await page.emit('agent-changed', ready);
+    await page.waitFor(`document.querySelector('[data-panel-menu="finish"]')?.innerText.includes('Committing…')`, 'the Commit row to still say it commits');
+    expect(await page.eval<boolean>(`document.querySelector('[data-panel-menu="finish"]').disabled`)).toBe(true);
+
+    await page.rightClick('.task-card[data-agent="ready"]');
+    await page.waitFor(`document.querySelector('.context-item')`, 'the card’s menu');
+    const disabled = await page.eval<string[]>(`[...document.querySelectorAll('.context-item:disabled')].map((item) => item.innerText.trim())`);
+    expect(disabled).toEqual(expect.arrayContaining(['Commit', 'Commit & Push', 'Archive…']));
+    await page.press('Escape');
+
+    await page.eval(`window.vixenFake.release('commit_agent')`);
+    await page.waitFor(`!document.querySelector('[data-panel-menu="finish"]').disabled`, 'the Commit row to be offered again');
+    expect(await page.calls('commit_agent')).toHaveLength(1);
 });
 
 test('Commit and Commit and Push need no message, and a pull request’s title and description are written for it', async () => {

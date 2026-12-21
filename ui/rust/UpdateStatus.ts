@@ -12,4 +12,8 @@ supported: boolean,
 /**
  * The version running now.
  */
-current: string, ready: ReadyUpdate | null, };
+current: string, ready: ReadyUpdate | null, 
+/**
+ * The version downloading now, if any.
+ */
+downloading: string | null, };

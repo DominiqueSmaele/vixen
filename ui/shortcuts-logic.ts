@@ -92,3 +92,17 @@ export function stepTask(ids: string[], selected: string | null | undefined, ste
 export function togglesPlan(press: Press): boolean {
     return press.key === 'Tab' && press.shiftKey && !press.metaKey && !press.altKey && !press.ctrlKey;
 }
+
+/** What a key does in the list of mail or webhooks. */
+export type ListKey = 'next' | 'previous' | 'delete' | 'search';
+
+/**
+ * What a key press does in the list of mail or webhooks, or null. Only ⌘F holds a modifier:
+ * ⌘K, ⌘J, ⌥⌘↓ and ⌘/ are shortcuts of their own and leave the selected item alone.
+ */
+export function listKeyFor(press: Press): ListKey | null {
+    if (press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey && press.key.toLowerCase() === 'f') return 'search';
+    if (press.metaKey || press.ctrlKey || press.altKey) return null;
+    const keys: Record<string, ListKey> = { ArrowDown: 'next', j: 'next', ArrowUp: 'previous', k: 'previous', Backspace: 'delete', Delete: 'delete', '/': 'search' };
+    return keys[press.key] ?? null;
+}

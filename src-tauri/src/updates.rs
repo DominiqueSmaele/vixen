@@ -39,6 +39,9 @@ pub const READY_EVENT: &str = "update-ready";
 /// The event the window hears when an update the user asked for couldn't download.
 pub const FAILED_EVENT: &str = "update-failed";
 
+/// The event the window hears, with the new `UpdateStatus`, when a download starts or ends.
+pub const STATUS_EVENT: &str = "update-status";
+
 /// A newer Vixen, downloaded and verified, that the next restart installs.
 #[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
 #[ts(export)]
@@ -57,6 +60,8 @@ pub struct UpdateStatus {
     /// The version running now.
     pub current: String,
     pub ready: Option<ReadyUpdate>,
+    /// The version downloading now, if any.
+    pub downloading: Option<String>,
 }
 
 /// The update Vixen found and downloaded, and when it last looked.
@@ -72,7 +77,11 @@ pub struct Updates {
 
 impl Updates {
     pub fn status<R: Runtime>(&self, app: &AppHandle<R>) -> UpdateStatus {
-        UpdateStatus { supported: SUPPORTED, current: app.package_info().version.to_string(), ready: self.ready() }
+        UpdateStatus { supported: SUPPORTED, current: app.package_info().version.to_string(), ready: self.ready(), downloading: self.downloading() }
+    }
+
+    pub fn downloading(&self) -> Option<String> {
+        self.downloading.lock().unwrap().clone()
     }
 
     pub fn ready(&self) -> Option<ReadyUpdate> {
@@ -86,17 +95,21 @@ impl Updates {
         Ok(found)
     }
 
-    /// Download an update and check its signature. None when it's already downloaded or
-    /// downloading; then nothing new is ready.
-    pub async fn download(&self, update: Update) -> Result<Option<ReadyUpdate>, String> {
-        {
-            let ready = self.ready.lock().unwrap().as_ref().map(|(ready, _)| ready.version.clone());
-            let mut downloading = self.downloading.lock().unwrap();
-            if !should_download(&update.version, ready.as_deref(), downloading.as_deref()) {
-                return Ok(None);
-            }
-            *downloading = Some(update.version.clone());
+    /// Mark `version` as downloading, unless it (or a newer one) is already downloaded or on
+    /// its way. True when the caller should now `fetch` it.
+    pub fn claim(&self, version: &str) -> bool {
+        let ready = self.ready.lock().unwrap().as_ref().map(|(ready, _)| ready.version.clone());
+        let mut downloading = self.downloading.lock().unwrap();
+        if !should_download(version, ready.as_deref(), downloading.as_deref()) {
+            return false;
         }
+        *downloading = Some(version.to_string());
+        true
+    }
+
+    /// Download an update `claim` returned true for, and check its signature. None when a
+    /// newer one became ready meanwhile; then nothing new is ready.
+    pub async fn fetch(&self, update: Update) -> Result<Option<ReadyUpdate>, String> {
         let downloaded = update.download(|_, _| {}, || {}).await;
         {
             // A newer version may have started downloading meanwhile: that one is still on its way.
@@ -154,19 +167,35 @@ pub async fn check_now<R: Runtime>(app: &AppHandle<R>, updates: &Arc<Updates>) -
         return Ok(None);
     };
     let version = update.version.clone();
-    let (app, updates) = (app.clone(), updates.clone());
-    tauri::async_runtime::spawn(async move {
-        match updates.download(update).await {
-            Ok(Some(ready)) => {
-                let _ = app.emit(READY_EVENT, ready);
-            }
-            Ok(None) => {}
-            Err(error) => {
+    // Claimed before answering, so the window shows the download as soon as Check Now returns.
+    if claim_announced(app, updates, &version) {
+        let (app, updates) = (app.clone(), updates.clone());
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = fetch_announced(&app, &updates, update).await {
                 let _ = app.emit(FAILED_EVENT, error);
             }
-        }
-    });
+        });
+    }
     Ok(Some(version))
+}
+
+/// `Updates::claim`, telling the window when the download starts.
+fn claim_announced<R: Runtime>(app: &AppHandle<R>, updates: &Updates, version: &str) -> bool {
+    let claimed = updates.claim(version);
+    if claimed {
+        let _ = app.emit(STATUS_EVENT, updates.status(app));
+    }
+    claimed
+}
+
+/// `Updates::fetch`, telling the window when the download ends, however it ends.
+async fn fetch_announced<R: Runtime>(app: &AppHandle<R>, updates: &Updates, update: Update) -> Result<Option<ReadyUpdate>, String> {
+    let result = updates.fetch(update).await;
+    if let Ok(Some(ready)) = &result {
+        let _ = app.emit(READY_EVENT, ready);
+    }
+    let _ = app.emit(STATUS_EVENT, updates.status(app));
+    result
 }
 
 /// Look for updates in the background while `enabled` says so. Failures are only logged:
@@ -178,14 +207,11 @@ pub fn watch<R: Runtime>(app: AppHandle<R>, updates: Arc<Updates>, enabled: impl
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_CHECK_AFTER).await;
         loop {
-            if enabled() && is_due(updates.last_checked(), SystemTime::now()) {
-                match look_quietly(&app, &updates).await {
-                    Ok(Some(ready)) => {
-                        let _ = app.emit(READY_EVENT, ready);
-                    }
-                    Ok(None) => {}
-                    Err(error) => eprintln!("{error}"),
-                }
+            if enabled()
+                && is_due(updates.last_checked(), SystemTime::now())
+                && let Err(error) = look_quietly(&app, &updates).await
+            {
+                eprintln!("{error}");
             }
             tokio::time::sleep(WAKE_EVERY).await;
         }
@@ -194,8 +220,8 @@ pub fn watch<R: Runtime>(app: AppHandle<R>, updates: Arc<Updates>, enabled: impl
 
 async fn look_quietly<R: Runtime>(app: &AppHandle<R>, updates: &Updates) -> Result<Option<ReadyUpdate>, String> {
     match updates.check(&updater(app)?).await? {
-        Some(update) => updates.download(update).await,
-        None => Ok(None),
+        Some(update) if claim_announced(app, updates, &update.version) => fetch_announced(app, updates, update).await,
+        _ => Ok(None),
     }
 }
 
@@ -408,9 +434,13 @@ mod tests {
 
         let update = updates.check(&updater).await.unwrap().expect("99.0.0 is newer than 0.1.0");
         assert!(updates.last_checked().is_some());
-        let ready = updates.download(update.clone()).await.unwrap();
+        assert!(updates.claim(&update.version));
+        assert_eq!(updates.downloading().as_deref(), Some("99.0.0"), "the window can say it's downloading");
+        assert!(!updates.claim(&update.version), "it isn't downloaded twice at once");
+        let ready = updates.fetch(update.clone()).await.unwrap();
         assert_eq!(ready, Some(ReadyUpdate { version: "99.0.0".into(), notes: "Faster agents.".into() }));
-        assert_eq!(updates.download(update).await.unwrap(), None, "it isn't downloaded twice");
+        assert_eq!(updates.downloading(), None, "done downloading");
+        assert!(!updates.claim(&update.version), "it isn't downloaded again once ready");
         assert_eq!(updates.ready().map(|ready| ready.version).as_deref(), Some("99.0.0"));
 
         assert_eq!(updates.install().unwrap().version, "99.0.0");
@@ -430,7 +460,9 @@ mod tests {
         let updates = Updates::default();
 
         let update = updates.check(&updater).await.unwrap().unwrap();
-        let error = updates.download(update).await.unwrap_err();
+        assert!(updates.claim(&update.version));
+        let error = updates.fetch(update).await.unwrap_err();
+        assert_eq!(updates.downloading(), None, "a failed download isn't shown as downloading");
         assert!(error.starts_with("The download of Vixen 99.0.0 isn't signed by Vixen's makers"), "{error}");
         assert_eq!(updates.ready(), None);
         assert!(std::fs::read_to_string(installed.join("Contents/MacOS/vixen")).unwrap().contains("0.1.0"));
@@ -445,7 +477,8 @@ mod tests {
         let updates = Updates::default();
 
         let update = updates.check(&updater).await.unwrap().unwrap();
-        assert!(updates.download(update).await.is_err());
+        assert!(updates.claim(&update.version));
+        assert!(updates.fetch(update).await.is_err());
         assert_eq!(updates.ready(), None);
     }
 

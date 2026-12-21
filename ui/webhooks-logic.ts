@@ -1,5 +1,6 @@
 // What the Webhooks view shows, worked out without the DOM: how a body reads, how an answer
 // fared, what the tunnel's switch says, and a webhook as a curl command.
+import { prettyJson } from './json-logic.ts';
 import type { TunnelState } from './rust/TunnelState.ts';
 import type { WebhookDetail } from './rust/WebhookDetail.ts';
 import type { WebhookSummary } from './rust/WebhookSummary.ts';
@@ -11,11 +12,9 @@ function readBody(body: string, contentType: string): Body {
     if (!body) return { kind: 'empty' };
     const type = contentType.toLowerCase();
     if (type.includes('json') || /^\s*[[{]/.test(body)) {
-        try {
-            return { kind: 'json', text: JSON.stringify(JSON.parse(body), null, 2) };
-        } catch {
-            // Not JSON after all: shown as it came.
-        }
+        const pretty = prettyJson(body);
+        // Not JSON after all: shown as it came.
+        if (pretty !== null) return { kind: 'json', text: pretty };
     }
     if (type.includes('x-www-form-urlencoded')) {
         return { kind: 'form', fields: [...new URLSearchParams(body).entries()] };
@@ -102,7 +101,8 @@ function curlCommand(detail: WebhookDetail, base: string): string {
     for (const [name, value] of detail.headers) {
         if (!notCopied.has(name)) parts.push('-H', shellQuote(`${name}: ${value}`));
     }
-    if (detail.body) parts.push('--data-binary', shellQuote(detail.body));
+    // --data-raw, as --data-binary would read a body starting with @ from a local file.
+    if (detail.body) parts.push('--data-raw', shellQuote(detail.body));
     return parts.join(' ');
 }
 

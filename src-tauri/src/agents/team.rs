@@ -81,8 +81,8 @@ impl AgentManager {
             return Ok("Not set up yet.".into());
         }
         tokio::task::spawn_blocking(move || {
-            git::run(&worktree, &["add", "--all", "--intent-to-add"])?;
-            let stat = git::run(&worktree, &["diff", "--stat", &base])?;
+            let tree = git::fingerprint(&worktree)?;
+            let stat = git::diff_trees(&worktree, &["--stat"], &base, &tree)?;
             Ok(if stat.trim().is_empty() { "No changes.".to_string() } else { stat.trim_end().to_string() })
         })
         .await
@@ -275,15 +275,16 @@ impl AgentManager {
     }
 
     /// Commit a worker's work and merge its branch into its lead's, in the lead's worktree.
-    pub(super) async fn merge_into_parent(&self, id: &str, message: &str) -> Result<String, String> {
+    pub(super) async fn merge_into_parent(&self, id: &str, message: &str, reviewed: Option<String>) -> Result<String, String> {
         let worker = self.agent(id)?;
         let lead = self.agent(worker.parent_id.as_deref().ok_or("This worker has no lead.")?).map_err(|_| "Its lead is gone.".to_string())?;
-        self.merge_into(id, &lead, message).await
+        self.merge_into(id, &lead, message, reviewed).await
     }
 
     /// Commit an agent's work and merge its branch into another agent's, in that agent's worktree:
-    /// a worker's into its lead's, a stacked task's into the one it builds on.
-    pub(super) async fn merge_into(&self, id: &str, lead: &Agent, message: &str) -> Result<String, String> {
+    /// a worker's into its lead's, a stacked task's into the one it builds on. With `reviewed`,
+    /// only while its files are still those (`git::fingerprint`).
+    pub(super) async fn merge_into(&self, id: &str, lead: &Agent, message: &str, reviewed: Option<String>) -> Result<String, String> {
         let worker = self.agent(id)?;
         let project = self.project(&worker.project_id)?;
         self.clear_children_for_merge(id).await?;
@@ -291,28 +292,40 @@ impl AgentManager {
         self.stop_dev_server(id);
         self.close_terminal(id);
         let message = message.to_string();
-        let (repo, from, into, branch) = (project.path.clone(), worker.worktree.clone(), lead.worktree.clone(), worker.branch.clone());
+        let (repo, from, into, branch, lead_branch) = (project.path.clone(), worker.worktree.clone(), lead.worktree.clone(), worker.branch.clone(), lead.branch.clone());
         let worktree = from.clone();
         let conflict = if worker.parent_id.as_deref() == Some(lead.id.as_str()) {
             "Its branch conflicts with yours, so nothing was merged. Ask it to merge your branch into its own and resolve the conflicts, then try again.".to_string()
         } else {
             format!("This task conflicts with “{}”, which it builds on, so nothing was merged. Update it from {}, or ask its agent to, then try again.", lead.title, lead.branch)
         };
+        // Another worker merged into the same lead at once waits: both merge in its worktree.
+        let checkout = self.merging_into(&lead.worktree).await;
         let merged = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            git::commit_all(&from, &message)?;
+            git::check_worktree(&from, &branch)?;
+            git::check_worktree(&into, &lead_branch)?;
+            let committed = git::commit_reviewed(&from, &message, reviewed.as_deref())?;
+            let tip = git::run(&from, &["rev-parse", "HEAD"])?.trim().to_string();
             if let Err(error) = git::run(&into, &["merge", "--no-edit", &branch]) {
                 let _ = git::run(&into, &["merge", "--abort"]);
-                return Err(format!("{conflict}\n\n{error}"));
+                // Not merged: the commit made for it goes again, so the work is as it was.
+                let kept = committed.then(|| git::uncommit(&from, &tip, &branch)).flatten();
+                return Err(kept.map_or_else(|| format!("{conflict}\n\n{error}"), |kept| format!("{conflict} {kept}\n\n{error}")));
             }
             Ok(())
         })
         .await
         .map_err(|e| e.to_string())?;
+        drop(checkout);
         let outcome = match merged {
             Ok(()) => {
                 let teardown = self.run_teardown_scripts(id).await;
                 let branch = worker.branch.clone();
-                tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &worktree, &branch)).await.map_err(|e| e.to_string())?.map(|()| teardown)
+                let removed = tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &worktree, &branch)).await.map_err(|e| e.to_string()).and_then(|removed| removed);
+                // The work is merged already: a folder left behind is only a warning.
+                let left = removed.err().map(|error| super::worktree_left(&worker.worktree, &error));
+                let warnings: Vec<String> = teardown.into_iter().chain(left).collect();
+                Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
             }
             Err(error) => Err(error),
         };

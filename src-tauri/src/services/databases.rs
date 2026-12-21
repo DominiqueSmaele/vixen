@@ -31,10 +31,18 @@ pub struct DatabaseView {
     pub snapshots: Vec<Snapshot>,
 }
 
-/// Whether Vixen can name `name` in a command and a folder: letters, digits, `_` and `-`.
-fn check_name(name: &str) -> Result<(), String> {
-    let valid = !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if valid { Ok(()) } else { Err(format!("Vixen only works with databases named with letters, numbers, - and _, so not “{name}”.")) }
+/// Whether Vixen can name `name` in a command and a folder: letters, digits, `_` and `-`, but
+/// not `-` first, or the database tools would read it as an option such as `--all-databases`.
+pub(super) fn check_name(name: &str) -> Result<(), String> {
+    let starts_well = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let valid = starts_well && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if valid { Ok(()) } else { Err(format!("Name databases with up to 63 letters, numbers, - and _, not starting with -, so not “{name}”.")) }
+}
+
+/// `error` as a sentence that ends with a full stop, to say more after it.
+fn sentence(error: &str) -> String {
+    let error = error.trim_end();
+    if error.ends_with('.') { error.to_string() } else { format!("{error}.") }
 }
 
 /// "name<TAB>bytes" lines, as both servers are asked to print them, without the system's own.
@@ -124,7 +132,7 @@ impl ServiceManager {
             command
         } else {
             let mut command = Command::new(self.binary_path(&instance, "pg_dump"));
-            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--format=custom", "--no-owner", "-f"]).arg(&file).arg(name);
+            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--format=custom", "--no-owner", "-f"]).arg(&file).args(["--", name]);
             command
         };
 
@@ -137,26 +145,58 @@ impl ServiceManager {
         Ok(Snapshot { id: file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), taken_at: stamp, size })
     }
 
-    /// Replace `name` with what it held in `snapshot`: the database is emptied first.
+    /// Replace `name` with what it held in `snapshot`. The snapshot is loaded into a database of
+    /// its own first, so one that doesn't load leaves `name` as it was.
     pub async fn restore_snapshot(&self, id: &str, name: &str, snapshot: &str) -> Result<(), String> {
         let instance = self.database_service(id)?;
         check_name(name)?;
         let file = self.snapshot_file(&instance, name, snapshot)?;
         self.log(&instance, format!("$ restore {name} from {snapshot}"));
+
+        let scratch = format!("vixen_restore_{}", crate::clock::Stamp::now().millis());
+        self.create_database(&instance.id, &scratch).await?;
+        if let Err(error) = self.load_snapshot(&instance, &scratch, &file).await {
+            let _ = self.drop_database(&instance.id, &scratch).await;
+            return Err(format!("{} “{name}” is as it was.", sentence(&error)));
+        }
+
+        if instance.kind() == "postgres" {
+            // PostgreSQL renames a database, so the loaded copy simply takes the old one's place.
+            if let Err(error) = self.drop_database(&instance.id, name).await {
+                let _ = self.drop_database(&instance.id, &scratch).await;
+                return Err(error);
+            }
+            let port = self.service_config(&instance).port.to_string();
+            let mut rename = Command::new(self.binary_path(&instance, "psql"));
+            rename.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "-d", "postgres", "-c"]).arg(format!("ALTER DATABASE \"{scratch}\" RENAME TO \"{name}\""));
+            return self
+                .run_captured(&mut rename, None)
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{} The snapshot is in the database “{scratch}”; rename it to “{name}” yourself.", sentence(&error)));
+        }
+
+        // MySQL can't rename a database: now that the snapshot is known to load, load it again in place.
+        let _ = self.drop_database(&instance.id, &scratch).await;
         self.drop_database(&instance.id, name).await?;
         self.create_database(&instance.id, name).await?;
-        let port = self.service_config(&instance).port.to_string();
+        self.load_snapshot(&instance, name, &file).await.map_err(|error| format!("{} “{name}” may be only partly restored. Restore the snapshot again.", sentence(&error)))
+    }
+
+    /// Load the snapshot `file` into the empty database `name`.
+    async fn load_snapshot(&self, instance: &Instance, name: &str, file: &Path) -> Result<(), String> {
+        let port = self.service_config(instance).port.to_string();
         let mut command = if instance.kind() == "mysql" {
-            let mut command = Command::new(self.binary_path(&instance, "mysql"));
+            let mut command = Command::new(self.binary_path(instance, "mysql"));
             command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), name]);
             command
         } else {
-            let mut command = Command::new(self.binary_path(&instance, "pg_restore"));
-            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--no-owner", "-d", name]).arg(&file);
+            // pg_restore carries on past errors and only fails at the end; stop at the first instead.
+            let mut command = Command::new(self.binary_path(instance, "pg_restore"));
+            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--no-owner", "--exit-on-error", "-d", name]).arg(file);
             command
         };
-
-        let input = (instance.kind() == "mysql").then_some(file.as_path());
+        let input = (instance.kind() == "mysql").then_some(file);
         self.run_captured(&mut command, input).await.map(|_| ())
     }
 
@@ -226,6 +266,37 @@ impl ServiceManager {
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_that_doesnt_load_leaves_the_database_as_it_was() {
+        let brew = super::super::tests::FakeHomebrew::new("restore");
+        brew.listening_postgres();
+        let calls = brew.calls_file();
+        for tool in ["createdb", "psql"] {
+            brew.program("postgresql@18", tool, &format!("echo \"{tool} $*\" >> {calls}"));
+        }
+        brew.program("postgresql@18", "pg_restore", &format!("echo pg_restore >> {calls}; echo 'pg_restore: error: input file is too short' >&2; exit 1"));
+        brew.manager.ensure_running("postgres").await.unwrap();
+        let snapshots = brew.dir.join("services/snapshots/postgres/shop");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        std::fs::write(snapshots.join("1765880000000.dump"), "cut short").unwrap();
+
+        let error = brew.manager.restore_snapshot("postgres", "shop", "1765880000000.dump").await.unwrap_err();
+
+        assert!(error.contains("input file is too short") && error.ends_with("“shop” is as it was."), "{error}");
+        let ran = brew.calls();
+        assert!(!ran.iter().any(|call| call.ends_with("-- shop")), "shop wasn't dropped: {ran:?}");
+        assert!(ran.last().is_some_and(|call| call.starts_with("dropdb") && call.contains("-- vixen_restore_")), "the scratch database went: {ran:?}");
+
+        std::fs::remove_file(brew.dir.join("calls")).unwrap();
+        brew.program("postgresql@18", "pg_restore", &format!("echo \"pg_restore $*\" >> {calls}"));
+        brew.manager.restore_snapshot("postgres", "shop", "1765880000000.dump").await.unwrap();
+
+        let ran = brew.calls();
+        assert!(ran[1].contains("--exit-on-error -d vixen_restore_"), "{ran:?}");
+        assert!(ran[2].starts_with("dropdb") && ran[2].ends_with("-- shop"), "{ran:?}");
+        assert!(ran[3].starts_with("psql") && ran[3].ends_with("RENAME TO \"shop\""), "the loaded copy takes its place: {ran:?}");
+    }
+
     #[test]
     fn listing_leaves_out_the_servers_own_databases() {
         let mysql = "information_schema\t0\nmysql\t2637824\nperformance_schema\t0\nshop\t49152\nshop_fix_login\t16384\nsys\t16384\n";
@@ -258,7 +329,8 @@ mod tests {
     #[test]
     fn names_that_could_escape_a_command_or_folder_are_refused() {
         assert!(check_name("shop_fix-login").is_ok());
-        for bad in ["", "../etc", "shop; DROP", "a`b", "x/y"] {
+        assert!(check_name("_shop").is_ok());
+        for bad in ["", "../etc", "shop; DROP", "a`b", "x/y", "-e", "--all-databases", "-", &"a".repeat(64)] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
     }

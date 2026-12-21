@@ -1,6 +1,7 @@
 // Pure helpers for the Browse drawer, which shows what's in Redis and MongoDB: no DOM, no
 // Tauri, so they can be tested without a browser.
 import { sizeText } from './database-logic.ts';
+import { prettyJson } from './json-logic.ts';
 import type { MongoDatabase } from './rust/MongoDatabase.ts';
 import type { MongoDocuments } from './rust/MongoDocuments.ts';
 import type { RedisDatabase } from './rust/RedisDatabase.ts';
@@ -88,22 +89,24 @@ function valueColumns(kind: string): string[] {
 
 /** The line over a value: its kind, its size, when it expires, and how much is shown. */
 function valueSummary(value: RedisValue): string {
-    const size = value.kind === 'string' ? count(value.length, 'character', 'characters') : count(value.length, 'item', 'items');
-    // Counted in code points, as Rust counts the characters it keeps.
-    const shown = value.text === null ? value.rows.length : Array.from(value.text).length;
-    const parts = [kindName(value.kind), size, ttlText(value.ttl), value.cut ? `First ${shown.toLocaleString('en-US')} shown` : ''];
+    const size = value.kind === 'string' ? count(value.length, 'byte', 'bytes') : count(value.length, 'item', 'items');
+    const parts = [kindName(value.kind), size, ttlText(value.ttl), value.cut ? cutText(value) : ''];
     return parts.filter(Boolean).join(' · ');
+}
+
+/** How much of a value that is cut is shown: the first bytes or items, or the start of long items. */
+function cutText(value: RedisValue): string {
+    // Counted in UTF-8 bytes, as Redis counts a string's length.
+    if (value.text !== null) return `First ${new TextEncoder().encode(value.text).length.toLocaleString('en-US')} bytes shown`;
+    if (value.rows.length < value.length) return `First ${value.rows.length.toLocaleString('en-US')} shown`;
+    return 'Long items shortened';
 }
 
 /** A string value, laid out when it's JSON, as caches and sessions often are. */
 function prettyText(text: string): string {
     const trimmed = text.trim();
     if (!/^[[{]/.test(trimmed)) return text;
-    try {
-        return JSON.stringify(JSON.parse(trimmed), null, 2);
-    } catch {
-        return text;
-    }
+    return prettyJson(trimmed) ?? text;
 }
 
 /** Which page of a collection is shown: "1–50 of 120". */
@@ -115,11 +118,15 @@ function pageText(page: MongoDocuments): string {
     return `${(page.skip + 1).toLocaleString('en-US')}–${last.toLocaleString('en-US')} of ${page.total.toLocaleString('en-US')}`;
 }
 
-/** Where the previous and next pages start, or null when there isn't one. */
+/**
+ * Where the previous and next pages start, or null when there isn't one. A page past the end,
+ * as when documents were deleted since they were counted, has no next: it would be itself.
+ */
 function pages(page: MongoDocuments, size: number): { previous: number | null; next: number | null } {
+    const end = page.skip + page.documents.length;
     return {
         previous: page.skip > 0 ? Math.max(0, page.skip - size) : null,
-        next: page.skip + page.documents.length < page.total ? page.skip + page.documents.length : null,
+        next: page.documents.length > 0 && end < page.total ? end : null,
     };
 }
 

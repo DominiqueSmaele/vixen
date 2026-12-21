@@ -428,3 +428,128 @@ fn the_environment_tool_never_shows_a_recorded_webhook_address_as_set_by_vixen()
     assert_eq!(tools::set_by_vixen(&saved_earlier).as_deref(), Some("Set in .env by Vixen: APP_URL=http://127.0.0.1:8101"));
     assert_eq!(tools::set_by_vixen(&[pair(crate::webhooks::ENV_KEY, "https://old.trycloudflare.com/abc")]), None);
 }
+
+#[tokio::test]
+async fn a_test_suite_gets_a_mail_that_isnt_utf8_byte_for_byte() {
+    let (hub, port, client) = started("mail-api-raw").await;
+    let raw = b"From: shop@example.com\r\nSubject: \xe9t\xe9\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n\xe9t\xe9 \xff\r\n".to_vec();
+    let id = hub.mail.add(raw.clone(), vec![], None).unwrap().id;
+
+    let source = client.get(format!("http://127.0.0.1:{port}/api/mails/{id}/raw")).send().await.unwrap();
+
+    assert_eq!(source.bytes().await.unwrap().to_vec(), raw);
+}
+
+#[tokio::test]
+async fn cancelling_a_call_stops_that_sessions_call_not_one_with_the_same_id_from_a_research_session() {
+    let (hub, port, client) = started("cancel-by-session").await;
+    let main = hub.token_for("agent-1");
+    let research = hub.research_token("agent-1");
+    let wait = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mail_wait", "arguments": {"timeout_seconds": 60}}});
+    let waiting = tokio::spawn({
+        let (client, main) = (client.clone(), main.clone());
+        async move { rpc(&client, port, &main, wait).await }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hub.calls.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the wait never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The research session's own call 1 comes and goes, and it cancels its call 1.
+    let (_, answered) = rpc(&client, port, &research, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "Read", "arguments": {}}})).await;
+    assert!(answered["result"].is_object(), "{answered}");
+    rpc(&client, port, &research, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).await;
+    assert_eq!(hub.calls.lock().unwrap().len(), 1, "the main session's wait still runs");
+    assert!(!waiting.is_finished());
+
+    rpc(&client, port, &main, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).await;
+    let (_, stopped) = tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("the cancel reached the wait").unwrap();
+    assert_eq!(stopped["result"]["content"][0]["text"], "Stopped before it finished.");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waits_at_once_never_get_the_same_mail_and_forget_deleted_ones() {
+    let (hub, _port, _client) = started("mail-wait-race").await;
+    let waits: Vec<_> = (0..8)
+        .map(|_| {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.wait_for_mail(Duration::from_secs(1), |_| true).await })
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hub.mail_events.receiver_count() < 8 {
+        assert!(std::time::Instant::now() < deadline, "the waits never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mail = hub.mail.add(b"Subject: Once\r\n\r\nHi".to_vec(), vec![], None).unwrap();
+    hub.mail_received(&mail);
+
+    let mut got = Vec::new();
+    for wait in waits {
+        got.extend(wait.await.unwrap());
+    }
+    assert_eq!(got.len(), 1, "one wait gets it: {got:?}");
+
+    hub.mail.delete(&mail.id);
+    assert!(hub.wait_for_mail(Duration::from_millis(10), |_| true).await.is_none());
+    assert!(hub.waited.lock().unwrap().is_empty(), "a deleted mail's id is let go");
+}
+
+#[tokio::test]
+async fn a_research_token_stops_working_when_its_task_is_cancelled_midway() {
+    let (hub, port, client) = started("research-cancelled").await;
+    let (handed, revoked) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let hub = hub.clone();
+        async move {
+            let token = hub.research_token("agent-1");
+            let _ = handed.send(token.to_string());
+            // A research session that runs until the Task is cancelled.
+            std::future::pending::<()>().await;
+        }
+    });
+    let token = revoked.await.unwrap();
+    assert_eq!(rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).await.0, 200);
+
+    task.abort();
+    let _ = task.await;
+
+    assert_eq!(rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})).await.0, 401);
+}
+
+#[tokio::test]
+async fn a_deleted_agents_tokens_stop_working() {
+    let (hub, port, client) = started("agent-deleted").await;
+    let main = hub.token_for("agent-1");
+    let research = hub.research_token("agent-1");
+    let other = hub.token_for("agent-2");
+
+    HubTools(hub.clone()).removed("agent-1");
+
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    assert_eq!(rpc(&client, port, &main, ping.clone()).await.0, 401);
+    assert_eq!(rpc(&client, port, &research, ping.clone()).await.0, 401);
+    assert_eq!(rpc(&client, port, &other, ping).await.0, 200, "other agents keep theirs");
+    assert_ne!(hub.token_for("agent-1"), main, "a new token, if it's ever brought back");
+}
+
+#[tokio::test]
+async fn web_pages_on_this_mac_cant_use_the_mail_and_webhook_apis() {
+    let (hub, port, client) = started("api-pages").await;
+    hub.mail.add(b"Subject: Hi\r\n\r\nHi".to_vec(), vec![], None).unwrap();
+    let api = |path: &str| format!("http://127.0.0.1:{port}/api/{path}");
+
+    let posted = client.post(api("webhooks/1-0/replay")).header("origin", "http://localhost:3000").send().await.unwrap();
+    assert_eq!(posted.status().as_u16(), 403, "a local page's post");
+    let image = client.get(api("mails/wait?timeout=1")).header("sec-fetch-site", "cross-site").send().await.unwrap();
+    assert_eq!(image.status().as_u16(), 403, "an image on some site");
+    assert!(hub.waited.lock().unwrap().is_empty(), "the mail is still there for a real wait");
+
+    let suite = client.get(api("mails")).send().await.unwrap();
+    assert_eq!(suite.status().as_u16(), 200, "a test suite");
+    let typed = client.get(api("mails")).header("sec-fetch-site", "none").send().await.unwrap();
+    assert_eq!(typed.status().as_u16(), 200, "an address typed into a browser");
+    let status = client.get(format!("http://127.0.0.1:{port}/")).header("origin", "http://localhost:1420").send().await.unwrap();
+    assert_eq!(status.status().as_u16(), 200, "the status page is as before");
+}

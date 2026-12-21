@@ -7,6 +7,7 @@ import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
 import type { CliView } from '../rust/CliView.ts';
 import type { Entry } from '../rust/Entry.ts';
+import type { AgentDiff } from '../rust/AgentDiff.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
 import type { FoundProject } from '../rust/FoundProject.ts';
 import type { Kind } from '../rust/Kind.ts';
@@ -43,6 +44,12 @@ export type Scenario = {
     sizes?: TaskSize[];
     /** What agents spent in the last seven days. */
     spending?: Spending;
+    /** Commands that fail from the start, with the message Rust gives. */
+    refuses?: Record<string, string>;
+    /** The caught mail's HTML, instead of the welcome mail's. */
+    mailHtml?: string;
+    /** MySQL holds the databases shop and blog, and PostgreSQL runs too, holding analytics. */
+    databases?: boolean;
     /** Redis is installed and running, and so is MongoDB, both with data to browse. */
     browsable?: boolean;
     preferences?: Partial<Preferences>;
@@ -419,6 +426,8 @@ const state = {
     deletedFolders: [] as string[],
     schedules: scenario.schedules ?? [],
     phone: { ntfy: { hint: '', error: '' }, pushover: { hint: '', error: '' } },
+    /** The update Check Now started downloading, as Rust does. */
+    updateDownloading: null as string | null,
 };
 
 function setupView(): SetupView {
@@ -440,6 +449,8 @@ const calls: Call[] = [];
 /** Commands a test holds back, as slow ones are in Rust, with the calls waiting on each. */
 const held = new Map<string, (() => void)[]>();
 const unhandled: string[] = [];
+/** Commands a test makes fail, with the message Rust would give, and how many calls more fail (Infinity: all). */
+const refused = new Map<string, { message: string; left: number }>(Object.entries(scenario.refuses ?? {}).map(([command, message]) => [command, { message, left: Infinity }]));
 const handlers = new Map<string, Set<Handler>>();
 
 function emit(event: string, payload: unknown): void {
@@ -490,7 +501,13 @@ const quiet = new Set([
     'play_sound',
     'open_url',
     'stop_agent',
+    'send_to_agent',
+    'take_snapshot',
+    'set_service_port',
+    'save_relay',
     'mark_all_read',
+    'delete_mail',
+    'clear_mails',
     'install_update',
     'reveal_folder',
     'open_agent_in',
@@ -499,8 +516,12 @@ const quiet = new Set([
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
     calls.push({ command, args });
+    // Decided as the call comes, so a call held back fails or not in the order it was made.
+    const refusal = refused.get(command);
+    if (refusal && --refusal.left <= 0) refused.delete(command);
     const waiting = held.get(command);
     if (waiting) await new Promise<void>((done) => waiting.push(done));
+    if (refusal) throw refusal.message;
     const id = typeof args.id === 'string' ? args.id : '';
     switch (command) {
         case 'list_projects':
@@ -609,7 +630,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'list_mails':
             return mails;
         case 'get_mail':
-            return mailDetail;
+            return scenario.mailHtml ? { ...mailDetail, html: scenario.mailHtml } : mailDetail;
         case 'list_services':
             return scenario.browsable
                 ? [
@@ -617,7 +638,9 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                       service({ id: 'redis', name: 'Redis', port: 6379, version: '8.0.2', status: { state: 'running' } }),
                       service({ id: 'mongodb', name: 'MongoDB', port: 27017, version: '8.0.4', status: { state: 'running' } }),
                   ]
-                : services;
+                : scenario.databases
+                  ? [...services, service({ id: 'postgres', name: 'PostgreSQL', port: 5432, status: { state: 'running' }, can_create_database: true })]
+                  : services;
         case 'redis_databases':
             return Array.from({ length: 16 }, (_, index) => ({ index, keys: redisData[index]?.length ?? 0 }));
         case 'redis_keys': {
@@ -627,11 +650,11 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                     .replace(/\*/g, '.*')
                     .replace(/\?/g, '.')}$`,
             );
-            const keys = (redisData[Number(args.db)] ?? []).filter((key) => glob.test(key.name)).map(({ name, kind, ttl }) => ({ name, kind, ttl }));
+            const keys = (redisData[Number(args.db)] ?? []).filter((key) => glob.test(key.name)).map(({ name, kind, ttl }) => ({ name, key: btoa(name), kind, ttl }));
             return { keys, more: false };
         }
         case 'redis_value': {
-            const key = (redisData[Number(args.db)] ?? []).find((candidate) => candidate.name === args.key);
+            const key = (redisData[Number(args.db)] ?? []).find((candidate) => btoa(candidate.name) === args.key);
             if (!key) throw 'That key is gone: it may have expired. Refresh the list.';
             return { kind: key.kind, ttl: key.ttl, cut: false, ...key.value };
         }
@@ -780,6 +803,11 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return null;
         case 'get_settings':
             return settingsView();
+        case 'save_provider': {
+            const saved = args.provider as Provider;
+            state.providers = state.providers.map((candidate) => (candidate.id === saved.id ? saved : candidate));
+            return { providers: state.providers, preferences: state.preferences };
+        }
         case 'create_agent': {
             // As Rust does: a stacked task starts from the branch of the task below.
             const below = state.agents.find((candidate) => candidate.id === args.stackedOn);
@@ -840,7 +868,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'agent_transcript':
             return state.transcripts[id] ?? [];
         case 'agent_diff':
-            return diff;
+            return { files: diff, fingerprint: 'reviewed-files' } satisfies AgentDiff;
         case 'agent_dev_server':
             return { running: false, url: null, command: null, logs: [] };
         case 'project_branches':
@@ -854,7 +882,8 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'service_logs':
             return [];
         case 'list_databases':
-            return [];
+            if (!scenario.databases) return [];
+            return (args.id === 'postgres' ? ['analytics'] : ['shop', 'blog']).map((name) => ({ name, size: 4_194_304, snapshots: [] }));
         case 'check_mail_links':
             return [];
         case 'list_folders': {
@@ -904,8 +933,9 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return { providers: state.providers, preferences: state.preferences };
         }
         case 'update_status':
-            return { supported: true, current: '0.0.0-test', ready: null, ...scenario.update } satisfies UpdateStatus;
+            return { supported: true, current: '0.0.0-test', ready: null, downloading: state.updateDownloading, ...scenario.update } satisfies UpdateStatus;
         case 'check_for_updates':
+            state.updateDownloading = scenario.updateFound ?? null;
             return scenario.updateFound ?? null;
         case 'refresh_provider_models':
             return { providers: state.providers, preferences: state.preferences };
@@ -978,6 +1008,13 @@ if (!page.__TAURI__) {
         hold: (command: string) => {
             held.set(command, held.get(command) ?? []);
         },
+        /** Make the next `times` calls of `command` fail with `message`, as Rust refusing them; all of them until called again with null by default. */
+        refuse: (command: string, message: string | null, times = Infinity) => {
+            if (message) refused.set(command, { message, left: times });
+            else refused.delete(command);
+        },
+        /** Let the oldest held call of `command` finish, holding back the rest. */
+        releaseOldest: (command: string) => held.get(command)?.shift()?.(),
         /** Let held calls of `command` finish, oldest first unless `newestFirst`, as answers that cross. */
         release: (command: string, newestFirst = false) => {
             const waiting = held.get(command) ?? [];

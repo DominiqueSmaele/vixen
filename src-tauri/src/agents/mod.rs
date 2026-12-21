@@ -115,6 +115,8 @@ pub trait AgentTools: Send + Sync + 'static {
     fn decide(&self, agent_id: &str, permission_mode: &str, name: &str, input: &Value) -> Decision;
     /// The agent stopped: its tool calls still running are cancelled.
     fn stopped(&self, _agent_id: &str) {}
+    /// The agent was deleted: whatever was handed out for it stops working.
+    fn removed(&self, _agent_id: &str) {}
     /// Vixen's headless browser, which Vixen's WebFetch uses for pages built by their scripts.
     fn browser(&self) -> Option<Arc<crate::browser::Browser>> {
         None
@@ -429,8 +431,25 @@ pub struct Branches {
 
 /// What a message to a task hears while Vixen merges it.
 const FINISHING: &str = "Vixen is merging this task. Send your message again if the merge doesn't go through.";
+/// What a message or another action hears while Vixen commits a task's work.
+const COMMITTING: &str = "Vixen is committing this task's work. Try again in a moment.";
+/// ... while Vixen pushes a task's branch, with or without a pull request.
+const PUSHING: &str = "Vixen is pushing this task's branch. Try again in a moment.";
+/// ... while Vixen puts a task's work on top of its base branch.
+const UPDATING: &str = "Vixen is updating this task from its base branch. Try again in a moment.";
+/// ... while Vixen puts a task's files back as they were before one of the user's messages.
+const RESTORING: &str = "Vixen is putting this task's files back as they were. Try again in a moment.";
+/// ... while Vixen archives a task.
+const ARCHIVING: &str = "Vixen is archiving this task.";
+/// ... while Vixen throws a task's work away.
+const DISCARDING: &str = "Vixen is discarding this task.";
 
-/// Marks a task Vixen is merging, until dropped.
+/// How often a git step looks whether a change for the task's stack is done, and how many
+/// times: ten seconds in all.
+const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+const SETTLE_WAITS: u32 = 200;
+
+/// Marks a task whose worktree Vixen is changing with git (merging it, say), until dropped.
 pub(super) struct Finishing<'a> {
     manager: &'a AgentManager,
     id: String,
@@ -438,8 +457,25 @@ pub(super) struct Finishing<'a> {
 
 impl Drop for Finishing<'_> {
     fn drop(&mut self) {
-        self.manager.finishing.lock().unwrap().remove(&self.id);
+        let work = self.manager.finishing.lock().unwrap().remove(&self.id);
+        // A change its stack asked for meanwhile waited for this: it's made now.
+        if work.is_some_and(|work| work.settle_after) {
+            self.manager.settle_soon(&self.id);
+        }
     }
+}
+
+/// Git work Vixen does in a task's worktree now.
+pub(super) struct GitWork {
+    /// What a message, or another such step, hears meanwhile.
+    doing: &'static str,
+    /// A change for the task's stack was left until this is done.
+    pub(super) settle_after: bool,
+}
+
+/// What a merge that went through says when the task's worktree couldn't be removed after.
+pub(super) fn worktree_left(worktree: &Path, error: &str) -> String {
+    format!("Vixen couldn't remove its worktree, so delete the folder {} yourself. {error}", worktree.display())
 }
 
 /// The model an agent works with: the one its CLI said, else the one it was started on.
@@ -560,18 +596,26 @@ pub struct AgentManager {
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     /// One setup at a time per agent that is only looking, while its first changes come in.
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Checkouts tasks are merged into, by folder: the project's own, a lead's worktree, the
+    /// worktree of the task below. One merge into each at a time, as git's steps there (rebase,
+    /// fast-forward, push, merge) would otherwise trip over each other.
+    checkouts: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// Checks running after agents' turns, each stopped by sending whether it was superseded,
     /// with its generation, so a finished check never takes a newer one's stop.
     checks: Mutex<HashMap<String, check::RunningCheck>>,
     /// Room for `test_runner::CHECKS_AT_ONCE` checks at a time across every project, so checks
     /// that end together share the cores instead of fighting over them.
     check_slots: Arc<tokio::sync::Semaphore>,
-    /// Tasks that merging when ready is moving on now: one step at a time each.
-    advancing: Mutex<std::collections::HashSet<String>>,
+    /// Tasks that merging when ready is moving on now: one step at a time each. True when it was
+    /// asked again meanwhile, so the step is looked at once more after.
+    advancing: Mutex<HashMap<String, bool>>,
     /// Tasks whose branch Vixen is changing because their stack changed: nothing starts them meanwhile.
     settling: Mutex<std::collections::HashSet<String>>,
-    /// Tasks Vixen is merging: nothing starts them meanwhile, so what's merged is what was checked.
-    finishing: Mutex<std::collections::HashSet<String>>,
+    /// Tasks whose worktree Vixen is changing with git (merging, committing, pushing, updating,
+    /// restoring, archiving or discarding), with what a message to one hears meanwhile. One
+    /// such step at a time each, and nothing starts the agent meanwhile, so what's merged is
+    /// what was checked.
+    finishing: Mutex<HashMap<String, GitWork>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
@@ -811,11 +855,12 @@ impl AgentManager {
             dev: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
+            checkouts: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
             check_slots: Arc::new(tokio::sync::Semaphore::new(test_runner::CHECKS_AT_ONCE)),
-            advancing: Mutex::new(std::collections::HashSet::new()),
+            advancing: Mutex::new(HashMap::new()),
             settling: Mutex::new(std::collections::HashSet::new()),
-            finishing: Mutex::new(std::collections::HashSet::new()),
+            finishing: Mutex::new(HashMap::new()),
             tools: OnceLock::new(),
             code_maps,
         })
@@ -1412,9 +1457,10 @@ impl AgentManager {
         if self.is_settling(id) {
             return Err(stack::SETTLING.into());
         }
-        // Being merged: a turn now would have its half-written files merged with the rest.
-        if self.finishing.lock().unwrap().contains(id) {
-            return Err(FINISHING.into());
+        // Being merged, committed or otherwise changed with git: a turn now would have its
+        // half-written files merged with the rest, or change them under git.
+        if let Some(doing) = self.finishing.lock().unwrap().get(id).map(|work| work.doing) {
+            return Err(doing.into());
         }
         // Refused before a check is stopped for it: that check still ends the turn.
         if self.is_archived(id) {
@@ -1522,6 +1568,12 @@ impl AgentManager {
     /// can keep working on review comments. Returns the pull request's address. Without a
     /// `message`, a model writes the pull request's title and description.
     pub async fn open_pull_request(&self, id: &str, message: &str) -> Result<String, String> {
+        let _pushing = self.start_git_work(id, PUSHING).await?;
+        self.open_pull_request_held(id, message).await
+    }
+
+    /// `open_pull_request`, for a caller that marked the task as having its worktree changed already.
+    pub(super) async fn open_pull_request_held(&self, id: &str, message: &str) -> Result<String, String> {
         let (agent, project) = self.finishable(id)?;
         match agent.role {
             Role::Reviewer => return Err("A reviewer changes nothing, so there's nothing to open a pull request for.".into()),
@@ -1529,7 +1581,7 @@ impl AgentManager {
             _ => {}
         }
         if !git::has_remote(&project.path) {
-            return Err("This project has no remote called origin to push to.".into());
+            return Err("This project has no remote to push to. Add one, then open the pull request again.".into());
         }
         // The task below is pushed too, so it changes as its stack asks first; that can change
         // what this one owes, so this one comes after.
@@ -1547,6 +1599,11 @@ impl AgentManager {
         let had_one = existing.is_some();
         let below = self.idle_below(&agent)?;
         let below_id = below.as_ref().map(|below| below.id.clone());
+        // The task below has its work committed and pushed too, so nothing else changes it meanwhile.
+        let _below_pushing = match &below_id {
+            Some(below) => Some(self.start_git_work(below, PUSHING).await?),
+            None => None,
+        };
         let (pushed, outcome) = tokio::task::spawn_blocking(move || {
             let mut pushed = (false, false);
             let outcome = (|| -> Result<String, String> {
@@ -1555,6 +1612,7 @@ impl AgentManager {
                     stack::push_below(below)?;
                     pushed.0 = true;
                 }
+                git::check_worktree(&agent.worktree, &agent.branch)?;
                 git::commit_all(&agent.worktree, &message)?;
                 if git::commits_ahead(&agent.worktree, &agent.base_branch, &agent.branch)? == 0 {
                     return Err(format!("There's nothing on this branch that {} doesn't have yet.", agent.base_branch));
@@ -1669,29 +1727,86 @@ impl AgentManager {
         Ok(())
     }
 
-    pub async fn diff(&self, id: &str) -> Result<Vec<diff::FileDiff>, String> {
+    /// The agent's changes, and the fingerprint of the files they show, which `merge_reviewed` takes.
+    pub async fn diff(&self, id: &str) -> Result<diff::AgentDiff, String> {
         let (worktree, base) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone()))?;
         if base.is_empty() {
-            return Ok(Vec::new());
+            return Ok(diff::AgentDiff { files: Vec::new(), fingerprint: String::new() });
         }
-        let raw = tokio::task::spawn_blocking(move || git::diff(&worktree, &base)).await.map_err(|e| e.to_string())??;
-        Ok(diff::parse(&raw))
+        let (raw, fingerprint) = tokio::task::spawn_blocking(move || git::diff(&worktree, &base)).await.map_err(|e| e.to_string())??;
+        Ok(diff::AgentDiff { files: diff::parse(&raw), fingerprint })
     }
 
     /// Commit everything with `message`, or one written for it when it's empty, put it on top
     /// of the base branch, push, and clean up.
     pub async fn merge(&self, id: &str, message: &str) -> Result<String, String> {
-        let _finishing = self.start_finishing(id).ok_or("Vixen is merging this task already.")?;
-        Box::pin(self.merge_finishing(id, message)).await
+        let _finishing = self.start_merging(id)?;
+        Box::pin(self.merge_finishing(id, message, None)).await
     }
 
-    /// Mark task `id` as being merged until the guard is dropped; None when it is already.
+    /// `merge`, of only the files the user looked at: `reviewed` is the fingerprint `diff` gave.
+    /// When the files changed since, as an agent told something while the merge dialog was
+    /// open, nothing is merged.
+    pub async fn merge_reviewed(&self, id: &str, message: &str, reviewed: &str) -> Result<String, String> {
+        let _finishing = self.start_merging(id)?;
+        Box::pin(self.merge_finishing(id, message, Some(reviewed.to_string()))).await
+    }
+
+    /// `start_finishing` for a merge the user or a lead asked for, saying why it can't start.
+    fn start_merging(&self, id: &str) -> Result<Finishing<'_>, String> {
+        self.mark_git_work(id, FINISHING).map_err(|doing| if doing == FINISHING { "Vixen is merging this task already.".to_string() } else { doing })
+    }
+
+    /// Wait until no other task is merged into `checkout`, and hold it until the guard is dropped.
+    pub(super) async fn merging_into(&self, checkout: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.checkouts.lock().unwrap().entry(checkout.to_path_buf()).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    /// Mark task `id` as being merged until the guard is dropped; None when it is already, or
+    /// while Vixen changes its worktree with git otherwise. A change for its stack under way is
+    /// waited for by merging itself (`settle_before_finishing`).
     pub(super) fn start_finishing(&self, id: &str) -> Option<Finishing<'_>> {
-        self.finishing.lock().unwrap().insert(id.to_string()).then(|| Finishing { manager: self, id: id.to_string() })
+        self.mark_git_work(id, FINISHING).ok()
     }
 
-    /// `merge`, for a caller that marked the task as being merged already.
-    pub(super) async fn merge_finishing(&self, id: &str, message: &str) -> Result<String, String> {
+    /// Mark task `id` as having its worktree changed with git as `doing` says, until the guard
+    /// is dropped: messages and other such steps are refused meanwhile, with `doing`. Refused
+    /// itself while another such step is under way; a change for the task's stack under way is
+    /// waited for, a few seconds at most, and none starts once it's marked.
+    pub(super) async fn start_git_work(&self, id: &str, doing: &'static str) -> Result<Finishing<'_>, String> {
+        let guard = self.mark_git_work(id, doing)?;
+        // Checked after marking, while a settle marks before it checks: of the two, one waits.
+        for _ in 0..SETTLE_WAITS {
+            if !self.is_settling(id) {
+                return Ok(guard);
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
+        Err(stack::SETTLING.into())
+    }
+
+    /// `start_git_work` for a step that can't wait: refused while the task's stack changes it.
+    pub(super) fn start_git_work_now(&self, id: &str, doing: &'static str) -> Result<Finishing<'_>, String> {
+        let guard = self.mark_git_work(id, doing)?;
+        if self.is_settling(id) {
+            return Err(stack::SETTLING.into());
+        }
+        Ok(guard)
+    }
+
+    fn mark_git_work(&self, id: &str, doing: &'static str) -> Result<Finishing<'_>, String> {
+        let mut marked = self.finishing.lock().unwrap();
+        if let Some(other) = marked.get(id) {
+            return Err(other.doing.to_string());
+        }
+        marked.insert(id.to_string(), GitWork { doing, settle_after: false });
+        Ok(Finishing { manager: self, id: id.to_string() })
+    }
+
+    /// `merge`, for a caller that marked the task as being merged already. With `reviewed`, only
+    /// while the files are still those (`git::fingerprint`).
+    pub(super) async fn merge_finishing(&self, id: &str, message: &str, reviewed: Option<String>) -> Result<String, String> {
         let (agent, project) = self.finishable(id)?;
         if agent.role == Role::Reviewer {
             return Err("A reviewer changes nothing, so there's nothing to merge.".into());
@@ -1708,10 +1823,10 @@ impl AgentManager {
         // An empty message is written from the changes.
         let message = self.message_or_written(&agent, message, false).await;
         if agent.role == Role::Worker {
-            return self.merge_into_parent(id, &message).await;
+            return self.merge_into_parent(id, &message, reviewed).await;
         }
         if let Some(below) = below {
-            return self.merge_into(id, &below, &message).await;
+            return self.merge_into(id, &below, &message, reviewed).await;
         }
         self.clear_children_for_merge(id).await?;
         self.kill(id);
@@ -1720,16 +1835,23 @@ impl AgentManager {
 
         let repo = project.path.clone();
         let merging = agent.clone();
+        // Another task merged into the same base branch waits: both fast-forward the project's checkout.
+        let checkout = self.merging_into(&project.path).await;
         let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
             let agent = merging;
-            git::commit_all(&agent.worktree, &message)?;
+            git::check_worktree(&agent.worktree, &agent.branch)?;
+            let committed = git::commit_reviewed(&agent.worktree, &message, reviewed.as_deref())?;
             let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
-            git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch)?;
+            if let Err(error) = git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch) {
+                // Not merged: the commit made for it goes again, so the work is as it was.
+                let kept = committed.then(|| git::uncommit(&agent.worktree, &tip, &agent.branch)).flatten();
+                return Err(kept.map_or(error.clone(), |kept| format!("{error}\n\n{kept}")));
+            }
             // Rebased onto a base that moved on, its commits went in as new ones.
             let rebased = git::run(&repo, &["merge-base", "--is-ancestor", &tip, &agent.base_branch]).is_err();
             let pushed = if git::has_remote(&repo) {
                 match git::push(&repo, &agent.base_branch) {
-                    Ok(()) => format!("Merged into {} and pushed.", agent.base_branch),
+                    Ok(_) => format!("Merged into {} and pushed.", agent.base_branch),
                     Err(error) => format!("Merged into {}, but the push failed: {error}", agent.base_branch),
                 }
             } else {
@@ -1739,6 +1861,7 @@ impl AgentManager {
         })
         .await
         .map_err(|e| e.to_string())?;
+        drop(checkout);
         let mut rebased = false;
         let outcome = match merged {
             Ok((pushed, moved)) => {
@@ -1747,16 +1870,16 @@ impl AgentManager {
                 let teardown = self.run_teardown_scripts(id).await;
                 let repo = project.path.clone();
                 let leaving = agent.clone();
-                tokio::task::spawn_blocking(move || {
+                let removed = tokio::task::spawn_blocking(move || {
                     git::drop_checkpoints(&repo, &leaving.id);
                     git::remove_worktree(&repo, &leaving.worktree, &leaving.branch)
                 })
                 .await
-                .map_err(|e| e.to_string())?
-                .map(|()| match teardown {
-                    Some(warning) => format!("{pushed} {warning}"),
-                    None => pushed,
-                })
+                .map_err(|e| e.to_string())
+                .and_then(|removed| removed);
+                // The work is merged and pushed already: a folder left behind is only a warning.
+                let left = removed.err().map(|error| worktree_left(&agent.worktree, &error));
+                Ok([Some(pushed), teardown, left].into_iter().flatten().collect::<Vec<_>>().join(" "))
             }
             Err(error) => Err(error),
         };
@@ -1781,6 +1904,7 @@ impl AgentManager {
     /// Throw the agent's work away: process, worktree and branch. Returns a sentence to show
     /// when its teardown script failed; the rest is cleaned up all the same.
     pub async fn discard(&self, id: &str) -> Result<Option<String>, String> {
+        let _discarding = self.start_git_work(id, DISCARDING).await?;
         let lead = self.with_agent(id, |saved| saved.agent.parent_id.clone().filter(|_| saved.agent.role == Role::Worker))?;
         let warning = self.discard_with_children(id).await?;
         if let Some(lead) = lead {
@@ -1795,6 +1919,7 @@ impl AgentManager {
         let mut warnings = Vec::new();
         // Its workers and reviewers go with it.
         for child in self.children(id) {
+            let _discarding = self.start_git_work(&child.id, DISCARDING).await?;
             warnings.extend(Box::pin(self.discard_with_children(&child.id)).await?);
         }
         if agent.role == Role::Reviewer {
@@ -3306,6 +3431,9 @@ impl AgentManager {
 
     fn forget(&self, id: &str) {
         self.close_terminal(id);
+        if let Some(tools) = self.tools.get() {
+            tools.removed(id);
+        }
         self.start_gates.lock().unwrap().remove(id);
         self.setup_gates.lock().unwrap().remove(id);
         self.agents.lock().unwrap().remove(id);

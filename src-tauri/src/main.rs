@@ -247,7 +247,7 @@ fn mark_all_read(app: AppHandle, store: State<Arc<MailStore>>, inbox: Option<Str
 #[tauri::command]
 fn open_attachment(app: AppHandle, store: State<Arc<MailStore>>, id: String, index: usize) -> Result<(), String> {
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("attachments").join(&id);
-    let path = store.export_attachment(&id, index, &dir)?;
+    let path = store.attachment_to_open(&id, index, &dir)?;
     open_with_system(&[path.display().to_string()])
 }
 
@@ -581,10 +581,7 @@ impl agents::Host for TauriHost {
     fn drop_database(&self, database: &agents::environment::Database) -> engine::tools::BoxFuture<'static, Result<(), String>> {
         let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
         let database = database.clone();
-        Box::pin(async move {
-            let id = manager.id_on_port(database.port).ok_or("No Vixen service listens on that port.")?;
-            manager.drop_database(&id, &database.name).await
-        })
+        Box::pin(async move { manager.drop_agent_database(database.port, &database.name).await })
     }
 
     fn webhook_url(&self, agent_id: &str) -> Option<String> {
@@ -930,14 +927,16 @@ fn mark_agent_seen(manager: State<Arc<AgentManager>>, id: String) -> Result<(), 
     manager.mark_seen(&id)
 }
 
+/// The agent's changes, and the fingerprint of those files that merging takes back.
 #[tauri::command]
-async fn agent_diff(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Vec<agents::diff::FileDiff>, String> {
+async fn agent_diff(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<agents::diff::AgentDiff, String> {
     manager.diff(&id).await
 }
 
+/// Merge the agent's work, only while its files are still those the user reviewed.
 #[tauri::command]
-async fn merge_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
-    manager.merge(&id, &message).await
+async fn merge_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String, reviewed: String) -> Result<String, String> {
+    manager.merge_reviewed(&id, &message, &reviewed).await
 }
 
 #[tauri::command]
@@ -1638,7 +1637,7 @@ fn update_status(app: AppHandle, updates: State<Arc<updates::Updates>>) -> updat
 }
 
 /// Check Now on the Settings page: the newer version, if there is one. It downloads in the
-/// background and arrives as an `update-ready` event.
+/// background, announced with `update-status` events, and arrives as an `update-ready` event.
 #[tauri::command]
 async fn check_for_updates(app: AppHandle, updates: State<'_, Arc<updates::Updates>>) -> Result<Option<String>, String> {
     updates::check_now(&app, &updates).await

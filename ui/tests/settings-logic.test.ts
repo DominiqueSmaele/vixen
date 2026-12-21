@@ -477,3 +477,11 @@ test('the phone row shows the chosen service’s own address and error, not the 
     expect(logic.phoneServiceOf(view, '')).toEqual({ hint: '', error: '' });
     expect(logic.phoneHelp('pushover', logic.phoneServiceOf(view, 'pushover'))).toContain('pushover.net');
 });
+
+test('an outgoing server’s port may be a mail port below 1024, and left empty is the usual one', () => {
+    expect(logic.parseRelayPort('25', 'none')).toBe(25);
+    expect(logic.parseRelayPort(' 2525 ', 'starttls')).toBe(2525);
+    expect(logic.parseRelayPort('', 'tls')).toBe(465);
+    expect(logic.parseRelayPort('', 'starttls')).toBe(587);
+    for (const bad of ['0', '65536', 'abc', '5.5', '-1']) expect(logic.parseRelayPort(bad, 'tls'), bad).toBe(null);
+});

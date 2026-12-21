@@ -72,6 +72,12 @@ impl AgentManager {
     /// database and remove its worktree folder. Its branch and conversation stay. Its workers
     /// and reviewers go with it. Returns a sentence to show when a teardown script failed.
     pub async fn archive(&self, id: &str) -> Result<Option<String>, String> {
+        let _archiving = self.start_git_work(id, super::ARCHIVING).await?;
+        self.archive_held(id).await
+    }
+
+    /// `archive`, for a caller that marked the task as having its worktree changed already.
+    pub(super) async fn archive_held(&self, id: &str) -> Result<Option<String>, String> {
         let agent = self.agent(id)?;
         if agent.archived.is_some() {
             return Err("This task is archived already.".into());
@@ -88,6 +94,11 @@ impl AgentManager {
         let children = self.children(id);
         if let Some(busy) = std::iter::once(&agent).chain(&children).find(|agent| agent.status == AgentStatus::Preparing) {
             return Err(format!("“{}” is still being set up. Archive the task once it's ready.", busy.title));
+        }
+        // Its workers' worktrees go too, so nothing else may change them meanwhile.
+        let mut children_marked = Vec::new();
+        for child in &children {
+            children_marked.push(self.start_git_work(&child.id, super::ARCHIVING).await?);
         }
         let mut warnings = Vec::new();
         let mut put_away = Vec::new();
@@ -186,7 +197,7 @@ impl AgentManager {
         let repo = self.project(&agent.project_id)?.path;
         let (worktree, agent_id) = (agent.worktree.clone(), agent.id.clone());
         // What isn't committed is kept as a snapshot, from before teardown touches anything.
-        let work = tokio::task::spawn_blocking(move || if git::has_uncommitted_changes(&worktree) { git::checkpoint(&worktree, &agent_id).map(Some) } else { Ok(None) })
+        let work = tokio::task::spawn_blocking(move || if git::has_uncommitted_changes(&worktree)? { git::checkpoint(&worktree, &agent_id).map(Some) } else { Ok(None) })
             .await
             .map_err(|e| e.to_string())??;
         let warning = self.run_teardown_scripts(&agent.id).await;

@@ -3,12 +3,15 @@
 //! PHP's namespaces, Python's absolute imports and path aliases such as `@/components/x`, the
 //! files whose path ends the way the import does, since those mostly follow the folders.
 
-use super::Snapshot;
 use super::languages::Lang;
+use super::{Content, Snapshot, read_inside};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// Extensions a JavaScript or TypeScript import may leave out, in the order they're tried.
 const SCRIPT_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs"];
+/// The extensions of the languages the map reads, each before any it ends with.
+const CODE_EXTENSIONS: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".php", ".py", ".pyi", ".go", ".rs"];
 /// The most files one import resolves to when only the end of their path matches.
 const MAX_MATCHES: usize = 3;
 
@@ -20,6 +23,8 @@ pub struct Files<'a> {
     by_name: HashMap<String, Vec<&'a str>>,
     /// Go's module path, from the project's `go.mod`.
     go_module: Option<String>,
+    /// Each Go package's files, not its tests, in path order, by the folder they're in.
+    go_packages: HashMap<&'a str, Vec<&'a str>>,
 }
 
 impl<'a> Files<'a> {
@@ -34,10 +39,17 @@ impl<'a> Files<'a> {
         for list in by_name.values_mut() {
             list.sort_unstable();
         }
-        let go_module = std::fs::read_to_string(snapshot.folder.join("go.mod"))
-            .ok()
-            .and_then(|text| text.lines().find_map(|line| line.trim().strip_prefix("module ").map(|module| module.trim().trim_matches('"').to_string())));
-        Self { paths, by_name, go_module }
+        let go_module = go_module(&snapshot.folder);
+        let mut go_packages: HashMap<&str, Vec<&str>> = HashMap::new();
+        if go_module.is_some() {
+            for path in paths.iter().copied().filter(|path| Lang::of(path) == Some(Lang::Go) && !path.ends_with("_test.go")) {
+                go_packages.entry(parent(path)).or_default().push(path);
+            }
+            for files in go_packages.values_mut() {
+                files.sort_unstable();
+            }
+        }
+        Self { paths, by_name, go_module, go_packages }
     }
 
     /// The files `import`, written in file `from`, names. Empty for one outside the project.
@@ -66,13 +78,21 @@ impl<'a> Files<'a> {
                 (folder, &segments[supers..])
             }
             Some("crate") => (self.rust_crate_root(from)?, &segments[1..]),
-            // A module the crate root brought in, or another crate, which has no file here.
-            _ => (self.rust_crate_root(from)?, &segments[..]),
+            // A module of the file's own, as Rust 2018 has it; else one the crate root brought
+            // in, as Rust 2015 has it; else another crate, which has no file here.
+            _ => {
+                return self.rust_module(&rust_module_folder(from), &segments, false).or_else(|| self.rust_module(&self.rust_crate_root(from)?, &segments, false));
+            }
         };
-        // `a::b::C` is in `a/b.rs` or `a/b/mod.rs`, or `a.rs` if `b` is something `a` defines,
-        // or else in the module `base` is the folder of.
+        self.rust_module(&base, rest, named)
+    }
+
+    /// The file of module path `rest` under folder `base`. `a::b::C` is in `a/b.rs` or
+    /// `a/b/mod.rs`, or `a.rs` if `b` is something `a` defines; and, when `named` lets the path
+    /// be empty, in the module `base` is the folder of.
+    fn rust_module(&self, base: &str, rest: &[&str], named: bool) -> Option<&'a str> {
         (usize::from(!named)..=rest.len()).rev().find_map(|count| {
-            let module = join(&base, &rest[..count].join("/"));
+            let module = join(base, &rest[..count].join("/"));
             let mut candidates = vec![format!("{module}.rs"), join(&module, "mod.rs")];
             if count == 0 {
                 candidates.extend([join(&module, "lib.rs"), join(&module, "main.rs")]);
@@ -169,9 +189,7 @@ impl<'a> Files<'a> {
                 None => return Vec::new(),
             }
         };
-        let mut files: Vec<&str> = self.paths.iter().copied().filter(|path| parent(path) == folder && Lang::of(path) == Some(Lang::Go) && !path.ends_with("_test.go")).collect();
-        files.sort_unstable();
-        files
+        self.go_packages.get(folder).cloned().unwrap_or_default()
     }
 
     /// Files whose module path is `wanted` or ends with `/wanted`, ignoring case.
@@ -197,6 +215,14 @@ impl<'a> Files<'a> {
     }
 }
 
+/// Go's module path, from the `go.mod` in `folder`. Read the way the map reads code: never
+/// through a link, nor more than a code file's worth.
+fn go_module(folder: &Path) -> Option<String> {
+    let root = folder.canonicalize().ok()?;
+    let Content::Text(bytes) = read_inside(folder, &root, "go.mod") else { return None };
+    String::from_utf8_lossy(&bytes).lines().find_map(|line| line.trim().strip_prefix("module ").map(|module| module.trim().trim_matches('"').to_string()))
+}
+
 /// A file's path as a module: without its extension, and a folder's `mod.rs`, `index.ts` or
 /// `__init__.py` as the folder itself.
 fn module_path(path: &str) -> &str {
@@ -209,13 +235,16 @@ fn module_path(path: &str) -> &str {
     stem
 }
 
+/// `path` without the extension of a language the map reads: `user.service.ts` is
+/// `user.service`, a file of its own beside `user.ts`.
 fn strip_extension_ref(path: &str) -> &str {
     let name_start = path.rfind('/').map_or(0, |at| at + 1);
-    match path[name_start..].find('.') {
-        // A name that starts with a dot is all name.
-        Some(0) | None => path,
-        Some(dot) => &path[..name_start + dot],
+    let name = &path[name_start..];
+    // A name that starts with a dot is all name.
+    if name.starts_with('.') {
+        return path;
     }
+    CODE_EXTENSIONS.iter().find_map(|extension| name.strip_suffix(extension)).filter(|stem| !stem.is_empty()).map_or(path, |stem| &path[..name_start + stem.len()])
 }
 
 fn strip_extension(path: &str) -> String {
@@ -262,6 +291,7 @@ mod tests {
     use crate::code_map::IndexedFile;
     use crate::code_map::languages::FileSymbols;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn snapshot(paths: &[&str]) -> Snapshot {
         let files = paths
@@ -286,6 +316,8 @@ mod tests {
         assert_eq!(files.resolve("src/agents/git.rs", Lang::Rust, "super::super::clock::today"), ["src/clock.rs"]);
         assert_eq!(files.resolve("src/main.rs", Lang::Rust, "clock::Stamp"), ["src/clock.rs"], "a module the crate root declared");
         assert!(files.resolve("src/hub/tools.rs", Lang::Rust, "serde_json::Value").is_empty(), "another crate");
+        assert_eq!(files.resolve("src/hub/mod.rs", Lang::Rust, "tools::Thing"), ["src/hub/tools.rs"], "a module of the file's own, without `self::`");
+        assert_eq!(files.resolve("src/hub/tools.rs", Lang::Rust, "clock::Stamp"), ["src/clock.rs"], "from the crate's root, as Rust 2015 has it");
     }
 
     #[test]
@@ -299,6 +331,17 @@ mod tests {
         assert_eq!(files.resolve("src/main.js", Lang::JavaScript, "@/components/Button"), ["src/components/Button.tsx"]);
         assert!(files.resolve("src/main.js", Lang::JavaScript, "react").is_empty());
         assert!(files.resolve("src/main.js", Lang::JavaScript, "@tauri-apps/api/core").is_empty());
+    }
+
+    #[test]
+    fn files_named_after_the_same_thing_with_another_role_are_told_apart() {
+        let snapshot = snapshot(&["src/user.ts", "src/user.service.ts", "src/user.spec.ts", "src/types.d.ts"]);
+        let files = Files::new(&snapshot);
+        assert_eq!(files.resolve("src/main.ts", Lang::TypeScript, "@/user"), ["src/user.ts"]);
+        assert_eq!(files.resolve("src/main.ts", Lang::TypeScript, "@/user.service"), ["src/user.service.ts"]);
+        assert_eq!(files.resolve("src/main.ts", Lang::TypeScript, "@/types"), ["src/types.d.ts"]);
+        assert_eq!(module_path("src/user.service.ts"), "src/user.service");
+        assert_eq!(module_path("src/types.d.ts"), "src/types");
     }
 
     #[test]
@@ -317,7 +360,9 @@ mod tests {
         let files = Files::new(&snapshot);
         assert_eq!(files.resolve("shop/cart.py", Lang::Python, ".utils.slug"), ["shop/utils/slug.py"]);
         assert_eq!(files.resolve("shop/utils/slug.py", Lang::Python, "..cart"), ["shop/cart.py"]);
-        assert_eq!(files.resolve("shop/cart.py", Lang::Python, "."), ["shop/__init__.py"]);
+        assert_eq!(files.resolve("shop/cart.py", Lang::Python, "."), ["shop/__init__.py"], "`from . import *`; `from . import x` is `.x`");
+        assert_eq!(files.resolve("shop/utils/slug.py", Lang::Python, "..cart"), ["shop/cart.py"], "`from .. import cart`");
+        assert_eq!(files.resolve("shop/cart.py", Lang::Python, ".helper"), ["shop/__init__.py"], "something the package's __init__.py defines");
         assert_eq!(files.resolve("main.py", Lang::Python, "billing.invoice"), ["src/billing/invoice.py"]);
         assert_eq!(files.resolve("main.py", Lang::Python, "shop"), ["shop/__init__.py"]);
         assert!(files.resolve("main.py", Lang::Python, "os").is_empty());
@@ -336,6 +381,42 @@ mod tests {
         assert_eq!(files.resolve("cart/cart.go", Lang::Go, "example.com/shop"), ["main.go"]);
         assert!(files.resolve("main.go", Lang::Go, "fmt").is_empty());
         assert!(files.resolve("main.go", Lang::Go, "example.com/shopping/cart").is_empty(), "another module that starts the same");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_big_go_project_resolves_its_imports_without_going_through_every_file_for_each() {
+        let folder = std::env::temp_dir().join(format!("vixen-imports-go-big-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("go.mod"), "module example.com/big\n").unwrap();
+        let paths: Vec<String> = (0..20_000).map(|index| format!("pkg{}/file{index}.go", index / 2)).collect();
+        let mut snapshot = snapshot(&paths.iter().map(String::as_str).collect::<Vec<_>>());
+        snapshot.folder.clone_from(&folder);
+        let started = Instant::now();
+        let files = Files::new(&snapshot);
+        for index in 0..20_000 {
+            assert_eq!(files.resolve("main.go", Lang::Go, &format!("example.com/big/pkg{}", index / 2)).len(), 2);
+        }
+        // Going through all 20,000 files for each of 20,000 imports takes far longer than this.
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_go_mod_thats_a_link_or_a_pipe_is_never_read() {
+        let folder = std::env::temp_dir().join(format!("vixen-imports-go-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("outside")).unwrap();
+        std::fs::create_dir_all(folder.join("project")).unwrap();
+        std::fs::write(folder.join("outside/go.mod"), "module example.com/shop\n").unwrap();
+        std::os::unix::fs::symlink(folder.join("outside/go.mod"), folder.join("project/go.mod")).unwrap();
+        let mut snapshot = snapshot(&["main.go", "cart/cart.go"]);
+        snapshot.folder = folder.join("project");
+        assert!(Files::new(&snapshot).resolve("main.go", Lang::Go, "example.com/shop/cart").is_empty(), "the link wasn't followed");
+
+        std::fs::remove_file(folder.join("project/go.mod")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(folder.join("project/go.mod")).status().unwrap().success());
+        assert!(Files::new(&snapshot).resolve("main.go", Lang::Go, "example.com/shop/cart").is_empty(), "a pipe nobody writes to doesn't hang the lookup");
         let _ = std::fs::remove_dir_all(&folder);
     }
 

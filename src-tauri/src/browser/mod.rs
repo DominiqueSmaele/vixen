@@ -60,15 +60,30 @@ pub struct Browser {
     status: Mutex<BrowserStatus>,
     announce: Announce,
     /// One download at a time: agents that need the browser together wait for the same one.
+    /// Never taken while `running` is held.
     installing: tokio::sync::Mutex<()>,
-    /// The browser while it runs. Taken before `tabs` when both are wanted.
+    /// The browser while it runs. Taken after `installing` and before `tabs` when both are wanted.
     running: tokio::sync::Mutex<Option<Running>>,
     /// Each agent's tab, by agent id.
     tabs: Mutex<HashMap<String, Arc<Page>>>,
+    /// The browser launched last, which `stop_now` reaches even while an opening tab holds
+    /// `running`, and whose version a download leaves in place.
+    launched: Mutex<Option<Launched>>,
+}
+
+/// What Vixen must know about a browser it launched, without waiting for `running`.
+struct Launched {
+    /// Its process group.
+    pid: u32,
+    profile: PathBuf,
+    /// The folder of the version it runs from, in Vixen's browser folder.
+    version: Option<String>,
 }
 
 /// A running browser.
 struct Running {
+    /// Which launch it is: an idle watcher only stops the browser it was started for.
+    generation: u64,
     connection: Arc<cdp::Connection>,
     /// Its process group, which its helper processes share.
     pid: u32,
@@ -85,8 +100,18 @@ impl Running {
     }
 }
 
-/// Numbers each browser's profile folder, so two never share one.
+/// Numbers each launch and its profile folder, so two never share one.
 static PROFILES: AtomicU64 = AtomicU64::new(0);
+/// The folder in `dir` of the version `program` belongs to.
+fn version_folder(dir: &std::path::Path, program: &std::path::Path) -> Option<String> {
+    program.strip_prefix(dir).ok()?.components().next().map(|folder| folder.as_os_str().to_string_lossy().into_owned())
+}
+
+/// Whether a tab can go: its browser stopped, or nobody used it for a while.
+fn is_idle(tab: &Page) -> bool {
+    tab.is_closed() || tab.idle_for() >= IDLE
+}
+
 /// Numbers the tabs pages are rendered in for WebFetch.
 static RENDERS: AtomicU64 = AtomicU64::new(0);
 
@@ -107,6 +132,7 @@ impl Browser {
             installing: tokio::sync::Mutex::new(()),
             running: tokio::sync::Mutex::new(None),
             tabs: Mutex::new(HashMap::new()),
+            launched: Mutex::new(None),
         })
     }
 
@@ -133,7 +159,8 @@ impl Browser {
             status.downloading = Some(0);
             status.error = None;
         });
-        let result = install::install(&self.web, &self.dir, &self.index_url, |so_far, total| {
+        let in_use = self.launched.lock().unwrap().as_ref().and_then(|launched| launched.version.clone());
+        let result = install::install(&self.web, &self.dir, &self.index_url, in_use.as_deref(), |so_far, total| {
             let percent = total.filter(|total| *total > 0).map(|total| so_far.saturating_mul(100) / total).unwrap_or(0);
             let percent = u8::try_from(percent.min(100)).unwrap_or(100);
             self.set_status(|status| status.downloading = Some(percent));
@@ -194,16 +221,24 @@ impl Browser {
 
     /// `owner`'s tab, opening the browser and the tab first if needed.
     pub async fn tab(self: &Arc<Self>, owner: &str) -> Result<Arc<Page>, String> {
+        // An agent with a tab gets it without waiting for another agent's download or launch.
+        if let Some(tab) = self.open_tab(owner) {
+            return Ok(tab);
+        }
+        // Downloaded before `running` is taken, so a download holds up nobody who already has a
+        // browser, and `installing` is never wanted while `running` is held.
+        let program = self.program().await?;
         let mut running = self.running.lock().await;
-        if let Some(tab) = self.tabs.lock().unwrap().get(owner).filter(|tab| !tab.is_closed()) {
-            return Ok(tab.clone());
+        if let Some(tab) = self.open_tab(owner) {
+            return Ok(tab);
         }
         if running.as_ref().is_none_or(|browser| browser.connection.is_closed()) {
             if let Some(stopped) = running.take() {
-                stopped.stop();
+                self.end(&stopped);
             }
-            *running = Some(self.launch().await?);
-            self.watch_idle();
+            let launched = self.launch(&program).await?;
+            self.watch_idle(launched.generation);
+            *running = Some(launched);
         }
         let Some(browser) = running.as_ref() else { return Err(cdp::STOPPED.into()) };
         let tab = Page::create(browser.connection.clone(), &browser.user_agent).await?;
@@ -228,14 +263,14 @@ impl Browser {
         }
     }
 
-    async fn launch(&self) -> Result<Running, String> {
-        let program = self.program().await?;
-        let profile = std::env::temp_dir().join(format!("vixen-browser-{}-{}", std::process::id(), PROFILES.fetch_add(1, Ordering::Relaxed)));
+    async fn launch(&self, program: &std::path::Path) -> Result<Running, String> {
+        let generation = PROFILES.fetch_add(1, Ordering::Relaxed);
+        let profile = std::env::temp_dir().join(format!("vixen-browser-{}-{generation}", std::process::id()));
         let _ = std::fs::remove_dir_all(&profile);
         let pipe_error = |e: std::io::Error| format!("Couldn't start the browser: {e}");
         let (child_reads, we_write) = std::io::pipe().map_err(pipe_error)?;
         let (we_read, child_writes) = std::io::pipe().map_err(pipe_error)?;
-        let mut command = tokio::process::Command::new(&program);
+        let mut command = tokio::process::Command::new(program);
         command.args(SWITCHES);
         // In an agent's sandbox (its tests start this browser) Chrome can't start a sandbox of its own.
         if std::env::var_os(crate::engine::sandbox::SANDBOXED_VARIABLE).is_some() {
@@ -254,14 +289,16 @@ impl Browser {
         // The child's ends close here, so Vixen sees the pipe end when the browser does.
         drop(command);
         let pid = child.id().unwrap_or(0);
+        let version = version_folder(&self.dir, program);
+        *self.launched.lock().unwrap() = Some(Launched { pid, profile: profile.clone(), version });
         let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(we_read.into()).map_err(pipe_error)?;
         let writer = tokio::net::unix::pipe::Sender::from_owned_fd(we_write.into()).map_err(pipe_error)?;
         let connection = cdp::Connection::start(reader, writer);
-        let running = Running { connection: connection.clone(), pid, profile, user_agent: String::new(), _child: child };
+        let running = Running { generation, connection: connection.clone(), pid, profile, user_agent: String::new(), _child: child };
         let version = match connection.call(None, "Browser.getVersion", serde_json::json!({})).await {
             Ok(version) => version,
             Err(error) => {
-                running.stop();
+                self.end(&running);
                 return Err(format!("The browser didn't start: {error} Remove it in Settings and download it again."));
             }
         };
@@ -271,23 +308,46 @@ impl Browser {
         Ok(Running { user_agent, ..running })
     }
 
-    /// Close tabs nobody used for a while, and the browser once none are left.
-    fn watch_idle(self: &Arc<Self>) {
+    /// Close tabs nobody used for a while, and the browser launched as `generation` once none are left.
+    fn watch_idle(self: &Arc<Self>, generation: u64) {
         let browser: Weak<Self> = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(IDLE_CHECK).await;
                 let Some(browser) = browser.upgrade() else { return };
-                let idle: Vec<String> = browser.tabs.lock().unwrap().iter().filter(|(_, tab)| tab.is_closed() || tab.idle_for() >= IDLE).map(|(owner, _)| owner.clone()).collect();
-                for owner in idle {
-                    browser.close_tab(&owner).await;
-                }
-                if browser.tabs.lock().unwrap().is_empty() {
-                    browser.stop().await;
+                if browser.tidy(generation).await {
                     return;
                 }
             }
         });
+    }
+
+    /// Close the tabs nobody used for a while, and stop the browser launched as `generation` if
+    /// no tab is left. Whether that browser is gone, so there's nothing more to watch.
+    async fn tidy(&self, generation: u64) -> bool {
+        let idle: Vec<String> = self.tabs.lock().unwrap().iter().filter(|(_, tab)| is_idle(tab)).map(|(owner, _)| owner.clone()).collect();
+        for owner in idle {
+            // Checked again: the agent may have used it since.
+            let tab = {
+                let mut tabs = self.tabs.lock().unwrap();
+                if tabs.get(&owner).is_some_and(|tab| is_idle(tab)) { tabs.remove(&owner) } else { None }
+            };
+            if let Some(tab) = tab {
+                tab.close().await;
+            }
+        }
+        // Under `running`, which a new tab is opened under: one opened just now keeps the browser.
+        let mut running = self.running.lock().await;
+        if running.as_ref().is_none_or(|browser| browser.generation != generation) {
+            return true;
+        }
+        if !self.tabs.lock().unwrap().is_empty() {
+            return false;
+        }
+        if let Some(browser) = running.take() {
+            self.end(&browser);
+        }
+        true
     }
 
     /// Stop the browser, closing every tab.
@@ -295,16 +355,28 @@ impl Browser {
         let mut running = self.running.lock().await;
         self.tabs.lock().unwrap().clear();
         if let Some(browser) = running.take() {
-            browser.stop();
+            self.end(&browser);
         }
     }
 
     /// Stop the browser right away, for when Vixen quits.
     pub fn stop_now(&self) {
-        if let Ok(mut running) = self.running.try_lock()
-            && let Some(browser) = running.take()
-        {
-            browser.stop();
+        // Not through `running`, which a tab being opened may hold.
+        if let Some(launched) = self.launched.lock().unwrap().take() {
+            crate::process::signal_group(launched.pid, libc::SIGKILL);
+            let _ = std::fs::remove_dir_all(launched.profile);
+        }
+        if let Ok(mut running) = self.running.try_lock() {
+            running.take();
+        }
+    }
+
+    /// Stop `browser`, which no longer is the one running.
+    fn end(&self, browser: &Running) {
+        browser.stop();
+        let mut launched = self.launched.lock().unwrap();
+        if launched.as_ref().is_some_and(|launched| launched.pid == browser.pid) {
+            *launched = None;
         }
     }
 }
@@ -336,5 +408,76 @@ mod status_tests {
 
         browser.remove().await.unwrap();
         assert_eq!(browser.status(), BrowserStatus::default());
+    }
+
+    /// A browser that isn't downloaded, with a tab for `owner` open on a fake one.
+    async fn with_a_tab(name: &str, owner: &str) -> (Arc<Browser>, Arc<Page>) {
+        let dir = std::env::temp_dir().join(format!("vixen-browser-{name}-{}", std::process::id()));
+        let browser = Browser::with_index(dir, "http://127.0.0.1:9/index.json".into(), Arc::new(|_: &BrowserStatus| {}));
+        let (connection, _) = page::tests::fake_browser("");
+        let tab = Page::create(connection, "").await.unwrap();
+        browser.tabs.lock().unwrap().insert(owner.to_string(), tab.clone());
+        (browser, tab)
+    }
+
+    /// A browser that runs as `generation`: a process in its own group, talking over a fake pipe.
+    fn fake_running(generation: u64) -> Running {
+        let child = tokio::process::Command::new("/bin/sleep").arg("60").process_group(0).kill_on_drop(true).spawn().unwrap();
+        let (connection, _) = page::tests::fake_browser("");
+        let profile = std::env::temp_dir().join(format!("vixen-browser-fake-{}-{generation}", std::process::id()));
+        std::fs::create_dir_all(&profile).unwrap();
+        Running { generation, connection, pid: child.id().unwrap(), profile, user_agent: String::new(), _child: child }
+    }
+
+    #[tokio::test]
+    async fn the_idle_check_leaves_the_browser_running_for_a_tab_opened_meanwhile_and_for_a_later_launch() {
+        let (browser, _tab) = with_a_tab("idle", "agent-1").await;
+        *browser.running.lock().await = Some(fake_running(5));
+        let pid = browser.running.lock().await.as_ref().unwrap().pid;
+
+        assert!(!browser.tidy(5).await, "a tab in use keeps its browser");
+        assert!(browser.tidy(4).await, "a watcher of an earlier launch stops watching");
+        browser.tabs.lock().unwrap().clear();
+        assert!(browser.tidy(4).await);
+        assert!(browser.running.lock().await.is_some() && crate::process::alive(pid), "and leaves the later launch alone");
+
+        assert!(browser.tidy(5).await);
+        assert!(browser.running.lock().await.is_none(), "with no tab left, its own browser stops");
+    }
+
+    #[tokio::test]
+    async fn quitting_stops_the_browser_and_removes_its_profile_while_a_tab_is_being_opened() {
+        let (browser, _tab) = with_a_tab("quit", "agent-1").await;
+        let running = fake_running(9);
+        let (pid, profile) = (running.pid, running.profile.clone());
+        *browser.launched.lock().unwrap() = Some(Launched { pid, profile: profile.clone(), version: None });
+        let _a_tab_being_opened = browser.running.lock().await;
+
+        browser.stop_now();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let Running { _child: mut child, .. } = running;
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the browser is still running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!profile.exists(), "its profile is gone");
+    }
+
+    #[test]
+    fn a_browser_is_known_by_the_folder_of_the_version_it_runs_from() {
+        let dir = PathBuf::from("/data/browser");
+        assert_eq!(version_folder(&dir, &dir.join("131.0.6778.85/chrome-headless-shell-mac-arm64/chrome-headless-shell")).as_deref(), Some("131.0.6778.85"));
+        assert_eq!(version_folder(&dir, std::path::Path::new("/elsewhere/chrome")), None);
+    }
+
+    #[tokio::test]
+    async fn an_agent_with_a_tab_gets_it_while_another_agent_waits_for_the_browser() {
+        let (browser, tab) = with_a_tab("busy", "agent-1").await;
+        let _another_agents_launch = browser.running.lock().await;
+
+        let got = tokio::time::timeout(Duration::from_secs(5), browser.tab("agent-1")).await.expect("it waited for the other agent").unwrap();
+
+        assert!(Arc::ptr_eq(&got, &tab));
     }
 }

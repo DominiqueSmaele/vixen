@@ -14,6 +14,8 @@ import type { RedisValue } from './rust/RedisValue.ts';
 const PAGE = 50;
 
 interface Item {
+    /** What opens it: a Redis key's bytes in base64, or a collection's name. */
+    id: string;
     name: string;
     detail: string;
 }
@@ -27,6 +29,7 @@ const drawer: {
     place: string | null;
     items: Item[];
     more: boolean;
+    /** The id of the item that is open. */
     item: string | null;
     view: View;
     pattern: string;
@@ -109,24 +112,31 @@ async function loadItems(): Promise<void> {
     if (drawer.kind === 'redis') {
         const keys = await latest((id) => call<RedisKeys>('redis_keys', { id, db: Number(place), pattern: drawer.pattern }));
         if (!keys) return;
-        drawer.items = keys.keys.map((key) => ({ name: key.name, detail: [Logic.kindName(key.kind), Logic.ttlText(key.ttl)].filter(Boolean).join(' · ') }));
+        drawer.items = keys.keys.map((key) => ({ id: key.key, name: key.name, detail: [Logic.kindName(key.kind), Logic.ttlText(key.ttl)].filter(Boolean).join(' · ') }));
         drawer.more = keys.more;
     } else {
         const collections = await latest((id) => call<MongoCollection[]>('mongo_collections', { id, db: place }));
         if (!collections) return;
         drawer.items = collections.map((collection) => ({
+            id: collection.name,
             name: collection.name,
             detail: `${collection.count.toLocaleString('en-US')} ${collection.count === 1 ? 'document' : 'documents'}`,
         }));
         drawer.more = false;
     }
-    if (drawer.item && drawer.items.some((item) => item.name === drawer.item)) {
-        await chooseItem(drawer.item);
+    if (drawer.item && drawer.items.some((item) => item.id === drawer.item)) {
+        // Refreshed on the page it was on, not back on the first.
+        await chooseItem(drawer.item, drawer.view.kind === 'documents' ? drawer.view.page.skip : 0);
         return;
     }
     drawer.item = null;
     drawer.view = { kind: 'message', text: emptyText() };
     render();
+}
+
+/** The name of the item that is open. */
+function openName(): string {
+    return drawer.items.find((item) => item.id === drawer.item)?.name ?? drawer.item ?? '';
 }
 
 function emptyText(): string {
@@ -135,16 +145,16 @@ function emptyText(): string {
     return drawer.pattern ? 'No keys match that pattern.' : 'This database has no keys.';
 }
 
-async function chooseItem(name: string, skip = 0): Promise<void> {
+async function chooseItem(item: string, skip = 0): Promise<void> {
     const place = drawer.place;
     if (place === null) return;
-    drawer.item = name;
+    drawer.item = item;
     render();
     if (drawer.kind === 'redis') {
-        const value = await latest((id) => call<RedisValue>('redis_value', { id, db: Number(place), key: name }));
+        const value = await latest((id) => call<RedisValue>('redis_value', { id, db: Number(place), key: item }));
         if (value) drawer.view = { kind: 'value', value };
     } else {
-        const page = await latest((id) => call<MongoDocuments>('mongo_documents', { id, db: place, collection: name, skip }));
+        const page = await latest((id) => call<MongoDocuments>('mongo_documents', { id, db: place, collection: item, skip }));
         if (page) drawer.view = { kind: 'documents', page };
     }
     render();
@@ -166,7 +176,7 @@ function itemsHtml(): string {
     const rows = drawer.items
         .map(
             (item) => `
-            <button type="button" class="browse-row ${item.name === drawer.item ? 'selected' : ''}" data-item="${escapeHtml(item.name)}" title="${escapeHtml(item.name)}">
+            <button type="button" class="browse-row ${item.id === drawer.item ? 'selected' : ''}" data-item="${escapeHtml(item.id)}" title="${escapeHtml(item.name)}">
                 <span class="browse-name">${escapeHtml(item.name)}</span>
                 <span class="browse-detail">${escapeHtml(item.detail)}</span>
             </button>`,
@@ -181,7 +191,7 @@ function viewHtml(): string {
     if (view.kind === 'message') return `<div class="browse-empty">${escapeHtml(view.text)}</div>`;
     if (view.kind === 'value') {
         const value = view.value;
-        const head = `<div class="browse-view-head"><div class="browse-view-title">${escapeHtml(drawer.item)}</div><div class="browse-detail">${escapeHtml(Logic.valueSummary(value))}</div></div>`;
+        const head = `<div class="browse-view-head"><div class="browse-view-title">${escapeHtml(openName())}</div><div class="browse-detail">${escapeHtml(Logic.valueSummary(value))}</div></div>`;
         if (value.text !== null) return `${head}<pre class="browse-text">${escapeHtml(Logic.prettyText(value.text))}</pre>`;
         const columns = Logic.valueColumns(value.kind);
         const header = columns.map((column) => `<th>${escapeHtml(column)}</th>`).join('');
@@ -192,7 +202,7 @@ function viewHtml(): string {
     const { previous, next } = Logic.pages(page, PAGE);
     const pager = `
         <div class="browse-view-head">
-            <div><div class="browse-view-title">${escapeHtml(drawer.item)}</div><div class="browse-detail" id="browse-page">${escapeHtml(Logic.pageText(page))}</div></div>
+            <div><div class="browse-view-title">${escapeHtml(openName())}</div><div class="browse-detail" id="browse-page">${escapeHtml(Logic.pageText(page))}</div></div>
             <div class="toolbar">
                 <button type="button" class="button button-ghost" data-skip="${previous ?? ''}" ${previous === null ? 'disabled' : ''}>Previous</button>
                 <button type="button" class="button button-ghost" data-skip="${next ?? ''}" ${next === null ? 'disabled' : ''}>Next</button>

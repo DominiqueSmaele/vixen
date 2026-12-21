@@ -163,6 +163,75 @@ fn a_summary_runs_over_wrapped_lines_up_to_its_first_full_stop() {
 }
 
 #[test]
+fn each_constant_of_a_declaration_that_defines_several_is_listed() {
+    let names = |file: &languages::FileSymbols| file.symbols.iter().map(|symbol| (symbol.name.clone(), symbol.kind, symbol.parent)).collect::<Vec<_>>();
+    let php = languages::read(Lang::Php, "<?php\n\nconst A = 1, B = 2;\n\nclass Order\n{\n    /** Statuses. */\n    public const OPEN = 'open', PAID = 'paid';\n}\n");
+    assert_eq!(
+        names(&php),
+        [
+            ("A".into(), Kind::Constant, None),
+            ("B".into(), Kind::Constant, None),
+            ("Order".into(), Kind::Class, None),
+            ("OPEN".into(), Kind::Constant, Some(2)),
+            ("PAID".into(), Kind::Constant, Some(2)),
+        ],
+        "side by side, neither inside the other"
+    );
+    assert_eq!(php.symbols[4].doc.as_deref(), Some("Statuses."), "the declaration's doc is each one's");
+    let go = languages::read(Lang::Go, "package shop\n\nconst A, B = 1, 2\n\nconst (\n\tC = 3\n\tD, E = 4, 5\n\tF int = C\n)\n");
+    assert_eq!(go.symbols.iter().map(|symbol| symbol.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C", "D", "E", "F"], "not the C its value names");
+    assert!(go.symbols.iter().all(|symbol| symbol.parent.is_none()));
+}
+
+#[test]
+fn a_python_import_from_its_own_package_names_the_modules_it_imports() {
+    let source = "from . import utils, money as m\nfrom .. import *\nfrom .cart import Cart\n";
+    assert_eq!(languages::read(Lang::Python, source).imports, [".utils", ".money", "..", ".cart"]);
+
+    let file = |path: &str, source: &str| IndexedFile { path: path.into(), symbols: Arc::new(languages::read(Lang::Python, source)) };
+    let snapshot = Snapshot {
+        folder: PathBuf::from("/nowhere"),
+        files: vec![file("shop/__init__.py", "def helper(): pass\n"), file("shop/checkout.py", "from . import utils, helper\n"), file("shop/utils.py", "")],
+        left_out: 0,
+        fresh: 0,
+    };
+    let links: Vec<(u32, u32, Vec<String>)> = graph::graph(&snapshot).imports.into_iter().map(|import| (import.from, import.to, import.names)).collect();
+    assert_eq!(links, [(1, 0, vec!["helper".to_string()]), (1, 2, vec!["utils".to_string()])], "the module, or what the package's __init__.py defines");
+}
+
+#[test]
+fn finding_definitions_stops_at_its_time_limit_and_then_keeps_none_of_them() {
+    let source = format!("// Brackets.\nfunction a() {{}}\n{}", "(".repeat(8_000));
+    let (cut, finished) = languages::read_within(Lang::JavaScript, &source, Duration::ZERO);
+    assert!(!finished);
+    assert_eq!((cut.about.as_deref(), cut.symbols.len(), cut.imports.len(), cut.lines), (Some("Brackets."), 0, 0, 3), "what it's for, not some of what it defines");
+
+    // Hours without a limit.
+    let started = Instant::now();
+    let (_, finished) = languages::read_within(Lang::JavaScript, &"(".repeat(500_000), Duration::from_secs(1));
+    assert!(!finished && started.elapsed() < Duration::from_secs(60), "took {:?}", started.elapsed());
+
+    let (whole, finished) = languages::read_within(Lang::Rust, LIB, languages::MAX_QUERY_TIME);
+    assert!(finished && whole == languages::read(Lang::Rust, LIB));
+}
+
+#[test]
+fn a_python_docstring_after_a_licence_comment_is_what_the_file_is_for() {
+    let python = languages::read(Lang::Python, "# Copyright 2026 Vulpo. Licensed under the MIT license.\n\n\"\"\"Import the shop's orders.\"\"\"\nimport os\n");
+    assert_eq!(python.about.as_deref(), Some("Import the shop's orders."));
+}
+
+#[test]
+fn a_scripts_shebang_line_isnt_what_the_file_is_for() {
+    let python = languages::read(Lang::Python, "#!/usr/bin/env python3\n\"\"\"Import the shop's orders.\"\"\"\nimport os\n");
+    assert_eq!(python.about.as_deref(), Some("Import the shop's orders."));
+    let commented = languages::read(Lang::Python, "#!/usr/bin/env python3\n# Import the shop's orders.\nimport os\n");
+    assert_eq!(commented.about.as_deref(), Some("Import the shop's orders."));
+    let script = languages::read(Lang::JavaScript, "#!/usr/bin/env node\n// Build the admin app.\nimport x from './x';\n");
+    assert_eq!(script.about.as_deref(), Some("Build the admin app."));
+}
+
+#[test]
 fn knows_each_language_by_its_files_and_leaves_templates_out() {
     assert_eq!(Lang::of("src/main.rs"), Some(Lang::Rust));
     assert_eq!(Lang::of("ui/app.tsx"), Some(Lang::Tsx));
@@ -424,6 +493,23 @@ async fn a_link_to_a_file_outside_the_project_is_never_read_tracked_or_not() {
 }
 
 #[tokio::test]
+async fn a_file_whose_name_on_disk_differs_from_gits_in_case_or_accents_is_still_mapped() {
+    let test = project("names");
+    std::fs::write(test.repo.join("src/Money.rs"), "pub fn total() {}\n").unwrap();
+    // "é" as "e" and a combining accent, as some tools write it; git lists it composed.
+    std::fs::write(test.repo.join("src/cafe\u{301}.rs"), "pub fn espresso() {}\n").unwrap();
+    git::run(&test.repo, &["add", "."]).unwrap();
+    git::run(&test.repo, &["commit", "--quiet", "-m", "Names"]).unwrap();
+    // Renamed in case only, which git doesn't notice on a Mac.
+    std::fs::rename(test.repo.join("src/Money.rs"), test.repo.join("src/money-tmp.rs")).unwrap();
+    std::fs::rename(test.repo.join("src/money-tmp.rs"), test.repo.join("src/money.rs")).unwrap();
+
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    assert!(lookup::symbols(&snapshot, "total", None).unwrap().starts_with("src/Money.rs:1 pub fn total()"), "{:?}", paths(&snapshot));
+    assert!(lookup::symbols(&snapshot, "espresso", None).unwrap().contains("pub fn espresso()"), "{:?}", paths(&snapshot));
+}
+
+#[tokio::test]
 async fn an_empty_file_says_so_and_one_too_big_is_left_out_of_every_lookup() {
     let test = project("sizes");
     std::fs::write(test.repo.join("src/empty.rs"), "").unwrap();
@@ -443,7 +529,7 @@ async fn an_empty_file_says_so_and_one_too_big_is_left_out_of_every_lookup() {
 #[tokio::test]
 async fn a_project_with_more_files_than_the_map_holds_says_how_many_are_left_out() {
     let test = project("limit");
-    let maps = CodeMaps { folder: test.root.join("maps"), projects: Mutex::default(), max_files: 1, unload_after: UNLOAD_AFTER };
+    let maps = CodeMaps { max_files: 1, ..CodeMaps::new(test.root.join("maps")) };
     let snapshot = maps.snapshot("shop", &test.repo).await.unwrap();
     assert_eq!((paths(&snapshot), snapshot.left_out), (vec!["src/cart.rs"], 1), "the first in path order");
     let map = lookup::map(&snapshot, "").unwrap();
@@ -472,20 +558,136 @@ async fn staged_changes_and_files_in_a_merge_conflict_are_mapped_as_they_are_on_
 }
 
 #[test]
-fn what_was_read_is_kept_under_its_key_only_if_git_names_that_content() {
+fn what_was_read_is_kept_under_the_key_of_the_content_read_not_the_one_git_listed() {
     let test = project("keys");
     let root = test.repo.canonicalize().unwrap();
     let hash = git::run(&test.repo, &["hash-object", "src/cart.rs"]).unwrap().trim().to_string();
     assert_eq!(blob_hash(CART.as_bytes()), hash, "git's own name for it");
+    let listed = |path: &str, indexed: &str| Listed { path: path.into(), lang: Lang::Rust, indexed: Some(indexed.into()) };
+    let (known, none) = (HashMap::new(), HashSet::new());
+    let reading = |known| Reading { known, too_slow: &none, query_time: languages::MAX_QUERY_TIME };
 
-    let read = read_file(&test.repo, &root, "src/cart.rs", &format!("{hash} Rust"), Lang::Rust);
-    assert!(read.matches_key && read.symbols.is_some());
-    // The file changed after git hashed it: what was read is used once, not kept.
-    let changed = read_file(&test.repo, &root, "src/cart.rs", "0123456789012345678901234567890123456789 Rust", Lang::Rust);
-    assert!(!changed.matches_key && changed.symbols.is_some());
+    let read = read_file(&test.repo, &root, &listed("src/cart.rs", &format!("{hash} Rust")), &reading(&known));
+    assert!(matches!(&read.outcome, Outcome::Parsed(key, _) if *key == format!("{hash} Rust")));
+    // The file changed after git listed it: what was read is kept as what it is.
+    let changed = read_file(&test.repo, &root, &listed("src/cart.rs", "0123456789012345678901234567890123456789 Rust"), &reading(&known));
+    assert!(matches!(&changed.outcome, Outcome::Parsed(key, _) if *key == format!("{hash} Rust")));
+    // Content the map knows already isn't parsed again.
+    let known = HashMap::from([(format!("{hash} Rust"), Arc::new(languages::read(Lang::Rust, CART)))]);
+    assert!(matches!(read_file(&test.repo, &root, &listed("src/cart.rs", "0123456789012345678901234567890123456789 Rust"), &reading(&known)).outcome, Outcome::Known(_)));
     // Gone since git listed it: left out, not kept as empty.
-    let gone = read_file(&test.repo, &root, "src/gone.rs", &format!("{hash} Rust"), Lang::Rust);
-    assert!(gone.symbols.is_none() && !gone.matches_key);
+    let gone = read_file(&test.repo, &root, &listed("src/gone.rs", &format!("{hash} Rust")), &reading(&known));
+    assert!(matches!(gone.outcome, Outcome::Gone));
+}
+
+#[test]
+fn a_file_deleted_after_git_listed_it_leaves_the_rest_of_the_lookup_whole() {
+    let test = project("vanished");
+    std::fs::write(test.repo.join("src/draft.rs"), "pub fn draft() {}\n").unwrap();
+    std::fs::write(test.repo.join("src/cart.rs"), format!("{CART}\npub fn empty() {{}}\n")).unwrap();
+    let (listed, _) = list(&test.repo, MAX_FILES).unwrap();
+    std::fs::remove_file(test.repo.join("src/draft.rs")).unwrap();
+    let to_read: Vec<&Listed> = listed.iter().collect();
+    let read = parse_all(&test.repo, &to_read, &Reading { known: &HashMap::new(), too_slow: &HashSet::new(), query_time: languages::MAX_QUERY_TIME });
+    let outcome = |path: &str| &read.iter().find(|file| file.path == path).unwrap().outcome;
+    assert!(matches!(outcome("src/draft.rs"), Outcome::Gone));
+    assert!(matches!(outcome("src/cart.rs"), Outcome::Parsed(_, symbols) if symbols.symbols.iter().any(|symbol| symbol.name == "empty")));
+}
+
+#[tokio::test]
+async fn new_files_with_quotes_or_line_breaks_in_their_names_are_mapped() {
+    let test = project("odd-names");
+    std::fs::write(test.repo.join("src/\"quoted.rs"), "pub fn quoted() {}\n").unwrap();
+    std::fs::write(test.repo.join("src/two\nlines.rs"), "pub fn two_lines() {}\n").unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(paths(&snapshot), ["src/\"quoted.rs", "src/cart.rs", "src/lib.rs", "src/two\nlines.rs"]);
+    assert!(lookup::symbols(&snapshot, "two_lines", None).unwrap().contains("pub fn two_lines()"));
+}
+
+#[tokio::test]
+async fn a_changed_or_new_file_isnt_read_again_until_its_size_or_times_change() {
+    let test = project("stamps");
+    std::fs::write(test.repo.join("src/payment.rs"), "pub struct Payment;\n").unwrap();
+    let maps = CodeMaps { settled_after: Duration::ZERO, ..CodeMaps::new(test.root.join("maps")) };
+    maps.snapshot("shop", &test.repo).await.unwrap();
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+    // Say it held the cart's content: only a lookup that doesn't read it again believes that.
+    let cart = key(&blob_hash(CART.as_bytes()), Lang::Rust);
+    slot.store.lock().await.stamped.get_mut(&test.repo).unwrap().get_mut("src/payment.rs").unwrap().1.clone_from(&cart);
+    let again = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert!(lookup::symbols(&again, "Cart", None).unwrap().contains("src/payment.rs:"), "not read again");
+
+    std::fs::write(test.repo.join("src/payment.rs"), "pub struct Payment;\npub struct Refund;\n").unwrap();
+    let changed = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert!(lookup::symbols(&changed, "Refund", None).unwrap().starts_with("src/payment.rs:2"), "read again once it changed");
+    assert!(!lookup::symbols(&changed, "Cart", None).unwrap().contains("src/payment.rs:"));
+}
+
+#[tokio::test]
+async fn a_file_written_just_now_is_read_again_however_its_times_look() {
+    let test = project("unsettled");
+    std::fs::write(test.repo.join("src/payment.rs"), "pub struct Payment;\n").unwrap();
+    let maps = CodeMaps::new(test.root.join("maps"));
+    maps.snapshot("shop", &test.repo).await.unwrap();
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+    // On a disk that keeps times to the second, a second write within it would look unchanged.
+    assert!(slot.store.lock().await.stamped[&test.repo].is_empty());
+    assert!(Stamp::of(&std::fs::metadata(test.repo.join("src/payment.rs")).unwrap()).settled(SystemTime::now() + SETTLED_AFTER, SETTLED_AFTER));
+}
+
+#[tokio::test]
+async fn a_file_that_takes_too_long_isnt_kept_nor_tried_again_until_vixen_restarts() {
+    let test = project("too-slow");
+    std::fs::write(test.repo.join("src/deep.js"), format!("function a() {{}}\n{}", "(".repeat(8_000))).unwrap();
+    // So short that only a file with much to look through runs out of it.
+    let mut maps = CodeMaps { query_time: Duration::from_nanos(1), ..CodeMaps::new(test.root.join("maps")) };
+    let first = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(paths(&first), ["src/cart.rs", "src/deep.js", "src/lib.rs"]);
+    assert_eq!((first.fresh, first.files[1].symbols.lines, first.files[1].symbols.symbols.len()), (2, 2, 0), "listed, with nothing found in it");
+
+    // Time enough now, but the same content isn't parsed again: it would take as long.
+    maps.query_time = languages::MAX_QUERY_TIME;
+    let again = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!((again.fresh, again.files[1].symbols.symbols.len()), (0, 0));
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+    assert!(!slot.store.lock().await.files.values().any(|file| file.lang == Lang::JavaScript), "not kept, where a busy Mac would make it stick");
+
+    let restarted = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(restarted.files[1].symbols.symbols[0].name, "a", "tried again after a restart");
+}
+
+#[tokio::test]
+async fn a_file_git_converts_on_checkout_is_parsed_once_not_at_every_lookup() {
+    let test = project("crlf");
+    std::fs::write(test.repo.join(".gitattributes"), "*.rs text eol=crlf\n").unwrap();
+    git::run(&test.repo, &["add", ".gitattributes"]).unwrap();
+    git::run(&test.repo, &["commit", "--quiet", "-m", "Windows line endings"]).unwrap();
+    std::fs::remove_file(test.repo.join("src/cart.rs")).unwrap();
+    git::run(&test.repo, &["checkout", "--", "src/cart.rs"]).unwrap();
+    assert!(std::fs::read_to_string(test.repo.join("src/cart.rs")).unwrap().contains("\r\n"), "checked out with CRLF");
+    assert_eq!(git::run(&test.repo, &["status", "--porcelain"]).unwrap(), "", "and unchanged to git");
+
+    let maps = CodeMaps { settled_after: Duration::ZERO, ..CodeMaps::new(test.root.join("maps")) };
+    assert_eq!(maps.snapshot("shop", &test.repo).await.unwrap().fresh, 2);
+    let again = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(again.fresh, 0, "known by what's on disk");
+    assert!(lookup::symbols(&again, "total", None).unwrap().starts_with("src/cart.rs:"));
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+    assert!(slot.store.lock().await.stamped[&test.repo].contains_key("src/cart.rs"), "and not even read while it stays the same");
+}
+
+#[test]
+fn a_saved_map_reads_back_as_it_was_written() {
+    let folder = std::env::temp_dir().join(format!("vixen-code-map-round-trip-{}", std::process::id()));
+    let saved = folder.join("shop.json");
+    let mut store = Store::default();
+    store.files.insert(key(&blob_hash(LIB.as_bytes()), Lang::Rust), Arc::new(languages::read(Lang::Rust, LIB)));
+    store.files.insert(key(&blob_hash(CART.as_bytes()), Lang::Rust), Arc::new(languages::read(Lang::Rust, CART)));
+    store.save(&saved, &AtomicBool::new(false));
+    let back = load(&saved);
+    assert_eq!(back.len(), 2);
+    assert!(store.files.iter().all(|(key, symbols)| back.get(key) == Some(symbols)));
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[test]
@@ -559,7 +761,7 @@ async fn thousands_of_new_files_are_hashed_without_git_and_vixen_waiting_on_each
 #[tokio::test]
 async fn a_map_no_lookup_used_for_a_while_leaves_memory_and_comes_back_from_disk() {
     let test = project("unload");
-    let maps = CodeMaps { folder: test.root.join("maps"), projects: Mutex::default(), max_files: MAX_FILES, unload_after: Duration::ZERO };
+    let maps = CodeMaps { unload_after: Duration::ZERO, ..CodeMaps::new(test.root.join("maps")) };
     maps.snapshot("shop", &test.repo).await.unwrap();
     // Read just now and not saved yet: an edit right after the first save.
     std::fs::write(test.repo.join("src/cart.rs"), format!("{CART}\npub fn empty() {{}}\n")).unwrap();

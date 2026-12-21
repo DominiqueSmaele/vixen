@@ -21,6 +21,7 @@ import type { CliView } from './rust/CliView.ts';
 import type { DevServerLog } from './rust/DevServerLog.ts';
 import type { DevServerView } from './rust/DevServerView.ts';
 import type { Entry } from './rust/Entry.ts';
+import type { AgentDiff } from './rust/AgentDiff.ts';
 import type { FileDiff } from './rust/FileDiff.ts';
 import type { FileStatus } from './rust/FileStatus.ts';
 import type { Kind } from './rust/Kind.ts';
@@ -69,6 +70,8 @@ type AgentState = {
     imageUrls: Record<string, string>;
     view: 'chat' | 'changes';
     diff: FileDiff[] | null;
+    /** The files the diff shows, which merging gets back so it merges only those. */
+    diffFingerprint: string | null;
     diffFor: string | null;
     diffLoading: boolean;
     /** Why the last diff didn't load, for the agent in `diffFor`. */
@@ -130,6 +133,7 @@ const agentState: AgentState = {
     imageUrls: {},
     view: 'chat',
     diff: null,
+    diffFingerprint: null,
     diffFor: null,
     diffLoading: false,
     diffError: null,
@@ -731,6 +735,9 @@ function finishRowHtml(agent: AgentView, finish: boolean): string {
     if (agentState.removing.has(agent.id)) {
         return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.trash}<span>${agent.role === 'reviewer' ? 'Review' : 'Commit'}</span><span class="panel-value"><span class="spinner"></span> Discarding…</span></button>`;
     }
+    const busy = finishingLabels.get(agent.id);
+    if (busy)
+        return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.merge}<span>Commit</span><span class="panel-value"><span class="spinner"></span> ${escapeHtml(busy)}</span></button>`;
     if (agent.role === 'reviewer') return menuRowHtml('finish', agentIcons.send, 'Review', false, finish ? '<span class="panel-value">Ready</span>' : '');
     const auto = Agents.mergeWhenReadyLabel(agent);
     if (auto) return menuRowHtml('finish', agentIcons.merge, 'Commit', false, `<span class="panel-value merge-when-ready">${escapeHtml(auto)}</span>`);
@@ -739,11 +746,11 @@ function finishRowHtml(agent: AgentView, finish: boolean): string {
 
 /** What each menu row offers. Items run the same actions the shortcuts and right-click menus do. */
 function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[] {
-    const finish = Agents.canFinish(agent);
+    const finish = canFinishNow(agent);
     const parent = parentOf(agent);
     const run = (action: string) => () => handleAction(action, agent);
     const discard = (label: string) => ({ label, danger: true, run: run('discard') });
-    const archive = { label: 'Archive…', hidden: !!agent.parent_id, run: run('archive') };
+    const archive = { label: 'Archive…', hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: run('archive') };
     // No project's repository is Vixen's own, with nowhere to push to.
     const scratch = Agents.isScratch(projectOf(agent));
     switch (menu) {
@@ -809,6 +816,8 @@ function setMergeWhenReady(agent: AgentView, review: boolean): void {
 
 /** Show on a menu row that its action is under way; the panel's next render clears it. */
 function showRowBusy(menu: string, text: string): void {
+    const id = selectedAgent()?.id;
+    if (menu === 'finish' && id && once.has(finishKey(id))) finishingLabels.set(id, text);
     const row = document.querySelector<HTMLButtonElement>(`[data-panel-menu="${menu}"]`);
     if (!row) return;
     row.disabled = true;
@@ -1172,13 +1181,16 @@ async function pickModel(value: string): Promise<void> {
         return;
     }
     const previous = agent.choice;
-    agent.choice = Settings.parseChoice(value);
+    const picked = Settings.parseChoice(value);
+    agent.choice = picked;
     renderPickers();
     renderSidePanel();
     try {
-        await call('set_agent_model', { id: agent.id, choice: agent.choice });
+        await call('set_agent_model', { id: agent.id, choice: picked });
         $<HTMLTextAreaElement>('#agent-input')?.focus();
     } catch {
+        // Unless another model was picked meanwhile: that one stands.
+        if (agent.choice !== picked) return;
         agent.choice = previous;
         renderPickers();
         renderSidePanel();
@@ -1232,6 +1244,8 @@ async function pickPermission(value: string): Promise<void> {
         await call('set_agent_permission_mode', { id: agent.id, permissionMode: value });
         $<HTMLTextAreaElement>('#agent-input')?.focus();
     } catch {
+        // Unless another mode was picked meanwhile: that one stands.
+        if (agent.permission_mode !== value) return;
         agent.permission_mode = previous;
         renderPickers();
     }
@@ -1289,6 +1303,8 @@ async function pickEffort(value: string): Promise<void> {
     try {
         await call('set_agent_effort', { id: agent.id, effort: value });
     } catch {
+        // Unless another effort was picked meanwhile: that one stands.
+        if (agent.effort !== value) return;
         agent.effort = previous;
         showEffort(previous ?? agentState.defaultEffort);
     }
@@ -1670,7 +1686,7 @@ function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView): s
     // Screenshots show without opening the group: they're what the agent saw.
     const images = Agents.toolImages(entries, indices);
     const shots = images.length
-        ? `<div class="tool-images">${images.map((path) => `<img class="tool-image" data-attachment="${escapeHtml(path)}" alt="Screenshot the agent took" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>`
+        ? `<div class="tool-images">${images.map((path) => `<img class="tool-image" data-attachment="${escapeHtml(path)}" alt="Screenshot the agent took">`).join('')}</div>`
         : '';
     return `
         <div class="block tool-group ${open ? 'open' : ''}">
@@ -1704,7 +1720,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
             return `
                 <div class="block message-user" data-entry="${index}">
                     <div class="message-user-body">
-                        ${images.length ? `<div class="message-images">${images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image" ${agentState.imageUrls[path] ? `src="${escapeHtml(agentState.imageUrls[path])}"` : ''}>`).join('')}</div>` : ''}
+                        ${images.length ? `<div class="message-images">${images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image">`).join('')}</div>` : ''}
                         <div class="bubble">${escapeHtml(entry.text)}</div>
                     </div>
                     ${copyButtonHtml(index, 'Copy Message')}
@@ -1738,7 +1754,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                     ${Agents.leavesSandbox(entry.input) ? `<div class="permission-warning">${agentIcons.alert}<span>Outside the sandbox: it can change files anywhere and sign in with your Keychain.</span></div>` : ''}
                     <pre class="tool-input">${escapeHtml(Agents.describeInput(entry.input))}</pre>
                     ${
-                        decided
+                        decided || agent.archived
                             ? ''
                             : `<div class="permission-actions">
                                    <button class="button" data-permission="${escapeHtml(entry.request_id)}" data-allow="false">Deny</button>
@@ -1806,12 +1822,13 @@ function planCardHtml(entry: Agents.PermissionEntry, agent: AgentView): string {
             <span><strong>Plan</strong></span>
             ${outcome ? `<span class="plan-outcome ${outcome.tone}">${escapeHtml(outcome.label)}</span>` : ''}
         </div>`;
-    if (outcome) {
+    // An archived task's plan can only be read: the agent that asked has stopped.
+    if (outcome || agent.archived) {
         return `
             <div class="block permission plan-card decided">
                 ${head}
                 <div class="plan-text markdown">${Agents.renderMarkdown(text || 'The agent handed over an empty plan.')}</div>
-                ${outcome.feedback ? `<blockquote class="plan-feedback-sent">${escapeHtml(outcome.feedback)}</blockquote>` : ''}
+                ${outcome?.feedback ? `<blockquote class="plan-feedback-sent">${escapeHtml(outcome.feedback)}</blockquote>` : ''}
             </div>`;
     }
     const draft = planDraft(agent.id, entry.request_id);
@@ -1845,6 +1862,21 @@ function planCardHtml(entry: Agents.PermissionEntry, agent: AgentView): string {
         </div>`;
 }
 
+/** Questions answered, as an agent's id and the request's: their buttons may show until the agent's next update. */
+const answered = new Set<string>();
+
+/**
+ * Answer a permission question or plan once: a double click, Deny right after Allow, or a click
+ * before the buttons go sends nothing more. One that couldn't be sent can be answered again.
+ */
+async function answerOnce(question: string, send: () => Promise<unknown>): Promise<void> {
+    if (answered.has(question)) return;
+    await once(`answer:${question}`, async () => {
+        // False: nothing was sent yet, as a plan sent back without a word on what should change.
+        if ((await send()) !== false) answered.add(question);
+    }).catch(() => {});
+}
+
 /** Approve a plan in the mode picked on its card, as the user may have edited it. */
 async function approvePlan(agent: AgentView, requestId: string): Promise<void> {
     const draft = planDraft(agent.id, requestId);
@@ -1853,15 +1885,16 @@ async function approvePlan(agent: AgentView, requestId: string): Promise<void> {
     delete agentState.planDrafts[planDraftKey(agent.id, requestId)];
 }
 
-/** Send a plan back with what should change; an empty note asks for one first. */
-async function revisePlan(agent: AgentView, requestId: string): Promise<void> {
+/** Send a plan back with what should change; an empty note asks for one first, and gives false. */
+async function revisePlan(agent: AgentView, requestId: string): Promise<boolean> {
     const draft = planDraft(agent.id, requestId);
     if (!draft.feedback.trim()) {
         $<HTMLTextAreaElement>(`[data-plan-feedback="${CSS.escape(requestId)}"]`)?.focus();
-        return;
+        return false;
     }
     await call('revise_plan', { id: agent.id, requestId, feedback: draft.feedback });
     delete agentState.planDrafts[planDraftKey(agent.id, requestId)];
+    return true;
 }
 
 /** How to find a plan's text box again after a re-render, or null for any other box. */
@@ -2123,8 +2156,7 @@ function renderDiff(): void {
 function lineCommentsHtml(file: FileDiff, line: Line, comments: DiffComment[]): string {
     const spot = Agents.lineSpot(line);
     const here = comments.map((comment, index) => ({ comment, index })).filter(({ comment }) => Agents.commentOn(comment, file.path, spot));
-    const draft = agentState.commentDraft;
-    const writing = draft && draft.path === file.path && draft.line === spot.number && draft.side === spot.side;
+    const writing = Agents.writingCommentOn(agentState.commentDraft, selectedAgent()?.id, file.path, spot);
     if (!here.length && !writing) return '';
     return `
         <tr class="diff-comments"><td colspan="4">
@@ -2180,6 +2212,9 @@ function fileDiffHtml(file: FileDiff, comments: DiffComment[] = []): string {
 /** A diff load waiting for a burst of tool calls to settle. */
 let diffRefresh: ReturnType<typeof setTimeout> | undefined;
 
+/** The newest diff load: an older one answering later, or for a task no longer open, is dropped. */
+let diffRequest = 0;
+
 async function loadDiff(): Promise<void> {
     const agent = selectedAgent();
     if (!agent) return;
@@ -2188,25 +2223,32 @@ async function loadDiff(): Promise<void> {
         renderDiff();
         return;
     }
+    const request = ++diffRequest;
+    const current = () => request === diffRequest && selectedAgent()?.id === agent.id;
     agentState.diffLoading = true;
     renderSidePanel();
     try {
-        const diff = await call<FileDiff[]>('agent_diff', { id: agent.id });
-        if (selectedAgent()?.id === agent.id) {
-            agentState.diff = diff;
+        const diff = await call<AgentDiff>('agent_diff', { id: agent.id });
+        if (current()) {
+            agentState.diff = diff.files;
+            agentState.diffFingerprint = diff.fingerprint;
             agentState.diffFor = agent.id;
             agentState.diffError = null;
         }
     } catch (error) {
-        if (selectedAgent()?.id === agent.id) {
+        if (current()) {
             agentState.diff = null;
+            agentState.diffFingerprint = null;
             agentState.diffFor = agent.id;
             agentState.diffError = error instanceof Error ? error.message : String(error);
         }
     } finally {
-        agentState.diffLoading = false;
-        renderSidePanel();
-        renderDiff();
+        // Only the newest load says when loading is over.
+        if (request === diffRequest) {
+            agentState.diffLoading = false;
+            renderSidePanel();
+            renderDiff();
+        }
     }
 }
 
@@ -2224,18 +2266,41 @@ function autosize(textarea: HTMLTextAreaElement | null): void {
     textarea.style.overflowY = textarea.scrollHeight > 240 ? 'auto' : 'hidden';
 }
 
+/** For each agent whose conversation is loading, what each load has heard reported since it began. */
+const reportedWhileLoading = new Map<string, Set<Agents.ReportedEntry[]>>();
+
+/** An agent's conversation, with the entries that came while it loaded put in their places. */
+async function loadTranscript(id: string): Promise<Entry[]> {
+    const reported: Agents.ReportedEntry[] = [];
+    const loads = reportedWhileLoading.get(id) ?? new Set();
+    loads.add(reported);
+    reportedWhileLoading.set(id, loads);
+    try {
+        return Agents.replayEntries(await call<Entry[]>('agent_transcript', { id }), reported);
+    } finally {
+        loads.delete(reported);
+        if (!loads.size) reportedWhileLoading.delete(id);
+    }
+}
+
 async function selectAgent(id: string | null | undefined): Promise<void> {
     if (!id) return;
     setView('agents');
+    const switching = agentState.selectedAgentId !== id;
     agentState.selectedAgentId = id;
     agentState.view = 'chat';
+    if (agentState.commentDraft?.agentId !== id) agentState.commentDraft = null;
     if (agentState.diffFor !== id) {
         agentState.diff = null;
+        agentState.diffFingerprint = null;
         agentState.diffFor = null;
         agentState.diffError = null;
     }
     renderTaskList();
-    agentState.transcripts[id] = await call<Entry[]>('agent_transcript', { id });
+    // Show the task at once, with what is known of its conversation, so nothing typed or sent
+    // while it loads goes to the task shown before.
+    if (switching) renderAgentMain();
+    agentState.transcripts[id] = await loadTranscript(id);
     noteActivity(id, null);
     if (agentState.selectedAgentId !== id) return;
     renderAgentMain();
@@ -2369,12 +2434,19 @@ async function removeProject(id: string | undefined): Promise<void> {
     renderAgentsAll();
 }
 
-async function startAgent(projectId: string | undefined, prompt: string): Promise<void> {
-    if (!prompt.trim()) return;
+/** Runs an action unless the same one, such as `send:` and an agent's id, is still under way, as when Enter is pressed twice. */
+const once = Agents.oneAtATime();
+
+function startAgent(projectId: string | undefined, prompt: string): Promise<void> {
+    if (!prompt.trim()) return Promise.resolve();
     if (!projectId) {
         toast('Choose a project below the box first, or No project to just ask.', 'error');
-        return;
+        return Promise.resolve();
     }
+    return once(`start:${projectId}`, () => createAgent(projectId, prompt));
+}
+
+async function createAgent(projectId: string, prompt: string): Promise<void> {
     const images = uploads(`new:${projectId}`);
     const choice = agentState.modelChoice ? Settings.parseChoice(agentState.modelChoice) : null;
     const effort = agentState.effortChoice;
@@ -2406,18 +2478,38 @@ async function startAgent(projectId: string | undefined, prompt: string): Promis
     await selectAgent(created.id);
 }
 
-async function sendToAgent(text: string): Promise<void> {
+function sendToAgent(text: string): Promise<void> {
     const agent = selectedAgent();
-    const images = uploads(agent?.id);
-    if (!agent || (!text.trim() && !images.length)) return;
+    if (!agent) return Promise.resolve();
+    return once(`send:${agent.id}`, () => sendMessage(agent, text));
+}
+
+/** Send what was typed and attached; if it can't go, put it back in the composer. */
+async function sendMessage(agent: AgentView, text: string): Promise<void> {
+    // Taken now: images attached while this one is on its way go with the next message.
+    const attached = agentState.attachments[agent.id] ?? [];
+    const images = uploads(agent.id);
+    if (!text.trim() && !images.length) return;
     agentState.drafts[agent.id] = '';
+    agentState.attachments[agent.id] = [];
+    showComposer(agent.id);
+    try {
+        await call('send_to_agent', { id: agent.id, text, images });
+    } catch {
+        agentState.drafts[agent.id] = Agents.restoredDraft(text, agentState.drafts[agent.id] ?? '');
+        agentState.attachments[agent.id] = [...attached, ...(agentState.attachments[agent.id] ?? [])];
+        showComposer(agent.id);
+    }
+}
+
+/** Show agent `id`'s draft and attached images in the composer, if it's the one open. */
+function showComposer(id: string): void {
+    if (selectedAgent()?.id !== id) return;
     const input = $<HTMLTextAreaElement>('#agent-input');
     if (input) {
-        input.value = '';
+        input.value = agentState.drafts[id] ?? '';
         autosize(input);
     }
-    await call('send_to_agent', { id: agent.id, text, images });
-    agentState.attachments[agent.id] = [];
     const form = $('#agent-composer');
     if (form) refreshAttachments(form);
 }
@@ -2472,10 +2564,23 @@ function readImage(file: File): Promise<Upload> {
     });
 }
 
+/** Let go of an agent's conversation and its pictures, once it's archived or gone. */
+function forgetConversation(id: string): void {
+    for (const path of Agents.imagePaths(agentState.transcripts[id] ?? [])) delete agentState.imageUrls[path];
+    delete agentState.transcripts[id];
+}
+
 /** Fill in the conversation's images, which Vixen keeps as files. */
 function loadImages(root: ParentNode): void {
+    // The pictures are put in here rather than in the conversation's HTML, which is built again
+    // on every entry and would otherwise carry each picture's whole data each time.
     root.querySelectorAll<HTMLImageElement>('img[data-attachment]:not([src])').forEach((image) => {
         const path = image.dataset.attachment ?? '';
+        const loaded = agentState.imageUrls[path];
+        if (loaded) {
+            image.src = loaded;
+            return;
+        }
         call<string>('attachment_data', { path })
             .then((url) => {
                 agentState.imageUrls[path] = url;
@@ -2494,8 +2599,48 @@ function writeCommitMessage(agent: AgentView, wholeBranch: boolean): Promise<str
     return call<string>('write_commit_message', { id: agent.id, wholeBranch }).catch(() => '');
 }
 
+/**
+ * One of the selected task's actions that finish its work: committing, pushing, merging, opening a
+ * pull request or archiving. Only one runs at a time, and the menus offer none while it does.
+ */
+function finishing<A extends unknown[]>(action: (...args: A) => Promise<void>): (...args: A) => Promise<void> {
+    return async (...args) => {
+        const id = selectedAgent()?.id;
+        if (!id) return;
+        let ran = false;
+        await once(finishKey(id), async () => {
+            ran = true;
+            try {
+                await action(...args);
+            } finally {
+                finishingLabels.delete(id);
+            }
+        });
+        // Once it's over, the menus and the Commit row offer finishing again.
+        if (ran && selectedAgent()?.id === id) renderSidePanel();
+    };
+}
+
+/** What each task's finishing action says it's doing while it runs, so the Commit row keeps saying so when the panel is drawn again. */
+const finishingLabels = new Map<string, string>();
+
+/** What a task's finishing action runs under, in `once`. */
+function finishKey(id: string): string {
+    return `finish:${id}`;
+}
+
+/** Whether a task can be committed, merged and the like now: it's between turns and isn't finishing already. */
+function canFinishNow(agent: AgentView): boolean {
+    return Agents.canFinish(agent) && !once.has(finishKey(agent.id));
+}
+
+const commitAgent = finishing(commitAgentNow);
+const mergeAgent = finishing(mergeAgentNow);
+const openPullRequest = finishing(openPullRequestNow);
+const archiveAgent = finishing(archiveAgentNow);
+
 /** Commit the agent's work on its branch, and with `push` push the branch, with a message written from the changes. */
-async function commitAgent(push: boolean): Promise<void> {
+async function commitAgentNow(push: boolean): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     showRowBusy('finish', push ? 'Pushing…' : 'Committing…');
@@ -2507,11 +2652,15 @@ async function commitAgent(push: boolean): Promise<void> {
     }
 }
 
-async function mergeAgent(): Promise<void> {
+async function mergeAgentNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const wording = Agents.mergeWording(agent, agentState.agents);
     if (!wording) return;
+    // What the user reviewed: the files the diff shows, or else those there as they click. Taken
+    // now, so changes made while the dialog is open aren't merged.
+    const shown = agentState.diffFor === agent.id ? agentState.diffFingerprint : null;
+    const reviewed = shown || (await call<AgentDiff>('agent_diff', { id: agent.id })).fingerprint;
     const written = writeCommitMessage(agent, false);
     const result = await showDialog({
         title: wording.title,
@@ -2528,7 +2677,7 @@ async function mergeAgent(): Promise<void> {
     showRowBusy('finish', 'Merging…');
     try {
         const message = result.value?.trim() || (await written);
-        toast(await call<string>('merge_agent', { id: agent.id, message }));
+        toast(await call<string>('merge_agent', { id: agent.id, message, reviewed }));
     } catch {
         renderSidePanel();
     }
@@ -2545,13 +2694,16 @@ function addDiffComment(agent: AgentView): void {
 }
 
 /** Send the comments on the diff as one follow-up, and go back to the conversation. */
-async function sendDiffComments(agent: AgentView): Promise<void> {
-    const comments = agentState.diffComments[agent.id] ?? [];
-    if (!comments.length) return;
-    await call('send_to_agent', { id: agent.id, text: Agents.commentsMessage(comments) });
-    agentState.diffComments[agent.id] = [];
-    agentState.view = 'chat';
-    renderAgentMain();
+function sendDiffComments(agent: AgentView): Promise<void> {
+    return once(`comments:${agent.id}`, async () => {
+        const comments = agentState.diffComments[agent.id] ?? [];
+        if (!comments.length) return;
+        await call('send_to_agent', { id: agent.id, text: Agents.commentsMessage(comments) });
+        // Only the ones sent: a comment added meanwhile waits for the next Send.
+        agentState.diffComments[agent.id] = (agentState.diffComments[agent.id] ?? []).filter((comment) => !comments.includes(comment));
+        agentState.view = 'chat';
+        renderAgentMain();
+    });
 }
 
 /** Open the new-task composer with an agent's task, to change and start again. */
@@ -2631,7 +2783,7 @@ async function restoreFiles(agent: AgentView, entry: number): Promise<void> {
     toast('Files restored.');
 }
 
-async function openPullRequest(): Promise<void> {
+async function openPullRequestNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const pushing = !!agent.pull_request;
@@ -2719,7 +2871,7 @@ async function whileRemoving(ids: string[], remove: () => Promise<void>): Promis
     }
 }
 
-async function archiveAgent(): Promise<void> {
+async function archiveAgentNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent) return;
     const result = await showDialog({
@@ -2815,6 +2967,7 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'refresh-diff':
             agentState.diff = null;
+            agentState.diffFingerprint = null;
             agentState.diffError = null;
             renderDiff();
             void loadDiff();
@@ -3056,16 +3209,21 @@ function bindAgentEvents(): void {
             editor?.focus();
             return;
         }
+        const answer = (requestId: string, send: () => Promise<unknown>) => answerOnce(`${agent?.id}:${requestId}`, send);
         if (target.dataset.planApprove && agent) {
-            approvePlan(agent, target.dataset.planApprove).catch(() => {});
+            const requestId = target.dataset.planApprove;
+            void answer(requestId, () => approvePlan(agent, requestId));
             return;
         }
         if (target.dataset.planRevise && agent) {
-            revisePlan(agent, target.dataset.planRevise).catch(() => {});
+            const requestId = target.dataset.planRevise;
+            void answer(requestId, () => revisePlan(agent, requestId));
             return;
         }
         if (target.dataset.permission && agent) {
-            void call('answer_permission', { id: agent.id, requestId: target.dataset.permission, allow: target.dataset.allow === 'true' });
+            const requestId = target.dataset.permission;
+            const allow = target.dataset.allow === 'true';
+            void answer(requestId, () => call('answer_permission', { id: agent.id, requestId, allow }));
         }
         if (target.dataset.agentView && target.dataset.agentView !== agentState.view) {
             agentState.view = target.dataset.agentView === 'changes' ? 'changes' : 'chat';
@@ -3137,7 +3295,8 @@ function bindAgentEvents(): void {
         if (target.dataset.planFeedback !== undefined && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
             event.preventDefault();
             const agent = selectedAgent();
-            if (agent) revisePlan(agent, target.dataset.planFeedback).catch(() => {});
+            const requestId = target.dataset.planFeedback;
+            if (agent) void answerOnce(`${agent.id}:${requestId}`, () => revisePlan(agent, requestId));
             return;
         }
         if (target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
@@ -3346,6 +3505,7 @@ async function listenToAgents(): Promise<void> {
     });
 
     await listen<AgentEntry>('agent-entry', ({ payload }) => {
+        for (const reported of reportedWhileLoading.get(payload.agent_id) ?? []) reported.push({ index: payload.index, entry: payload.entry });
         const entries = agentState.transcripts[payload.agent_id];
         if (!entries) {
             // The task list still says what an agent whose conversation isn't loaded is doing.
@@ -3371,7 +3531,17 @@ async function listenToAgents(): Promise<void> {
         agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
         // Workers and reviewers come back with their lead, so only the lead is listed.
         if (!payload.parent_id) agentState.archived = Agents.upsertById(agentState.archived, payload);
-        if (agentState.selectedAgentId === payload.id) renderAgentMain();
+        // Opening it from the archive loads it again.
+        if (agentState.selectedAgentId !== payload.id) forgetConversation(payload.id);
+        // A worker or reviewer isn't listed in the archive: the pane goes back to a new task, and
+        // it isn't picked again by itself once its lead is restored.
+        const shown = agentState.selectedAgentId === payload.id;
+        if (shown && payload.parent_id) {
+            agentState.selectedAgentId = null;
+            agentState.newTaskProjectId = payload.project_id;
+            forgetConversation(payload.id);
+        }
+        if (shown) renderAgentMain();
         renderTaskList();
     });
 
@@ -3379,7 +3549,7 @@ async function listenToAgents(): Promise<void> {
         const removed = agentState.agents.find((agent) => agent.id === payload.id) ?? agentState.archived.find((task) => task.id === payload.id);
         agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
         agentState.archived = Archive.without(agentState.archived, payload.id);
-        delete agentState.transcripts[payload.id];
+        forgetConversation(payload.id);
         if (agentState.selectedAgentId === payload.id) {
             agentState.selectedAgentId = null;
             agentState.newTaskProjectId = removed?.project_id ?? agentState.newTaskProjectId;
@@ -3427,7 +3597,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
     const agent = agentState.agents.find((candidate) => candidate.id === card.dataset.agent);
     if (!agent) return [];
     const busy = agent.status === 'working' || agent.status === 'needs_you';
-    const finish = Agents.canFinish(agent);
+    const finish = canFinishNow(agent);
     const scratch = Agents.isScratch(projectOf(agent));
     return [
         { label: 'Open', hidden: agent.id === agentState.selectedAgentId, run: () => selectAgent(agent.id) },
@@ -3464,7 +3634,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
             run: () => withAgent(agent.id, openPullRequest),
         },
         ContextMenu.SEPARATOR,
-        { label: 'Archive…', hidden: !!agent.parent_id, run: () => withAgent(agent.id, archiveAgent) },
+        { label: 'Archive…', hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: () => withAgent(agent.id, archiveAgent) },
         { label: 'Discard…', danger: true, run: () => withAgent(agent.id, discardAgent) },
     ];
 });

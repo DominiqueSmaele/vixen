@@ -27,11 +27,29 @@ import { sizeText } from './database-logic.ts';
 import type { KindInfo } from './settings-logic.ts';
 import { openSetup } from './setup.ts';
 import { showShortcuts } from './shortcuts.ts';
-import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, listen, relativeTime, renderSmtp, setView, showDialog, stackEnvHtml, state, toast } from './app.ts';
+import {
+    $,
+    call,
+    choiceMenuHtml,
+    closest,
+    need,
+    copyText,
+    escapeHtml,
+    invoke,
+    listen,
+    redrawKeepingTyped,
+    relativeTime,
+    renderSmtp,
+    setView,
+    showDialog,
+    stackEnvHtml,
+    state,
+    toast,
+} from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
 import { checkResult } from './updates-logic.ts';
-import { restartToUpdate, updateState } from './updates.ts';
+import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
 import { webhooksSectionHtml } from './webhooks.ts';
 
 type SettingsState = {
@@ -199,7 +217,7 @@ function sectionHtml(title: string, rows: string, id = '', intro = ''): string {
 
 // ---- Sections ---------------------------------------------------------------------
 
-/** The running version, with Check Now, or Restart to Update once a newer one has downloaded. */
+/** The running version, with Check Now, the download of a newer one, or Restart to Update once it has downloaded. */
 function versionRowHtml(view: SettingsView): string {
     const label = `Vixen ${escapeHtml(view.version)}`;
     const status = updateState.status;
@@ -210,6 +228,9 @@ function versionRowHtml(view: SettingsView): string {
             `Vixen ${escapeHtml(status.ready.version)} is ready.`,
             `<button class="button button-primary" type="button" data-settings-restart ${updateState.restarting ? 'disabled' : ''}>Restart to Update</button>`,
         );
+    }
+    if (status?.downloading) {
+        return rowHtml(label, `Downloading Vixen ${escapeHtml(status.downloading)}…`, '<button class="button" type="button" disabled>Downloading…</button>');
     }
     const { checking, result } = settingsState.updateCheck;
     return rowHtml(
@@ -637,9 +658,14 @@ async function saveRelay(form: HTMLFormElement): Promise<void> {
         return input instanceof HTMLInputElement ? input.value.trim() : '';
     };
     const view = loaded();
+    const port = Settings.parseRelayPort(field('port'), field('security'));
+    if (port === null) {
+        toast('Use a port between 1 and 65535, or leave it empty for the usual one.', 'error');
+        return;
+    }
     const relay = {
         host: field('host'),
-        port: Number(field('port')) || 0,
+        port,
         security: field('security'),
         username: field('username'),
         from: field('from'),
@@ -1064,7 +1090,7 @@ function renderSettings() {
 /** The SMTP status changed: refresh only the mail section, so nothing else loses focus. */
 function renderSettingsMail() {
     const section = $('#settings-mail');
-    if (section) section.outerHTML = mailSectionHtml();
+    if (section) redrawKeepingTyped(section, mailSectionHtml());
 }
 
 /** Open Settings on one section, from another view. */
@@ -1127,9 +1153,10 @@ async function setOpenAtLogin(enabled: boolean): Promise<void> {
 }
 
 function saveInstructionsSoon(text: string): void {
+    // Kept at once, so a setting changed meanwhile draws and saves them as typed.
+    loaded().preferences = Settings.withPreference(loaded().preferences, 'instructions', text);
     clearTimeout(settingsState.instructionsTimer);
     settingsState.instructionsTimer = window.setTimeout(async () => {
-        loaded().preferences = Settings.withPreference(loaded().preferences, 'instructions', text);
         await call('save_preferences', { preferences: loaded().preferences }).catch(() => {});
         const hint = $('#instructions-saved');
         if (hint) {
@@ -1142,7 +1169,7 @@ function saveInstructionsSoon(text: string): void {
 async function applySmtpPort(): Promise<void> {
     const port = Settings.parsePort($<HTMLInputElement>('#smtp-port')?.value);
     if (port == null) {
-        toast('Use a port between 1024 and 65535', 'error');
+        toast(Settings.PORT_PROBLEM, 'error');
         return;
     }
     const status = await call<MailServerStatus>('set_smtp_port', { port });
@@ -1200,8 +1227,12 @@ function changeProvider(id: string, change: Partial<Provider>, redraw: 'all' | '
             announceProviders();
             if (defaultChanged) toast('Your default model is no longer available, so agents use Claude Code’s own sign-in again.', 'error');
         } catch {
-            settingsState.view = await invoke<SettingsView>('get_settings');
-            renderSettings();
+            // Show what was saved instead. If that can't be read either, the screen keeps the change.
+            const saved = await invoke<SettingsView>('get_settings').catch(() => null);
+            if (saved) {
+                settingsState.view = saved;
+                renderSettings();
+            }
         }
     });
 }
@@ -1541,7 +1572,10 @@ async function checkForUpdates(): Promise<void> {
     settingsState.updateCheck = { checking: true, result: '' };
     renderSettings();
     try {
-        settingsState.updateCheck = { checking: false, result: checkResult(await call<string | null>('check_for_updates')) };
+        const found = await call<string | null>('check_for_updates');
+        // The download it started: shown at once rather than when its event arrives.
+        if (found) await refreshUpdateStatus().catch(() => {});
+        settingsState.updateCheck = { checking: false, result: checkResult(found) };
     } catch {
         settingsState.updateCheck = { checking: false, result: '' };
     }
