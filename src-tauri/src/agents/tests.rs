@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 mod cli_agents;
+mod races;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
 /// such as the engine's pause before it asks again, and a busy machine runs them slower.
@@ -184,6 +185,8 @@ struct RecordingHost {
     smtp: std::sync::OnceLock<u16>,
     /// The webhook address agents get; None while the tunnel is off.
     webhook: Mutex<Option<String>>,
+    /// How long making a database takes, as on a busy server.
+    create_delay: Mutex<Duration>,
 }
 
 impl Host for RecordingHost {
@@ -203,7 +206,11 @@ impl Host for RecordingHost {
     }
     fn create_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<(), String>> {
         self.databases.lock().unwrap().push(format!("create {}", database.name));
-        Box::pin(async { Ok(()) })
+        let delay = *self.create_delay.lock().unwrap();
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        })
     }
     fn drop_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<(), String>> {
         self.databases.lock().unwrap().push(format!("drop {}", database.name));
@@ -2286,6 +2293,8 @@ async fn merging_when_ready_takes_one_step_at_a_time_so_it_starts_one_reviewer()
     fixture.manager.update(&id, |saved| saved.agent.merge_when_ready = auto_merge::MergeWhenReady { on: true, review: true, ..Default::default() }).unwrap();
 
     tokio::join!(fixture.manager.advance(&id), fixture.manager.advance(&id));
+    // A step started in the background may still be under way, holding the turn these two skipped.
+    fixture.wait_until(|| !fixture.manager.advancing.lock().unwrap().contains(&id)).await;
     let reviewers = fixture.manager.children(&id).into_iter().filter(|child| child.role == Role::Reviewer).count();
     assert_eq!(reviewers, 1);
 }
@@ -2353,7 +2362,8 @@ async fn a_task_that_merges_when_ready_is_merged_once_its_check_passes() {
     fixture.manager.send(&id, "please-write").unwrap();
     fixture.wait_until(|| fixture.manager.agent(&id).is_err()).await;
     assert_eq!(std::fs::read_to_string(fixture.test.repo.join("made.txt")).unwrap(), "made\n", "merged into main");
-    assert!(fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body.starts_with("Merged on its own.")));
+    // The user hears of it a moment after the task is gone.
+    fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body.starts_with("Merged on its own."))).await;
 }
 
 #[tokio::test]
@@ -2693,6 +2703,8 @@ async fn a_task_squashed_when_merged_on_its_own_has_its_commits_taken_off_the_ta
     fixture.manager.check_pull_requests().await;
     assert!(std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge https://github.com/acme/app/pull/7 --squash"), "squashed, as the repository only allows");
     fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty() && agent.base_branch == "main")).await;
+    // The task says so once its branch is saved as changed.
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("Took the commits of")).await;
     let said = entry_texts(&fixture.manager.transcript(&above).unwrap());
     assert!(said.contains("was squashed into main on GitHub") && said.contains("Took the commits of"), "{said}");
     // On top of origin's main, which the pretend GitHub left as it was: its original commits are gone.
