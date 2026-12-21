@@ -38,8 +38,11 @@ const HOME_CACHES: &[&str] = &[
     ".bundle/cache",
 ];
 
-/// Folders under the home folder with keys and credentials, which commands may not even read.
-const HOME_SECRETS: &[&str] = &[".ssh", ".gnupg", ".aws", "Library/Keychains"];
+/// Folders under the home folder with keys and credentials, which commands may not even read:
+/// the user's, and those Claude Code agents reach Vixen's tools with (see `agents::mcp_file`),
+/// in the installed Vixen's data folder and a debug build's.
+const HOME_SECRETS: &[&str] =
+    &[".ssh", ".gnupg", ".aws", "Library/Keychains", "Library/Application Support/be.vulpo.vixen/mcp", "Library/Application Support/be.vulpo.vixen.dev/mcp"];
 
 /// Told to the agent when its command trips over the sandbox.
 pub const BLOCKED_HINT: &str = "[Vixen] The sandbox stopped this: commands can only write inside the worktree, its git data (not git's settings or hooks), temporary folders and package caches, and can't read SSH, GPG or cloud keys or the Keychain. Do the work inside the worktree if you can. If it must run as it is (git push or gh, which sign in through the Keychain, or files outside the worktree), run it again with outside_sandbox: true and say why; the user is asked first. ps doesn't work in the sandbox: use pgrep.";
@@ -285,6 +288,8 @@ mod tests {
         for folder in [".cargo", ".rustup", ".bun", ".deno", ".composer", ".config/composer", ".gem", ".gradle", ".m2", ".bundle", ".yarn", "Library/pnpm"] {
             assert!(!profile.contains(&format!("(subpath \"/Users/ann/{folder}\")")), "{folder} holds programs or settings: {profile}");
         }
+        let (_, unreadable) = profile.split_once("(deny file-read*").unwrap();
+        assert!(unreadable.contains("(subpath \"/Users/ann/Library/Application Support/be.vulpo.vixen/mcp\")"), "agents' tokens for Vixen's tools: {unreadable}");
     }
 
     async fn run(sandbox: &Sandbox, command: &str, cwd: &Path) -> std::process::Output {
