@@ -581,10 +581,7 @@ impl agents::Host for TauriHost {
     fn drop_database(&self, database: &agents::environment::Database) -> engine::tools::BoxFuture<'static, Result<(), String>> {
         let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
         let database = database.clone();
-        Box::pin(async move {
-            let id = manager.id_on_port(database.port).ok_or("No Vixen service listens on that port.")?;
-            manager.drop_database(&id, &database.name).await
-        })
+        Box::pin(async move { manager.drop_agent_database(database.port, &database.name).await })
     }
 
     fn webhook_url(&self, agent_id: &str) -> Option<String> {

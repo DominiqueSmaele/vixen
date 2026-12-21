@@ -692,6 +692,14 @@ impl ServiceManager {
         self.run_logged(&instance, &mut command).await
     }
 
+    /// Drop an agent's database on the service at `port`, starting it first if it's stopped, so
+    /// the database doesn't stay behind after the agent is gone.
+    pub async fn drop_agent_database(self: &Arc<Self>, port: u16, name: &str) -> Result<(), String> {
+        let id = self.id_on_port(port).ok_or("No Vixen service listens on that port.")?;
+        self.ensure_running(&id).await?;
+        self.drop_database(&id, name).await
+    }
+
     /// The service listening on `port`, if Vixen runs one there.
     pub fn id_on_port(&self, port: u16) -> Option<String> {
         self.instances().into_iter().find(|instance| self.service_config(instance).port == port).map(|instance| instance.id)
@@ -1155,6 +1163,20 @@ mod tests {
             self.free_port("postgres");
         }
 
+        /// A PostgreSQL that starts at once and listens on its port, with a `dropdb` that notes what it drops.
+        pub fn listening_postgres(&self) -> u16 {
+            let calls = self.calls_file();
+            self.program("postgresql@18", "initdb", "mkdir -p \"$2\" && touch \"$2/PG_VERSION\"");
+            // Started as `postgres -D <folder> -p <port> …`.
+            self.program(
+                "postgresql@18",
+                "postgres",
+                r#"exec perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $ARGV[0], Listen => 5, ReuseAddr => 1) or die; while ($c = $s->accept) { close $c }' "$4""#,
+            );
+            self.program("postgresql@18", "dropdb", &format!("echo \"dropdb $*\" >> {calls}"));
+            self.free_port("postgres")
+        }
+
         pub fn status(&self, id: &str) -> Status {
             self.manager.status(&self.manager.instance(id).unwrap())
         }
@@ -1349,6 +1371,18 @@ esac"#
         }
         assert!(made.elapsed() >= Duration::from_millis(900), "it was forced once the patience ran out: {:?}", made.elapsed());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agents_database_is_dropped_even_when_its_service_was_stopped() {
+        let brew = FakeHomebrew::new("release");
+        let port = brew.listening_postgres();
+        assert_eq!(brew.status("postgres"), Status::Stopped);
+
+        brew.manager.drop_agent_database(port, "shop_fix_login").await.unwrap();
+
+        assert_eq!(brew.status("postgres"), Status::Running);
+        assert_eq!(brew.calls(), [format!("dropdb -h 127.0.0.1 -p {port} -U root --if-exists --force -- shop_fix_login")]);
     }
 
     #[tokio::test]
