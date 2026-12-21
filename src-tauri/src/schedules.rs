@@ -45,6 +45,9 @@ pub struct Schedule {
     pub weekday: u8,
     /// Switched on; one that's off waits until it's switched on again.
     pub on: bool,
+    /// Starts a run even while the task its last run started isn't done.
+    #[serde(default)]
+    pub overlap: bool,
     pub created_at: Stamp,
     #[serde(default)]
     pub last_run: Option<Stamp>,
@@ -86,6 +89,9 @@ pub struct ScheduleInput {
     pub time: String,
     pub weekday: u8,
     pub on: bool,
+    /// Older screens leave it out: runs then don't overlap.
+    #[serde(default)]
+    pub overlap: bool,
 }
 
 /// The schedules that read back, leaving out any that don't, such as one a newer Vixen saved.
@@ -230,6 +236,7 @@ pub fn save(schedules: &mut Vec<Schedule>, input: ScheduleInput) -> Result<Strin
         time: format!("{hour:02}:{minute:02}"),
         weekday: input.weekday,
         on: input.on,
+        overlap: input.overlap,
         created_at,
         last_run: kept.as_ref().and_then(|old| old.last_run),
         last_error,
@@ -356,6 +363,7 @@ mod tests {
             time: time.into(),
             weekday: 1,
             on: true,
+            overlap: false,
             created_at: Stamp::from_millis(at("2026-12-01T00:00").timestamp().as_millisecond()).unwrap(),
             last_run: None,
             last_error: None,
@@ -458,6 +466,7 @@ mod tests {
             time: "09:00".into(),
             weekday: 1,
             on,
+            overlap: false,
         };
         save(&mut schedules, input(false)).unwrap();
         assert!(!schedules[0].is_due(&at("2026-12-18T12:00")));
@@ -483,6 +492,7 @@ mod tests {
             time: time.into(),
             weekday: 1,
             on: true,
+            overlap: false,
         };
         save(&mut schedules, moved(Repeat::Daily, &earlier)).unwrap();
         assert!(!schedules[0].is_due(&now), "its new time passed before it was picked");
@@ -506,6 +516,7 @@ mod tests {
             time: "25:00".into(),
             weekday: 1,
             on: true,
+            overlap: false,
         };
         assert!(save(&mut schedules, input.clone()).unwrap_err().contains("09:00"));
         input.time = "7:05".into();
@@ -608,6 +619,7 @@ mod tests {
             time: "09:00".into(),
             weekday: 1,
             on: true,
+            overlap: false,
         };
         assert!(input.check_project(false).is_err(), "it can't be switched on");
         input.on = false;
@@ -626,6 +638,7 @@ mod tests {
             time: "09:00".into(),
             weekday: 1,
             on: true,
+            overlap: false,
         };
         assert_eq!(input.validate(), Ok(()));
         input.prompt = "x".repeat(20_001);
@@ -645,6 +658,7 @@ mod tests {
             time: time.into(),
             weekday: 1,
             on: true,
+            overlap: false,
         };
         let mut schedules = vec![failed.clone()];
         save(&mut schedules, input("Renamed", "shop", "9:00")).unwrap();
@@ -683,6 +697,22 @@ mod tests {
         let old: Schedule = serde_json::from_value(json).unwrap();
         assert_eq!(old.last_slot, None);
         assert!(!old.is_due(&at("2026-12-18T10:00")) && old.is_due(&at("2026-12-19T09:01")));
+    }
+
+    #[test]
+    fn schedules_saved_before_overlapping_runs_load_without_them_and_saving_keeps_the_choice() {
+        let mut json = serde_json::to_value(schedule(Repeat::Daily, "09:00")).unwrap();
+        json.as_object_mut().unwrap().remove("overlap");
+        let old: Schedule = serde_json::from_value(json).unwrap();
+        assert!(!old.overlap);
+        let input: ScheduleInput = serde_json::from_value(serde_json::json!({
+            "id": "", "name": "Lint", "project_id": "shop", "prompt": "Run the linter", "repeat": "hourly", "time": "09:00", "weekday": 1, "on": true
+        }))
+        .unwrap();
+        assert!(!input.overlap, "an older screen's input leaves it off");
+        let mut schedules = Vec::new();
+        let id = save(&mut schedules, ScheduleInput { overlap: true, ..input }).unwrap();
+        assert!(schedules.iter().find(|saved| saved.id == id).unwrap().overlap);
     }
 
     #[test]

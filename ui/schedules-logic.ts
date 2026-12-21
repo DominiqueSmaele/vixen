@@ -62,7 +62,7 @@ export function draftSchedule(projectId: string, prompt: string): ScheduleInput 
         .slice(0, 60)
         .join('')
         .trim();
-    return { id: '', name, project_id: projectId, prompt: prompt.trim(), repeat: 'daily', time: '09:00', weekday: 1, on: true };
+    return { id: '', name, project_id: projectId, prompt: prompt.trim(), repeat: 'daily', time: '09:00', weekday: 1, on: true, overlap: false };
 }
 
 /** The dialog's project choices. A project that was removed shows as such, keeping its id: a schedule that's off can still be saved with it. */

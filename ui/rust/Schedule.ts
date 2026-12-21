@@ -17,7 +17,11 @@ weekday: number,
 /**
  * Switched on; one that's off waits until it's switched on again.
  */
-on: boolean, created_at: Stamp, last_run: Stamp | null, 
+on: boolean, 
+/**
+ * Starts a run even while the task its last run started isn't done.
+ */
+overlap: boolean, created_at: Stamp, last_run: Stamp | null, 
 /**
  * Why its last run didn't start, such as a project that's gone.
  */

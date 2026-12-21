@@ -882,10 +882,12 @@ test('a schedule is made in Settings, switched off, run at once and removed', as
     expect(await page.eval<boolean>(`document.querySelector('#dialog').hidden`), 'Escape closes only the menu').toBe(false);
     expect(await page.eval<string>(`document.activeElement?.closest('.select-menu')?.querySelector('input')?.id ?? ''`), 'the focus goes back to its button').toBe('sch-weekday');
     expect(await page.clipped('#dialog')).toEqual([]);
+    expect(await page.eval<boolean>(`document.querySelector('#sch-overlap').checked`), 'runs don’t overlap unless asked').toBe(false);
+    await page.click('#sch-overlap');
     await page.clickText('#dialog button', 'Add Schedule');
     await page.waitFor(`document.querySelector('#settings-schedules')?.innerText.includes('Weekly tidy')`, 'the schedule to show');
     const [saved] = await page.calls('save_schedule');
-    expect(saved.schedule).toMatchObject({ id: '', name: 'Weekly tidy', project_id: 'shop', repeat: 'weekly', weekday: 5, time: '17:30', on: true });
+    expect(saved.schedule).toMatchObject({ id: '', name: 'Weekly tidy', project_id: 'shop', repeat: 'weekly', weekday: 5, time: '17:30', on: true, overlap: true });
     expect(await page.text('#settings-schedules')).toContain('Every Friday at 17:30 · shop · next');
 
     await page.click('[data-schedule-toggle="schedule-1"]');
@@ -916,6 +918,7 @@ test('a schedule whose project was removed is only saved once another project is
         time: '09:00',
         weekday: 1,
         on: true,
+        overlap: false,
         created_at: '2026-12-18T10:00:00+01:00',
         next_run: '2026-12-19T09:00:00+01:00',
         last_run: null,
@@ -958,6 +961,7 @@ test('a schedule that is off keeps its removed project when it is changed and sa
         time: '09:00',
         weekday: 1,
         on: false,
+        overlap: false,
         created_at: '2026-12-18T10:00:00+01:00',
         next_run: null,
         last_run: null,

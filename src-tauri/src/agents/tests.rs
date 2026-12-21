@@ -6431,6 +6431,7 @@ async fn a_scheduled_run_is_skipped_while_the_task_its_last_run_started_isnt_don
         time: "09:00".into(),
         weekday: 1,
         on: true,
+        overlap: false,
         created_at: Stamp::now(),
         last_run: None,
         last_error: None,
@@ -6453,6 +6454,14 @@ async fn a_scheduled_run_is_skipped_while_the_task_its_last_run_started_isnt_don
     let second = fixture.manager.start_scheduled(&schedule).unwrap();
     assert_ne!(second, first, "once it's done, the next run starts");
     fixture.wait_for(&second, AgentStatus::Idle).await;
+
+    // A schedule that lets runs overlap starts one all the same.
+    schedule.last_agent = Some(second.clone());
+    schedule.overlap = true;
+    fixture.manager.update(&second, |saved| saved.agent.status = AgentStatus::Working).unwrap();
+    let third = fixture.manager.start_scheduled(&schedule).unwrap();
+    assert!(third != first && third != second);
+    fixture.wait_for(&third, AgentStatus::Idle).await;
 }
 
 #[tokio::test]

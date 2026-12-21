@@ -12,6 +12,7 @@ function schedule(fields: Partial<ScheduleView> = {}): ScheduleView {
         time: '09:00',
         weekday: 1,
         on: true,
+        overlap: false,
         created_at: '2026-12-01T10:00:00+01:00',
         last_run: null,
         last_error: null,
@@ -58,6 +59,7 @@ test('a schedule made from the composer takes its first line as the name', () =>
         time: '09:00',
         weekday: 1,
         on: true,
+        overlap: false,
     });
 });
 

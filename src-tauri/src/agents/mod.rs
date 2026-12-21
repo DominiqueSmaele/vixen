@@ -1211,12 +1211,14 @@ impl AgentManager {
         self.create_picked(project_id, prompt, Picks { choice, effort, ..Picks::default() })
     }
 
-    /// Start a schedule's task when it's due, and give its id. Skipped while the task its last
-    /// run started still works, waits for the user or waits to start, so runs don't pile up.
+    /// Start a schedule's task when it's due, and give its id. Unless the schedule lets runs
+    /// overlap, skipped while the task its last run started still works, waits for the user or
+    /// waits to start, so runs don't pile up.
     pub fn start_scheduled(self: &Arc<Self>, schedule: &crate::schedules::Schedule) -> Result<String, String> {
         let still = schedule
             .last_agent
             .as_deref()
+            .filter(|_| !schedule.overlap)
             .and_then(|last| self.agent(last).ok())
             .filter(|last| last.archived.is_none() && matches!(last.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Queued));
         if let Some(last) = still {

@@ -4,4 +4,8 @@ import type { Repeat } from "./Repeat.ts";
 /**
  * What the user wrote for a new or changed schedule; an empty id makes a new one.
  */
-export type ScheduleInput = { id: string, name: string, project_id: string, prompt: string, repeat: Repeat, time: string, weekday: number, on: boolean, };
+export type ScheduleInput = { id: string, name: string, project_id: string, prompt: string, repeat: Repeat, time: string, weekday: number, on: boolean, 
+/**
+ * Older screens leave it out: runs then don't overlap.
+ */
+overlap: boolean, };

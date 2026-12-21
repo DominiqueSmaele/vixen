@@ -41,8 +41,8 @@ export function schedulesHtml(schedules: ScheduleView[], projects: Project[]): s
 
 /** The fields a schedule is saved with, from a schedule shown on the page. */
 export function inputOf(schedule: ScheduleView): ScheduleInput {
-    const { id, name, project_id, prompt, repeat, time, weekday, on } = schedule;
-    return { id, name, project_id, prompt, repeat, time, weekday, on };
+    const { id, name, project_id, prompt, repeat, time, weekday, on, overlap } = schedule;
+    return { id, name, project_id, prompt, repeat, time, weekday, on, overlap };
 }
 
 /**
@@ -80,6 +80,11 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
                         <input class="input" id="sch-time" type="time" value="${escapeHtml(input.time)}">
                     </label>
                 </div>
+                <label class="field-check">
+                    <input type="checkbox" id="sch-overlap" ${input.overlap ? 'checked' : ''}>
+                    <span><span class="field-label">Allow overlapping runs</span>
+                    <span class="field-help">Start a run even while the last one isn’t done.</span></span>
+                </label>
                 <span class="field-help">Tasks start on their own while Vixen runs; a missed one starts once when it’s back.</span>
             </div>`,
         actions: [
@@ -101,6 +106,7 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
         repeat: value('#sch-repeat') as ScheduleInput['repeat'],
         weekday: Number(value('#sch-weekday') || 1),
         time: value('#sch-time'),
+        overlap: $<HTMLInputElement>('#sch-overlap')?.checked ?? false,
     };
     // Refused: ask again, with what was typed, until it can be saved.
     const problem = scheduleProblem(
