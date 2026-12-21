@@ -1217,6 +1217,48 @@ test('the window runs under the app’s content security policy, and a mail stil
     expect(await page.eval<string>(`getComputedStyle(${frame}.querySelector('img')).width`)).toBe('20px');
 });
 
+test('a button in a mail opens its link in the browser, and the mail’s own scripts never run', async () => {
+    const button = '<a href="https://shop.test/verify?token=1&amp;sig=2" target="_blank" style="display:inline-block;padding:12px"><span>Verify</span></a>';
+    const scripts = `<script>parent.ranScript = true</script><img src="data:," onerror="parent.ranHandler = true">`;
+    const map = '<img src="data:," usemap="#m" width="40" height="40"><map name="m"><area shape="rect" coords="0,0,40,40" href="https://shop.test/area"></map>';
+    const page = await open({ mailHtml: `<!DOCTYPE html><html><body>${scripts}${button}${map}</body></html>` });
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    const frame = `document.querySelector('#detail-body iframe')`;
+    await page.waitFor(`${frame}?.contentDocument?.querySelector('a[target] span')`, 'the mail’s preview');
+    // WebKit runs no listener in a frame sandboxed without scripts, so the sandbox must allow them for the click to be seen.
+    expect(await page.eval<string>(`${frame}.getAttribute('sandbox')`)).toBe('allow-same-origin allow-scripts');
+
+    await page.eval(`${frame}.contentDocument.querySelector('a[target] span').click()`);
+    await page.waitFor(`window.vixenFake.callsOf('open_url').length > 0`, 'the link to open');
+    expect(await page.calls('open_url')).toEqual([{ url: 'https://shop.test/verify?token=1&sig=2' }]);
+    await page.eval(`${frame}.contentDocument.querySelector('area').click()`);
+    await page.waitFor(`window.vixenFake.callsOf('open_url').length > 1`, 'the image map’s link to open');
+    expect((await page.calls('open_url'))[1]).toEqual({ url: 'https://shop.test/area' });
+    expect(await page.eval<string>(`${frame}.contentDocument.URL`), 'the preview stayed on the mail').toBe('about:srcdoc');
+    expect(await page.eval<boolean>(`window.ranScript === undefined && window.ranHandler === undefined`), 'no script of the mail ran').toBe(true);
+    // Chrome logs each refused script as an error, which is what this test wants.
+    page.errors.splice(0);
+});
+
+test('a mail’s meta refresh and frames neither reload its preview nor load a page into it', async () => {
+    const mailHtml = '<meta http-equiv="refresh" content="0"><meta content="0;url=/" http-equiv="refresh"><iframe src="/"></iframe><p id="here">Hi</p>';
+    const page = await open({ mailHtml });
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    const frame = `document.querySelector('#detail-body iframe')`;
+    await page.waitFor(`${frame}?.contentDocument?.getElementById('here')`, 'the mail’s preview');
+    await page.eval(`${frame}.contentDocument.getElementById('here').dataset.mark = 'first'`);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(await page.eval<string>(`${frame}.contentDocument.URL`)).toBe('about:srcdoc');
+    expect(await page.eval<string>(`${frame}.contentDocument.getElementById('here').dataset.mark`), 'not reloaded').toBe('first');
+    expect(
+        await page.eval<string>(`${frame}.contentDocument.querySelector('iframe').contentDocument?.querySelector('#app, body > *') ? 'loaded' : 'empty'`),
+        'the mail’s own frame loads nothing',
+    ).toBe('empty');
+    page.errors.splice(0);
+});
+
 test('keys pressed in the code map graph leave the mail underneath alone', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');

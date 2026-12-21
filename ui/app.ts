@@ -685,13 +685,14 @@ function renderMailBody() {
     if (!body || !detail) return;
 
     if (state.tab === 'html' && detail.html) {
-        body.innerHTML = `<div class="preview-stage ${state.scheme === 'light' ? '' : 'dark'}" style="height:100%"><iframe class="preview-frame ${state.device}" sandbox="allow-same-origin" style="height:100%"></iframe></div>`;
+        body.innerHTML = `<div class="preview-stage ${state.scheme === 'light' ? '' : 'dark'}" style="height:100%"><iframe class="preview-frame ${state.device}" sandbox="allow-same-origin allow-scripts" style="height:100%"></iframe></div>`;
         const frame = body.querySelector('iframe');
         if (!frame) return;
         frame.addEventListener('load', () => {
             // Links open in the browser instead of inside the preview.
             frame.contentDocument?.addEventListener('click', (event) => {
-                const link = closest<HTMLAnchorElement>(event, 'a[href]');
+                // An image map's areas are links too.
+                const link = closest<HTMLAnchorElement | HTMLAreaElement>(event, 'a[href], area[href]');
                 if (!link) return;
                 event.preventDefault();
                 // A link to a place in the mail, such as “Back to top”, scrolls the preview there.
@@ -715,7 +716,8 @@ function renderMailBody() {
             });
             frame.contentDocument?.addEventListener('mousedown', () => ContextMenu.close());
         });
-        frame.srcdoc = MailLogic.darkenedHtml(detail.html, state.scheme);
+        // Scripts are allowed in the sandbox only so WebKit runs the listeners above; previewHtml's policy keeps the mail's own out.
+        frame.srcdoc = MailLogic.previewHtml(detail.html, state.scheme);
     } else if (state.tab === 'links') {
         body.innerHTML = linksHtml(detail);
     } else if (state.tab === 'apps') {

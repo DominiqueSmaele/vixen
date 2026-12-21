@@ -82,6 +82,35 @@ test('a mail darkens the way Apple Mail and Gmail darken it', () => {
     expect(logic.SCHEMES.map((scheme) => scheme.id)).toEqual(['light', 'apple', 'gmail']);
 });
 
+test('the preview puts its locking policy before anything the mail says, after only its doctype', () => {
+    const policy = `<meta http-equiv="Content-Security-Policy" content="script-src 'none'; frame-src 'none'">`;
+    const mail = '<!DOCTYPE html><html><head><script>alert(1)</script></head><body>Hi</body></html>';
+
+    const gmail = logic.previewHtml(mail, 'gmail');
+    expect(gmail.startsWith(`<!DOCTYPE html>${policy}<html>`), 'the doctype keeps the mail’s rendering mode').toBe(true);
+    expect(gmail.endsWith(logic.darkenedHtml(mail, 'gmail').slice('<!DOCTYPE html>'.length))).toBe(true);
+
+    for (const scheme of ['light', 'apple'] as const) {
+        expect(logic.previewHtml(mail, scheme), scheme).toBe(`${policy}${logic.darkenedHtml(mail, scheme)}`);
+    }
+    expect(logic.previewHtml('\uFEFF  <!doctype html>x', 'gmail').indexOf(policy), 'a byte-order mark and spaces before the doctype').toBe('\uFEFF  <!doctype html>'.length);
+    expect(logic.previewHtml('<p>Hi</p>', 'gmail').startsWith(policy), 'no doctype').toBe(true);
+});
+
+test('the preview makes every http-equiv of the mail inert, so no meta refresh reloads or leaves it', () => {
+    const tricks = [
+        '<meta http-equiv="refresh" content="0">',
+        "<META HTTP-EQUIV='Refresh' CONTENT='0;url=/'>",
+        '<meta content="0;url=/>" http-equiv=refresh>',
+        '<meta a=b"c d="x>y" http-equiv=refresh content=0>',
+        '<meta/http-equiv=refresh content=0>',
+    ];
+    for (const trick of tricks) {
+        const live = logic.previewHtml(trick, 'light').match(/(?<!data-inert-)http-equiv/gi);
+        expect(live, `${trick}: only the preview’s own policy`).toEqual(['http-equiv']);
+    }
+});
+
 test('a link to a place inside the mail is told apart from one that leaves it', () => {
     expect(logic.anchorName('#top')).toBe('top');
     expect(logic.anchorName('#')).toBe('');
