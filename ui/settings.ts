@@ -1224,8 +1224,12 @@ function changeProvider(id: string, change: Partial<Provider>, redraw: 'all' | '
             announceProviders();
             if (defaultChanged) toast('Your default model is no longer available, so agents use Claude Code’s own sign-in again.', 'error');
         } catch {
-            settingsState.view = await invoke<SettingsView>('get_settings');
-            renderSettings();
+            // Show what was saved instead. If that can't be read either, the screen keeps the change.
+            const saved = await invoke<SettingsView>('get_settings').catch(() => null);
+            if (saved) {
+                settingsState.view = saved;
+                renderSettings();
+            }
         }
     });
 }

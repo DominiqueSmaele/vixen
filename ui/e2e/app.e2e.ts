@@ -2141,6 +2141,30 @@ test('a key in the login shell sets up its provider in one click, and Claude Cod
     expect(await page.visible('[data-setup-action="use-key"]'), 'the key is used').toBe(false);
 });
 
+test('a provider change that can’t be saved, nor the settings read again, leaves later changes saving', async () => {
+    const page = await open({ providers: [provider({ id: 'router', name: 'OpenRouter' })] });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="providers"]');
+    await page.click('[data-provider-open="router"]');
+    const rename = (name: string) =>
+        page.eval(`(() => {
+            const field = document.querySelector('[data-provider-field="name"][data-id="router"]');
+            field.value = ${JSON.stringify(name)};
+            field.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+    await page.waitFor(`document.querySelector('[data-provider-field="name"][data-id="router"]')`, 'the provider’s fields');
+    await page.eval(`window.vixenFake.refuse('save_provider', 'The Keychain is locked. Unlock it and try again.')`);
+    await page.eval(`window.vixenFake.refuse('get_settings', 'Vixen couldn’t read its settings.')`);
+    await rename('Router A');
+    await page.waitFor(`window.vixenFake.callsOf('get_settings').length > 1`, 'the settings to be read again, in vain');
+    await page.eval(`window.vixenFake.refuse('save_provider', null)`);
+    await page.eval(`window.vixenFake.refuse('get_settings', null)`);
+    await rename('Router B');
+    await page.waitFor(`window.vixenFake.callsOf('save_provider').length === 2`, 'the next change to be saved');
+    expect(((await page.calls('save_provider'))[1] as { provider: { name: string } }).provider.name).toBe('Router B');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
 test('Settings opens setup again, and Escape closes it without finishing', async () => {
     const page = await open();
     expect(await page.visible('#setup'), 'not on a Vixen that has projects').toBe(false);

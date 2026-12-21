@@ -796,6 +796,11 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return null;
         case 'get_settings':
             return settingsView();
+        case 'save_provider': {
+            const saved = args.provider as Provider;
+            state.providers = state.providers.map((candidate) => (candidate.id === saved.id ? saved : candidate));
+            return { providers: state.providers, preferences: state.preferences };
+        }
         case 'create_agent': {
             // As Rust does: a stacked task starts from the branch of the task below.
             const below = state.agents.find((candidate) => candidate.id === args.stackedOn);
