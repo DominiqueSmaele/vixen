@@ -67,7 +67,7 @@ function canRestore(task: ArchivedTask): boolean {
 /** What the archived task's page says about what's kept. */
 function archivedNote(task: ArchivedTask): string {
     if (!hadWorktree(task)) return 'Its conversation is kept. Restore it to carry on.';
-    if (!task.branch_exists) return `Its branch ${task.branch} is gone, so it can't be restored.`;
+    if (!task.branch_exists) return task.merged ? 'Merged. Its conversation is kept.' : `Its branch ${task.branch} is gone, so it can't be restored.`;
     return `Its branch ${task.branch} and conversation are kept.`;
 }
 

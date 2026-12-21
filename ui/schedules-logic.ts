@@ -47,8 +47,11 @@ export function whenText(iso: string, now: Date): string {
 export function scheduleSummary(schedule: ScheduleView, projectName: string | null, now: Date): string {
     const parts = [describeRepeat(schedule), projectName ?? 'project removed'];
     if (schedule.last_error) parts.push(`last run failed: ${schedule.last_error}`);
-    else if (schedule.next_run) parts.push(`next ${whenText(schedule.next_run, now)}`);
-    else if (!schedule.on) parts.push('off');
+    else if (schedule.next_run) {
+        // Skipped on purpose, as the task before it isn't done: said, and what comes next too.
+        if (schedule.last_skipped) parts.push(schedule.last_skipped.replace(/\.$/, ''));
+        parts.push(`next ${whenText(schedule.next_run, now)}`);
+    } else if (!schedule.on) parts.push('off');
     return parts.join(' · ');
 }
 
@@ -59,7 +62,7 @@ export function draftSchedule(projectId: string, prompt: string): ScheduleInput 
         .slice(0, 60)
         .join('')
         .trim();
-    return { id: '', name, project_id: projectId, prompt: prompt.trim(), repeat: 'daily', time: '09:00', weekday: 1, on: true };
+    return { id: '', name, project_id: projectId, prompt: prompt.trim(), repeat: 'daily', time: '09:00', weekday: 1, on: true, overlap: false };
 }
 
 /** The dialog's project choices. A project that was removed shows as such, keeping its id: a schedule that's off can still be saved with it. */

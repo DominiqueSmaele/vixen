@@ -10,6 +10,8 @@ use std::time::Duration;
 const LINK_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many links are opened at once.
 const PARALLEL_LINKS: usize = 8;
+/// How many redirects one link may take before it counts as broken.
+const MAX_REDIRECTS: usize = 10;
 /// Words in an address that mark a link meant to be opened once.
 const ONE_TIME_WORDS: &[&str] = &["token", "signature", "verify", "verification", "reset", "confirm", "unsubscribe", "magic", "invite", "activate", "otp"];
 
@@ -43,7 +45,18 @@ pub fn is_one_time(url: &str) -> bool {
     ONE_TIME_WORDS.iter().any(|word| after_host.contains(word))
 }
 
-/// Open each link, several at once, and say how each fared, in the order given.
+/// The client links are checked with. It follows no redirects by itself: each address a link
+/// leads on to is looked at first, as a click-tracking link may lead on to a one-time one.
+pub fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"), " (link check)"))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Open each link, several at once, and say how each fared, in the order given. `client` is
+/// one from `client()`.
 pub async fn check_links(client: &reqwest::Client, links: &[String], include_one_time: bool) -> Vec<LinkCheck> {
     let limit = Arc::new(tokio::sync::Semaphore::new(PARALLEL_LINKS));
     let mut tasks = tokio::task::JoinSet::new();
@@ -72,16 +85,33 @@ async fn check_link(client: &reqwest::Client, url: &str, include_one_time: bool)
     if is_one_time(url) && !include_one_time {
         return result(LinkState::Skipped, None, "Looks like a one-time link; opening it could use it up.");
     }
-    match client.get(url).timeout(LINK_TIMEOUT).send().await {
-        Ok(response) if response.status().is_success() || response.status().is_redirection() => result(LinkState::Works, Some(response.status().as_u16()), ""),
-        Ok(response) => {
-            let status = response.status();
-            result(LinkState::Broken, Some(status.as_u16()), &format!("It answered {status}."))
+    let Ok(mut at) = reqwest::Url::parse(url) else {
+        return result(LinkState::Broken, None, "It isn't a valid web address.");
+    };
+    for _ in 0..=MAX_REDIRECTS {
+        let response = match client.get(at.clone()).timeout(LINK_TIMEOUT).send().await {
+            Ok(response) => response,
+            Err(error) if error.is_timeout() => return result(LinkState::Broken, None, "It didn't answer within 10 seconds."),
+            Err(error) if error.is_connect() => return result(LinkState::Broken, None, "Nothing answers there. Is the app running?"),
+            Err(error) => return result(LinkState::Broken, None, &format!("It couldn't be opened: {error}.")),
+        };
+        let status = response.status();
+        if !status.is_redirection() {
+            return if status.is_success() {
+                result(LinkState::Works, Some(status.as_u16()), "")
+            } else {
+                result(LinkState::Broken, Some(status.as_u16()), &format!("It answered {status}."))
+            };
         }
-        Err(error) if error.is_timeout() => result(LinkState::Broken, None, "It didn't answer within 10 seconds."),
-        Err(error) if error.is_connect() => result(LinkState::Broken, None, "Nothing answers there. Is the app running?"),
-        Err(error) => result(LinkState::Broken, None, &format!("It couldn't be opened: {error}.")),
+        // Where it leads on to, looked at before it's opened.
+        let next = response.headers().get(reqwest::header::LOCATION).and_then(|location| location.to_str().ok()).and_then(|location| at.join(location).ok());
+        let Some(next) = next else { return result(LinkState::Works, Some(status.as_u16()), "") };
+        if is_one_time(next.as_str()) && !include_one_time {
+            return result(LinkState::Skipped, Some(status.as_u16()), "It leads on to what looks like a one-time link; opening that could use it up.");
+        }
+        at = next;
     }
+    result(LinkState::Broken, None, &format!("It redirects more than {MAX_REDIRECTS} times."))
 }
 
 /// Whether `url` starts with a scheme, like `mailto:` or `javascript:`, rather than being relative.
@@ -282,8 +312,20 @@ mod tests {
                     let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                     let path = request.split_whitespace().nth(1).unwrap_or_default().to_string();
                     log.lock().unwrap().push(path.clone());
-                    let status = if path.starts_with("/gone") { "404 Not Found" } else { "200 OK" };
-                    let _ = socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok").as_bytes()).await;
+                    // Click-tracking links lead on: /l/1 to a one-time link, /l/2 to /ok, /l/3 to itself.
+                    let leads_to = match path.as_str() {
+                        "/l/1" => Some("/password/reset/xyz"),
+                        "/l/2" => Some("../ok"),
+                        "/l/3" => Some("/l/3"),
+                        _ => None,
+                    };
+                    let reply = if let Some(location) = leads_to {
+                        format!("HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    } else {
+                        let status = if path.starts_with("/gone") { "404 Not Found" } else { "200 OK" };
+                        format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
                 });
             }
         });
@@ -312,7 +354,7 @@ mod tests {
         use LinkState::{Broken, Skipped};
         let links: Vec<String> =
             ["javascript:void(0)", "cid:logo", "data:text/html,hi", "ftp://files.shop.test/a", "tel:+3212", "orders/12", "/orders/12:edit"].map(String::from).to_vec();
-        let checks = check_links(&reqwest::Client::new(), &links, false).await;
+        let checks = check_links(&client().unwrap(), &links, false).await;
         let states: Vec<LinkState> = checks.into_iter().map(|check| check.state).collect();
         assert_eq!(states, [Skipped, Skipped, Skipped, Skipped, Skipped, Broken, Broken]);
     }
@@ -329,7 +371,7 @@ mod tests {
             "/orders/12".to_string(),
             "mailto:help@shop.test".to_string(),
         ];
-        let checks = check_links(&reqwest::Client::new(), &links, false).await;
+        let checks = check_links(&client().unwrap(), &links, false).await;
         let states: Vec<(LinkState, Option<u16>)> = checks.iter().map(|check| (check.state.clone(), check.status)).collect();
         assert_eq!(
             states,
@@ -346,7 +388,24 @@ mod tests {
         assert!(checks[4].note.contains("relative link"));
         assert!(!seen.lock().unwrap().iter().any(|path| path.contains("reset")), "the one-time link wasn't opened");
 
-        let anyway = check_links(&reqwest::Client::new(), &[format!("{base}/password/reset/abc")], true).await;
+        let anyway = check_links(&client().unwrap(), &[format!("{base}/password/reset/abc")], true).await;
         assert_eq!(anyway[0].state, LinkState::Works);
+    }
+
+    #[tokio::test]
+    async fn a_link_that_leads_on_to_a_one_time_link_isnt_followed_there() {
+        let (base, seen) = site().await;
+        let links = [format!("{base}/l/1"), format!("{base}/l/2"), format!("{base}/l/3")];
+        let checks = check_links(&client().unwrap(), &links, false).await;
+        let states: Vec<(LinkState, Option<u16>)> = checks.iter().map(|check| (check.state.clone(), check.status)).collect();
+        assert_eq!(states, [(LinkState::Skipped, Some(302)), (LinkState::Works, Some(200)), (LinkState::Broken, None)]);
+        assert!(checks[0].note.contains("leads on to what looks like a one-time link"), "{}", checks[0].note);
+        assert!(checks[2].note.contains("redirects more than"), "{}", checks[2].note);
+        let opened = seen.lock().unwrap().clone();
+        assert!(opened.contains(&"/l/2".to_string()) && opened.contains(&"/ok".to_string()), "a relative address is followed: {opened:?}");
+        assert!(!opened.iter().any(|path| path.contains("reset/xyz")), "the one-time link it leads to wasn't opened: {opened:?}");
+
+        let anyway = check_links(&client().unwrap(), &[format!("{base}/l/1")], true).await;
+        assert_eq!((anyway[0].state.clone(), anyway[0].status), (LinkState::Works, Some(200)), "followed when the user asks");
     }
 }

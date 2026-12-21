@@ -541,7 +541,8 @@ impl Engine {
                 && self.cost_usd >= left
             {
                 (self.emit)(Event::Notice { text: "Stopped: this agent reached its spending limit. Allow it more to let it go on.".into(), is_error: false });
-                return self.end(started, false);
+                // Its work stopped part-way, as Claude Code's does: not a turn that finished well.
+                return self.end(started, true);
             }
             let (reply, shown) = match self.ask(inbox, queued).await {
                 Some(Ok(answer)) => answer,
@@ -575,7 +576,7 @@ impl Engine {
                 }
                 Stop::Length => {
                     (self.emit)(Event::Notice { text: "The reply hit the model's length limit. Send a message to continue.".into(), is_error: false });
-                    return self.end(started, false);
+                    return self.end(started, true);
                 }
                 // The provider's own search paused; asking again lets it go on.
                 Stop::Pause => continue,
@@ -592,7 +593,7 @@ impl Engine {
             }
         }
         (self.emit)(Event::Notice { text: format!("Stopped after {MAX_STEPS} steps. Send a message to let it continue."), is_error: false });
-        self.end(started, false);
+        self.end(started, true);
     }
 
     /// Ask the model for its next step. The conversation is summarized first when it has
@@ -932,7 +933,9 @@ impl Engine {
 
     fn stopped(&self, started: Instant) {
         (self.emit)(Event::Notice { text: "Stopped.".into(), is_error: false });
-        self.end(started, false);
+        // As Claude Code says of a turn the user interrupted: the project's check, merging when
+        // ready and a reviewer's verdict don't take a half-done turn for a finished one.
+        self.end(started, true);
     }
 
     fn end(&self, started: Instant, is_error: bool) {

@@ -539,6 +539,13 @@ function pullRequestLabel(agent: Pick<AgentView, 'pull_request'> & { pull_reques
     return state ? `${label} · ${state}` : label;
 }
 
+/** What the status line says of a task whose pull request GitHub merged or closed, which it offers to archive. Null while it's open. */
+function pullRequestEnding(agent: Pick<AgentView, 'pull_request' | 'archived'> & { pull_request_watch?: AgentView['pull_request_watch'] }): string | null {
+    if (!agent.pull_request || agent.archived) return null;
+    const endings: Record<string, string> = { MERGED: 'Its pull request was merged.', CLOSED: 'Its pull request was closed without being merged.' };
+    return endings[agent.pull_request_watch?.state ?? ''] ?? null;
+}
+
 /** What the new-task composer starts with to run an agent's task again: its project, first message and picks. */
 function rerunDraft(agent: AgentView, entries: Entry[] | null | undefined) {
     const first = (entries ?? []).find((entry) => entry.kind === 'user');
@@ -1023,6 +1030,7 @@ export {
     commentsMessage,
     lineSpot,
     pullRequestLabel,
+    pullRequestEnding,
     budgetState,
     insertTemplate,
     LEAD_NOTE,

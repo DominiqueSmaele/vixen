@@ -185,6 +185,26 @@ async fn a_codex_agent_answers_and_streams_a_tool_call_in_its_worktree() {
 }
 
 #[tokio::test]
+async fn a_codex_agent_with_a_spending_limit_is_told_once_that_the_limit_cant_stop_it() {
+    let fixture = Fixture::new("codex-budget");
+    install_codex(&fixture);
+    fixture.manager.set_options(AgentOptions { budget_usd: Some(1.0), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "And now the tests").unwrap();
+    fixture.wait_until(|| kinds(&fixture.manager.transcript(&id).unwrap()).iter().filter(|kind| **kind == "turn_ended").count() == 2).await;
+
+    let told: Vec<String> = fixture
+        .manager
+        .transcript(&id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| if let Entry::Notice { text, .. } = entry { text.contains("spending limit").then_some(text) } else { None })
+        .collect();
+    assert_eq!(told, ["Codex doesn't say what its turns cost, so this agent's spending limit can't stop it. Agents on Claude Code, Anthropic or OpenRouter keep to their limit."]);
+}
+
+#[tokio::test]
 async fn a_codex_agent_continues_a_follow_up_in_the_same_thread() {
     let fixture = Fixture::new("codex-follow-up");
     install_codex(&fixture);

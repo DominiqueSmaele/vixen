@@ -97,6 +97,9 @@ impl AgentManager {
         if agent.archived.is_some() {
             return Err(super::ARCHIVED.into());
         }
+        if on && (agent.merged || agent.pull_request_watch.state == "MERGED") {
+            return Err("Its work was merged already.".into());
+        }
         self.update(id, |saved| {
             let wish = &mut saved.agent.merge_when_ready;
             if on {
@@ -248,6 +251,8 @@ impl AgentManager {
                     });
                     self.say(id, "Vixen merges the pull request once its checks pass.", false);
                 }
+                // Stopped already, as its pull request was found merged or closed meanwhile.
+                Err(_) if !self.agent(id).is_ok_and(|agent| agent.merge_when_ready.on) => {}
                 Err(error) => self.give_up(id, &format!("Vixen couldn't push to a pull request: {error}")),
             }
             return;
@@ -385,6 +390,7 @@ impl AgentManager {
                 let _ = self.update(id, |saved| {
                     saved.agent.pull_request_watch.state = "MERGED".into();
                     saved.agent.merge_when_ready.on = false;
+                    saved.agent.merged = true;
                 });
                 self.say(id, &format!("Merged the pull request on its own: {url}"), false);
                 self.landed(&agent);
@@ -394,9 +400,14 @@ impl AgentManager {
                     // Squashed or rebased: the tasks built on it drop its own commits.
                     self.ended_as(&agent, &super::stack::Left::Squashed { onto: format!("origin/{}", agent.base_branch) });
                 }
+                self.followers_go(id);
                 self.host.notify(Alert::Finished, &agent.title, "Its pull request was merged on its own.");
-                // Its work is in: the worktree, app and database go, the conversation stays.
-                let _ = self.archive_held(id).await;
+                // Its work is in: the worktree, app and database go, and the conversation stays
+                // in the archive unless the user doesn't keep merged tasks.
+                let left = if self.options.lock().unwrap().archive_merged { self.archive_held(id).await } else { self.discard_with_children(id).await };
+                if let Err(error) = left {
+                    self.say(id, &format!("The pull request was merged, but Vixen couldn't put the task away: {error}"), true);
+                }
                 true
             }
             // Pushed to since it was looked at: the next look sees what changed.
@@ -431,7 +442,7 @@ impl AgentManager {
     }
 
     /// Stop merging on its own, and say why in the conversation and a notification.
-    fn give_up(&self, id: &str, why: &str) {
+    pub(super) fn give_up(&self, id: &str, why: &str) {
         // In one go: whoever sees it stopped sees why.
         if let Ok(index) = self.update(id, |saved| {
             saved.agent.merge_when_ready.on = false;

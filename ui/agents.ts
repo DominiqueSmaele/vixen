@@ -36,7 +36,7 @@ import type { Template } from './rust/Template.ts';
 import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
 import { providerIcon } from './provider-icons.ts';
-import { focusTerminal, mountTerminal } from './terminal.ts';
+import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
 
 /** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
@@ -668,6 +668,10 @@ function statusLineHtml(agent: AgentView): string {
             if (Agents.budgetState(agent)?.reached) {
                 const step = agentState.budgetStep;
                 return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${escapeHtml(Agents.formatCost(step))} more</button></div>`;
+            }
+            const ending = Agents.pullRequestEnding(agent);
+            if (ending) {
+                return `<div class="status-line">${agentIcons.pullRequest} ${escapeHtml(ending)}<button class="link-button" data-action="archive">Archive</button></div>`;
             }
             return agent.interrupted
                 ? `<div class="status-line">${agentIcons.clock} Vixen closed while this agent was working.<button class="link-button" data-action="continue">Continue</button></div>`
@@ -3414,8 +3418,18 @@ function bindAgentEvents(): void {
     document.addEventListener('keydown', (event) => {
         // The sidebar is on every page, so these work from all of them.
         if (!need('#dialog').hidden || event.isComposing) return;
-        const action = Shortcuts.actionFor(event);
+        const pressed = Shortcuts.actionFor(event);
+        if (!pressed) return;
+        // In the terminal, some keys are the terminal's own.
+        const inTerminal = event.target instanceof Element && !!event.target.closest('.terminal-panel');
+        const action = inTerminal ? Shortcuts.inTerminal(pressed) : pressed;
         if (!action) return;
+        if (action === 'clear-terminal') {
+            const shown = selectedAgent();
+            if (shown) clearTerminal(shown.id);
+            event.preventDefault();
+            return;
+        }
         // The open model menu uses ⌘1–⌘9 for its models; the palette takes the keys while it's open.
         if (agentState.openMenu === 'model' && /^[1-9]$/.test(event.key)) return;
         if (!need('#palette').hidden && action !== 'palette') return;
@@ -3556,7 +3570,9 @@ async function listenToAgents(): Promise<void> {
             previous.status !== payload.status ||
             previous.running !== payload.running ||
             previous.base_commit !== payload.base_commit ||
-            previous.dev_server !== payload.dev_server
+            previous.dev_server !== payload.dev_server ||
+            previous.pull_request !== payload.pull_request ||
+            previous.pull_request_watch?.state !== payload.pull_request_watch?.state
         ) {
             renderStatusLine();
             renderSidePanel();

@@ -357,7 +357,7 @@ function agentsSectionHtml(view: SettingsView): string {
                 escapeHtml(Settings.permissionHelp(preferences.permission_mode)),
                 segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes),
             ) +
-                rowHtml('Sandbox commands', 'Commands can only write inside the agent’s worktree.', toggleHtml('sandbox', preferences.sandbox ?? true)) +
+                rowHtml('Sandbox commands', 'On Vixen’s tools, commands can only write inside the worktree.', toggleHtml('sandbox', preferences.sandbox ?? true)) +
                 rowHtml(
                     'Claude Code’s tools',
                     escapeHtml(Settings.claudeCodeToolsHelp(preferences.claude_code_tools)),
@@ -381,7 +381,7 @@ function agentsSectionHtml(view: SettingsView): string {
                 rowHtml('Runtime context', 'Agents see each request’s queries, logs, jobs and HTTP calls.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
                 rowHtml(
                     'Pull before starting',
-                    'When your base branch is behind, a new task pulls it first.',
+                    'When your base branch is behind, new tasks and merges pull it first.',
                     toggleHtml('pull_base_branch', preferences.pull_base_branch ?? true),
                 ) +
                 rowHtml(
@@ -394,6 +394,7 @@ function agentsSectionHtml(view: SettingsView): string {
                     escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
                     dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
                 ) +
+                rowHtml('Archive merged tasks', 'Keeps their conversation; otherwise merged tasks are deleted.', toggleHtml('archive_merged', preferences.archive_merged ?? true)) +
                 rowHtml('Keep the Mac awake', 'While a task works. A closed lid on battery still sleeps.', toggleHtml('keep_awake', preferences.keep_awake ?? true)),
         ) +
         sectionHtml(

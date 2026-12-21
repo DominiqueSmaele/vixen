@@ -96,28 +96,31 @@ impl AgentManager {
         }
     }
 
-    /// `id` was merged: the tasks that followed it may start.
+    /// `id` was merged: the tasks that followed it start, as soon as there's room.
     pub(super) fn followers_go(&self, id: &str) {
         let title = self.agent(id).map(|agent| agent.title).unwrap_or_default();
-        for follower in self.followers(id) {
-            if let Ok(index) = self.update(&follower, |saved| {
+        let followers = self.followers(id);
+        for follower in &followers {
+            if let Ok(index) = self.update(follower, |saved| {
                 saved.agent.after = None;
                 saved.transcript.push(Entry::Notice { text: format!("“{title}” was merged, so this task can start."), is_error: false })
             }) {
-                self.emit_entry(&follower, index);
-                self.emit_agent(&follower);
+                self.emit_entry(follower, index);
+                self.emit_agent(follower);
             }
+        }
+        if !followers.is_empty() {
+            self.start_queued();
         }
     }
 
-    /// `id` was discarded: the tasks that followed it keep waiting, for the user to decide.
-    pub(super) fn followers_held(&self, id: &str) {
+    /// `id` won't be merged as it is: discarded, archived, or its pull request closed, as `why`
+    /// says. The tasks that followed it keep waiting, for the user to decide.
+    pub(super) fn followers_held(&self, id: &str, why: &str) {
         let title = self.agent(id).map(|agent| agent.title).unwrap_or_default();
         for follower in self.followers(id) {
             if let Ok(index) = self.update(&follower, |saved| {
-                saved
-                    .transcript
-                    .push(Entry::Notice { text: format!("“{title}”, which this task waited for, was discarded. Start it anyway, or discard it too."), is_error: true })
+                saved.transcript.push(Entry::Notice { text: format!("“{title}”, which this task waited for, {why}. Start it anyway, or discard it too."), is_error: true })
             }) {
                 self.emit_entry(&follower, index);
                 self.emit_agent(&follower);

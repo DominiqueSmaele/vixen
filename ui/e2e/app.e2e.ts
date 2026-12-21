@@ -634,6 +634,25 @@ test('the terminal opens with ⌘J, runs what is typed, and starts again after i
     expect((await page.calls('open_terminal')).length).toBe(2);
 });
 
+test('in the terminal ⌘K clears it rather than opening the palette, and ⌘. doesn’t stop the agent', async () => {
+    const working = agent({ id: 'busy', project_id: 'shop', title: 'Speed up the cart', status: 'working', running: true, base_commit: 'abc' });
+    const page = await open({ agents: [working] });
+    await openTask(page, 'busy');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.activeElement?.closest('.xterm')`, 'the keyboard in the terminal');
+    await page.type('ls');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#terminal-panel .xterm-rows')?.innerText.includes('ran: ls')`, 'the shell to answer');
+
+    await page.press('k', { meta: true });
+    await page.waitFor(`!document.querySelector('#terminal-panel .xterm-rows')?.innerText.includes('ran: ls')`, 'the screen to be cleared');
+    expect(await page.visible('#palette'), 'no palette').toBe(false);
+    await page.press('.', { meta: true });
+    await sleep(200);
+    expect(await page.calls('stop_agent')).toEqual([]);
+    expect(await page.eval(`!!document.activeElement?.closest('.xterm')`), 'the keyboard stays in the terminal').toBe(true);
+});
+
 test('the shell hears the terminal’s size when the window changes while it starts', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');
@@ -865,10 +884,12 @@ test('a schedule is made in Settings, switched off, run at once and removed', as
     expect(await page.eval<boolean>(`document.querySelector('#dialog').hidden`), 'Escape closes only the menu').toBe(false);
     expect(await page.eval<string>(`document.activeElement?.closest('.select-menu')?.querySelector('input')?.id ?? ''`), 'the focus goes back to its button').toBe('sch-weekday');
     expect(await page.clipped('#dialog')).toEqual([]);
+    expect(await page.eval<boolean>(`document.querySelector('#sch-overlap').checked`), 'runs don’t overlap unless asked').toBe(false);
+    await page.click('#sch-overlap');
     await page.clickText('#dialog button', 'Add Schedule');
     await page.waitFor(`document.querySelector('#settings-schedules')?.innerText.includes('Weekly tidy')`, 'the schedule to show');
     const [saved] = await page.calls('save_schedule');
-    expect(saved.schedule).toMatchObject({ id: '', name: 'Weekly tidy', project_id: 'shop', repeat: 'weekly', weekday: 5, time: '17:30', on: true });
+    expect(saved.schedule).toMatchObject({ id: '', name: 'Weekly tidy', project_id: 'shop', repeat: 'weekly', weekday: 5, time: '17:30', on: true, overlap: true });
     expect(await page.text('#settings-schedules')).toContain('Every Friday at 17:30 · shop · next');
 
     await page.click('[data-schedule-toggle="schedule-1"]');
@@ -899,11 +920,13 @@ test('a schedule whose project was removed is only saved once another project is
         time: '09:00',
         weekday: 1,
         on: true,
+        overlap: false,
         created_at: '2026-12-18T10:00:00+01:00',
         next_run: '2026-12-19T09:00:00+01:00',
         last_run: null,
         last_error: null,
         last_agent: null,
+        last_skipped: null,
     };
     const page = await open({ schedules: [orphan] });
     await page.click('.nav-item[data-view="settings"]');
@@ -940,11 +963,13 @@ test('a schedule that is off keeps its removed project when it is changed and sa
         time: '09:00',
         weekday: 1,
         on: false,
+        overlap: false,
         created_at: '2026-12-18T10:00:00+01:00',
         next_run: null,
         last_run: null,
         last_error: null,
         last_agent: null,
+        last_skipped: null,
     };
     const page = await open({ schedules: [orphan] });
     await page.click('.nav-item[data-view="settings"]');
@@ -2755,6 +2780,38 @@ test('the Commit menu switches merging when ready on, after a review, and the ro
     await page.clickText('.context-item', 'Merge When Ready, After a Review');
     await page.waitFor(`window.vixenFake.callsOf('set_merge_when_ready').length === 2`, 'a second pick to switch it off');
     expect((await page.calls('set_merge_when_ready'))[1]).toMatchObject({ on: false, review: true });
+});
+
+test('a task whose pull request was merged on GitHub offers to be archived', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    const agents = await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_agents')`);
+    const ready = agents.find((agent) => agent.id === 'ready');
+    await page.emit('agent-changed', {
+        ...ready,
+        status: 'idle',
+        pull_request: 'https://github.com/acme/shop/pull/7',
+        pull_request_watch: { state: 'MERGED', seen: [] },
+        merged: true,
+    });
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Its pull request was merged.')`, 'the status line to offer archiving');
+    expect(await page.text('#side-panel'), 'the side panel says so too').toContain('#7 · Merged');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    await page.click('.status-line [data-action="archive"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the archive to be confirmed');
+    await page.clickText('#dialog-actions button', 'Archive');
+    await page.waitFor(`window.vixenFake.callsOf('archive_agent').length === 1`, 'the task to be archived');
+});
+
+test('Settings keeps merged tasks in the archive until switched off', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="archive_merged"]').getAttribute('aria-checked')`)).toBe('true');
+    await page.click('[data-toggle-pref="archive_merged"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the preferences to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { archive_merged: boolean } };
+    expect(saved.preferences.archive_merged).toBe(false);
 });
 
 test('an archived task waits under Archived, a search finds it by what was said, and Restore brings it back', async () => {

@@ -213,6 +213,10 @@ async fn send(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str, t
 
 async fn deliver(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str, to: &[String], trusted: &[native_tls::Certificate], patience: Duration) -> Result<(), String> {
     let host = relay.host.trim().to_string();
+    // Signing in without encryption sends the password as it is: only to a server on this Mac.
+    if relay.security == "none" && !relay.username.is_empty() && !is_this_mac(&host) {
+        return Err(format!("Vixen won't send your password to {host} unencrypted. Choose STARTTLS or TLS in Settings > Mail."));
+    }
     let connect = TcpStream::connect((host.as_str(), relay.port));
     let tcp = tokio::time::timeout(patience, connect)
         .await
@@ -255,6 +259,12 @@ async fn deliver(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str
     session.step(".", 250, "the mail").await?;
     let _ = session.step("QUIT", 221, "to say goodbye").await;
     Ok(())
+}
+
+/// Whether `host` is this Mac, where nothing sent leaves it.
+fn is_this_mac(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
 }
 
 /// The message with CRLF line ends and lines that start with a dot doubled, as SMTP needs.
@@ -638,5 +648,13 @@ mod tests {
         assert!(good.validate().is_ok());
         assert!(Relay { host: "smtp.example.com:587".into(), ..good.clone() }.validate().unwrap_err().contains("without a port"));
         assert!(Relay { security: "ssl3".into(), ..good }.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_password_only_goes_unencrypted_to_a_server_on_this_mac() {
+        let away = Relay { host: "mail.example.com".into(), port: 25, security: "none".into(), username: "me@example.com".into(), ..Relay::default() };
+        let refused = send(&away, Some("secret"), b"x", "a@b.example", &["c@d.example".into()]).await.unwrap_err();
+        assert!(refused.contains("won't send your password to mail.example.com unencrypted"), "{refused}");
+        assert!(is_this_mac("127.0.0.1") && is_this_mac("localhost") && is_this_mac("[::1]") && !is_this_mac("192.168.1.4"));
     }
 }

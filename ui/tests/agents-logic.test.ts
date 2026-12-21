@@ -663,6 +663,15 @@ test('a pull request shows its number, and whether it was merged or closed', () 
     expect(logic.pullRequestLabel({ ...opened, pull_request_watch: { state: 'OPEN', seen: [] } })).toBe('#7');
 });
 
+test('a task whose pull request was merged or closed offers to be archived until it is', () => {
+    const opened = { pull_request: 'https://github.com/acme/app/pull/7', archived: null };
+    expect(logic.pullRequestEnding(opened)).toBe(null);
+    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'OPEN', seen: [] } })).toBe(null);
+    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'MERGED', seen: [] } })).toBe('Its pull request was merged.');
+    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'CLOSED', seen: [] } })).toBe('Its pull request was closed without being merged.');
+    expect(logic.pullRequestEnding({ ...opened, archived: { at: '2026-12-21T10:00:00+01:00', work: null }, pull_request_watch: { state: 'MERGED', seen: [] } })).toBe(null);
+});
+
 test('comments on the diff go to the agent with their file, line and code', () => {
     const comments: DiffComment[] = [
         { path: 'src/app.rs', line: 12, side: 'new', code: '    let x = 1;', text: 'Use a constant here.' },

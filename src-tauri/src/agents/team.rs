@@ -226,8 +226,10 @@ impl AgentManager {
             note: None,
             interrupted: false,
             looking: false,
-            budget_usd: None,
+            // A reviewer spends too, on every round merging when ready starts: it keeps to the limit other agents get.
+            budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: super::pull_request::Watch::default(),
+            merged: false,
             closes: None,
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
@@ -323,7 +325,14 @@ impl AgentManager {
             Ok(()) => {
                 let teardown = self.run_teardown_scripts(id).await;
                 let branch = worker.branch.clone();
-                let removed = tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &worktree, &branch)).await.map_err(|e| e.to_string()).and_then(|removed| removed);
+                let leaving = worker.id.clone();
+                let removed = tokio::task::spawn_blocking(move || {
+                    git::drop_checkpoints(&repo, &leaving);
+                    git::remove_worktree(&repo, &worktree, &branch)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|removed| removed);
                 // The work is merged already: a folder left behind is only a warning.
                 let left = removed.err().map(|error| super::worktree_left(&worker.worktree, &error));
                 let warnings: Vec<String> = teardown.into_iter().chain(left).collect();
@@ -344,7 +353,7 @@ impl AgentManager {
                 self.release(id).await;
                 self.followers_go(id);
                 self.ended(&worker, true);
-                self.forget(id);
+                self.leave_merged(id);
                 self.refresh_project(&project.id);
                 Ok(summary)
             }

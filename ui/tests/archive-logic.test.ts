@@ -52,6 +52,7 @@ test('a task whose branch is gone cannot be restored, unless it never had a work
     const gone = archivedTask({ branch: 'vixen/gone', branch_exists: false });
     expect(Archive.canRestore(gone)).toBe(false);
     expect(Archive.archivedNote(gone)).toBe("Its branch vixen/gone is gone, so it can't be restored.");
+    expect(Archive.archivedNote({ ...gone, merged: true }), 'merged here, its branch went with the merge').toBe('Merged. Its conversation is kept.');
     const waited = archivedTask({ base_commit: '', branch_exists: false, status: 'queued' });
     expect(Archive.canRestore(waited)).toBe(true);
     expect(Archive.archivedNote(waited)).toBe('Its conversation is kept. Restore it to carry on.');

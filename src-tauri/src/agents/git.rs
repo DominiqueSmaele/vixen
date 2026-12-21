@@ -259,6 +259,16 @@ pub fn freshest_start(repo: &Path, branch: &str) -> String {
     if only_behind { remote } else { branch.to_string() }
 }
 
+/// Move the local `branch` up to the remote branch it follows when it's only behind it, as
+/// main is once pull requests are merged on GitHub. Left as it is when it has commits of its
+/// own, when the remote can't be reached, or when git won't overwrite uncommitted changes.
+pub fn catch_up(repo: &Path, branch: &str) {
+    let remote = freshest_start(repo, branch);
+    if remote != branch {
+        let _ = fast_forward(repo, branch, &remote);
+    }
+}
+
 /// How many commits `branch` has that `remote` doesn't, and the other way round. None when
 /// git can't compare them, such as when one doesn't exist.
 pub fn ahead_behind(repo: &Path, branch: &str, remote: &str) -> Option<(u32, u32)> {

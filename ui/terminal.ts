@@ -134,6 +134,11 @@ function focusTerminal(agentId: string): void {
     sessions.get(agentId)?.term.focus();
 }
 
+/** Clear the agent's terminal screen, as ⌘K does in macOS's terminals. */
+function clearTerminal(agentId: string): void {
+    sessions.get(agentId)?.term.clear();
+}
+
 /** End the agent's shell; its screen says so, and a key starts a new one. */
 function endShell(agentId: string): void {
     void call('close_terminal', { id: agentId });
@@ -184,4 +189,4 @@ async function initTerminals(): Promise<void> {
     await listen<ArchivedTask>('agent-archived', ({ payload }) => dropSession(payload.id));
 }
 
-export { endShell, focusTerminal, initTerminals, mountTerminal };
+export { clearTerminal, endShell, focusTerminal, initTerminals, mountTerminal };

@@ -332,6 +332,9 @@ pub struct Agent {
     /// What Vixen saw on its pull request.
     #[serde(default)]
     pub pull_request_watch: pull_request::Watch,
+    /// Its work was merged: here, by merging when ready, or on GitHub.
+    #[serde(default)]
+    pub merged: bool,
     /// The line that closes the issue it started from, for its pull request's description.
     #[serde(default)]
     pub closes: Option<String>,
@@ -678,6 +681,8 @@ pub struct AgentOptions {
     pub budget_usd: Option<f64>,
     /// Tell agents about failed checks and comments on their pull requests.
     pub watch_pull_requests: bool,
+    /// A merged task goes into the archive with its conversation, rather than away for good.
+    pub archive_merged: bool,
     /// Keep the Mac from going to sleep while a task works.
     pub keep_awake: bool,
     /// An agent picks the model of each Task subagent; otherwise they run on its own.
@@ -719,6 +724,7 @@ impl Default for AgentOptions {
             worktree_when_needed: false,
             budget_usd: None,
             watch_pull_requests: false,
+            archive_merged: false,
             keep_awake: false,
             subagents_pick_model: true,
             clear_leftover_folders: true,
@@ -1001,8 +1007,8 @@ impl AgentManager {
         if agent.parent_id.is_some() || agent.role == Role::Reviewer || agent.looking {
             return;
         }
-        // Merged on GitHub, then thrown away here: it was merged.
-        if !merged && agent.pull_request_watch.state == "MERGED" {
+        // Merged, then thrown away here or cleared out of the archive: it was merged.
+        if !merged && (agent.merged || agent.pull_request_watch.state == "MERGED") {
             return;
         }
         let outcome = if merged { spending::Outcome::Merged } else { spending::Outcome::Discarded };
@@ -1207,6 +1213,22 @@ impl AgentManager {
         self.create_picked(project_id, prompt, Picks { choice, effort, ..Picks::default() })
     }
 
+    /// Start a schedule's task when it's due, and give its id. Unless the schedule lets runs
+    /// overlap, skipped while the task its last run started still works, waits for the user or
+    /// waits to start, so runs don't pile up.
+    pub fn start_scheduled(self: &Arc<Self>, schedule: &crate::schedules::Schedule) -> Result<String, String> {
+        let still = schedule
+            .last_agent
+            .as_deref()
+            .filter(|_| !schedule.overlap)
+            .and_then(|last| self.agent(last).ok())
+            .filter(|last| last.archived.is_none() && matches!(last.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Queued));
+        if let Some(last) = still {
+            return Err(format!("{} a run, as “{}”, which its last run started, isn't done yet.", crate::schedules::SKIPPED, last.title));
+        }
+        self.create_picked(&schedule.project_id, &schedule.prompt, Picks::default()).map(|view| view.agent.id)
+    }
+
     /// Start a new agent on `prompt` in its own worktree, with what the composer picked for it.
     /// Returns at once; the worktree is prepared and the agent started in the background.
     pub fn create_picked(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks) -> Result<AgentView, String> {
@@ -1223,12 +1245,16 @@ impl AgentManager {
             _ => None,
         };
         let base_branch = below.as_ref().map(|below| below.branch.clone()).or(base_branch);
-        if let Some(after) = &after {
-            let first = self.agent(after).map_err(|_| "The task it should follow no longer exists.".to_string())?;
-            if first.project_id != project_id || first.role == Role::Reviewer {
-                return Err("It can only follow another task of the same project.".into());
+        let after = match after {
+            Some(after) => {
+                let first = self.agent(&after).map_err(|_| "The task it should follow no longer exists.".to_string())?;
+                if first.project_id != project_id || first.role == Role::Reviewer {
+                    return Err("It can only follow another task of the same project.".into());
+                }
+                follows(&first)?.then_some(after)
             }
-        }
+            None => None,
+        };
         check_effort(effort.as_deref())?;
         check_permission_mode(permission_mode.as_deref())?;
         let prompt = prompt.trim();
@@ -1315,6 +1341,7 @@ impl AgentManager {
             looking: false,
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: pull_request::Watch::default(),
+            merged: false,
             closes: None,
             check: check::CheckState::default(),
             merge_when_ready: auto_merge::MergeWhenReady::default(),
@@ -1635,6 +1662,14 @@ impl AgentManager {
         let agent = self.agent(id)?;
         self.settle_before_finishing(&agent).await?;
         let agent = self.agent(id)?;
+        // Commits pushed to a pull request that was merged or closed would go nowhere.
+        if let Some(url) = &agent.pull_request
+            && let Err(refused) = self.pull_request_takes_pushes(id, url).await
+        {
+            self.note(id, format!("Couldn't push to the pull request: {refused}"), true)?;
+            self.emit_agent(id);
+            return Err(refused);
+        }
         // An empty message is written from the changes: from the whole branch for a new pull
         // request, whose title and description it becomes.
         let message = self.message_or_written(&agent, message, agent.pull_request.is_none()).await;
@@ -1683,6 +1718,7 @@ impl AgentManager {
         let (text, is_error) = match &outcome {
             Ok(url) if had_one => (format!("Pushed to the pull request: {url}"), false),
             Ok(url) => (format!("Opened a pull request: {url}"), false),
+            Err(error) if had_one => (format!("Couldn't push to the pull request: {error}"), true),
             Err(error) => (format!("Couldn't open a pull request: {error}"), true),
         };
         let url = outcome.as_ref().ok().cloned();
@@ -1890,11 +1926,17 @@ impl AgentManager {
 
         let repo = project.path.clone();
         let merging = agent.clone();
+        let pull_base = self.options.lock().unwrap().pull_base;
         // Another task merged into the same base branch waits: both fast-forward the project's checkout.
         let checkout = self.merging_into(&project.path).await;
         let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
             let agent = merging;
             git::check_worktree(&agent.worktree, &agent.branch)?;
+            // Pull requests merged on GitHub since: the base takes them first, as a new task's
+            // does, or else the push after the merge would be refused.
+            if pull_base {
+                git::catch_up(&repo, &agent.base_branch);
+            }
             let committed = git::commit_reviewed(&agent.worktree, &message, reviewed.as_deref())?;
             let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
             if let Err(error) = git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch) {
@@ -1944,7 +1986,7 @@ impl AgentManager {
                 self.release(id).await;
                 self.followers_go(id);
                 self.ended_as(&agent, if rebased { &stack::Left::Rebased } else { &stack::Left::Merged });
-                self.forget(id);
+                self.leave_merged(id);
                 self.refresh_project(&project.id);
                 Ok(summary)
             }
@@ -1997,7 +2039,7 @@ impl AgentManager {
             .map_err(|e| e.to_string())??;
         }
         self.release(id).await;
-        self.followers_held(id);
+        self.followers_held(id, "was discarded");
         if let Ok(gone) = self.agent(id) {
             self.ended(&gone, false);
         }
@@ -3692,6 +3734,21 @@ fn check_permission_mode(mode: Option<&str>) -> Result<(), String> {
         Some(mode) if !crate::config::PERMISSION_MODES.contains(&mode) => Err(format!("Unknown permission mode: {mode}")),
         _ => Ok(()),
     }
+}
+
+/// Whether a new task waits for `first` to be merged: not once it was, and refused when it
+/// can't be, as the new task would wait for ever.
+fn follows(first: &Agent) -> Result<bool, String> {
+    if first.merged || first.pull_request_watch.state == "MERGED" {
+        return Ok(false);
+    }
+    if first.archived.is_some() {
+        return Err(format!("“{}” is archived, so it won't be merged. Restore it first, or start this task right away.", first.title));
+    }
+    if first.pull_request_watch.state == "CLOSED" {
+        return Err(format!("“{}” had its pull request closed without being merged. Start this task right away instead.", first.title));
+    }
+    Ok(true)
 }
 
 /// Only Claude Code's own levels reach its command line; empty means its default.

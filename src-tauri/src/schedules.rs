@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::clock::Stamp;
 use crate::config::Config;
 
+/// What a run skipped on purpose says first, rather than a reason it failed.
+pub const SKIPPED: &str = "Skipped";
+
 /// How often Vixen looks for schedules that are due.
 pub const INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -42,6 +45,9 @@ pub struct Schedule {
     pub weekday: u8,
     /// Switched on; one that's off waits until it's switched on again.
     pub on: bool,
+    /// Starts a run even while the task its last run started isn't done.
+    #[serde(default)]
+    pub overlap: bool,
     pub created_at: Stamp,
     #[serde(default)]
     pub last_run: Option<Stamp>,
@@ -51,6 +57,9 @@ pub struct Schedule {
     /// The task its last run started.
     #[serde(default)]
     pub last_agent: Option<String>,
+    /// Why its last run was skipped, such as the task before it still working.
+    #[serde(default)]
+    pub last_skipped: Option<String>,
     /// The moment its last run on its own stood for. A run missed while the Mac slept starts
     /// late, and stands for the next moment instead when that's only minutes away, so it
     /// doesn't start twice in a few minutes.
@@ -80,6 +89,9 @@ pub struct ScheduleInput {
     pub time: String,
     pub weekday: u8,
     pub on: bool,
+    /// Older screens leave it out: runs then don't overlap.
+    #[serde(default)]
+    pub overlap: bool,
 }
 
 /// The schedules that read back, leaving out any that don't, such as one a newer Vixen saved.
@@ -224,11 +236,13 @@ pub fn save(schedules: &mut Vec<Schedule>, input: ScheduleInput) -> Result<Strin
         time: format!("{hour:02}:{minute:02}"),
         weekday: input.weekday,
         on: input.on,
+        overlap: input.overlap,
         created_at,
         last_run: kept.as_ref().and_then(|old| old.last_run),
         last_error,
         // Moved to other times, the moment the last run stood for says nothing about the new ones.
         last_slot: kept.as_ref().filter(|old| old.created_at == created_at).and_then(|old| old.last_slot),
+        last_skipped: kept.as_ref().and_then(|old| old.last_skipped.clone()),
         last_agent: kept.and_then(|old| old.last_agent),
     };
     match existing {
@@ -242,9 +256,15 @@ pub fn save(schedules: &mut Vec<Schedule>, input: ScheduleInput) -> Result<Strin
 /// Note a run of the schedule: the task it started, or why it couldn't.
 pub fn note_run(schedule: &mut Schedule, at: Stamp, started: Result<String, String>) {
     schedule.last_run = Some(at);
+    schedule.last_skipped = None;
     match started {
         Ok(agent) => {
             schedule.last_agent = Some(agent);
+            schedule.last_error = None;
+        }
+        // Not a failure: the task before it keeps going, and the next run starts once it's done.
+        Err(why) if why.starts_with(SKIPPED) => {
+            schedule.last_skipped = Some(why);
             schedule.last_error = None;
         }
         Err(error) => schedule.last_error = Some(error),
@@ -343,12 +363,27 @@ mod tests {
             time: time.into(),
             weekday: 1,
             on: true,
+            overlap: false,
             created_at: Stamp::from_millis(at("2026-12-01T00:00").timestamp().as_millisecond()).unwrap(),
             last_run: None,
             last_error: None,
             last_agent: None,
+            last_skipped: None,
             last_slot: None,
         }
+    }
+
+    #[test]
+    fn a_skipped_run_is_noted_as_skipped_not_as_a_failure_and_keeps_the_task_it_waits_for() {
+        let mut nightly = schedule(Repeat::Daily, "09:00");
+        note_run(&mut nightly, stamp("2026-12-02T09:00"), Ok("task-1".into()));
+        note_run(&mut nightly, stamp("2026-12-03T09:00"), Err(format!("{SKIPPED} a run, as “Nightly” isn't done yet.")));
+        assert_eq!((nightly.last_agent.as_deref(), nightly.last_error.as_deref()), (Some("task-1"), None));
+        assert!(nightly.last_skipped.as_deref().is_some_and(|why| why.starts_with("Skipped")));
+        note_run(&mut nightly, stamp("2026-12-04T09:00"), Err("That project is gone.".into()));
+        assert_eq!((nightly.last_skipped.as_deref(), nightly.last_error.as_deref()), (None, Some("That project is gone.")));
+        note_run(&mut nightly, stamp("2026-12-05T09:00"), Ok("task-2".into()));
+        assert_eq!((nightly.last_agent.as_deref(), nightly.last_error.as_deref(), nightly.last_skipped.as_deref()), (Some("task-2"), None, None));
     }
 
     fn config_with(schedules: Vec<Schedule>) -> Mutex<Config> {
@@ -431,6 +466,7 @@ mod tests {
             time: "09:00".into(),
             weekday: 1,
             on,
+            overlap: false,
         };
         save(&mut schedules, input(false)).unwrap();
         assert!(!schedules[0].is_due(&at("2026-12-18T12:00")));
@@ -456,6 +492,7 @@ mod tests {
             time: time.into(),
             weekday: 1,
             on: true,
+            overlap: false,
         };
         save(&mut schedules, moved(Repeat::Daily, &earlier)).unwrap();
         assert!(!schedules[0].is_due(&now), "its new time passed before it was picked");
@@ -479,6 +516,7 @@ mod tests {
             time: "25:00".into(),
             weekday: 1,
             on: true,
+            overlap: false,
         };
         assert!(save(&mut schedules, input.clone()).unwrap_err().contains("09:00"));
         input.time = "7:05".into();
@@ -581,6 +619,7 @@ mod tests {
             time: "09:00".into(),
             weekday: 1,
             on: true,
+            overlap: false,
         };
         assert!(input.check_project(false).is_err(), "it can't be switched on");
         input.on = false;
@@ -599,6 +638,7 @@ mod tests {
             time: "09:00".into(),
             weekday: 1,
             on: true,
+            overlap: false,
         };
         assert_eq!(input.validate(), Ok(()));
         input.prompt = "x".repeat(20_001);
@@ -618,6 +658,7 @@ mod tests {
             time: time.into(),
             weekday: 1,
             on: true,
+            overlap: false,
         };
         let mut schedules = vec![failed.clone()];
         save(&mut schedules, input("Renamed", "shop", "9:00")).unwrap();
@@ -656,6 +697,22 @@ mod tests {
         let old: Schedule = serde_json::from_value(json).unwrap();
         assert_eq!(old.last_slot, None);
         assert!(!old.is_due(&at("2026-12-18T10:00")) && old.is_due(&at("2026-12-19T09:01")));
+    }
+
+    #[test]
+    fn schedules_saved_before_overlapping_runs_load_without_them_and_saving_keeps_the_choice() {
+        let mut json = serde_json::to_value(schedule(Repeat::Daily, "09:00")).unwrap();
+        json.as_object_mut().unwrap().remove("overlap");
+        let old: Schedule = serde_json::from_value(json).unwrap();
+        assert!(!old.overlap);
+        let input: ScheduleInput = serde_json::from_value(serde_json::json!({
+            "id": "", "name": "Lint", "project_id": "shop", "prompt": "Run the linter", "repeat": "hourly", "time": "09:00", "weekday": 1, "on": true
+        }))
+        .unwrap();
+        assert!(!input.overlap, "an older screen's input leaves it off");
+        let mut schedules = Vec::new();
+        let id = save(&mut schedules, ScheduleInput { overlap: true, ..input }).unwrap();
+        assert!(schedules.iter().find(|saved| saved.id == id).unwrap().overlap);
     }
 
     #[test]

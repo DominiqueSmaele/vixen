@@ -12,10 +12,12 @@ function schedule(fields: Partial<ScheduleView> = {}): ScheduleView {
         time: '09:00',
         weekday: 1,
         on: true,
+        overlap: false,
         created_at: '2026-12-01T10:00:00+01:00',
         last_run: null,
         last_error: null,
         last_agent: null,
+        last_skipped: null,
         next_run: null,
         ...fields,
     };
@@ -42,6 +44,9 @@ test('a schedule’s summary names its project and what comes next, or why its l
     expect(scheduleSummary(schedule({ next_run: next }), 'shop', now)).toBe('Every day at 09:00 · shop · next tomorrow at 09:00');
     expect(scheduleSummary(schedule({ on: false }), null, now)).toBe('Every day at 09:00 · project removed · off');
     expect(scheduleSummary(schedule({ next_run: next, last_error: 'That project is gone.' }), 'shop', now)).toContain('last run failed: That project is gone.');
+    const skipped = scheduleSummary(schedule({ next_run: next, last_skipped: 'Skipped a run, as “Tidy up” isn’t done yet.' }), 'shop', now);
+    expect(skipped, 'a skip is no failure').not.toContain('failed');
+    expect(skipped).toContain('Skipped a run, as “Tidy up” isn’t done yet · next');
 });
 
 test('a schedule made from the composer takes its first line as the name', () => {
@@ -54,6 +59,7 @@ test('a schedule made from the composer takes its first line as the name', () =>
         time: '09:00',
         weekday: 1,
         on: true,
+        overlap: false,
     });
 });
 

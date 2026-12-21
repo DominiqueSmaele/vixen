@@ -145,6 +145,10 @@ budget_usd: number | null,
  */
 pull_request_watch: Watch, 
 /**
+ * Its work was merged: here, by merging when ready, or on GitHub.
+ */
+merged: boolean, 
+/**
  * The line that closes the issue it started from, for its pull request's description.
  */
 closes: string | null, 

@@ -39,6 +39,16 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'shortcuts', keys: '⌘/', label: 'Keyboard shortcuts' },
 ];
 
+/**
+ * What a shortcut does while the keyboard is in the terminal: ⌘K clears it, as in macOS's
+ * terminals, and ⌘. and ⌘F are the terminal's, so they don't stop the agent or search tasks.
+ */
+export function inTerminal(action: Action): Action | 'clear-terminal' | null {
+    if (action === 'palette') return 'clear-terminal';
+    if (action === 'stop' || action === 'find-task') return null;
+    return action;
+}
+
 /** The keys of an action, as ⌘K and ⌘/ show them. */
 export function keysOf(action: Action): string {
     return SHORTCUTS.find((shortcut) => shortcut.action === action)?.keys ?? '';

@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { SHORTCUTS, actionFor, keysOf, listKeyFor, stepTask, togglesPlan } from '../shortcuts-logic.ts';
+import { SHORTCUTS, actionFor, inTerminal, keysOf, listKeyFor, stepTask, togglesPlan } from '../shortcuts-logic.ts';
 import type { Press } from '../shortcuts-logic.ts';
 
 const press = (key: string, more: Partial<Press> = {}): Press => ({ key, metaKey: true, shiftKey: false, altKey: false, ctrlKey: false, ...more });
@@ -15,6 +15,14 @@ test('the common Mac shortcuts each do one thing', () => {
     expect(actionFor(press('4'))).toBe('webhooks');
     expect(actionFor(press('/'))).toBe('shortcuts');
     expect(actionFor(press('L', { key: 'L' })), 'with Caps Lock on too').toBe('focus-message');
+});
+
+test('in the terminal ⌘K clears it, ⌘. and ⌘F are left to it, and the rest still work', () => {
+    expect(inTerminal('palette')).toBe('clear-terminal');
+    expect(inTerminal('stop')).toBe(null);
+    expect(inTerminal('find-task')).toBe(null);
+    expect(inTerminal('terminal'), '⌘J still hides it').toBe('terminal');
+    expect(inTerminal('new-task')).toBe('new-task');
 });
 
 test('tasks are stepped through with ⌥⌘ and the arrows, or ⌘⇧ and the brackets wherever they sit', () => {
