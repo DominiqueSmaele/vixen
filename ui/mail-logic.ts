@@ -114,5 +114,17 @@ function anchorName(href: string | null): string | null {
     }
 }
 
-export { anchorName, issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, SCHEMES };
+/** The bare address in a header's recipient, such as `ada@example.com` in `Ada <Ada@Example.com>`, lowercased to compare. */
+function bareAddress(recipient: string): string {
+    const bracketed = /<([^<>]*)>\s*$/.exec(recipient);
+    return (bracketed ? bracketed[1] : recipient).trim().toLowerCase();
+}
+
+/** Who the mail was sent to without being named in To or Cc: its Bcc recipients, as the envelope has them. */
+function bccRecipients(envelope: string[], to: string[], cc: string[]): string[] {
+    const named = new Set([...to, ...cc].map(bareAddress));
+    return envelope.filter((address) => !named.has(bareAddress(address)));
+}
+
+export { anchorName, bccRecipients, issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, SCHEMES };
 export type { Scheme };

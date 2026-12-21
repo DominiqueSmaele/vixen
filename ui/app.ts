@@ -616,7 +616,7 @@ function renderMailDetail() {
     const mail = detail.summary;
     const recipients = [`To ${mail.to.join(', ')}`];
     if (detail.cc.length) recipients.push(`Cc ${detail.cc.join(', ')}`);
-    const bcc = mail.envelope_to.filter((address) => !mail.to.some((to) => to.includes(address)) && !detail.cc.some((cc) => cc.includes(address)));
+    const bcc = MailLogic.bccRecipients(mail.envelope_to, mail.to, detail.cc);
     if (bcc.length) recipients.push(`Bcc ${bcc.join(', ')}`);
 
     const attachments = detail.attachments

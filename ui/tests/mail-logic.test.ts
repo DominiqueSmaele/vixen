@@ -90,3 +90,10 @@ test('a link to a place inside the mail is told apart from one that leaves it', 
     expect(logic.anchorName('https://shop.test/#top')).toBeNull();
     expect(logic.anchorName(null)).toBeNull();
 });
+
+test('Bcc recipients are the envelope’s addresses named in neither To nor Cc, whatever their case', () => {
+    expect(logic.bccRecipients(['ada@example.com', 'boss@example.com'], ['Ada <ada@example.com>'], [])).toEqual(['boss@example.com']);
+    expect(logic.bccRecipients(['ada@example.com'], ['Ada <Ada@Example.COM>'], []), 'case differs').toEqual([]);
+    expect(logic.bccRecipients(['a@example.com'], ['ada@example.com'], []), 'a different address that contains it').toEqual(['a@example.com']);
+    expect(logic.bccRecipients(['cc@example.com'], [], ['"Team, CC" <cc@example.com>'])).toEqual([]);
+});
