@@ -396,11 +396,16 @@ pub fn rebase_without(worktree: &Path, branch: &str, base_branch: &str, upstream
 /// they resolved; with `as_merge`, it's only kept when its files are what merging the branch
 /// with `base_branch` gives, as a merge's own changes are lost when it is made again.
 fn replay(worktree: &Path, branch: &str, base_branch: &str, rebase: &[&str], as_merge: bool) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     check_worktree(worktree, branch)?;
     let merges = has_merges(worktree, base_branch)?;
-    let parked = commit_all(worktree, "Vixen: work in progress")?;
+    // A message of its own, to tell the parked commit after the rebase: one left empty there, as
+    // when the base branch has the same changes, is dropped, and HEAD~1 is then a real commit.
+    let message = format!("Vixen: work in progress {}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let parked = commit_all(worktree, &message)?;
     let unpark = || {
-        if parked {
+        let on_top = run(worktree, &["log", "-1", "--format=%B", "HEAD"]).is_ok_and(|said| said.trim() == message);
+        if parked && on_top {
             let _ = run(worktree, &["reset", "--mixed", "--quiet", "HEAD~1"]);
         }
     };
@@ -819,6 +824,25 @@ pub mod tests {
         assert_eq!(run(&worktree, &["rev-parse", "HEAD"]).unwrap(), head, "nothing changed");
         assert_eq!(std::fs::read_to_string(worktree.join("resolved.txt")).unwrap(), "resolved in the merge\n");
         assert!(run(&worktree, &["status", "--porcelain"]).unwrap().contains("?? mine.txt"), "uncommitted work stays uncommitted");
+    }
+
+    #[test]
+    fn updating_keeps_every_commit_when_the_base_branch_already_has_the_uncommitted_changes() {
+        let test = TestRepo::new("update-empty-park");
+        let worktree = test.worktree("one");
+        create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        std::fs::write(worktree.join("own.txt"), "own\n").unwrap();
+        commit_all(&worktree, "Own work").unwrap();
+        // Main has the same change the worktree has uncommitted: parked, it is left empty.
+        std::fs::write(worktree.join("same.txt"), "same\n").unwrap();
+        std::fs::write(test.repo.join("same.txt"), "same\n").unwrap();
+        run(&test.repo, &["add", "."]).unwrap();
+        run(&test.repo, &["commit", "--quiet", "-m", "Same on main"]).unwrap();
+
+        rebase_onto(&worktree, "vixen/one", "main").unwrap();
+        assert_eq!(run(&worktree, &["log", "-1", "--format=%s"]).unwrap().trim(), "Own work", "the agent's commit stays committed");
+        assert_eq!(run(&worktree, &["status", "--porcelain"]).unwrap(), "", "nothing of main's became uncommitted");
+        assert!(worktree.join("same.txt").exists() && worktree.join("own.txt").exists());
     }
 
     #[test]
