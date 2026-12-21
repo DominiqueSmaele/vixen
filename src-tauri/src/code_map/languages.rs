@@ -4,13 +4,20 @@
 //! is a tree-sitter grammar and two queries on it, one for definitions and one for imports.
 
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
-use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
+use std::time::{Duration, Instant};
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, QueryCursorOptions, QueryCursorState, QueryMatch, StreamingIterator, Tree};
 
 /// The longest declaration kept for a definition; longer ones are cut with an ellipsis.
 const MAX_SIGNATURE: usize = 200;
 /// The longest doc line kept for a definition or a file.
 const MAX_DOC: usize = 160;
+/// The longest the map spends finding one file's definitions and imports. Real code takes
+/// well under a second; some broken files take hours, as 500 KB of `(` did.
+pub const MAX_QUERY_TIME: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -225,14 +232,45 @@ pub struct FileSymbols {
     pub imports: Vec<String>,
 }
 
-/// Read one file's definitions, imports and opening comment.
+/// Read one file's definitions, imports and opening comment, as the map does.
+#[cfg(test)]
 pub fn read(lang: Lang, source: &str) -> FileSymbols {
+    read_within(lang, source, MAX_QUERY_TIME).0
+}
+
+/// `read`, taking at most about `limit` to find definitions and imports: none, and they
+/// aren't looked for. False with it if that wasn't enough: then neither is known.
+pub fn read_within(lang: Lang, source: &str, limit: Duration) -> (FileSymbols, bool) {
     let lines = u32::try_from(source.lines().count()).unwrap_or(u32::MAX);
     let Some(tree) = lang.parse(source) else {
-        return FileSymbols { lang, lines, too_big: false, about: None, symbols: Vec::new(), imports: Vec::new() };
+        return (FileSymbols { lang, lines, too_big: false, about: None, symbols: Vec::new(), imports: Vec::new() }, true);
     };
     let root = tree.root_node();
-    FileSymbols { lang, lines, too_big: false, about: about(lang, root, source), symbols: definitions(lang, root, source), imports: imports(lang, root, source) }
+    let about = about(lang, root, source);
+    let deadline = Instant::now() + limit;
+    // Out of time: neither is known, rather than some. With no time at all, neither is looked for.
+    let found = (!limit.is_zero()).then(|| (definitions(lang, root, source, deadline), imports(lang, root, source, deadline)));
+    let Some((Some(symbols), Some(imports))) = found else {
+        return (FileSymbols { lang, lines, too_big: false, about, symbols: Vec::new(), imports: Vec::new() }, false);
+    };
+    (FileSymbols { lang, lines, too_big: false, about, symbols, imports }, true)
+}
+
+/// Call `each` with every match of `query` in `root`. False if `deadline` passed first: then
+/// it stopped, and `each` didn't see them all.
+fn each_match<'tree>(query: &Query, root: Node<'tree>, source: &str, deadline: Instant, mut each: impl FnMut(&QueryMatch<'_, 'tree>)) -> bool {
+    let late = Cell::new(false);
+    // Tree-sitter asks after each bit of work, about a thousand steps through the tree.
+    let mut progress = |_: &QueryCursorState| {
+        late.set(Instant::now() >= deadline);
+        if late.get() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    };
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches_with_options(query, root, source.as_bytes(), QueryCursorOptions::new().progress_callback(&mut progress));
+    while let Some(found) = matches.next() {
+        each(found);
+    }
+    !late.get()
 }
 
 /// Whether the text from `start` to `end` is a name in code: not inside a comment or a
@@ -257,13 +295,12 @@ struct Found<'tree> {
     pattern: usize,
 }
 
-fn definitions(lang: Lang, root: Node, source: &str) -> Vec<Symbol> {
+/// The file's definitions; None if `deadline` passed first.
+fn definitions(lang: Lang, root: Node, source: &str, deadline: Instant) -> Option<Vec<Symbol>> {
     let query = &lang.queries().definitions;
     let names = query.capture_names();
     let mut found: Vec<Found> = Vec::new();
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, root, source.as_bytes());
-    while let Some(found_match) = matches.next() {
+    let finished = each_match(query, root, source, deadline, |found_match| {
         let (mut node, mut name, mut kind, mut name_row) = (None, None, None, 0);
         for capture in found_match.captures() {
             let capture_name = names.get(usize::try_from(capture.index).unwrap_or(usize::MAX)).copied().unwrap_or_default();
@@ -278,20 +315,27 @@ fn definitions(lang: Lang, root: Node, source: &str) -> Vec<Symbol> {
             let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
             found.push(Found { node, name, name_row, kind, pattern: found_match.pattern_index });
         }
+    });
+    if !finished {
+        return None;
     }
     // Outer definitions first, so each one's container comes before it.
     found.sort_by_key(|item| (item.node.start_byte(), std::cmp::Reverse(item.node.end_byte()), item.pattern));
-    found.dedup_by(|later, earlier| later.node.id() == earlier.node.id());
+    // One node may define several names, as PHP's `const A = 1, B = 2;` does: each is kept.
+    let mut seen = HashSet::new();
+    found.retain(|item| seen.insert((item.node.id(), item.name.clone())));
 
     let mut symbols: Vec<Symbol> = Vec::new();
-    // The definitions the current one may be inside, outermost first, as indexes into `symbols`.
-    let mut open: Vec<(usize, usize)> = Vec::new();
+    // The definitions the current one may be inside, outermost first: indexes into `symbols`,
+    // with their nodes' ids and ends.
+    let mut open: Vec<(usize, usize, usize)> = Vec::new();
     for item in found {
         let (start, end) = (item.node.start_byte(), item.node.end_byte());
-        while open.last().is_some_and(|&(_, open_end)| start >= open_end) {
+        // Names the same node defines are side by side, not one inside the other.
+        while open.last().is_some_and(|&(_, open_node, open_end)| start >= open_end || open_node == item.node.id()) {
             open.pop();
         }
-        let parent = open.last().map(|&(index, _)| index);
+        let parent = open.last().map(|&(index, ..)| index);
         // What's defined inside a function is its own business, not part of the file's outline.
         if parent.is_some_and(|index| symbols[index].kind.is_function()) {
             continue;
@@ -300,7 +344,7 @@ fn definitions(lang: Lang, root: Node, source: &str) -> Vec<Symbol> {
             (Kind::Function, Some(index)) if symbols[index].kind.holds_members() => Kind::Method,
             (kind, _) => kind,
         };
-        open.push((symbols.len(), end));
+        open.push((symbols.len(), item.node.id(), end));
         symbols.push(Symbol {
             name: item.name,
             kind,
@@ -312,27 +356,46 @@ fn definitions(lang: Lang, root: Node, source: &str) -> Vec<Symbol> {
             parent: parent.and_then(|index| u32::try_from(index).ok()),
         });
     }
-    symbols
+    Some(symbols)
 }
 
-fn imports(lang: Lang, root: Node, source: &str) -> Vec<String> {
+/// What the file imports; None if `deadline` passed first.
+fn imports(lang: Lang, root: Node, source: &str, deadline: Instant) -> Option<Vec<String>> {
     let query = &lang.queries().imports;
     let mut imports: Vec<String> = Vec::new();
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, root, source.as_bytes());
-    while let Some(found_match) = matches.next() {
+    let finished = each_match(query, root, source, deadline, |found_match| {
         for capture in found_match.captures().iter().filter(|capture| query.capture_names().get(usize::try_from(capture.index).unwrap_or(usize::MAX)) == Some(&"import")) {
             let Ok(text) = capture.node.utf8_text(source.as_bytes()) else { continue };
             let text = text.trim().trim_matches(['"', '\'', '`']);
-            let written = if capture.node.kind() == "identifier" && lang == Lang::Rust { vec![format!("self::{text}")] } else { expand(lang, text) };
+            let written = if capture.node.kind() == "identifier" && lang == Lang::Rust {
+                vec![format!("self::{text}")]
+            } else if lang == Lang::Python && !text.is_empty() && text.chars().all(|character| character == '.') {
+                python_from_package(capture.node, text, source)
+            } else {
+                expand(lang, text)
+            };
             for import in written {
                 if !import.is_empty() && !imports.contains(&import) {
                     imports.push(import);
                 }
             }
         }
-    }
-    imports
+    });
+    finished.then_some(imports)
+}
+
+/// What Python's `from . import a, b as c` imports: `.a` and `.b`, each a module of the package
+/// `dots` names or else something its `__init__.py` defines. `from . import *` is the package.
+fn python_from_package(module: Node, dots: &str, source: &str) -> Vec<String> {
+    let Some(statement) = module.parent() else { return vec![dots.to_string()] };
+    let mut cursor = statement.walk();
+    let names: Vec<String> = statement
+        .children_by_field_name("name", &mut cursor)
+        .filter_map(|name| if name.kind() == "aliased_import" { name.child_by_field_name("name") } else { Some(name) })
+        .filter_map(|name| name.utf8_text(source.as_bytes()).ok())
+        .map(|name| format!("{dots}{name}"))
+        .collect();
+    if names.is_empty() { vec![dots.to_string()] } else { names }
 }
 
 /// One import as the separate paths it names: Rust's `a::{b, c::d}` is `a::b` and `a::c::d`,
@@ -460,9 +523,14 @@ fn last_row(node: Node) -> usize {
     if end.column == 0 && end.row > node.start_position().row { end.row - 1 } else { end.row }
 }
 
+/// The first line of the docstring that opens `body`, a Python class's or function's.
 fn docstring(body: Node, source: &str) -> Option<String> {
-    let first = body.named_child(0)?;
-    let string = if first.kind() == "expression_statement" { first.named_child(0)? } else { first };
+    string_summary(body.named_child(0)?, source)
+}
+
+/// The first line of `statement`, if it is a string on its own: a docstring where it opens a body.
+fn string_summary(statement: Node, source: &str) -> Option<String> {
+    let string = if statement.kind() == "expression_statement" { statement.named_child(0)? } else { statement };
     (string.kind() == "string").then(|| summary(string.utf8_text(source.as_bytes()).ok()?)).flatten()
 }
 
@@ -472,8 +540,9 @@ fn about(lang: Lang, root: Node, source: &str) -> Option<String> {
     let mut comments = String::new();
     for child in root.named_children(&mut cursor) {
         match child.kind() {
-            // PHP's opening tag comes before the comment.
-            "php_tag" | "text" => {}
+            // PHP's opening tag comes before the comment, and so does a script's `#!` line.
+            "php_tag" | "text" | "hash_bang_line" => {}
+            "comment" if child.utf8_text(source.as_bytes()).unwrap_or_default().starts_with("#!") => {}
             kind if kind.contains("comment") => {
                 let text = child.utf8_text(source.as_bytes()).unwrap_or_default().trim_end();
                 // In Rust only `//!` is about the file; `///` is about what follows it.
@@ -486,7 +555,8 @@ fn about(lang: Lang, root: Node, source: &str) -> Option<String> {
                     break;
                 }
             }
-            "expression_statement" if lang == Lang::Python && comments.is_empty() => return docstring(root, source),
+            // Past any licence comment above it, so not necessarily the file's first statement.
+            "expression_statement" if lang == Lang::Python && comments.is_empty() => return string_summary(child, source),
             _ => break,
         }
     }
@@ -635,7 +705,7 @@ const GO_DEFINITIONS: &str = r"
 (type_spec name: (type_identifier) @name type: (interface_type)) @interface
 (type_spec name: (type_identifier) @name) @type
 (type_alias name: (type_identifier) @name) @type
-(source_file (const_declaration (const_spec name: (identifier) @name) @constant))
+(source_file (const_declaration (const_spec (identifier) @name) @constant))
 ";
 
 const GO_IMPORTS: &str = r"

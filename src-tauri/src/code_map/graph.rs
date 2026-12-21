@@ -52,7 +52,7 @@ pub struct GraphImport {
 pub struct CodeGraph {
     pub files: Vec<GraphFile>,
     pub imports: Vec<GraphImport>,
-    /// Files the map knows that the graph leaves out, as there are too many to show.
+    /// The project's files the graph leaves out: too many to show, or more than the map holds.
     pub left_out: u32,
 }
 
@@ -120,7 +120,8 @@ fn graph_of(snapshot: &Snapshot, most: usize) -> CodeGraph {
         })
         .collect();
     let imports = links.into_iter().filter_map(|((from, to), names)| Some(GraphImport { from: *position.get(&from)?, to: *position.get(&to)?, names })).collect();
-    CodeGraph { files: graph_files, imports, left_out: u32::try_from(snapshot.files.len() - kept.len()).unwrap_or(u32::MAX) }
+    let left_out = snapshot.left_out + (snapshot.files.len() - kept.len());
+    CodeGraph { files: graph_files, imports, left_out: u32::try_from(left_out).unwrap_or(u32::MAX) }
 }
 
 #[cfg(test)]
@@ -177,5 +178,13 @@ mod tests {
         assert_eq!(graph.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["cart.ts", "main.ts"], "equally connected: the first in path order");
         assert_eq!(graph.imports, [GraphImport { from: 1, to: 0, names: vec!["cart".into()] }]);
         assert_eq!(graph.left_out, 2);
+    }
+
+    #[test]
+    fn files_the_map_itself_left_out_count_as_left_out_of_the_graph() {
+        let mut map = snapshot(&[("cart.ts", Lang::TypeScript, CART), ("main.ts", Lang::TypeScript, MAIN), ("money.ts", Lang::TypeScript, MONEY)]);
+        map.left_out = 5;
+        assert_eq!(graph(&map).left_out, 5, "all the map holds is shown");
+        assert_eq!(graph_of(&map, 2).left_out, 6, "one more than the graph shows");
     }
 }
