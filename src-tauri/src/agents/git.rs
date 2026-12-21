@@ -382,29 +382,47 @@ pub fn check_worktree(worktree: &Path, branch: &str) -> Result<(), String> {
 /// committed for the rebase and uncommitted again after. On a conflict nothing changes and
 /// the error names the files.
 pub fn rebase_onto(worktree: &Path, branch: &str, base_branch: &str) -> Result<String, String> {
-    replay(worktree, branch, base_branch, &["rebase", base_branch])
+    replay(worktree, branch, base_branch, &["rebase", base_branch], true)
 }
 
 /// Like `rebase_onto`, leaving out the commits `upstream` has: they belonged to a task that was
 /// thrown away. Only what came after them goes on top of `base_branch`.
 pub fn rebase_without(worktree: &Path, branch: &str, base_branch: &str, upstream: &str) -> Result<String, String> {
-    replay(worktree, branch, base_branch, &["rebase", "--onto", base_branch, upstream])
+    replay(worktree, branch, base_branch, &["rebase", "--onto", base_branch, upstream], false)
 }
 
-fn replay(worktree: &Path, branch: &str, base_branch: &str, rebase: &[&str]) -> Result<String, String> {
+/// Rebase as `rebase` says. A branch with merges of its own, such as a lead's of its workers, is
+/// rebased with them (`--rebase-merges`) rather than flattened, which would bring back conflicts
+/// they resolved; with `as_merge`, it's only kept when its files are what merging the branch
+/// with `base_branch` gives, as a merge's own changes are lost when it is made again.
+fn replay(worktree: &Path, branch: &str, base_branch: &str, rebase: &[&str], as_merge: bool) -> Result<String, String> {
     check_worktree(worktree, branch)?;
+    let merges = has_merges(worktree, base_branch)?;
     let parked = commit_all(worktree, "Vixen: work in progress")?;
     let unpark = || {
         if parked {
             let _ = run(worktree, &["reset", "--mixed", "--quiet", "HEAD~1"]);
         }
     };
-    if let Err(error) = run(worktree, rebase) {
+    let old_tip = run(worktree, &["rev-parse", "HEAD"])?.trim().to_string();
+    let mut rebase = rebase.to_vec();
+    if merges {
+        rebase.insert(1, "--rebase-merges");
+    }
+    if let Err(error) = run(worktree, &rebase) {
         let conflicted = run(worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
         let _ = run(worktree, &["rebase", "--abort"]);
         unpark();
         let files: Vec<&str> = conflicted.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
         return Err(if files.is_empty() { format!("It conflicts with {base_branch}.\n\n{error}") } else { format!("It conflicts with {base_branch} in {}.", files.join(", ")) });
+    }
+    if merges && as_merge && merged_tree(worktree, base_branch, &old_tip) != run(worktree, &["rev-parse", "HEAD^{tree}"]).ok().map(|tree| tree.trim().to_string()) {
+        // Every file was in a commit, so going back to the old tip loses nothing.
+        run(worktree, &["reset", "--hard", "--quiet", &old_tip])?;
+        unpark();
+        return Err(format!(
+            "Its branch has merges with changes of their own that rebasing onto {base_branch} would lose, so nothing was changed. Ask the agent to merge {base_branch} into its branch instead."
+        ));
     }
     unpark();
     Ok(run(worktree, &["rev-parse", base_branch])?.trim().to_string())
@@ -449,12 +467,30 @@ pub fn merge(repo: &Path, worktree: &Path, branch: &str, target: &str) -> Result
         return Err(format!("The project is on '{checked_out}', not '{target}'. Switch back to '{target}' before merging."));
     }
 
-    if let Err(error) = run(worktree, &["rebase", target]) {
+    // A branch with merges of its own, such as a lead's of its workers, takes `target` in with a
+    // merge: rebasing would flatten them, losing what only a merge changed.
+    if has_merges(worktree, target)? {
+        if let Err(error) = run(worktree, &["merge", "--no-edit", target]) {
+            let _ = run(worktree, &["merge", "--abort"]);
+            return Err(format!("The branch conflicts with '{target}'. Ask the agent to merge '{target}' into its branch and resolve it.\n\n{error}"));
+        }
+    } else if let Err(error) = run(worktree, &["rebase", target]) {
         let _ = run(worktree, &["rebase", "--abort"]);
         return Err(format!("The branch conflicts with '{target}'. Ask the agent to rebase onto '{target}' and resolve it.\n\n{error}"));
     }
 
     run(repo, &["merge", "--ff-only", branch]).map(|_| ())
+}
+
+/// Whether the worktree's branch has merge commits that `base` doesn't, as a lead's of its workers.
+fn has_merges(worktree: &Path, base: &str) -> Result<bool, String> {
+    Ok(run(worktree, &["rev-list", "--merges", "--count", &format!("{base}..HEAD")])?.trim() != "0")
+}
+
+/// The files merging `ours` and `theirs` gives, as a tree; None when they conflict.
+fn merged_tree(dir: &Path, ours: &str, theirs: &str) -> Option<String> {
+    let tree = run(dir, &["--no-optional-locks", "merge-tree", "--write-tree", "--no-messages", ours, theirs]).ok()?;
+    tree.lines().next().map(str::to_string)
 }
 
 pub fn has_remote(repo: &Path) -> bool {
@@ -729,6 +765,60 @@ pub mod tests {
         assert!(test.repo.join("feature.txt").exists());
         let log = run(&test.repo, &["log", "--format=%s"]).unwrap();
         assert_eq!(log.lines().collect::<Vec<_>>(), vec!["Add feature", "Other", "Initial"]);
+    }
+
+    /// A lead's worktree whose branch merged a worker's, with `extra` written in the merge itself
+    /// as when a conflict was resolved there; main then moves on. Returns the worktree.
+    fn lead_with_a_merge(test: &TestRepo, extra: Option<&str>) -> PathBuf {
+        let worktree = test.worktree("lead");
+        create_worktree(&test.repo, &worktree, "vixen/lead", "main").unwrap();
+        run(&test.repo, &["branch", "vixen/worker", "main"]).unwrap();
+        let worker = test.worktree("worker");
+        add_worktree(&test.repo, &worker, "vixen/worker").unwrap();
+        std::fs::write(worker.join("worker.txt"), "worker\n").unwrap();
+        commit_all(&worker, "Worker's part").unwrap();
+        std::fs::write(worktree.join("lead.txt"), "lead\n").unwrap();
+        commit_all(&worktree, "Lead's part").unwrap();
+        run(&worktree, &["merge", "--quiet", "--no-commit", "vixen/worker"]).unwrap();
+        if let Some(extra) = extra {
+            std::fs::write(worktree.join("resolved.txt"), extra).unwrap();
+            run(&worktree, &["add", "resolved.txt"]).unwrap();
+        }
+        run(&worktree, &["commit", "--quiet", "--no-edit"]).unwrap();
+        std::fs::write(test.repo.join("main.txt"), "main\n").unwrap();
+        run(&test.repo, &["add", "."]).unwrap();
+        run(&test.repo, &["commit", "--quiet", "-m", "Main moved"]).unwrap();
+        worktree
+    }
+
+    #[test]
+    fn merging_a_leads_branch_keeps_what_only_its_merges_changed() {
+        let test = TestRepo::new("merge-lead-merges");
+        let worktree = lead_with_a_merge(&test, Some("resolved in the merge\n"));
+        merge(&test.repo, &worktree, "vixen/lead", "main").unwrap();
+        for file in ["lead.txt", "worker.txt", "main.txt"] {
+            assert!(test.repo.join(file).exists(), "{file}");
+        }
+        assert_eq!(std::fs::read_to_string(test.repo.join("resolved.txt")).unwrap(), "resolved in the merge\n", "a flattening rebase would drop this");
+    }
+
+    #[test]
+    fn updating_a_leads_branch_keeps_its_merges_and_refuses_when_that_would_lose_a_change() {
+        let test = TestRepo::new("update-lead-merges");
+        let worktree = lead_with_a_merge(&test, None);
+        rebase_onto(&worktree, "vixen/lead", "main").unwrap();
+        assert!(worktree.join("main.txt").exists() && worktree.join("worker.txt").exists());
+        assert_eq!(run(&worktree, &["rev-list", "--merges", "--count", "main..HEAD"]).unwrap().trim(), "1", "the merge is still a merge");
+
+        let test = TestRepo::new("update-lead-merges-changed");
+        let worktree = lead_with_a_merge(&test, Some("resolved in the merge\n"));
+        std::fs::write(worktree.join("mine.txt"), "uncommitted\n").unwrap();
+        let head = run(&worktree, &["rev-parse", "HEAD"]).unwrap();
+        let error = rebase_onto(&worktree, "vixen/lead", "main").unwrap_err();
+        assert!(error.contains("merge main into its branch"), "{error}");
+        assert_eq!(run(&worktree, &["rev-parse", "HEAD"]).unwrap(), head, "nothing changed");
+        assert_eq!(std::fs::read_to_string(worktree.join("resolved.txt")).unwrap(), "resolved in the merge\n");
+        assert!(run(&worktree, &["status", "--porcelain"]).unwrap().contains("?? mine.txt"), "uncommitted work stays uncommitted");
     }
 
     #[test]
