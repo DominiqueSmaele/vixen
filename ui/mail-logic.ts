@@ -104,6 +104,27 @@ function darkenedHtml(html: string, scheme: Scheme): string {
     return `${queries}<style>:root{color-scheme:light;background:#fff;${invert}}img,picture,video,svg,[style*="background-image"]{${invert}}</style>`;
 }
 
+/** A policy that lets no script in the mail run (no `<script>`, `onclick=` or `javascript:` link) and no frame load in it. */
+const LOCKED = `<meta http-equiv="Content-Security-Policy" content="script-src 'none'; frame-src 'none'">`;
+const LEADING_DOCTYPE = /^\uFEFF?\s*<!doctype[^>]*>/i;
+// Every `http-equiv`, wherever it is, so no quoting trick can keep a `<meta http-equiv="refresh">` working.
+const HTTP_EQUIV = /\bhttp-equiv\b/gi;
+
+/**
+ * What the mail's preview frame shows: the mail as the scheme darkens it, locked down. The
+ * preview's sandbox has to allow scripts, because WebKit runs no event listener in a document
+ * sandboxed without them, not even Vixen's own that open its links. So the lock does what the
+ * sandbox did: a policy that runs none of the mail's scripts, first, before anything the mail
+ * says (only a doctype goes before it, so the mail keeps its rendering mode); and the mail's
+ * `http-equiv`s made inert, because a sandbox that allows scripts obeys a meta refresh, which
+ * could reload the preview without end. Charset and compatibility metas mean nothing here.
+ */
+function previewHtml(html: string, scheme: Scheme): string {
+    const shown = darkenedHtml(html.replace(HTTP_EQUIV, 'data-inert-http-equiv'), scheme);
+    const doctype = LEADING_DOCTYPE.exec(shown)?.[0] ?? '';
+    return `${doctype}${LOCKED}${shown.slice(doctype.length)}`;
+}
+
 /** The place a link inside the mail points to, such as `top` for `#top`, or null for a link that leaves the mail. */
 function anchorName(href: string | null): string | null {
     if (!href?.startsWith('#')) return null;
@@ -126,5 +147,5 @@ function bccRecipients(envelope: string[], to: string[], cc: string[]): string[]
     return envelope.filter((address) => !named.has(bareAddress(address)));
 }
 
-export { anchorName, bccRecipients, issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, SCHEMES };
+export { anchorName, bccRecipients, issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, previewHtml, SCHEMES };
 export type { Scheme };
