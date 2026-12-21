@@ -308,9 +308,11 @@ pub fn described_changes(worktree: &Path, from: &str) -> Result<(String, String)
 }
 
 /// `git diff` from the commit `from` to `tree`. Only reads: the worktree's own index is never
-/// touched, so this can run while the agent or a merge uses git there.
+/// touched, so this can run while the agent or a merge uses git there. Paths come as
+/// `diff::parse` reads them, whatever the user's git settings: `a/` and `b/` before them, no
+/// other program making the diff, and names outside ASCII as they are.
 pub fn diff_trees(worktree: &Path, options: &[&str], from: &str, tree: &str) -> Result<String, String> {
-    let mut args = vec!["--no-optional-locks", "diff", "--no-color"];
+    let mut args = vec!["-c", "core.quotePath=false", "--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"];
     args.extend_from_slice(options);
     args.extend_from_slice(&[from, tree]);
     run(worktree, &args)
@@ -728,6 +730,30 @@ pub mod tests {
         assert_eq!(files, fingerprint(&worktree).unwrap(), "the diff names the files it shows");
         assert_eq!(std::fs::read(index.trim()).unwrap(), index_before, "the worktree's index isn't touched, so a merge never meets its lock");
         assert!(run(&worktree, &["status", "--porcelain"]).unwrap().contains("?? new.txt"), "the new file stays untracked");
+    }
+
+    #[test]
+    fn the_diff_names_files_rightly_whatever_the_users_git_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = TestRepo::new("diff-settings");
+        let worktree = test.worktree("one");
+        let base = create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        // Settings that change how git writes a diff's paths, and a diff program of its own.
+        let external = test.root.join("external-diff");
+        std::fs::write(&external, "#!/bin/sh\necho 'not a diff'\n").unwrap();
+        std::fs::set_permissions(&external, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (key, value) in [("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("core.quotePath", "true"), ("diff.external", external.to_str().unwrap())] {
+            run(&test.repo, &["config", key, value]).unwrap();
+        }
+        std::fs::create_dir_all(worktree.join("docs/a b")).unwrap();
+        std::fs::write(worktree.join("docs/a b/c.md"), "c\n").unwrap();
+        std::fs::write(worktree.join("naïve.txt"), "n\n").unwrap();
+        std::fs::write(worktree.join("readme.md"), "changed\n").unwrap();
+
+        let (patch, _) = diff(&worktree, &base).unwrap();
+        let mut paths: Vec<String> = super::super::diff::parse(&patch).into_iter().map(|file| file.path).collect();
+        paths.sort();
+        assert_eq!(paths, ["docs/a b/c.md", "naïve.txt", "readme.md"], "{patch}");
     }
 
     #[test]

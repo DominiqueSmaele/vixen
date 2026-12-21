@@ -61,7 +61,7 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
 
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let path = rest.rsplit_once(" b/").map(|(_, path)| path).unwrap_or(rest).to_string();
+            let path = header_path(rest);
             files.push(FileDiff { path, old_path: None, status: FileStatus::Modified, binary: false, additions: 0, deletions: 0, hunks: Vec::new() });
             continue;
         }
@@ -74,9 +74,14 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
                 file.status = FileStatus::Deleted;
             } else if let Some(from) = line.strip_prefix("rename from ") {
                 file.status = FileStatus::Renamed;
-                file.old_path = Some(from.to_string());
+                file.old_path = Some(unquote(from));
             } else if let Some(to) = line.strip_prefix("rename to ") {
-                file.path = to.to_string();
+                file.path = unquote(to);
+            } else if let Some(path) = line.strip_prefix("+++ ").filter(|path| *path != "/dev/null") {
+                // Says the path on its own, so it's never misread. Git ends it with a tab when it
+                // has a space; a name that really ends in one comes in quotes.
+                let path = unquote(path.strip_suffix('\t').unwrap_or(path));
+                file.path = path.strip_prefix("b/").map_or_else(|| path.clone(), str::to_string);
             } else if line.starts_with("Binary files ") {
                 file.binary = true;
             }
@@ -117,6 +122,60 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
     }
 
     files
+}
+
+/// The path in a `diff --git a/<path> b/<path>` line. Both halves are the same path, except for
+/// a rename, whose own lines name both; so a path holding " b/" is still read whole.
+fn header_path(rest: &str) -> String {
+    if rest.starts_with('"') {
+        // Quoted, for a name with a quote, backslash or control character in it.
+        let (first, _) = quoted(rest);
+        return first.strip_prefix("a/").unwrap_or(&first).to_string();
+    }
+    let half = rest.len().saturating_sub(5) / 2;
+    if let (Some(old), Some(middle), Some(new)) = (rest.get(2..2 + half), rest.get(2 + half..5 + half), rest.get(5 + half..))
+        && rest.starts_with("a/")
+        && middle == " b/"
+        && old == new
+    {
+        return new.to_string();
+    }
+    rest.rsplit_once(" b/").map_or(rest, |(_, path)| path).trim_matches('"').to_string()
+}
+
+/// A path as git writes it: as it is, or in quotes with C escapes.
+fn unquote(path: &str) -> String {
+    if path.starts_with('"') { quoted(path).0 } else { path.to_string() }
+}
+
+/// The C-quoted string `text` starts with, unescaped, and what comes after it.
+fn quoted(text: &str) -> (String, &str) {
+    let mut bytes = Vec::new();
+    let mut chars = text.char_indices().skip(1);
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return (String::from_utf8_lossy(&bytes).into_owned(), &text[at + 1..]),
+            '\\' => match chars.next().map(|(_, escaped)| escaped) {
+                Some('t') => bytes.push(b'\t'),
+                Some('n') => bytes.push(b'\n'),
+                Some('r') => bytes.push(b'\r'),
+                Some(digit @ '0'..='7') => {
+                    // Three octal digits: one byte of a UTF-8 name.
+                    let mut value = digit.to_digit(8).unwrap_or(0);
+                    for _ in 0..2 {
+                        if let Some((_, next)) = chars.next() {
+                            value = value * 8 + next.to_digit(8).unwrap_or(0);
+                        }
+                    }
+                    bytes.push(u8::try_from(value).unwrap_or(b'?'));
+                }
+                Some(other) => bytes.extend(other.to_string().as_bytes()),
+                None => {}
+            },
+            other => bytes.extend(other.to_string().as_bytes()),
+        }
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), "")
 }
 
 /// "@@ -12,7 +12,9 @@ fn x" → (12, 12)
@@ -206,6 +265,39 @@ Binary files /dev/null and b/logo.png differ
                 (LineKind::Context, Some(12), Some(13), "keep two"),
             ]
         );
+    }
+
+    #[test]
+    fn reads_paths_with_spaces_b_slashes_quotes_and_letters_outside_ascii() {
+        let diff = "\
+diff --git a/docs/a b/c.md b/docs/a b/c.md
+index 1111111..2222222 100644
+--- a/docs/a b/c.md\t
++++ b/docs/a b/c.md\t
+@@ -1 +1 @@
+-old
++new
+diff --git a/café/naïve.txt b/café/naïve.txt
+new file mode 100644
+--- /dev/null
++++ b/café/naïve.txt
+@@ -0,0 +1 @@
++bonjour
+diff --git \"a/say \\\"hi\\\"\\t.txt\" \"b/say \\\"hi\\\"\\t.txt\"
+new file mode 100644
+--- /dev/null
++++ \"b/say \\\"hi\\\"\\t.txt\"
+@@ -0,0 +1 @@
++hi
+diff --git \"a/\\303\\251t\\303\\251.txt\" \"b/\\303\\251t\\303\\251.txt\"
+deleted file mode 100644
+--- \"a/\\303\\251t\\303\\251.txt\"
++++ /dev/null
+@@ -1 +0,0 @@
+-summer
+";
+        let paths: Vec<String> = parse(diff).into_iter().map(|file| file.path).collect();
+        assert_eq!(paths, ["docs/a b/c.md", "café/naïve.txt", "say \"hi\"\t.txt", "été.txt"]);
     }
 
     #[test]
