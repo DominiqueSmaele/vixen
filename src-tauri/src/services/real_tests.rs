@@ -288,6 +288,20 @@ async fn real_services_redis_answers_and_keeps_a_value() {
     let bigs = manager.redis_value("redis", 3, key(b"bigs")).await.unwrap();
     assert!(bigs.cut && bigs.rows[0][1].len() < 5000 && bigs.rows[0][1].ends_with('…') && bigs.rows[1][1] == "small", "{:?}", bigs.rows[1]);
     assert!(manager.redis_value("redis", 3, key(b"nothing")).await.unwrap_err().contains("gone"));
+    // A big hash or set shows its first items, however its scan comes back in batches.
+    let mut fill = vec!["HSET".to_string(), "wide".into()];
+    fill.extend((0..1000).flat_map(|index| [format!("field{index}"), "x".into()]));
+    writer.write_all(&super::browse::resp_command(&fill)).await.unwrap();
+    let mut fill = vec!["SADD".to_string(), "many".into()];
+    fill.extend((0..1000).map(|index| format!("member{index}")));
+    writer.write_all(&super::browse::resp_command(&fill)).await.unwrap();
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(":1000"));
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(":1000"));
+    for name in [b"wide".as_slice(), b"many"] {
+        let value = manager.redis_value("redis", 3, key(name)).await.unwrap();
+        assert_eq!((value.length, value.rows.len(), value.cut), (1000, 200, true));
+    }
+
     // A key whose name isn't UTF-8 is listed with its bytes, and opens by them.
     writer.write_all(&super::browse::resp_command(&[b"SET".as_slice(), b"key\xe9", b"latin"])).await.unwrap();
     assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("+OK"));

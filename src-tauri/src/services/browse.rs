@@ -317,6 +317,23 @@ fn redis_keys(port: u16, db: u32, pattern: &str) -> Result<RedisKeys, String> {
     Ok(RedisKeys { keys, more })
 }
 
+/// At least `wanted` items of a hash or set, or all it has, scanned with `command` (HSCAN or
+/// SSCAN). One batch isn't enough: a big one can come back with few items, or none.
+fn scan_value(redis: &mut Redis, command: &str, key: &[u8], wanted: usize, cut: &mut bool) -> Result<Vec<Resp>, String> {
+    let count = MAX_ITEMS.to_string();
+    let mut items = Vec::new();
+    let mut cursor = "0".to_string();
+    loop {
+        let mut reply = redis.call_items(command, key, &[&cursor, "COUNT", &count], cut)?.items();
+        let batch = if reply.len() == 2 { reply.pop().map(Resp::items).unwrap_or_default() } else { Vec::new() };
+        cursor = reply.first().map(Resp::text).unwrap_or_default();
+        items.extend(batch);
+        if cursor == "0" || cursor.is_empty() || items.len() >= wanted {
+            return Ok(items);
+        }
+    }
+}
+
 fn redis_value(port: u16, db: u32, key: &[u8]) -> Result<RedisValue, String> {
     let mut redis = Redis::connect(port, Some(db))?;
     let kind = redis.call_key("TYPE", key, &[])?.text();
@@ -344,14 +361,19 @@ fn redis_value(port: u16, db: u32, key: &[u8]) -> Result<RedisValue, String> {
         }
         "hash" => {
             let length = length(redis.call_key("HLEN", key, &[])?);
-            let reply = redis.call_items("HSCAN", key, &["0", "COUNT", &count], &mut cut_item)?.items();
-            (length, None, pairs(reply.into_iter().nth(1).map(Resp::items).unwrap_or_default()))
+            let mut seen = std::collections::HashSet::new();
+            let mut rows = pairs(scan_value(&mut redis, "HSCAN", key, 2 * MAX_ITEMS, &mut cut_item)?);
+            // A scan may give a field twice.
+            rows.retain(|row| seen.insert(row.first().cloned()));
+            rows.truncate(MAX_ITEMS);
+            (length, None, rows)
         }
         "set" => {
             let length = length(redis.call_key("SCARD", key, &[])?);
-            let reply = redis.call_items("SSCAN", key, &["0", "COUNT", &count], &mut cut_item)?.items();
-            let mut members: Vec<Vec<String>> = reply.into_iter().nth(1).map(Resp::items).unwrap_or_default().iter().map(|member| vec![member.text()]).collect();
+            let mut members: Vec<Vec<String>> = scan_value(&mut redis, "SSCAN", key, MAX_ITEMS, &mut cut_item)?.iter().map(|member| vec![member.text()]).collect();
             members.sort();
+            members.dedup();
+            members.truncate(MAX_ITEMS);
             (length, None, members)
         }
         "zset" => {
