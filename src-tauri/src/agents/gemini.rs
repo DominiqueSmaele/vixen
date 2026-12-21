@@ -77,6 +77,8 @@ pub(super) struct Gemini {
     session: Session,
     /// Vixen's instructions were given in this session.
     introduced: bool,
+    /// The prompt running now carries those instructions.
+    introducing: bool,
     /// When the prompt running now was sent; None when none runs.
     prompting: Option<Instant>,
     /// Messages that wait for the session, or for the prompt before them to end.
@@ -103,6 +105,7 @@ impl Gemini {
             asked: HashMap::new(),
             session: Session::Opening,
             introduced: false,
+            introducing: false,
             prompting: None,
             waiting: Vec::new(),
             approvals: HashMap::new(),
@@ -156,6 +159,7 @@ impl Gemini {
         if !self.introduced {
             prompt.push(json!({ "type": "text", "text": self.setup.instructions }));
             self.introduced = true;
+            self.introducing = true;
         }
         prompt.extend(std::mem::take(&mut self.waiting).iter().flat_map(prompt_blocks));
         self.prompting = Some(Instant::now());
@@ -166,9 +170,12 @@ impl Gemini {
     /// End a prompt that can't go on: say why, and leave the agent ready for the next message.
     fn give_up(&mut self, text: String) -> Vec<Event> {
         self.prompting = None;
-        self.waiting.clear();
+        let dropped = std::mem::take(&mut self.waiting).len();
         self.approvals.clear();
-        vec![Event::Notice { text, is_error: true }, Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: Tokens::default(), duration_ms: 0, summary: String::new() }]
+        vec![
+            Event::Notice { text: super::cli::with_dropped(text, dropped), is_error: true },
+            Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: Tokens::default(), duration_ms: 0, summary: String::new() },
+        ]
     }
 
     /// The thought written so far, as a whole, once something else comes.
@@ -217,11 +224,19 @@ impl Gemini {
                 Reply { send: self.start_prompt(), events: vec![Event::Init { session_id: session, model }] }
             }
             (Asked::Prompt, Some(error)) => {
+                // Instructions sent with a prompt Gemini refused weren't heard: the next prompt brings them again.
+                if self.introducing {
+                    self.introduced = false;
+                }
+                self.introducing = false;
                 let mut events = self.finish_text();
                 events.extend(self.give_up(error_text("Gemini stopped with an error", error)));
                 Reply::events(events)
             }
-            (Asked::Prompt, None) => self.prompt_ended(result),
+            (Asked::Prompt, None) => {
+                self.introducing = false;
+                self.prompt_ended(result)
+            }
         }
     }
 

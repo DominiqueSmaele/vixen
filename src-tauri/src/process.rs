@@ -31,6 +31,14 @@ pub fn alive(pid: u32) -> bool {
     pid_t(pid).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
 }
 
+/// Wait for `child` on a thread of its own, so a short program Vixen starts and has no other
+/// reason to wait for (`open`, a banner's `osascript`) isn't left behind as a zombie process.
+pub fn reap_when_done(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
 /// Give the child `reads` as its file descriptor 3 and `writes` as 4, the pipe Chrome's
 /// `--remote-debugging-pipe` talks over. Both stay open in Vixen until the command is dropped.
 pub fn pass_pipes(command: &mut tokio::process::Command, reads: std::os::fd::OwnedFd, writes: std::os::fd::OwnedFd) {
@@ -92,6 +100,19 @@ mod tests {
         assert!(alive(std::process::id()));
         assert!(!alive(0));
         assert!(program(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn a_program_vixen_doesnt_wait_for_is_reaped_once_it_ends() {
+        let child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        reap_when_done(child);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // A zombie still counts as alive: only a reaped process is gone.
+        while alive(pid) {
+            assert!(std::time::Instant::now() < deadline, "{pid} was never reaped");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

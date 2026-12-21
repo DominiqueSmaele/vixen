@@ -27,6 +27,15 @@ pub(super) trait Protocol: Send + 'static {
     fn read(&mut self, message: &Value) -> Reply;
 }
 
+/// Why a turn couldn't go on, saying so too when messages the user sent during it are lost with it.
+pub(super) fn with_dropped(text: String, dropped: usize) -> String {
+    match dropped {
+        0 => text,
+        1 => format!("{text}\n\nThe message you sent while it worked wasn't passed on. Send it again."),
+        n => format!("{text}\n\nThe {n} messages you sent while it worked weren't passed on. Send them again."),
+    }
+}
+
 /// What a message from the CLI leads to.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Reply {

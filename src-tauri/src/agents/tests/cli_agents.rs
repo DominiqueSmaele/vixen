@@ -763,12 +763,13 @@ async fn stopping_while_it_asks_in(program: &str, choice: ModelChoice) {
     assert!(view.running, "only the turn stopped");
     let transcript = fixture.manager.transcript(&id).unwrap();
     assert!(transcript.iter().any(|entry| matches!(entry, Entry::Permission { decision: Some(false), .. })), "{transcript:?}");
-    let told = fixture.host.events.lock().unwrap()[before..].to_vec();
+    // The screen hears of it once the agent is saved, a moment after it's Idle.
+    let told = |wanted: &dyn Fn(&str, &Value) -> bool| fixture.host.events.lock().unwrap()[before..].iter().any(|(event, payload)| wanted(event, payload));
+    fixture.wait_until(|| told(&|event, payload| event == "agent-changed" && payload["status"] == "idle" && payload["pending_permissions"] == 0)).await;
     assert!(
-        told.iter().any(|(event, payload)| event == "agent-entry" && payload["entry"]["kind"] == "permission" && payload["entry"]["decision"] == false),
+        told(&|event, payload| event == "agent-entry" && payload["entry"]["kind"] == "permission" && payload["entry"]["decision"] == false),
         "the screen hears the card expired"
     );
-    assert!(told.iter().any(|(event, payload)| event == "agent-changed" && payload["status"] == "idle" && payload["pending_permissions"] == 0), "and that the agent is idle");
     assert_eq!(fixture.manager.answer_permission(&id, "0", true).unwrap_err(), "That request was already answered.");
     assert!(!view.agent.worktree.join("x").exists());
 }

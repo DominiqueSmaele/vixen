@@ -103,14 +103,27 @@ pub struct WebhookStore {
 impl WebhookStore {
     pub fn open(dir: PathBuf, limit: usize, max_bytes: usize) -> Self {
         let _ = std::fs::create_dir_all(&dir);
+        let mut kept = std::collections::HashSet::new();
         let mut webhooks: Vec<WebhookSummary> = std::fs::read_dir(&dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .filter_map(|json| serde_json::from_str::<WebhookSummary>(&json).ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|path| {
+                let webhook = serde_json::from_str::<WebhookSummary>(&std::fs::read_to_string(&path).ok()?).ok()?;
+                kept.insert(path.file_stem()?.to_string_lossy().into_owned());
+                Some(webhook)
+            })
             .collect();
+        // What a crash left of a webhook being kept: without a summary that reads, nothing shows it.
+        for path in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
+            // A webhook's files are `<id>.<extension>`; an unfinished save starts with a dot.
+            let id = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.split('.').next()).unwrap_or_default();
+            if path.is_file() && !kept.contains(id) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
         webhooks.sort_by(|a, b| b.received_at.cmp(&a.received_at).then_with(|| b.id.cmp(&a.id)));
         Self { dir, webhooks: Mutex::new(webhooks), counter: AtomicU64::new(0), limit: limit.max(1), max_bytes }
     }
@@ -151,8 +164,8 @@ impl WebhookStore {
             let keep = |extension: &str, bytes: &[u8]| std::fs::write(self.path(&id, extension), bytes).map_err(|e| format!("Couldn't keep the webhook: {e}"));
             keep("body", &caught.body)?;
             keep("detail", &serde_json::to_vec(&exchange).map_err(|e| e.to_string())?)?;
-            // The summary last: it's what makes the webhook show up after a restart.
-            keep("json", &serde_json::to_vec(&summary).map_err(|e| e.to_string())?)
+            // The summary last, and whole or not at all: it's what makes the webhook show up after a restart.
+            crate::agents::write_atomically(&self.path(&id, "json"), &serde_json::to_string(&summary).map_err(|e| e.to_string())?)
         })();
         if let Err(error) = written {
             // Half a webhook on a full disk is only in the way.
@@ -272,6 +285,25 @@ mod tests {
         assert_eq!(detail.response_body, "OK");
         assert_eq!(reopened.body(&ok.id).unwrap(), b"id=tr_WDqYK6vllg");
         assert_eq!(reopened.detail(&failed.id).unwrap().summary.error.as_deref(), Some("Nothing answers at http://127.0.0.1:8101."));
+    }
+
+    #[test]
+    fn what_a_crash_left_of_a_webhook_being_kept_is_cleared_when_the_store_opens() {
+        let dir = folder("crash");
+        let store = WebhookStore::open(dir.clone(), 100, usize::MAX);
+        let ok = store.add(caught("/webhooks/mollie", Ok(Answer { status: 200, headers: vec![], body: b"OK".to_vec() }))).unwrap();
+        // One cut off before its summary, one with its summary cut short, and an unfinished save.
+        std::fs::write(dir.join("1-7.body"), "id=tr_1").unwrap();
+        std::fs::write(dir.join("1-8.body"), "id=tr_2").unwrap();
+        std::fs::write(dir.join("1-8.json"), r#"{"id": "1-8", "recei"#).unwrap();
+        std::fs::write(dir.join(".1-9.json.1-1.tmp"), "{").unwrap();
+
+        let reopened = WebhookStore::open(dir.clone(), 100, usize::MAX);
+
+        assert_eq!(reopened.list().into_iter().map(|webhook| webhook.id).collect::<Vec<_>>(), std::slice::from_ref(&ok.id));
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, [format!("{}.body", ok.id), format!("{}.detail", ok.id), format!("{}.json", ok.id)], "only the webhook that shows is kept");
     }
 
     #[test]

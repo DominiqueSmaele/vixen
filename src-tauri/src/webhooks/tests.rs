@@ -651,3 +651,21 @@ async fn a_webhook_with_a_malformed_header_still_reaches_its_app_without_it() {
     drop(got);
     webhooks.switch_off();
 }
+
+#[tokio::test]
+async fn saved_addresses_keep_their_tokens_and_a_routes_file_cut_short_is_set_aside() {
+    let dir = folder("routes");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/routes.json"), r#"{"agent:fix-login": "kept-token"}"#).unwrap();
+    let (webhooks, _) = catcher(&dir, PathBuf::from("/nonexistent"), Vec::new());
+    assert_eq!(webhooks.token_for("agent:fix-login"), "kept-token", "a file an earlier Vixen wrote still reads");
+
+    std::fs::write(dir.join("data/routes.json"), r#"{"agent:fix-login": "kept-tok"#).unwrap();
+    let (webhooks, _) = catcher(&dir, PathBuf::from("/nonexistent"), Vec::new());
+    webhooks.token_for("agent:other");
+    let names: Vec<String> = std::fs::read_dir(dir.join("data")).unwrap().filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    let aside = names.iter().find(|name| name.starts_with("routes.json.unreadable-")).map(|name| std::fs::read_to_string(dir.join("data").join(name)).unwrap());
+    assert_eq!(aside.as_deref(), Some(r#"{"agent:fix-login": "kept-tok"#), "the old addresses are kept to recover: {names:?}");
+    let saved: HashMap<String, String> = serde_json::from_str(&std::fs::read_to_string(dir.join("data/routes.json")).unwrap()).unwrap();
+    assert!(saved.contains_key("agent:other"), "and the new one is saved whole");
+}

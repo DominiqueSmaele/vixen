@@ -498,6 +498,13 @@ pub struct AgentEntry<'a> {
     pub entry: &'a Entry,
 }
 
+/// An agent's file, ready to be written.
+struct PendingSave {
+    id: String,
+    version: u64,
+    json: String,
+}
+
 /// A running agent: a Claude Code process or an engine task.
 struct Running {
     input: mpsc::UnboundedSender<Input>,
@@ -528,6 +535,14 @@ pub struct AgentManager {
     projects: Mutex<Vec<Project>>,
     agents: Mutex<HashMap<String, Saved>>,
     running: Mutex<HashMap<String, Running>>,
+    /// One start at a time per agent, so two messages at once can't start it twice. Taken
+    /// before any other lock, never while holding one.
+    start_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Runs Vixen stopped on purpose, by token, whose exit isn't a failure.
+    killed: Mutex<std::collections::HashSet<u64>>,
+    /// The version of each agent's file last written; `u64::MAX` once it was removed. Taken
+    /// after `agents` or on its own, never before it.
+    written: Mutex<HashMap<String, u64>>,
     /// Plans coding CLI agents handed over on Vixen's hub, waiting for the user: the agent
     /// and where its answer goes, by request id.
     plans: Mutex<HashMap<String, (String, tokio::sync::oneshot::Sender<Input>)>>,
@@ -726,12 +741,23 @@ impl AgentManager {
     /// processes a crashed Vixen left running are stopped.
     pub fn new(host: Arc<dyn Host>, data_dir: PathBuf, worktree_root: PathBuf, launch: impl FnOnce() -> Launch + Send + 'static) -> Arc<Self> {
         let _ = std::fs::create_dir_all(data_dir.join("agents"));
-        let projects = std::fs::read_to_string(data_dir.join("projects.json")).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        // Set aside when it doesn't read, so the next save can't overwrite every project.
+        let projects = crate::config::read_or_set_aside(&data_dir.join(PROJECTS_FILE)).unwrap_or_default();
 
         let mut agents = HashMap::new();
         for entry in std::fs::read_dir(data_dir.join("agents")).into_iter().flatten().flatten() {
-            let Some(mut saved) = std::fs::read_to_string(entry.path()).ok().and_then(|json| serde_json::from_str::<Saved>(&json).ok()) else {
+            if !is_task_file(&entry.path()) {
                 continue;
+            }
+            // One that doesn't read stays as it is, for a newer Vixen that wrote it or for
+            // recovering by hand: only tasks that loaded are ever saved, so nothing overwrites it.
+            let read = std::fs::read(entry.path()).map_err(|e| e.to_string()).and_then(|json| serde_json::from_slice::<Saved>(&json).map_err(|e| e.to_string()));
+            let mut saved = match read {
+                Ok(saved) => saved,
+                Err(error) => {
+                    eprintln!("Vixen couldn't read the task in {} ({error}), so it leaves it out.", entry.path().display());
+                    continue;
+                }
             };
             saved.transcript.expire_permissions();
             match saved.agent.status {
@@ -752,7 +778,7 @@ impl AgentManager {
         // Only once the agents are read, so they load as the Vixen that closed left them.
         stop_leftover_processes(&data_dir);
 
-        let usage = std::fs::read_to_string(data_dir_usage(&data_dir)).ok().and_then(|json| serde_json::from_str(&json).ok());
+        let usage = crate::config::read_or_set_aside(&data_dir_usage(&data_dir));
         let ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
         let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let launch_slot = Arc::new(OnceLock::new());
@@ -770,6 +796,9 @@ impl AgentManager {
             projects: Mutex::new(projects),
             agents: Mutex::new(agents),
             running: Mutex::new(HashMap::new()),
+            start_gates: Mutex::new(HashMap::new()),
+            killed: Mutex::new(std::collections::HashSet::new()),
+            written: Mutex::new(HashMap::new()),
             plans: Mutex::new(HashMap::new()),
             options: Mutex::new(AgentOptions::default()),
             usage: Mutex::new(usage),
@@ -824,7 +853,7 @@ impl AgentManager {
             merged
         };
         if let Ok(json) = serde_json::to_string(&usage) {
-            let _ = std::fs::write(data_dir_usage(&self.data_dir), json);
+            write_atomically_or_log(&data_dir_usage(&self.data_dir), &json);
         }
         self.host.emit("usage-changed", json!(usage));
     }
@@ -917,7 +946,7 @@ impl AgentManager {
         let _writing = self.spending_file.lock().unwrap();
         let json = serde_json::to_string(&*self.spending.lock().unwrap());
         if let Ok(json) = json {
-            write_atomically(&self.data_dir.join(SPENDING_FILE), &json);
+            write_atomically_or_log(&self.data_dir.join(SPENDING_FILE), &json);
         }
     }
 
@@ -1053,7 +1082,7 @@ impl AgentManager {
 
     fn save_projects(&self, projects: &[Project]) {
         if let Ok(json) = serde_json::to_string_pretty(projects) {
-            let _ = std::fs::write(self.data_dir.join("projects.json"), json);
+            write_atomically_or_log(&self.data_dir.join(PROJECTS_FILE), &json);
         }
     }
 
@@ -1399,6 +1428,10 @@ impl AgentManager {
         }
         if status == AgentStatus::Queued {
             return Err("This task hasn't started yet. Start it now, or wait for its turn.".into());
+        }
+        // Setup failed before its worktree was made: there's no folder to run it in.
+        if status == AgentStatus::Failed && self.with_agent(id, |saved| saved.agent.base_commit.is_empty() && !saved.agent.looking)? {
+            return Err("This agent's worktree was never set up. Discard it and start the task again.".into());
         }
         // Between turns, a run started before a change to its model, effort or permission mode makes way for one with it.
         let stale = self.running.lock().unwrap().get(id).is_some_and(|process| process.stale);
@@ -2170,6 +2203,7 @@ impl AgentManager {
         let repo = project.path.clone();
         let settings = project.settings.clone();
         let target = worktree.clone();
+        let own_branch = branch.clone();
         let pull_base = self.options.lock().unwrap().pull_base;
         let (commit, copied, notice) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, Option<Entry>), String> {
             let (commit, notice) = match (branch_from, fork) {
@@ -2208,6 +2242,9 @@ impl AgentManager {
         {
             self.emit_entry(id, index);
         }
+        if self.agent(id).is_err() {
+            return Err(self.undo_discarded_setup(&project.path, &worktree, &own_branch, None).await);
+        }
 
         let (env, problems) = self.give_environment(id, &worktree, &project.settings).await;
         let index = self.update(id, |saved| {
@@ -2230,7 +2267,11 @@ impl AgentManager {
             }
             let given = if given.is_empty() { String::new() } else { format!(" It gets {}.", given.join(" and ")) };
             saved.transcript.push(Entry::Notice { text: format!("Working on branch {} in its own worktree.{copied}{given}", saved.agent.branch), is_error: false })
-        })?;
+        });
+        // Discarded while its database was made: the discard couldn't see it yet.
+        let Ok(index) = index else {
+            return Err(self.undo_discarded_setup(&project.path, &worktree, &own_branch, env.database).await);
+        };
         self.emit_entry(id, index);
         for problem in problems {
             let index = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: problem, is_error: true }))?;
@@ -2247,15 +2288,38 @@ impl AgentManager {
         Ok(())
     }
 
+    /// The task was discarded while its worktree was being set up, so the discard couldn't
+    /// remove what setup made after it: remove it now. Returns why setup stopped.
+    async fn undo_discarded_setup(&self, repo: &Path, worktree: &Path, branch: &str, database: Option<environment::Database>) -> String {
+        if let Some(database) = database {
+            let _ = self.host.drop_database(&database).await;
+        }
+        let (repo, worktree, branch) = (repo.to_path_buf(), worktree.to_path_buf(), branch.to_string());
+        let _ = tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &worktree, &branch)).await;
+        "That agent no longer exists.".into()
+    }
+
     /// Give the agent's app a port, its own database and mail username, in the worktree's `.env`.
     /// Returns what it was given, and what went wrong on the way (the agent starts anyway).
     async fn give_environment(&self, id: &str, worktree: &Path, settings: &ProjectSettings) -> (AgentEnv, Vec<String>) {
         let slug = self.with_agent(id, |saved| saved.agent.branch.strip_prefix(BRANCH_PREFIX).unwrap_or(&saved.agent.branch).to_string()).unwrap_or_default();
-        let (taken, redis_taken): (Vec<u16>, Vec<u8>) = {
-            let agents = self.agents.lock().unwrap();
-            (agents.values().filter_map(|saved| saved.agent.env.port).collect(), agents.values().filter_map(|saved| saved.agent.env.redis_db).collect())
+        // Chosen and held on the agent under one lock, before anything waits: agents set up at
+        // the same time would otherwise all find the same port and Redis database free.
+        let (port, redis_db) = {
+            let mut agents = self.agents.lock().unwrap();
+            let others = || agents.iter().filter(|(other, _)| other.as_str() != id).map(|(_, saved)| &saved.agent.env);
+            let taken: Vec<u16> = others().filter_map(|env| env.port).collect();
+            let redis_taken: Vec<u8> = others().filter_map(|env| env.redis_db).collect();
+            let port = environment::free_port(&taken);
+            // Redis has databases 0 to 15; 0 stays the main checkout's.
+            let redis_db = (1..=15).find(|number| !redis_taken.contains(number));
+            if let Some(saved) = agents.get_mut(id) {
+                saved.agent.env.port = port;
+                saved.agent.env.redis_db = redis_db;
+            }
+            (port, redis_db)
         };
-        let mut env = AgentEnv { port: environment::free_port(&taken), ..AgentEnv::default() };
+        let mut env = AgentEnv { port, ..AgentEnv::default() };
         let mut problems = Vec::new();
         let env_file = worktree.join(".env");
         let Ok(text) = std::fs::read_to_string(&env_file) else { return (env, problems) };
@@ -2266,8 +2330,7 @@ impl AgentManager {
             port: env.port.unwrap_or(environment::FIRST_PORT),
             smtp_port: self.host.smtp_port(),
             own_database: settings.own_database,
-            // Redis has databases 0 to 15; 0 stays the main checkout's.
-            redis_db: (1..=15).find(|number| !redis_taken.contains(number)),
+            redis_db,
         });
         if env.port.is_none() {
             // Without a port of its own the app keeps its usual address.
@@ -2382,8 +2445,19 @@ impl AgentManager {
         }
     }
 
-    /// Start the agent on its model: in Claude Code, or in the engine for any other provider.
+    /// Start the agent's process, unless it runs already: two callers at once (the user's message
+    /// and a worker's report, say) start it once, and the second waits for the first.
     fn start(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let gate = self.start_gates.lock().unwrap().entry(id.to_string()).or_default().clone();
+        let _starting = gate.lock().unwrap();
+        if self.running.lock().unwrap().contains_key(id) {
+            return Ok(());
+        }
+        self.start_run(id)
+    }
+
+    /// Start the agent on its model: in Claude Code, or in the engine for any other provider.
+    fn start_run(self: &Arc<Self>, id: &str) -> Result<(), String> {
         // Tauri runs plain commands, such as a review or a follow-up, on its main thread,
         // outside the async runtime; the process and its readers need to be inside it.
         let runtime = tauri::async_runtime::handle();
@@ -2703,6 +2777,7 @@ impl AgentManager {
         let mut notification = None;
         let mut spent = None;
         let mut turn = None;
+        let mut expired = Vec::new();
         if let Event::ToolUse { name, input, .. } = &event
             && let tool @ ("Read" | "Bash") = name.strip_prefix("mcp__vixen__").unwrap_or(name)
         {
@@ -2744,6 +2819,9 @@ impl AgentManager {
                     saved.agent.tokens += *tokens;
                     spent = Some((saved.agent.project_id.clone(), saved.agent.choice.clone(), *cost_usd));
                     turn = Some(saved.agent.project_id.clone());
+                    // Once its turn ended, the agent no longer waits for what it asked, as when the
+                    // user stopped it mid-question: only a plan's answer still reaches it, as a new message.
+                    expired = saved.transcript.expire_permissions_but_plans();
                     if saved.transcript.pending_permissions() > 0 {
                         check = None;
                     }
@@ -2771,6 +2849,9 @@ impl AgentManager {
         });
 
         let Ok((index, settled, status_changed)) = outcome else { return };
+        for expired in expired {
+            self.emit_entry(id, expired);
+        }
         // A thought that something else ended shows as finished.
         if let Some(settled) = settled {
             self.emit_entry(id, settled);
@@ -2814,12 +2895,18 @@ impl AgentManager {
                     running.remove(id);
                     false
                 }
-                Some(_) => true,
-                None => false,
+                Some(_) => {
+                    self.killed.lock().unwrap().remove(&token);
+                    true
+                }
+                // Stopped by Vixen, which may be about to start a new run in its place.
+                None => self.killed.lock().unwrap().remove(&token),
             }
         };
-        // A newer run already took this one's place: the agent's state is that run's now.
+        // A newer run already took this one's place, or Vixen stopped it on purpose: the
+        // agent's state is not this run's to change.
         if replaced {
+            self.emit_agent(id);
             return;
         }
         let busy = self
@@ -3164,6 +3251,7 @@ impl AgentManager {
         self.stop_check(id, true);
         let process = self.running.lock().unwrap().remove(id);
         if let Some(process) = process {
+            self.killed.lock().unwrap().insert(process.token);
             if let Some(abort) = process.abort {
                 abort.abort();
             }
@@ -3207,9 +3295,11 @@ impl AgentManager {
         if let Some(tools) = self.tools.get() {
             tools.removed(id);
         }
+        self.start_gates.lock().unwrap().remove(id);
+        self.setup_gates.lock().unwrap().remove(id);
         self.agents.lock().unwrap().remove(id);
         self.start_queued();
-        let _ = std::fs::remove_file(self.agent_file(id));
+        self.remove_saved(id);
         let _ = std::fs::remove_file(self.history_file(id));
         self.forget_images(id);
         self.host.emit("agent-removed", json!(AgentRemoved { id }));
@@ -3229,17 +3319,50 @@ impl AgentManager {
         let mut agents = self.agents.lock().unwrap();
         let saved = agents.get_mut(id).ok_or_else(|| "That agent no longer exists.".to_string())?;
         let result = change(saved);
-        if save {
+        let pending = save.then(|| {
             saved.agent.updated_at = Stamp::now();
-            self.persist(saved);
+            Self::serialize(saved)
+        });
+        // Written once `agents` is free: a long transcript takes a while to write, and every
+        // other agent and the screen wait on that lock.
+        drop(agents);
+        if let Some(Some(pending)) = pending {
+            self.write_saved(pending);
         }
         Ok(result)
     }
 
+    /// Save the agent now, while the caller holds `agents`.
     fn persist(&self, saved: &Saved) {
-        if let Ok(json) = serde_json::to_string(saved) {
-            write_atomically(&self.agent_file(&saved.agent.id), &json);
+        if let Some(pending) = Self::serialize(saved) {
+            self.write_saved(pending);
         }
+    }
+
+    /// The agent as it is now, to be written to disk, numbered in the order of its changes.
+    /// Called under `agents`, so the numbers follow the order of the changes.
+    fn serialize(saved: &Saved) -> Option<PendingSave> {
+        let json = serde_json::to_string(saved).ok()?;
+        Some(PendingSave { id: saved.agent.id.clone(), version: new_token(), json })
+    }
+
+    /// Write an agent's file, unless a newer version of it was written already, or the agent
+    /// was removed meanwhile: a save that waited never brings back an older one, or a deleted agent.
+    fn write_saved(&self, pending: PendingSave) {
+        let mut written = self.written.lock().unwrap();
+        let last = written.entry(pending.id.clone()).or_default();
+        if *last >= pending.version {
+            return;
+        }
+        *last = pending.version;
+        write_atomically_or_log(&self.agent_file(&pending.id), &pending.json);
+    }
+
+    /// Remove the agent's file for good: a save still on its way is dropped.
+    fn remove_saved(&self, id: &str) {
+        let mut written = self.written.lock().unwrap();
+        written.insert(id.to_string(), u64::MAX);
+        let _ = std::fs::remove_file(self.agent_file(id));
     }
 
     fn agent_file(&self, id: &str) -> PathBuf {
@@ -3293,6 +3416,15 @@ fn check_effort(effort: Option<&str>) -> Result<(), String> {
 
 /// Where the spending ledger is kept in the data folder.
 const SPENDING_FILE: &str = "spending.json";
+
+/// Whether a file in the data folder's `agents` is a task: `<id>.json`, not its engine's
+/// conversation `<id>.engine.json`, nor an unfinished save an older Vixen left as `<id>.tmpN`.
+pub(super) fn is_task_file(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "json") && path.file_stem().is_some_and(|stem| !stem.to_string_lossy().contains('.'))
+}
+
+/// Where the projects are kept in the data folder.
+const PROJECTS_FILE: &str = "projects.json";
 
 fn data_dir_usage(data_dir: &Path) -> PathBuf {
     data_dir.join("usage.json")
@@ -3568,7 +3700,6 @@ fn cleans_the_titles_models_write() {
     assert!(clean_title(&"word ".repeat(40)).unwrap().ends_with('…'));
 }
 
-/// Write through a temporary file, so a reader (or a crash) never sees half a file.
 /// Where Vixen notes the Claude Code process each agent runs in: its pid, and when it started.
 fn process_file(data_dir: &Path, id: &str) -> PathBuf {
     data_dir.join("processes").join(id)
@@ -3578,7 +3709,7 @@ fn process_file(data_dir: &Path, id: &str) -> PathBuf {
 fn remember_process(data_dir: &Path, id: &str, pid: u32) {
     let Some(started) = crate::process::started(pid) else { return };
     let _ = std::fs::create_dir_all(data_dir.join("processes"));
-    write_atomically(&process_file(data_dir, id), &format!("{pid} {started}"));
+    write_atomically_or_log(&process_file(data_dir, id), &format!("{pid} {started}"));
 }
 
 /// Forget the agent's process once it has ended, unless a newer one took its place.
@@ -3613,10 +3744,34 @@ fn stop_leftover_processes(data_dir: &Path) {
     }
 }
 
-pub(crate) fn write_atomically(path: &Path, contents: &str) {
-    let temporary = path.with_extension(format!("tmp{}", new_token()));
-    if std::fs::write(&temporary, contents).is_ok() && std::fs::rename(&temporary, path).is_err() {
+/// Save `contents` as `path` whole or not at all: a crash or a full disk halfway through leaves
+/// the old file as it was, never half of the new one. The new file is on disk, not only in the
+/// cache, before it takes the old one's place.
+pub(crate) fn write_atomically(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    // Hidden, and not ending in `.json`, so nothing that lists saved files mistakes it for one.
+    let temporary = path.with_file_name(format!(".{name}.{}-{}.tmp", std::process::id(), new_token()));
+    let written = std::fs::File::create(&temporary).and_then(|mut file| {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(error) = written.and_then(|()| std::fs::rename(&temporary, path)) {
         let _ = std::fs::remove_file(&temporary);
+        return Err(format!("Vixen couldn't save {}: {error}. Check that the disk has room.", path.display()));
+    }
+    // The rename itself is only kept once the folder is on disk too.
+    if let Some(folder) = path.parent().and_then(|folder| std::fs::File::open(folder).ok()) {
+        let _ = folder.sync_all();
+    }
+    Ok(())
+}
+
+/// `write_atomically` for saves in the background, which have nobody to tell: a failure is
+/// logged, and the old file stays as it was.
+pub(crate) fn write_atomically_or_log(path: &Path, contents: &str) {
+    if let Err(error) = write_atomically(path, contents) {
+        eprintln!("{error}");
     }
 }
 

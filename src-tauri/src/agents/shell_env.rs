@@ -2,11 +2,16 @@
 //! environment (Herd's php, composer, node, claude), so we ask their login shell for it.
 
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const SHELL_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long to keep reading after the shell exited: helpers it started in the background
+/// (a prompt's git status daemon, an agent) may hold its output open long after.
+const AFTER_EXIT: Duration = Duration::from_millis(500);
 
 /// Variables that describe the shell itself, or a Claude Code session Vixen
 /// happens to be started from; passing them on would confuse the agents.
@@ -25,8 +30,23 @@ fn environment_of(shell: &str) -> Vec<(String, String)> {
         .unwrap_or_else(|| std::env::vars().filter(|(key, _)| !SKIPPED.contains(&key.as_str())).collect())
 }
 
+/// Run `env -0` in `shell` as a login shell and give what it printed. Never waits longer than
+/// `SHELL_TIMEOUT`: the output is read on its own thread, so a shell printing more than a pipe
+/// holds can't block on it, and helpers that keep the pipe open don't keep Vixen waiting.
 fn capture(shell: &str) -> Option<Vec<u8>> {
-    let mut child = Command::new(shell).args(["-l", "-i", "-c", "env -0"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = Command::new(shell).args(["-l", "-i", "-c", "env -0"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().ok()?;
+    let pid = child.id();
+    let mut stdout = child.stdout.take()?;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let (ended, end) = mpsc::channel::<()>();
+    let reading = output.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0; 8192];
+        while let Ok(read @ 1..) = stdout.read(&mut chunk) {
+            reading.lock().unwrap().extend_from_slice(&chunk[..read]);
+        }
+        let _ = ended.send(());
+    });
 
     let deadline = Instant::now() + SHELL_TIMEOUT;
     loop {
@@ -34,15 +54,15 @@ fn capture(shell: &str) -> Option<Vec<u8>> {
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             _ => {
-                let _ = child.kill();
+                crate::process::signal_group(pid, libc::SIGKILL);
+                let _ = child.wait();
                 return None;
             }
         }
     }
-
-    let mut output = Vec::new();
-    child.stdout.take()?.read_to_end(&mut output).ok()?;
-    Some(output)
+    // `env -0` printed everything before the shell exited; what comes after is only waited for briefly.
+    let _ = end.recv_timeout(AFTER_EXIT);
+    Some(std::mem::take(&mut *output.lock().unwrap()))
 }
 
 /// Parse `env -0` output. Anything a noisy shell prints before the variables is dropped.
@@ -84,6 +104,35 @@ mod tests {
         assert!(env.iter().any(|(key, value)| key == "PATH" && value == &std::env::var("PATH").unwrap()), "{env:?}");
         let read = environment_of("/bin/sh");
         assert!(read.iter().any(|(key, value)| key == "PATH" && !value.is_empty()), "a shell that works is read: {read:?}");
+    }
+
+    #[test]
+    fn reads_the_environment_when_the_shell_leaves_a_helper_holding_its_output() {
+        let dir = std::env::temp_dir().join(format!("vixen-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = dir.join("shell");
+        // Like a prompt daemon: a background child keeps stdout open long after the shell exits.
+        std::fs::write(&shell, "#!/bin/sh\n(sleep 30) &\nprintf 'PATH=/from/shell\\0'\n").unwrap();
+        std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let env = environment_of(shell.to_str().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert!(env.contains(&("PATH".into(), "/from/shell".into())), "{env:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_login_shell_that_never_ends_is_given_up_on() {
+        let dir = std::env::temp_dir().join(format!("vixen-shell-hang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = dir.join("shell");
+        // More than a pipe holds, then never exits.
+        std::fs::write(&shell, "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' 'x'\nsleep 60\n").unwrap();
+        std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        assert_eq!(capture(shell.to_str().unwrap()), None);
+        assert!(started.elapsed() < SHELL_TIMEOUT + Duration::from_secs(2), "took {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
