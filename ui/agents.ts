@@ -1808,7 +1808,6 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                         <span>Allow <strong>${escapeHtml(entry.tool_name)}</strong>?</span>
                         ${decided ? `<span class="permission-decision ${entry.decision ? 'allowed' : 'denied'}">${entry.decision ? 'Allowed' : 'Denied'}</span>` : ''}
                     </div>
-                    ${Agents.leavesSandbox(entry.input) ? `<div class="permission-warning">${agentIcons.alert}<span>Outside the sandbox: it can change files anywhere and sign in with your Keychain.</span></div>` : ''}
                     <pre class="tool-input">${escapeHtml(Agents.describeInput(entry.input))}</pre>
                     ${
                         decided || agent.archived
