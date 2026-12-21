@@ -134,12 +134,27 @@ impl AgentManager {
 
     /// The next step to a merge: a review, a push to the pull request, or the merge itself.
     pub(super) async fn advance(self: &Arc<Self>, id: &str) {
-        // One step at a time: a second would start another reviewer, or merge twice.
-        if !self.advancing.lock().unwrap().insert(id.to_string()) {
-            return;
+        // One step at a time: a second would start another reviewer, or merge twice. One asked
+        // for meanwhile isn't lost, though: the step under way may have looked before a turn
+        // ended, so it looks again once it's done.
+        {
+            let mut advancing = self.advancing.lock().unwrap();
+            if let Some(again) = advancing.get_mut(id) {
+                *again = true;
+                return;
+            }
+            advancing.insert(id.to_string(), false);
         }
-        Box::pin(self.advance_once(id)).await;
-        self.advancing.lock().unwrap().remove(id);
+        loop {
+            Box::pin(self.advance_once(id)).await;
+            let mut advancing = self.advancing.lock().unwrap();
+            if advancing.get(id) == Some(&true) {
+                advancing.insert(id.to_string(), false);
+            } else {
+                advancing.remove(id);
+                break;
+            }
+        }
     }
 
     /// `advance`, in the background.
@@ -183,8 +198,9 @@ impl AgentManager {
                 .reviewer
                 .as_deref()
                 .and_then(|reviewer| self.agent(reviewer).ok())
-                // Waiting for room to start, or on a question, it's still looking.
-                .is_some_and(|reviewer| !matches!(reviewer.status, AgentStatus::Idle | AgentStatus::Failed));
+                // Waiting for room to start, or on a question, it's still looking; done, until
+                // `reviewed` took its verdict, which forgets it.
+                .is_some_and(|reviewer| reviewer.status != AgentStatus::Failed);
             // A review the user started is still running, and only one runs at a time: when it
             // ends, `review_over` moves merging on.
             if looking || self.is_being_reviewed(id) {
@@ -224,7 +240,7 @@ impl AgentManager {
                 self.give_up(id, "Vixen merges a pull request once it watches it. Turn on watching pull requests in Settings.");
                 return;
             }
-            match self.open_pull_request(id, "").await {
+            match self.open_pull_request_held(id, "").await {
                 Ok(_) => {
                     let _ = self.update(id, |saved| {
                         saved.agent.merge_when_ready.pushed = Some(files);
@@ -238,7 +254,8 @@ impl AgentManager {
         }
 
         let title = agent.title.clone();
-        match self.merge_finishing(id, "").await {
+        // Only the files checked and reviewed above, also once the message is written.
+        match self.merge_finishing(id, "", Some(files)).await {
             Ok(summary) => self.host.notify(Alert::Finished, &title, &format!("Merged on its own. {summary}")),
             Err(error) => self.give_up(id, &format!("Vixen couldn't merge it: {error}")),
         }
@@ -379,7 +396,7 @@ impl AgentManager {
                 }
                 self.host.notify(Alert::Finished, &agent.title, "Its pull request was merged on its own.");
                 // Its work is in: the worktree, app and database go, the conversation stays.
-                let _ = self.archive(id).await;
+                let _ = self.archive_held(id).await;
                 true
             }
             // Pushed to since it was looked at: the next look sees what changed.

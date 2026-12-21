@@ -21,6 +21,7 @@ import type { CliView } from './rust/CliView.ts';
 import type { DevServerLog } from './rust/DevServerLog.ts';
 import type { DevServerView } from './rust/DevServerView.ts';
 import type { Entry } from './rust/Entry.ts';
+import type { AgentDiff } from './rust/AgentDiff.ts';
 import type { FileDiff } from './rust/FileDiff.ts';
 import type { FileStatus } from './rust/FileStatus.ts';
 import type { Kind } from './rust/Kind.ts';
@@ -69,6 +70,8 @@ type AgentState = {
     imageUrls: Record<string, string>;
     view: 'chat' | 'changes';
     diff: FileDiff[] | null;
+    /** The files the diff shows, which merging gets back so it merges only those. */
+    diffFingerprint: string | null;
     diffFor: string | null;
     diffLoading: boolean;
     /** Why the last diff didn't load, for the agent in `diffFor`. */
@@ -130,6 +133,7 @@ const agentState: AgentState = {
     imageUrls: {},
     view: 'chat',
     diff: null,
+    diffFingerprint: null,
     diffFor: null,
     diffLoading: false,
     diffError: null,
@@ -2212,15 +2216,17 @@ async function loadDiff(): Promise<void> {
     agentState.diffLoading = true;
     renderSidePanel();
     try {
-        const diff = await call<FileDiff[]>('agent_diff', { id: agent.id });
+        const diff = await call<AgentDiff>('agent_diff', { id: agent.id });
         if (current()) {
-            agentState.diff = diff;
+            agentState.diff = diff.files;
+            agentState.diffFingerprint = diff.fingerprint;
             agentState.diffFor = agent.id;
             agentState.diffError = null;
         }
     } catch (error) {
         if (current()) {
             agentState.diff = null;
+            agentState.diffFingerprint = null;
             agentState.diffFor = agent.id;
             agentState.diffError = error instanceof Error ? error.message : String(error);
         }
@@ -2274,6 +2280,7 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
     if (agentState.commentDraft?.agentId !== id) agentState.commentDraft = null;
     if (agentState.diffFor !== id) {
         agentState.diff = null;
+        agentState.diffFingerprint = null;
         agentState.diffFor = null;
         agentState.diffError = null;
     }
@@ -2638,6 +2645,10 @@ async function mergeAgentNow(): Promise<void> {
     if (!agent || !Agents.canFinish(agent)) return;
     const wording = Agents.mergeWording(agent, agentState.agents);
     if (!wording) return;
+    // What the user reviewed: the files the diff shows, or else those there as they click. Taken
+    // now, so changes made while the dialog is open aren't merged.
+    const shown = agentState.diffFor === agent.id ? agentState.diffFingerprint : null;
+    const reviewed = shown || (await call<AgentDiff>('agent_diff', { id: agent.id })).fingerprint;
     const written = writeCommitMessage(agent, false);
     const result = await showDialog({
         title: wording.title,
@@ -2654,7 +2665,7 @@ async function mergeAgentNow(): Promise<void> {
     showRowBusy('finish', 'Merging…');
     try {
         const message = result.value?.trim() || (await written);
-        toast(await call<string>('merge_agent', { id: agent.id, message }));
+        toast(await call<string>('merge_agent', { id: agent.id, message, reviewed }));
     } catch {
         renderSidePanel();
     }
@@ -2944,6 +2955,7 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'refresh-diff':
             agentState.diff = null;
+            agentState.diffFingerprint = null;
             agentState.diffError = null;
             renderDiff();
             void loadDiff();

@@ -162,14 +162,16 @@ fn worktree_repo(folder: &Path) -> Option<PathBuf> {
 }
 
 /// Remove a folder no task owns when nothing in it would be lost: an empty folder, or a
-/// worktree without uncommitted changes, whose commits stay on its branch.
+/// worktree without uncommitted changes, whose commits stay on a branch.
 fn remove_if_nothing_lost(folder: &Path) -> bool {
     if std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none()) {
         return std::fs::remove_dir(folder).is_ok();
     }
     let Some(repo) = worktree_repo(folder) else { return false };
     let clean = git::run(folder, &["status", "--porcelain"]).is_ok_and(|status| status.trim().is_empty());
-    clean && git::remove_worktree_folder(&repo, folder).is_ok()
+    // Commits made on a detached HEAD, as in the middle of a rebase, are on no branch: they'd go with it.
+    let on_a_branch = git::run(folder, &["for-each-ref", "--count=1", "--contains", "HEAD", "refs/heads", "refs/remotes"]).is_ok_and(|refs| !refs.trim().is_empty());
+    clean && on_a_branch && git::remove_worktree_folder(&repo, folder).is_ok()
 }
 
 /// How long since the folder itself last changed.
@@ -400,6 +402,23 @@ mod tests {
         std::fs::create_dir_all(root.join("data.dev/agents")).unwrap();
         std::fs::write(root.join("data.dev/agents/a1.json"), "{ not json").unwrap();
         assert_eq!(other_build_tasks(&data), None);
+    }
+
+    #[test]
+    fn a_leftover_worktree_with_commits_on_no_branch_is_kept() {
+        let test = super::super::git::tests::TestRepo::new("leftover-detached");
+        let worktree = test.worktree("left");
+        git::create_worktree(&test.repo, &worktree, "vixen/left", "main").unwrap();
+        git::run(&worktree, &["checkout", "--quiet", "--detach"]).unwrap();
+        std::fs::write(worktree.join("only-here.txt"), "work\n").unwrap();
+        git::commit_all(&worktree, "On no branch").unwrap();
+        assert!(!remove_if_nothing_lost(&worktree), "its commit is on no branch");
+        assert!(worktree.join("only-here.txt").exists());
+
+        git::run(&worktree, &["checkout", "--quiet", "-B", "vixen/left"]).unwrap();
+        assert!(remove_if_nothing_lost(&worktree), "on a branch, nothing is lost");
+        assert!(!worktree.exists());
+        assert!(git::has_branch(&test.repo, "vixen/left"));
     }
 
     #[test]

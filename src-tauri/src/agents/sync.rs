@@ -150,6 +150,7 @@ impl AgentManager {
     /// Put the agent's work on top of its base branch's latest commit. Refuses, changing
     /// nothing, when they conflict: then the agent can be asked to do it and resolve them.
     pub async fn update_from_base(&self, id: &str) -> Result<String, String> {
+        let _updating = self.start_git_work(id, super::UPDATING).await?;
         let agent = self.agent(id)?;
         match agent.role {
             Role::Reviewer => return Err("A reviewer works in its author's worktree. Update the author instead.".into()),
@@ -160,8 +161,14 @@ impl AgentManager {
             }
             _ => {}
         }
-        let (worktree, base) = (agent.worktree.clone(), agent.base_branch.clone());
-        let outcome = tokio::task::spawn_blocking(move || git::rebase_onto(&worktree, &base)).await.map_err(|e| e.to_string())?;
+        let (worktree, branch, base) = (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone());
+        let outcome = tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
+            // A worktree off its branch isn't a conflict to resolve: that's said as it is.
+            git::check_worktree(&worktree, &branch)?;
+            Ok(git::rebase_onto(&worktree, &branch, &base))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let new_base = match outcome {
             Ok(commit) => commit,
             Err(error) => return Err(format!("{error} Nothing was changed. Ask the agent to update and resolve the conflicts.")),

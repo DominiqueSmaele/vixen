@@ -923,14 +923,16 @@ fn mark_agent_seen(manager: State<Arc<AgentManager>>, id: String) -> Result<(), 
     manager.mark_seen(&id)
 }
 
+/// The agent's changes, and the fingerprint of those files that merging takes back.
 #[tauri::command]
-async fn agent_diff(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<Vec<agents::diff::FileDiff>, String> {
+async fn agent_diff(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<agents::diff::AgentDiff, String> {
     manager.diff(&id).await
 }
 
+/// Merge the agent's work, only while its files are still those the user reviewed.
 #[tauri::command]
-async fn merge_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
-    manager.merge(&id, &message).await
+async fn merge_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String, reviewed: String) -> Result<String, String> {
+    manager.merge_reviewed(&id, &message, &reviewed).await
 }
 
 #[tauri::command]

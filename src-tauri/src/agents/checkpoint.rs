@@ -39,13 +39,15 @@ impl AgentManager {
     /// Put the agent's files and branch back to how they were before the user message at
     /// `entry`, and tell the agent so with the next message.
     pub fn restore_checkpoint(&self, id: &str, entry: usize) -> Result<(), String> {
-        let (status, worktree, commit, message) = self.with_agent(id, |saved| {
+        // Not while the files are merged, committed or rebased: that would mix the two.
+        let _restoring = self.start_git_work_now(id, super::RESTORING)?;
+        let (status, worktree, commit, message, (base_commit, base_branch)) = self.with_agent(id, |saved| {
             let commit = saved.agent.checkpoints.iter().find(|checkpoint| checkpoint.entry == entry).map(|checkpoint| checkpoint.commit.clone());
             let message = match saved.transcript.entries.get(entry) {
                 Some(Entry::User { text, .. }) => excerpt(text),
                 _ => String::new(),
             };
-            (saved.agent.status, saved.agent.worktree.clone(), commit, message)
+            (saved.agent.status, saved.agent.worktree.clone(), commit, message, (saved.agent.base_commit.clone(), saved.agent.base_branch.clone()))
         })?;
         if self.is_archived(id) {
             return Err(super::ARCHIVED.into());
@@ -54,11 +56,24 @@ impl AgentManager {
         if matches!(status, AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Preparing) {
             return Err("The agent is still working. Stop it, or wait for its turn to end, then restore the files.".into());
         }
-        // How things are now, in case the user wants them back: git keeps it under the agent's checkpoints.
-        let _ = git::checkpoint(&worktree, id);
+        // How things are now, in case the user wants them back: git keeps it under the agent's
+        // checkpoints. Without it, restoring would throw the work away for good.
+        git::checkpoint(&worktree, id).map_err(|error| format!("{error} So nothing was restored, and the files are as they were."))?;
         git::restore(&worktree, &commit)?;
+        // Restored to before an update from the base branch, the branch no longer has the commit
+        // its changes counted from: they count from where it meets the base branch again, or the
+        // diff would show the base branch's newer commits undone.
+        let rebased_from = git::run(&worktree, &["merge-base", "--is-ancestor", &base_commit, "HEAD"])
+            .is_err()
+            .then(|| git::run(&worktree, &["merge-base", "HEAD", &base_branch]).ok())
+            .flatten()
+            .map(|commit| commit.trim().to_string())
+            .filter(|commit| !commit.is_empty());
 
         let index = self.update(id, |saved| {
+            if let Some(commit) = rebased_from {
+                saved.agent.base_commit = commit;
+            }
             saved.agent.note = Some(format!(
                 "[Vixen] The user put the worktree's files and branch back to how they were before their message “{message}”. Everything changed since then is undone, commits too: look at the files again before relying on what you saw earlier."
             ));
