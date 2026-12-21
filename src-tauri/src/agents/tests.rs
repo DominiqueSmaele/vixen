@@ -2655,6 +2655,18 @@ async fn a_reviewer_that_fails_leaves_the_merge_to_the_user_with_a_word() {
 }
 
 #[tokio::test]
+async fn a_reviewer_keeps_to_the_spending_limit_other_agents_get() {
+    let fixture = Fixture::new("review-budget");
+    fixture.manager.set_options(AgentOptions { budget_usd: Some(5.0), ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let reviewer = fixture.manager.review(&id).unwrap().agent;
+    assert_eq!(reviewer.budget_usd, Some(5.0));
+    fixture.wait_for(&reviewer.id, AgentStatus::Idle).await;
+    assert!(last_start(&fixture.log()).contains("--max-budget-usd 5.00"), "{}", fixture.log());
+}
+
+#[tokio::test]
 async fn a_reviewer_waiting_for_room_to_start_is_still_looking_so_no_second_one_starts() {
     let fixture = Fixture::new("merge-review-queued");
     let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;

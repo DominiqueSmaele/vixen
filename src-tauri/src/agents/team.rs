@@ -226,7 +226,8 @@ impl AgentManager {
             note: None,
             interrupted: false,
             looking: false,
-            budget_usd: None,
+            // A reviewer spends too, on every round merging when ready starts: it keeps to the limit other agents get.
+            budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: super::pull_request::Watch::default(),
             merged: false,
             closes: None,
