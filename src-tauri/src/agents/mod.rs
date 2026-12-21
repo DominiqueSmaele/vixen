@@ -18,6 +18,7 @@ pub mod environment;
 mod fork;
 mod gemini;
 pub mod git;
+mod mcp_file;
 mod plan;
 mod projects;
 pub mod pull_request;
@@ -777,6 +778,7 @@ impl AgentManager {
 
         // Only once the agents are read, so they load as the Vixen that closed left them.
         stop_leftover_processes(&data_dir);
+        mcp_file::remove_leftovers(&data_dir);
 
         let usage = crate::config::read_or_set_aside(&data_dir_usage(&data_dir));
         let ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
@@ -2620,6 +2622,7 @@ impl AgentManager {
         let rules = if vixen.is_none() { self.rules_for(id).map(|(rules, _)| rules).unwrap_or_default() } else { Rules::default() };
         let mut allowed_tools = if mode_by_vixen.is_some() || planning.is_some() { Vec::new() } else { Rules::for_claude_code(&rules.allow) };
         let mut denied_tools = Rules::for_claude_code(&rules.deny);
+        let mut mcp_file = None;
         if let Some((config, allowed)) = tools.as_ref().and_then(|tools| tools.claude_code(id, &permission_mode)) {
             if vixen.is_some() {
                 // None of Claude Code's own tools, and no MCP servers but Vixen's.
@@ -2627,7 +2630,10 @@ impl AgentManager {
             } else {
                 allowed_tools.extend(allowed);
             }
-            command.args(["--mcp-config", &config]);
+            // A file, not the JSON: it holds the agent's token, and every process sees arguments.
+            let file = mcp_file::McpConfigFile::write(&self.data_dir, id, &config)?;
+            command.arg("--mcp-config").arg(file.path());
+            mcp_file = Some(file);
         }
         if role == Role::Reviewer && vixen.is_none() {
             // It shares the author's worktree: it looks and runs things, but doesn't edit.
@@ -2707,6 +2713,7 @@ impl AgentManager {
             }
             let status = child.wait().await.ok();
             forget_process(&manager.data_dir, &id, pid);
+            drop(mcp_file);
             // The stderr reader may still be draining.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let tail: Vec<String> = stderr_tail.lock().unwrap().iter().cloned().collect();
@@ -3195,8 +3202,12 @@ impl AgentManager {
         let launch = self.launch.get().cloned().ok_or("Claude Code isn't ready yet. Try again in a moment.")?;
         let worktree = self.workplace(id)?;
         let system = format!("{}\n\nThe project root is {}. Today is {}.", engine::TASK_SYSTEM, worktree.display(), crate::clock::today());
+        // Kept until the session ends; see `mcp_file`.
+        let mcp_file = mcp_file::McpConfigFile::write(&self.data_dir, id, mcp_config)?;
         let mut command = Command::new(&launch.claude);
-        command.args(["-p", "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--tools", "", "--strict-mcp-config", "--mcp-config", mcp_config]);
+        command
+            .args(["-p", "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--tools", "", "--strict-mcp-config", "--mcp-config"])
+            .arg(mcp_file.path());
         if !allowed.is_empty() {
             command.arg(format!("--allowedTools={}", allowed.join(",")));
         }

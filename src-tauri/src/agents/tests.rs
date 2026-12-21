@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 mod cli_agents;
+mod engine_replies;
 mod races;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
@@ -38,8 +39,9 @@ case "$*" in *"--output-format json"*)
       # A Task research session: list the tools its own token reaches on Vixen's hub.
       echo "$@" >> "$FAKE_CLAUDE_LOG.research"
       read -r question
-      url=$(echo "$*" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
-      token=$(echo "$*" | sed -n 's/.*Bearer \([0-9a-f]*\).*/\1/p')
+      config=$(cat "$(echo "$*" | sed -n 's/.*--mcp-config \([^ ]*\).*/\1/p')")
+      url=$(echo "$config" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      token=$(echo "$config" | sed -n 's/.*Bearer \([0-9a-f]*\).*/\1/p')
       tools=$(curl -s -X POST "$url" -H "Authorization: Bearer $token" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -o '"name":"[A-Za-z_]*"' | tr -d '"' | tr '\n' ' ')
       echo '{"type":"result","is_error":false,"total_cost_usd":0.25,"usage":{"input_tokens":10,"output_tokens":5},"result":"'"$question"' -> '"$tools"'"}' ;;
     *) echo '{"type":"result","is_error":true,"result":""}' ;;
@@ -47,6 +49,9 @@ case "$*" in *"--output-format json"*)
   exit 0 ;;
 esac
 echo "$@" >> "$FAKE_CLAUDE_LOG"
+# How it reaches Vixen's tools: the config file's permissions and what it holds.
+mcp_config=$(echo "$*" | sed -n 's/.*--mcp-config \([^ ]*\).*/\1/p')
+if [ -f "$mcp_config" ]; then echo "mcp-config $(stat -f %Lp "$mcp_config") $(cat "$mcp_config")" >> "$FAKE_CLAUDE_LOG"; fi
 echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset} MCP_TIMEOUT=${MCP_TOOL_TIMEOUT-unset}" >> "$FAKE_CLAUDE_LOG"
 # Like Claude Code, it keeps conversations by folder and resumes only those of its own folder;
 # a fork gets a session of its own.
@@ -5802,6 +5807,11 @@ async fn a_claude_code_agent_on_vixens_tools_starts_without_its_own() {
     assert!(start.contains("--permission-mode default"), "Vixen decides, so Claude Code asks it about everything: {start}");
     assert!(start.contains("--tools  --strict-mcp-config --mcp-config"), "{start}");
     assert!(!start.contains("--allowedTools"), "{start}");
+    let token = hub.token_for(&id);
+    assert!(!start.contains(&token) && !start.contains("Bearer"), "other processes can read arguments, so the token isn't one: {start}");
+    assert!(fixture.log().contains("mcp-config 600 {\"mcpServers\"") && fixture.log().contains(&format!("Bearer {token}")), "it's in a file only the user reads");
+    let configs = fixture.test.root.join("data").join(super::mcp_file::FOLDER);
+    assert_eq!(std::fs::read_dir(&configs).unwrap().count(), 1);
     assert!(fixture.log().contains("Your tools for files, search, the web and commands are Vixen's"), "the prompt says so");
     assert!(fixture.log().contains("MCP_TIMEOUT=86400000"), "a long command or agent_wait isn't cut off after Claude Code's default minute");
 
@@ -5819,6 +5829,10 @@ async fn a_claude_code_agent_on_vixens_tools_starts_without_its_own() {
     assert_eq!(looked["result"]["isError"], false, "{looked}");
     let picture = &looked["result"]["content"][1];
     assert_eq!((picture["type"].as_str(), picture["mimeType"].as_str()), (Some("image"), Some("image/png")), "Read shows a picture as one: {looked}");
+
+    // Changing the mode stops the idle Claude Code, to start again with the next message; the file goes with it.
+    fixture.manager.set_permission_mode(&id, Some("acceptEdits".into())).unwrap();
+    fixture.wait_until(|| std::fs::read_dir(&configs).unwrap().count() == 0).await;
 }
 
 #[tokio::test]

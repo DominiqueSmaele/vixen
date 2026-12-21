@@ -56,6 +56,16 @@ pub fn cost(kind: &str, model: &str, tokens: &Tokens) -> Option<f64> {
     )
 }
 
+/// What Anthropic charges for one search its own web search tool makes: $10 per thousand.
+const WEB_SEARCH: f64 = 0.01;
+
+/// The cost of the web searches Anthropic's own tool made for a request, from its `usage`.
+pub fn web_searches(usage: &serde_json::Value) -> f64 {
+    #[expect(clippy::cast_precision_loss, reason = "search counts stay far below 2^52")]
+    let searches = usage["server_tool_use"]["web_search_requests"].as_u64().unwrap_or(0) as f64;
+    searches * WEB_SEARCH
+}
+
 /// What a model charges for a token of input, in US dollars, where Vixen knows its list price:
 /// what a file read into its context would have cost. Matched by the model id alone, so a Claude
 /// model through Claude Code or another provider counts too.
@@ -96,6 +106,12 @@ mod tests {
         let short = cost("anthropic", "claude-haiku-5-5", &tokens(100_000, 0, 0, 0)).unwrap();
         let long = cost("anthropic", "claude-haiku-5-5", &tokens(200_000, 0, 0, 0)).unwrap();
         assert!((short - 0.01).abs() < 1e-9 && (long - 0.10).abs() < 1e-9, "{short} {long}");
+    }
+
+    #[test]
+    fn each_web_search_anthropic_makes_costs_a_cent() {
+        assert!((web_searches(&serde_json::json!({"input_tokens": 5, "server_tool_use": {"web_search_requests": 3}})) - 0.03).abs() < 1e-12);
+        assert!(web_searches(&serde_json::json!({"input_tokens": 5})).abs() < f64::EPSILON, "none made, none charged");
     }
 
     #[test]
