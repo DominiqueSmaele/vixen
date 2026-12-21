@@ -31,6 +31,10 @@ own_database: boolean,
  */
 dev_command: string, 
 /**
+ * Start each task's app by itself: `None` (and older settings) follow the Settings page.
+ */
+auto_start_dev_server: boolean | null, 
+/**
  * Clone a Rust project's `target` into each new worktree, so its first build is quick.
  */
 clone_build_output: boolean, 

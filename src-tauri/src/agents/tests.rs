@@ -3660,6 +3660,118 @@ async fn gives_each_agent_its_own_app_database_and_setup() {
     assert!(reqwest::get(&url).await.is_err(), "its app stopped");
 }
 
+/// A dev command that notes each start in `started.log` before serving, and that log's path.
+fn counted_dev_command(fixture: &Fixture) -> (String, PathBuf) {
+    let log = fixture.test.root.join("started.log");
+    (format!("echo started >> '{}'; exec python3 -m http.server $PORT --bind 127.0.0.1", log.display()), log)
+}
+
+fn starts(log: &Path) -> usize {
+    std::fs::read_to_string(log).map(|text| text.lines().count()).unwrap_or(0)
+}
+
+#[tokio::test]
+async fn with_auto_start_on_a_tasks_app_starts_once_its_worktree_is_ready() {
+    let fixture = Fixture::new("auto-start");
+    let (dev_command, log) = counted_dev_command(&fixture);
+    fixture.manager.save_project_settings(&fixture.project.id, setup::ProjectSettings { dev_command, ..setup::ProjectSettings::default() }).unwrap();
+    fixture.manager.set_options(AgentOptions { auto_start_dev_servers: true, ..AgentOptions::default() });
+
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(fixture.agent(&id).dev_server, "it runs without anyone starting it");
+
+    fixture.manager.auto_start_dev_server(&id);
+    assert_eq!(starts(&log), 1, "opening the task again doesn't start a second one");
+    fixture.manager.stop_dev_server(&id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starting_a_tasks_app_from_several_places_at_once_runs_it_once() {
+    let fixture = Fixture::new("auto-start-race");
+    let (dev_command, log) = counted_dev_command(&fixture);
+    fixture.manager.save_project_settings(&fixture.project.id, setup::ProjectSettings { dev_command, ..setup::ProjectSettings::default() }).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_options(AgentOptions { auto_start_dev_servers: true, ..AgentOptions::default() });
+
+    let starters: Vec<_> = (0..8)
+        .map(|n| {
+            let (manager, id, runtime) = (fixture.manager.clone(), id.clone(), tokio::runtime::Handle::current());
+            std::thread::spawn(move || {
+                let _inside = runtime.enter();
+                if n % 2 == 0 { manager.auto_start_dev_server(&id) } else { manager.start_dev_server(&id).map(drop).unwrap() }
+            })
+        })
+        .collect();
+    for starter in starters {
+        starter.join().unwrap();
+    }
+    fixture.wait_until(|| starts(&log) > 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(starts(&log), 1, "one app on its one port");
+    fixture.manager.stop_dev_server(&id);
+}
+
+#[tokio::test]
+async fn an_app_the_user_stopped_stays_stopped_until_they_start_it_again() {
+    let fixture = Fixture::new("auto-start-stopped");
+    let (dev_command, _) = counted_dev_command(&fixture);
+    fixture.manager.save_project_settings(&fixture.project.id, setup::ProjectSettings { dev_command, ..setup::ProjectSettings::default() }).unwrap();
+    fixture.manager.set_options(AgentOptions { auto_start_dev_servers: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    fixture.manager.stop_dev_server_for_user(&id);
+    fixture.manager.auto_start_dev_server(&id);
+    assert!(!fixture.agent(&id).dev_server, "opening the task doesn't bring it back");
+
+    fixture.manager.start_dev_server(&id).unwrap();
+    fixture.manager.stop_dev_server(&id);
+    fixture.manager.auto_start_dev_server(&id);
+    assert!(fixture.agent(&id).dev_server, "started on purpose, auto-start looks after it again");
+    fixture.manager.stop_dev_server(&id);
+}
+
+#[tokio::test]
+async fn a_projects_own_auto_start_setting_wins_over_the_settings_page() {
+    let fixture = Fixture::new("auto-start-project");
+    let (dev_command, _) = counted_dev_command(&fixture);
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(!fixture.agent(&id).dev_server, "off by default");
+
+    let never = setup::ProjectSettings { dev_command: dev_command.clone(), auto_start_dev_server: Some(false), ..setup::ProjectSettings::default() };
+    fixture.manager.save_project_settings(&fixture.project.id, never).unwrap();
+    fixture.manager.set_options(AgentOptions { auto_start_dev_servers: true, ..AgentOptions::default() });
+    fixture.manager.auto_start_dev_server(&id);
+    assert!(!fixture.agent(&id).dev_server, "the project says never");
+
+    let always = setup::ProjectSettings { dev_command, auto_start_dev_server: Some(true), ..setup::ProjectSettings::default() };
+    fixture.manager.save_project_settings(&fixture.project.id, always).unwrap();
+    fixture.manager.set_options(AgentOptions::default());
+    fixture.manager.auto_start_dev_server(&id);
+    assert!(fixture.agent(&id).dev_server, "the project says always");
+
+    let follow = setup::ProjectSettings { auto_start_dev_server: None, ..fixture.manager.projects()[0].settings.clone() };
+    fixture.manager.save_project_settings(&fixture.project.id, follow).unwrap();
+    fixture.manager.auto_start_dev_server(&id);
+    assert!(fixture.agent(&id).dev_server, "turning auto-start off doesn't stop an app that runs");
+    fixture.manager.stop_dev_server(&id);
+}
+
+#[tokio::test]
+async fn auto_start_quietly_skips_an_app_vixen_cant_run() {
+    let fixture = Fixture::new("auto-start-unknown");
+    fixture.manager.set_options(AgentOptions { auto_start_dev_servers: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.auto_start_dev_server(&id);
+    assert!(!fixture.agent(&id).dev_server);
+    let notices = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(!notices.contains("Couldn't start the app"), "{notices}");
+}
+
 /// Give the fixture's project a teardown step and the repository a `.vixen/teardown.sh`,
 /// each noting into `teardown.log` where it ran and with what. Returns the log's path.
 fn with_teardown(fixture: &Fixture, project_step: &str) -> PathBuf {

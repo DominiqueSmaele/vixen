@@ -971,6 +971,16 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                     <input class="input mono" id="ps-dev" spellcheck="false" value="${escapeHtml(settings.dev_command)}" placeholder="Guessed from the project, such as npm run dev">
                     <span class="field-help">How Preview runs the app on the agent's own <code>$PORT</code>.</span>
                 </label>
+                <div class="field">
+                    <span class="field-label">Start the app by itself</span>
+                    ${selectMenuHtml({
+                        id: 'ps-auto-start',
+                        name: 'Start the app by itself',
+                        value: Agents.autoStartChoice(settings.auto_start_dev_server),
+                        options: Agents.AUTO_START_CHOICES,
+                    })}
+                    <span class="field-help">When a task's worktree is ready, and when you open it.</span>
+                </div>
                 <label class="field">
                     <span class="field-label">Always allow</span>
                     <textarea class="input mono" id="ps-allow" rows="2" spellcheck="false" placeholder="Bash(npm test:*)&#10;WebFetch(domain:docs.rs)">${lines(settings.rules?.allow ?? [])}</textarea>
@@ -1021,6 +1031,7 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             setup_script: $<HTMLTextAreaElement>('#ps-script')?.value ?? '',
             teardown_script: $<HTMLTextAreaElement>('#ps-teardown')?.value ?? '',
             dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
+            auto_start_dev_server: Agents.autoStartSetting($<HTMLInputElement>('#ps-auto-start')?.value ?? ''),
             own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
             clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
             rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
@@ -2297,6 +2308,7 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
         agentState.diffError = null;
     }
     renderTaskList();
+    if (switching) void call('agent_opened', { id });
     // Show the task at once, with what is known of its conversation, so nothing typed or sent
     // while it loads goes to the task shown before.
     if (switching) renderAgentMain();

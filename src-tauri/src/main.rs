@@ -742,9 +742,18 @@ async fn preview_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Res
     Ok(url)
 }
 
+/// The user stopped the agent's app; auto-start leaves it stopped.
 #[tauri::command]
 fn stop_agent_dev_server(manager: State<Arc<AgentManager>>, id: String) {
-    manager.stop_dev_server(&id);
+    manager.stop_dev_server_for_user(&id);
+}
+
+/// The user opened a task: its app starts when auto-start is on for its project. Async, so
+/// it runs where the app's process can be started.
+#[tauri::command]
+async fn agent_opened(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.inner().auto_start_dev_server(&id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1878,6 +1887,7 @@ fn main() {
             send_review,
             preview_agent,
             stop_agent_dev_server,
+            agent_opened,
             open_terminal,
             write_terminal,
             resize_terminal,

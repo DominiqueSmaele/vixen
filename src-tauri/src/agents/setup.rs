@@ -56,6 +56,8 @@ pub struct ProjectSettings {
     pub own_database: bool,
     /// How to run the app for a preview; empty guesses from the project's files.
     pub dev_command: String,
+    /// Start each task's app by itself: `None` (and older settings) follow the Settings page.
+    pub auto_start_dev_server: Option<bool>,
     /// Clone a Rust project's `target` into each new worktree, so its first build is quick.
     pub clone_build_output: bool,
     /// What its agents may do without asking, and what they may never do.
@@ -76,6 +78,7 @@ impl Default for ProjectSettings {
             teardown_script: String::new(),
             own_database: true,
             dev_command: String::new(),
+            auto_start_dev_server: None,
             clone_build_output: true,
             rules: Rules::default(),
             check_command: String::new(),
@@ -389,6 +392,7 @@ mod tests {
         assert!(!settings.own_database);
         assert_eq!(settings.teardown_script, "", "and without a teardown script");
         assert!(settings.clone_build_output, "and with build output cloned");
+        assert_eq!(settings.auto_start_dev_server, None, "and auto-start as the Settings page says");
     }
 
     #[tokio::test]

@@ -84,6 +84,7 @@ export function project(fields: Partial<Project> = {}): Project {
             teardown_script: '',
             own_database: false,
             dev_command: '',
+            auto_start_dev_server: null,
             clone_build_output: true,
             rules: { allow: [], deny: [] },
             check_command: '',

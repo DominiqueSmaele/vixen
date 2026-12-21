@@ -73,7 +73,12 @@ pull_base_branch: boolean,
 /**
  * Agents suggest one task per feature when asked for several at once, and start them.
  */
-split_requests: boolean, editor: string, terminal: string, 
+split_requests: boolean, 
+/**
+ * Start a task's app when its worktree is ready and when the task is opened. Projects
+ * with their own setting keep it.
+ */
+auto_start_dev_servers: boolean, editor: string, terminal: string, 
 /**
  * Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
  */
