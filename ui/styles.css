@@ -5303,6 +5303,11 @@ a.panel-row {
     gap: 5px;
 }
 
+/* A field spaces its label itself, not with the dialog's margin above an input. */
+.dialog-body .field .input {
+    margin-top: 0;
+}
+
 .field-label {
     font-size: 12.5px;
     font-weight: 600;
