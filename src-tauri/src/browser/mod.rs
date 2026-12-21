@@ -66,9 +66,18 @@ pub struct Browser {
     running: tokio::sync::Mutex<Option<Running>>,
     /// Each agent's tab, by agent id.
     tabs: Mutex<HashMap<String, Arc<Page>>>,
-    /// The process group and profile folder of the browser launched last, which `stop_now`
-    /// reaches even while an opening tab holds `running`.
-    launched: Mutex<Option<(u32, PathBuf)>>,
+    /// The browser launched last, which `stop_now` reaches even while an opening tab holds
+    /// `running`, and whose version a download leaves in place.
+    launched: Mutex<Option<Launched>>,
+}
+
+/// What Vixen must know about a browser it launched, without waiting for `running`.
+struct Launched {
+    /// Its process group.
+    pid: u32,
+    profile: PathBuf,
+    /// The folder of the version it runs from, in Vixen's browser folder.
+    version: Option<String>,
 }
 
 /// A running browser.
@@ -93,6 +102,11 @@ impl Running {
 
 /// Numbers each launch and its profile folder, so two never share one.
 static PROFILES: AtomicU64 = AtomicU64::new(0);
+/// The folder in `dir` of the version `program` belongs to.
+fn version_folder(dir: &std::path::Path, program: &std::path::Path) -> Option<String> {
+    program.strip_prefix(dir).ok()?.components().next().map(|folder| folder.as_os_str().to_string_lossy().into_owned())
+}
+
 /// Whether a tab can go: its browser stopped, or nobody used it for a while.
 fn is_idle(tab: &Page) -> bool {
     tab.is_closed() || tab.idle_for() >= IDLE
@@ -145,7 +159,8 @@ impl Browser {
             status.downloading = Some(0);
             status.error = None;
         });
-        let result = install::install(&self.web, &self.dir, &self.index_url, |so_far, total| {
+        let in_use = self.launched.lock().unwrap().as_ref().and_then(|launched| launched.version.clone());
+        let result = install::install(&self.web, &self.dir, &self.index_url, in_use.as_deref(), |so_far, total| {
             let percent = total.filter(|total| *total > 0).map(|total| so_far.saturating_mul(100) / total).unwrap_or(0);
             let percent = u8::try_from(percent.min(100)).unwrap_or(100);
             self.set_status(|status| status.downloading = Some(percent));
@@ -274,7 +289,8 @@ impl Browser {
         // The child's ends close here, so Vixen sees the pipe end when the browser does.
         drop(command);
         let pid = child.id().unwrap_or(0);
-        *self.launched.lock().unwrap() = Some((pid, profile.clone()));
+        let version = version_folder(&self.dir, program);
+        *self.launched.lock().unwrap() = Some(Launched { pid, profile: profile.clone(), version });
         let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(we_read.into()).map_err(pipe_error)?;
         let writer = tokio::net::unix::pipe::Sender::from_owned_fd(we_write.into()).map_err(pipe_error)?;
         let connection = cdp::Connection::start(reader, writer);
@@ -346,9 +362,9 @@ impl Browser {
     /// Stop the browser right away, for when Vixen quits.
     pub fn stop_now(&self) {
         // Not through `running`, which a tab being opened may hold.
-        if let Some((pid, profile)) = self.launched.lock().unwrap().take() {
-            crate::process::signal_group(pid, libc::SIGKILL);
-            let _ = std::fs::remove_dir_all(profile);
+        if let Some(launched) = self.launched.lock().unwrap().take() {
+            crate::process::signal_group(launched.pid, libc::SIGKILL);
+            let _ = std::fs::remove_dir_all(launched.profile);
         }
         if let Ok(mut running) = self.running.try_lock() {
             running.take();
@@ -359,7 +375,7 @@ impl Browser {
     fn end(&self, browser: &Running) {
         browser.stop();
         let mut launched = self.launched.lock().unwrap();
-        if launched.as_ref().is_some_and(|(pid, _)| *pid == browser.pid) {
+        if launched.as_ref().is_some_and(|launched| launched.pid == browser.pid) {
             *launched = None;
         }
     }
@@ -434,7 +450,7 @@ mod status_tests {
         let (browser, _tab) = with_a_tab("quit", "agent-1").await;
         let running = fake_running(9);
         let (pid, profile) = (running.pid, running.profile.clone());
-        *browser.launched.lock().unwrap() = Some((pid, profile.clone()));
+        *browser.launched.lock().unwrap() = Some(Launched { pid, profile: profile.clone(), version: None });
         let _a_tab_being_opened = browser.running.lock().await;
 
         browser.stop_now();
@@ -446,6 +462,13 @@ mod status_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!profile.exists(), "its profile is gone");
+    }
+
+    #[test]
+    fn a_browser_is_known_by_the_folder_of_the_version_it_runs_from() {
+        let dir = PathBuf::from("/data/browser");
+        assert_eq!(version_folder(&dir, &dir.join("131.0.6778.85/chrome-headless-shell-mac-arm64/chrome-headless-shell")).as_deref(), Some("131.0.6778.85"));
+        assert_eq!(version_folder(&dir, std::path::Path::new("/elsewhere/chrome")), None);
     }
 
     #[tokio::test]

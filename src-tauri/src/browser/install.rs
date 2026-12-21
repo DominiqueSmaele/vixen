@@ -73,8 +73,9 @@ pub fn installed(dir: &Path) -> Option<(String, PathBuf)> {
 }
 
 /// Download the current stable version into `dir`, unless it's already there, and remove
-/// older ones. `progress` hears the bytes so far and the total, when the server says it.
-pub async fn install(client: &reqwest::Client, dir: &Path, index_url: &str, progress: impl Fn(u64, Option<u64>)) -> Result<(String, PathBuf), String> {
+/// older ones but `in_use`, the one a running browser was started from. `progress` hears the
+/// bytes so far and the total, when the server says it.
+pub async fn install(client: &reqwest::Client, dir: &Path, index_url: &str, in_use: Option<&str>, progress: impl Fn(u64, Option<u64>)) -> Result<(String, PathBuf), String> {
     let platform = platform().ok_or("The browser is only available for Macs with Apple or Intel processors.")?;
     let index: Value = client
         .get(index_url)
@@ -119,7 +120,7 @@ pub async fn install(client: &reqwest::Client, dir: &Path, index_url: &str, prog
         let _ = std::fs::remove_dir_all(&target);
         std::fs::rename(&unpacked, &target).map_err(|e| format!("Couldn't put the browser in place: {e}"))?;
     }
-    remove_others(dir, &version);
+    remove_others(dir, &version, in_use);
     let program = program_in(&target).ok_or("The browser went missing right after it was unpacked. Try again.")?;
     Ok((version, program))
 }
@@ -161,12 +162,13 @@ async fn check(program: &Path) -> Result<(), String> {
     }
 }
 
-/// Remove every version but `keep`, and leftovers of downloads that stopped long ago.
-fn remove_others(dir: &Path, keep: &str) {
+/// Remove every version but `keep` and `in_use`, and leftovers of downloads that stopped long
+/// ago. A running browser starts helpers from its version's folder, so that one stays.
+fn remove_others(dir: &Path, keep: &str, in_use: Option<&str>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let abandoned = || entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age >= ABANDONED);
-        if name != keep && (!name.starts_with('.') || abandoned()) {
+        if name != keep && Some(name.as_str()) != in_use && (!name.starts_with('.') || abandoned()) {
             let path = entry.path();
             let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
         }
@@ -238,6 +240,22 @@ mod tests {
     }
 
     #[test]
+    fn a_new_download_leaves_the_version_a_running_browser_uses() {
+        let dir = std::env::temp_dir().join(format!("vixen-browser-versions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for version in ["120.0.1", "121.0.2", "122.0.3"] {
+            std::fs::create_dir_all(dir.join(version)).unwrap();
+        }
+
+        remove_others(&dir, "122.0.3", Some("121.0.2"));
+
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["121.0.2", "122.0.3"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn picks_the_stable_headless_shell_for_this_kind_of_mac() {
         let list = index("159.0.8154.107", "https://example.invalid/arm.zip");
         assert_eq!(pick_download(&list, "mac-arm64"), Some(("159.0.8154.107".into(), "https://example.invalid/arm.zip".into())));
@@ -271,7 +289,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let heard = seen.clone();
         let (version, program) =
-            install(&reqwest::Client::new(), &dir, &format!("{base}/index.json"), move |so_far, total| heard.lock().unwrap().push((so_far, total))).await.unwrap();
+            install(&reqwest::Client::new(), &dir, &format!("{base}/index.json"), None, move |so_far, total| heard.lock().unwrap().push((so_far, total))).await.unwrap();
         assert_eq!(version, "2.0.0.0");
         assert!(program.is_file());
         assert_eq!(installed(&dir).map(|(version, _)| version), Some("2.0.0.0".into()));
@@ -281,7 +299,7 @@ mod tests {
         assert_eq!(Some(last), total, "progress ends at the full size");
 
         // Asking again with the same version downloads nothing.
-        let again = install(&reqwest::Client::new(), &dir, &format!("{base}/index.json"), |_, _| panic!("downloaded again")).await.unwrap();
+        let again = install(&reqwest::Client::new(), &dir, &format!("{base}/index.json"), None, |_, _| panic!("downloaded again")).await.unwrap();
         assert_eq!(again.0, "2.0.0.0");
     }
 
@@ -292,7 +310,7 @@ mod tests {
         std::fs::write(dir.join(".download-2.0.0.0-99999-0.zip"), "another Vixen's download, still going").unwrap();
         let base = serve("2.0.0.0", fake_download(&temp("together-source"), true)).await;
         let (client, list) = (reqwest::Client::new(), format!("{base}/index.json"));
-        let (first, second) = tokio::join!(install(&client, &dir, &list, |_, _| {}), install(&client, &dir, &list, |_, _| {}));
+        let (first, second) = tokio::join!(install(&client, &dir, &list, None, |_, _| {}), install(&client, &dir, &list, None, |_, _| {}));
         assert_eq!(first.unwrap().0, "2.0.0.0");
         assert_eq!(second.unwrap().0, "2.0.0.0");
         let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
@@ -307,7 +325,7 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join(PROGRAM), "").unwrap();
         let base = serve("2.0.0.0", fake_download(&temp("broken-source"), false)).await;
-        let error = install(&reqwest::Client::new(), &dir, &format!("{base}/index.json"), |_, _| {}).await.unwrap_err();
+        let error = install(&reqwest::Client::new(), &dir, &format!("{base}/index.json"), None, |_, _| {}).await.unwrap_err();
         assert!(error.contains("doesn't start"), "{error}");
         assert_eq!(installed(&dir).map(|(version, _)| version), Some("1.0.0.0".into()));
         let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
@@ -320,7 +338,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
-        let error = install(&reqwest::Client::new(), &dir, &format!("http://{address}/index.json"), |_, _| {}).await.unwrap_err();
+        let error = install(&reqwest::Client::new(), &dir, &format!("http://{address}/index.json"), None, |_, _| {}).await.unwrap_err();
         assert!(error.contains("Check the internet connection"), "{error}");
     }
 }
