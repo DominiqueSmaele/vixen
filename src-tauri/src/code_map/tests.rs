@@ -477,6 +477,23 @@ async fn a_link_to_a_file_outside_the_project_is_never_read_tracked_or_not() {
 }
 
 #[tokio::test]
+async fn a_file_whose_name_on_disk_differs_from_gits_in_case_or_accents_is_still_mapped() {
+    let test = project("names");
+    std::fs::write(test.repo.join("src/Money.rs"), "pub fn total() {}\n").unwrap();
+    // "é" as "e" and a combining accent, as some tools write it; git lists it composed.
+    std::fs::write(test.repo.join("src/cafe\u{301}.rs"), "pub fn espresso() {}\n").unwrap();
+    git::run(&test.repo, &["add", "."]).unwrap();
+    git::run(&test.repo, &["commit", "--quiet", "-m", "Names"]).unwrap();
+    // Renamed in case only, which git doesn't notice on a Mac.
+    std::fs::rename(test.repo.join("src/Money.rs"), test.repo.join("src/money-tmp.rs")).unwrap();
+    std::fs::rename(test.repo.join("src/money-tmp.rs"), test.repo.join("src/money.rs")).unwrap();
+
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    assert!(lookup::symbols(&snapshot, "total", None).unwrap().starts_with("src/Money.rs:1 pub fn total()"), "{:?}", paths(&snapshot));
+    assert!(lookup::symbols(&snapshot, "espresso", None).unwrap().contains("pub fn espresso()"), "{:?}", paths(&snapshot));
+}
+
+#[tokio::test]
 async fn an_empty_file_says_so_and_one_too_big_is_left_out_of_every_lookup() {
     let test = project("sizes");
     std::fs::write(test.repo.join("src/empty.rs"), "").unwrap();

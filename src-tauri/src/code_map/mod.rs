@@ -411,9 +411,11 @@ pub fn read_inside(folder: &Path, root: &Path, path: &str) -> Content {
     let Ok(mut opened) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(folder.join(path)) else {
         return Content::Unreadable;
     };
-    // What was opened is where it was asked for only when no folder on the way was a link,
-    // even one swapped in while it was opened.
-    if crate::real_path::of(&opened).is_none_or(|real| real != root.join(path)) {
+    // What was opened is inside the folder, at the depth asked for, only when no folder on
+    // the way was a link out of it, even one swapped in while it was opened. Its real path may
+    // spell the name otherwise than git does: in another case, or with accents decomposed.
+    let inside = crate::real_path::of(&opened).is_some_and(|real| real.strip_prefix(root).is_ok_and(|rest| rest.components().count() == Path::new(path).components().count()));
+    if !inside {
         return Content::Unreadable;
     }
     match opened.metadata() {
