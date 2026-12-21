@@ -28,6 +28,12 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// A key's bytes as the key list gives them, to open its value.
+fn key(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 /// Install with Homebrew if needed, move to a free port and start, failing with the service's log.
 async fn running(manager: &Arc<ServiceManager>, id: &str) {
     let log = |manager: &Arc<ServiceManager>| manager.logs(id).unwrap_or_default().join("\n");
@@ -86,6 +92,15 @@ async fn snapshot_round_trip(id: &str) {
     assert_eq!(sql(&manager, id, "shop", "SELECT COUNT(*) FROM orders;").await, "0");
     manager.restore_snapshot(id, "shop", &snapshot.id).await.unwrap();
     assert_eq!(sql(&manager, id, "shop", "SELECT COUNT(*) FROM orders;").await, "2", "the rows are back");
+
+    // A snapshot that doesn't load leaves the database as it was.
+    let broken = format!("1000000000000.{}", snapshot.id.rsplit('.').next().unwrap());
+    let folder = manager.snapshot_root(&manager.instance(id).unwrap()).join("shop");
+    std::fs::write(folder.join(&broken), "this is no snapshot").unwrap();
+    let error = manager.restore_snapshot(id, "shop", &broken).await.unwrap_err();
+    assert!(error.ends_with("“shop” is as it was."), "{error}");
+    assert_eq!(sql(&manager, id, "shop", "SELECT COUNT(*) FROM orders;").await, "2", "the rows are still there");
+    manager.delete_snapshot(id, "shop", &broken).unwrap();
 
     let databases = manager.databases(id).await.unwrap();
     let shop = databases.iter().find(|database| database.name == "shop").unwrap();
@@ -257,12 +272,42 @@ async fn real_services_redis_answers_and_keeps_a_value() {
     assert_eq!(listed, [("jobs", "list"), ("session", "string"), ("user:1", "hash")]);
     assert!(keys.keys[1].ttl > 0 && keys.keys[0].ttl == -1, "{keys:?}");
     assert_eq!(manager.redis_keys("redis", 3, "user:*".into()).await.unwrap().keys.len(), 1, "a pattern narrows the list");
-    let jobs = manager.redis_value("redis", 3, "jobs".into()).await.unwrap();
+    let jobs = manager.redis_value("redis", 3, key(b"jobs")).await.unwrap();
     assert_eq!((jobs.length, jobs.rows.clone(), jobs.cut), (2, vec![vec!["0".to_string(), "first".into()], vec!["1".into(), "second".into()]], false));
-    let user = manager.redis_value("redis", 3, "user:1".into()).await.unwrap();
+    let user = manager.redis_value("redis", 3, key(b"user:1")).await.unwrap();
     assert_eq!(user.rows, [["name", "Ada"]]);
-    assert_eq!(manager.redis_value("redis", 0, "greeting".into()).await.unwrap().text.as_deref(), Some("hello"));
-    assert!(manager.redis_value("redis", 3, "nothing".into()).await.unwrap_err().contains("gone"));
+    assert_eq!(manager.redis_value("redis", 0, key(b"greeting")).await.unwrap().text.as_deref(), Some("hello"));
+    // Long values: only their start is read and shown.
+    let long = "x".repeat(100_000);
+    writer.write_all(&super::browse::resp_command(&["SET", "big", &long])).await.unwrap();
+    writer.write_all(&super::browse::resp_command(&["RPUSH", "bigs", &long, "small"])).await.unwrap();
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("+OK"));
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(":2"));
+    let big = manager.redis_value("redis", 3, key(b"big")).await.unwrap();
+    assert_eq!((big.length, big.text.as_ref().map(String::len), big.cut), (100_000, Some(64 * 1024), true));
+    let bigs = manager.redis_value("redis", 3, key(b"bigs")).await.unwrap();
+    assert!(bigs.cut && bigs.rows[0][1].len() < 5000 && bigs.rows[0][1].ends_with('…') && bigs.rows[1][1] == "small", "{:?}", bigs.rows[1]);
+    assert!(manager.redis_value("redis", 3, key(b"nothing")).await.unwrap_err().contains("gone"));
+    // A big hash or set shows its first items, however its scan comes back in batches.
+    let mut fill = vec!["HSET".to_string(), "wide".into()];
+    fill.extend((0..1000).flat_map(|index| [format!("field{index}"), "x".into()]));
+    writer.write_all(&super::browse::resp_command(&fill)).await.unwrap();
+    let mut fill = vec!["SADD".to_string(), "many".into()];
+    fill.extend((0..1000).map(|index| format!("member{index}")));
+    writer.write_all(&super::browse::resp_command(&fill)).await.unwrap();
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(":1000"));
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(":1000"));
+    for name in [b"wide".as_slice(), b"many"] {
+        let value = manager.redis_value("redis", 3, key(name)).await.unwrap();
+        assert_eq!((value.length, value.rows.len(), value.cut), (1000, 200, true));
+    }
+
+    // A key whose name isn't UTF-8 is listed with its bytes, and opens by them.
+    writer.write_all(&super::browse::resp_command(&[b"SET".as_slice(), b"key\xe9", b"latin"])).await.unwrap();
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("+OK"));
+    let keys = manager.redis_keys("redis", 3, "key*".into()).await.unwrap();
+    assert_eq!((keys.keys[0].name.as_str(), keys.keys[0].key.as_str()), ("key\u{fffd}", key(b"key\xe9").as_str()));
+    assert_eq!(manager.redis_value("redis", 3, keys.keys[0].key.clone()).await.unwrap().text.as_deref(), Some("latin"));
 
     stopped(&manager, "redis").await;
     let error = manager.redis_databases("redis").await.unwrap_err();
@@ -403,11 +448,34 @@ async fn real_services_mongodb_stores_a_document_and_finds_it() {
     assert!(mongo_ok(&found) && found.windows(7).any(|window| window == b"plum-42"), "it found the document: {}", String::from_utf8_lossy(&found));
     assert!(manager.data_dir_of("mongodb").unwrap().read_dir().unwrap().next().is_some(), "MongoDB keeps its data in the service's folder");
 
+    // Stored out of order: plum-0 comes last.
+    for word in ["plum-1", "plum-2", "plum-3"] {
+        let document = Bson::Document(vec![("_id", Bson::Text(word))]);
+        let inserted = mongo_command(&mut stream, &[("insert", Bson::Text("ordered")), ("documents", Bson::Array(vec![document])), ("$db", Bson::Text("shop"))]).await;
+        assert!(mongo_ok(&inserted));
+    }
+    mongo_command(
+        &mut stream,
+        &[
+            ("delete", Bson::Text("ordered")),
+            ("deletes", Bson::Array(vec![Bson::Document(vec![("q", Bson::Document(vec![("_id", Bson::Text("plum-1"))])), ("limit", Bson::Number(1))])])),
+            ("$db", Bson::Text("shop")),
+        ],
+    )
+    .await;
+    let document = Bson::Document(vec![("_id", Bson::Text("plum-0"))]);
+    mongo_command(&mut stream, &[("insert", Bson::Text("ordered")), ("documents", Bson::Array(vec![document])), ("$db", Bson::Text("shop"))]).await;
+
     // Browsing it: the app's databases, their collections and a page of documents.
     let databases = manager.mongo_databases("mongodb").await.unwrap();
     assert_eq!(databases.iter().map(|db| db.name.as_str()).collect::<Vec<_>>(), ["shop"], "MongoDB's own databases stay out of the list");
     let collections = manager.mongo_collections("mongodb", "shop".into()).await.unwrap();
-    assert_eq!(collections.iter().map(|c| (c.name.as_str(), c.count)).collect::<Vec<_>>(), [("greetings", 1)]);
+    assert_eq!(collections.iter().map(|c| (c.name.as_str(), c.count)).collect::<Vec<_>>(), [("greetings", 1), ("ordered", 3)]);
+    // Pages follow each other in order of _id, not in the order the documents were stored.
+    let ordered = manager.mongo_documents("mongodb", "shop".into(), "ordered".into(), 0).await.unwrap();
+    let ids: Vec<bool> = ["plum-0", "plum-2", "plum-3"].iter().zip(&ordered.documents).map(|(id, document)| document.contains(id)).collect();
+    assert_eq!(ids, [true, true, true], "{:?}", ordered.documents);
+
     let page = manager.mongo_documents("mongodb", "shop".into(), "greetings".into(), 0).await.unwrap();
     assert_eq!((page.total, page.documents.len()), (1, 1));
     assert!(page.documents[0].contains("\"word\": \"plum-42\"") && page.documents[0].contains("\"$oid\""), "{}", page.documents[0]);

@@ -1813,15 +1813,15 @@ test('Redis shows its databases 0 to 15 with the task each belongs to, their key
     await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('session:abc')`, 'database 3’s keys');
     expect(await page.text('#browse-items')).toContain('String · Expires in 10 min');
 
-    await page.click('[data-item="session:abc"]');
+    await page.click(`[data-item="${btoa('session:abc')}"]`);
     await page.waitFor(`document.querySelector('#browse-view .browse-text')`, 'the value');
     expect(await page.text('#browse-view .browse-text'), 'JSON is laid out').toBe('{\n  "user": 1,\n  "cart": [\n    42\n  ]\n}');
-    await page.click('[data-item="user:1"]');
+    await page.click(`[data-item="${btoa('user:1')}"]`);
     await page.waitFor(`document.querySelector('#browse-view .browse-table')`, 'the hash');
     expect(await page.text('#browse-view .browse-table')).toBe('Field\tValue\nname\tAda\nplan\tpro');
     expect(await page.calls('redis_value')).toEqual([
-        { id: 'redis', db: 3, key: 'session:abc' },
-        { id: 'redis', db: 3, key: 'user:1' },
+        { id: 'redis', db: 3, key: btoa('session:abc') },
+        { id: 'redis', db: 3, key: btoa('user:1') },
     ]);
 
     await page.click('#browse-filter');

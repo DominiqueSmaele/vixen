@@ -21,6 +21,10 @@ use tokio::process::Command;
 const MAX_LOG_LINES: usize = 1000;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long Vixen waits for servers to start and stop.
+const PATIENCE: Patience = Patience { startup: STARTUP_TIMEOUT, stop: STOP_TIMEOUT };
+/// How long a finished command's last output may take to reach the log.
+const PIPE_DRAIN: Duration = Duration::from_secs(5);
 /// How many formulae from a service's own tap Vixen trusts, one by one, while installing it.
 const MAX_TRUST_ROUNDS: usize = 5;
 
@@ -208,6 +212,10 @@ struct Runtime {
     status: Status,
     pid: Option<u32>,
     logs: VecDeque<String>,
+    /// Stop was pressed while the server was starting but not running yet.
+    stop_wanted: bool,
+    /// Why Vixen stopped the server itself, shown as an error once it has stopped.
+    stop_reason: Option<String>,
 }
 
 /// Where the manager tells the screen what changed: Tauri events in the app.
@@ -233,6 +241,13 @@ impl ServiceEvents for TauriEvents {
     }
 }
 
+/// How long a server may take to start listening, and to stop once asked; tests wait less.
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    startup: Duration,
+    stop: Duration,
+}
+
 pub struct ServiceManager {
     events: Arc<dyn ServiceEvents>,
     /// The manager itself, for work that outlives a borrow.
@@ -242,17 +257,40 @@ pub struct ServiceManager {
     data_root: PathBuf,
     config: Arc<Mutex<Config>>,
     runtimes: Mutex<HashMap<String, Runtime>>,
+    patience: Patience,
+    /// Becomes true once servers left running by a Vixen that crashed are gone; starts wait for it.
+    leftovers_gone: tokio::sync::watch::Sender<bool>,
 }
 
 impl ServiceManager {
     pub fn new(events: Arc<dyn ServiceEvents>, data_root: PathBuf, config: Arc<Mutex<Config>>) -> Arc<Self> {
         let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].iter().map(PathBuf::from).find(|path| path.exists());
         let brew_prefix = brew.as_ref().and_then(|brew| brew.parent()?.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("/opt/homebrew"));
+        Self::with_homebrew(events, data_root, config, brew, brew_prefix, PATIENCE)
+    }
 
-        let manager = Arc::new_cyclic(|me| Self { events, me: me.clone(), brew, brew_prefix, data_root, config, runtimes: Mutex::new(HashMap::new()) });
-        for instance in manager.instances() {
-            manager.stop_leftover_process(&instance);
-        }
+    /// A manager that runs `brew` and the servers under `brew_prefix`; tests give it a fake Homebrew.
+    fn with_homebrew(events: Arc<dyn ServiceEvents>, data_root: PathBuf, config: Arc<Mutex<Config>>, brew: Option<PathBuf>, brew_prefix: PathBuf, patience: Patience) -> Arc<Self> {
+        let manager = Arc::new_cyclic(|me| Self {
+            events,
+            me: me.clone(),
+            brew,
+            brew_prefix,
+            data_root,
+            config,
+            runtimes: Mutex::new(HashMap::new()),
+            patience,
+            leftovers_gone: tokio::sync::watch::Sender::new(false),
+        });
+        // Off the thread that made the manager, which is the app's main thread: stopping takes a while.
+        let leftovers: Vec<(u32, &'static str)> = manager.instances().iter().filter_map(|instance| manager.leftover_process(instance)).collect();
+        let me = Arc::downgrade(&manager);
+        std::thread::spawn(move || {
+            stop_leftovers(&leftovers, patience.stop);
+            if let Some(manager) = me.upgrade() {
+                manager.leftovers_gone.send_replace(true);
+            }
+        });
         manager
     }
 
@@ -356,26 +394,45 @@ impl ServiceManager {
         let instance = self.instance(id)?;
         let name = instance.name();
 
-        match self.status(&instance) {
-            Status::Running | Status::Starting | Status::Installing | Status::Stopping => return Ok(()),
-            _ => {}
-        }
-
-        if !self.is_installed(&instance) {
-            return Err(format!("{name} is not installed yet."));
-        }
+        // Checked and claimed at once: of several agents starting it together, one starts it.
+        let claimed = self.with_runtime(&instance, |runtime| match runtime.status {
+            Status::Running | Status::Starting | Status::Installing | Status::Stopping => None,
+            _ => {
+                runtime.stop_wanted = false;
+                runtime.stop_reason = None;
+                Some(std::mem::replace(&mut runtime.status, Status::Starting))
+            }
+        });
+        let Some(before) = claimed else { return Ok(()) };
+        self.announce(&instance);
+        // A server left from a crash may still hold the port and the data folder.
+        let _ = self.leftovers_gone.subscribe().wait_for(|gone| *gone).await;
 
         let port = self.service_config(&instance).port;
-        if is_port_open(port) {
-            return Err(format!("Port {port} is already in use by another program. If Homebrew runs {name}, stop that with: brew services stop {}", instance.formula()));
+        let ready = if !self.is_installed(&instance) {
+            Err(format!("{name} is not installed yet."))
+        } else if is_port_open(port) {
+            Err(format!("Port {port} is already in use by another program. If Homebrew runs {name}, stop that with: brew services stop {}", instance.formula()))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = ready {
+            self.set_status(&instance, before);
+            return Err(error);
         }
 
-        self.set_status(&instance, Status::Starting);
         let data_dir = self.data_dir(&instance);
 
         if let Err(error) = self.initialize(&instance, &data_dir).await {
             self.set_status(&instance, Status::Error(error.clone()));
             return Err(error);
+        }
+
+        // Stop was pressed while the data folder was being made.
+        if self.with_runtime(&instance, |runtime| std::mem::take(&mut runtime.stop_wanted)) {
+            self.log(&instance, format!("■ Stopped {name} before it started"));
+            self.set_status(&instance, Status::Stopped);
+            return Ok(());
         }
 
         let mut child = Command::new(self.binary_path(&instance, instance.def.binary))
@@ -395,7 +452,11 @@ impl ServiceManager {
 
         let pid = child.id().unwrap_or_default();
         let _ = std::fs::write(self.pid_file(&instance), pid.to_string());
-        self.with_runtime(&instance, |runtime| runtime.pid = Some(pid));
+        // Stop may have been pressed since the check above, while there was no server to signal yet.
+        let stop_wanted = self.with_runtime(&instance, |runtime| {
+            runtime.pid = Some(pid);
+            std::mem::take(&mut runtime.stop_wanted)
+        });
         self.log(&instance, format!("▶ Started {name} (pid {pid}) on port {port}"));
 
         self.pipe_logs(&instance, child.stdout.take());
@@ -407,12 +468,15 @@ impl ServiceManager {
         tauri::async_runtime::spawn(async move {
             let exit = child.wait().await;
             let _ = std::fs::remove_file(manager.pid_file(&reaped));
-            manager.with_runtime(&reaped, |runtime| runtime.pid = None);
+            let stopped = manager.with_runtime(&reaped, |runtime| {
+                runtime.pid = None;
+                (runtime.status == Status::Stopping).then(|| runtime.stop_reason.take())
+            });
             let name = reaped.name();
 
-            if manager.status(&reaped) == Status::Stopping {
+            if let Some(reason) = stopped {
                 manager.log(&reaped, format!("■ Stopped {name}"));
-                manager.set_status(&reaped, Status::Stopped);
+                manager.set_status(&reaped, reason.map_or(Status::Stopped, Status::Error));
             } else {
                 let code = exit.ok().and_then(|status| status.code());
                 let message = match code {
@@ -424,6 +488,10 @@ impl ServiceManager {
             }
         });
 
+        if stop_wanted {
+            self.terminate(instance.clone(), pid);
+        }
+
         // Running once the port accepts connections.
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
@@ -433,8 +501,10 @@ impl ServiceManager {
                     manager.set_status(&instance, Status::Running);
                     return;
                 }
-                if started.elapsed() > STARTUP_TIMEOUT {
-                    manager.log(&instance, "✕ Did not start listening in time".into());
+                if started.elapsed() > manager.patience.startup {
+                    let reason = format!("{} didn't start listening on port {port} within {} seconds. Check the log.", instance.name(), manager.patience.startup.as_secs());
+                    manager.log(&instance, format!("✕ {reason}"));
+                    manager.with_runtime(&instance, |runtime| runtime.stop_reason = Some(reason));
                     manager.stop(&instance.id).ok();
                     return;
                 }
@@ -447,26 +517,41 @@ impl ServiceManager {
 
     pub fn stop(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let instance = self.instance(id)?;
-        let Some(pid) = self.with_runtime(&instance, |runtime| runtime.pid) else {
-            if matches!(self.status(&instance), Status::Error(_)) {
-                self.set_status(&instance, Status::Stopped);
+        let pid = self.with_runtime(&instance, |runtime| match (runtime.pid, &runtime.status) {
+            (Some(pid), _) => {
+                runtime.status = Status::Stopping;
+                Some(pid)
             }
-            return Ok(());
-        };
+            // Still making its data folder: start() sees this before it runs the server.
+            (None, Status::Starting) => {
+                runtime.stop_wanted = true;
+                runtime.status = Status::Stopping;
+                None
+            }
+            (None, Status::Error(_)) => {
+                runtime.status = Status::Stopped;
+                None
+            }
+            (None, _) => None,
+        });
+        self.announce(&instance);
+        if let Some(pid) = pid {
+            self.terminate(instance, pid);
+        }
+        Ok(())
+    }
 
-        self.set_status(&instance, Status::Stopping);
+    /// Ask the server to stop, and force it if it hasn't after a while.
+    fn terminate(self: &Arc<Self>, instance: Instance, pid: u32) {
         signal(pid, libc::SIGTERM);
-
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(STOP_TIMEOUT).await;
+            tokio::time::sleep(manager.patience.stop).await;
             if manager.with_runtime(&instance, |runtime| runtime.pid) == Some(pid) {
                 manager.log(&instance, "Did not stop in time, forcing it.".into());
                 signal(pid, libc::SIGKILL);
             }
         });
-
-        Ok(())
     }
 
     /// Ask every running service to stop and wait for them, so quitting the
@@ -496,11 +581,11 @@ impl ServiceManager {
         let instance = self.instance(id)?;
         let brew = self.brew.clone().ok_or("Homebrew was not found. Install it from https://brew.sh first.")?;
 
-        if self.status(&instance) == Status::Installing {
+        let claimed = self.with_runtime(&instance, |runtime| (runtime.status != Status::Installing).then(|| runtime.status = Status::Installing));
+        if claimed.is_none() {
             return Ok(());
         }
-
-        self.set_status(&instance, Status::Installing);
+        self.announce(&instance);
         let install = instance.install();
         self.log(&instance, format!("$ brew install {install}"));
 
@@ -554,10 +639,7 @@ impl ServiceManager {
 
     pub async fn create_database(&self, id: &str, name: &str) -> Result<String, String> {
         let instance = self.instance(id)?;
-        let valid = !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if !valid {
-            return Err("Use only letters, numbers, - and _ in a database name, up to 63 of them.".into());
-        }
+        databases::check_name(name)?;
         if self.status(&instance) != Status::Running {
             return Err(format!("Start {} first.", instance.name()));
         }
@@ -572,7 +654,7 @@ impl ServiceManager {
             }
             "postgres" => {
                 let mut command = Command::new(self.binary_path(&instance, "createdb"));
-                command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", name]);
+                command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--", name]);
                 command
             }
             _ => return Err(format!("{} has no databases.", instance.name())),
@@ -587,9 +669,7 @@ impl ServiceManager {
     /// Drop a database Vixen made, such as an agent's own.
     pub async fn drop_database(&self, id: &str, name: &str) -> Result<(), String> {
         let instance = self.instance(id)?;
-        if name.is_empty() || name.len() > 63 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            return Err("That isn't a database name Vixen makes.".into());
-        }
+        databases::check_name(name)?;
         if self.status(&instance) != Status::Running {
             return Err(format!("{} isn't running.", instance.name()));
         }
@@ -603,13 +683,21 @@ impl ServiceManager {
             }
             "postgres" => {
                 let mut command = Command::new(self.binary_path(&instance, "dropdb"));
-                command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--if-exists", "--force", name]);
+                command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--if-exists", "--force", "--", name]);
                 command
             }
             _ => return Err(format!("{} has no databases.", instance.name())),
         };
         self.log(&instance, format!("$ drop database {name}"));
         self.run_logged(&instance, &mut command).await
+    }
+
+    /// Drop an agent's database on the service at `port`, starting it first if it's stopped, so
+    /// the database doesn't stay behind after the agent is gone.
+    pub async fn drop_agent_database(self: &Arc<Self>, port: u16, name: &str) -> Result<(), String> {
+        let id = self.id_on_port(port).ok_or("No Vixen service listens on that port.")?;
+        self.ensure_running(&id).await?;
+        self.drop_database(&id, name).await
     }
 
     /// The service listening on `port`, if Vixen runs one there.
@@ -629,7 +717,7 @@ impl ServiceManager {
                 Status::Running => return Ok(()),
                 Status::Error(error) => return Err(error),
                 Status::Stopped | Status::NotInstalled => return Err(format!("{} didn't start.", instance.name())),
-                _ if started.elapsed() > STARTUP_TIMEOUT => return Err(format!("{} took too long to start.", instance.name())),
+                _ if started.elapsed() > self.patience.startup => return Err(format!("{} took too long to start.", instance.name())),
                 _ => tokio::time::sleep(Duration::from_millis(200)).await,
             }
         }
@@ -673,7 +761,7 @@ impl ServiceManager {
 
         let mut command = match instance.kind() {
             "mysql" if !data_dir.join("mysql").exists() => {
-                let _ = std::fs::remove_dir(data_dir);
+                self.set_aside_unfinished(instance, data_dir)?;
                 let mut command = Command::new(self.binary_path(instance, "mysqld"));
                 command.arg("--initialize-insecure").arg(format!("--datadir={}", data_dir.display()));
                 command
@@ -692,6 +780,24 @@ impl ServiceManager {
         self.log(instance, format!("Initializing a new {} data folder…", instance.name()));
         command.current_dir(&self.data_root);
         self.run_logged(instance, &mut command).await
+    }
+
+    /// MySQL only initializes an empty folder, so what a first start that failed halfway left
+    /// behind would block every start after it. Vixen made the folder; it moves it aside, in
+    /// case it was something else after all.
+    fn set_aside_unfinished(&self, instance: &Instance, data_dir: &Path) -> Result<(), String> {
+        let Ok(mut entries) = std::fs::read_dir(data_dir) else { return Ok(()) };
+        if entries.next().is_none() {
+            let _ = std::fs::remove_dir(data_dir);
+            return Ok(());
+        }
+        let aside = self.data_root.join(format!("{}.unfinished", instance.id));
+        let _ = std::fs::remove_dir_all(&aside);
+        std::fs::rename(data_dir, &aside).map_err(|error| {
+            format!("{} can't start: {} holds an unfinished data folder Vixen couldn't move ({error}). Delete it, then start again.", instance.name(), data_dir.display())
+        })?;
+        self.log(instance, format!("Moved an unfinished data folder from an earlier start to {}", aside.display()));
+        Ok(())
     }
 
     fn start_args(kind: &str, data_dir: &Path, port: u16) -> Vec<String> {
@@ -742,26 +848,38 @@ impl ServiceManager {
             .spawn()
             .map_err(|e| e.to_string())?;
 
-        self.pipe_logs(instance, child.stdout.take());
-        self.pipe_logs(instance, child.stderr.take());
+        let pipes = [self.pipe_logs(instance, child.stdout.take()), self.pipe_logs(instance, child.stderr.take())];
 
         let status = child.wait().await.map_err(|e| e.to_string())?;
+        // What it printed last may still be on its way to the log, and callers read the log to
+        // learn why it failed. A process it left running could keep the pipe open, so not for ever.
+        for pipe in pipes.into_iter().flatten() {
+            let _ = tokio::time::timeout(PIPE_DRAIN, pipe).await;
+        }
         if status.success() { Ok(()) } else { Err(format!("Command failed ({status}). Check the log.")) }
     }
 
-    fn pipe_logs<R: AsyncRead + Unpin + Send + 'static>(&self, instance: &Instance, stream: Option<R>) {
-        let Some(stream) = stream else { return };
+    /// Copy what `stream` prints into the service log, line by line, until it ends.
+    fn pipe_logs<R: AsyncRead + Unpin + Send + 'static>(&self, instance: &Instance, stream: Option<R>) -> Option<tauri::async_runtime::JoinHandle<()>> {
+        let stream = stream?;
         let me = self.me.clone();
         let instance = instance.clone();
 
-        tauri::async_runtime::spawn(async move {
-            let mut lines = BufReader::new(stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+        Some(tauri::async_runtime::spawn(async move {
+            let mut reader = BufReader::new(stream);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                // Bytes, not text: one line that isn't UTF-8 mustn't end the log.
+                if !matches!(reader.read_until(b'\n', &mut line).await, Ok(read) if read > 0) {
+                    return;
+                }
+                let text = String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']).to_string();
                 if let Some(manager) = me.upgrade() {
-                    manager.log(&instance, line);
+                    manager.log(&instance, text);
                 }
             }
-        });
+        }))
     }
 
     fn log(&self, instance: &Instance, line: String) {
@@ -781,6 +899,8 @@ impl ServiceManager {
             status: if self.is_installed(instance) { Status::Stopped } else { Status::NotInstalled },
             pid: None,
             logs: VecDeque::new(),
+            stop_wanted: false,
+            stop_reason: None,
         });
         work(runtime)
     }
@@ -791,6 +911,11 @@ impl ServiceManager {
 
     fn set_status(&self, instance: &Instance, status: Status) {
         self.with_runtime(instance, |runtime| runtime.status = status);
+        self.announce(instance);
+    }
+
+    /// Tell the screen how the service is now.
+    fn announce(&self, instance: &Instance) {
         self.events.changed(&self.view(instance));
     }
 
@@ -841,22 +966,13 @@ impl ServiceManager {
         format!("{prefix}/bin:{prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin")
     }
 
-    /// A process from a session that crashed would hold the port and data folder.
-    fn stop_leftover_process(&self, instance: &Instance) {
+    /// The server a session that crashed left running, with what it runs: it would hold the
+    /// port and data folder. Only when that pid still runs our server, not a recycled pid.
+    fn leftover_process(&self, instance: &Instance) -> Option<(u32, &'static str)> {
         let pid_file = self.pid_file(instance);
-        let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|pid| pid.trim().parse::<u32>().ok()) else {
-            return;
-        };
+        let pid = std::fs::read_to_string(&pid_file).ok()?.trim().parse::<u32>().ok()?;
         let _ = std::fs::remove_file(&pid_file);
-
-        // Only stop it when that pid still is our server, not a recycled pid.
-        if runs_program(pid, instance.def.binary) {
-            signal(pid, libc::SIGTERM);
-            let deadline = Instant::now() + STOP_TIMEOUT;
-            while Instant::now() < deadline && crate::process::alive(pid) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
+        runs_program(pid, instance.def.binary).then_some((pid, instance.def.binary))
     }
 }
 
@@ -883,6 +999,28 @@ impl ServiceManager {
     /// The manager itself, for work that outlives a borrow; None only while it's being dropped.
     fn shared(&self) -> Option<Arc<ServiceManager>> {
         self.me.upgrade()
+    }
+}
+
+/// Ask the servers in `leftovers` (pid, program) to stop, all at once, and force those still
+/// running after `patience`, with the helpers in their process group.
+fn stop_leftovers(leftovers: &[(u32, &'static str)], patience: Duration) {
+    let still_running = || leftovers.iter().filter(|(pid, binary)| runs_program(*pid, binary)).map(|(pid, _)| *pid).collect::<Vec<u32>>();
+    for (pid, _) in leftovers {
+        signal(*pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + patience;
+    while Instant::now() < deadline && !still_running().is_empty() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let stuck = still_running();
+    for pid in &stuck {
+        crate::process::signal_group(*pid, libc::SIGKILL);
+    }
+    // A killed process is gone almost at once; wait a moment so the port is free.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && stuck.iter().any(|pid| crate::process::alive(*pid)) {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -937,6 +1075,341 @@ fn connection_url(kind: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Quiet;
+
+    impl ServiceEvents for Quiet {
+        fn changed(&self, _view: &ServiceView) {}
+        fn logged(&self, _id: &str, _line: &str) {}
+    }
+
+    /// A screen that takes its time with each log line, so a log falls behind what it copies.
+    struct Slow;
+
+    impl ServiceEvents for Slow {
+        fn changed(&self, _view: &ServiceView) {}
+        fn logged(&self, _id: &str, _line: &str) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A Homebrew made of shell scripts in a fresh folder, and a manager that uses it. Each
+    /// script can note that it ran in `calls`, one line per run.
+    pub(super) struct FakeHomebrew {
+        pub dir: PathBuf,
+        pub manager: Arc<ServiceManager>,
+    }
+
+    impl FakeHomebrew {
+        /// The name stays short: a server's socket may live in its folder, and macOS caps those paths.
+        pub fn new(name: &str) -> Self {
+            Self::build(name, Arc::new(Quiet), PATIENCE)
+        }
+
+        /// One that tells `events` what changed.
+        pub fn telling(name: &str, events: Arc<dyn ServiceEvents>) -> Self {
+            Self::build(name, events, PATIENCE)
+        }
+
+        /// One that gives servers a second to start and to stop.
+        pub fn impatient(name: &str) -> Self {
+            Self::build(name, Arc::new(Quiet), Patience { startup: Duration::from_secs(1), stop: Duration::from_secs(1) })
+        }
+
+        fn build(name: &str, events: Arc<dyn ServiceEvents>, patience: Patience) -> Self {
+            let dir = std::env::temp_dir().join(format!("vx-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let config = Config::load(&dir.join("config.json"));
+            let manager = ServiceManager::with_homebrew(events, dir.join("services"), Arc::new(Mutex::new(config)), Some(dir.join("bin/brew")), dir.clone(), patience);
+            Self { dir, manager }
+        }
+
+        /// Write `script` as the program `opt/{formula}/bin/{program}`.
+        pub fn program(&self, formula: &str, program: &str, script: &str) {
+            let bin = self.dir.join("opt").join(formula).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            write_script(&bin.join(program), script);
+        }
+
+        /// Write `script` as `brew` itself.
+        pub fn brew(&self, script: &str) {
+            std::fs::create_dir_all(self.dir.join("bin")).unwrap();
+            write_script(&self.dir.join("bin/brew"), script);
+        }
+
+        /// Where scripts note that they ran: `echo initdb >> {calls}`.
+        pub fn calls_file(&self) -> String {
+            self.dir.join("calls").display().to_string()
+        }
+
+        /// The lines scripts noted.
+        pub fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("calls")).unwrap_or_default().lines().map(String::from).collect()
+        }
+
+        /// Move the service `id` to a port nothing listens on, so a server on this Mac can't be in the way.
+        pub fn free_port(&self, id: &str) -> u16 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            self.manager.set_port(id, port).unwrap();
+            port
+        }
+
+        /// A PostgreSQL whose `initdb` takes a moment and whose server never listens; both note that they ran.
+        pub fn slow_postgres(&self) {
+            let calls = self.calls_file();
+            self.program("postgresql@18", "initdb", &format!("echo initdb >> {calls}; sleep 0.3; mkdir -p \"$2\" && touch \"$2/PG_VERSION\""));
+            self.program("postgresql@18", "postgres", &format!("echo postgres >> {calls}; exec sleep 60"));
+            self.free_port("postgres");
+        }
+
+        /// A PostgreSQL that starts at once and listens on its port, with a `dropdb` that notes what it drops.
+        pub fn listening_postgres(&self) -> u16 {
+            let calls = self.calls_file();
+            self.program("postgresql@18", "initdb", "mkdir -p \"$2\" && touch \"$2/PG_VERSION\"");
+            // Started as `postgres -D <folder> -p <port> …`.
+            self.program(
+                "postgresql@18",
+                "postgres",
+                r#"exec perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $ARGV[0], Listen => 5, ReuseAddr => 1) or die; while ($c = $s->accept) { close $c }' "$4""#,
+            );
+            self.program("postgresql@18", "dropdb", &format!("echo \"dropdb $*\" >> {calls}"));
+            self.free_port("postgres")
+        }
+
+        pub fn status(&self, id: &str) -> Status {
+            self.manager.status(&self.manager.instance(id).unwrap())
+        }
+
+        /// Wait until the service `id` has a status that `wanted` accepts, and give that back.
+        pub async fn wait_for(&self, id: &str, wanted: impl Fn(&Status) -> bool) -> Status {
+            self.wait_until(&format!("{id} to change"), || wanted(&self.status(id))).await;
+            self.status(id)
+        }
+
+        /// Wait until `done` holds.
+        pub async fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "waited too long for {what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    impl Drop for FakeHomebrew {
+        fn drop(&mut self) {
+            for runtime in self.manager.runtimes.lock().unwrap().values() {
+                if let Some(pid) = runtime.pid {
+                    crate::process::signal_group(pid, libc::SIGKILL);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn write_script(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installing_trusts_a_formula_its_own_tap_needs_and_tries_again() {
+        let brew = FakeHomebrew::telling("trust", Arc::new(Slow));
+        let (calls, prefix) = (brew.calls_file(), brew.dir.display().to_string());
+        // A long install log before the refusal, which reaches the log last.
+        brew.brew(&format!(
+            r#"echo "$*" >> {calls}
+case "$1" in
+  trust) touch {prefix}/trusted ;;
+  install)
+    if [ ! -f {prefix}/trusted ]; then
+      i=0; while [ $i -lt 300 ]; do echo "==> Fetching part $i" >&2; i=$((i+1)); done
+      echo "Error: Refusing to load formula mongodb/brew/mongodb-database-tools from untrusted tap mongodb/brew." >&2
+      exit 1
+    fi
+    mkdir -p {prefix}/opt/mongodb-community/bin && touch {prefix}/opt/mongodb-community/bin/mongod ;;
+esac"#
+        ));
+
+        brew.manager.install("mongodb").await.unwrap();
+
+        assert_eq!(brew.calls(), ["install mongodb/brew/mongodb-community", "trust --formula mongodb/brew/mongodb-database-tools", "install mongodb/brew/mongodb-community"]);
+    }
+
+    #[tokio::test]
+    async fn a_line_that_isnt_utf8_is_logged_and_the_lines_after_it_too() {
+        let brew = FakeHomebrew::new("utf8");
+        let script = brew.dir.join("prints");
+        write_script(&script, r"printf 'over \351 there\r\n'; echo after");
+        let instance = Instance::parse("redis").unwrap();
+
+        brew.manager.run_logged(&instance, &mut Command::new(&script)).await.unwrap();
+
+        assert_eq!(brew.manager.logs("redis").unwrap(), ["over \u{fffd} there", "after"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn agents_starting_a_service_together_start_one_server_on_one_data_folder() {
+        let brew = FakeHomebrew::new("together");
+        brew.slow_postgres();
+
+        let starts: Vec<_> = (0..8)
+            .map(|_| {
+                let manager = brew.manager.clone();
+                tokio::spawn(async move { manager.start("postgres").await })
+            })
+            .collect();
+        for start in starts {
+            start.await.unwrap().unwrap();
+        }
+        brew.wait_until("the server to run", || brew.calls().contains(&"postgres".to_string())).await;
+
+        assert_eq!(brew.calls(), ["initdb", "postgres"]);
+        assert_eq!(brew.status("postgres"), Status::Starting, "the server it started is the one it tracks");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_while_the_data_folder_is_made_keeps_the_server_from_starting() {
+        let brew = FakeHomebrew::new("early");
+        brew.slow_postgres();
+        let manager = brew.manager.clone();
+        let start = tokio::spawn(async move { manager.start("postgres").await });
+        brew.wait_until("initdb to run", || brew.calls().contains(&"initdb".to_string())).await;
+
+        brew.manager.stop("postgres").unwrap();
+        assert_eq!(brew.status("postgres"), Status::Stopping);
+        start.await.unwrap().unwrap();
+
+        assert_eq!(brew.status("postgres"), Status::Stopped);
+        assert_eq!(brew.calls(), ["initdb"], "the server never ran");
+        assert!(brew.manager.logs("postgres").unwrap().iter().any(|line| line.contains("Stopped PostgreSQL before it started")));
+
+        brew.manager.start("postgres").await.unwrap();
+        brew.wait_until("the server to run", || brew.calls().contains(&"postgres".to_string())).await;
+        assert_eq!(brew.status("postgres"), Status::Starting, "a later start isn't stopped by the earlier Stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_never_listens_ends_as_an_error_that_says_so() {
+        let brew = FakeHomebrew::impatient("never");
+        brew.slow_postgres();
+
+        brew.manager.start("postgres").await.unwrap();
+        let status = brew.wait_for("postgres", |status| !matches!(status, Status::Starting | Status::Stopping)).await;
+
+        let Status::Error(reason) = status else { panic!("{status:?}") };
+        assert!(reason.contains("didn't start listening"), "{reason}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mysql_starts_after_a_first_start_that_failed_halfway() {
+        let brew = FakeHomebrew::new("half");
+        let (calls, prefix) = (brew.calls_file(), brew.dir.display().to_string());
+        // Like mysqld: it won't initialize a folder with files in it. The first time it fails halfway.
+        brew.program(
+            "mysql",
+            "mysqld",
+            &format!(
+                r#"case "$1" in
+  --initialize-insecure)
+    dir="${{2#--datadir=}}"; echo init >> {calls}
+    if [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then echo "[ERROR] The data directory has files in it. Aborting." >&2; exit 1; fi
+    mkdir -p "$dir" && touch "$dir/ibdata1"
+    if [ ! -f {prefix}/failed ]; then touch {prefix}/failed; exit 1; fi
+    mkdir "$dir/mysql" ;;
+  *) echo server >> {calls}; exec sleep 60 ;;
+esac"#
+            ),
+        );
+        brew.free_port("mysql");
+
+        assert!(brew.manager.start("mysql").await.is_err());
+        brew.manager.start("mysql").await.unwrap();
+        brew.wait_until("the server to run", || brew.calls().contains(&"server".to_string())).await;
+
+        assert_eq!(brew.calls(), ["init", "init", "server"]);
+        assert!(brew.dir.join("services/mysql.unfinished/ibdata1").exists(), "what the failed start left is kept aside");
+        assert!(brew.dir.join("services/mysql/mysql").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_left_from_a_crash_is_stopped_in_the_background_even_when_it_ignores_being_asked() {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+        let dir = std::env::temp_dir().join(format!("vx-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("opt/memcached/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(dir.join("services")).unwrap();
+        // A real program called memcached that shrugs off SIGTERM, as a stuck server would. It's
+        // compiled here: macOS won't run a copy of a system program such as sleep.
+        let program = bin.join("memcached");
+        let mut compiler = std::process::Command::new("cc").args(["-x", "c", "-", "-o"]).arg(&program).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let source =
+            b"#include <signal.h>\n#include <stdio.h>\n#include <unistd.h>\nint main(void) { signal(SIGTERM, SIG_IGN); puts(\"ready\"); fflush(stdout); sleep(60); return 0; }\n";
+        compiler.stdin.take().unwrap().write_all(source).unwrap();
+        assert!(compiler.wait().unwrap().success());
+        let mut leftover = std::process::Command::new(&program).stdout(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
+        let pid = leftover.id();
+        let mut ready = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(leftover.stdout.take().unwrap()), &mut ready).unwrap();
+        assert_eq!(ready, "ready\n", "it ignores SIGTERM from here on");
+        std::fs::write(dir.join("services/memcached.pid"), pid.to_string()).unwrap();
+
+        let made = Instant::now();
+        let config = Arc::new(Mutex::new(Config::load(&dir.join("config.json"))));
+        let patience = Patience { startup: Duration::from_secs(1), stop: Duration::from_secs(1) };
+        let manager = ServiceManager::with_homebrew(Arc::new(Quiet), dir.join("services"), config, None, dir.clone(), patience);
+        assert!(made.elapsed() < Duration::from_millis(500), "making the manager doesn't wait for the leftover: {:?}", made.elapsed());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while leftover.try_wait().unwrap().is_none() || !*manager.leftovers_gone.borrow() {
+            assert!(Instant::now() < deadline, "the leftover is still running");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(made.elapsed() >= Duration::from_millis(900), "it was forced once the patience ran out: {:?}", made.elapsed());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agents_database_is_dropped_even_when_its_service_was_stopped() {
+        let brew = FakeHomebrew::new("release");
+        let port = brew.listening_postgres();
+        assert_eq!(brew.status("postgres"), Status::Stopped);
+
+        brew.manager.drop_agent_database(port, "shop_fix_login").await.unwrap();
+
+        assert_eq!(brew.status("postgres"), Status::Running);
+        assert_eq!(brew.calls(), [format!("dropdb -h 127.0.0.1 -p {port} -U root --if-exists --force -- shop_fix_login")]);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_cant_begin_puts_the_status_back() {
+        let brew = FakeHomebrew::new("putback");
+        brew.slow_postgres();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        brew.manager.set_port("postgres", listener.local_addr().unwrap().port()).unwrap();
+
+        let error = brew.manager.start("postgres").await.unwrap_err();
+
+        assert!(error.contains("already in use"), "{error}");
+        assert_eq!(brew.status("postgres"), Status::Stopped);
+        assert!(brew.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn database_names_that_start_with_a_dash_are_refused_before_any_tool_runs() {
+        let brew = FakeHomebrew::new("dash");
+        brew.program("postgresql@18", "postgres", "");
+        for name in ["-e", "--all-databases"] {
+            let error = brew.manager.create_database("postgres", name).await.unwrap_err();
+            assert!(error.contains("not starting with -"), "{error}");
+            let error = brew.manager.drop_database("postgres", name).await.unwrap_err();
+            assert!(error.contains("not starting with -"), "{error}");
+        }
+    }
 
     /// Every service at its usual version and every version it offers.
     fn every_instance() -> Vec<Instance> {

@@ -3,4 +3,12 @@
 /**
  * A key, its type (string, list, hash, set, zset, stream) and seconds to live (-1: for ever).
  */
-export type RedisKey = { name: string, kind: string, ttl: number, };
+export type RedisKey = { 
+/**
+ * The key's name as text; bytes that aren't UTF-8 are shown replaced.
+ */
+name: string, 
+/**
+ * The key's exact bytes in base64, which opens its value whatever bytes it holds.
+ */
+key: string, kind: string, ttl: number, };

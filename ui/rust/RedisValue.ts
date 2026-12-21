@@ -6,10 +6,10 @@
  */
 export type RedisValue = { kind: string, ttl: number, 
 /**
- * Its length: characters of a string, items of the rest.
+ * Its length: bytes of a string, items of the rest.
  */
 length: number, text: string | null, rows: Array<Array<string>>, 
 /**
- * Only part of it is shown.
+ * Only part of it is shown: the first items, or the start of a long string or item.
  */
 cut: boolean, };
