@@ -33,29 +33,55 @@ struct Splitter {
     buffer: Vec<u8>,
     /// How much of `buffer` is known to hold no NUL.
     scanned: usize,
+    /// The rest of a message too big to read is being skipped, up to its NUL.
+    skipping: bool,
+}
+
+/// What the splitter found in what was read.
+#[derive(Debug, PartialEq)]
+enum Piece {
+    Message(Vec<u8>),
+    /// A message over `MAX_MESSAGE`, dropped, with the id of the command it answers if it says.
+    TooBig(Option<u64>),
 }
 
 impl Splitter {
     /// Add what was read; give back the messages it completed, without their NUL.
-    fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+    fn push(&mut self, bytes: &[u8]) -> Vec<Piece> {
+        let mut bytes = bytes;
+        if self.skipping {
+            let Some(end) = bytes.iter().position(|byte| *byte == 0) else { return Vec::new() };
+            self.skipping = false;
+            bytes = &bytes[end + 1..];
+        }
         self.buffer.extend_from_slice(bytes);
         let mut messages = Vec::new();
         let mut start = 0;
         while let Some(offset) = self.buffer[self.scanned..].iter().position(|byte| *byte == 0) {
             let end = self.scanned + offset;
-            messages.push(self.buffer[start..end].to_vec());
+            let message = &self.buffer[start..end];
+            messages.push(if message.len() > MAX_MESSAGE { Piece::TooBig(answer_id(message)) } else { Piece::Message(message.to_vec()) });
             start = end + 1;
             self.scanned = start;
         }
         self.buffer.drain(..start);
         self.scanned = self.buffer.len();
+        // Holding on to it could take all the memory; the browser and every other tab go on.
+        if self.buffer.len() > MAX_MESSAGE {
+            messages.push(Piece::TooBig(answer_id(&self.buffer)));
+            self.buffer = Vec::new();
+            self.scanned = 0;
+            self.skipping = true;
+        }
         messages
     }
+}
 
-    /// How many bytes of an unfinished message it holds.
-    fn waiting(&self) -> usize {
-        self.buffer.len()
-    }
+/// The id at the start of an answer, which Chrome writes first: `{"id":12,"result":…`.
+fn answer_id(message: &[u8]) -> Option<u64> {
+    let rest = message.strip_prefix(b"{\"id\":")?;
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()
 }
 
 pub struct Connection {
@@ -91,14 +117,17 @@ impl Connection {
                     Ok(0) | Err(_) => break,
                     Ok(read) => read,
                 };
-                for message in splitter.push(&chunk[..read]) {
+                for piece in splitter.push(&chunk[..read]) {
                     let Some(connection) = reading.upgrade() else { return };
-                    if let Ok(message) = serde_json::from_slice::<Value>(&message) {
-                        connection.receive(message);
+                    match piece {
+                        Piece::Message(message) => {
+                            if let Ok(message) = serde_json::from_slice::<Value>(&message) {
+                                connection.receive(message);
+                            }
+                        }
+                        Piece::TooBig(Some(id)) => connection.answer(id, Err(TOO_BIG.into())),
+                        Piece::TooBig(None) => {}
                     }
-                }
-                if splitter.waiting() > MAX_MESSAGE {
-                    break;
                 }
             }
             if let Some(connection) = reading.upgrade() {
@@ -114,9 +143,7 @@ impl Connection {
                 Some(error) => Err(error["message"].as_str().unwrap_or("The browser refused the command.").to_string()),
                 None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
             };
-            if let Some(waiter) = self.waiting.lock().unwrap().remove(&id) {
-                let _ = waiter.send(answer);
-            }
+            self.answer(id, answer);
             return;
         }
         let Some(method) = message["method"].as_str() else { return };
@@ -124,6 +151,12 @@ impl Connection {
         let listener = self.listeners.lock().unwrap().get(session).cloned();
         if let Some(listener) = listener {
             let _ = listener.send(Event { method: method.to_string(), params: message.get("params").cloned().unwrap_or(Value::Null) });
+        }
+    }
+
+    fn answer(&self, id: u64, answer: Answer) {
+        if let Some(waiter) = self.waiting.lock().unwrap().remove(&id) {
+            let _ = waiter.send(answer);
         }
     }
 
@@ -182,6 +215,9 @@ impl Connection {
     }
 }
 
+/// What a command gets when its answer is over `MAX_MESSAGE`.
+const TOO_BIG: &str = "The browser's answer was over 64 MB, too big to read. Ask for less, such as a screenshot of the window instead of the whole page.";
+
 /// What a command gets once the browser has gone.
 pub const STOPPED: &str = "The browser stopped. Open the page again to start it.";
 
@@ -234,10 +270,53 @@ mod tests {
         let mut splitter = Splitter::default();
         assert!(splitter.push(b"{\"id\":1").is_empty());
         assert_eq!(splitter.scanned, 7, "what was looked at isn't looked at again");
-        assert_eq!(splitter.push(b"}\0{\"id\":2}\0{\"id\""), [b"{\"id\":1}".to_vec(), b"{\"id\":2}".to_vec()]);
-        assert_eq!((splitter.waiting(), splitter.scanned), (5, 5));
-        assert_eq!(splitter.push(b":3}\0"), [b"{\"id\":3}".to_vec()]);
-        assert_eq!(splitter.waiting(), 0);
+        let message = |text: &str| Piece::Message(text.as_bytes().to_vec());
+        assert_eq!(splitter.push(b"}\0{\"id\":2}\0{\"id\""), [message("{\"id\":1}"), message("{\"id\":2}")]);
+        assert_eq!((splitter.buffer.len(), splitter.scanned), (5, 5));
+        assert_eq!(splitter.push(b":3}\0"), [message("{\"id\":3}")]);
+        assert!(splitter.buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_answer_too_big_to_read_fails_its_command_and_the_browser_carries_on() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let (our_reader, our_writer) = tokio::io::split(ours);
+        let (their_reader, mut their_writer) = tokio::io::split(theirs);
+        let connection = Connection::start(our_reader, our_writer);
+        tokio::spawn(async move {
+            let mut commands = BufReader::new(their_reader);
+            loop {
+                let mut message = Vec::new();
+                if commands.read_until(0, &mut message).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                message.pop();
+                let command: Value = serde_json::from_slice(&message).unwrap();
+                let mut answer = format!("{{\"id\":{},\"result\":{{\"data\":\"", command["id"]).into_bytes();
+                if command["method"] == "Page.captureScreenshot" {
+                    answer.resize(answer.len() + MAX_MESSAGE + 200_000, b'A');
+                }
+                answer.extend_from_slice(b"\"}}\0");
+                their_writer.write_all(&answer).await.unwrap();
+            }
+        });
+
+        let screenshot = connection.call(None, "Page.captureScreenshot", json!({})).await;
+        assert_eq!(screenshot.map(|_| "an answer"), Err(TOO_BIG.to_string()));
+        assert_eq!(connection.call(None, "Browser.getVersion", json!({})).await.unwrap()["data"], "", "the next command is answered");
+        assert!(!connection.is_closed());
+    }
+
+    #[test]
+    fn a_message_too_big_is_dropped_up_to_its_end_and_names_the_command_it_answers() {
+        let mut splitter = Splitter::default();
+        let mut big = b"{\"id\":7,\"result\":\"".to_vec();
+        big.resize(MAX_MESSAGE + 10, b'A');
+        assert_eq!(splitter.push(&big), [Piece::TooBig(Some(7))]);
+        assert!(splitter.buffer.is_empty(), "it isn't kept");
+        assert!(splitter.push(b"AAAA").is_empty());
+        assert_eq!(splitter.push(b"AA\"}\0{\"id\":8}\0"), [Piece::Message(b"{\"id\":8}".to_vec())], "the next message reads as before");
+        assert_eq!(answer_id(b"{\"method\":\"Page.loadEventFired\"}"), None);
     }
 
     #[tokio::test]
