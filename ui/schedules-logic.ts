@@ -47,8 +47,11 @@ export function whenText(iso: string, now: Date): string {
 export function scheduleSummary(schedule: ScheduleView, projectName: string | null, now: Date): string {
     const parts = [describeRepeat(schedule), projectName ?? 'project removed'];
     if (schedule.last_error) parts.push(`last run failed: ${schedule.last_error}`);
-    else if (schedule.next_run) parts.push(`next ${whenText(schedule.next_run, now)}`);
-    else if (!schedule.on) parts.push('off');
+    else if (schedule.next_run) {
+        // Skipped on purpose, as the task before it isn't done: said, and what comes next too.
+        if (schedule.last_skipped) parts.push(schedule.last_skipped.replace(/\.$/, ''));
+        parts.push(`next ${whenText(schedule.next_run, now)}`);
+    } else if (!schedule.on) parts.push('off');
     return parts.join(' · ');
 }
 

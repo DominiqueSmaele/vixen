@@ -1808,7 +1808,7 @@ fn main() {
             let told = app.handle().clone();
             schedules::watch(
                 config.clone(),
-                move |schedule| starter.create_picked(&schedule.project_id, &schedule.prompt, Picks::default()).map(|view| view.agent.id),
+                move |schedule| starter.start_scheduled(schedule),
                 move || {
                     let _ = told.emit("schedules-changed", ());
                 },

@@ -6394,6 +6394,42 @@ async fn tasks_wait_for_room_when_the_user_limits_how_many_agents_work() {
 }
 
 #[tokio::test]
+async fn a_scheduled_run_is_skipped_while_the_task_its_last_run_started_isnt_done() {
+    let fixture = Fixture::new("schedule-overlap");
+    let mut schedule = crate::schedules::Schedule {
+        id: "schedule-1".into(),
+        name: "Tidy up".into(),
+        project_id: fixture.project.id.clone(),
+        prompt: "Look around".into(),
+        repeat: crate::schedules::Repeat::Hourly,
+        time: "09:00".into(),
+        weekday: 1,
+        on: true,
+        created_at: Stamp::now(),
+        last_run: None,
+        last_error: None,
+        last_agent: None,
+        last_skipped: None,
+        last_slot: None,
+    };
+    let first = fixture.manager.start_scheduled(&schedule).unwrap();
+    fixture.wait_for(&first, AgentStatus::Idle).await;
+    schedule.last_agent = Some(first.clone());
+
+    for still in [AgentStatus::Working, AgentStatus::NeedsYou, AgentStatus::Queued] {
+        fixture.manager.update(&first, |saved| saved.agent.status = still).unwrap();
+        let skipped = fixture.manager.start_scheduled(&schedule).unwrap_err();
+        assert!(skipped.contains("isn't done yet"), "{still:?}: {skipped}");
+    }
+    assert_eq!(fixture.manager.views().len(), 1, "no second task");
+
+    fixture.manager.update(&first, |saved| saved.agent.status = AgentStatus::Idle).unwrap();
+    let second = fixture.manager.start_scheduled(&schedule).unwrap();
+    assert_ne!(second, first, "once it's done, the next run starts");
+    fixture.wait_for(&second, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
 async fn a_task_can_follow_another_and_starts_once_it_is_merged() {
     let fixture = Fixture::new("queue-after");
     let first = fixture.manager.create(&fixture.project.id, "please-write it").unwrap().agent.id;

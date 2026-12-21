@@ -1211,6 +1211,20 @@ impl AgentManager {
         self.create_picked(project_id, prompt, Picks { choice, effort, ..Picks::default() })
     }
 
+    /// Start a schedule's task when it's due, and give its id. Skipped while the task its last
+    /// run started still works, waits for the user or waits to start, so runs don't pile up.
+    pub fn start_scheduled(self: &Arc<Self>, schedule: &crate::schedules::Schedule) -> Result<String, String> {
+        let still = schedule
+            .last_agent
+            .as_deref()
+            .and_then(|last| self.agent(last).ok())
+            .filter(|last| last.archived.is_none() && matches!(last.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Queued));
+        if let Some(last) = still {
+            return Err(format!("{} a run, as “{}”, which its last run started, isn't done yet.", crate::schedules::SKIPPED, last.title));
+        }
+        self.create_picked(&schedule.project_id, &schedule.prompt, Picks::default()).map(|view| view.agent.id)
+    }
+
     /// Start a new agent on `prompt` in its own worktree, with what the composer picked for it.
     /// Returns at once; the worktree is prepared and the agent started in the background.
     pub fn create_picked(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks) -> Result<AgentView, String> {

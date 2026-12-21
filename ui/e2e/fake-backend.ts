@@ -993,6 +993,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                 last_run: null,
                 last_error: null,
                 last_agent: null,
+                last_skipped: null,
                 ...kept,
                 ...input,
                 id,

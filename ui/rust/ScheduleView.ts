@@ -25,4 +25,8 @@ last_error: string | null,
 /**
  * The task its last run started.
  */
-last_agent: string | null, };
+last_agent: string | null, 
+/**
+ * Why its last run was skipped, such as the task before it still working.
+ */
+last_skipped: string | null, };

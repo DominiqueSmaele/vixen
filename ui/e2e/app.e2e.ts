@@ -902,6 +902,7 @@ test('a schedule whose project was removed is only saved once another project is
         last_run: null,
         last_error: null,
         last_agent: null,
+        last_skipped: null,
     };
     const page = await open({ schedules: [orphan] });
     await page.click('.nav-item[data-view="settings"]');
@@ -943,6 +944,7 @@ test('a schedule that is off keeps its removed project when it is changed and sa
         last_run: null,
         last_error: null,
         last_agent: null,
+        last_skipped: null,
     };
     const page = await open({ schedules: [orphan] });
     await page.click('.nav-item[data-view="settings"]');
