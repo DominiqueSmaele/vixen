@@ -103,6 +103,16 @@ impl Page {
     /// A new tab in a context of its own, sized like a laptop's window.
     pub async fn create(connection: Arc<Connection>, user_agent: &str) -> Result<Arc<Self>, String> {
         let context = connection.call(None, "Target.createBrowserContext", json!({})).await?["browserContextId"].as_str().unwrap_or_default().to_string();
+        let page = Self::open_in(connection.clone(), context.clone(), user_agent).await;
+        if page.is_err() {
+            // Its cookies and tab would stay in the browser until it stopped.
+            let _ = connection.call(None, "Target.disposeBrowserContext", json!({ "browserContextId": context })).await;
+        }
+        page
+    }
+
+    /// A new tab in `context`, sized like a laptop's window.
+    async fn open_in(connection: Arc<Connection>, context: String, user_agent: &str) -> Result<Arc<Self>, String> {
         let target =
             connection.call(None, "Target.createTarget", json!({ "url": "about:blank", "browserContextId": context })).await?["targetId"].as_str().unwrap_or_default().to_string();
         let session = connection.call(None, "Target.attachToTarget", json!({ "targetId": target, "flatten": true })).await?["sessionId"].as_str().unwrap_or_default().to_string();
@@ -125,14 +135,22 @@ impl Page {
             last_used: Mutex::new(Instant::now()),
         });
         page.watch(connection.listen(&session));
-        for domain in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
-            page.call(domain, json!({})).await?;
-        }
-        page.call("Emulation.setDeviceMetricsOverride", json!({ "width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false })).await?;
-        if !user_agent.is_empty() {
-            page.call("Network.setUserAgentOverride", json!({ "userAgent": user_agent })).await?;
+        if let Err(error) = page.set_up(user_agent).await {
+            connection.forget(&session);
+            return Err(error);
         }
         Ok(page)
+    }
+
+    async fn set_up(&self, user_agent: &str) -> Result<(), String> {
+        for domain in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
+            self.call(domain, json!({})).await?;
+        }
+        self.call("Emulation.setDeviceMetricsOverride", json!({ "width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false })).await?;
+        if !user_agent.is_empty() {
+            self.call("Network.setUserAgentOverride", json!({ "userAgent": user_agent })).await?;
+        }
+        Ok(())
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -480,6 +498,48 @@ fn navigation_error(url: &str, error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A browser that answers every command, fails `failing`, and notes each method it was sent.
+    fn fake_browser(failing: &'static str) -> (Arc<Connection>, Arc<Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (our_reader, our_writer) = tokio::io::split(ours);
+        let (their_reader, mut their_writer) = tokio::io::split(theirs);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let noted = sent.clone();
+        tokio::spawn(async move {
+            let mut commands = BufReader::new(their_reader);
+            loop {
+                let mut message = Vec::new();
+                if commands.read_until(0, &mut message).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                message.pop();
+                let command: Value = serde_json::from_slice(&message).unwrap();
+                noted.lock().unwrap().push(command.clone());
+                let answer = if command["method"] == failing {
+                    json!({ "id": command["id"], "error": { "message": "Not now" } })
+                } else {
+                    json!({ "id": command["id"], "result": { "browserContextId": "context-1", "targetId": "tab-1", "sessionId": "session-1" } })
+                };
+                let mut bytes = serde_json::to_vec(&answer).unwrap();
+                bytes.push(0);
+                their_writer.write_all(&bytes).await.unwrap();
+            }
+        });
+        (Connection::start(our_reader, our_writer), sent)
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_fails_to_open_gives_back_its_cookies_and_storage() {
+        for failing in ["Target.createTarget", "Network.enable"] {
+            let (connection, sent) = fake_browser(failing);
+            let error = Page::create(connection, "").await.err();
+            assert_eq!(error.as_deref(), Some("Not now"));
+            let last = sent.lock().unwrap().last().cloned().unwrap();
+            assert_eq!((last["method"].as_str(), last["params"]["browserContextId"].as_str()), (Some("Target.disposeBrowserContext"), Some("context-1")), "{failing}");
+        }
+    }
 
     fn activity() -> Activity {
         Activity { log: VecDeque::new(), dropped: 0, unread_errors: 0, loads: 0, navigations: 0, loading: false, requests: HashMap::new(), quiet_since: Instant::now() }
