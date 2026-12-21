@@ -439,3 +439,31 @@ async fn a_test_suite_gets_a_mail_that_isnt_utf8_byte_for_byte() {
 
     assert_eq!(source.bytes().await.unwrap().to_vec(), raw);
 }
+
+#[tokio::test]
+async fn cancelling_a_call_stops_that_sessions_call_not_one_with_the_same_id_from_a_research_session() {
+    let (hub, port, client) = started("cancel-by-session").await;
+    let main = hub.token_for("agent-1");
+    let research = hub.research_token("agent-1");
+    let wait = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mail_wait", "arguments": {"timeout_seconds": 60}}});
+    let waiting = tokio::spawn({
+        let (client, main) = (client.clone(), main.clone());
+        async move { rpc(&client, port, &main, wait).await }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hub.calls.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the wait never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The research session's own call 1 comes and goes, and it cancels its call 1.
+    let (_, answered) = rpc(&client, port, &research, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "Read", "arguments": {}}})).await;
+    assert!(answered["result"].is_object(), "{answered}");
+    rpc(&client, port, &research, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).await;
+    assert_eq!(hub.calls.lock().unwrap().len(), 1, "the main session's wait still runs");
+    assert!(!waiting.is_finished());
+
+    rpc(&client, port, &main, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).await;
+    let (_, stopped) = tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("the cancel reached the wait").unwrap();
+    assert_eq!(stopped["result"]["content"][0]["text"], "Stopped before it finished.");
+}

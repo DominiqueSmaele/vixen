@@ -52,8 +52,10 @@ pub struct Hub {
     tokens: Mutex<HashMap<String, Caller>>,
     port: AtomicU16,
     mail_events: broadcast::Sender<MailSummary>,
-    /// Tool calls still running, by agent and JSON-RPC id, so they can be cancelled.
-    calls: Mutex<HashMap<(String, String), AbortHandle>>,
+    /// Tool calls still running, by the caller's token and JSON-RPC id, so they can be
+    /// cancelled, with the agent they're for. An agent's main session and its research sessions
+    /// each count their ids from the start, so the token tells their calls apart.
+    calls: Mutex<HashMap<(String, String), RunningCall>>,
     /// Mail a wait has returned already, so the next wait gets the next mail.
     waited: Mutex<std::collections::HashSet<String>>,
     /// Whether the window's page has loaded and asked for the tasks.
@@ -64,6 +66,12 @@ pub struct Hub {
 /// Apps usually send mail while the request that causes it runs, so by the time anyone
 /// asks, it's often there.
 const RECENT_MAIL: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
+
+/// A tool call still running.
+struct RunningCall {
+    agent: String,
+    abort: AbortHandle,
+}
 
 /// Who is calling the MCP endpoint.
 #[derive(Debug, Clone, PartialEq)]
@@ -245,9 +253,11 @@ impl Hub {
         self.tokens.lock().unwrap().remove(token);
     }
 
-    fn caller_for(&self, request: &Request) -> Option<Caller> {
+    /// The caller's token and who it belongs to.
+    fn caller_for(&self, request: &Request) -> Option<(String, Caller)> {
         let token = request.header("authorization")?.strip_prefix("Bearer ")?.trim();
-        self.tokens.lock().unwrap().get(token).cloned()
+        let caller = self.tokens.lock().unwrap().get(token).cloned()?;
+        Some((token.to_string(), caller))
     }
 
     /// The `--mcp-config` JSON that reaches the hub with `token`.
@@ -262,10 +272,10 @@ impl Hub {
 
     /// Cancel the agent's tool calls that are still running, its research sessions' too.
     pub fn cancel_calls(&self, agent_id: &str) {
-        self.calls.lock().unwrap().retain(|(agent, _), call| {
-            let mine = agent == agent_id;
+        self.calls.lock().unwrap().retain(|_, call| {
+            let mine = call.agent == agent_id;
             if mine {
-                call.abort();
+                call.abort.abort();
             }
             !mine
         });
@@ -278,7 +288,7 @@ impl Hub {
             // No server-to-client stream: every answer comes with its request.
             return Response::text(405, "Only POST");
         }
-        let Some(caller) = self.caller_for(request) else {
+        let Some((token, caller)) = self.caller_for(request) else {
             return Response::json(401, &json!({ "error": "This MCP server is only for Vixen's agents." }));
         };
         let Ok(message) = serde_json::from_slice::<Value>(&request.body) else {
@@ -288,13 +298,13 @@ impl Hub {
             Value::Array(batch) => {
                 let mut answers = Vec::new();
                 for message in batch {
-                    if let Some(answer) = self.rpc(&caller, &message).await {
+                    if let Some(answer) = self.rpc(&token, &caller, &message).await {
                         answers.push(answer);
                     }
                 }
                 (!answers.is_empty()).then_some(Value::Array(answers))
             }
-            message => self.rpc(&caller, &message).await,
+            message => self.rpc(&token, &caller, &message).await,
         };
         match answers {
             Some(answer) => Response::json(200, &answer),
@@ -303,11 +313,11 @@ impl Hub {
     }
 
     /// Answer one JSON-RPC message; notifications get no answer.
-    async fn rpc(self: &Arc<Self>, caller: &Caller, message: &Value) -> Option<Value> {
+    async fn rpc(self: &Arc<Self>, token: &str, caller: &Caller, message: &Value) -> Option<Value> {
         if message["method"] == "notifications/cancelled" {
-            let key = (caller.agent.clone(), message["params"]["requestId"].to_string());
+            let key = (token.to_string(), message["params"]["requestId"].to_string());
             if let Some(call) = self.calls.lock().unwrap().remove(&key) {
-                call.abort();
+                call.abort.abort();
             }
             return None;
         }
@@ -327,7 +337,7 @@ impl Hub {
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default().to_string();
                 let arguments = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
-                let outcome = self.call_for(caller, &id, name, arguments).await;
+                let outcome = self.call_for(token, caller, &id, name, arguments).await;
                 let mut content = vec![json!({ "type": "text", "text": outcome.output })];
                 if let Some(data) = outcome.image.as_ref().and_then(crate::engine::Attachment::base64) {
                     content.push(json!({ "type": "image", "data": data, "mimeType": outcome.image.as_ref().map(|image| image.media_type.as_str()) }));
@@ -358,8 +368,8 @@ impl Hub {
 
     /// Run a call as its own task, so a cancellation or the agent stopping can end it:
     /// a command it runs goes with it.
-    async fn call_for(self: &Arc<Self>, caller: &Caller, id: &Value, name: String, arguments: Value) -> Outcome {
-        let key = (caller.agent.clone(), id.to_string());
+    async fn call_for(self: &Arc<Self>, token: &str, caller: &Caller, id: &Value, name: String, arguments: Value) -> Outcome {
+        let key = (token.to_string(), id.to_string());
         let (hub, caller_now) = (self.clone(), caller.clone());
         let task = tokio::spawn(async move {
             if let Some(refusal) = hub.agents().and_then(|agents| agents.refusal(&caller_now.agent, &name, &arguments)) {
@@ -379,7 +389,7 @@ impl Hub {
                 None => fail("The agent this subagent works for has stopped."),
             }
         });
-        self.calls.lock().unwrap().insert(key.clone(), task.abort_handle());
+        self.calls.lock().unwrap().insert(key.clone(), RunningCall { agent: caller.agent.clone(), abort: task.abort_handle() });
         let outcome = task.await.unwrap_or_else(|_| fail("Stopped before it finished."));
         self.calls.lock().unwrap().remove(&key);
         outcome
