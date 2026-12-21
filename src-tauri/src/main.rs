@@ -1631,7 +1631,7 @@ fn update_status(app: AppHandle, updates: State<Arc<updates::Updates>>) -> updat
 }
 
 /// Check Now on the Settings page: the newer version, if there is one. It downloads in the
-/// background and arrives as an `update-ready` event.
+/// background, announced with `update-status` events, and arrives as an `update-ready` event.
 #[tauri::command]
 async fn check_for_updates(app: AppHandle, updates: State<'_, Arc<updates::Updates>>) -> Result<Option<String>, String> {
     updates::check_now(&app, &updates).await

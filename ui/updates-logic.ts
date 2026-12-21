@@ -28,7 +28,7 @@ export function updateNotice(status: UpdateStatus | null, restarting: boolean): 
 
 /** What Check Now found: the newer version, or null when this one is the latest. */
 export function checkResult(found: string | null): string {
-    return found ? `Vixen ${found} is available. It downloads in the background.` : 'Vixen is up to date.';
+    return found ? `Vixen ${found} is available.` : 'Vixen is up to date.';
 }
 
 /** How many agents a restart would interrupt: those in a turn, or setting one up. */

@@ -2,8 +2,8 @@ import { expect, test } from 'vitest';
 import type { UpdateStatus } from '../rust/UpdateStatus.ts';
 import { busyAgents, checkResult, restartWarning, updateNotice } from '../updates-logic.ts';
 
-const upToDate: UpdateStatus = { supported: true, current: '0.0.2', ready: null };
-const ready: UpdateStatus = { supported: true, current: '0.0.2', ready: { version: '0.0.3', notes: 'Faster agents.' } };
+const upToDate: UpdateStatus = { supported: true, current: '0.0.2', ready: null, downloading: null };
+const ready: UpdateStatus = { supported: true, current: '0.0.2', ready: { version: '0.0.3', notes: 'Faster agents.' }, downloading: null };
 
 test('no notice shows until an update has downloaded', () => {
     expect(updateNotice(null, false)).toBeNull();
@@ -25,7 +25,7 @@ test('the notice shows the restart is under way and cannot be pressed twice', ()
 
 test('check now says whether Vixen is up to date or which version is coming', () => {
     expect(checkResult(null)).toBe('Vixen is up to date.');
-    expect(checkResult('0.0.3')).toBe('Vixen 0.0.3 is available. It downloads in the background.');
+    expect(checkResult('0.0.3')).toBe('Vixen 0.0.3 is available.');
 });
 
 test('agents in a turn, waiting for approval or setting up count as working', () => {
