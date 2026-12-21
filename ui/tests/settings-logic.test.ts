@@ -2,6 +2,7 @@ import { expect, test } from 'vitest';
 import type { MenuItem } from '../context-menu.ts';
 import { ContextMenu as menu } from '../context-menu.ts';
 import type { BrowserStatus } from '../rust/BrowserStatus.ts';
+import type { ClientStatus } from '../rust/ClientStatus.ts';
 import type { CliView } from '../rust/CliView.ts';
 import type { Provider } from '../rust/Provider.ts';
 import type { Runtime } from '../rust/Runtime.ts';
@@ -484,4 +485,17 @@ test('an outgoing server’s port may be a mail port below 1024, and left empty 
     expect(logic.parseRelayPort('', 'tls')).toBe(465);
     expect(logic.parseRelayPort('', 'starttls')).toBe(587);
     for (const bad of ['0', '65536', 'abc', '5.5', '-1']) expect(logic.parseRelayPort(bad, 'tls'), bad).toBe(null);
+});
+
+test('the coding agents row says what it does, where Vixen was added, and why it left a file alone', () => {
+    const client = (name: string, state: ClientStatus['state'], problem: string | null = null): ClientStatus => ({ client: name, file: `~/.${name}`, state, problem });
+    const all = [client('Claude Code', 'added'), client('Codex', 'not_installed'), client('Cursor', 'added')];
+    expect(logic.codingAgentsHelp(false, all)).toBe('Claude Code, Codex and Cursor get Vixen’s mail, services and browser.');
+    expect(logic.codingAgentsHelp(true, all)).toBe('Added to Claude Code and Cursor.');
+    expect(logic.codingAgentsHelp(true, [client('Claude Code', 'added'), client('Codex', 'added'), client('Cursor', 'added')])).toBe('Added to Claude Code, Codex and Cursor.');
+    expect(logic.codingAgentsHelp(true, [client('Codex', 'added')])).toBe('Added to Codex.');
+    expect(logic.codingAgentsHelp(true, [client('Codex', 'not_installed')])).toBe('None of Claude Code, Codex or Cursor is installed.');
+    const broken = 'Vixen left ~/.cursor/mcp.json alone because it isn’t valid JSON. Fix it, then switch this off and on again.';
+    expect(logic.codingAgentsHelp(true, [...all, client('Cursor', 'refused', broken)])).toBe(broken);
+    expect(logic.codingAgentsHelp(false, [client('Cursor', 'refused', broken)]), 'even off, a file it couldn’t clean up').toBe(broken);
 });

@@ -2,26 +2,26 @@
 //! own app, and the map of its code. Engine agents call them directly; Claude Code agents
 //! through MCP.
 
-use super::{Hub, browser, code, tasks, team, worktree};
+use super::{Hub, browser, code, requests, tasks, team, worktree};
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
 use crate::mail::MailSummary;
 use crate::webhooks::WebhookSummary;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const MAIL_LIST_LIMIT: usize = 20;
-const MAX_WAIT: u64 = 120;
+pub(super) const MAIL_LIST_LIMIT: usize = 20;
+pub(super) const MAX_WAIT: u64 = 120;
 const DEV_LOG_TAIL: usize = 60;
 
-struct Def {
-    name: &'static str,
-    description: &'static str,
-    schema: fn() -> Value,
+pub(super) struct Def {
+    pub(super) name: &'static str,
+    pub(super) description: &'static str,
+    pub(super) schema: fn() -> Value,
     /// Only looks: runs without asking in every permission mode.
     read_only: bool,
 }
 
-const DEFS: &[Def] = &[
+pub(super) const DEFS: &[Def] = &[
     Def {
         name: "environment",
         description: "Describe this worktree's app as Vixen set it up: its URL and port, its own database, the SMTP username its mail is tagged with, whether its dev server runs, and Vixen's local services with their ports.",
@@ -153,6 +153,9 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
     if browser::offered(hub) {
         specs.extend(browser::specs());
     }
+    if requests::offered(hub) {
+        specs.extend(requests::specs());
+    }
     if team::offered(hub, agent) {
         specs.extend(team::specs());
     }
@@ -166,6 +169,7 @@ pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
     DEFS.iter().any(|def| def.name == name)
         || (code::is_code_tool(name) && code::offered(hub))
         || (browser::is_browser_tool(name) && browser::offered(hub))
+        || (requests::is_request_tool(name) && requests::offered(hub))
         || (team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent))
         || (tasks::is_task_tool(name) && tasks::offered(hub, agent))
 }
@@ -176,6 +180,7 @@ pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
         || team::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || browser::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || code::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
+        || requests::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")));
     if read_only || !matches!(mode, "default" | crate::engine::plan::PLAN) { Decision::Allow } else { Decision::Ask }
 }
@@ -194,8 +199,9 @@ pub fn instructions(hub: &Hub, agent: &str) -> String {
         ""
     };
     let tasks = if tasks::offered(hub, agent) { tasks::INSTRUCTIONS } else { "" };
+    let requests = if requests::offered(hub) { requests::INSTRUCTIONS } else { "" };
     format!(
-        "{}{code}{browser}{team}{tasks}",
+        "{}{code}{browser}{requests}{team}{tasks}",
         "\n\nVixen's own tools (for Claude Code they are the `vixen` MCP server):\n\
      - Mail the app sends is caught by Vixen, never delivered. Check it with mail_list, mail_read and mail_wait, for example to follow a verification or password reset link while testing.\n\
      - services lists Vixen's local MySQL, PostgreSQL, Redis and so on; service_start starts one if the app needs it.\n\
@@ -246,6 +252,34 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
             (None, _) => Err("id is required.".to_string()),
             (_, None) => Err(NO_WEBHOOKS.to_string()),
         },
+        "services" | "service_start" | "service_stop" | "database_create" => service_call(hub, name, input).await,
+        "dev_server" => dev_server(hub, agent, text("action").as_deref().unwrap_or("status")).await,
+        _ if code::is_code_tool(name) && code::offered(hub) => code::call(hub, agent, name, input, true).await,
+        _ if browser::is_browser_tool(name) && browser::offered(hub) => browser::call(hub, agent, name, input).await,
+        _ if requests::is_request_tool(name) && requests::offered(hub) => requests::call(hub, agent, name, input),
+        _ if team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent) => match hub.agents() {
+            Some(agents) => team::call(&agents, agent, name, input).await,
+            None => Err("Vixen's agents aren't available.".to_string()),
+        },
+        _ if tasks::is_task_tool(name) && tasks::offered(hub, agent) => match hub.agents() {
+            Some(agents) => tasks::call(&agents, agent, input),
+            None => Err("Vixen's agents aren't available.".to_string()),
+        },
+        _ => Err(format!("There is no Vixen tool called {name}.")),
+    };
+    match result {
+        Ok(output) => ok(output),
+        Err(error) => fail(error),
+    }
+}
+
+/// The tools on Vixen's services, which belong to no agent.
+pub(super) const SERVICE_TOOLS: &[&str] = &["services", "service_start", "service_stop", "database_create"];
+
+/// Run one of `SERVICE_TOOLS`.
+pub(super) async fn service_call(hub: &Hub, name: &str, input: &Value) -> Result<String, String> {
+    let text = |key: &str| input[key].as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+    match name {
         "services" => Ok(services(hub)),
         "service_start" => match text("service") {
             Some(id) => hub.services.start(&id).await.map(|()| format!("{id} is running.")),
@@ -262,22 +296,7 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
             },
             _ => Err("service and name are required.".to_string()),
         },
-        "dev_server" => dev_server(hub, agent, text("action").as_deref().unwrap_or("status")).await,
-        _ if code::is_code_tool(name) && code::offered(hub) => code::call(hub, agent, name, input, true).await,
-        _ if browser::is_browser_tool(name) && browser::offered(hub) => browser::call(hub, agent, name, input).await,
-        _ if team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent) => match hub.agents() {
-            Some(agents) => team::call(&agents, agent, name, input).await,
-            None => Err("Vixen's agents aren't available.".to_string()),
-        },
-        _ if tasks::is_task_tool(name) && tasks::offered(hub, agent) => match hub.agents() {
-            Some(agents) => tasks::call(&agents, agent, input),
-            None => Err("Vixen's agents aren't available.".to_string()),
-        },
         _ => Err(format!("There is no Vixen tool called {name}.")),
-    };
-    match result {
-        Ok(output) => ok(output),
-        Err(error) => fail(error),
     }
 }
 
@@ -322,6 +341,9 @@ fn environment(hub: &Hub, agent: &str) -> String {
                 }
             }
             lines.extend(set_by_vixen(&env.changed));
+            if super::requests::offered(hub) {
+                lines.push("Runtime context: on; request_list and request_read show what each request to the app did, once its dev server was started with it on".into());
+            }
             if let Some(dev) = hub.agents().and_then(|agents| agents.dev_server(agent).ok()) {
                 lines.push(format!(
                     "Dev server: {}{}",
@@ -337,7 +359,7 @@ fn environment(hub: &Hub, agent: &str) -> String {
     lines.join("\n")
 }
 
-fn matches(mail: &MailSummary, to: Option<&str>, subject: Option<&str>, user: Option<&str>) -> bool {
+pub(super) fn matches(mail: &MailSummary, to: Option<&str>, subject: Option<&str>, user: Option<&str>) -> bool {
     let to_ok = to.is_none_or(|to| {
         let to = to.to_lowercase();
         mail.to.iter().chain(&mail.envelope_to).any(|address| address.to_lowercase().contains(&to))
@@ -347,7 +369,7 @@ fn matches(mail: &MailSummary, to: Option<&str>, subject: Option<&str>, user: Op
     to_ok && subject_ok && user_ok
 }
 
-fn line(mail: &MailSummary) -> String {
+pub(super) fn line(mail: &MailSummary) -> String {
     format!("{}  {}  from {}  to {}  “{}”", mail.id, mail.received_at.get(..19).unwrap_or(&mail.received_at).replace('T', " "), mail.from, mail.to.join(", "), mail.subject)
 }
 
@@ -363,7 +385,7 @@ fn mail_list(hub: &Hub, agent: &str, input: &Value) -> String {
     out
 }
 
-fn mail_read(hub: &Hub, id: &str) -> Result<String, String> {
+pub(super) fn mail_read(hub: &Hub, id: &str) -> Result<String, String> {
     let detail = hub.mail.peek(id)?;
     let summary = &detail.summary;
     let mut out = format!("From: {}\nTo: {}\nSubject: {}\nReceived: {}\n", summary.from, summary.to.join(", "), summary.subject, summary.received_at);
@@ -421,9 +443,9 @@ fn mail_clear(hub: &Hub, agent: &str, all: bool) -> String {
     format!("Deleted {} {}.", doomed.len(), if doomed.len() == 1 { "mail" } else { "mails" })
 }
 
-const NO_WEBHOOKS: &str = "Vixen's webhook catcher isn't running.";
+pub(super) const NO_WEBHOOKS: &str = "Vixen's webhook catcher isn't running.";
 
-fn webhook_matches(webhook: &WebhookSummary, target: Option<&str>, path: Option<&str>) -> bool {
+pub(super) fn webhook_matches(webhook: &WebhookSummary, target: Option<&str>, path: Option<&str>) -> bool {
     target.is_none_or(|target| webhook.target == target) && path.is_none_or(|path| webhook.path.contains(path))
 }
 
@@ -432,7 +454,7 @@ fn webhook_target(agent: &str, input: &Value) -> Option<String> {
     (!input["all"].as_bool().unwrap_or(false)).then(|| format!("agent:{agent}"))
 }
 
-fn webhook_line(webhook: &WebhookSummary) -> String {
+pub(super) fn webhook_line(webhook: &WebhookSummary) -> String {
     let answer = match (webhook.status, &webhook.error) {
         (Some(status), _) => format!("answered {status} in {} ms", webhook.duration_ms),
         (None, Some(error)) => format!("not delivered: {error}"),
@@ -461,7 +483,7 @@ fn webhook_list(hub: &Hub, agent: &str, input: &Value) -> Result<String, String>
     Ok(out)
 }
 
-fn webhook_read(hub: &Hub, id: &str) -> Result<String, String> {
+pub(super) fn webhook_read(hub: &Hub, id: &str) -> Result<String, String> {
     let detail = hub.webhooks().ok_or(NO_WEBHOOKS)?.store.detail(id)?;
     let summary = &detail.summary;
     let headers = |list: &[(String, String)]| list.iter().map(|(name, value)| format!("{name}: {value}")).collect::<Vec<_>>().join("\n");
@@ -498,7 +520,7 @@ async fn webhook_wait(hub: &Hub, agent: &str, input: &Value) -> Result<String, S
     }
 }
 
-fn services(hub: &Hub) -> String {
+pub(super) fn services(hub: &Hub) -> String {
     let mut out = String::from("Vixen's services:\n");
     for service in hub.services.list() {
         let state = match &service.status {

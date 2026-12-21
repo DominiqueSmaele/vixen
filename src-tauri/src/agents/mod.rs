@@ -121,6 +121,13 @@ pub trait AgentTools: Send + Sync + 'static {
     fn browser(&self) -> Option<Arc<crate::browser::Browser>> {
         None
     }
+    /// Where the agent's app reports what it did on each request, and the token it reports
+    /// with, for runtime context.
+    fn runtime_reporter(&self, _agent_id: &str) -> Option<(String, String)> {
+        None
+    }
+    /// Runtime context was turned off: what apps reported goes, and their tokens stop working.
+    fn runtime_context_off(&self) {}
 }
 
 /// What Vixen's tools need to serve a Claude Code agent that runs on them instead of its own.
@@ -686,6 +693,8 @@ pub struct AgentOptions {
     pub auto_start_dev_servers: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
+    /// Agents' apps report what they did on each request, and agents read it.
+    pub runtime_context: bool,
 }
 
 impl Default for AgentOptions {
@@ -712,6 +721,7 @@ impl Default for AgentOptions {
             split_requests: false,
             auto_start_dev_servers: false,
             linear: None,
+            runtime_context: false,
         }
     }
 }
@@ -880,11 +890,18 @@ impl AgentManager {
 
     /// Used from the next time an agent's process starts; a running process keeps its settings.
     pub fn set_options(&self, options: AgentOptions) {
-        let turned_off = !options.code_map;
-        let was_on = std::mem::replace(&mut *self.options.lock().unwrap(), options).code_map;
+        let (turned_off, runtime_off) = (!options.code_map, !options.runtime_context);
+        let was = std::mem::replace(&mut *self.options.lock().unwrap(), options);
         // Turned off, the code map keeps nothing about the projects' code.
-        if was_on && turned_off {
+        if was.code_map && turned_off {
             self.code_maps.forget_all();
+        }
+        // Turned off, nothing apps reported is kept, and nothing more is taken.
+        if was.runtime_context
+            && runtime_off
+            && let Some(tools) = self.tools.get()
+        {
+            tools.runtime_context_off();
         }
         // A higher limit makes room for waiting tasks.
         self.start_queued();
@@ -2055,7 +2072,18 @@ impl AgentManager {
         let project = self.project(&project_id)?;
         let command =
             environment::dev_command(&project.settings.dev_command, &worktree).ok_or("Vixen can't tell how to run this app. Set a dev command in the project's settings.")?;
-        let variables = self.script_env(id)?;
+        let mut variables = self.script_env(id)?;
+        // Without its reporter the app still starts; its output says why requests aren't recorded.
+        let mut logs = VecDeque::from([format!("$ {command}")]);
+        match self.runtime_env(id, &variables) {
+            Ok(added) => {
+                for (key, value) in added {
+                    variables.retain(|(k, _)| *k != key);
+                    variables.push((key, value));
+                }
+            }
+            Err(error) => logs.push_back(format!("[Vixen] Runtime context won't record this app's requests: {error}")),
+        }
 
         // Looked at again and filled in under one lock, so two starts at once (opening the task
         // while its worktree gets ready, say) never run the app twice on its one port.
@@ -2077,7 +2105,7 @@ impl AgentManager {
             .map_err(|e| format!("Couldn't start the app: {e}"))?;
         let pid = child.id().unwrap_or_default();
         let token = new_token();
-        dev.insert(id.to_string(), DevServer { pid, token, logs: VecDeque::from([format!("$ {command}")]) });
+        dev.insert(id.to_string(), DevServer { pid, token, logs });
         drop(dev);
         for stream in [
             child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -2136,6 +2164,21 @@ impl AgentManager {
             }
         }
         self.host.emit("dev-server-log", json!(DevServerLog { agent_id: id, line: &line }));
+    }
+
+    /// What the agent's dev server gets so its app reports each request, while runtime context
+    /// is on; nothing while it's off.
+    fn runtime_env(&self, id: &str, env: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+        if !self.runtime_context_on() {
+            return Ok(Vec::new());
+        }
+        let Some((url, token)) = self.tools.get().and_then(|tools| tools.runtime_reporter(id)) else { return Ok(Vec::new()) };
+        crate::runtime_context::reporter_env(&self.runtime_context_dir(id), &url, &token, env)
+    }
+
+    /// Where the files that load the runtime reporter into the agent's app live.
+    fn runtime_context_dir(&self, id: &str) -> PathBuf {
+        self.data_dir.join("runtime_context").join(id)
     }
 
     /// The environment setup scripts and the dev server run with: the login shell's, plus
@@ -3164,6 +3207,11 @@ impl AgentManager {
         self.options.lock().unwrap().code_map
     }
 
+    /// Whether agents' apps report what they did on each request, and agents get the tools to read it.
+    pub fn runtime_context_on(&self) -> bool {
+        self.options.lock().unwrap().runtime_context
+    }
+
     /// Whether agents the user started may suggest splitting a request into tasks, and start them.
     pub fn split_requests_on(&self) -> bool {
         self.options.lock().unwrap().split_requests
@@ -3200,14 +3248,18 @@ impl AgentManager {
         }
         let project_id = self.with_agent(id, |saved| saved.agent.project_id.clone())?;
         let (rules, folder) = self.rules_for(id).ok_or("That agent no longer exists.")?;
-        let mut snapshot = self.code_maps.snapshot(&project_id, &folder).await?;
-        if !rules.deny.is_empty() {
-            let denied = |tool: &str, input: Value| matches!(rules.decide(tool, &input, &folder), Some(Ruling::Deny(_)));
-            snapshot.files.retain(|file| {
-                !denied("Read", json!({ "file_path": file.path })) && !denied("Grep", json!({ "path": file.path })) && !denied("Glob", json!({ "path": file.path }))
-            });
+        let snapshot = self.code_maps.snapshot(&project_id, &folder).await?;
+        Ok(without_denied(snapshot, &rules, &folder))
+    }
+
+    /// The code in a project's own checkout as Vixen's code map knows it, for coding agents
+    /// outside Vixen: what `code_snapshot` is for an agent.
+    pub async fn project_code_snapshot(&self, project: &Project) -> Result<crate::code_map::Snapshot, String> {
+        if !self.code_map_on() {
+            return Err("The code map is off. Turn it on in Vixen's Settings, under Tasks.".into());
         }
-        Ok(snapshot)
+        let snapshot = self.code_maps.snapshot(&project.id, &project.path).await?;
+        Ok(without_denied(snapshot, &project.settings.rules, &project.path))
     }
 
     /// Answer what Claude Code asks about an agent that is only looking, or that started so
@@ -3498,6 +3550,7 @@ impl AgentManager {
         self.start_queued();
         self.remove_saved(id);
         let _ = std::fs::remove_file(self.history_file(id));
+        let _ = std::fs::remove_dir_all(self.runtime_context_dir(id));
         self.forget_images(id);
         self.host.emit("agent-removed", json!(AgentRemoved { id }));
         self.host.attention_changed();
@@ -3944,6 +3997,18 @@ fn stop_leftover_processes(data_dir: &Path) {
 /// Save `contents` as `path` whole or not at all: a crash or a full disk halfway through leaves
 /// the old file as it was, never half of the new one. The new file is on disk, not only in the
 /// cache, before it takes the old one's place.
+/// The snapshot without the files the project's rules never let an agent read or search, so
+/// no lookup shows or quotes what's in them.
+fn without_denied(mut snapshot: crate::code_map::Snapshot, rules: &Rules, folder: &Path) -> crate::code_map::Snapshot {
+    if !rules.deny.is_empty() {
+        let denied = |tool: &str, input: Value| matches!(rules.decide(tool, &input, folder), Some(Ruling::Deny(_)));
+        snapshot
+            .files
+            .retain(|file| !denied("Read", json!({ "file_path": file.path })) && !denied("Grep", json!({ "path": file.path })) && !denied("Glob", json!({ "path": file.path })));
+    }
+    snapshot
+}
+
 pub(crate) fn write_atomically(path: &Path, contents: &str) -> Result<(), String> {
     use std::io::Write;
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();

@@ -2,6 +2,7 @@ mod agents;
 mod browser;
 mod clock;
 mod code_map;
+mod coding_agents;
 mod config;
 mod engine;
 mod hub;
@@ -15,6 +16,7 @@ mod providers;
 mod pty;
 mod real_path;
 mod reports;
+mod runtime_context;
 mod schedules;
 mod screenshot;
 mod secrets;
@@ -1093,6 +1095,8 @@ struct SettingsView {
     /// The server caught mail is sent on through, and whether its password is saved.
     relay: mail_relay::Relay,
     relay_password: bool,
+    /// How Vixen's entry stands in each coding agent outside Vixen.
+    coding_agents: Vec<coding_agents::ClientStatus>,
 }
 
 /// A coding CLI agents can run in, for the Settings page and the model picker.
@@ -1169,6 +1173,7 @@ fn get_settings(
         },
         relay: state.config.lock().unwrap().relay.clone(),
         relay_password: state.key_of(mail_relay::PASSWORD_ACCOUNT).is_some(),
+        coding_agents: coding_agents::statuses(&home),
     })
 }
 
@@ -1190,11 +1195,46 @@ fn save_preferences(app: AppHandle, state: State<AppState>, manager: State<Arc<A
     {
         let mut config = state.config.lock().unwrap();
         preferences.validate(&config.providers)?;
-        config.preferences = preferences.clone();
+        // Only its own command flips it, since that edits coding agents' settings files.
+        config.preferences = Preferences { coding_agents_mcp: config.preferences.coding_agents_mcp, ..preferences.clone() };
         config.try_save()?;
     }
     apply_preferences(&app, &manager, &preferences);
     Ok(())
+}
+
+/// Vixen's settings, where the coding agents switch and what it made are kept.
+struct ConfigSettings(Arc<Mutex<Config>>);
+
+impl coding_agents::Settings for ConfigSettings {
+    fn switched_on(&self) -> bool {
+        self.0.lock().unwrap().preferences.coding_agents_mcp
+    }
+    fn record(&self) -> coding_agents::Record {
+        self.0.lock().unwrap().coding_agents.clone()
+    }
+    fn save(&self, on: bool, record: &coding_agents::Record) -> Result<(), String> {
+        let mut config = self.0.lock().unwrap();
+        config.preferences.coding_agents_mcp = on;
+        config.coding_agents = record.clone();
+        config.try_save()
+    }
+}
+
+/// Add Vixen's tools to Claude Code, Codex and Cursor, or take them out again. Returns how
+/// each coding agent's entry stands now.
+#[tauri::command]
+async fn set_coding_agents_mcp(app: AppHandle, hub: State<'_, Arc<hub::Hub>>, enabled: bool) -> Result<Vec<coding_agents::ClientStatus>, String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    let settings = ConfigSettings(app.state::<AppState>().config.clone());
+    let hub = hub.inner().clone();
+    // The Keychain and the files are slow work for the async runtime's threads.
+    tauri::async_runtime::spawn_blocking(move || {
+        let accept = |token: Option<&str>| hub.set_external_token(token);
+        coding_agents::switch(&home, enabled, hub.port(), &coding_agents::Keychain, &settings, &accept)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -1747,10 +1787,27 @@ fn main() {
             });
             agents.unload_idle_code_maps();
             let started = hub.clone();
+            // A Vixen on a copy of the data, such as a build being checked, leaves the coding
+            // agents pointed at the Vixen in use.
+            let coding_agents = custom_data_dir.is_none().then(|| (app.path().home_dir(), ConfigSettings(config.clone())));
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = started.start(hub_port(std::env::var("VIXEN_HUB_PORT").ok().as_deref())).await {
-                    eprintln!("Vixen's hub couldn't start: {error}");
-                    reports::error("Vixen's hub couldn't start", &error.to_string());
+                match started.start(hub_port(std::env::var("VIXEN_HUB_PORT").ok().as_deref())).await {
+                    Ok(port) => {
+                        if let Some((Ok(home), settings)) = coding_agents {
+                            // The port may differ from the last launch's: the entries follow it.
+                            let _ = tauri::async_runtime::spawn_blocking(move || {
+                                let accept = |token: Option<&str>| started.set_external_token(token);
+                                if let Err(error) = coding_agents::refresh(&home, port, &coding_agents::Keychain, &settings, &accept) {
+                                    eprintln!("Vixen couldn't update its entries in your coding agents: {error}");
+                                }
+                            })
+                            .await;
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Vixen's hub couldn't start: {error}");
+                        reports::error("Vixen's hub couldn't start", &error.to_string());
+                    }
                 }
             });
             let caught = webhooks::Webhooks::new(&data_dir.join("webhooks"), Arc::new(TauriWebhooks { app: app.handle().clone() }), webhooks::DEFAULT_PORT);
@@ -1922,6 +1979,7 @@ fn main() {
             set_provider_key,
             refresh_provider_models,
             set_open_at_login,
+            set_coding_agents_mcp,
             play_sound,
             reveal_folder,
             report_window_error,

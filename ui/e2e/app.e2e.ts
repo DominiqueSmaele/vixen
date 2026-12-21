@@ -760,6 +760,22 @@ test('keeping the Mac awake while tasks work is on until turned off in Settings'
     expect(saved.preferences.keep_awake).toBe(false);
 });
 
+test('Vixen is added to coding agents outside it from Settings, and the row says where', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="tools"]');
+    const row = `document.querySelector('[data-toggle-pref="coding_agents_mcp"]').closest('.settings-row')`;
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="coding_agents_mcp"]').getAttribute('aria-checked')`), 'off until turned on').toBe('false');
+    expect(await page.eval<string>(`${row}.innerText`)).toContain('Use Vixen in your coding agents (MCP)');
+    await page.click('[data-toggle-pref="coding_agents_mcp"]');
+    await page.waitFor(`${row}.innerText.includes('Added to Claude Code and Cursor.')`, 'where Vixen was added');
+    expect((await page.calls('set_coding_agents_mcp')).at(-1)).toEqual({ enabled: true });
+    expect(await page.calls('save_preferences'), 'its own command saves it').toEqual([]);
+    await page.click('[data-toggle-pref="coding_agents_mcp"]');
+    await page.waitFor(`document.querySelector('[data-toggle-pref="coding_agents_mcp"]').getAttribute('aria-checked') === 'false'`, 'the switch to go off');
+    expect((await page.calls('set_coding_agents_mcp')).at(-1)).toEqual({ enabled: false });
+});
+
 test('splitting big requests and pulling before a task starts are on until turned off in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
@@ -769,6 +785,15 @@ test('splitting big requests and pulling before a task starts are on until turne
         await page.click(`[data-toggle-pref="${key}"]`);
         await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.${key} === false)`, `${key} to be turned off`);
     }
+});
+
+test('runtime context is off until turned on in Settings', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="runtime_context"]').getAttribute('aria-checked')`)).toBe('false');
+    await page.click('[data-toggle-pref="runtime_context"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.runtime_context === true)`, 'runtime context to be turned on');
 });
 
 test('the subagent model and clearing leftover folders can be changed in Settings', async () => {

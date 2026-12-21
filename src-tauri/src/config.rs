@@ -69,6 +69,10 @@ pub struct Config {
     /// The setup page's Start was pressed, so it doesn't open on its own again.
     #[serde(default)]
     pub setup_done: bool,
+    /// What Vixen made in coding agents' settings files besides its own entries, so switching
+    /// "Use Vixen in your coding agents" off takes away exactly that.
+    #[serde(default)]
+    pub coding_agents: crate::coding_agents::Record,
     #[serde(skip)]
     path: PathBuf,
     /// Schedules this Vixen can't read, such as ones a newer Vixen saved: written back as they
@@ -153,6 +157,7 @@ impl Config {
             relay: crate::mail_relay::Relay::default(),
             webhooks: crate::webhooks::TunnelSettings::default(),
             setup_done: false,
+            coding_agents: crate::coding_agents::Record::default(),
             path: PathBuf::new(),
             unread_schedules: Vec::new(),
         });
@@ -355,6 +360,10 @@ pub struct Preferences {
     /// with their own setting keep it.
     #[serde(default)]
     pub auto_start_dev_servers: bool,
+    /// Tasks' apps report their queries, logs, jobs, dumps and HTTP calls for agents to read.
+    /// Off unless the user turns it on, in older settings too.
+    #[serde(default)]
+    pub runtime_context: bool,
     pub editor: String,
     pub terminal: String,
     /// Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
@@ -378,6 +387,10 @@ pub struct Preferences {
     /// Look for a newer Vixen now and then, and download it to install on the next restart.
     #[serde(default = "yes")]
     pub check_for_updates: bool,
+    /// Vixen's tools are added to Claude Code, Codex and Cursor as an MCP server. Only
+    /// `set_coding_agents_mcp` changes it, since it edits their settings files.
+    #[serde(default)]
+    pub coding_agents_mcp: bool,
 }
 
 impl Default for Preferences {
@@ -403,6 +416,7 @@ impl Default for Preferences {
             pull_base_branch: true,
             split_requests: true,
             auto_start_dev_servers: false,
+            runtime_context: false,
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             sound: "Glass".into(),
@@ -413,6 +427,7 @@ impl Default for Preferences {
             phone_when: String::new(),
             error_reports: true,
             check_for_updates: true,
+            coding_agents_mcp: false,
         }
     }
 }
@@ -647,6 +662,7 @@ mod tests {
         assert!(preferences.pull_base_branch, "and the base branch pulled before a task starts");
         assert!(preferences.split_requests, "and big requests split into tasks");
         assert!(!preferences.auto_start_dev_servers, "and no app started by itself");
+        assert!(!preferences.runtime_context, "and runtime context off, so nothing is added to their apps");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert!(preferences.check_for_updates, "and Vixen looking for updates");
         assert_eq!((preferences.phone.as_str(), preferences.phone_when.as_str()), ("", ""), "and nothing sent to a phone");

@@ -44,6 +44,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         pull_base: preferences.pull_base_branch,
         split_requests: preferences.split_requests,
         auto_start_dev_servers: preferences.auto_start_dev_servers,
+        runtime_context: preferences.runtime_context,
         linear: key_of(config::LINEAR_ACCOUNT).map(|key| crate::agents::tickets::Linear { key, url: crate::agents::tickets::LINEAR_API.into() }),
         budget_usd: preferences.agent_budget.parse().ok().filter(|limit: &f64| *limit > 0.0),
         endpoints,
@@ -220,6 +221,14 @@ mod tests {
         assert_eq!(options.model.as_deref(), Some("sonnet"));
         assert_eq!(options.permission_mode, "default");
         assert_eq!(options.instructions, "Use Pest.");
+    }
+
+    #[test]
+    fn runtime_context_reaches_the_agents_only_once_switched_on() {
+        let mut preferences = Preferences::default();
+        assert!(!agent_options(&preferences, &[], |_| None).runtime_context);
+        preferences.runtime_context = true;
+        assert!(agent_options(&preferences, &[], |_| None).runtime_context);
     }
 
     #[test]

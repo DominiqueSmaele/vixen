@@ -78,7 +78,12 @@ split_requests: boolean,
  * Start a task's app when its worktree is ready and when the task is opened. Projects
  * with their own setting keep it.
  */
-auto_start_dev_servers: boolean, editor: string, terminal: string, 
+auto_start_dev_servers: boolean, 
+/**
+ * Tasks' apps report their queries, logs, jobs, dumps and HTTP calls for agents to read.
+ * Off unless the user turns it on, in older settings too.
+ */
+runtime_context: boolean, editor: string, terminal: string, 
 /**
  * Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
  */
@@ -111,4 +116,9 @@ error_reports: boolean,
 /**
  * Look for a newer Vixen now and then, and download it to install on the next restart.
  */
-check_for_updates: boolean, };
+check_for_updates: boolean, 
+/**
+ * Vixen's tools are added to Claude Code, Codex and Cursor as an MCP server. Only
+ * `set_coding_agents_mcp` changes it, since it edits their settings files.
+ */
+coding_agents_mcp: boolean, };
