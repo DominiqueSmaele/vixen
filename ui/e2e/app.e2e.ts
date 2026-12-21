@@ -1003,9 +1003,14 @@ test('Settings checks for updates now and can stop checking automatically', asyn
     await page.click('.nav-item[data-view="settings"]');
     expect(await page.text('#settings-content')).toContain('Vixen 0.0.0-test');
     await page.clickText('#settings-content button', 'Check Now');
-    await page.waitFor(`document.querySelector('#settings-content').textContent.includes('Vixen 0.0.3 is available.')`, 'the result of the check');
+    await page.waitFor(`document.querySelector('#settings-content').textContent.includes('Downloading Vixen 0.0.3…')`, 'the download the check started');
+    expect(
+        await page.eval(`[...document.querySelectorAll('#settings-content button')].some((button) => button.textContent === 'Downloading…' && button.disabled)`),
+        'Check Now waits for the download',
+    ).toBe(true);
 
     await page.emit('update-ready', { version: '0.0.3', notes: '' });
+    await page.emit('update-status', { supported: true, current: '0.0.0-test', ready: { version: '0.0.3', notes: '' }, downloading: null });
     await page.waitFor(`document.querySelector('[data-settings-restart]')`, 'Restart to Update in Settings');
 
     await page.click('[data-toggle-pref="check_for_updates"]');

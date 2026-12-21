@@ -74,11 +74,20 @@ async function initUpdates(): Promise<void> {
         if (updateState.status) updateState.status.ready = payload;
         announce();
     });
+    await listen<UpdateStatus>('update-status', ({ payload }) => {
+        updateState.status = payload;
+        announce();
+    });
     await listen<string>('update-failed', ({ payload }) => toast(payload, 'error'));
+    await refreshUpdateStatus();
+}
+
+/** Ask Rust what's downloaded and downloading, for instance right after Check Now. */
+async function refreshUpdateStatus(): Promise<void> {
     updateState.status = await invoke<UpdateStatus>('update_status');
     announce();
 }
 
 ContextMenu.register('#update-notice', () => [{ label: 'Restart to Update', disabled: updateState.restarting, run: () => restartToUpdate() }]);
 
-export { initUpdates, restartToUpdate, updateState };
+export { initUpdates, refreshUpdateStatus, restartToUpdate, updateState };

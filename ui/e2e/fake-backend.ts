@@ -426,6 +426,8 @@ const state = {
     deletedFolders: [] as string[],
     schedules: scenario.schedules ?? [],
     phone: { ntfy: { hint: '', error: '' }, pushover: { hint: '', error: '' } },
+    /** The update Check Now started downloading, as Rust does. */
+    updateDownloading: null as string | null,
 };
 
 function setupView(): SetupView {
@@ -931,8 +933,9 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return { providers: state.providers, preferences: state.preferences };
         }
         case 'update_status':
-            return { supported: true, current: '0.0.0-test', ready: null, ...scenario.update } satisfies UpdateStatus;
+            return { supported: true, current: '0.0.0-test', ready: null, downloading: state.updateDownloading, ...scenario.update } satisfies UpdateStatus;
         case 'check_for_updates':
+            state.updateDownloading = scenario.updateFound ?? null;
             return scenario.updateFound ?? null;
         case 'refresh_provider_models':
             return { providers: state.providers, preferences: state.preferences };

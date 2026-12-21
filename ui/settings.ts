@@ -49,7 +49,7 @@ import {
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
 import { checkResult } from './updates-logic.ts';
-import { restartToUpdate, updateState } from './updates.ts';
+import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
 import { webhooksSectionHtml } from './webhooks.ts';
 
 type SettingsState = {
@@ -217,7 +217,7 @@ function sectionHtml(title: string, rows: string, id = '', intro = ''): string {
 
 // ---- Sections ---------------------------------------------------------------------
 
-/** The running version, with Check Now, or Restart to Update once a newer one has downloaded. */
+/** The running version, with Check Now, the download of a newer one, or Restart to Update once it has downloaded. */
 function versionRowHtml(view: SettingsView): string {
     const label = `Vixen ${escapeHtml(view.version)}`;
     const status = updateState.status;
@@ -228,6 +228,9 @@ function versionRowHtml(view: SettingsView): string {
             `Vixen ${escapeHtml(status.ready.version)} is ready.`,
             `<button class="button button-primary" type="button" data-settings-restart ${updateState.restarting ? 'disabled' : ''}>Restart to Update</button>`,
         );
+    }
+    if (status?.downloading) {
+        return rowHtml(label, `Downloading Vixen ${escapeHtml(status.downloading)}…`, '<button class="button" type="button" disabled>Downloading…</button>');
     }
     const { checking, result } = settingsState.updateCheck;
     return rowHtml(
@@ -1569,7 +1572,10 @@ async function checkForUpdates(): Promise<void> {
     settingsState.updateCheck = { checking: true, result: '' };
     renderSettings();
     try {
-        settingsState.updateCheck = { checking: false, result: checkResult(await call<string | null>('check_for_updates')) };
+        const found = await call<string | null>('check_for_updates');
+        // The download it started: shown at once rather than when its event arrives.
+        if (found) await refreshUpdateStatus().catch(() => {});
+        settingsState.updateCheck = { checking: false, result: checkResult(found) };
     } catch {
         settingsState.updateCheck = { checking: false, result: '' };
     }
