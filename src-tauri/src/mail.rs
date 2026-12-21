@@ -81,7 +81,8 @@ impl MailStore {
             // Mail caught before inboxes goes in the inbox of the name its app signed in with.
             .map(|mail| MailSummary { inbox: mail.inbox.clone().or_else(|| mail.smtp_user.clone()), ..mail })
             .collect();
-        mails.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+        // Newest first, by the moment it came: the text's offset changes with the clocks.
+        mails.sort_by_key(|mail| std::cmp::Reverse(arrival(mail)));
 
         Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0), namer: OnceLock::new() }
     }
@@ -257,6 +258,13 @@ impl MailStore {
     }
 }
 
+/// When a mail came, for ordering: the instant, then its place among mails of the same
+/// millisecond (the number after the dash in its id).
+fn arrival(mail: &MailSummary) -> (Option<jiff::Timestamp>, u64) {
+    let counter = mail.id.rsplit_once('-').and_then(|(_, counter)| counter.parse().ok()).unwrap_or(0);
+    (mail.received_at.parse().ok(), counter)
+}
+
 /// The addresses an HTML body links to, once each, in order. Same-page anchors are left out.
 pub fn links(html: &str) -> Vec<String> {
     let lower = html.to_ascii_lowercase();
@@ -424,6 +432,23 @@ mod tests {
 
         assert_eq!(mails.len(), 1);
         assert_eq!(mails[0].inbox.as_deref(), Some("agent-fix-login"));
+    }
+
+    #[test]
+    fn mail_loads_newest_first_across_a_change_of_the_clocks() {
+        let dir = folder("clocks");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 02:50 summer time is 00:50 UTC; 02:20 winter time, half an hour later, is 01:20 UTC.
+        for (id, at, subject) in [("1-0", "2026-10-25T02:50:00+02:00", "Before"), ("2-0", "2026-10-25T02:20:00+01:00", "After")] {
+            let summary = format!(
+                r#"{{"id":"{id}","from":"","to":[],"envelope_to":[],"subject":"{subject}","preview":"","received_at":"{at}","size":1,"has_attachments":false,"read":false}}"#
+            );
+            std::fs::write(dir.join(format!("{id}.json")), summary).unwrap();
+        }
+
+        let subjects: Vec<String> = MailStore::open(dir).list().into_iter().map(|mail| mail.subject).collect();
+
+        assert_eq!(subjects, ["After", "Before"]);
     }
 
     #[test]
