@@ -56,7 +56,8 @@ pub struct Hub {
     /// cancelled, with the agent they're for. An agent's main session and its research sessions
     /// each count their ids from the start, so the token tells their calls apart.
     calls: Mutex<HashMap<(String, String), RunningCall>>,
-    /// Mail a wait has returned already, so the next wait gets the next mail.
+    /// Mail a wait has returned already, so the next wait gets the next mail. Only ids still
+    /// in the store are kept.
     waited: Mutex<std::collections::HashSet<String>>,
     /// Whether the window's page has loaded and asked for the tasks.
     ui_loaded: std::sync::atomic::AtomicBool,
@@ -165,11 +166,19 @@ impl Hub {
     pub async fn wait_for_mail(&self, timeout: Duration, wanted: impl Fn(&MailSummary) -> bool) -> Option<MailSummary> {
         // Listening first, a mail that arrives while the store is read isn't missed.
         let mut arrivals = self.subscribe_mail();
-        let fresh = |mail: &MailSummary| wanted(mail) && !self.waited.lock().unwrap().contains(&mail.id);
+        {
+            // Forget mail that's been deleted. The list is read under `waited`'s lock, so a
+            // mail claimed meanwhile is in it.
+            let mut waited = self.waited.lock().unwrap();
+            let kept: std::collections::HashSet<String> = self.mail.list().into_iter().map(|mail| mail.id).collect();
+            waited.retain(|id| kept.contains(id));
+        }
+        // Claiming is one insert under the lock, so two waits at once never get the same mail.
+        let fresh = |mail: &MailSummary| wanted(mail) && self.waited.lock().unwrap().insert(mail.id.clone());
         let since = jiff::Timestamp::now() - RECENT_MAIL;
         // The store lists the newest first; the oldest waiting mail comes first.
         let recent = self.mail.list().into_iter().rev().find(|mail| mail.received_at.parse::<jiff::Timestamp>().is_ok_and(|at| at >= since) && fresh(mail));
-        let found = match recent {
+        match recent {
             Some(mail) => Some(mail),
             None => tokio::time::timeout(timeout, async {
                 loop {
@@ -183,11 +192,7 @@ impl Hub {
             .await
             .ok()
             .flatten(),
-        };
-        if let Some(mail) = &found {
-            self.waited.lock().unwrap().insert(mail.id.clone());
         }
-        found
     }
 
     /// Listen on `preferred`, or the next free port after it. Returns the port it got.

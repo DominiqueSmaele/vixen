@@ -467,3 +467,31 @@ async fn cancelling_a_call_stops_that_sessions_call_not_one_with_the_same_id_fro
     let (_, stopped) = tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("the cancel reached the wait").unwrap();
     assert_eq!(stopped["result"]["content"][0]["text"], "Stopped before it finished.");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waits_at_once_never_get_the_same_mail_and_forget_deleted_ones() {
+    let (hub, _port, _client) = started("mail-wait-race").await;
+    let waits: Vec<_> = (0..8)
+        .map(|_| {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.wait_for_mail(Duration::from_secs(1), |_| true).await })
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hub.mail_events.receiver_count() < 8 {
+        assert!(std::time::Instant::now() < deadline, "the waits never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mail = hub.mail.add(b"Subject: Once\r\n\r\nHi".to_vec(), vec![], None).unwrap();
+    hub.mail_received(&mail);
+
+    let mut got = Vec::new();
+    for wait in waits {
+        got.extend(wait.await.unwrap());
+    }
+    assert_eq!(got.len(), 1, "one wait gets it: {got:?}");
+
+    hub.mail.delete(&mail.id);
+    assert!(hub.wait_for_mail(Duration::from_millis(10), |_| true).await.is_none());
+    assert!(hub.waited.lock().unwrap().is_empty(), "a deleted mail's id is let go");
+}
