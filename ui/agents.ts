@@ -1160,13 +1160,16 @@ async function pickModel(value: string): Promise<void> {
         return;
     }
     const previous = agent.choice;
-    agent.choice = Settings.parseChoice(value);
+    const picked = Settings.parseChoice(value);
+    agent.choice = picked;
     renderPickers();
     renderSidePanel();
     try {
-        await call('set_agent_model', { id: agent.id, choice: agent.choice });
+        await call('set_agent_model', { id: agent.id, choice: picked });
         $<HTMLTextAreaElement>('#agent-input')?.focus();
     } catch {
+        // Unless another model was picked meanwhile: that one stands.
+        if (agent.choice !== picked) return;
         agent.choice = previous;
         renderPickers();
         renderSidePanel();
@@ -1220,6 +1223,8 @@ async function pickPermission(value: string): Promise<void> {
         await call('set_agent_permission_mode', { id: agent.id, permissionMode: value });
         $<HTMLTextAreaElement>('#agent-input')?.focus();
     } catch {
+        // Unless another mode was picked meanwhile: that one stands.
+        if (agent.permission_mode !== value) return;
         agent.permission_mode = previous;
         renderPickers();
     }
@@ -1277,6 +1282,8 @@ async function pickEffort(value: string): Promise<void> {
     try {
         await call('set_agent_effort', { id: agent.id, effort: value });
     } catch {
+        // Unless another effort was picked meanwhile: that one stands.
+        if (agent.effort !== value) return;
         agent.effort = previous;
         showEffort(previous ?? agentState.defaultEffort);
     }

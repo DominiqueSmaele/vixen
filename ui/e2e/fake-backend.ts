@@ -444,8 +444,8 @@ const calls: Call[] = [];
 /** Commands a test holds back, as slow ones are in Rust, with the calls waiting on each. */
 const held = new Map<string, (() => void)[]>();
 const unhandled: string[] = [];
-/** Commands a test makes fail, with the message Rust would give. */
-const refused = new Map<string, string>();
+/** Commands a test makes fail, with the message Rust would give, and how many calls more fail (Infinity: all). */
+const refused = new Map<string, { message: string; left: number }>();
 const handlers = new Map<string, Set<Handler>>();
 
 function emit(event: string, payload: unknown): void {
@@ -511,10 +511,12 @@ const quiet = new Set([
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
     calls.push({ command, args });
+    // Decided as the call comes, so a call held back fails or not in the order it was made.
+    const refusal = refused.get(command);
+    if (refusal && --refusal.left <= 0) refused.delete(command);
     const waiting = held.get(command);
     if (waiting) await new Promise<void>((done) => waiting.push(done));
-    const refusal = refused.get(command);
-    if (refusal) throw refusal;
+    if (refusal) throw refusal.message;
     const id = typeof args.id === 'string' ? args.id : '';
     switch (command) {
         case 'list_projects':
@@ -1000,9 +1002,9 @@ if (!page.__TAURI__) {
         hold: (command: string) => {
             held.set(command, held.get(command) ?? []);
         },
-        /** Make calls of `command` fail with `message`, as Rust refusing them, until called again with null. */
-        refuse: (command: string, message: string | null) => {
-            if (message) refused.set(command, message);
+        /** Make the next `times` calls of `command` fail with `message`, as Rust refusing them; all of them until called again with null by default. */
+        refuse: (command: string, message: string | null, times = Infinity) => {
+            if (message) refused.set(command, { message, left: times });
             else refused.delete(command);
         },
         /** Let held calls of `command` finish, oldest first unless `newestFirst`, as answers that cross. */

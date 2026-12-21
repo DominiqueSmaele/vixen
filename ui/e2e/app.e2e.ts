@@ -2575,6 +2575,21 @@ test('a folder without git is made a repository once the user agrees, and a type
     await page.waitFor(`document.querySelector('#new-task-heading')?.innerText.includes('Zoo')`, 'a new task in it');
 });
 
+test('an effort that can’t be set doesn’t undo the one picked after it', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.eval(`window.vixenFake.refuse('set_agent_effort', 'The agent is being set up. Try again in a moment.', 1)`);
+    await page.eval(`window.vixenFake.hold('set_agent_effort')`);
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.click('[data-agent-effort="low"]');
+    await page.click('[data-agent-effort="max"]');
+    await page.waitFor(`window.vixenFake.callsOf('set_agent_effort').length === 2`, 'both efforts to be sent');
+    await page.eval(`window.vixenFake.release('set_agent_effort')`);
+    await page.waitFor(`document.querySelector('.toast.error')`, 'the first to be refused');
+    expect(await page.text('#model-slot .dropdown-button-detail')).toBe('Max');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
 test('the model menu finds a model as you type, picks one with ⌘ and a digit, and sets effort beside it', async () => {
     const claude = provider({
         id: 'claude_code',
