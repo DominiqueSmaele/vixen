@@ -5,8 +5,9 @@
 //! Each project has one map, saved in Vixen's data folder, that holds each file by its git blob
 //! hash: the project's own folder and all its worktrees share it, and a file is parsed again
 //! only when its content changes. Every lookup first brings the map up to date with the folder
-//! the agent works in, uncommitted changes included. Git lists the files and their hashes, and
-//! only content the map hasn't seen is parsed, on every core.
+//! the agent works in, uncommitted changes included. Git lists the files and the hashes its
+//! index has for them; changed and new files are hashed as they're read. Only content the map
+//! hasn't seen is parsed, on every core.
 //!
 //! The map runs in Vixen, outside an agent's sandbox, so it only reads a folder's own regular
 //! files: never through a symbolic link, which could point anywhere on the Mac.
@@ -19,10 +20,9 @@ pub mod lookup;
 use languages::{FileSymbols, Lang};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -114,14 +114,29 @@ pub enum Content {
     Unreadable,
 }
 
+/// One of a folder's files the map reads, as git lists it.
+struct Listed {
+    path: String,
+    lang: Lang,
+    /// The key of its content as git's index holds it; None for a file changed since, or new.
+    indexed: Option<String>,
+}
+
 /// What one file read for the map found.
 struct ReadFile {
     path: String,
-    key: String,
-    /// None if it couldn't be read: it is left out.
-    symbols: Option<FileSymbols>,
-    /// The content read is the content its key names, so it may be kept under that key.
-    matches_key: bool,
+    outcome: Outcome,
+}
+
+enum Outcome {
+    /// Gone, unreadable or not a file of the folder's own: it is left out.
+    Gone,
+    /// Content the map knows already, by this key.
+    Known(String),
+    /// New content, read under this key.
+    Parsed(String, FileSymbols),
+    /// Too big to read: nothing in it is known, and nothing is kept.
+    TooBig(FileSymbols),
 }
 
 impl CodeMaps {
@@ -187,35 +202,44 @@ impl Store {
             self.loaded = true;
         }
         let (listed, left_out) = list(folder, max_files)?;
-        let missing: Vec<&(String, String)> = listed.iter().filter(|(_, key)| !self.files.contains_key(key)).collect();
+        // A file whose content git's index names, and the map knows, isn't read at all.
+        let to_read: Vec<&Listed> = listed.iter().filter(|file| file.indexed.as_ref().is_none_or(|key| !self.files.contains_key(key))).collect();
+        let read = parse_all(folder, &to_read, &self.files);
         let mut fresh = 0;
-        // Read this time only: content that changed while it was read, or that is too big.
-        let mut only_now: HashMap<String, Arc<FileSymbols>> = HashMap::new();
+        // What each file read this time holds, by its path.
+        let mut read_keys: HashMap<String, String> = HashMap::new();
+        let mut too_big: HashMap<String, Arc<FileSymbols>> = HashMap::new();
         let mut gone: HashSet<String> = HashSet::new();
-        for read in parse_all(folder, &missing) {
-            match read.symbols {
-                None => {
-                    gone.insert(read.path);
+        for file in read {
+            match file.outcome {
+                Outcome::Gone => {
+                    gone.insert(file.path);
                 }
-                Some(symbols) if read.matches_key => {
+                Outcome::Known(key) => {
+                    read_keys.insert(file.path, key);
+                }
+                Outcome::Parsed(key, symbols) => {
                     fresh += 1;
                     self.unsaved += 1;
-                    self.files.insert(read.key, Arc::new(symbols));
+                    self.files.insert(key.clone(), Arc::new(symbols));
+                    read_keys.insert(file.path, key);
                 }
-                Some(symbols) => {
-                    fresh += usize::from(!symbols.too_big);
-                    only_now.insert(read.path, Arc::new(symbols));
+                Outcome::TooBig(symbols) => {
+                    too_big.insert(file.path, Arc::new(symbols));
                 }
             }
         }
         let (mut files, mut keys) = (Vec::new(), HashSet::new());
-        for (path, key) in listed {
+        for Listed { path, indexed, .. } in listed {
             if gone.contains(&path) {
                 continue;
             }
-            if let Some(symbols) = only_now.get(&path) {
+            if let Some(symbols) = too_big.get(&path) {
                 files.push(IndexedFile { path, symbols: symbols.clone() });
-            } else if let Some(symbols) = self.files.get(&key) {
+                continue;
+            }
+            let Some(key) = read_keys.remove(&path).or(indexed) else { continue };
+            if let Some(symbols) = self.files.get(&key) {
                 files.push(IndexedFile { path, symbols: symbols.clone() });
                 keys.insert(key);
             }
@@ -275,10 +299,10 @@ fn load(saved: &Path) -> HashMap<String, Arc<FileSymbols>> {
     map.files.into_iter().map(|(key, symbols)| (key, Arc::new(symbols))).collect()
 }
 
-/// The files in `folder` the map reads, each with the key its content is known by: git's
-/// files, committed or not, without what git ignores. In path order, at most `max_files`; the
-/// number left out comes with them.
-fn list(folder: &Path, max_files: usize) -> Result<(Vec<(String, String)>, usize), String> {
+/// The files in `folder` the map reads: git's files, committed or not, without what git
+/// ignores, each with the key git's index has for its content where that is what's on disk.
+/// In path order, at most `max_files`; the number left out comes with them.
+fn list(folder: &Path, max_files: usize) -> Result<(Vec<Listed>, usize), String> {
     if !folder.is_dir() {
         return Err(format!("Vixen's code map can't find {}: the folder is gone.", folder.display()));
     }
@@ -294,7 +318,7 @@ fn list(folder: &Path, max_files: usize) -> Result<(Vec<(String, String)>, usize
             }
         })
     };
-    let mut files: HashMap<String, String> = HashMap::new();
+    let mut files: HashMap<String, Option<String>> = HashMap::new();
     for entry in git(&["ls-files", "-z", "--stage"])?.split('\0') {
         let Some((meta, path)) = entry.split_once('\t') else { continue };
         let mut meta = meta.split_whitespace();
@@ -302,68 +326,40 @@ fn list(folder: &Path, max_files: usize) -> Result<(Vec<(String, String)>, usize
         // Submodules and symbolic links aren't files of this project's own. A file in a merge
         // conflict has a stage per side; what's on disk is read below.
         if (mode == "100644" || mode == "100755") && stage == "0" {
-            add(&mut files, path, hash);
+            files.insert(path.to_string(), Some(hash.to_string()));
         }
     }
-    // Changed since the last commit or `git add`, in a conflict, and new: their content isn't in the index.
+    // Changed since the last commit or `git add`, in a conflict, and new: their content isn't
+    // in the index, so they're hashed as they're read.
     let changed = git(&["diff", "--name-only", "-z"])?;
     let untracked = git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
-    let (mut to_hash, mut seen) = (Vec::new(), HashSet::new());
-    for path in changed.split('\0').chain(untracked.split('\0')).filter(|path| !path.is_empty() && Lang::of(path).is_some()) {
+    for path in changed.split('\0').chain(untracked.split('\0')).filter(|path| !path.is_empty()) {
         files.remove(path);
         // Only a regular file: git doesn't follow a link, and nor does the map.
-        let regular = std::fs::symlink_metadata(folder.join(path)).is_ok_and(|meta| meta.file_type().is_file());
-        if regular && !path.contains('\n') && seen.insert(path) {
-            to_hash.push(path);
+        if std::fs::symlink_metadata(folder.join(path)).is_ok_and(|meta| meta.file_type().is_file()) {
+            files.insert(path.to_string(), None);
         }
     }
-    for (path, hash) in to_hash.iter().zip(hash_objects(folder, &to_hash)?) {
-        add(&mut files, path, &hash);
-    }
-    let mut files: Vec<(String, String)> = files.into_iter().collect();
-    files.sort();
+    let mut files: Vec<Listed> = files
+        .into_iter()
+        .filter_map(|(path, hash)| {
+            let lang = Lang::of(&path)?;
+            Some(Listed { indexed: hash.map(|hash| key(&hash, lang)), path, lang })
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     let left_out = files.len().saturating_sub(max_files);
     files.truncate(max_files);
     Ok((files, left_out))
 }
 
-/// Add a file the map reads, by the key its content and language make.
-fn add(files: &mut HashMap<String, String>, path: &str, hash: &str) {
-    if let Some(lang) = Lang::of(path) {
-        files.insert(path.to_string(), format!("{hash} {}", lang.name()));
-    }
+/// The key the map knows content by: its git hash, and the language it was read as.
+fn key(hash: &str, lang: Lang) -> String {
+    format!("{hash} {}", lang.name())
 }
 
-/// Git's hash of each file's content, as `git add` would store it.
-fn hash_objects(folder: &Path, paths: &[&str]) -> Result<Vec<String>, String> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut child = Command::new("git")
-        .args(["hash-object", "--no-filters", "--stdin-paths"])
-        .current_dir(folder)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Couldn't run git: {e}"))?;
-    // Git answers each path as it reads it: written all at once while nothing reads the
-    // answers, a long list fills the pipe back and both sides wait for good.
-    let input = paths.join("\n");
-    let writer = child.stdin.take().map(|mut stdin| std::thread::spawn(move || stdin.write_all(input.as_bytes())));
-    let output = child.wait_with_output().map_err(|e| format!("Couldn't run git: {e}"))?;
-    if let Some(writer) = writer {
-        writer.join().map_err(|_| "Vixen's code map couldn't give git the changed files.".to_string())?.map_err(|e| format!("Couldn't run git: {e}"))?;
-    }
-    if !output.status.success() {
-        return Err(format!("Vixen's code map couldn't read the changed files: {}", String::from_utf8_lossy(&output.stderr).trim()));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_string).collect())
-}
-
-/// Read the files the map hasn't seen yet, on every core.
-fn parse_all(folder: &Path, missing: &[&(String, String)]) -> Vec<ReadFile> {
+/// Read files the map may not know, on every core, parsing the content it doesn't (`known`).
+fn parse_all(folder: &Path, missing: &[&Listed], known: &HashMap<String, Arc<FileSymbols>>) -> Vec<ReadFile> {
     if missing.is_empty() {
         return Vec::new();
     }
@@ -375,10 +371,8 @@ fn parse_all(folder: &Path, missing: &[&(String, String)]) -> Vec<ReadFile> {
             .map(|_| {
                 scope.spawn(|| {
                     let mut done = Vec::new();
-                    while let Some((path, key)) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if let Some(lang) = Lang::of(path) {
-                            done.push(read_file(folder, &root, path, key, lang));
-                        }
+                    while let Some(file) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        done.push(read_file(folder, &root, file, known));
                     }
                     done
                 })
@@ -388,19 +382,20 @@ fn parse_all(folder: &Path, missing: &[&(String, String)]) -> Vec<ReadFile> {
     })
 }
 
-fn read_file(folder: &Path, root: &Path, path: &str, key: &str, lang: Lang) -> ReadFile {
-    let (symbols, matches_key) = match read_inside(folder, root, path) {
+fn read_file(folder: &Path, root: &Path, file: &Listed, known: &HashMap<String, Arc<FileSymbols>>) -> ReadFile {
+    let lang = file.lang;
+    let outcome = match read_inside(folder, root, &file.path) {
         Content::Text(bytes) => {
-            // The file may have changed since git hashed it: what was read is only kept under
-            // the key if it is what the key names. A file git filters (line endings, LFS) never
-            // is, and is read again each time.
-            let matches_key = key.split(' ').next() == Some(blob_hash(&bytes).as_str());
-            (Some(languages::read(lang, &String::from_utf8_lossy(&bytes))), matches_key)
+            // Known by the content read, not by the index's key: that names other content when
+            // the file changed since git listed it, or when git converts it on checkout (line
+            // endings, LFS). Such a file is then parsed once, not at every lookup.
+            let key = key(&blob_hash(&bytes), lang);
+            if known.contains_key(&key) { Outcome::Known(key) } else { Outcome::Parsed(key.clone(), languages::read(lang, &String::from_utf8_lossy(&bytes))) }
         }
-        Content::TooBig => (Some(FileSymbols { lang, lines: 0, too_big: true, about: None, symbols: Vec::new(), imports: Vec::new() }), false),
-        Content::Unreadable => (None, false),
+        Content::TooBig => Outcome::TooBig(FileSymbols { lang, lines: 0, too_big: true, about: None, symbols: Vec::new(), imports: Vec::new() }),
+        Content::Unreadable => Outcome::Gone,
     };
-    ReadFile { path: path.to_string(), key: key.to_string(), symbols, matches_key }
+    ReadFile { path: file.path.clone(), outcome }
 }
 
 /// Read file `path` of `folder` (whose real path is `root`), if it is a regular file inside it

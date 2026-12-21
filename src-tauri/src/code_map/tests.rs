@@ -542,20 +542,67 @@ async fn staged_changes_and_files_in_a_merge_conflict_are_mapped_as_they_are_on_
 }
 
 #[test]
-fn what_was_read_is_kept_under_its_key_only_if_git_names_that_content() {
+fn what_was_read_is_kept_under_the_key_of_the_content_read_not_the_one_git_listed() {
     let test = project("keys");
     let root = test.repo.canonicalize().unwrap();
     let hash = git::run(&test.repo, &["hash-object", "src/cart.rs"]).unwrap().trim().to_string();
     assert_eq!(blob_hash(CART.as_bytes()), hash, "git's own name for it");
+    let listed = |path: &str, indexed: &str| Listed { path: path.into(), lang: Lang::Rust, indexed: Some(indexed.into()) };
+    let known = HashMap::new();
 
-    let read = read_file(&test.repo, &root, "src/cart.rs", &format!("{hash} Rust"), Lang::Rust);
-    assert!(read.matches_key && read.symbols.is_some());
-    // The file changed after git hashed it: what was read is used once, not kept.
-    let changed = read_file(&test.repo, &root, "src/cart.rs", "0123456789012345678901234567890123456789 Rust", Lang::Rust);
-    assert!(!changed.matches_key && changed.symbols.is_some());
+    let read = read_file(&test.repo, &root, &listed("src/cart.rs", &format!("{hash} Rust")), &known);
+    assert!(matches!(&read.outcome, Outcome::Parsed(key, _) if *key == format!("{hash} Rust")));
+    // The file changed after git listed it: what was read is kept as what it is.
+    let changed = read_file(&test.repo, &root, &listed("src/cart.rs", "0123456789012345678901234567890123456789 Rust"), &known);
+    assert!(matches!(&changed.outcome, Outcome::Parsed(key, _) if *key == format!("{hash} Rust")));
+    // Content the map knows already isn't parsed again.
+    let known = HashMap::from([(format!("{hash} Rust"), Arc::new(languages::read(Lang::Rust, CART)))]);
+    assert!(matches!(read_file(&test.repo, &root, &listed("src/cart.rs", "0123456789012345678901234567890123456789 Rust"), &known).outcome, Outcome::Known(_)));
     // Gone since git listed it: left out, not kept as empty.
-    let gone = read_file(&test.repo, &root, "src/gone.rs", &format!("{hash} Rust"), Lang::Rust);
-    assert!(gone.symbols.is_none() && !gone.matches_key);
+    let gone = read_file(&test.repo, &root, &listed("src/gone.rs", &format!("{hash} Rust")), &known);
+    assert!(matches!(gone.outcome, Outcome::Gone));
+}
+
+#[test]
+fn a_file_deleted_after_git_listed_it_leaves_the_rest_of_the_lookup_whole() {
+    let test = project("vanished");
+    std::fs::write(test.repo.join("src/draft.rs"), "pub fn draft() {}\n").unwrap();
+    std::fs::write(test.repo.join("src/cart.rs"), format!("{CART}\npub fn empty() {{}}\n")).unwrap();
+    let (listed, _) = list(&test.repo, MAX_FILES).unwrap();
+    std::fs::remove_file(test.repo.join("src/draft.rs")).unwrap();
+    let to_read: Vec<&Listed> = listed.iter().collect();
+    let read = parse_all(&test.repo, &to_read, &HashMap::new());
+    let outcome = |path: &str| &read.iter().find(|file| file.path == path).unwrap().outcome;
+    assert!(matches!(outcome("src/draft.rs"), Outcome::Gone));
+    assert!(matches!(outcome("src/cart.rs"), Outcome::Parsed(_, symbols) if symbols.symbols.iter().any(|symbol| symbol.name == "empty")));
+}
+
+#[tokio::test]
+async fn new_files_with_quotes_or_line_breaks_in_their_names_are_mapped() {
+    let test = project("odd-names");
+    std::fs::write(test.repo.join("src/\"quoted.rs"), "pub fn quoted() {}\n").unwrap();
+    std::fs::write(test.repo.join("src/two\nlines.rs"), "pub fn two_lines() {}\n").unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(paths(&snapshot), ["src/\"quoted.rs", "src/cart.rs", "src/lib.rs", "src/two\nlines.rs"]);
+    assert!(lookup::symbols(&snapshot, "two_lines", None).unwrap().contains("pub fn two_lines()"));
+}
+
+#[tokio::test]
+async fn a_file_git_converts_on_checkout_is_parsed_once_not_at_every_lookup() {
+    let test = project("crlf");
+    std::fs::write(test.repo.join(".gitattributes"), "*.rs text eol=crlf\n").unwrap();
+    git::run(&test.repo, &["add", ".gitattributes"]).unwrap();
+    git::run(&test.repo, &["commit", "--quiet", "-m", "Windows line endings"]).unwrap();
+    std::fs::remove_file(test.repo.join("src/cart.rs")).unwrap();
+    git::run(&test.repo, &["checkout", "--", "src/cart.rs"]).unwrap();
+    assert!(std::fs::read_to_string(test.repo.join("src/cart.rs")).unwrap().contains("\r\n"), "checked out with CRLF");
+    assert_eq!(git::run(&test.repo, &["status", "--porcelain"]).unwrap(), "", "and unchanged to git");
+
+    let maps = CodeMaps::new(test.root.join("maps"));
+    assert_eq!(maps.snapshot("shop", &test.repo).await.unwrap().fresh, 2);
+    let again = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(again.fresh, 0, "known by what's on disk");
+    assert!(lookup::symbols(&again, "total", None).unwrap().starts_with("src/cart.rs:"));
 }
 
 #[test]
