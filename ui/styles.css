@@ -4092,26 +4092,6 @@ button.thought-row:hover {
     margin-bottom: 8px;
 }
 
-/* A command that asks to leave the sandbox says so before the command itself. */
-.permission-warning {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-bottom: 8px;
-    color: var(--amber);
-    font-size: 12.5px;
-}
-
-.permission-warning svg {
-    flex-shrink: 0;
-    width: 14px;
-    height: 14px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2;
-    stroke-linecap: round;
-}
-
 .permission-icon svg {
     display: block;
     width: 16px;
