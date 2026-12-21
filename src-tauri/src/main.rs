@@ -712,12 +712,19 @@ struct ProjectSettingsView {
     repo_script: bool,
     /// The project's folder has its own `.vixen/teardown.sh`, which runs after the project's teardown.
     repo_teardown: bool,
+    /// A check guessed from the project's test runner, run in parallel when it can be.
+    suggested_check: Option<String>,
 }
 
 #[tauri::command]
 fn project_settings(manager: State<Arc<AgentManager>>, project_id: String) -> Result<ProjectSettingsView, String> {
     let project = manager.projects().into_iter().find(|project| project.id == project_id).ok_or("That project no longer exists.")?;
-    Ok(ProjectSettingsView { settings: project.settings, repo_script: manager.has_repo_script(&project_id)?, repo_teardown: manager.has_repo_teardown(&project_id)? })
+    Ok(ProjectSettingsView {
+        suggested_check: agents::test_runner::suggested_check(&project.path),
+        settings: project.settings,
+        repo_script: manager.has_repo_script(&project_id)?,
+        repo_teardown: manager.has_repo_teardown(&project_id)?,
+    })
 }
 
 #[tauri::command]

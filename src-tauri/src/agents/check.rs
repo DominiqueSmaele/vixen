@@ -1,6 +1,7 @@
 //! The project's check: commands Vixen runs in an agent's worktree when its turn ends, such as
 //! `npm test`. A failure goes back to the agent, which works on it, until the check passes or
 //! has failed as many times in a row as the project allows. Until then the task isn't done.
+//! Checks take turns across every project and each gets its share of the cores (`test_runner`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -8,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{AgentManager, AgentStatus, Alert, Entry, Event, Role, git, setup};
+use super::{AgentManager, AgentStatus, Alert, Entry, Event, Role, git, setup, test_runner};
 
 /// Messages to the agent about a failed check start with this; the conversation shows them as the check's.
 pub const PREFIX: &str = "[Check] ";
@@ -16,6 +17,8 @@ pub const PREFIX: &str = "[Check] ";
 const OUTPUT_CHARS: usize = 6_000;
 /// The tool name a check shows under in the conversation.
 pub const TOOL: &str = "Check";
+/// What the conversation says while a check waits for others to finish.
+pub const WAITING: &str = "Waiting for another agent's check to finish.";
 
 /// A check that runs: which one, how to tell it it's stopped, and its process group once started.
 pub(super) struct RunningCheck {
@@ -138,20 +141,39 @@ impl AgentManager {
             return Outcome::Unchanged;
         }
 
-        let variables = match self.script_env(id) {
+        let mut variables = match self.script_env(id) {
             Ok(variables) => variables,
             Err(error) => return Outcome::Failed { output: error },
         };
-        let call = format!("check-{}", super::new_token());
-        self.log_event(id, &Event::ToolUse { id: call.clone(), name: TOOL.into(), input: json!({ "command": command }) });
+        test_runner::limit_processes(&mut variables, test_runner::cores());
         let superseded = std::sync::atomic::AtomicBool::new(false);
         let stop = async {
             // Dropped unsent only when Vixen goes away: that stops it too.
             superseded.store(stopped.await.unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
         };
-        let run = setup::run_script_until(command, None, &worktree, &variables, setup::SCRIPT_TIMEOUT, |pid| group.store(pid, Ordering::SeqCst), stop).await;
-        // Ended: its process group may belong to something else soon.
+        let mut stop = std::pin::pin!(stop);
+        // Held until the check ends, however it ends: dropped with it.
+        let slot = if let Ok(slot) = self.check_slots.clone().try_acquire_owned() {
+            slot
+        } else {
+            if let Ok(index) = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: WAITING.into(), is_error: false })) {
+                self.emit_entry(id, index);
+            }
+            tokio::select! {
+                slot = self.check_slots.clone().acquire_owned() => match slot {
+                    Ok(slot) => slot,
+                    // Only closed when Vixen goes away.
+                    Err(_) => return Outcome::Stopped { superseded: false },
+                },
+                () = stop.as_mut() => return Outcome::Stopped { superseded: superseded.load(std::sync::atomic::Ordering::Relaxed) },
+            }
+        };
+        let call = format!("check-{}", super::new_token());
+        self.log_event(id, &Event::ToolUse { id: call.clone(), name: TOOL.into(), input: json!({ "command": command }) });
+        let run = setup::run_script_until(command, None, &worktree, &variables, setup::SCRIPT_TIMEOUT, |pid| group.store(pid, Ordering::SeqCst), stop.as_mut()).await;
+        // Ended: its process group may belong to something else soon, and the next check may start.
         group.store(0, Ordering::SeqCst);
+        drop(slot);
         self.log_event(id, &Event::ToolResult { tool_use_id: call, output: run.output.clone(), is_error: !run.ok });
         if run.ok {
             let _ = self.change(id, true, |saved| saved.agent.check.passed = files.map(|(now, _)| now));

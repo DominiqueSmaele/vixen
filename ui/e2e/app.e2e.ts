@@ -1583,6 +1583,12 @@ test('a project’s check is set in its settings, says when it runs, and a failu
     await page.click('[data-action="project-settings"]');
     await page.waitFor(`!!document.querySelector('#ps-check')`, 'the project settings to open');
     expect(await page.eval<string>(`document.querySelector('#ps-check-tries').value`), 'three tries unless changed').toBe('3');
+    // The check guessed from the project's runner is offered, and taken with one click.
+    expect(await page.text('#ps-check-offer')).toContain('npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES');
+    await page.click('#ps-check-use');
+    expect(await page.eval<string>(`document.querySelector('#ps-check').value`)).toBe('npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES');
+    expect(await page.eval<boolean>(`!document.querySelector('#ps-check-offer')`), 'no longer offered once taken').toBe(true);
+    expect(await page.eval<boolean>(`document.getElementById('dialog').hidden`), 'the dialog stays open').toBe(false);
     await page.eval(`document.querySelector('#ps-check').value = 'npm run lint\\nnpm test'`);
     // Halfway down a form that scrolls, the menu still shows whole.
     await page.openMenu('ps-check-tries');

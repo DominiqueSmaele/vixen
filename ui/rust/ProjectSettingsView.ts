@@ -9,4 +9,8 @@ repo_script: boolean,
 /**
  * The project's folder has its own `.vixen/teardown.sh`, which runs after the project's teardown.
  */
-repo_teardown: boolean, };
+repo_teardown: boolean, 
+/**
+ * A check guessed from the project's test runner, run in parallel when it can be.
+ */
+suggested_check: string | null, };

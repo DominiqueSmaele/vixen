@@ -937,7 +937,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         }
         case 'project_settings': {
             const project = state.projects.find((candidate) => candidate.id === args.projectId);
-            return { settings: project?.settings, repo_script: false, repo_teardown: false };
+            return { settings: project?.settings, repo_script: false, repo_teardown: false, suggested_check: 'npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES' };
         }
         case 'rename_project': {
             const project = state.projects.find((candidate) => candidate.id === args.id);
