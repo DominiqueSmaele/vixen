@@ -84,8 +84,13 @@ test('sends the same request to the app, without the tunnel’s own headers, quo
         response_body: '',
     };
     expect(Logic.curlCommand(detail, 'http://127.0.0.1:8101/')).toBe(
-        "curl -X 'POST' 'http://127.0.0.1:8101/webhooks/mollie?shop=ann'\\''s' -H 'content-type: application/x-www-form-urlencoded' -H 'user-agent: Mollie HTTP client' --data-binary 'id=tr_1'",
+        "curl -X 'POST' 'http://127.0.0.1:8101/webhooks/mollie?shop=ann'\\''s' -H 'content-type: application/x-www-form-urlencoded' -H 'user-agent: Mollie HTTP client' --data-raw 'id=tr_1'",
     );
+});
+
+test('a body starting with @ is copied as text, never as a file for curl to read', () => {
+    const detail: WebhookDetail = { summary: summary(), headers: [], body: '@/Users/me/.ssh/id_ed25519', response_headers: [], response_body: '' };
+    expect(Logic.curlCommand(detail, 'http://127.0.0.1:8101')).toBe("curl -X 'POST' 'http://127.0.0.1:8101/webhooks/mollie' --data-raw '@/Users/me/.ssh/id_ed25519'");
 });
 
 test('gives Mollie’s webhook address on an app’s own address', () => {

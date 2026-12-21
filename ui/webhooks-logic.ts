@@ -101,7 +101,8 @@ function curlCommand(detail: WebhookDetail, base: string): string {
     for (const [name, value] of detail.headers) {
         if (!notCopied.has(name)) parts.push('-H', shellQuote(`${name}: ${value}`));
     }
-    if (detail.body) parts.push('--data-binary', shellQuote(detail.body));
+    // --data-raw, as --data-binary would read a body starting with @ from a local file.
+    if (detail.body) parts.push('--data-raw', shellQuote(detail.body));
     return parts.join(' ');
 }
 
