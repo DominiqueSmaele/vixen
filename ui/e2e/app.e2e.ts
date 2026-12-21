@@ -1384,6 +1384,21 @@ test('a task shows at once while its conversation loads, so what is typed goes t
     expect((await page.calls('send_to_agent'))[0]?.id).toBe('ready');
 });
 
+test('a permission question clicked twice, or Allow then Deny, is answered once', async () => {
+    const asking = agent({ id: 'asking', project_id: 'shop', title: 'Take card payments', base_commit: 'abc123', status: 'needs_you', pending_permissions: 1 });
+    const question: Entry = { kind: 'permission', request_id: 'r1', tool_name: 'Bash', summary: 'npm install stripe', input: { command: 'npm install stripe' }, decision: null };
+    const page = await open({ agents: [asking], transcripts: { asking: [{ kind: 'user', text: 'Take card payments.' }, question] } });
+    await openTask(page, 'asking');
+    await page.waitFor(`document.querySelector('[data-permission="r1"][data-allow="true"]')`, 'the question');
+    await page.eval(`window.vixenFake.hold('answer_permission')`);
+    await page.click('[data-permission="r1"][data-allow="true"]');
+    await page.click('[data-permission="r1"][data-allow="true"]');
+    await page.click('[data-permission="r1"][data-allow="false"]');
+    await page.eval(`window.vixenFake.release('answer_permission')`);
+    await page.waitFor(`window.vixenFake.callsOf('answer_permission').length === 1`, 'the answer to be sent');
+    expect(await page.calls('answer_permission')).toEqual([{ id: 'asking', requestId: 'r1', allow: true }]);
+});
+
 test('a task waiting on a permission question says so and takes the answer', async () => {
     const asking = agent({
         id: 'asking',

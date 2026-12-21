@@ -3116,16 +3116,22 @@ function bindAgentEvents(): void {
             editor?.focus();
             return;
         }
+        // A question is answered once: a double click, or Deny right after Allow, sends nothing more.
+        const answer = (requestId: string, send: () => Promise<void>) => once(`answer:${agent?.id}:${requestId}`, send).catch(() => {});
         if (target.dataset.planApprove && agent) {
-            approvePlan(agent, target.dataset.planApprove).catch(() => {});
+            const requestId = target.dataset.planApprove;
+            void answer(requestId, () => approvePlan(agent, requestId));
             return;
         }
         if (target.dataset.planRevise && agent) {
-            revisePlan(agent, target.dataset.planRevise).catch(() => {});
+            const requestId = target.dataset.planRevise;
+            void answer(requestId, () => revisePlan(agent, requestId));
             return;
         }
         if (target.dataset.permission && agent) {
-            void call('answer_permission', { id: agent.id, requestId: target.dataset.permission, allow: target.dataset.allow === 'true' });
+            const requestId = target.dataset.permission;
+            const allow = target.dataset.allow === 'true';
+            void answer(requestId, () => call('answer_permission', { id: agent.id, requestId, allow }));
         }
         if (target.dataset.agentView && target.dataset.agentView !== agentState.view) {
             agentState.view = target.dataset.agentView === 'changes' ? 'changes' : 'chat';
@@ -3197,7 +3203,8 @@ function bindAgentEvents(): void {
         if (target.dataset.planFeedback !== undefined && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
             event.preventDefault();
             const agent = selectedAgent();
-            if (agent) revisePlan(agent, target.dataset.planFeedback).catch(() => {});
+            const requestId = target.dataset.planFeedback;
+            if (agent) once(`answer:${agent.id}:${requestId}`, () => revisePlan(agent, requestId)).catch(() => {});
             return;
         }
         if (target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
