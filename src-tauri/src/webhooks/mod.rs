@@ -188,7 +188,8 @@ impl Webhooks {
     /// `new`, with how long a tunnel may take to give its address.
     fn open(dir: &std::path::Path, host: Arc<dyn Host>, preferred_port: u16, start_timeout: Duration) -> Arc<Self> {
         let routes_file = dir.join("routes.json");
-        let routes = std::fs::read_to_string(&routes_file).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        // Set aside when it doesn't read: saving over it would change every app's address for good.
+        let routes = crate::config::read_or_set_aside(&routes_file).unwrap_or_default();
         let (arrivals, _) = broadcast::channel(64);
         Arc::new_cyclic(|me| Self {
             store: Arc::new(WebhookStore::open(dir.join("caught"), MAX_KEPT, MAX_KEPT_BYTES)),
@@ -271,7 +272,7 @@ impl Webhooks {
         let token = crate::hub::random_token().chars().take(32).collect::<String>();
         routes.insert(target_id.to_string(), token.clone());
         if let Ok(json) = serde_json::to_string_pretty(&*routes) {
-            let _ = std::fs::write(&self.routes_file, json);
+            crate::agents::write_atomically_or_log(&self.routes_file, &json);
         }
         token
     }

@@ -739,12 +739,23 @@ impl AgentManager {
     /// processes a crashed Vixen left running are stopped.
     pub fn new(host: Arc<dyn Host>, data_dir: PathBuf, worktree_root: PathBuf, launch: impl FnOnce() -> Launch + Send + 'static) -> Arc<Self> {
         let _ = std::fs::create_dir_all(data_dir.join("agents"));
-        let projects = std::fs::read_to_string(data_dir.join("projects.json")).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        // Set aside when it doesn't read, so the next save can't overwrite every project.
+        let projects = crate::config::read_or_set_aside(&data_dir.join(PROJECTS_FILE)).unwrap_or_default();
 
         let mut agents = HashMap::new();
         for entry in std::fs::read_dir(data_dir.join("agents")).into_iter().flatten().flatten() {
-            let Some(mut saved) = std::fs::read_to_string(entry.path()).ok().and_then(|json| serde_json::from_str::<Saved>(&json).ok()) else {
+            if !is_task_file(&entry.path()) {
                 continue;
+            }
+            // One that doesn't read stays as it is, for a newer Vixen that wrote it or for
+            // recovering by hand: only tasks that loaded are ever saved, so nothing overwrites it.
+            let read = std::fs::read(entry.path()).map_err(|e| e.to_string()).and_then(|json| serde_json::from_slice::<Saved>(&json).map_err(|e| e.to_string()));
+            let mut saved = match read {
+                Ok(saved) => saved,
+                Err(error) => {
+                    eprintln!("Vixen couldn't read the task in {} ({error}), so it leaves it out.", entry.path().display());
+                    continue;
+                }
             };
             saved.transcript.expire_permissions();
             match saved.agent.status {
@@ -765,7 +776,7 @@ impl AgentManager {
         // Only once the agents are read, so they load as the Vixen that closed left them.
         stop_leftover_processes(&data_dir);
 
-        let usage = std::fs::read_to_string(data_dir_usage(&data_dir)).ok().and_then(|json| serde_json::from_str(&json).ok());
+        let usage = crate::config::read_or_set_aside(&data_dir_usage(&data_dir));
         let ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
         let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let launch_slot = Arc::new(OnceLock::new());
@@ -840,7 +851,7 @@ impl AgentManager {
             merged
         };
         if let Ok(json) = serde_json::to_string(&usage) {
-            let _ = std::fs::write(data_dir_usage(&self.data_dir), json);
+            write_atomically_or_log(&data_dir_usage(&self.data_dir), &json);
         }
         self.host.emit("usage-changed", json!(usage));
     }
@@ -933,7 +944,7 @@ impl AgentManager {
         let _writing = self.spending_file.lock().unwrap();
         let json = serde_json::to_string(&*self.spending.lock().unwrap());
         if let Ok(json) = json {
-            write_atomically(&self.data_dir.join(SPENDING_FILE), &json);
+            write_atomically_or_log(&self.data_dir.join(SPENDING_FILE), &json);
         }
     }
 
@@ -1069,7 +1080,7 @@ impl AgentManager {
 
     fn save_projects(&self, projects: &[Project]) {
         if let Ok(json) = serde_json::to_string_pretty(projects) {
-            let _ = std::fs::write(self.data_dir.join("projects.json"), json);
+            write_atomically_or_log(&self.data_dir.join(PROJECTS_FILE), &json);
         }
     }
 
@@ -3339,7 +3350,7 @@ impl AgentManager {
             return;
         }
         *last = pending.version;
-        write_atomically(&self.agent_file(&pending.id), &pending.json);
+        write_atomically_or_log(&self.agent_file(&pending.id), &pending.json);
     }
 
     /// Remove the agent's file for good: a save still on its way is dropped.
@@ -3400,6 +3411,15 @@ fn check_effort(effort: Option<&str>) -> Result<(), String> {
 
 /// Where the spending ledger is kept in the data folder.
 const SPENDING_FILE: &str = "spending.json";
+
+/// Whether a file in the data folder's `agents` is a task: `<id>.json`, not its engine's
+/// conversation `<id>.engine.json`, nor an unfinished save an older Vixen left as `<id>.tmpN`.
+pub(super) fn is_task_file(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "json") && path.file_stem().is_some_and(|stem| !stem.to_string_lossy().contains('.'))
+}
+
+/// Where the projects are kept in the data folder.
+const PROJECTS_FILE: &str = "projects.json";
 
 fn data_dir_usage(data_dir: &Path) -> PathBuf {
     data_dir.join("usage.json")
@@ -3675,7 +3695,6 @@ fn cleans_the_titles_models_write() {
     assert!(clean_title(&"word ".repeat(40)).unwrap().ends_with('…'));
 }
 
-/// Write through a temporary file, so a reader (or a crash) never sees half a file.
 /// Where Vixen notes the Claude Code process each agent runs in: its pid, and when it started.
 fn process_file(data_dir: &Path, id: &str) -> PathBuf {
     data_dir.join("processes").join(id)
@@ -3685,7 +3704,7 @@ fn process_file(data_dir: &Path, id: &str) -> PathBuf {
 fn remember_process(data_dir: &Path, id: &str, pid: u32) {
     let Some(started) = crate::process::started(pid) else { return };
     let _ = std::fs::create_dir_all(data_dir.join("processes"));
-    write_atomically(&process_file(data_dir, id), &format!("{pid} {started}"));
+    write_atomically_or_log(&process_file(data_dir, id), &format!("{pid} {started}"));
 }
 
 /// Forget the agent's process once it has ended, unless a newer one took its place.
@@ -3720,10 +3739,34 @@ fn stop_leftover_processes(data_dir: &Path) {
     }
 }
 
-pub(crate) fn write_atomically(path: &Path, contents: &str) {
-    let temporary = path.with_extension(format!("tmp{}", new_token()));
-    if std::fs::write(&temporary, contents).is_ok() && std::fs::rename(&temporary, path).is_err() {
+/// Save `contents` as `path` whole or not at all: a crash or a full disk halfway through leaves
+/// the old file as it was, never half of the new one. The new file is on disk, not only in the
+/// cache, before it takes the old one's place.
+pub(crate) fn write_atomically(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    // Hidden, and not ending in `.json`, so nothing that lists saved files mistakes it for one.
+    let temporary = path.with_file_name(format!(".{name}.{}-{}.tmp", std::process::id(), new_token()));
+    let written = std::fs::File::create(&temporary).and_then(|mut file| {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(error) = written.and_then(|()| std::fs::rename(&temporary, path)) {
         let _ = std::fs::remove_file(&temporary);
+        return Err(format!("Vixen couldn't save {}: {error}. Check that the disk has room.", path.display()));
+    }
+    // The rename itself is only kept once the folder is on disk too.
+    if let Some(folder) = path.parent().and_then(|folder| std::fs::File::open(folder).ok()) {
+        let _ = folder.sync_all();
+    }
+    Ok(())
+}
+
+/// `write_atomically` for saves in the background, which have nobody to tell: a failure is
+/// logged, and the old file stays as it was.
+pub(crate) fn write_atomically_or_log(path: &Path, contents: &str) {
+    if let Err(error) = write_atomically(path, contents) {
+        eprintln!("{error}");
     }
 }
 

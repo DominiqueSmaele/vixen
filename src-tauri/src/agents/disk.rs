@@ -5,7 +5,8 @@
 //!
 //! The installed Vixen and its debug build keep their worktrees under the same root, and
 //! neither knows the other's tasks: a folder counts as left over only when no task of either
-//! owns it.
+//! owns it. A Vixen started on another data folder has a worktree root of its own (see
+//! `config::worktree_root`), so it never mistakes their tasks for leftovers.
 
 use super::{AgentManager, Role, Stamp, git};
 use serde::{Deserialize, Serialize};
@@ -128,9 +129,7 @@ fn other_build_tasks(data_dir: &Path) -> Option<HashMap<PathBuf, String>> {
     let mut tasks = HashMap::new();
     for entry in entries {
         let path = entry.ok()?.path();
-        // `<id>.json` is a task; `<id>.engine.json` is its engine's conversation.
-        let is_task = path.extension().is_some_and(|extension| extension == "json") && path.file_stem().is_some_and(|stem| !stem.to_string_lossy().contains('.'));
-        if !is_task {
+        if !super::is_task_file(&path) {
             continue;
         }
         let saved: Saved = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
@@ -138,6 +137,18 @@ fn other_build_tasks(data_dir: &Path) -> Option<HashMap<PathBuf, String>> {
         tasks.insert(worktree, saved.agent.title);
     }
     Some(tasks)
+}
+
+/// Whether the data folder holds a task file that isn't one of the tasks `loaded`: one this
+/// Vixen couldn't read, such as one a newer Vixen wrote.
+fn has_unread_tasks(data_dir: &Path, loaded: &HashSet<String>) -> bool {
+    std::fs::read_dir(data_dir.join("agents"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| super::is_task_file(path))
+        .any(|path| path.file_stem().is_some_and(|id| !loaded.contains(id.to_string_lossy().as_ref())))
 }
 
 /// The repository a folder is a linked worktree of; None for anything else, a repository's own
@@ -189,7 +200,12 @@ impl AgentManager {
             return 0;
         }
         let (root, owned, data_dir) = (self.canonical_worktree_root(), self.task_worktrees(), self.data_dir.clone());
+        let ids: HashSet<String> = self.agents.lock().unwrap().keys().cloned().collect();
         tokio::task::spawn_blocking(move || {
+            // A task file this Vixen couldn't read may own any folder: then none is cleared by itself.
+            if has_unread_tasks(&data_dir, &ids) {
+                return 0;
+            }
             let Some(others) = other_build_tasks(&data_dir) else { return 0 };
             unowned_folders(&root, &owned)
                 .into_iter()

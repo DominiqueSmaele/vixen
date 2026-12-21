@@ -197,7 +197,7 @@ fn save_relay(state: State<AppState>, relay: mail_relay::Relay, password: Option
     }
     let mut config = state.config.lock().unwrap();
     config.relay = mail_relay::Relay { last_to: config.relay.last_to.clone(), ..relay };
-    config.save();
+    config.try_save()?;
     Ok(())
 }
 
@@ -272,7 +272,7 @@ async fn set_smtp_port(app: AppHandle, state: State<'_, AppState>, port: u16) ->
     {
         let mut config = state.config.lock().unwrap();
         config.smtp_port = port;
-        config.save();
+        config.try_save()?;
     }
     start_mail_server(&app, port).await;
     Ok(app.state::<MailServer>().status.lock().unwrap().clone())
@@ -364,7 +364,7 @@ fn save_webhook_settings(
     {
         let mut config = state.config.lock().unwrap();
         config.webhooks = settings;
-        config.save();
+        config.try_save()?;
     }
     Ok(webhooks.status())
 }
@@ -809,7 +809,7 @@ fn list_templates(state: State<AppState>) -> Vec<config::Template> {
 fn save_template(state: State<AppState>, name: String, text: String) -> Result<Vec<config::Template>, String> {
     let mut config = state.config.lock().unwrap();
     config.save_template(&name, &text)?;
-    config.save();
+    config.try_save()?;
     Ok(config.templates.clone())
 }
 
@@ -836,7 +836,7 @@ fn save_schedule(app: AppHandle, state: State<AppState>, manager: State<Arc<Agen
     schedule.check_project(manager.projects_with_scratch().iter().any(|project| project.id == schedule.project_id))?;
     let mut config = state.config.lock().unwrap();
     schedules::save(&mut config.schedules, schedule)?;
-    config.save();
+    config.try_save()?;
     // The composer makes schedules too: Settings shows them at once.
     let _ = app.emit("schedules-changed", ());
     Ok(schedule_views(&config))
@@ -1176,7 +1176,7 @@ fn save_preferences(app: AppHandle, state: State<AppState>, manager: State<Arc<A
         let mut config = state.config.lock().unwrap();
         preferences.validate(&config.providers)?;
         config.preferences = preferences.clone();
-        config.save();
+        config.try_save()?;
     }
     apply_preferences(&app, &manager, &preferences);
     Ok(())
@@ -1273,7 +1273,7 @@ fn change_providers<T>(app: &AppHandle, change: impl FnOnce(&mut Vec<Provider>) 
         change(&mut providers)?;
         config.preferences.repair(&providers);
         config.providers.clone_from(&providers);
-        config.save();
+        config.try_save()?;
         (providers, config.preferences.clone())
     };
     apply_preferences(app, &app.state::<Arc<AgentManager>>(), &preferences);
@@ -1369,8 +1369,13 @@ async fn refresh_provider_models(app: AppHandle, id: String) -> Result<Providers
 #[tauri::command]
 fn set_open_at_login(app: AppHandle, enabled: bool) -> Result<(), String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
-    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    settings::set_login_item(&home, &executable, enabled)
+    settings::set_login_item(&home, &login_item_program(&app)?, enabled)
+}
+
+/// What the login item runs for this build: see `settings::login_item_program`.
+fn login_item_program(app: &AppHandle) -> Result<Vec<String>, String> {
+    let executable = std::env::current_exe().map_err(|e| format!("Vixen couldn't find its own program: {e}"))?;
+    Ok(settings::login_item_program(&executable, (!cfg!(debug_assertions)).then_some(app.config().identifier.as_str())))
 }
 
 #[tauri::command]
@@ -1490,7 +1495,9 @@ fn open_url(url: String) -> Result<(), String> {
 }
 
 fn open_with_system(args: &[String]) -> Result<(), String> {
-    std::process::Command::new("open").args(args).spawn().map(|_| ()).map_err(|e| e.to_string())
+    let child = std::process::Command::new("open").args(args).spawn().map_err(|e| format!("Vixen couldn't run open: {e}"))?;
+    process::reap_when_done(child);
+    Ok(())
 }
 
 /// Dock badge: unread mail plus agents that need you. Menu bar: the agent count next to the icon.
@@ -1653,8 +1660,9 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let data_dir: PathBuf = match std::env::var_os("VIXEN_DATA_DIR") {
-                Some(dir) => PathBuf::from(dir),
+            let custom_data_dir = std::env::var_os("VIXEN_DATA_DIR").map(PathBuf::from);
+            let data_dir: PathBuf = match &custom_data_dir {
+                Some(dir) => dir.clone(),
                 None => config::data_folder(&app.path().app_data_dir()?),
             };
             std::fs::create_dir_all(&data_dir)?;
@@ -1680,7 +1688,16 @@ fn main() {
             app.manage(browser.clone());
 
             let home = app.path().home_dir()?;
-            let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), home.join(".vixen").join("worktrees"), move || {
+            // A login item an older Vixen wrote runs the program where the app was then; write it
+            // afresh. A debug build's runs its own program anyway.
+            if !cfg!(debug_assertions)
+                && settings::login_item_path(&home).exists()
+                && let Err(error) = login_item_program(app.handle()).and_then(|program| settings::set_login_item(&home, &program, true))
+            {
+                eprintln!("{error}");
+            }
+            let worktree_root = config::worktree_root(&home, custom_data_dir.as_deref());
+            let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), worktree_root, move || {
                 let env = agents::shell_env::login_environment();
                 let fallback = home.join(".local").join("bin").join("claude");
                 let claude = agents::shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback);

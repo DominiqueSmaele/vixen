@@ -10,8 +10,8 @@ People upgrade Vixen and keep their files. A file the new version can't read is 
 | File | Read by | When it doesn't parse |
 |---|---|---|
 | `config.json` (`Config`, `Preferences`) | `Config::load` via `config::read_or_set_aside` | Moved aside as `config.json.unreadable-<time>`; **every setting goes back to default** |
-| `agents/<id>.json` (`Saved` in `agents/mod.rs`) | `AgentManager::new` | **The task disappears** from the list (skipped with `continue`) |
-| `projects.json` | `AgentManager::new` | **Every project disappears**, and the next save overwrites the file |
+| `agents/<id>.json` (`Saved` in `agents/mod.rs`) | `AgentManager::new` | Logged and left as it is; **the task disappears** from the list, and leftover folders stop being cleared by themselves |
+| `projects.json` | `AgentManager::new` via `config::read_or_set_aside` | Set aside; **every project disappears** from the list |
 | Spending ledger | `config::read_or_set_aside` | Set aside; spending starts from zero |
 
 So the rule is: **every change to a saved type comes with a test that parses what the previous version wrote.**
@@ -63,7 +63,7 @@ What comes off disk is input like any other: never `unwrap()` or `panic!` on it,
 
 ## Writing
 
-Save with `crate::agents::write_atomically(path, &json)`, never `std::fs::write` directly on the real file. A crash halfway through a plain write leaves a file that doesn't parse, with the losses in the table above.
+Save with `crate::agents::write_atomically(path, &json)`, never `std::fs::write` directly on the real file. It returns why a save failed: pass that on to the user where a command saves (`Config::try_save`), or use `write_atomically_or_log` for saves in the background. A crash halfway through a plain write leaves a file that doesn't parse, with the losses in the table above.
 
 ## The UI side
 
