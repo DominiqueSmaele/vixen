@@ -66,6 +66,9 @@ pub struct Browser {
     running: tokio::sync::Mutex<Option<Running>>,
     /// Each agent's tab, by agent id.
     tabs: Mutex<HashMap<String, Arc<Page>>>,
+    /// The process group and profile folder of the browser launched last, which `stop_now`
+    /// reaches even while an opening tab holds `running`.
+    launched: Mutex<Option<(u32, PathBuf)>>,
 }
 
 /// A running browser.
@@ -115,6 +118,7 @@ impl Browser {
             installing: tokio::sync::Mutex::new(()),
             running: tokio::sync::Mutex::new(None),
             tabs: Mutex::new(HashMap::new()),
+            launched: Mutex::new(None),
         })
     }
 
@@ -215,7 +219,7 @@ impl Browser {
         }
         if running.as_ref().is_none_or(|browser| browser.connection.is_closed()) {
             if let Some(stopped) = running.take() {
-                stopped.stop();
+                self.end(&stopped);
             }
             let launched = self.launch(&program).await?;
             self.watch_idle(launched.generation);
@@ -270,6 +274,7 @@ impl Browser {
         // The child's ends close here, so Vixen sees the pipe end when the browser does.
         drop(command);
         let pid = child.id().unwrap_or(0);
+        *self.launched.lock().unwrap() = Some((pid, profile.clone()));
         let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(we_read.into()).map_err(pipe_error)?;
         let writer = tokio::net::unix::pipe::Sender::from_owned_fd(we_write.into()).map_err(pipe_error)?;
         let connection = cdp::Connection::start(reader, writer);
@@ -277,7 +282,7 @@ impl Browser {
         let version = match connection.call(None, "Browser.getVersion", serde_json::json!({})).await {
             Ok(version) => version,
             Err(error) => {
-                running.stop();
+                self.end(&running);
                 return Err(format!("The browser didn't start: {error} Remove it in Settings and download it again."));
             }
         };
@@ -324,7 +329,7 @@ impl Browser {
             return false;
         }
         if let Some(browser) = running.take() {
-            browser.stop();
+            self.end(&browser);
         }
         true
     }
@@ -334,16 +339,28 @@ impl Browser {
         let mut running = self.running.lock().await;
         self.tabs.lock().unwrap().clear();
         if let Some(browser) = running.take() {
-            browser.stop();
+            self.end(&browser);
         }
     }
 
     /// Stop the browser right away, for when Vixen quits.
     pub fn stop_now(&self) {
-        if let Ok(mut running) = self.running.try_lock()
-            && let Some(browser) = running.take()
-        {
-            browser.stop();
+        // Not through `running`, which a tab being opened may hold.
+        if let Some((pid, profile)) = self.launched.lock().unwrap().take() {
+            crate::process::signal_group(pid, libc::SIGKILL);
+            let _ = std::fs::remove_dir_all(profile);
+        }
+        if let Ok(mut running) = self.running.try_lock() {
+            running.take();
+        }
+    }
+
+    /// Stop `browser`, which no longer is the one running.
+    fn end(&self, browser: &Running) {
+        browser.stop();
+        let mut launched = self.launched.lock().unwrap();
+        if launched.as_ref().is_some_and(|(pid, _)| *pid == browser.pid) {
+            *launched = None;
         }
     }
 }
@@ -410,6 +427,25 @@ mod status_tests {
 
         assert!(browser.tidy(5).await);
         assert!(browser.running.lock().await.is_none(), "with no tab left, its own browser stops");
+    }
+
+    #[tokio::test]
+    async fn quitting_stops_the_browser_and_removes_its_profile_while_a_tab_is_being_opened() {
+        let (browser, _tab) = with_a_tab("quit", "agent-1").await;
+        let running = fake_running(9);
+        let (pid, profile) = (running.pid, running.profile.clone());
+        *browser.launched.lock().unwrap() = Some((pid, profile.clone()));
+        let _a_tab_being_opened = browser.running.lock().await;
+
+        browser.stop_now();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let Running { _child: mut child, .. } = running;
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the browser is still running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!profile.exists(), "its profile is gone");
     }
 
     #[tokio::test]
