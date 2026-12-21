@@ -355,11 +355,7 @@ function agentsSectionHtml(view: SettingsView): string {
                     toggleHtml('auto_start_dev_servers', preferences.auto_start_dev_servers ?? false),
                 ) +
                 rowHtml('Split big requests', 'Agents suggest one task per feature you ask for.', toggleHtml('split_requests', preferences.split_requests ?? true)) +
-                rowHtml(
-                    'Runtime context',
-                    'Agents see each request’s queries, logs, jobs and dumps. Laravel apps only.',
-                    toggleHtml('runtime_context', preferences.runtime_context ?? false),
-                ) +
+                rowHtml('Runtime context', 'Agents see each request’s queries, logs, jobs and HTTP calls.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
                 rowHtml(
                     'Pull before starting',
                     'When your base branch is behind, a new task pulls it first.',

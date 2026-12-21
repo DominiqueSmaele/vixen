@@ -151,7 +151,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn the_reporter_is_added_to_the_ini_folders_php_reads_herds_included() {
+fn each_runtime_loads_its_reporter_after_what_the_app_already_set_herds_php_included() {
     let dir = temp_dir("env");
     let env = vec![("PATH".to_string(), "/usr/bin".to_string()), ("HERD_PHP_84_INI_SCAN_DIR".into(), "/Herd/config/php/84/".into())];
     let out = reporter_env(&dir, "http://127.0.0.1:2580/runtime", "abc123", &env).unwrap();
@@ -164,14 +164,33 @@ fn the_reporter_is_added_to_the_ini_folders_php_reads_herds_included() {
     assert_eq!(get("HERD_PHP_84_INI_SCAN_DIR"), Some(format!("/Herd/config/php/84/:{folder}")));
     assert!(get("PATH").is_none(), "nothing else changes");
 
+    let node = format!("--require \"{}\"", dir.join("node/vixen-runtime.cjs").display());
+    assert_eq!(get("NODE_OPTIONS"), Some(node.clone()));
+    assert_eq!(get("PYTHONPATH"), Some(dir.join("python").display().to_string()));
+    assert_eq!(get("RUBYLIB"), Some(dir.join("ruby").display().to_string()));
+    assert_eq!(get("RUBYOPT").as_deref(), Some("-rvixen_runtime"));
+    for file in ["node/vixen-runtime.cjs", "python/sitecustomize.py", "ruby/vixen_runtime.rb"] {
+        assert!(dir.join(file).is_file(), "{file}");
+    }
+
     let ini = std::fs::read_to_string(dir.join("php/vixen-runtime.ini")).unwrap();
     assert!(ini.contains(&format!("auto_prepend_file=\"{folder}/start.php\"")), "{ini}");
     let start = std::fs::read_to_string(dir.join("php/start.php")).unwrap();
     assert!(start.contains("define('VIXEN_RUNTIME_TOKEN', 'abc123');"), "{start}");
     assert!(std::fs::read_to_string(dir.join("php/reporter.php")).unwrap().contains("final class Reporter"));
 
-    let existing = reporter_env(&dir, "http://127.0.0.1:2580/runtime", "abc123", &[("PHP_INI_SCAN_DIR".into(), "/etc/php.d".into())]).unwrap();
-    assert!(existing.contains(&("PHP_INI_SCAN_DIR".to_string(), format!("/etc/php.d:{folder}"))), "{existing:?}");
+    let own: Vec<(String, String)> =
+        [("PHP_INI_SCAN_DIR", "/etc/php.d"), ("NODE_OPTIONS", "--max-old-space-size=4096"), ("PYTHONPATH", "/app/lib"), ("RUBYLIB", "/app/rb"), ("RUBYOPT", "-W0")]
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+    let existing = reporter_env(&dir, "http://127.0.0.1:2580/runtime", "abc123", &own).unwrap();
+    let has = |key: &str, value: String| assert!(existing.contains(&(key.to_string(), value)), "{key} in {existing:?}");
+    has("PHP_INI_SCAN_DIR", format!("/etc/php.d:{folder}"));
+    has("NODE_OPTIONS", format!("--max-old-space-size=4096 {node}"));
+    has("PYTHONPATH", format!("{}:/app/lib", dir.join("python").display()));
+    has("RUBYLIB", format!("{}:/app/rb", dir.join("ruby").display()));
+    has("RUBYOPT", "-W0 -rvixen_runtime".into());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -181,65 +200,109 @@ fn a_folder_or_token_php_would_misread_is_refused() {
     assert!(reporter_env(&temp_dir("quote"), "http://127.0.0.1:1/runtime", "abc'); evil(); //", &[]).is_err());
 }
 
-/// `php -S` serving the pretend Laravel app on a free port, with the reporter loaded as a dev
-/// server would load it, sending to `url`.
-fn pretend_app(dir: &Path, url: &str) -> (std::process::Child, u16) {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runtime_context/fixtures/pretend-laravel.php");
-    let env: Vec<(String, String)> = std::env::vars().collect();
-    let added = reporter_env(dir, url, "test0token", &env).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let child = std::process::Command::new("php")
-        .args(["-S", &format!("127.0.0.1:{port}"), &fixture.display().to_string()])
-        .envs(added)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .spawn()
-        .expect("php runs");
-    (child, port)
-}
+// ---- The reporters in their real runtimes -------------------------------------------------
 
-/// The page, once the server answers.
-async fn page(port: u16) -> (u16, String) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        if let Ok(response) = reqwest::get(format!("http://127.0.0.1:{port}/checkout?step=pay")).await {
-            return (response.status().as_u16(), response.text().await.unwrap_or_default());
-        }
-        assert!(std::time::Instant::now() < deadline, "php -S never answered");
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-}
-
-/// The reporter in a real PHP: a pretend Laravel app makes its application and fires the
-/// events a request fires; the report arrives at a listener of ours while the page still
-/// answers as before. Then, with nothing listening, the page answers all the same.
-#[tokio::test]
-#[ignore = "needs php on the PATH; run with `cargo nextest run --run-ignored all real_php`"]
-async fn real_php_reports_a_requests_queries_logs_jobs_dumps_and_http_calls() {
+/// What stands in for Vixen in these tests: it takes reports at `/runtime` and passes them on,
+/// and answers anything else with 402, as the other server an app calls.
+async fn vixen() -> (String, tokio::sync::mpsc::UnboundedReceiver<(Option<String>, Report)>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let address = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (sent, received) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(crate::hub::http::serve(listener, move |request: crate::hub::http::Request| {
         let sent = sent.clone();
         async move {
-            let _ = sent.send((request.path.clone(), request.header("authorization").map(str::to_string), request.body.clone()));
+            if request.path != "/runtime" {
+                return crate::hub::http::Response::text(402, "payment required");
+            }
+            let context = RuntimeContext::default();
+            let token = context.token_for("app");
+            let report = context.take(&token, &request.body).map(|id| context.read("app", &id).unwrap());
+            let _ = sent.send((request.header("authorization").map(str::to_string), report.unwrap_or_default()));
             crate::hub::http::Response::empty(202)
         }
     }));
-    let dir = temp_dir("real-php");
-    let (mut app, app_port) = pretend_app(&dir, &format!("http://127.0.0.1:{port}/runtime"));
+    (address, received)
+}
 
-    let (status, text) = page(app_port).await;
-    let (path, authorization, report) = tokio::time::timeout(std::time::Duration::from_secs(10), received.recv()).await.expect("a report arrives").unwrap();
-    let _ = app.kill();
+/// A pretend app run as a task's dev server runs it: with the reporters loaded, sending to
+/// `vixen`, in the environment this test runs in. Its port is in `PORT`.
+struct App {
+    child: std::process::Child,
+    port: u16,
+    dir: std::path::PathBuf,
+}
+
+impl App {
+    /// `external` is the other server the app calls.
+    fn start(name: &str, vixen: &str, external: &str, program: &str, args: &[&str], folder: &str) -> Self {
+        let dir = temp_dir(&format!("real-{name}"));
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        let added = reporter_env(&dir, &format!("{vixen}/runtime"), "test0token", &env).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runtime_context/fixtures").join(folder);
+        let args: Vec<String> = args.iter().map(|arg| arg.replace("{port}", &port.to_string())).collect();
+        let child = std::process::Command::new(program)
+            .args(&args)
+            .current_dir(&fixtures)
+            .envs(added)
+            .env("PORT", port.to_string())
+            .env("EXTERNAL_URL", external)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap_or_else(|error| panic!("{program} runs: {error}"));
+        Self { child, port, dir }
+    }
+
+    /// The answer to `path`, once the app answers.
+    async fn get(&self, path: &str) -> (u16, String) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Ok(response) = reqwest::get(format!("http://127.0.0.1:{}{path}", self.port)).await {
+                return (response.status().as_u16(), response.text().await.unwrap_or_default());
+            }
+            assert!(std::time::Instant::now() < deadline, "the app never answered");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The next report, which must come.
+async fn next(received: &mut tokio::sync::mpsc::UnboundedReceiver<(Option<String>, Report)>) -> Report {
+    let (authorization, report) = tokio::time::timeout(std::time::Duration::from_secs(15), received.recv()).await.expect("a report arrives").unwrap();
+    assert_eq!(authorization.as_deref(), Some("Bearer test0token"));
+    report
+}
+
+/// Whether a report arrives within a moment.
+async fn nothing_more(received: &mut tokio::sync::mpsc::UnboundedReceiver<(Option<String>, Report)>) -> bool {
+    tokio::time::timeout(std::time::Duration::from_millis(700), received.recv()).await.is_err()
+}
+
+/// A pretend Laravel app makes its application and fires the events a request fires; the
+/// report has all of them while the page still answers as before. Then, with nothing
+/// listening, the page answers all the same.
+#[tokio::test]
+#[ignore = "needs php on the PATH; run with `npm run test:runtimes`"]
+async fn real_php_reports_a_laravel_requests_queries_logs_jobs_dumps_and_http_calls() {
+    let (address, mut received) = vixen().await;
+    let app = App::start("laravel", &address, &address, "php", &["-S", "127.0.0.1:{port}", "pretend-laravel.php"], "");
+
+    let (status, text) = app.get("/checkout?step=pay").await;
+    let report = next(&mut received).await;
 
     assert_eq!(status, 422, "{text}");
     assert!(text.contains("app dumped {\"total\":1999}") && text.contains("the page answered"), "the app's own dumper still shows: {text}");
-    assert_eq!((path.as_str(), authorization.as_deref()), ("/runtime", Some("Bearer test0token")));
-    let context = RuntimeContext::default();
-    let id = take(&context, "agent-1", &report).unwrap();
-    let report = context.read("agent-1", &id).unwrap();
     assert_eq!((report.kind.as_str(), report.method.as_str(), report.url.as_str(), report.status), ("request", "POST", "/checkout?step=pay", Some(422)));
     assert_eq!(report.route, "/checkout (checkout.pay)");
     assert_eq!(report.queries, vec![Query { sql: "select * from users where id = 7".into(), duration_ms: Some(1.25), connection: "mysql".into() }]);
@@ -254,12 +317,114 @@ async fn real_php_reports_a_requests_queries_logs_jobs_dumps_and_http_calls() {
 
     // Nothing listens on this port any more: the request still answers, and quickly.
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let (mut app, app_port) = pretend_app(&temp_dir("real-php-nobody"), &format!("http://127.0.0.1:{closed}/runtime"));
+    let app = App::start("laravel-nobody", &format!("http://127.0.0.1:{closed}"), &address, "php", &["-S", "127.0.0.1:{port}", "pretend-laravel.php"], "");
     let started = std::time::Instant::now();
-    let (status, text) = page(app_port).await;
-    let _ = app.kill();
+    let (status, text) = app.get("/checkout?step=pay").await;
     assert_eq!(status, 422);
     assert!(text.contains("the page answered"), "{text}");
     assert!(started.elapsed() < std::time::Duration::from_secs(15));
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Any PHP site, not only Laravel, reports its requests with PHP's warnings; files the
+/// server sends as they are aren't reported.
+#[tokio::test]
+#[ignore = "needs php on the PATH; run with `npm run test:runtimes`"]
+async fn real_php_reports_any_php_sites_requests_and_warnings_but_not_its_files() {
+    let (address, mut received) = vixen().await;
+    let app = App::start("plain-php", &address, &address, "php", &["-S", "127.0.0.1:{port}", "-t", ".", "router.php"], "plain-php");
+
+    assert_eq!(app.get("/style.css").await.0, 200);
+    let (status, text) = app.get("/orders/7").await;
+    let report = next(&mut received).await;
+
+    assert_eq!(status, 404, "{text}");
+    assert_eq!((report.method.as_str(), report.url.as_str(), report.status), ("GET", "/orders/7", Some(404)), "the stylesheet wasn't reported first");
+    assert_eq!(report.logs.len(), 1, "a warning silenced with @ isn't one: {:?}", report.logs);
+    assert_eq!(report.logs[0].level, "warning");
+    assert!(report.logs[0].message.contains("Undefined array key \"total\"") && report.logs[0].message.contains("router.php:12"), "{:?}", report.logs);
+    assert!(nothing_more(&mut received).await);
+}
+
+/// A Node server reports each request with its queries, console output and calls through
+/// fetch and http; a stylesheet it sends isn't reported.
+#[tokio::test]
+#[ignore = "needs node on the PATH; run with `npm run test:runtimes`"]
+async fn real_node_reports_a_requests_queries_console_output_and_http_calls() {
+    let (address, mut received) = vixen().await;
+    let app = App::start("node", &address, &address, "node", &["server.cjs"], "node");
+
+    assert_eq!(app.get("/app.css").await.0, 200);
+    let (status, text) = app.get("/orders/7?full=1").await;
+    let report = next(&mut received).await;
+
+    assert_eq!(status, 201, "{text}");
+    assert_eq!(text, "checked 402\n");
+    assert_eq!((report.method.as_str(), report.url.as_str(), report.status), ("GET", "/orders/7?full=1", Some(201)), "the stylesheet wasn't reported first");
+    assert_eq!(report.queries.len(), 1);
+    assert_eq!((report.queries[0].sql.as_str(), report.queries[0].connection.as_str()), ("select * from orders where id = 7", "pg"));
+    assert!(report.queries[0].duration_ms.is_some_and(|ms| ms > 0.0));
+    let logs: Vec<(&str, &str)> = report.logs.iter().map(|log| (log.level.as_str(), log.message.as_str())).collect();
+    assert_eq!(logs, [("info", "looking up order 7"), ("error", "payment failed")]);
+    assert_eq!(report.dumps[0].text, "{ total: 1999 }");
+    let calls: Vec<(&str, &str, Option<u16>)> = report.http.iter().map(|call| (call.method.as_str(), call.url.as_str(), call.status)).collect();
+    assert_eq!(calls, [("POST", format!("{address}/charges").as_str(), Some(402)), ("GET", format!("{address}/rates").as_str(), Some(402))]);
+    assert!(nothing_more(&mut received).await, "Vixen's own report isn't a call the app made");
+    still_answers_with_nobody_listening("node", &["server.cjs"], "node", 201).await;
+}
+
+/// With nothing listening where the reporter sends, the app answers all the same.
+async fn still_answers_with_nobody_listening(program: &str, args: &[&str], folder: &str, status: u16) {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (external, _reports) = vixen().await;
+    let app = App::start(&format!("{program}-nobody"), &format!("http://127.0.0.1:{closed}"), &external, program, args, folder);
+    let started = std::time::Instant::now();
+    assert_eq!(app.get("/orders/7").await.0, status);
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+}
+
+/// A Python web app reports each request with its queries, log records, `print()` output and
+/// http.client calls.
+#[tokio::test]
+#[ignore = "needs python3 on the PATH; run with `npm run test:runtimes`"]
+async fn real_python_reports_a_requests_queries_logs_prints_and_http_calls() {
+    let (address, mut received) = vixen().await;
+    let app = App::start("python", &address, &address, "python3", &["server.py"], "python");
+
+    let (status, text) = app.get("/orders/7?full=1").await;
+    let report = next(&mut received).await;
+
+    assert_eq!((status, text.as_str()), (422, "checked\n"));
+    assert_eq!((report.method.as_str(), report.url.as_str(), report.status), ("GET", "/orders/7?full=1", Some(422)));
+    assert_eq!(report.route, "/orders/<int:id> (orders.show)");
+    assert_eq!(report.queries.len(), 1);
+    assert_eq!((report.queries[0].sql.as_str(), report.queries[0].connection.as_str()), ("select * from orders where id = %(id)s  -- {'id': 7}", "postgresql"));
+    assert_eq!(report.logs.iter().map(|log| (log.level.as_str(), log.message.as_str(), log.context.as_str())).collect::<Vec<_>>(), [("error", "Payment failed", "shop")]);
+    assert_eq!(report.dumps[0].text, "total 1999");
+    assert!(report.dumps[0].source.ends_with("server.py:18"), "{:?}", report.dumps);
+    let calls: Vec<(&str, &str, Option<u16>)> = report.http.iter().map(|call| (call.method.as_str(), call.url.as_str(), call.status)).collect();
+    assert_eq!(calls, [("POST", format!("{address}/charges").as_str(), Some(402))]);
+    drop(app);
+    still_answers_with_nobody_listening("python3", &["server.py"], "python", 422).await;
+}
+
+/// A Rails app's notifications around one controller action make one report, with its
+/// queries, jobs, log lines, dumps and `Net::HTTP` calls.
+#[tokio::test]
+#[ignore = "needs ruby on the PATH; run with `npm run test:runtimes`"]
+async fn real_ruby_reports_a_rails_actions_queries_jobs_logs_dumps_and_http_calls() {
+    let (address, mut received) = vixen().await;
+    let _app = App::start("ruby", &address, &address, "ruby", &["-I", ".", "app.rb"], "ruby");
+
+    let report = next(&mut received).await;
+
+    assert_eq!((report.method.as_str(), report.url.as_str(), report.status), ("POST", "/checkout?step=pay", Some(422)));
+    assert_eq!(report.route, "CheckoutController#pay");
+    assert_eq!(report.queries.len(), 1);
+    assert_eq!(report.queries[0].sql, "SELECT * FROM orders WHERE id = ?  -- [7]");
+    assert_eq!((report.jobs[0].name.as_str(), report.jobs[0].queue.as_str(), report.jobs[0].status.as_str()), ("SendReceipt", "mailers", "queued"));
+    assert_eq!(report.logs.iter().map(|log| (log.level.as_str(), log.message.as_str())).collect::<Vec<_>>(), [("error", "Payment failed")]);
+    assert_eq!(report.dumps[0].text, "{:total=>1999}");
+    assert!(report.dumps[0].source.ends_with("app.rb:15"), "{:?}", report.dumps);
+    let calls: Vec<(&str, &str, Option<u16>)> = report.http.iter().map(|call| (call.method.as_str(), call.url.as_str(), call.status)).collect();
+    assert_eq!(calls, [("POST", format!("{address}/charges").as_str(), Some(402))]);
 }

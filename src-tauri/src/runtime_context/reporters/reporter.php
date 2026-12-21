@@ -1,10 +1,11 @@
 <?php
 
-// Vixen's runtime reporter for Laravel apps. Vixen's dev server loads it before every PHP
-// script of a task's app (through `auto_prepend_file`), while "Runtime context" is on in
-// Vixen's settings. It listens to the app's own events and, once a request ends, sends what
-// happened to Vixen: database queries, log lines, queued jobs, dump() output and outgoing
-// HTTP calls. A queue worker reports each job it runs the same way.
+// Vixen's runtime reporter for PHP apps. Vixen's dev server loads it before every PHP script
+// of a task's app (through `auto_prepend_file`), while "Runtime context" is on in Vixen's
+// settings. For every request it reports the method, path, status, time taken and PHP's
+// warnings and errors. In a Laravel app it also listens to the framework's own events: its
+// database queries, log lines, queued jobs, dump() output and outgoing HTTP calls. A Laravel
+// queue worker reports each job it runs the same way.
 //
 // It never changes what the app does: everything it does is wrapped so that a failure here,
 // or Vixen not answering, leaves the request as it was. It sends at most once per request,
@@ -49,6 +50,20 @@ final class Reporter
         // Laravel's application has been made, to hook into it once.
         \spl_autoload_register([self::class, 'watch'], true, true);
         \register_shutdown_function([self::class, 'finish']);
+        if (\PHP_SAPI !== 'cli') {
+            // Notes warnings and notices, then lets PHP handle them as it would have. An app
+            // that sets its own handler replaces this one.
+            \set_error_handler(static function (int $type, string $message, string $file = '', int $line = 0): bool {
+                try {
+                    if ((\error_reporting() & $type) !== 0) {
+                        $level = \in_array($type, [\E_WARNING, \E_USER_WARNING, \E_CORE_WARNING, \E_COMPILE_WARNING], true) ? 'warning' : (\in_array($type, [\E_USER_ERROR, \E_RECOVERABLE_ERROR], true) ? 'error' : 'notice');
+                        self::add('logs', ['level' => $level, 'message' => self::text(\sprintf('%s at %s:%d', $message, $file, $line)), 'context' => '']);
+                    }
+                } catch (\Throwable $ignored) {
+                }
+                return false;
+            });
+        }
     }
 
     private static function reset(): void
@@ -272,8 +287,7 @@ final class Reporter
     public static function finish(): void
     {
         try {
-            if (\PHP_SAPI === 'cli' || !self::$hooked) {
-                // Only a request that reached the app is reported, not a file the server sent.
+            if (\PHP_SAPI === 'cli' || self::isFile()) {
                 return;
             }
             $error = \error_get_last();
@@ -291,6 +305,18 @@ final class Reporter
             self::send(['kind' => 'request']);
         } catch (\Throwable $ignored) {
         }
+    }
+
+    /** Whether the request is for a file the server sends as it is, such as a stylesheet: that says nothing about the app. */
+    private static function isFile(): bool
+    {
+        $path = (string) \parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), \PHP_URL_PATH);
+        $root = (string) ($_SERVER['DOCUMENT_ROOT'] ?? '');
+        if ($root === '' || $path === '' || \substr($path, -1) === '/' || \strtolower((string) \pathinfo($path, \PATHINFO_EXTENSION)) === 'php') {
+            return false;
+        }
+        $file = \realpath($root . \rawurldecode($path));
+        return $file !== false && \is_file($file) && \strpos($file, (string) \realpath($root)) === 0;
     }
 
     /** @param array<string, mixed> $entry */
