@@ -4,14 +4,20 @@
 //! is a tree-sitter grammar and two queries on it, one for definitions and one for imports.
 
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
-use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
+use std::time::{Duration, Instant};
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, QueryCursorOptions, QueryCursorState, QueryMatch, StreamingIterator, Tree};
 
 /// The longest declaration kept for a definition; longer ones are cut with an ellipsis.
 const MAX_SIGNATURE: usize = 200;
 /// The longest doc line kept for a definition or a file.
 const MAX_DOC: usize = 160;
+/// The longest the map spends finding one file's definitions and imports. Real code takes
+/// well under a second; some broken files take hours, as 500 KB of `(` did.
+pub const MAX_QUERY_TIME: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -226,14 +232,45 @@ pub struct FileSymbols {
     pub imports: Vec<String>,
 }
 
-/// Read one file's definitions, imports and opening comment.
+/// Read one file's definitions, imports and opening comment, as the map does.
+#[cfg(test)]
 pub fn read(lang: Lang, source: &str) -> FileSymbols {
+    read_within(lang, source, MAX_QUERY_TIME).0
+}
+
+/// `read`, taking at most about `limit` to find definitions and imports: none, and they
+/// aren't looked for. False with it if that wasn't enough: then neither is known.
+pub fn read_within(lang: Lang, source: &str, limit: Duration) -> (FileSymbols, bool) {
     let lines = u32::try_from(source.lines().count()).unwrap_or(u32::MAX);
     let Some(tree) = lang.parse(source) else {
-        return FileSymbols { lang, lines, too_big: false, about: None, symbols: Vec::new(), imports: Vec::new() };
+        return (FileSymbols { lang, lines, too_big: false, about: None, symbols: Vec::new(), imports: Vec::new() }, true);
     };
     let root = tree.root_node();
-    FileSymbols { lang, lines, too_big: false, about: about(lang, root, source), symbols: definitions(lang, root, source), imports: imports(lang, root, source) }
+    let about = about(lang, root, source);
+    let deadline = Instant::now() + limit;
+    // Out of time: neither is known, rather than some. With no time at all, neither is looked for.
+    let found = (!limit.is_zero()).then(|| (definitions(lang, root, source, deadline), imports(lang, root, source, deadline)));
+    let Some((Some(symbols), Some(imports))) = found else {
+        return (FileSymbols { lang, lines, too_big: false, about, symbols: Vec::new(), imports: Vec::new() }, false);
+    };
+    (FileSymbols { lang, lines, too_big: false, about, symbols, imports }, true)
+}
+
+/// Call `each` with every match of `query` in `root`. False if `deadline` passed first: then
+/// it stopped, and `each` didn't see them all.
+fn each_match<'tree>(query: &Query, root: Node<'tree>, source: &str, deadline: Instant, mut each: impl FnMut(&QueryMatch<'_, 'tree>)) -> bool {
+    let late = Cell::new(false);
+    // Tree-sitter asks after each bit of work, about a thousand steps through the tree.
+    let mut progress = |_: &QueryCursorState| {
+        late.set(Instant::now() >= deadline);
+        if late.get() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    };
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches_with_options(query, root, source.as_bytes(), QueryCursorOptions::new().progress_callback(&mut progress));
+    while let Some(found) = matches.next() {
+        each(found);
+    }
+    !late.get()
 }
 
 /// Whether the text from `start` to `end` is a name in code: not inside a comment or a
@@ -258,13 +295,12 @@ struct Found<'tree> {
     pattern: usize,
 }
 
-fn definitions(lang: Lang, root: Node, source: &str) -> Vec<Symbol> {
+/// The file's definitions; None if `deadline` passed first.
+fn definitions(lang: Lang, root: Node, source: &str, deadline: Instant) -> Option<Vec<Symbol>> {
     let query = &lang.queries().definitions;
     let names = query.capture_names();
     let mut found: Vec<Found> = Vec::new();
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, root, source.as_bytes());
-    while let Some(found_match) = matches.next() {
+    let finished = each_match(query, root, source, deadline, |found_match| {
         let (mut node, mut name, mut kind, mut name_row) = (None, None, None, 0);
         for capture in found_match.captures() {
             let capture_name = names.get(usize::try_from(capture.index).unwrap_or(usize::MAX)).copied().unwrap_or_default();
@@ -279,6 +315,9 @@ fn definitions(lang: Lang, root: Node, source: &str) -> Vec<Symbol> {
             let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
             found.push(Found { node, name, name_row, kind, pattern: found_match.pattern_index });
         }
+    });
+    if !finished {
+        return None;
     }
     // Outer definitions first, so each one's container comes before it.
     found.sort_by_key(|item| (item.node.start_byte(), std::cmp::Reverse(item.node.end_byte()), item.pattern));
@@ -317,15 +356,14 @@ fn definitions(lang: Lang, root: Node, source: &str) -> Vec<Symbol> {
             parent: parent.and_then(|index| u32::try_from(index).ok()),
         });
     }
-    symbols
+    Some(symbols)
 }
 
-fn imports(lang: Lang, root: Node, source: &str) -> Vec<String> {
+/// What the file imports; None if `deadline` passed first.
+fn imports(lang: Lang, root: Node, source: &str, deadline: Instant) -> Option<Vec<String>> {
     let query = &lang.queries().imports;
     let mut imports: Vec<String> = Vec::new();
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, root, source.as_bytes());
-    while let Some(found_match) = matches.next() {
+    let finished = each_match(query, root, source, deadline, |found_match| {
         for capture in found_match.captures().iter().filter(|capture| query.capture_names().get(usize::try_from(capture.index).unwrap_or(usize::MAX)) == Some(&"import")) {
             let Ok(text) = capture.node.utf8_text(source.as_bytes()) else { continue };
             let text = text.trim().trim_matches(['"', '\'', '`']);
@@ -342,8 +380,8 @@ fn imports(lang: Lang, root: Node, source: &str) -> Vec<String> {
                 }
             }
         }
-    }
-    imports
+    });
+    finished.then_some(imports)
 }
 
 /// What Python's `from . import a, b as c` imports: `.a` and `.b`, each a module of the package

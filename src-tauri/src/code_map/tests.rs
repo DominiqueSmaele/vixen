@@ -200,6 +200,22 @@ fn a_python_import_from_its_own_package_names_the_modules_it_imports() {
 }
 
 #[test]
+fn finding_definitions_stops_at_its_time_limit_and_then_keeps_none_of_them() {
+    let source = format!("// Brackets.\nfunction a() {{}}\n{}", "(".repeat(8_000));
+    let (cut, finished) = languages::read_within(Lang::JavaScript, &source, Duration::ZERO);
+    assert!(!finished);
+    assert_eq!((cut.about.as_deref(), cut.symbols.len(), cut.imports.len(), cut.lines), (Some("Brackets."), 0, 0, 3), "what it's for, not some of what it defines");
+
+    // Hours without a limit.
+    let started = Instant::now();
+    let (_, finished) = languages::read_within(Lang::JavaScript, &"(".repeat(500_000), Duration::from_secs(1));
+    assert!(!finished && started.elapsed() < Duration::from_secs(60), "took {:?}", started.elapsed());
+
+    let (whole, finished) = languages::read_within(Lang::Rust, LIB, languages::MAX_QUERY_TIME);
+    assert!(finished && whole == languages::read(Lang::Rust, LIB));
+}
+
+#[test]
 fn a_python_docstring_after_a_licence_comment_is_what_the_file_is_for() {
     let python = languages::read(Lang::Python, "# Copyright 2026 Vulpo. Licensed under the MIT license.\n\n\"\"\"Import the shop's orders.\"\"\"\nimport os\n");
     assert_eq!(python.about.as_deref(), Some("Import the shop's orders."));
@@ -513,7 +529,7 @@ async fn an_empty_file_says_so_and_one_too_big_is_left_out_of_every_lookup() {
 #[tokio::test]
 async fn a_project_with_more_files_than_the_map_holds_says_how_many_are_left_out() {
     let test = project("limit");
-    let maps = CodeMaps { folder: test.root.join("maps"), projects: Mutex::default(), max_files: 1, unload_after: UNLOAD_AFTER, settled_after: SETTLED_AFTER };
+    let maps = CodeMaps { max_files: 1, ..CodeMaps::new(test.root.join("maps")) };
     let snapshot = maps.snapshot("shop", &test.repo).await.unwrap();
     assert_eq!((paths(&snapshot), snapshot.left_out), (vec!["src/cart.rs"], 1), "the first in path order");
     let map = lookup::map(&snapshot, "").unwrap();
@@ -548,18 +564,19 @@ fn what_was_read_is_kept_under_the_key_of_the_content_read_not_the_one_git_liste
     let hash = git::run(&test.repo, &["hash-object", "src/cart.rs"]).unwrap().trim().to_string();
     assert_eq!(blob_hash(CART.as_bytes()), hash, "git's own name for it");
     let listed = |path: &str, indexed: &str| Listed { path: path.into(), lang: Lang::Rust, indexed: Some(indexed.into()) };
-    let known = HashMap::new();
+    let (known, none) = (HashMap::new(), HashSet::new());
+    let reading = |known| Reading { known, too_slow: &none, query_time: languages::MAX_QUERY_TIME };
 
-    let read = read_file(&test.repo, &root, &listed("src/cart.rs", &format!("{hash} Rust")), &known);
+    let read = read_file(&test.repo, &root, &listed("src/cart.rs", &format!("{hash} Rust")), &reading(&known));
     assert!(matches!(&read.outcome, Outcome::Parsed(key, _) if *key == format!("{hash} Rust")));
     // The file changed after git listed it: what was read is kept as what it is.
-    let changed = read_file(&test.repo, &root, &listed("src/cart.rs", "0123456789012345678901234567890123456789 Rust"), &known);
+    let changed = read_file(&test.repo, &root, &listed("src/cart.rs", "0123456789012345678901234567890123456789 Rust"), &reading(&known));
     assert!(matches!(&changed.outcome, Outcome::Parsed(key, _) if *key == format!("{hash} Rust")));
     // Content the map knows already isn't parsed again.
     let known = HashMap::from([(format!("{hash} Rust"), Arc::new(languages::read(Lang::Rust, CART)))]);
-    assert!(matches!(read_file(&test.repo, &root, &listed("src/cart.rs", "0123456789012345678901234567890123456789 Rust"), &known).outcome, Outcome::Known(_)));
+    assert!(matches!(read_file(&test.repo, &root, &listed("src/cart.rs", "0123456789012345678901234567890123456789 Rust"), &reading(&known)).outcome, Outcome::Known(_)));
     // Gone since git listed it: left out, not kept as empty.
-    let gone = read_file(&test.repo, &root, &listed("src/gone.rs", &format!("{hash} Rust")), &known);
+    let gone = read_file(&test.repo, &root, &listed("src/gone.rs", &format!("{hash} Rust")), &reading(&known));
     assert!(matches!(gone.outcome, Outcome::Gone));
 }
 
@@ -571,7 +588,7 @@ fn a_file_deleted_after_git_listed_it_leaves_the_rest_of_the_lookup_whole() {
     let (listed, _) = list(&test.repo, MAX_FILES).unwrap();
     std::fs::remove_file(test.repo.join("src/draft.rs")).unwrap();
     let to_read: Vec<&Listed> = listed.iter().collect();
-    let read = parse_all(&test.repo, &to_read, &HashMap::new());
+    let read = parse_all(&test.repo, &to_read, &Reading { known: &HashMap::new(), too_slow: &HashSet::new(), query_time: languages::MAX_QUERY_TIME });
     let outcome = |path: &str| &read.iter().find(|file| file.path == path).unwrap().outcome;
     assert!(matches!(outcome("src/draft.rs"), Outcome::Gone));
     assert!(matches!(outcome("src/cart.rs"), Outcome::Parsed(_, symbols) if symbols.symbols.iter().any(|symbol| symbol.name == "empty")));
@@ -616,6 +633,27 @@ async fn a_file_written_just_now_is_read_again_however_its_times_look() {
     // On a disk that keeps times to the second, a second write within it would look unchanged.
     assert!(slot.store.lock().await.stamped[&test.repo].is_empty());
     assert!(Stamp::of(&std::fs::metadata(test.repo.join("src/payment.rs")).unwrap()).settled(SystemTime::now() + SETTLED_AFTER, SETTLED_AFTER));
+}
+
+#[tokio::test]
+async fn a_file_that_takes_too_long_isnt_kept_nor_tried_again_until_vixen_restarts() {
+    let test = project("too-slow");
+    std::fs::write(test.repo.join("src/deep.js"), format!("function a() {{}}\n{}", "(".repeat(8_000))).unwrap();
+    // So short that only a file with much to look through runs out of it.
+    let mut maps = CodeMaps { query_time: Duration::from_nanos(1), ..CodeMaps::new(test.root.join("maps")) };
+    let first = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(paths(&first), ["src/cart.rs", "src/deep.js", "src/lib.rs"]);
+    assert_eq!((first.fresh, first.files[1].symbols.lines, first.files[1].symbols.symbols.len()), (2, 2, 0), "listed, with nothing found in it");
+
+    // Time enough now, but the same content isn't parsed again: it would take as long.
+    maps.query_time = languages::MAX_QUERY_TIME;
+    let again = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!((again.fresh, again.files[1].symbols.symbols.len()), (0, 0));
+    let slot = maps.projects.lock().unwrap().get("shop").cloned().unwrap();
+    assert!(!slot.store.lock().await.files.values().any(|file| file.lang == Lang::JavaScript), "not kept, where a busy Mac would make it stick");
+
+    let restarted = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(restarted.files[1].symbols.symbols[0].name, "a", "tried again after a restart");
 }
 
 #[tokio::test]
@@ -709,7 +747,7 @@ async fn thousands_of_new_files_are_hashed_without_git_and_vixen_waiting_on_each
 #[tokio::test]
 async fn a_map_no_lookup_used_for_a_while_leaves_memory_and_comes_back_from_disk() {
     let test = project("unload");
-    let maps = CodeMaps { folder: test.root.join("maps"), projects: Mutex::default(), max_files: MAX_FILES, unload_after: Duration::ZERO, settled_after: SETTLED_AFTER };
+    let maps = CodeMaps { unload_after: Duration::ZERO, ..CodeMaps::new(test.root.join("maps")) };
     maps.snapshot("shop", &test.repo).await.unwrap();
     // Read just now and not saved yet: an edit right after the first save.
     std::fs::write(test.repo.join("src/cart.rs"), format!("{CART}\npub fn empty() {{}}\n")).unwrap();

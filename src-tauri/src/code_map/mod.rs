@@ -56,6 +56,8 @@ pub struct CodeMaps {
     unload_after: Duration,
     /// `SETTLED_AFTER`, less in tests.
     settled_after: Duration,
+    /// `languages::MAX_QUERY_TIME`, less in tests.
+    query_time: Duration,
 }
 
 /// One project's map, and whether the project is gone.
@@ -86,6 +88,8 @@ struct Store {
     /// Files read since the map was last saved.
     unsaved: usize,
     saved_at: Option<Instant>,
+    /// Content that took too long to find definitions in: not tried again until Vixen restarts.
+    too_slow: HashSet<String>,
     /// For each folder, the key of each changed or new file's content when it was last read,
     /// with the stamp it had: while the stamp is the same, the file isn't read again.
     stamped: HashMap<PathBuf, HashMap<String, (Stamp, String)>>,
@@ -172,11 +176,24 @@ enum Outcome {
     Parsed(String, FileSymbols),
     /// Too big to read: nothing in it is known, and nothing is kept.
     TooBig(FileSymbols),
+    /// Content under this key took too long to find its definitions and imports in: only
+    /// its lines and what it's for are known, and nothing is kept.
+    TooSlow(String, FileSymbols),
+}
+
+/// What reading files for the map goes by.
+struct Reading<'a> {
+    /// Content the map knows already, by key: not parsed again.
+    known: &'a HashMap<String, Arc<FileSymbols>>,
+    /// Content that took too long to parse before: not parsed again.
+    too_slow: &'a HashSet<String>,
+    /// The longest one file's definitions and imports may take to find.
+    query_time: Duration,
 }
 
 impl CodeMaps {
     pub fn new(folder: PathBuf) -> Self {
-        Self { folder, projects: Mutex::new(HashMap::new()), max_files: MAX_FILES, unload_after: UNLOAD_AFTER, settled_after: SETTLED_AFTER }
+        Self { folder, projects: Mutex::new(HashMap::new()), max_files: MAX_FILES, unload_after: UNLOAD_AFTER, settled_after: SETTLED_AFTER, query_time: languages::MAX_QUERY_TIME }
     }
 
     /// Project `project_id`'s code as it is now in `folder`, the project's own or one of its worktrees.
@@ -184,8 +201,8 @@ impl CodeMaps {
         let slot = self.projects.lock().unwrap().entry(project_id.to_string()).or_default().clone();
         *slot.used_at.lock().unwrap() = Instant::now();
         let mut store = slot.store.lock_owned().await;
-        let (saved, folder, max_files, settled_after) = (self.saved(project_id), folder.to_path_buf(), self.max_files, self.settled_after);
-        tokio::task::spawn_blocking(move || store.refresh(&saved, &slot.forgotten, &folder, max_files, settled_after))
+        let (saved, folder, max_files, settled_after, query_time) = (self.saved(project_id), folder.to_path_buf(), self.max_files, self.settled_after, self.query_time);
+        tokio::task::spawn_blocking(move || store.refresh(&saved, &slot.forgotten, &folder, max_files, (settled_after, query_time)))
             .await
             .map_err(|_| "Vixen's code map stopped while reading the project. Try again.".to_string())?
     }
@@ -231,7 +248,9 @@ impl CodeMaps {
 }
 
 impl Store {
-    fn refresh(&mut self, saved: &Path, forgotten: &AtomicBool, folder: &Path, max_files: usize, settled_after: Duration) -> Result<Snapshot, String> {
+    /// Bring the map up to date with `folder`. `waits` are `settled_after` and `query_time`.
+    fn refresh(&mut self, saved: &Path, forgotten: &AtomicBool, folder: &Path, max_files: usize, waits: (Duration, Duration)) -> Result<Snapshot, String> {
+        let (settled_after, query_time) = waits;
         if !self.loaded {
             self.files = load(saved);
             self.loaded = true;
@@ -258,7 +277,7 @@ impl Store {
                 to_read.push(file);
             }
         }
-        let read = parse_all(folder, &to_read, &self.files);
+        let read = parse_all(folder, &to_read, &Reading { known: &self.files, too_slow: &self.too_slow, query_time });
         let now = SystemTime::now();
         let mut fresh = 0;
         let mut too_big: HashMap<String, Arc<FileSymbols>> = HashMap::new();
@@ -284,6 +303,11 @@ impl Store {
                     read_keys.insert(file.path, key);
                 }
                 Outcome::TooBig(symbols) => {
+                    too_big.insert(file.path, Arc::new(symbols));
+                }
+                // Not kept: on a busy Mac a file may run out of time that usually doesn't.
+                Outcome::TooSlow(key, symbols) => {
+                    self.too_slow.insert(key);
                     too_big.insert(file.path, Arc::new(symbols));
                 }
             }
@@ -420,7 +444,7 @@ fn key(hash: &str, lang: Lang) -> String {
 }
 
 /// Read files the map may not know, on every core, parsing the content it doesn't (`known`).
-fn parse_all(folder: &Path, missing: &[&Listed], known: &HashMap<String, Arc<FileSymbols>>) -> Vec<ReadFile> {
+fn parse_all(folder: &Path, missing: &[&Listed], reading: &Reading) -> Vec<ReadFile> {
     if missing.is_empty() {
         return Vec::new();
     }
@@ -433,7 +457,7 @@ fn parse_all(folder: &Path, missing: &[&Listed], known: &HashMap<String, Arc<Fil
                 scope.spawn(|| {
                     let mut done = Vec::new();
                     while let Some(file) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        done.push(read_file(folder, &root, file, known));
+                        done.push(read_file(folder, &root, file, reading));
                     }
                     done
                 })
@@ -443,7 +467,7 @@ fn parse_all(folder: &Path, missing: &[&Listed], known: &HashMap<String, Arc<Fil
     })
 }
 
-fn read_file(folder: &Path, root: &Path, file: &Listed, known: &HashMap<String, Arc<FileSymbols>>) -> ReadFile {
+fn read_file(folder: &Path, root: &Path, file: &Listed, reading: &Reading) -> ReadFile {
     let lang = file.lang;
     let (content, stamp) = read_stamped(folder, root, &file.path);
     let outcome = match content {
@@ -452,7 +476,17 @@ fn read_file(folder: &Path, root: &Path, file: &Listed, known: &HashMap<String, 
             // the file changed since git listed it, or when git converts it on checkout (line
             // endings, LFS). Such a file is then parsed once, not at every lookup.
             let key = key(&blob_hash(&bytes), lang);
-            if known.contains_key(&key) { Outcome::Known(key) } else { Outcome::Parsed(key.clone(), languages::read(lang, &String::from_utf8_lossy(&bytes))) }
+            let source = String::from_utf8_lossy(&bytes);
+            if reading.known.contains_key(&key) {
+                Outcome::Known(key)
+            } else if reading.too_slow.contains(&key) {
+                Outcome::TooSlow(key, languages::read_within(lang, &source, Duration::ZERO).0)
+            } else {
+                match languages::read_within(lang, &source, reading.query_time) {
+                    (symbols, true) => Outcome::Parsed(key, symbols),
+                    (symbols, false) => Outcome::TooSlow(key, symbols),
+                }
+            }
         }
         Content::TooBig => Outcome::TooBig(FileSymbols { lang, lines: 0, too_big: true, about: None, symbols: Vec::new(), imports: Vec::new() }),
         Content::Unreadable => Outcome::Gone,
