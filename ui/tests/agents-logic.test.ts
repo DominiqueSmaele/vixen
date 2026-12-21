@@ -917,6 +917,15 @@ test('only a stacked task or a worker is offered a merge, which names where the 
     expect(logic.mergeWording(agent({ role: 'worker' }), [below])?.menu).toBe('Commit & Merge into Lead');
 });
 
+test('the guessed check is offered until the field holds it', () => {
+    const suggested = 'php artisan test --parallel --processes=$VIXEN_TEST_PROCESSES';
+    expect(logic.checkOffer('', suggested)).toBe(suggested);
+    expect(logic.checkOffer('php artisan test', suggested), 'a check of the user’s own can be swapped').toBe(suggested);
+    expect(logic.checkOffer(` ${suggested}\n`, suggested)).toBeNull();
+    expect(logic.checkOffer('', null), 'nothing guessed, nothing offered').toBeNull();
+    expect(logic.checkOffer('', '  ')).toBeNull();
+});
+
 test('entries reported while a conversation loads are put in their places once it has loaded', () => {
     const loaded: Entry[] = [{ kind: 'user', text: 'Fix the cart.' }];
     const tool: Entry = { kind: 'tool', id: 't1', name: 'Read', summary: 'cart.js', input: {}, output: null, is_error: false };

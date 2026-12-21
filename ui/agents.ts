@@ -923,9 +923,10 @@ async function openDevLogs(agent: AgentView): Promise<void> {
 async function editProjectSettings(projectId: string | undefined): Promise<void> {
     const project = agentState.projects.find((candidate) => candidate.id === projectId);
     if (!project) return;
-    const { settings, repo_script: repoScript, repo_teardown: repoTeardown } = await call<ProjectSettingsView>('project_settings', { projectId });
+    const { settings, repo_script: repoScript, repo_teardown: repoTeardown, suggested_check: suggestedCheck } = await call<ProjectSettingsView>('project_settings', { projectId });
+    const offer = Agents.checkOffer(settings.check_command ?? '', suggestedCheck);
     const lines = (list: string[]) => escapeHtml(list.join('\n'));
-    const result = await showDialog({
+    const dialog = showDialog({
         title: `${project.name} settings`,
         body: `
             <div class="form-stack">
@@ -949,11 +950,12 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                     <textarea class="input mono" id="ps-teardown" rows="2" spellcheck="false" placeholder="docker compose down">${escapeHtml(settings.teardown_script)}</textarea>
                     <span class="field-help">Runs before a worktree is removed. ${repoTeardown ? 'Then <code>.vixen/teardown.sh</code> runs.' : 'So does a <code>.vixen/teardown.sh</code>.'}</span>
                 </label>
-                <label class="field">
-                    <span class="field-label">Check</span>
-                    <textarea class="input mono" id="ps-check" rows="2" spellcheck="false" placeholder="npm test">${escapeHtml(settings.check_command ?? '')}</textarea>
-                    <span class="field-help">Runs after each turn that changed files; failures go back to the agent.</span>
-                </label>
+                <div class="field">
+                    <label class="field-label" for="ps-check">Check</label>
+                    <textarea class="input mono" id="ps-check" rows="2" spellcheck="false" placeholder="${escapeHtml(suggestedCheck ?? 'npm test')}">${escapeHtml(settings.check_command ?? '')}</textarea>
+                    <span class="field-help">Runs after each turn that changed files; failures go back to the agent. <code>$VIXEN_TEST_PROCESSES</code> is its share of the cores.</span>
+                    ${offer ? `<span class="field-help" id="ps-check-offer">Suggested: <code>${escapeHtml(offer)}</code> <button type="button" class="link-button" id="ps-check-use">Use Suggested</button></span>` : ''}
+                </div>
                 <div class="field">
                     <span class="field-label">Tries</span>
                     ${selectMenuHtml({
@@ -995,6 +997,16 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             { label: 'Save', value: 'save', className: 'button-primary' },
         ],
     });
+    // The dialog's body is in place as soon as it opens.
+    const use = $<HTMLButtonElement>('#ps-check-use');
+    if (use && offer)
+        use.onclick = () => {
+            const field = $<HTMLTextAreaElement>('#ps-check');
+            if (field) field.value = offer;
+            $('#ps-check-offer')?.remove();
+            field?.focus();
+        };
+    const result = await dialog;
     if (!result) return;
     const list = (id: string) =>
         ($<HTMLTextAreaElement>(id)?.value ?? '')

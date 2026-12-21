@@ -2427,6 +2427,108 @@ async fn a_message_that_comes_as_the_check_ends_keeps_its_turn() {
     assert!(!fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body.contains("check passes")), "nobody hears it's done");
 }
 
+/// Agents that finished a turn which changed files, working as when their check is about to run.
+async fn agents_with_changes(fixture: &Fixture, count: usize) -> Vec<String> {
+    let ids: Vec<String> = (0..count).map(|_| fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id).collect();
+    for id in &ids {
+        let worktree = fixture.wait_for(id, AgentStatus::Idle).await.agent.worktree;
+        std::fs::write(worktree.join("changed.txt"), "changed\n").unwrap();
+        fixture.manager.update(id, |saved| saved.agent.status = AgentStatus::Working).unwrap();
+    }
+    ids
+}
+
+/// A check that says it started, with its share of the cores, waits for `go` in `gate`, and
+/// fails when `gate` holds `fail`.
+fn gated_check(gate: &std::path::Path) -> String {
+    let gate = gate.display();
+    format!("echo $VIXEN_TEST_PROCESSES > check.started; while [ ! -f '{gate}/go' ]; do sleep 0.05; done; [ ! -f '{gate}/fail' ]")
+}
+
+fn check_started(fixture: &Fixture, id: &str) -> bool {
+    fixture.agent(id).agent.worktree.join("check.started").exists()
+}
+
+fn check_waits(fixture: &Fixture, id: &str) -> usize {
+    fixture.manager.transcript(id).unwrap().iter().filter(|entry| matches!(entry, Entry::Notice { text, .. } if text == check::WAITING)).count()
+}
+
+fn times_told(fixture: &Fixture, body: &str) -> usize {
+    fixture.host.notifications.lock().unwrap().iter().filter(|(_, said)| said == body).count()
+}
+
+#[tokio::test]
+async fn checks_take_turns_so_no_more_run_at_once_than_share_the_cores() {
+    let fixture = Fixture::new("check-turns");
+    let gate = fixture.test.root.join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let ids = agents_with_changes(&fixture, test_runner::CHECKS_AT_ONCE + 1).await;
+    for id in &ids {
+        fixture.manager.check_after_turn(id, gated_check(&gate));
+    }
+
+    fixture.wait_until(|| ids.iter().any(|id| check_waits(&fixture, id) == 1)).await;
+    fixture.wait_until(|| ids.iter().filter(|id| check_started(&fixture, id)).count() == test_runner::CHECKS_AT_ONCE).await;
+    let waiting: Vec<&String> = ids.iter().filter(|id| !check_started(&fixture, id)).collect();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(check_waits(&fixture, waiting[0]), 1, "the one that waits says so");
+    assert!(!fixture.manager.transcript(waiting[0]).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { name, .. } if name == check::TOOL)), "it hasn't started");
+    assert_eq!(fixture.agent(waiting[0]).agent.status, AgentStatus::Working, "its turn isn't over");
+    let share = test_runner::processes_per_check(test_runner::cores()).to_string();
+    for id in ids.iter().filter(|id| check_started(&fixture, id)) {
+        assert_eq!(std::fs::read_to_string(fixture.agent(id).agent.worktree.join("check.started")).unwrap().trim(), share, "each runs with its share of the cores");
+    }
+
+    std::fs::write(gate.join("go"), "").unwrap();
+    fixture.wait_until(|| times_told(&fixture, "Finished. The check passes.") == ids.len()).await;
+    assert!(check_started(&fixture, waiting[0]), "it ran once another ended");
+}
+
+#[tokio::test]
+async fn a_check_waiting_its_turn_can_be_stopped_and_one_that_stops_or_fails_makes_room() {
+    let fixture = Fixture::new("check-turn-stop");
+    let settings = setup::ProjectSettings { check_tries: 1, ..setup::ProjectSettings::default() };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    let gate = fixture.test.root.join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let ids = agents_with_changes(&fixture, test_runner::CHECKS_AT_ONCE + 1).await;
+    for id in &ids {
+        fixture.manager.check_after_turn(id, gated_check(&gate));
+    }
+    fixture.wait_until(|| ids.iter().filter(|id| check_started(&fixture, id)).count() == test_runner::CHECKS_AT_ONCE && ids.iter().any(|id| check_waits(&fixture, id) == 1)).await;
+    let waiting = ids.iter().find(|id| !check_started(&fixture, id)).unwrap().clone();
+    let running: Vec<String> = ids.iter().filter(|id| **id != waiting).cloned().collect();
+
+    // Stopped while it waits: the turn ends, and it never runs.
+    fixture.manager.stop(&waiting).unwrap();
+    fixture.wait_for(&waiting, AgentStatus::Idle).await;
+    assert!(entry_texts(&fixture.manager.transcript(&waiting).unwrap()).contains("The check was stopped."));
+    assert!(!check_started(&fixture, &waiting));
+
+    // Asked again, it waits again; a running check that's stopped makes room for it.
+    fixture.manager.update(&waiting, |saved| saved.agent.status = AgentStatus::Working).unwrap();
+    fixture.manager.check_after_turn(&waiting, gated_check(&gate));
+    fixture.wait_until(|| check_waits(&fixture, &waiting) == 2).await;
+    assert!(!check_started(&fixture, &waiting));
+    fixture.manager.stop(&running[0]).unwrap();
+    fixture.wait_until(|| check_started(&fixture, &waiting)).await;
+
+    // Checks that fail make room too: the next ones start straight away.
+    std::fs::write(gate.join("fail"), "").unwrap();
+    std::fs::write(gate.join("go"), "").unwrap();
+    fixture.wait_until(|| times_told(&fixture, "The check still fails.") == 2).await;
+    std::fs::remove_file(gate.join("fail")).unwrap();
+    let again = [running[1].clone(), waiting.clone()];
+    let waits_before: Vec<usize> = again.iter().map(|id| check_waits(&fixture, id)).collect();
+    for id in &again {
+        fixture.wait_for(id, AgentStatus::Idle).await;
+        fixture.manager.update(id, |saved| saved.agent.status = AgentStatus::Working).unwrap();
+        fixture.manager.check_after_turn(id, gated_check(&gate));
+    }
+    fixture.wait_until(|| times_told(&fixture, "Finished. The check passes.") == 2).await;
+    assert_eq!(again.iter().map(|id| check_waits(&fixture, id)).collect::<Vec<_>>(), waits_before, "neither had to wait");
+}
+
 #[tokio::test]
 async fn a_check_that_ends_leaves_the_stop_of_the_check_after_it_alone() {
     let fixture = Fixture::new("check-generation");

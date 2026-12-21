@@ -1133,6 +1133,12 @@ export const CHECK_PREFIX = '[Check] ';
 /** How often a project's check may fail in a row, as the project settings offer it. */
 export const CHECK_TRIES = [1, 2, 3, 5, 10];
 
+/** The check Vixen guessed from the project's test runner, offered while the field holds something else. */
+export function checkOffer(current: string, suggested: string | null | undefined): string | null {
+    if (!suggested?.trim() || current.trim() === suggested.trim()) return null;
+    return suggested.trim();
+}
+
 /** Whether an agent's reply is still being written: the last entry while it works. It gets its Copy button once it ends. */
 export function isLiveReply(entries: Entry[], index: number, status: AgentView['status']): boolean {
     return entries[index]?.kind === 'assistant' && index === entries.length - 1 && status === 'working';

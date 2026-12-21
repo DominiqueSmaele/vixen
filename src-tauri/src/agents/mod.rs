@@ -34,6 +34,7 @@ pub mod stream;
 mod sync;
 pub mod team;
 pub mod terminal;
+pub mod test_runner;
 pub mod tickets;
 
 use crate::clock::Stamp;
@@ -602,6 +603,9 @@ pub struct AgentManager {
     /// Checks running after agents' turns, each stopped by sending whether it was superseded,
     /// with its generation, so a finished check never takes a newer one's stop.
     checks: Mutex<HashMap<String, check::RunningCheck>>,
+    /// Room for `test_runner::CHECKS_AT_ONCE` checks at a time across every project, so checks
+    /// that end together share the cores instead of fighting over them.
+    check_slots: Arc<tokio::sync::Semaphore>,
     /// Tasks that merging when ready is moving on now: one step at a time each. True when it was
     /// asked again meanwhile, so the step is looked at once more after.
     advancing: Mutex<HashMap<String, bool>>,
@@ -853,6 +857,7 @@ impl AgentManager {
             setup_gates: Mutex::new(HashMap::new()),
             checkouts: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
+            check_slots: Arc::new(tokio::sync::Semaphore::new(test_runner::CHECKS_AT_ONCE)),
             advancing: Mutex::new(HashMap::new()),
             settling: Mutex::new(std::collections::HashSet::new()),
             finishing: Mutex::new(HashMap::new()),
