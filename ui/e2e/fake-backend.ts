@@ -905,7 +905,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'agent_dev_server':
             return { running: false, url: null, command: null, logs: [] };
         case 'project_branches':
-            return { default: 'main', current: 'main', branches: ['main', 'develop'], remote: ['origin/release-2', 'origin/main', 'upstream/main'] } satisfies Branches;
+            return { default: 'origin/main', current: 'main', branches: ['main', 'develop'], remote: ['origin/release-2', 'origin/main', 'upstream/main'] } satisfies Branches;
         case 'open_terminal':
             emit('terminal-output', { agent_id: id, data: '$ ' });
             return '';

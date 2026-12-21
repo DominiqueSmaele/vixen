@@ -89,7 +89,7 @@ const fiftyProjects = Array.from({ length: 49 }, (_, index) => {
 test('with fifty projects the composer shows one project menu that finds them as you type', async () => {
     const page = await open({ projects: fiftyProjects }, { width: 1000, height: 700 });
     expect(await page.eval<number>(`document.querySelectorAll('#agent-main [data-choose-project]').length`), 'no project pills').toBe(0);
-    expect(await page.text('#project-slot')).toContain('shop · main');
+    expect(await page.text('#project-slot')).toContain('shop · origin/main');
 
     await page.click('[data-agent-project-menu]');
     await page.waitFor(`document.activeElement?.id === 'project-search'`, 'the search to take the keyboard');
@@ -101,7 +101,7 @@ test('with fifty projects the composer shows one project menu that finds them as
     await page.type('ject-42');
     await page.waitFor(`document.querySelectorAll('#project-menu-list [data-choose-project]').length === 1`, 'one project to match');
     await page.press('Enter');
-    await page.waitFor(`document.querySelector('#project-slot')?.innerText.includes('project-42 · main')`, 'project-42 to be chosen');
+    await page.waitFor(`document.querySelector('#project-slot')?.innerText.includes('project-42 · origin/main')`, 'project-42 to be chosen');
     expect(await page.visible('.project-menu'), 'the menu closes').toBe(false);
     expect(await page.calls('create_agent'), 'Enter in the search starts nothing').toEqual([]);
     expect(await page.clipped('#agent-main')).toEqual([]);
@@ -129,6 +129,8 @@ test('the project menu offers local branches and each remote’s, under their ow
         `[...document.querySelectorAll('#project-menu-list :is(.dropdown-group, [data-agent-base])')].map((row) => row.dataset.agentBase ?? '# ' + row.textContent.trim())`,
     );
     expect(rows).toEqual(['# Projects', '# Local', 'main', 'develop', '# origin', 'origin/release-2', 'origin/main', '# upstream', 'upstream/main']);
+    const selected = await page.eval<string[]>(`[...document.querySelectorAll('#project-menu-list [data-agent-base][aria-selected="true"]')].map((row) => row.dataset.agentBase)`);
+    expect(selected, 'what is pushed is the default, not the local main').toEqual(['origin/main']);
     await page.click('[data-agent-base="origin/release-2"]');
     await page.waitFor(`document.querySelector('#project-slot')?.innerText.includes('shop · origin/release-2')`, 'origin/release-2 to be chosen');
     await page.click('#new-agent-input');
@@ -1442,7 +1444,9 @@ test('very long project and branch names are shortened without pushing anything 
     expect(await page.clipped('#agent-main'), 'new task').toEqual([]);
     const [branch, label] = await Promise.all([page.box('#project-slot .project-label-branch'), page.box('#project-slot .dropdown-button-label')]);
     expect(branch.x + branch.width, 'the branch it starts from stays in view, whole').toBeLessThanOrEqual(label.x + label.width + 1);
-    expect(await page.eval<string>(`document.querySelector('[data-agent-project-menu]').title`)).toContain('customer-loyalty-programme-and-gift-card-backend-service · main');
+    expect(await page.eval<string>(`document.querySelector('[data-agent-project-menu]').title`)).toContain(
+        'customer-loyalty-programme-and-gift-card-backend-service · origin/main',
+    );
     const [send, composer] = await Promise.all([page.box('#new-agent-composer .send-button'), page.box('#new-agent-composer')]);
     expect(send.x + send.width, 'send stays inside the composer').toBeLessThanOrEqual(composer.x + composer.width);
     expect(await page.overflowsSideways()).toBe(false);

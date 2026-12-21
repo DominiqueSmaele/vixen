@@ -698,8 +698,9 @@ async fn a_branch_moved_onto_what_was_merged_on_origin_counts_only_its_own_chang
 }
 
 #[tokio::test]
-async fn a_new_agent_keeps_local_commits_that_are_not_pushed_yet() {
+async fn a_new_agent_starts_from_what_is_pushed_and_leaves_local_commits_out_unless_main_is_picked() {
     let fixture = Fixture::new("fresh-base-local");
+    fixture.manager.set_options(AgentOptions { pull_base: true, ..AgentOptions::default() });
     let repo = fixture.project.path.clone();
     let remote = fixture.test.root.join("remote.git");
     git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
@@ -708,11 +709,29 @@ async fn a_new_agent_keeps_local_commits_that_are_not_pushed_yet() {
     std::fs::write(repo.join("local.txt"), "local\n").unwrap();
     git::run(&repo, &["add", "local.txt"]).unwrap();
     git::run(&repo, &["commit", "-q", "-m", "Not pushed yet"]).unwrap();
+    let main_before = git::run(&repo, &["rev-parse", "main"]).unwrap();
+    assert_eq!(fixture.manager.branches(&fixture.project.id).unwrap().default.as_deref(), Some("origin/main"));
 
-    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap();
+    assert_eq!(view.agent.base_branch, "main", "it merges into the local main");
+    let view = fixture.wait_for(&view.agent.id, AgentStatus::Idle).await;
+    assert!(!view.agent.worktree.join("local.txt").exists(), "it starts from origin's main, without what isn't pushed");
+    assert!(entry_texts(&fixture.manager.transcript(&view.agent.id).unwrap()).contains("Your local main has commits that aren't there"));
+    assert_eq!(git::run(&repo, &["rev-parse", "main"]).unwrap(), main_before, "and the local main keeps them");
+
+    let picks = Picks { base_branch: Some("main".into()), ..Picks::default() };
+    let id = fixture.manager.create_picked(&fixture.project.id, "please-write a file", picks).unwrap().agent.id;
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
-    assert!(view.agent.worktree.join("local.txt").is_file(), "it starts from the local main, which is ahead");
+    assert!(view.agent.worktree.join("local.txt").is_file(), "the local main picked by name starts from itself");
     assert!(!entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Started from origin"));
+}
+
+#[tokio::test]
+async fn without_a_remote_new_agents_start_from_the_local_main() {
+    let fixture = Fixture::new("no-remote-base");
+    assert_eq!(fixture.manager.branches(&fixture.project.id).unwrap().default.as_deref(), Some("main"));
+    let view = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap();
+    assert_eq!((view.agent.base_branch.as_str(), view.agent.start_from.as_deref()), ("main", None));
 }
 
 #[tokio::test]
@@ -739,6 +758,7 @@ async fn an_agent_can_start_from_a_branch_on_origin() {
     git::run(&repo, &["branch", "-q", "-D", "shared"]).unwrap();
 
     let branches = fixture.manager.branches(&fixture.project.id).unwrap();
+    assert_eq!(branches.default.as_deref(), Some("origin/main"), "what's pushed by default");
     let mut remote_branches = branches.remote.clone();
     remote_branches.sort();
     assert_eq!(remote_branches, ["origin/main", "origin/shared"], "every branch on origin, but not agents' branches or origin's HEAD");
