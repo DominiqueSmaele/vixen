@@ -632,6 +632,25 @@ test('the terminal opens with ⌘J, runs what is typed, and starts again after i
     expect((await page.calls('open_terminal')).length).toBe(2);
 });
 
+test('in the terminal ⌘K clears it rather than opening the palette, and ⌘. doesn’t stop the agent', async () => {
+    const working = agent({ id: 'busy', project_id: 'shop', title: 'Speed up the cart', status: 'working', running: true, base_commit: 'abc' });
+    const page = await open({ agents: [working] });
+    await openTask(page, 'busy');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.activeElement?.closest('.xterm')`, 'the keyboard in the terminal');
+    await page.type('ls');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#terminal-panel .xterm-rows')?.innerText.includes('ran: ls')`, 'the shell to answer');
+
+    await page.press('k', { meta: true });
+    await page.waitFor(`!document.querySelector('#terminal-panel .xterm-rows')?.innerText.includes('ran: ls')`, 'the screen to be cleared');
+    expect(await page.visible('#palette'), 'no palette').toBe(false);
+    await page.press('.', { meta: true });
+    await sleep(200);
+    expect(await page.calls('stop_agent')).toEqual([]);
+    expect(await page.eval(`!!document.activeElement?.closest('.xterm')`), 'the keyboard stays in the terminal').toBe(true);
+});
+
 test('the shell hears the terminal’s size when the window changes while it starts', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');

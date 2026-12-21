@@ -36,7 +36,7 @@ import type { Template } from './rust/Template.ts';
 import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
 import { providerIcon } from './provider-icons.ts';
-import { focusTerminal, mountTerminal } from './terminal.ts';
+import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
 
 /** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
@@ -3413,8 +3413,18 @@ function bindAgentEvents(): void {
     document.addEventListener('keydown', (event) => {
         // The sidebar is on every page, so these work from all of them.
         if (!need('#dialog').hidden || event.isComposing) return;
-        const action = Shortcuts.actionFor(event);
+        const pressed = Shortcuts.actionFor(event);
+        if (!pressed) return;
+        // In the terminal, some keys are the terminal's own.
+        const inTerminal = event.target instanceof Element && !!event.target.closest('.terminal-panel');
+        const action = inTerminal ? Shortcuts.inTerminal(pressed) : pressed;
         if (!action) return;
+        if (action === 'clear-terminal') {
+            const shown = selectedAgent();
+            if (shown) clearTerminal(shown.id);
+            event.preventDefault();
+            return;
+        }
         // The open model menu uses ⌘1–⌘9 for its models; the palette takes the keys while it's open.
         if (agentState.openMenu === 'model' && /^[1-9]$/.test(event.key)) return;
         if (!need('#palette').hidden && action !== 'palette') return;
