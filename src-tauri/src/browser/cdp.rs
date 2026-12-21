@@ -25,6 +25,39 @@ pub struct Event {
 
 type Answer = Result<Value, String>;
 
+/// Cuts what the browser sends into messages at each NUL byte. It remembers how far it looked,
+/// so a big message arriving in many reads is scanned once, not again from its start on each.
+#[derive(Default)]
+struct Splitter {
+    /// The start of a message that hasn't ended yet.
+    buffer: Vec<u8>,
+    /// How much of `buffer` is known to hold no NUL.
+    scanned: usize,
+}
+
+impl Splitter {
+    /// Add what was read; give back the messages it completed, without their NUL.
+    fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.buffer.extend_from_slice(bytes);
+        let mut messages = Vec::new();
+        let mut start = 0;
+        while let Some(offset) = self.buffer[self.scanned..].iter().position(|byte| *byte == 0) {
+            let end = self.scanned + offset;
+            messages.push(self.buffer[start..end].to_vec());
+            start = end + 1;
+            self.scanned = start;
+        }
+        self.buffer.drain(..start);
+        self.scanned = self.buffer.len();
+        messages
+    }
+
+    /// How many bytes of an unfinished message it holds.
+    fn waiting(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
 pub struct Connection {
     outgoing: mpsc::UnboundedSender<Vec<u8>>,
     next_id: AtomicU64,
@@ -51,22 +84,20 @@ impl Connection {
         let reading = Arc::downgrade(&connection);
         tokio::spawn(async move {
             let mut reader = reader;
-            let mut buffer = Vec::new();
+            let mut splitter = Splitter::default();
             let mut chunk = vec![0u8; 64 * 1024];
             loop {
                 let read = match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(read) => read,
                 };
-                buffer.extend_from_slice(&chunk[..read]);
-                while let Some(end) = buffer.iter().position(|byte| *byte == 0) {
-                    let message: Vec<u8> = buffer.drain(..=end).collect();
+                for message in splitter.push(&chunk[..read]) {
                     let Some(connection) = reading.upgrade() else { return };
-                    if let Ok(message) = serde_json::from_slice::<Value>(&message[..message.len() - 1]) {
+                    if let Ok(message) = serde_json::from_slice::<Value>(&message) {
                         connection.receive(message);
                     }
                 }
-                if buffer.len() > MAX_MESSAGE {
+                if splitter.waiting() > MAX_MESSAGE {
                     break;
                 }
             }
@@ -196,6 +227,17 @@ mod tests {
             }
         });
         (Connection::start(our_reader, our_writer), browser)
+    }
+
+    #[test]
+    fn messages_are_cut_at_each_nul_however_they_arrive_and_each_byte_is_looked_at_once() {
+        let mut splitter = Splitter::default();
+        assert!(splitter.push(b"{\"id\":1").is_empty());
+        assert_eq!(splitter.scanned, 7, "what was looked at isn't looked at again");
+        assert_eq!(splitter.push(b"}\0{\"id\":2}\0{\"id\""), [b"{\"id\":1}".to_vec(), b"{\"id\":2}".to_vec()]);
+        assert_eq!((splitter.waiting(), splitter.scanned), (5, 5));
+        assert_eq!(splitter.push(b":3}\0"), [b"{\"id\":3}".to_vec()]);
+        assert_eq!(splitter.waiting(), 0);
     }
 
     #[tokio::test]
