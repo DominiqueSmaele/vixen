@@ -253,11 +253,13 @@ impl AgentManager {
             agents.insert(id.clone(), saved);
         }
         self.host.emit("agent-changed", json!(created));
-        if let Err(error) = self.start(&id) {
+        let (reviewer, prompt) = (id.clone(), prompt.to_string());
+        let give = move |manager: &Arc<Self>| {
+            manager.emit_agent(&reviewer);
+            manager.write(&reviewer, Input::User(prompt.into()));
+        };
+        if let Err(error) = self.start_then(&id, Box::new(give)) {
             self.fail(&id, error);
-        } else {
-            self.emit_agent(&id);
-            self.write(&id, Input::User(prompt.to_string().into()));
         }
         self.agent(&id).map(|agent| AgentView { agent, ..created })
     }

@@ -19,6 +19,7 @@
 //! A reviewer's sandbox is `read-only`, and its file changes are refused.
 
 use super::cli::{self, CODEX, Launching, McpAccess, Protocol, Reply, Setup};
+use super::cli_updates::Lease;
 use super::stream::{Event, Tokens, truncate};
 use super::{AgentManager, Runtime};
 use crate::engine::{Input, Message};
@@ -37,10 +38,10 @@ const TOOL_TIMEOUT_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
 impl AgentManager {
     /// Run the agent in Codex's app server.
-    pub(super) fn start_codex(self: &Arc<Self>, id: &str, setup: Setup) -> Result<(), String> {
+    pub(super) fn start_codex(self: &Arc<Self>, id: &str, setup: Setup, lease: Lease) -> Result<(), String> {
         let path = self.cli_path(CODEX.program).ok_or_else(|| CODEX.missing())?;
         let env = setup.mcp.as_ref().map(|mcp| vec![(TOKEN_VARIABLE.to_string(), mcp.token.clone())]).unwrap_or_default();
-        let launching = Launching { cli: CODEX, path, args: vec!["app-server".into()], env, cwd: setup.cwd.clone(), permission_mode: setup.permission_mode.clone() };
+        let launching = Launching { cli: CODEX, path, args: vec!["app-server".into()], env, cwd: setup.cwd.clone(), permission_mode: setup.permission_mode.clone(), lease };
         self.update(id, |saved| saved.agent.session_runtime = Some(Runtime::Codex))?;
         self.start_cli(id, launching, Box::new(Codex::new(setup)))
     }

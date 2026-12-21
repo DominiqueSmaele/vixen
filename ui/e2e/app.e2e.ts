@@ -1044,6 +1044,30 @@ test('Settings checks for updates now and can stop checking automatically', asyn
     expect(saved.preferences.check_for_updates).toBe(false);
 });
 
+test('Settings shows each coding tool’s version, updates one now, and stops offering it once switched off', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    const content = await page.text('#settings-content');
+    expect(content).toContain('Claude Code 2.1.351');
+    expect(content).toContain('Installed in a way Vixen can’t update.');
+    expect(content, 'only installed tools are listed').not.toContain('Not installed.');
+    expect(await page.eval(`document.querySelectorAll('[data-update-tool]').length`), 'Codex can’t be updated by Vixen').toBe(1);
+
+    await page.click('[data-update-tool="claude"]');
+    await page.waitFor(`document.querySelector('#settings-content').textContent.includes('Updated to 2.1.400.')`, 'how the update went');
+    expect(await page.calls('update_coding_tool')).toEqual([{ program: 'claude' }]);
+    expect(await page.text('#settings-content')).toContain('Claude Code 2.1.400');
+
+    await page.emit('coding-tools-changed', [{ name: 'Claude Code', program: 'claude', standing: 'busy', version: '2.1.400', status: '', checked_at: null }]);
+    await page.waitFor(`document.querySelector('[data-update-tool="claude"]').disabled`, 'a check that runs in the background to show');
+
+    await page.click('[data-toggle-pref="update_coding_tools"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the setting to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { update_coding_tools: boolean } };
+    expect(saved.preferences.update_coding_tools).toBe(false);
+    await page.waitFor(`!document.querySelector('[data-update-tool]')`, 'Update Now to go');
+});
+
 test('the window still shows mail and services when the mail catcher’s status can’t be read at start', async () => {
     const page = await open({ refuses: { mail_server_status: 'Vixen couldn’t read the mail catcher’s port. Restart Vixen.' } });
     await page.waitFor(`[...document.querySelectorAll('.toast.error')].some((toast) => toast.innerText.includes('Restart Vixen.'))`, 'the problem to be told');

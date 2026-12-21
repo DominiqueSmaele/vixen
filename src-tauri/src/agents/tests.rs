@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 mod cli_agents;
+mod cli_updates;
 mod engine_replies;
 mod outside_agents;
 mod races;
@@ -282,6 +283,12 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("agent never became {status:?}; it is {:?}: {:?}", self.agent(id).agent.status, self.manager.transcript(id));
+    }
+
+    /// Wait until merging when ready pushed the agent's pull request and let go of the task: it
+    /// notes the push while it still holds the task, and a pull request checked meanwhile is skipped.
+    async fn wait_until_pushed(&self, id: &str) {
+        self.wait_until(|| self.manager.agent(id).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some()) && !self.manager.finishing.lock().unwrap().contains_key(id)).await;
     }
 
     async fn wait_until(&self, mut condition: impl FnMut() -> bool) {
@@ -2736,7 +2743,7 @@ async fn a_task_with_a_remote_gets_a_pull_request_that_is_merged_once_its_checks
     fixture.wait_for(&id, AgentStatus::Idle).await;
     fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
     fixture.manager.send(&id, "please-write").unwrap();
-    fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+    fixture.wait_until_pushed(&id).await;
     let agent = fixture.manager.agent(&id).unwrap();
     assert!(agent.pull_request.is_some(), "a pull request was opened");
     assert!(git::run(&remote, &["rev-parse", "--verify", &agent.branch]).is_ok(), "the branch was pushed");
@@ -2776,7 +2783,7 @@ async fn a_pull_request_with_commits_vixen_didnt_push_isnt_merged_on_its_own() {
     fixture.wait_for(&id, AgentStatus::Idle).await;
     fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
     fixture.manager.send(&id, "please-write").unwrap();
-    fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+    fixture.wait_until_pushed(&id).await;
 
     fixture.manager.check_pull_requests().await;
     assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"), "not merged");
@@ -2798,7 +2805,7 @@ async fn a_pull_request_that_needs_a_persons_approval_says_so_once_and_merges_on
     fixture.wait_for(&id, AgentStatus::Idle).await;
     fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
     fixture.manager.send(&id, "please-write").unwrap();
-    fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+    fixture.wait_until_pushed(&id).await;
     let head = git::run(&remote, &["rev-parse", &fixture.manager.agent(&id).unwrap().branch]).unwrap().trim().to_string();
     let pr = |decision: &str| json!({"state": "OPEN", "headRefOid": head, "reviews": [], "comments": [], "reviewDecision": decision, "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]});
 
@@ -2868,7 +2875,7 @@ async fn a_leads_green_pull_request_isnt_merged_on_its_own_while_a_worker_is_ope
     fixture.wait_for(&lead, AgentStatus::Idle).await;
     fixture.manager.set_merge_when_ready(&lead, true, false).unwrap();
     fixture.manager.send(&lead, "please-write").unwrap();
-    fixture.wait_until(|| fixture.manager.agent(&lead).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+    fixture.wait_until_pushed(&lead).await;
 
     // A worker started after the push, as for a review comment.
     let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
@@ -2907,7 +2914,7 @@ async fn a_stacked_pull_request_isnt_merged_while_the_discarded_task_below_is_st
     // Its own work changes the file the task below made: taking that task's commits off conflicts.
     std::fs::write(view.worktree.join("made.txt"), "changed\n").unwrap();
     fixture.manager.set_merge_when_ready(&above, true, false).unwrap();
-    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+    fixture.wait_until_pushed(&above).await;
 
     fixture.manager.discard(&below).await.unwrap();
     fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.told)).await;
@@ -3005,7 +3012,7 @@ async fn a_task_squashed_when_merged_on_its_own_has_its_commits_taken_off_the_ta
     fixture.wait_for(&below, AgentStatus::Idle).await;
     fixture.manager.set_merge_when_ready(&below, true, false).unwrap();
     fixture.manager.send(&below, "please-write").unwrap();
-    fixture.wait_until(|| fixture.manager.agent(&below).is_ok_and(|agent| agent.merge_when_ready.pushed.is_some())).await;
+    fixture.wait_until_pushed(&below).await;
     let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
     let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
     std::fs::write(worktree.join("more.txt"), "more\n").unwrap();

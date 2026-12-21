@@ -10,6 +10,7 @@ pub mod awake;
 pub mod check;
 mod checkpoint;
 pub mod cli;
+pub mod cli_updates;
 mod codex;
 mod commit;
 pub mod diff;
@@ -628,6 +629,8 @@ pub struct AgentManager {
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
+    /// The coding CLIs' updates, and the gates that keep them apart from agents using them.
+    coding_tools: cli_updates::CodingTools,
     /// Itself, for work it starts from places that only borrow it.
     this: Weak<AgentManager>,
 }
@@ -695,6 +698,8 @@ pub struct AgentOptions {
     pub linear: Option<tickets::Linear>,
     /// Agents' apps report what they did on each request, and agents read it.
     pub runtime_context: bool,
+    /// Look for newer coding CLIs in the background, and install them while nothing uses them.
+    pub update_coding_tools: bool,
 }
 
 impl Default for AgentOptions {
@@ -722,6 +727,7 @@ impl Default for AgentOptions {
             auto_start_dev_servers: false,
             linear: None,
             runtime_context: false,
+            update_coding_tools: false,
         }
     }
 }
@@ -880,6 +886,7 @@ impl AgentManager {
             finishing: Mutex::new(HashMap::new()),
             tools: OnceLock::new(),
             code_maps,
+            coding_tools: cli_updates::CodingTools::default(),
         })
     }
 
@@ -1435,10 +1442,14 @@ impl AgentManager {
 
     /// Start a prepared agent on its first message.
     fn start_launched(self: &Arc<Self>, id: &str, prompt: String) {
-        if let Err(error) = self.start(id) {
+        let agent = id.to_string();
+        if let Err(error) = self.start_then(id, Box::new(move |manager| manager.give_first_message(&agent, prompt))) {
             self.fail(id, error);
-            return;
         }
+    }
+
+    /// Give an agent that just started its first message.
+    fn give_first_message(&self, id: &str, prompt: String) {
         // The files as they were before the first turn, to go back to.
         let first = self.with_agent(id, |saved| saved.transcript.entries.iter().position(|entry| matches!(entry, Entry::User { .. }))).ok().flatten();
         if let Some(first) = first {
@@ -1537,13 +1548,13 @@ impl AgentManager {
             self.host.attention_changed();
         }
 
-        if !self.running.lock().unwrap().contains_key(id)
-            && let Err(error) = self.start(id)
-        {
+        let (agent, text) = (id.to_string(), text.to_string());
+        // Once started: starting may leave a note for the agent, such as a fork's summary.
+        let give = move |manager: &Arc<Self>| manager.write(&agent, Input::User(attachments::message(manager.with_note(&agent, text), &images)));
+        if let Err(error) = self.start_then(id, Box::new(give)) {
             self.fail(id, error.clone());
             return Err(error);
         }
-        self.write(id, Input::User(attachments::message(self.with_note(id, text.to_string()), &images)));
         Ok(())
     }
 
@@ -1734,6 +1745,17 @@ impl AgentManager {
     /// Interrupt the current turn; the agent stays available for follow-ups.
     pub fn stop(&self, id: &str) -> Result<(), String> {
         if self.stop_check(id, false) {
+            return Ok(());
+        }
+        // Waiting for its CLI's update: it doesn't start once that's done.
+        if self.coding_tools.stop_waiting(id) {
+            let index = self.update(id, |saved| {
+                saved.agent.status = AgentStatus::Idle;
+                saved.transcript.push(Entry::Notice { text: "Stopped before it started.".into(), is_error: false })
+            })?;
+            self.emit_entry(id, index);
+            self.emit_agent(id);
+            self.host.attention_changed();
             return Ok(());
         }
         if !self.running.lock().unwrap().contains_key(id) {
@@ -2323,6 +2345,8 @@ impl AgentManager {
         if let Some((endpoint, model)) = picked {
             engine::ask_once(endpoint, model, system, question, engine::SHORT_ANSWER).await.ok()
         } else {
+            // A quick question doesn't wait for Claude Code to finish updating.
+            let _lease = self.coding_tools.try_use(cli::CLAUDE.program)?;
             let launch = self.launch.clone();
             let launch = tokio::task::spawn_blocking(move || launch.wait().clone()).await.ok()?;
             ask_claude_once(&launch, &self.data_dir, Some(SMALL_CLAUDE_MODEL), system, question).await
@@ -2344,6 +2368,7 @@ impl AgentManager {
             (Runtime::Engine, Some(endpoint), Some(model)) => engine::ask_once(endpoint, model, system, question, room).await.ok(),
             // Without a model of its own, the agent runs on Claude Code's default, and so does the question.
             (Runtime::ClaudeCode, _, model) => {
+                let _lease = self.coding_tools.try_use(cli::CLAUDE.program)?;
                 let launch = self.launch.clone();
                 let launch = tokio::task::spawn_blocking(move || launch.wait().clone()).await.ok()?;
                 tokio::time::timeout(room.timeout, ask_claude_once(&launch, &self.data_dir, model.as_deref(), system, question)).await.ok().flatten()
@@ -2676,18 +2701,19 @@ impl AgentManager {
     }
 
     /// Start the agent's process, unless it runs already: two callers at once (the user's message
-    /// and a worker's report, say) start it once, and the second waits for the first.
-    fn start(self: &Arc<Self>, id: &str) -> Result<(), String> {
+    /// and a worker's report, say) start it once, and the second waits for the first. While
+    /// its CLI updates, it doesn't start: use `start_then`, which starts it after.
+    fn start(self: &Arc<Self>, id: &str) -> Result<cli_updates::Started, String> {
         let gate = self.start_gates.lock().unwrap().entry(id.to_string()).or_default().clone();
         let _starting = gate.lock().unwrap();
         if self.running.lock().unwrap().contains_key(id) {
-            return Ok(());
+            return Ok(cli_updates::Started::Now);
         }
         self.start_run(id)
     }
 
     /// Start the agent on its model: in Claude Code, or in the engine for any other provider.
-    fn start_run(self: &Arc<Self>, id: &str) -> Result<(), String> {
+    fn start_run(self: &Arc<Self>, id: &str) -> Result<cli_updates::Started, String> {
         // Tauri runs plain commands, such as a review or a follow-up, on its main thread,
         // outside the async runtime; the process and its readers need to be inside it.
         let runtime = tauri::async_runtime::handle();
@@ -2710,6 +2736,15 @@ impl AgentManager {
         })?;
 
         let options = self.options.lock().unwrap().clone();
+        // Before anything else, so an agent that waits for its CLI's update starts afresh after.
+        let cli = cli_updates::cli_of(options.runtime(choice.as_ref()));
+        let lease = match cli {
+            Some(cli) => match self.coding_tools.try_use(cli.program) {
+                Some(lease) => Some(lease),
+                None => return Ok(cli_updates::Started::AfterUpdate(cli)),
+            },
+            None => None,
+        };
         let (endpoint, model, fell_back) = options.resolve(choice.as_ref());
         if fell_back {
             let index = self.update(id, |saved| {
@@ -2759,7 +2794,9 @@ impl AgentManager {
             let mcp = tools.as_ref().and_then(|tools| tools.mcp(id, &permission_mode));
             let fork = agent_now.session_fork.clone().filter(|_| session_id.is_some());
             let setup = cli::Setup { session: session_id, cwd: worktree, model, effort, instructions, permission_mode, read_only, writable, mcp, fork };
-            return if runtime == Runtime::Codex { self.start_codex(id, setup) } else { self.start_gemini(id, setup) };
+            let lease = lease.expect("an agent in a CLI took a lease on it above");
+            if runtime == Runtime::Codex { self.start_codex(id, setup, lease) } else { self.start_gemini(id, setup, lease) }?;
+            return Ok(cli_updates::Started::Now);
         }
         if runtime == Runtime::ClaudeCode {
             self.update(id, |saved| saved.agent.session_runtime = Some(Runtime::ClaudeCode))?;
@@ -2807,7 +2844,7 @@ impl AgentManager {
                 set_up: looking.then(|| self.set_up_source(id)),
             };
             self.start_engine(id, setup);
-            return Ok(());
+            return Ok(cli_updates::Started::Now);
         }
 
         let mut command = Command::new(&launch.claude);
@@ -2940,6 +2977,8 @@ impl AgentManager {
                 }
             }
             let status = child.wait().await.ok();
+            // Claude Code may update again now its process has ended.
+            drop(lease);
             forget_process(&manager.data_dir, &id, pid);
             drop(mcp_file);
             // The stderr reader may still be draining.
@@ -2948,7 +2987,7 @@ impl AgentManager {
             manager.on_exit(&id, token, status.map(|status| status.success()).unwrap_or(false), tail);
         });
 
-        Ok(())
+        Ok(cli_updates::Started::Now)
     }
 
     /// Run the agent in Vixen's engine, on a provider's API.
@@ -3438,6 +3477,7 @@ impl AgentManager {
     pub async fn research(&self, id: &str, mcp_config: &str, allowed: &[String], model: Option<&str>, prompt: &str) -> Result<String, String> {
         let launch = self.launch.get().cloned().ok_or("Claude Code isn't ready yet. Try again in a moment.")?;
         let worktree = self.workplace(id)?;
+        let _lease = self.coding_tools.wait_to_use(cli::CLAUDE.program).await;
         let system = format!("{}\n\nThe project root is {}. Today is {}.", engine::TASK_SYSTEM, worktree.display(), crate::clock::today());
         // Kept until the session ends; see `mcp_file`.
         let mcp_file = mcp_file::McpConfigFile::write(&self.data_dir, id, mcp_config)?;
@@ -3495,6 +3535,7 @@ impl AgentManager {
     }
 
     fn kill(&self, id: &str) {
+        self.coding_tools.stop_waiting(id);
         self.forget_plans(id);
         self.stop_check(id, true);
         let process = self.running.lock().unwrap().remove(id);

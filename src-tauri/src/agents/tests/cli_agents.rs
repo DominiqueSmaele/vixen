@@ -400,6 +400,64 @@ async fn a_codex_task_starts_in_its_worktree_even_when_worktrees_wait_until_need
     assert!(!view.agent.base_commit.is_empty(), "its worktree is set up");
 }
 
+fn has_notice(fixture: &Fixture, id: &str, wanted: &str) -> bool {
+    fixture.manager.transcript(id).unwrap().iter().any(|entry| matches!(entry, Entry::Notice { text, .. } if text == wanted))
+}
+
+/// The text of each turn Codex was asked to start, in order.
+fn turns_sent_to_codex(fixture: &Fixture) -> Vec<String> {
+    sent_to_codex(fixture)
+        .iter()
+        .filter(|message| message["method"] == "turn/start")
+        .map(|message| message["params"]["input"][0]["text"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_follow_up_while_codex_updates_waits_for_the_update_then_starts_codex_with_it() {
+    let fixture = Fixture::new("codex-waits-update");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(fixture.manager.coding_tools.try_update(cli::CODEX.program).is_none(), "no update while the agent's Codex runs");
+    // Vixen restarted, say: Codex no longer runs, and starts again with the next message.
+    fixture.manager.stop_all();
+    // Free once its process has ended, not when Vixen let go of it.
+    fixture.wait_until(|| fixture.manager.coding_tools.try_update(cli::CODEX.program).is_some()).await;
+
+    let updating = fixture.manager.coding_tools.try_update(cli::CODEX.program).expect("nothing uses Codex now");
+    fixture.manager.send(&id, "And now the tests").unwrap();
+    fixture.wait_until(|| has_notice(&fixture, &id, "Codex is updating. The agent starts once it's done.")).await;
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::Working);
+    assert_eq!(turns_sent_to_codex(&fixture), ["Look around"], "Codex didn't start mid-update");
+
+    drop(updating);
+    fixture.wait_until(|| turns_sent_to_codex(&fixture).len() == 2).await;
+    assert_eq!(turns_sent_to_codex(&fixture), ["Look around", "And now the tests"]);
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
+async fn an_agent_stopped_while_its_cli_updates_doesnt_start_once_the_update_is_done() {
+    let fixture = Fixture::new("codex-stopped-waiting");
+    install_codex(&fixture);
+    fixture.manager.launch_ready().await.unwrap();
+    let updating = fixture.manager.coding_tools.try_update(cli::CODEX.program).unwrap();
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_until(|| has_notice(&fixture, &id, "Codex is updating. The agent starts once it's done.")).await;
+    fixture.manager.stop(&id).unwrap();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(!view.running);
+    assert!(has_notice(&fixture, &id, "Stopped before it started."));
+
+    drop(updating);
+    // Its next message starts it: only that one reaches Codex, not the one it waited with.
+    fixture.manager.send(&id, "Now go").unwrap();
+    fixture.wait_until(|| !turns_sent_to_codex(&fixture).is_empty()).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(turns_sent_to_codex(&fixture), ["Now go"]);
+}
+
 /// A real Codex agent edits in its worktree, keeps its thread for a follow-up, and a Never
 /// allow rule still refuses a command in Allow all. Codex must be installed and signed in.
 #[tokio::test]

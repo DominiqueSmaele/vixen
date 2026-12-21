@@ -79,6 +79,8 @@ Close the window and Vixen keeps running in the menu bar, with your services and
 
 Vixen updates itself: it looks for a new version every few hours, downloads it in the background and offers to restart into it. Turn that off, or check at once, in **Settings → General**.
 
+It keeps Claude Code, Codex and Gemini up to date too, once a day, each the way you installed it (Claude Code's own updater, npm or Homebrew), and only while no agent, terminal or other app is using it. A copy installed some other way is left to you. Turn that off in the same place.
+
 **You need** a Mac with Apple Silicon and `git`. For agents, use [Claude Code](https://claude.com/claude-code) signed in, or an API key for one of the providers above. For services, you need [Homebrew](https://brew.sh). Pull requests use the [GitHub CLI](https://cli.github.com).
 
 ## Privacy
