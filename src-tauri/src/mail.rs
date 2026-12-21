@@ -329,10 +329,30 @@ fn inline_cid_images(message: &Message, html: &str) -> String {
         let content_type = part.content_type().map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream"))).unwrap_or_else(|| "application/octet-stream".into());
         let data = base64::engine::general_purpose::STANDARD.encode(part.decoded());
 
-        html = html.replace(&format!("cid:{content_id}"), &format!("data:{content_type};base64,{data}"));
+        html = replace_cid(&html, content_id, &format!("data:{content_type};base64,{data}"));
     }
 
     html
+}
+
+/// `html` with each whole `cid:{content_id}` reference swapped for `with`: the id must end where
+/// the value does, so `cid:logo` leaves `cid:logo2` alone, and an empty id matches nothing.
+fn replace_cid(html: &str, content_id: &str, with: &str) -> String {
+    if content_id.is_empty() {
+        return html.to_string();
+    }
+    let reference = format!("cid:{content_id}");
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find(&reference) {
+        let after = &rest[at + reference.len()..];
+        let whole = after.chars().next().is_none_or(|next| matches!(next, '"' | '\'' | '>' | ')') || next.is_whitespace());
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { with } else { &reference });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn collapse_whitespace(value: &str) -> String {
@@ -432,6 +452,22 @@ mod tests {
 
         assert_eq!(mails.len(), 1);
         assert_eq!(mails[0].inbox.as_deref(), Some("agent-fix-login"));
+    }
+
+    #[test]
+    fn an_inline_image_replaces_only_its_own_cid_reference() {
+        let html = r#"<img src="cid:logo"><img src='cid:logo2'><td style="background:url(cid:logo)"><img src="cid:other">"#;
+        assert_eq!(replace_cid(html, "logo", "data:x"), r#"<img src="data:x"><img src='cid:logo2'><td style="background:url(data:x)"><img src="cid:other">"#);
+        assert_eq!(replace_cid(html, "", "data:x"), html, "an empty id matches nothing");
+    }
+
+    #[test]
+    fn an_inline_image_is_shown_where_the_html_refers_to_it() {
+        let store = MailStore::open(folder("cid"));
+        let raw = b"Subject: Logo\r\nContent-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo\"><img src=\"cid:logo2\">\r\n--x\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--x--\r\n";
+        let summary = store.add(raw.to_vec(), vec![], None).unwrap();
+        let html = store.peek(&summary.id).unwrap().html.unwrap();
+        assert!(html.contains("src=\"data:image/png;base64,aGk=\"") && html.contains("src=\"cid:logo2\""), "{html}");
     }
 
     #[test]
