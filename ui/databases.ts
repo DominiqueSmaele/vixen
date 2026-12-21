@@ -10,7 +10,13 @@ const icons = {
     trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
 };
 
-const drawer: { serviceId: string | null; databases: DatabaseView[]; busy: string | null } = { serviceId: null, databases: [], busy: null };
+/** The server whose databases are shown, and the slow tasks running on each database, by `serverId:name`. */
+const drawer: { serviceId: string | null; databases: DatabaseView[]; busy: Map<string, 'snapshot' | 'restore' | 'drop'> } = { serviceId: null, databases: [], busy: new Map() };
+
+/** What a database is busy with, on the server shown. */
+function busyWith(name: string): 'snapshot' | 'restore' | 'drop' | undefined {
+    return drawer.busy.get(`${drawer.serviceId}:${name}`);
+}
 
 function serviceName(): string {
     return state.services.find((service) => service.id === drawer.serviceId)?.name ?? 'Database';
@@ -39,13 +45,17 @@ function closeDatabases(): void {
 async function refresh(): Promise<void> {
     const id = drawer.serviceId;
     if (!id) return;
+    let databases: DatabaseView[];
     try {
-        drawer.databases = await call<DatabaseView[]>('list_databases', { id });
+        databases = await call<DatabaseView[]>('list_databases', { id });
     } catch {
-        need('#db-subtitle').textContent = `Start ${serviceName()} to see its databases.`;
+        if (drawer.serviceId === id) need('#db-subtitle').textContent = `Start ${serviceName()} to see its databases.`;
         return;
     }
-    if (drawer.serviceId === id) render();
+    // Another server's drawer may have opened meanwhile.
+    if (drawer.serviceId !== id) return;
+    drawer.databases = databases;
+    render();
 }
 
 function render(): void {
@@ -54,7 +64,7 @@ function render(): void {
         .map((database) => {
             const name = escapeHtml(database.name);
             const live = database.size !== null;
-            const busy = drawer.busy?.endsWith(`:${database.name}`);
+            const busy = busyWith(database.name);
             const snapshots = database.snapshots
                 .map(
                     (snapshot) => `
@@ -70,7 +80,7 @@ function render(): void {
                     <div class="db-head">
                         <div class="db-text">
                             <div class="db-name">${name}</div>
-                            <div class="db-detail">${escapeHtml(busy ? (drawer.busy?.startsWith('snapshot') ? 'Taking a snapshot…' : 'Restoring…') : Logic.databaseDetail(database))}</div>
+                            <div class="db-detail">${escapeHtml(busy ? (busy === 'snapshot' ? 'Taking a snapshot…' : busy === 'drop' ? 'Deleting…' : 'Restoring…') : Logic.databaseDetail(database))}</div>
                         </div>
                         ${
                             live
@@ -87,16 +97,19 @@ function render(): void {
 }
 
 /** Run a slow database task with its row showing what's happening. */
-async function busyWith(task: string, name: string, work: () => Promise<unknown>): Promise<boolean> {
-    drawer.busy = `${task}:${name}`;
-    render();
+async function runBusy(task: 'snapshot' | 'restore' | 'drop', id: string, name: string, work: () => Promise<unknown>): Promise<boolean> {
+    const key = `${id}:${name}`;
+    // Its buttons are disabled meanwhile; a click that lands before they're drawn so does nothing.
+    if (drawer.busy.has(key)) return false;
+    drawer.busy.set(key, task);
+    if (drawer.serviceId === id) render();
     try {
         await work();
         return true;
     } catch {
         return false;
     } finally {
-        drawer.busy = null;
+        drawer.busy.delete(key);
         await refresh();
     }
 }
@@ -130,7 +143,7 @@ async function restore(name: string, snapshot: string): Promise<void> {
     });
     if (!confirmed || !drawer.serviceId) return;
     const id = drawer.serviceId;
-    if (await busyWith('restore', name, () => call('restore_snapshot', { id, name, snapshot }))) toast(`Restored ${name}.`);
+    if (await runBusy('restore', id, name, () => call('restore_snapshot', { id, name, snapshot }))) toast(`Restored ${name}.`);
 }
 
 async function drop(name: string): Promise<void> {
@@ -144,7 +157,7 @@ async function drop(name: string): Promise<void> {
     });
     if (!confirmed || !drawer.serviceId) return;
     const id = drawer.serviceId;
-    await busyWith('drop', name, () => call('drop_database', { id, name }));
+    await runBusy('drop', id, name, () => call('drop_database', { id, name }));
 }
 
 function initDatabases(): void {
@@ -159,7 +172,7 @@ function initDatabases(): void {
         if (data.open) void call('open_database', { id, name: data.open }).catch(() => {});
         if (data.snapshot) {
             const name = data.snapshot;
-            void busyWith('snapshot', name, () => call('take_snapshot', { id, name }));
+            void runBusy('snapshot', id, name, () => call('take_snapshot', { id, name }));
         }
         if (data.restore && data.name) void restore(data.name, data.restore);
         if (data.deleteSnapshot && data.name) {

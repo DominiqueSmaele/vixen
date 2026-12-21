@@ -37,6 +37,11 @@ async function open(scenario: Scenario | null = {}, viewport?: Viewport): Promis
     return page;
 }
 
+/** Wait until the Databases drawer has finished sliding in or out. */
+async function drawerStill(page: Page): Promise<void> {
+    await page.waitFor(`document.querySelector('#db-drawer').getAnimations().length === 0`, 'the drawer to finish sliding');
+}
+
 /** Open the task `id`, opening the sidebar's Settled group first if it's there. */
 async function openTask(page: Page, id: string): Promise<void> {
     if (!(await page.visible(`.task-card[data-agent="${id}"]`))) await page.click('[data-toggle-group="settled"]');
@@ -1582,6 +1587,47 @@ test('storage shows what each task takes, and cleans up only tasks archived over
     await page.waitFor(`document.querySelector('#settings')?.innerText.includes('No archived task is older than 30 days.')`, 'nothing left to clean up');
     expect(await page.eval<boolean>(`document.querySelector('[data-clean-up]').disabled`)).toBe(true);
     expect(await page.clipped('#settings')).toEqual([]);
+});
+
+test('two snapshots taken at once each show on their own database until done', async () => {
+    const page = await open({ databases: true });
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-databases="mysql"]');
+    await page.waitFor(`document.querySelector('[data-snapshot="blog"]')`, 'MySQL’s databases');
+    await drawerStill(page);
+    await page.eval(`window.vixenFake.hold('take_snapshot')`);
+    await page.click('[data-snapshot="shop"]');
+    await page.click('[data-snapshot="blog"]');
+    await page.waitFor(`window.vixenFake.callsOf('take_snapshot').length === 2`, 'both snapshots to start');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('#db-list .db-detail')].map((detail) => detail.innerText)`)).toEqual([
+        'Taking a snapshot…',
+        'Taking a snapshot…',
+    ]);
+    await page.click('[data-snapshot="shop"]');
+    expect(await page.calls('take_snapshot'), 'a busy database takes no second snapshot').toHaveLength(2);
+    await page.eval(`window.vixenFake.release('take_snapshot')`);
+    await page.waitFor(`!document.querySelector('#db-list [data-snapshot]:disabled')`, 'both to finish');
+});
+
+test('a database list that arrives after another server’s drawer opened stays out of it', async () => {
+    const page = await open({ databases: true });
+    await page.click('.nav-item[data-view="services"]');
+    await page.eval(`window.vixenFake.hold('list_databases')`);
+    await page.click('[data-databases="mysql"]');
+    await drawerStill(page);
+    await page.click('#db-close');
+    await drawerStill(page);
+    await page.click('[data-databases="postgres"]');
+    await page.waitFor(`window.vixenFake.callsOf('list_databases').length === 2`, 'both lists to be asked for');
+    await page.eval(`window.vixenFake.release('list_databases', true)`);
+    await page.waitFor(`document.querySelector('[data-snapshot="analytics"]')`, 'PostgreSQL’s databases');
+    await drawerStill(page);
+    await page.eval(`window.vixenFake.hold('take_snapshot')`);
+    await page.click('[data-snapshot="analytics"]');
+    await page.waitFor(`window.vixenFake.callsOf('take_snapshot').length === 1`, 'the snapshot to start');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('#db-list .db-name')].map((name) => name.innerText)`)).toEqual(['analytics']);
+    await page.eval(`window.vixenFake.release('take_snapshot')`);
+    await page.waitFor(`!document.querySelector('#db-list [data-snapshot]:disabled')`, 'the snapshot to finish');
 });
 
 test('Redis shows its databases 0 to 15 with the task each belongs to, their keys and values, and MongoDB its documents a page at a time', async () => {

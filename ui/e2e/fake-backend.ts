@@ -43,6 +43,8 @@ export type Scenario = {
     sizes?: TaskSize[];
     /** What agents spent in the last seven days. */
     spending?: Spending;
+    /** MySQL holds the databases shop and blog, and PostgreSQL runs too, holding analytics. */
+    databases?: boolean;
     /** Redis is installed and running, and so is MongoDB, both with data to browse. */
     browsable?: boolean;
     preferences?: Partial<Preferences>;
@@ -493,6 +495,7 @@ const quiet = new Set([
     'open_url',
     'stop_agent',
     'send_to_agent',
+    'take_snapshot',
     'mark_all_read',
     'delete_mail',
     'clear_mails',
@@ -624,7 +627,9 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                       service({ id: 'redis', name: 'Redis', port: 6379, version: '8.0.2', status: { state: 'running' } }),
                       service({ id: 'mongodb', name: 'MongoDB', port: 27017, version: '8.0.4', status: { state: 'running' } }),
                   ]
-                : services;
+                : scenario.databases
+                  ? [...services, service({ id: 'postgres', name: 'PostgreSQL', port: 5432, status: { state: 'running' }, can_create_database: true })]
+                  : services;
         case 'redis_databases':
             return Array.from({ length: 16 }, (_, index) => ({ index, keys: redisData[index]?.length ?? 0 }));
         case 'redis_keys': {
@@ -861,7 +866,8 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'service_logs':
             return [];
         case 'list_databases':
-            return [];
+            if (!scenario.databases) return [];
+            return (args.id === 'postgres' ? ['analytics'] : ['shop', 'blog']).map((name) => ({ name, size: 4_194_304, snapshots: [] }));
         case 'check_mail_links':
             return [];
         case 'list_folders': {
