@@ -241,7 +241,7 @@ impl AgentManager {
             self.refresh_standing(id);
             return;
         }
-        if let Err(error) = self.settle_stack(id).await {
+        if let Err(error) = self.settle_stack(id, false).await {
             let first = self.update(id, |saved| !std::mem::replace(&mut saved.agent.restack.told, true)).unwrap_or(false);
             if first {
                 let _ = self.note(id, error, true);
@@ -266,7 +266,7 @@ impl AgentManager {
             if busy(&now) {
                 return Err("A task in its stack changed, so its branch has to change first. Try again once its turn is over.".into());
             }
-            self.settle_stack(&agent.id).await?;
+            self.settle_stack(&agent.id, true).await?;
             if self.is_settling(&agent.id) {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
@@ -281,8 +281,10 @@ impl AgentManager {
 
     /// Take in what was merged into the task's branch on GitHub, and take a discarded or
     /// squashed task's commits off it. Leaves it for later when the task is working or this is
-    /// under way already; the caller looks at what's still owed.
-    async fn settle_stack(&self, id: &str) -> Result<(), String> {
+    /// under way already; the caller looks at what's still owed. Also, unless `for_finishing`
+    /// says the caller is the merge or push that marked the task, while Vixen changes its
+    /// worktree with git otherwise: that step's end makes the change (`Finishing`).
+    async fn settle_stack(&self, id: &str, for_finishing: bool) -> Result<(), String> {
         let agent = self.agent(id)?;
         if agent.base_commit.is_empty() {
             // Not started yet: it starts from its base branch as it is then.
@@ -320,8 +322,11 @@ impl AgentManager {
             // One under way already looks again when it's done.
             return Ok(());
         }
-        Box::pin(self.settle_marked(id)).await?;
+        let settled = Box::pin(self.settle_marked(id, for_finishing)).await?;
         drop(settling);
+        if !settled {
+            return Ok(());
+        }
         // A change to its stack that came meanwhile waited for this one, and so did merging it.
         match self.agent(id) {
             Ok(agent) if !agent.restack.is_empty() => self.settle_soon(id),
@@ -331,12 +336,18 @@ impl AgentManager {
         Ok(())
     }
 
-    /// `settle_stack`, once the task is marked as having its branch changed.
-    async fn settle_marked(&self, id: &str) -> Result<(), String> {
+    /// `settle_stack`, once the task is marked as having its branch changed. False when it was
+    /// left alone, as another git step of Vixen's runs in its worktree.
+    async fn settle_marked(&self, id: &str, for_finishing: bool) -> Result<bool, String> {
+        // Checked after marking, while a git step marks before it checks: of the two, one waits.
+        if !for_finishing && let Some(work) = self.finishing.lock().unwrap().get_mut(id) {
+            work.settle_after = true;
+            return Ok(false);
+        }
         // Marked, nothing can start it working now; it might have started meanwhile.
         let agent = self.agent(id)?;
         if busy(&agent) {
-            return Ok(());
+            return Ok(true);
         }
         if let Some(dropped) = agent.restack.drop.clone() {
             let (worktree, base, branch) = (agent.worktree.clone(), agent.base_branch.clone(), agent.branch.clone());
@@ -384,7 +395,8 @@ impl AgentManager {
             let _ = self.note(id, format!("Took in “{title}”, which was merged into this branch on GitHub."), false);
         }
         self.emit_agent(id);
-        self.measure(id).await
+        self.measure(id).await?;
+        Ok(true)
     }
 
     /// Task `below`'s branch was rewritten without the commits of “`title`”, to `tip`: the tasks

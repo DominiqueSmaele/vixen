@@ -3131,6 +3131,40 @@ async fn discarding_the_task_below_takes_its_commits_off_the_task_above_so_they_
 }
 
 #[tokio::test]
+async fn a_stack_change_that_comes_while_a_task_is_committed_waits_for_the_commit_and_is_made_after_it() {
+    let fixture = Fixture::new("stack-change-during-commit");
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+
+    // The commit's message is still being written when the task below is thrown away.
+    let hold = fixture.test.root.join("claude.log.hold-commit");
+    std::fs::write(&hold, "").unwrap();
+    let manager = fixture.manager.clone();
+    let committing = tokio::spawn({
+        let above = above.clone();
+        async move { manager.commit(&above, "").await }
+    });
+    fixture.wait_until(|| fixture.test.root.join("claude.log.commit").exists()).await;
+    let head = git::run(&worktree, &["rev-parse", "HEAD"]).unwrap();
+    fixture.manager.discard(&below).await.unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.drop.is_some())).await;
+    // Given time to start, the change doesn't rebase the branch under the commit.
+    fixture.manager.settle_when_idle(&above).await;
+    assert_eq!(git::run(&worktree, &["rev-parse", "HEAD"]).unwrap(), head, "the branch waits for the commit");
+    assert!(fixture.manager.agent(&above).unwrap().restack.drop.is_some(), "the change is still owed");
+
+    std::fs::remove_file(&hold).unwrap();
+    committing.await.unwrap().unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty())).await;
+    assert!(!worktree.join("made.txt").exists(), "the discarded work is gone once the commit is done");
+    assert!(git::run(&worktree, &["log", "--format=%s"]).unwrap().contains("Add made.txt"), "and the commit stays: {}", git::run(&worktree, &["log", "--format=%s"]).unwrap());
+    assert_eq!(std::fs::read_to_string(worktree.join("more.txt")).unwrap(), "more\n");
+}
+
+#[tokio::test]
 async fn a_task_working_when_the_task_below_is_discarded_drops_its_commits_after_its_turn_before_merging_when_ready() {
     let fixture = Fixture::new("stack-discarded-busy");
     let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;

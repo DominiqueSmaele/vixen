@@ -456,7 +456,11 @@ pub(super) struct Finishing<'a> {
 
 impl Drop for Finishing<'_> {
     fn drop(&mut self) {
-        self.manager.finishing.lock().unwrap().remove(&self.id);
+        let work = self.manager.finishing.lock().unwrap().remove(&self.id);
+        // A change its stack asked for meanwhile waited for this: it's made now.
+        if work.is_some_and(|work| work.settle_after) {
+            self.manager.settle_soon(&self.id);
+        }
     }
 }
 
@@ -464,6 +468,8 @@ impl Drop for Finishing<'_> {
 pub(super) struct GitWork {
     /// What a message, or another such step, hears meanwhile.
     doing: &'static str,
+    /// A change for the task's stack was left until this is done.
+    pub(super) settle_after: bool,
 }
 
 /// The model an agent works with: the one its CLI said, else the one it was started on.
@@ -1772,7 +1778,7 @@ impl AgentManager {
         if let Some(other) = marked.get(id) {
             return Err(other.doing.to_string());
         }
-        marked.insert(id.to_string(), GitWork { doing });
+        marked.insert(id.to_string(), GitWork { doing, settle_after: false });
         Ok(Finishing { manager: self, id: id.to_string() })
     }
 
