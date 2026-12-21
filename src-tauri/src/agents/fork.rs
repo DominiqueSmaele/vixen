@@ -180,6 +180,7 @@ impl AgentManager {
             looking: false,
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: super::pull_request::Watch::default(),
+            merged: false,
             // The issue is the source's to close.
             closes: None,
             check: super::check::CheckState::default(),

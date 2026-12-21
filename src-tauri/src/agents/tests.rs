@@ -2094,7 +2094,9 @@ async fn opens_a_pull_request_and_keeps_the_worktree_for_more_work() {
     std::fs::write(view.agent.worktree.join("more.txt"), "more\n").unwrap();
     assert_eq!(fixture.manager.open_pull_request(&id, "Address review").await.unwrap(), url);
     assert_eq!(git::run(&remote, &["log", "-1", "--format=%s", &branch]).unwrap().trim(), "Address review");
-    assert_eq!(std::fs::read_to_string(&gh_log).unwrap().lines().count(), 1, "no second pull request");
+    let asked = std::fs::read_to_string(&gh_log).unwrap();
+    assert_eq!(asked.matches("pr|create|").count(), 1, "no second pull request: {asked}");
+    assert!(asked.contains("pr|view|https://github.com/acme/app/pull/7|--json|state,headRefOid|"), "it asked whether the pull request is still open: {asked}");
     fixture.manager.stop_all();
 }
 
@@ -2738,7 +2740,7 @@ async fn a_task_with_a_remote_gets_a_pull_request_that_is_merged_once_its_checks
     std::fs::write(root.join("pr.json"), pr("abc", json!([{"name": "tests", "status": "IN_PROGRESS", "conclusion": ""}])).to_string()).unwrap();
     std::fs::write(root.join("inline.json"), "[]").unwrap();
 
-    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, archive_merged: true, ..AgentOptions::default() });
     let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
     fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
@@ -2765,6 +2767,191 @@ async fn a_task_with_a_remote_gets_a_pull_request_that_is_merged_once_its_checks
     assert!(asked.contains(&format!("pr merge https://github.com/acme/app/pull/7 --merge --match-head-commit {head}")), "merged once green, only as checked: {asked}");
     fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.archived.is_some())).await;
     assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Merged the pull request on its own"));
+}
+
+/// Pull request #7 as `merging_gh` describes it: in `state`, its head at `head`.
+fn pr_in(root: &Path, state: &str, head: &str) {
+    std::fs::write(root.join("pr.json"), json!({"state": state, "headRefOid": head, "reviews": [], "comments": [], "reviewDecision": "", "statusCheckRollup": []}).to_string())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_task_waiting_for_another_starts_once_its_pull_request_is_merged_on_github() {
+    let fixture = Fixture::new("follow-merged-on-github");
+    let remote = with_remote(&fixture);
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    let first = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let worktree = fixture.wait_for(&first, AgentStatus::Idle).await.agent.worktree;
+    pr_in(&root, "OPEN", "abc");
+    fixture.manager.open_pull_request(&first, "Add made.txt").await.unwrap();
+    let then = fixture.manager.create_picked(&fixture.project.id, "Build on it", Picks { after: Some(first.clone()), ..Picks::default() }).unwrap().agent.id;
+    assert_eq!(fixture.agent(&then).agent.status, AgentStatus::Queued);
+
+    let branch = fixture.agent(&first).agent.branch;
+    let head = git::run(&remote, &["rev-parse", &branch]).unwrap().trim().to_string();
+    pr_in(&root, "MERGED", &head);
+    fixture.manager.check_pull_requests().await;
+    fixture.wait_for(&then, AgentStatus::Idle).await;
+    assert!(entry_texts(&fixture.manager.transcript(&then).unwrap()).contains("was merged, so this task can start"));
+    let merged = fixture.agent(&first).agent;
+    assert!(merged.merged && merged.archived.is_none(), "it stays for the user to archive");
+    assert!(entry_texts(&fixture.manager.transcript(&first).unwrap()).contains("Its pull request was merged. Archive the task"));
+
+    // A task to follow it now starts right away: there's nothing left to wait for.
+    let later = fixture.manager.create_picked(&fixture.project.id, "After it", Picks { after: Some(first.clone()), ..Picks::default() }).unwrap().agent;
+    assert_ne!(later.status, AgentStatus::Queued);
+    assert_eq!(later.after, None);
+
+    // Nor does Vixen push to it any more, or let it merge on its own.
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+    let refused = fixture.manager.open_pull_request(&first, "More").await.unwrap_err();
+    assert!(refused.contains("merged already"), "{refused}");
+    assert_eq!(git::run(&remote, &["rev-parse", &branch]).unwrap().trim(), head, "nothing was pushed");
+    assert!(entry_texts(&fixture.manager.transcript(&first).unwrap()).contains("Couldn't push to the pull request: Its pull request was merged already"));
+    assert!(fixture.manager.set_merge_when_ready(&first, true, false).is_err());
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_pull_request_merged_while_vixen_wasnt_watching_is_found_before_pushing_to_it() {
+    let fixture = Fixture::new("push-to-merged");
+    let remote = with_remote(&fixture);
+    let root = merging_gh(&fixture);
+    let first = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let worktree = fixture.wait_for(&first, AgentStatus::Idle).await.agent.worktree;
+    pr_in(&root, "OPEN", "abc");
+    fixture.manager.open_pull_request(&first, "Add made.txt").await.unwrap();
+    let then = fixture.manager.create_picked(&fixture.project.id, "Build on it", Picks { after: Some(first.clone()), ..Picks::default() }).unwrap().agent.id;
+
+    // Merged on GitHub, and nothing watched it: pushing finds out first.
+    let branch = fixture.agent(&first).agent.branch;
+    let head = git::run(&remote, &["rev-parse", &branch]).unwrap().trim().to_string();
+    pr_in(&root, "MERGED", &head);
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+    assert!(fixture.manager.open_pull_request(&first, "More").await.unwrap_err().contains("merged already"));
+    assert_eq!(git::run(&remote, &["rev-parse", &branch]).unwrap().trim(), head, "nothing was pushed");
+    assert_eq!(fixture.agent(&first).agent.pull_request_watch.state, "MERGED");
+    fixture.wait_for(&then, AgentStatus::Idle).await;
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_pull_request_closed_without_merging_stops_merging_when_ready_until_it_is_reopened() {
+    let fixture = Fixture::new("pr-closed");
+    let remote = with_remote(&fixture);
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    pr_in(&root, "OPEN", "abc");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until_pushed(&id).await;
+    let then = fixture.manager.create_picked(&fixture.project.id, "Build on it", Picks { after: Some(id.clone()), ..Picks::default() }).unwrap().agent.id;
+
+    pr_in(&root, "CLOSED", "abc");
+    fixture.manager.check_pull_requests().await;
+    let agent = fixture.agent(&id).agent;
+    assert!(!agent.merge_when_ready.on, "it no longer waits to merge a closed pull request");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("closed without being merged"));
+    assert_eq!(fixture.agent(&then).agent.status, AgentStatus::Queued, "the task after it waits for the user");
+    assert!(entry_texts(&fixture.manager.transcript(&then).unwrap()).contains("had its pull request closed without being merged"));
+    assert!(
+        fixture.manager.create_picked(&fixture.project.id, "After it", Picks { after: Some(id.clone()), ..Picks::default() }).unwrap_err().contains("closed"),
+        "a new task can't wait for it"
+    );
+
+    std::fs::write(agent.worktree.join("more.txt"), "more\n").unwrap();
+    let pushed = git::run(&remote, &["rev-parse", &agent.branch]).unwrap();
+    assert!(fixture.manager.open_pull_request(&id, "More").await.unwrap_err().contains("Reopen it on GitHub"));
+    assert_eq!(git::run(&remote, &["rev-parse", &agent.branch]).unwrap(), pushed, "nothing was pushed");
+
+    // Reopened on GitHub: pushing goes on.
+    pr_in(&root, "OPEN", "abc");
+    fixture.manager.open_pull_request(&id, "More").await.unwrap();
+    assert_ne!(git::run(&remote, &["rev-parse", &agent.branch]).unwrap(), pushed);
+    assert_eq!(fixture.agent(&id).agent.pull_request_watch.state, "OPEN", "and the watcher looks at it again");
+
+    // Closed once more, then reopened and merged on GitHub: the watcher still sees it, and the task after it starts.
+    pr_in(&root, "CLOSED", "abc");
+    fixture.manager.check_pull_requests().await;
+    pr_in(&root, "MERGED", "abc");
+    fixture.manager.check_pull_requests().await;
+    assert!(fixture.agent(&id).agent.merged);
+    fixture.wait_for(&then, AgentStatus::Idle).await;
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_pull_request_merged_on_its_own_deletes_the_task_when_merged_tasks_arent_kept() {
+    let fixture = Fixture::new("merge-pr-not-kept");
+    let remote = with_remote(&fixture);
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    pr_in(&root, "OPEN", "abc");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, archive_merged: false, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let then = fixture.manager.create_picked(&fixture.project.id, "Build on it", Picks { after: Some(id.clone()), ..Picks::default() }).unwrap().agent.id;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until_pushed(&id).await;
+
+    let head = git::run(&remote, &["rev-parse", &fixture.agent(&id).agent.branch]).unwrap().trim().to_string();
+    std::fs::write(
+        root.join("pr.json"),
+        json!({"state": "OPEN", "headRefOid": head, "reviews": [], "comments": [], "reviewDecision": "", "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]})
+            .to_string(),
+    )
+    .unwrap();
+    fixture.manager.check_pull_requests().await;
+    fixture.wait_until(|| fixture.manager.agent(&id).is_err()).await;
+    fixture.wait_for(&then, AgentStatus::Idle).await;
+    assert!(entry_texts(&fixture.manager.transcript(&then).unwrap()).contains("was merged, so this task can start"));
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_task_merged_here_goes_into_the_archive_with_its_conversation() {
+    let fixture = Fixture::new("merged-archived");
+    fixture.manager.set_options(AgentOptions { archive_merged: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+    let then = fixture.manager.create_picked(&fixture.project.id, "Build on it", Picks { after: Some(id.clone()), ..Picks::default() }).unwrap().agent.id;
+
+    fixture.manager.merge(&id, "Add made.txt").await.unwrap();
+    let archived = fixture.manager.archived().into_iter().find(|task| task.agent.id == id).expect("it is in the archive");
+    assert!(archived.agent.merged && !archived.branch_exists && !worktree.exists());
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Merged and archived"));
+    fixture.wait_for(&then, AgentStatus::Idle).await;
+    assert!(fixture.manager.restore(&id).unwrap_err().contains("is gone"), "its branch went with the merge");
+
+    // A new task can still name it to follow, and starts at once.
+    let later = fixture.manager.create_picked(&fixture.project.id, "After it", Picks { after: Some(id.clone()), ..Picks::default() }).unwrap().agent;
+    assert_ne!(later.status, AgentStatus::Queued);
+
+    // Cleared out of the archive later, it still counts as merged.
+    fixture.manager.discard(&id).await.unwrap();
+    let outcome = fixture.manager.spending.lock().unwrap().tasks.iter().find(|task| task.id == id).and_then(|task| task.outcome);
+    assert_eq!(outcome, Some(spending::Outcome::Merged));
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn archiving_a_task_tells_the_tasks_waiting_for_it_and_new_ones_cant_wait_for_it() {
+    let fixture = Fixture::new("follow-archived");
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let then = fixture.manager.create_picked(&fixture.project.id, "Build on it", Picks { after: Some(id.clone()), ..Picks::default() }).unwrap().agent.id;
+
+    fixture.manager.archive(&id).await.unwrap();
+    assert!(entry_texts(&fixture.manager.transcript(&then).unwrap()).contains("which this task waited for, was archived. Start it anyway"));
+    assert_eq!(fixture.agent(&then).agent.status, AgentStatus::Queued);
+    let refused = fixture.manager.create_picked(&fixture.project.id, "After it", Picks { after: Some(id.clone()), ..Picks::default() }).unwrap_err();
+    assert!(refused.contains("is archived"), "{refused}");
+    fixture.manager.stop_all();
 }
 
 #[tokio::test]
@@ -4613,6 +4800,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 looking: false,
                 budget_usd: None,
                 pull_request_watch: pull_request::Watch::default(),
+                merged: false,
                 closes: None,
                 check: check::CheckState::default(),
                 merge_when_ready: auto_merge::MergeWhenReady::default(),

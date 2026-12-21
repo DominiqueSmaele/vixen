@@ -51,6 +51,10 @@ agent_budget: string,
  */
 watch_pull_requests: boolean, 
 /**
+ * Keep a merged task's conversation in the archive, rather than deleting the task.
+ */
+archive_merged: boolean, 
+/**
  * Keep the Mac from going to sleep while a task works.
  */
 keep_awake: boolean, 

@@ -118,9 +118,37 @@ impl AgentManager {
                 }
             }
         }
+        // Merged, the tasks waiting for it started already; otherwise they'd wait for ever.
+        self.followers_held(id, "was archived");
         self.host.attention_changed();
         self.start_queued();
         Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
+    }
+
+    /// Task `id`'s work was merged here, and its worktree, branch and database are gone: it
+    /// goes into the archive with its conversation, or away for good, as the user chose. A
+    /// worker is part of its lead's task, so it goes away.
+    pub(super) fn leave_merged(&self, id: &str) {
+        let keep = self.options.lock().unwrap().archive_merged && self.with_agent(id, |saved| saved.agent.parent_id.is_none()).unwrap_or(false);
+        if !keep {
+            self.forget(id);
+            return;
+        }
+        let Ok(index) = self.update(id, |saved| {
+            saved.transcript.expire_permissions();
+            saved.agent.status = AgentStatus::Idle;
+            saved.agent.merged = true;
+            saved.agent.merge_when_ready.on = false;
+            saved.agent.archived = Some(Archived { at: Stamp::now(), work: None });
+            saved.agent.env = AgentEnv::default();
+            saved.transcript.push(Entry::Notice { text: "Merged and archived. This conversation is kept.".into(), is_error: false })
+        }) else {
+            return;
+        };
+        self.emit_entry(id, index);
+        self.emit_archived(id);
+        self.host.attention_changed();
+        self.start_queued();
     }
 
     /// Take the workers and reviewers `ids` back out of the archive after their lead couldn't

@@ -394,6 +394,7 @@ function agentsSectionHtml(view: SettingsView): string {
                     escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
                     dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
                 ) +
+                rowHtml('Archive merged tasks', 'Keeps their conversation; otherwise merged tasks are deleted.', toggleHtml('archive_merged', preferences.archive_merged ?? true)) +
                 rowHtml('Keep the Mac awake', 'While a task works. A closed lid on battery still sleeps.', toggleHtml('keep_awake', preferences.keep_awake ?? true)),
         ) +
         sectionHtml(

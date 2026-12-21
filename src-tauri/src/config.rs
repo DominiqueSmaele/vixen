@@ -338,6 +338,9 @@ pub struct Preferences {
     /// Tell agents about failed checks and comments on their pull requests.
     #[serde(default = "yes")]
     pub watch_pull_requests: bool,
+    /// Keep a merged task's conversation in the archive, rather than deleting the task.
+    #[serde(default = "yes")]
+    pub archive_merged: bool,
     /// Keep the Mac from going to sleep while a task works.
     #[serde(default = "yes")]
     pub keep_awake: bool,
@@ -413,6 +416,7 @@ impl Default for Preferences {
             max_agents: String::new(),
             agent_budget: String::new(),
             watch_pull_requests: true,
+            archive_merged: true,
             keep_awake: true,
             subagent_model: String::new(),
             clear_leftover_folders: true,
@@ -660,6 +664,7 @@ mod tests {
         assert!(preferences.worktree_when_needed, "and worktrees only when needed");
         assert_eq!(preferences.agent_budget, "", "and no spending limit");
         assert!(preferences.watch_pull_requests, "and pull requests watched");
+        assert!(preferences.archive_merged, "and merged tasks kept in the archive");
         assert!(preferences.keep_awake, "and the Mac kept awake while tasks work");
         assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
         assert!(preferences.clear_leftover_folders, "and leftover folders cleared");

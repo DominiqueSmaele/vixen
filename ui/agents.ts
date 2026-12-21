@@ -669,6 +669,10 @@ function statusLineHtml(agent: AgentView): string {
                 const step = agentState.budgetStep;
                 return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${escapeHtml(Agents.formatCost(step))} more</button></div>`;
             }
+            const ending = Agents.pullRequestEnding(agent);
+            if (ending) {
+                return `<div class="status-line">${agentIcons.pullRequest} ${escapeHtml(ending)}<button class="link-button" data-action="archive">Archive</button></div>`;
+            }
             return agent.interrupted
                 ? `<div class="status-line">${agentIcons.clock} Vixen closed while this agent was working.<button class="link-button" data-action="continue">Continue</button></div>`
                 : '';
@@ -3551,7 +3555,9 @@ async function listenToAgents(): Promise<void> {
             previous.status !== payload.status ||
             previous.running !== payload.running ||
             previous.base_commit !== payload.base_commit ||
-            previous.dev_server !== payload.dev_server
+            previous.dev_server !== payload.dev_server ||
+            previous.pull_request !== payload.pull_request ||
+            previous.pull_request_watch?.state !== payload.pull_request_watch?.state
         ) {
             renderStatusLine();
             renderSidePanel();

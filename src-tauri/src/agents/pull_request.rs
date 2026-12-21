@@ -16,6 +16,15 @@ pub const PREFIX: &str = "[GitHub] ";
 const MAX_ITEMS: usize = 20;
 const MAX_TEXT: usize = 1_500;
 
+/// What the conversation and a notification say once a task's pull request was merged.
+const MERGED_NOTE: &str = "Its pull request was merged. Archive the task once you're done with it.";
+/// What the conversation says once it was closed without being merged.
+const CLOSED_NOTE: &str = "Its pull request was closed without being merged. Reopen it on GitHub to push to it again, or archive the task.";
+/// Why Vixen won't push to a merged pull request.
+const MERGED_REFUSAL: &str = "Its pull request was merged already, so Vixen doesn't push to it. Start a new task for further changes.";
+/// Why Vixen won't push to a closed pull request.
+const CLOSED_REFUSAL: &str = "Its pull request was closed without being merged. Reopen it on GitHub, then push again.";
+
 /// What Vixen knows of an agent's pull request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
@@ -134,6 +143,24 @@ pub fn merge(launch: &Launch, url: &str, head: &str) -> Result<bool, String> {
     Err(refused)
 }
 
+/// Only the state of the pull request at `url`, and its head commit.
+fn state_of(launch: &Launch, url: &str) -> Result<(String, String), String> {
+    let gh = gh(launch)?;
+    let output = std::process::Command::new(&gh)
+        .args(["pr", "view", url, "--json", "state,headRefOid"])
+        .env_clear()
+        .envs(launch.env.clone())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Couldn't run gh: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    let view: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))?;
+    let state = view["state"].as_str().filter(|state| matches!(*state, "OPEN" | "MERGED" | "CLOSED")).ok_or("gh didn't say whether the pull request is open.")?;
+    Ok((state.to_string(), view["headRefOid"].as_str().unwrap_or_default().to_string()))
+}
+
 /// Ask `gh` about the pull request at `url`, as JSON.
 fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
     let gh = gh(launch)?;
@@ -155,7 +182,7 @@ fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
 }
 
 impl AgentManager {
-    /// Look at every open pull request of an agent once, and tell agents what's new.
+    /// Look at every pull request of an agent that isn't merged once, and tell agents what's new on the open ones.
     pub async fn check_pull_requests(self: &std::sync::Arc<Self>) {
         let watched: Vec<(String, String)> = self
             .agents
@@ -163,7 +190,8 @@ impl AgentManager {
             .unwrap()
             .values()
             .filter(|saved| saved.agent.archived.is_none() && !matches!(saved.agent.status, AgentStatus::Queued | AgentStatus::Preparing))
-            .filter(|saved| saved.agent.pull_request_watch.state.is_empty() || saved.agent.pull_request_watch.state == "OPEN")
+            // A closed one too: it may be reopened, or even merged, on GitHub.
+            .filter(|saved| saved.agent.pull_request_watch.state != "MERGED")
             .filter_map(|saved| saved.agent.pull_request.clone().map(|url| (saved.agent.id.clone(), url)))
             .collect();
         for (id, url) in watched {
@@ -181,20 +209,11 @@ impl AgentManager {
             };
             if changed {
                 self.emit_agent(&id);
-                // Merged on GitHub: the task it built on takes it in, and the tasks that built on
-                // it build on its base branch now.
-                if state == "MERGED"
-                    && let Ok(agent) = self.agent(&id)
-                {
-                    // Squashed or rebased by hand on GitHub: the tasks built on it drop its own
-                    // commits, as its base has them in another form.
-                    let squashed = if self.above(&id).is_empty() { None } else { self.squashed_onto(&agent, view["headRefOid"].as_str().unwrap_or_default()).await };
-                    self.landed(&agent);
-                    match squashed {
-                        Some(onto) => self.ended_as(&agent, &super::stack::Left::Squashed { onto }),
-                        None => self.ended(&agent, true),
-                    }
-                }
+                self.pull_request_ended(&id, &state, view["headRefOid"].as_str().unwrap_or_default()).await;
+            }
+            // Closed, it's only watched for being reopened: the agent can't push to it meanwhile.
+            if state != "OPEN" {
+                continue;
             }
             if self.merge_if_green(&id, &url, &view).await {
                 continue;
@@ -207,6 +226,87 @@ impl AgentManager {
                     self.emit_entry(&id, index);
                 }
             }
+        }
+    }
+
+    /// Note that GitHub says task `id`'s pull request is in `state` now. True when that's news:
+    /// only the one who saw it change acts on it, so a merge is acted on once.
+    pub(super) fn pull_request_state(&self, id: &str, state: &str) -> bool {
+        let changed = self
+            .update(id, |saved| {
+                let watch = &mut saved.agent.pull_request_watch;
+                let changed = watch.state != state;
+                watch.state = state.to_string();
+                changed
+            })
+            .unwrap_or(false);
+        if changed {
+            self.emit_agent(id);
+        }
+        changed
+    }
+
+    /// Task `id`'s pull request just went to `state`, its head at `head`. Merged: the task it
+    /// built on takes it in, the tasks built on it build on its base branch, and the tasks that
+    /// waited for it start. Merged or closed: merging on its own stops, and the user hears.
+    pub(super) async fn pull_request_ended(&self, id: &str, state: &str, head: &str) {
+        let Ok(agent) = self.agent(id) else { return };
+        match state {
+            "MERGED" => {
+                // Squashed or rebased by hand on GitHub: the tasks built on it drop its own
+                // commits, as its base has them in another form.
+                let squashed = if self.above(id).is_empty() { None } else { self.squashed_onto(&agent, head).await };
+                let _ = self.update(id, |saved| {
+                    saved.agent.merged = true;
+                    saved.agent.merge_when_ready.on = false;
+                });
+                self.landed(&agent);
+                match squashed {
+                    Some(onto) => self.ended_as(&agent, &super::stack::Left::Squashed { onto }),
+                    None => self.ended(&agent, true),
+                }
+                self.followers_go(id);
+                let _ = self.note(id, MERGED_NOTE.into(), false);
+                self.host.notify(super::Alert::Finished, &agent.title, MERGED_NOTE);
+            }
+            "CLOSED" => {
+                self.followers_held(id, "had its pull request closed without being merged");
+                if agent.merge_when_ready.on {
+                    self.give_up(id, CLOSED_NOTE);
+                } else {
+                    let _ = self.note(id, CLOSED_NOTE.into(), true);
+                }
+            }
+            _ => {}
+        }
+        self.emit_agent(id);
+    }
+
+    /// Before pushing to task `id`'s pull request at `url`: refused once GitHub merged or closed
+    /// it, as commits pushed there would go nowhere. Asks GitHub, as the watcher may not have
+    /// looked lately or at all; if it can't tell, what the watcher saw last counts.
+    pub(super) async fn pull_request_takes_pushes(&self, id: &str, url: &str) -> Result<(), String> {
+        let saved = self.with_agent(id, |saved| saved.agent.pull_request_watch.state.clone())?;
+        let state = if saved == "MERGED" {
+            saved
+        } else {
+            let launch = self.launch.clone();
+            let lookup = url.to_string();
+            let asked = tokio::task::spawn_blocking(move || state_of(launch.wait(), &lookup)).await.ok().and_then(Result::ok);
+            match asked {
+                Some((state, head)) => {
+                    if self.pull_request_state(id, &state) {
+                        self.pull_request_ended(id, &state, &head).await;
+                    }
+                    state
+                }
+                None => saved,
+            }
+        };
+        match state.as_str() {
+            "MERGED" => Err(MERGED_REFUSAL.into()),
+            "CLOSED" => Err(CLOSED_REFUSAL.into()),
+            _ => Ok(()),
         }
     }
 

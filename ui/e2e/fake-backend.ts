@@ -362,6 +362,7 @@ const preferences: Preferences = {
     max_agents: '',
     agent_budget: '',
     watch_pull_requests: true,
+    archive_merged: true,
     keep_awake: true,
     subagent_model: '',
     clear_leftover_folders: true,

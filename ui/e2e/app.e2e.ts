@@ -2753,6 +2753,38 @@ test('the Commit menu switches merging when ready on, after a review, and the ro
     expect((await page.calls('set_merge_when_ready'))[1]).toMatchObject({ on: false, review: true });
 });
 
+test('a task whose pull request was merged on GitHub offers to be archived', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    const agents = await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_agents')`);
+    const ready = agents.find((agent) => agent.id === 'ready');
+    await page.emit('agent-changed', {
+        ...ready,
+        status: 'idle',
+        pull_request: 'https://github.com/acme/shop/pull/7',
+        pull_request_watch: { state: 'MERGED', seen: [] },
+        merged: true,
+    });
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Its pull request was merged.')`, 'the status line to offer archiving');
+    expect(await page.text('#side-panel'), 'the side panel says so too').toContain('#7 · Merged');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    await page.click('.status-line [data-action="archive"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the archive to be confirmed');
+    await page.clickText('#dialog-actions button', 'Archive');
+    await page.waitFor(`window.vixenFake.callsOf('archive_agent').length === 1`, 'the task to be archived');
+});
+
+test('Settings keeps merged tasks in the archive until switched off', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="archive_merged"]').getAttribute('aria-checked')`)).toBe('true');
+    await page.click('[data-toggle-pref="archive_merged"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the preferences to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { archive_merged: boolean } };
+    expect(saved.preferences.archive_merged).toBe(false);
+});
+
 test('an archived task waits under Archived, a search finds it by what was said, and Restore brings it back', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');
