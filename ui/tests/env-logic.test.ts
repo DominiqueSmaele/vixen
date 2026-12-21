@@ -31,3 +31,10 @@ test('every service has lines for every stack', () => {
     }
     expect(value(env.serviceLines('node', 'redis', 6380), 'REDIS_URL')).toBe('redis://127.0.0.1:6380');
 });
+
+test('the .env editor warns before saving over a change made while editing, and says when it creates the file', () => {
+    expect(env.envEditorNote('A=1\n', false), 'an ordinary edit needs no note').toBeNull();
+    expect(env.envEditorNote(null, false)).toStrictEqual({ text: 'There’s no .env yet. Saving creates one.', warning: false });
+    expect(env.envEditorNote('A=1\n', true)?.warning).toBe(true);
+    expect(env.envEditorNote(null, true)?.text, 'removed while editing is a change too').toContain('changed while you edited it');
+});

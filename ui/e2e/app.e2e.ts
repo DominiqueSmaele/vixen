@@ -2479,6 +2479,73 @@ test('a code map closed before it fails to load stays closed without an error', 
     expect(page.errors).toEqual([]);
 });
 
+test('the project’s .env is edited in Vixen and never saved over a change made elsewhere', async () => {
+    const page = await open({}, { width: 1100, height: 800 });
+    const env = (text?: string) => page.eval<string | null>(`window.vixenFake.env('shop'${text === undefined ? '' : `, ${JSON.stringify(text)}`})`);
+    const editor = `document.querySelector('#env-text')`;
+    const setDraft = (text: string) => page.eval(`${editor}.value = ${JSON.stringify(text)}`);
+    const dialogOpen = `!document.querySelector('#dialog').hidden && !!${editor}`;
+
+    // From the task's panel: the project's own file, as it is.
+    await openTask(page, 'ready');
+    await page.click('[data-action="project-env"]');
+    await page.waitFor(dialogOpen, 'the editor to open');
+    expect(await page.eval<string>(`${editor}.value`)).toBe('APP_ENV=local\nAPP_KEY=base64:abc\n');
+    expect(await page.text('#dialog-body'), 'it says which file').toContain('/Users/me/shop/.env');
+    expect(await page.eval<boolean>(`document.activeElement === ${editor}`), 'ready to type in').toBe(true);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.press('Enter');
+    expect(await page.eval<boolean>(dialogOpen), 'Enter is a new line, not Save').toBe(true);
+
+    await setDraft('APP_ENV=local\nAPP_KEY=base64:abc\nSTRIPE_KEY=sk_test_1\n');
+    await page.clickText('#dialog-actions .button', 'Save');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the editor to close');
+    expect(await env()).toBe('APP_ENV=local\nAPP_KEY=base64:abc\nSTRIPE_KEY=sk_test_1\n');
+    expect((await page.calls('save_project_env')).at(-1)?.expected, 'saved only over what it opened').toBe('APP_ENV=local\nAPP_KEY=base64:abc\n');
+
+    // From the project's menu; the file changes in another editor meanwhile.
+    await page.rightClick('[data-sidebar-project="shop"]');
+    await page.clickText('.context-item', 'Edit .env…');
+    await page.waitFor(dialogOpen, 'the editor to open again');
+    await env('STRIPE_KEY=sk_test_1\nFROM_VS_CODE=1\n');
+    await setDraft('STRIPE_KEY=sk_test_2\n');
+    await page.clickText('#dialog-actions .button', 'Save');
+    await page.waitFor(`document.querySelector('.env-editor-note.warning')`, 'the editor to come back with a warning');
+    expect(await env(), 'the other editor’s change is still there').toBe('STRIPE_KEY=sk_test_1\nFROM_VS_CODE=1\n');
+    expect(await page.eval<string>(`${editor}.value`), 'what was typed isn’t lost').toBe('STRIPE_KEY=sk_test_2\n');
+    expect(await page.text('.toast.error')).toContain('changed since you opened it');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+
+    // Saving now, having been told, replaces it.
+    await page.clickText('#dialog-actions .button', 'Save');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the editor to close');
+    expect(await env()).toBe('STRIPE_KEY=sk_test_2\n');
+});
+
+test('a project without a .env gets one from the editor, and No project has none to edit', async () => {
+    const page = await open({ scratch: true, projects: [project({ id: 'blog', name: 'blog', path: '/Users/me/blog' })] });
+    await page.rightClick('[data-sidebar-project="blog"]');
+    await page.clickText('.context-item', 'Edit .env…');
+    await page.waitFor(`!document.querySelector('#dialog').hidden && !!document.querySelector('#env-text')`, 'the editor to open');
+    expect(await page.text('.env-editor-note')).toBe('There’s no .env yet. Saving creates one.');
+    // Saving nothing typed creates nothing.
+    await page.clickText('#dialog-actions .button', 'Save');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the editor to close');
+    expect(await page.calls('save_project_env'), 'nothing to save').toEqual([]);
+
+    await page.rightClick('[data-sidebar-project="blog"]');
+    await page.clickText('.context-item', 'Edit .env…');
+    await page.waitFor(`!document.querySelector('#dialog').hidden && !!document.querySelector('#env-text')`, 'the editor to open again');
+    await page.eval(`document.querySelector('#env-text').value = 'APP_ENV=local\\n'`);
+    await page.clickText('#dialog-actions .button', 'Save');
+    await page.waitFor(`window.vixenFake.env('blog') === 'APP_ENV=local\\n'`, 'the new .env to be saved');
+    expect((await page.calls('save_project_env'))[0]?.expected, 'only if there still is none').toBeNull();
+
+    await page.click('[data-agent-project-menu]');
+    await page.rightClick('#project-menu-list [data-choose-project="scratch"]');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.context-item')].map((item) => item.innerText)`)).not.toContain('Edit .env…');
+});
+
 test('the sidebar lists every project, to start an agent in or open its settings', async () => {
     const page = await open({ projects: [project({ id: 'blog', name: 'blog', path: '/Users/me/blog' })] });
     const rows = `[...document.querySelectorAll('[data-sidebar-project]')].map((row) => row.dataset.sidebarProject)`;

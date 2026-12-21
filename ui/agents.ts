@@ -4,6 +4,7 @@
 import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
 import { Archive } from './archive-logic.ts';
+import { envEditorNote } from './env-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
 import { scheduleFromComposer } from './schedules.ts';
@@ -28,6 +29,7 @@ import type { Kind } from './rust/Kind.ts';
 import type { Line } from './rust/Line.ts';
 import type { Preferences } from './rust/Preferences.ts';
 import type { Project } from './rust/Project.ts';
+import type { ProjectEnv } from './rust/ProjectEnv.ts';
 import type { ProjectSettingsView } from './rust/ProjectSettingsView.ts';
 import type { Provider } from './rust/Provider.ts';
 import type { Template } from './rust/Template.ts';
@@ -256,6 +258,7 @@ const agentIcons = {
     globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3Z"/></svg>',
     database: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></svg>',
     mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>',
+    key: '<svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 9.2-9.2M17 6l3 3M14 9l2 2"/></svg>',
     gear: '<svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>',
     play: '<svg viewBox="0 0 24 24"><path d="M7 5v14l11-7Z"/></svg>',
     stopSquare: '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
@@ -683,6 +686,7 @@ function sidePanelHtml(agent: AgentView): string {
             <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="Show ${escapeHtml(agent.worktree)} in Finder">${agentIcons.folder}<span class="panel-name">${escapeHtml(project?.name ?? '')}</span></button>
             ${menuRowHtml('open-in', agentIcons.editor, 'Open in…', !ready)}
             ${Agents.isScratch(project) ? '' : `<button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>`}
+            ${Agents.isScratch(project) ? '' : `<button class="panel-row" data-action="project-env" title="The project’s own .env, which new tasks copy">${agentIcons.key}<span>Edit .env</span></button>`}
             <button class="panel-row" data-action="run-again" title="Start again with this task's first message">${agentIcons.repeat}<span>Run again</span></button>
             ${agent.role === 'reviewer' ? '' : `<button class="panel-row" data-action="fork" ${Agents.canFork(agent) ? '' : 'disabled'} title="A new task from this one as it is now">${agentIcons.fork}<span>Fork</span></button>`}
             ${looking ? `<div class="panel-row static" title="Gets its own worktree once it changes something">${agentIcons.branch}<span>No worktree yet</span></div>` : ''}
@@ -1041,6 +1045,48 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
     });
     agentState.projects = Agents.upsertById(agentState.projects, saved);
     toast('Saved. Rules apply now, the rest to new agents.');
+}
+
+/**
+ * The project's own .env, in its main checkout, edited as text. Rust saves it only if the file
+ * still holds what the editor opened; when a save fails, the editor opens again with what was
+ * typed, on the file as it is now, and says if it changed meanwhile.
+ */
+async function editProjectEnv(projectId: string | undefined, retry?: { draft: string; opened: string | null }): Promise<void> {
+    const project = agentState.projects.find((candidate) => candidate.id === projectId);
+    if (!project || Agents.isScratch(project)) return;
+    const env = await call<ProjectEnv>('project_env', { projectId });
+    const note = envEditorNote(env.text, retry !== undefined && retry.opened !== env.text);
+    const dialog = showDialog({
+        title: `${project.name} .env`,
+        wide: true,
+        body: `
+            <div class="form-stack">
+                ${note ? `<p class="env-editor-note ${note.warning ? 'warning' : ''}">${escapeHtml(note.text)}</p>` : ''}
+                <label class="field">
+                    <span class="field-label mono">${escapeHtml(env.path)}</span>
+                    <textarea class="input mono env-editor" id="env-text" rows="18" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="APP_ENV=local">${escapeHtml(retry?.draft ?? env.text ?? '')}</textarea>
+                    <span class="field-help">New tasks get a copy; running tasks keep theirs.</span>
+                </label>
+            </div>`,
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Save', value: 'save', className: 'button-primary' },
+        ],
+    });
+    $<HTMLTextAreaElement>('#env-text')?.focus();
+    const result = await dialog;
+    if (!result) return;
+    const text = $<HTMLTextAreaElement>('#env-text')?.value ?? '';
+    if (text === (env.text ?? '')) return;
+    try {
+        await call('save_project_env', { projectId, text, expected: env.text });
+    } catch {
+        // The toast says why; what was typed isn't lost.
+        await editProjectEnv(projectId, { draft: text, opened: env.text });
+        return;
+    }
+    toast('Saved. New tasks get this .env.');
 }
 
 function renderSidePanel(): void {
@@ -2996,6 +3042,9 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'project-settings':
             editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
             break;
+        case 'project-env':
+            editProjectEnv(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
+            break;
         case 'run-again':
             if (agent) runAgain(agent);
             break;
@@ -3678,6 +3727,7 @@ function projectMenuEntries(id: string | undefined): MenuEntry[] {
         { label: 'Copy Path', run: () => copyText(project.path) },
         { label: 'Rename…', run: () => renameProject(project.id).catch(() => {}) },
         { label: 'Project Settings…', run: () => editProjectSettings(project.id) },
+        { label: 'Edit .env…', run: () => editProjectEnv(project.id).catch(() => {}) },
         { label: 'Code Map', run: () => void openCodeGraph(project.id, Agents.projectTitle(project.name)) },
         ContextMenu.SEPARATOR,
         { label: hasAgents ? 'Remove from Vixen (has agents)' : 'Remove from Vixen…', danger: true, disabled: hasAgents, run: () => removeProject(project.id) },

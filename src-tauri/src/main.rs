@@ -12,6 +12,7 @@ mod mail_check;
 mod mail_relay;
 mod phone;
 mod process;
+mod project_env;
 mod providers;
 mod pty;
 mod real_path;
@@ -729,6 +730,27 @@ fn project_settings(manager: State<Arc<AgentManager>>, project_id: String) -> Re
 #[tauri::command]
 fn save_project_settings(manager: State<Arc<AgentManager>>, project_id: String, settings: agents::setup::ProjectSettings) -> Result<Project, String> {
     manager.save_project_settings(&project_id, settings)
+}
+
+/// The project's own `.env`, in its main checkout, for the editor.
+#[tauri::command]
+fn project_env(manager: State<Arc<AgentManager>>, project_id: String) -> Result<project_env::ProjectEnv, String> {
+    project_env::read(&env_project_folder(&manager, &project_id)?)
+}
+
+/// Save the project's own `.env`, if it still holds what the editor opened with.
+#[tauri::command]
+fn save_project_env(manager: State<Arc<AgentManager>>, project_id: String, text: String, expected: Option<String>) -> Result<(), String> {
+    project_env::save(&env_project_folder(&manager, &project_id)?, &text, expected.as_deref())
+}
+
+/// The folder of a project that has a `.env` to edit: any but No project's.
+fn env_project_folder(manager: &AgentManager, project_id: &str) -> Result<std::path::PathBuf, String> {
+    if project_id == agents::SCRATCH_ID {
+        return Err("Chats without a project have no .env.".into());
+    }
+    let project = manager.projects().into_iter().find(|project| project.id == project_id).ok_or("That project no longer exists.")?;
+    Ok(project.path)
 }
 
 #[tauri::command]
@@ -1937,6 +1959,8 @@ fn main() {
             project_branches,
             project_settings,
             save_project_settings,
+            project_env,
+            save_project_env,
             agent_dev_server,
             review_agent,
             start_agent_now,

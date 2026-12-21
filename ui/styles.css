@@ -5350,6 +5350,34 @@ a.panel-row {
     line-height: 1.5;
 }
 
+/* The project's .env: long lines scroll sideways rather than wrap, so each stays one variable. */
+.field textarea.env-editor {
+    min-height: 260px;
+    max-height: 60vh;
+    white-space: pre;
+    overflow-wrap: normal;
+    overflow-x: auto;
+}
+
+.field-label.mono {
+    color: var(--muted);
+    font-weight: 400;
+    overflow-wrap: anywhere;
+}
+
+.env-editor-note {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.env-editor-note.warning {
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--amber-soft);
+    color: var(--amber);
+}
+
 .field-check {
     display: flex;
     align-items: flex-start;
