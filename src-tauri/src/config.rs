@@ -69,6 +69,10 @@ pub struct Config {
     /// The setup page's Start was pressed, so it doesn't open on its own again.
     #[serde(default)]
     pub setup_done: bool,
+    /// What Vixen made in coding agents' settings files besides its own entries, so switching
+    /// "Use Vixen in your coding agents" off takes away exactly that.
+    #[serde(default)]
+    pub coding_agents: crate::coding_agents::Record,
     #[serde(skip)]
     path: PathBuf,
     /// Schedules this Vixen can't read, such as ones a newer Vixen saved: written back as they
@@ -153,6 +157,7 @@ impl Config {
             relay: crate::mail_relay::Relay::default(),
             webhooks: crate::webhooks::TunnelSettings::default(),
             setup_done: false,
+            coding_agents: crate::coding_agents::Record::default(),
             path: PathBuf::new(),
             unread_schedules: Vec::new(),
         });
@@ -374,6 +379,10 @@ pub struct Preferences {
     /// Look for a newer Vixen now and then, and download it to install on the next restart.
     #[serde(default = "yes")]
     pub check_for_updates: bool,
+    /// Vixen's tools are added to Claude Code, Codex and Cursor as an MCP server. Only
+    /// `set_coding_agents_mcp` changes it, since it edits their settings files.
+    #[serde(default)]
+    pub coding_agents_mcp: bool,
 }
 
 impl Default for Preferences {
@@ -408,6 +417,7 @@ impl Default for Preferences {
             phone_when: String::new(),
             error_reports: true,
             check_for_updates: true,
+            coding_agents_mcp: false,
         }
     }
 }

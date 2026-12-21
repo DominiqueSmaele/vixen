@@ -106,4 +106,9 @@ error_reports: boolean,
 /**
  * Look for a newer Vixen now and then, and download it to install on the next restart.
  */
-check_for_updates: boolean, };
+check_for_updates: boolean, 
+/**
+ * Vixen's tools are added to Claude Code, Codex and Cursor as an MCP server. Only
+ * `set_coding_agents_mcp` changes it, since it edits their settings files.
+ */
+coding_agents_mcp: boolean, };

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 mod cli_agents;
 mod engine_replies;
+mod outside_agents;
 mod races;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
@@ -7453,7 +7454,10 @@ async fn a_discarded_agents_hub_token_stops_working() {
 
     fixture.manager.discard(&id).await.unwrap();
 
-    assert_eq!(mcp(port, &token, "ping", json!({})).await["error"], "This MCP server is only for Vixen's agents.");
+    assert_eq!(
+        mcp(port, &token, "ping", json!({})).await["error"],
+        "This MCP server only answers Vixen's agents, and coding agents while “Use Vixen in your coding agents” is on in Vixen's Settings."
+    );
 }
 
 #[test]

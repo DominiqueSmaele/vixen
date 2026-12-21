@@ -44,6 +44,7 @@
 - **Review the change** with inline comments that go back to the agent, then commit, merge or open a pull request. Vixen tells the agent about failed checks and review comments on its pull request.
 - **A map of your code:** agents look up a project's folders, a file's outline, where something is defined and who uses it, instead of reading whole files. The map is kept per project, shared by all its worktrees, and stays up to date with each agent's changes. It reads Rust, TypeScript, JavaScript, PHP, Python and Go.
 - **Built in:** a terminal in the agent's worktree (<kbd>⌘</kbd> <kbd>J</kbd>), a headless browser for agents to try their app, and a palette to find any task (<kbd>⌘</kbd> <kbd>K</kbd>).
+- **Your own coding agents too:** switch on _Use Vixen in your coding agents (MCP)_ in Settings, and Claude Code, Codex and Cursor get Vixen's caught mail, services, webhooks, browser and code map, for the project you're in.
 
 ### ✉️ A mail catcher
 

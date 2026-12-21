@@ -5,6 +5,7 @@
 
 import { agentState } from './agents.ts';
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
+import type { ClientStatus } from './rust/ClientStatus.ts';
 import type { CliView } from './rust/CliView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
@@ -399,10 +400,15 @@ function toolsSectionHtml(view: SettingsView): string {
         sectionHtml(
             'Integrations',
             rowHtml(
-                'GitHub pull requests',
-                'Tell agents about failed checks and review comments.',
-                toggleHtml('watch_pull_requests', view.preferences.watch_pull_requests ?? true),
+                'Use Vixen in your coding agents (MCP)',
+                escapeHtml(Settings.codingAgentsHelp(view.preferences.coding_agents_mcp, view.coding_agents)),
+                toggleHtml('coding_agents_mcp', view.preferences.coding_agents_mcp),
             ) +
+                rowHtml(
+                    'GitHub pull requests',
+                    'Tell agents about failed checks and review comments.',
+                    toggleHtml('watch_pull_requests', view.preferences.watch_pull_requests ?? true),
+                ) +
                 rowHtml(
                     'Linear',
                     view.linear_key_hint ? `Key ends in <span class="mono">${escapeHtml(view.linear_key_hint)}</span>.` : 'Add an API key to start tasks from Linear issues.',
@@ -1152,6 +1158,20 @@ async function setOpenAtLogin(enabled: boolean): Promise<void> {
     }
 }
 
+/** Add Vixen to Claude Code, Codex and Cursor, or take it out; the row says how each stands. */
+async function setCodingAgents(enabled: boolean): Promise<void> {
+    const view = loaded();
+    const previous = view.preferences;
+    view.preferences = Settings.withPreference(previous, 'coding_agents_mcp', enabled);
+    renderSettings();
+    try {
+        view.coding_agents = await call<ClientStatus[]>('set_coding_agents_mcp', { enabled });
+    } catch {
+        view.preferences = previous;
+    }
+    renderSettings();
+}
+
 function saveInstructionsSoon(text: string): void {
     // Kept at once, so a setting changed meanwhile draws and saves them as typed.
     loaded().preferences = Settings.withPreference(loaded().preferences, 'instructions', text);
@@ -1427,6 +1447,7 @@ function bindSettingsEvents() {
         if (data.togglePref) {
             const key = data.togglePref;
             if (key === 'open_at_login') void setOpenAtLogin(!loaded().open_at_login);
+            else if (key === 'coding_agents_mcp') void setCodingAgents(!loaded().preferences.coding_agents_mcp);
             else {
                 const values: Record<string, unknown> = loaded().preferences;
                 void savePreference(key, !values[key]);

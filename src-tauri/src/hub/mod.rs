@@ -3,6 +3,7 @@
 
 mod browser;
 mod code;
+mod external;
 pub mod http;
 mod mail_api;
 mod tasks;
@@ -48,8 +49,11 @@ pub struct Hub {
     browser: OnceLock<Arc<crate::browser::Browser>>,
     /// The webhooks Vixen caught for apps on this Mac.
     webhooks: OnceLock<Arc<crate::webhooks::Webhooks>>,
-    /// Each caller's secret for the MCP endpoint, so one agent can't act as another.
-    tokens: Mutex<HashMap<String, Caller>>,
+    /// Each agent's secret for the MCP endpoint, so one agent can't act as another.
+    tokens: Mutex<HashMap<String, AgentCaller>>,
+    /// The secret coding agents outside Vixen sign in with, while the user has that switch on.
+    /// It is never one of `tokens`, and gets only `external`'s tools.
+    external_token: Mutex<Option<String>>,
     port: AtomicU16,
     mail_events: broadcast::Sender<MailSummary>,
     /// Tool calls still running, by the caller's token and JSON-RPC id, so they can be
@@ -90,16 +94,27 @@ impl Drop for ResearchToken<'_> {
 
 /// A tool call still running.
 struct RunningCall {
-    agent: String,
+    /// The agent it's for; None for a coding agent outside Vixen.
+    agent: Option<String>,
     abort: AbortHandle,
+}
+
+/// One of Vixen's agents calling the MCP endpoint.
+#[derive(Debug, Clone, PartialEq)]
+struct AgentCaller {
+    agent: String,
+    /// One of the agent's Task research sessions, which may only look.
+    research: bool,
 }
 
 /// Who is calling the MCP endpoint.
 #[derive(Debug, Clone, PartialEq)]
-struct Caller {
-    agent: String,
-    /// One of the agent's Task research sessions, which may only look.
-    research: bool,
+enum Caller {
+    Agent(AgentCaller),
+    /// A coding agent outside Vixen, with the folder it says it works in.
+    External {
+        directory: Option<String>,
+    },
 }
 
 impl Hub {
@@ -112,6 +127,7 @@ impl Hub {
             browser: OnceLock::new(),
             webhooks: OnceLock::new(),
             tokens: Mutex::new(HashMap::new()),
+            external_token: Mutex::new(None),
             port: AtomicU16::new(0),
             mail_events,
             calls: Mutex::new(HashMap::new()),
@@ -264,7 +280,7 @@ impl Hub {
 
     /// The token an agent's MCP client signs in with.
     pub fn token_for(&self, agent_id: &str) -> String {
-        let caller = Caller { agent: agent_id.to_string(), research: false };
+        let caller = AgentCaller { agent: agent_id.to_string(), research: false };
         let mut tokens = self.tokens.lock().unwrap();
         if let Some((token, _)) = tokens.iter().find(|(_, known)| **known == caller) {
             return token.clone();
@@ -278,7 +294,7 @@ impl Hub {
     /// the Task that holds it is cancelled midway.
     pub(crate) fn research_token(&self, agent_id: &str) -> ResearchToken<'_> {
         let token = random_token();
-        self.tokens.lock().unwrap().insert(token.clone(), Caller { agent: agent_id.to_string(), research: true });
+        self.tokens.lock().unwrap().insert(token.clone(), AgentCaller { agent: agent_id.to_string(), research: true });
         ResearchToken { hub: self, token }
     }
 
@@ -292,11 +308,42 @@ impl Hub {
         self.cancel_calls(agent_id);
     }
 
+    /// The token coding agents outside Vixen use; None stops it working, and ends their calls
+    /// still running.
+    pub fn set_external_token(&self, token: Option<&str>) {
+        // An empty or agent's token would let a stranger in, or let one act as an agent.
+        let token = token.filter(|token| !token.is_empty() && !self.tokens.lock().unwrap().contains_key(*token));
+        let changed = {
+            let mut external = self.external_token.lock().unwrap();
+            let changed = external.as_deref() != token;
+            *external = token.map(str::to_string);
+            changed
+        };
+        if changed {
+            self.calls.lock().unwrap().retain(|_, call| {
+                let external = call.agent.is_none();
+                if external {
+                    call.abort.abort();
+                }
+                !external
+            });
+        }
+    }
+
     /// The caller's token and who it belongs to.
     fn caller_for(&self, request: &Request) -> Option<(String, Caller)> {
         let token = request.header("authorization")?.strip_prefix("Bearer ")?.trim();
-        let caller = self.tokens.lock().unwrap().get(token).cloned()?;
-        Some((token.to_string(), caller))
+        if token.is_empty() {
+            return None;
+        }
+        if let Some(agent) = self.tokens.lock().unwrap().get(token).cloned() {
+            return Some((token.to_string(), Caller::Agent(agent)));
+        }
+        if self.external_token.lock().unwrap().as_deref() == Some(token) {
+            let directory = request.header(&external::DIRECTORY_HEADER.to_ascii_lowercase()).map(str::trim).filter(|directory| !directory.is_empty()).map(str::to_string);
+            return Some((token.to_string(), Caller::External { directory }));
+        }
+        None
     }
 
     /// The `--mcp-config` JSON that reaches the hub with `token`.
@@ -312,7 +359,7 @@ impl Hub {
     /// Cancel the agent's tool calls that are still running, its research sessions' too.
     pub fn cancel_calls(&self, agent_id: &str) {
         self.calls.lock().unwrap().retain(|_, call| {
-            let mine = call.agent == agent_id;
+            let mine = call.agent.as_deref() == Some(agent_id);
             if mine {
                 call.abort.abort();
             }
@@ -328,11 +375,33 @@ impl Hub {
             return Response::text(405, "Only POST");
         }
         let Some((token, caller)) = self.caller_for(request) else {
-            return Response::json(401, &json!({ "error": "This MCP server is only for Vixen's agents." }));
+            return Response::json(
+                401,
+                &json!({ "error": "This MCP server only answers Vixen's agents, and coding agents while “Use Vixen in your coding agents” is on in Vixen's Settings." }),
+            );
         };
         let Ok(message) = serde_json::from_slice::<Value>(&request.body) else {
             return Response::json(400, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } }));
         };
+        // Coding agents outside Vixen share one token, and each counts its request ids from the
+        // start: their session keeps their calls apart, so one can't cancel another's. Without a
+        // session, a call can't be told apart, so it can't be cancelled either.
+        let mut session = None;
+        let token = match &caller {
+            Caller::Agent(_) => token,
+            Caller::External { .. } => {
+                if let Some(known) = request.header("mcp-session-id") {
+                    format!("{token} {known}")
+                } else {
+                    let started = random_token();
+                    let scope = format!("{token} {started}");
+                    session = Some(started);
+                    scope
+                }
+            }
+        };
+        let initializes = |message: &Value| message["method"] == "initialize";
+        let starts_session = session.is_some() && (initializes(&message) || message.as_array().is_some_and(|batch| batch.iter().any(initializes)));
         let answers = match message {
             Value::Array(batch) => {
                 let mut answers = Vec::new();
@@ -345,10 +414,14 @@ impl Hub {
             }
             message => self.rpc(&token, &caller, &message).await,
         };
-        match answers {
+        let mut response = match answers {
             Some(answer) => Response::json(200, &answer),
             None => Response::empty(202),
+        };
+        if starts_session && let Some(session) = session {
+            response.headers.push(("mcp-session-id".into(), session));
         }
+        response
     }
 
     /// Answer one JSON-RPC message; notifications get no answer.
@@ -367,7 +440,10 @@ impl Hub {
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": SERVER_NAME, "title": "Vixen", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app, a headless browser to try it in, a map of the project's code, and its fellow agents."
+                "instructions": match caller {
+                    Caller::Agent(_) => "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app, a headless browser to try it in, a map of the project's code, and its fellow agents.",
+                    Caller::External { .. } => external::INSTRUCTIONS,
+                }
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(
@@ -394,6 +470,10 @@ impl Hub {
 
 impl Hub {
     fn specs_for(&self, caller: &Caller) -> Vec<Spec> {
+        let caller = match caller {
+            Caller::Agent(agent) => agent,
+            Caller::External { .. } => return external::specs(self),
+        };
         if !caller.research {
             return tools::specs(self, &caller.agent);
         }
@@ -409,6 +489,24 @@ impl Hub {
     /// a command it runs goes with it.
     async fn call_for(self: &Arc<Self>, token: &str, caller: &Caller, id: &Value, name: String, arguments: Value) -> Outcome {
         let key = (token.to_string(), id.to_string());
+        let caller = match caller {
+            Caller::Agent(agent) => agent,
+            Caller::External { directory } => {
+                // Its own tools, which take no agent: it can never act as one.
+                let (hub, directory) = (self.clone(), directory.clone());
+                let task = tokio::spawn(async move { external::call(&hub, directory.as_deref(), &name, &arguments).await });
+                self.calls.lock().unwrap().insert(key.clone(), RunningCall { agent: None, abort: task.abort_handle() });
+                // Switched off between signing in and here: `set_external_token` may have
+                // ended the running calls before this one was among them.
+                let signed_in = token.split(' ').next();
+                if self.external_token.lock().unwrap().as_deref() != signed_in {
+                    task.abort();
+                }
+                let outcome = task.await.unwrap_or_else(|_| fail("Stopped before it finished."));
+                self.calls.lock().unwrap().remove(&key);
+                return outcome;
+            }
+        };
         let (hub, caller_now) = (self.clone(), caller.clone());
         let task = tokio::spawn(async move {
             if let Some(refusal) = hub.agents().and_then(|agents| agents.refusal(&caller_now.agent, &name, &arguments)) {
@@ -428,7 +526,7 @@ impl Hub {
                 None => fail("The agent this subagent works for has stopped."),
             }
         });
-        self.calls.lock().unwrap().insert(key.clone(), RunningCall { agent: caller.agent.clone(), abort: task.abort_handle() });
+        self.calls.lock().unwrap().insert(key.clone(), RunningCall { agent: Some(caller.agent.clone()), abort: task.abort_handle() });
         let outcome = task.await.unwrap_or_else(|_| fail("Stopped before it finished."));
         self.calls.lock().unwrap().remove(&key);
         outcome

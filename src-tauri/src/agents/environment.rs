@@ -7,6 +7,9 @@ use std::net::TcpListener;
 use std::path::Path;
 
 /// Where agents' dev servers listen: one port each, from here up.
+/// What a task's app signs in to Vixen's mail catcher as, before the task's name: mail from
+/// these apps belongs to their task.
+pub const MAIL_USER_PREFIX: &str = "agent-";
 pub const FIRST_PORT: u16 = 8100;
 const LAST_PORT: u16 = 8999;
 
@@ -220,7 +223,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
     }
 
     // An SMTP username for mail sent to Vixen's catcher, so it can be traced to this agent.
-    let user = format!("agent-{}", inputs.slug);
+    let user = format!("{MAIL_USER_PREFIX}{}", inputs.slug);
     if let Some(smtp) = inputs.smtp_port {
         for MailKeys { port: port_key, hosts: host_keys, users: user_keys, passwords: password_keys } in MAIL_KEYS {
             let to_catcher = get(port_key).and_then(|port| port.parse::<u16>().ok()) == Some(smtp);

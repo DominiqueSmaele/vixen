@@ -71,7 +71,21 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value, credit: boo
     // What the agent would have read without this lookup, for what the code map saves.
     let kind = Kind::from_name(&text("kind"));
     let stands_in = lookup::stands_in_for(&snapshot, name, &text("path"), &text("name"), kind);
-    let answer = match name {
+    let answer = answer(snapshot, name, input).await;
+    if let Ok(found) = &answer
+        && credit
+    {
+        // It measures the files it stood in for: reading them is no work for the runtime's threads.
+        let (agent, chars) = (agent.to_string(), found.chars().count());
+        let _ = tokio::task::spawn_blocking(move || agents.credit_lookup(&agent, &stands_in, chars)).await;
+    }
+    answer
+}
+
+/// Answer a lookup in `snapshot`.
+pub async fn answer(snapshot: crate::code_map::Snapshot, name: &str, input: &Value) -> Result<String, String> {
+    let text = |key: &str| input[key].as_str().map(str::trim).unwrap_or_default().to_string();
+    match name {
         "code_map" => lookup::map(&snapshot, &text("path")),
         "code_outline" => match text("path") {
             path if path.is_empty() => Err("path is required: the file to outline.".into()),
@@ -94,15 +108,7 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value, credit: boo
             path => off_runtime(move || lookup::related(&snapshot, &path)).await,
         },
         _ => Err(format!("There is no Vixen tool called {name}.")),
-    };
-    if let Ok(found) = &answer
-        && credit
-    {
-        // It measures the files it stood in for: reading them is no work for the runtime's threads.
-        let (agent, chars) = (agent.to_string(), found.chars().count());
-        let _ = tokio::task::spawn_blocking(move || agents.credit_lookup(&agent, &stands_in, chars)).await;
     }
-    answer
 }
 
 async fn off_runtime(lookup: impl FnOnce() -> Result<String, String> + Send + 'static) -> Result<String, String> {
