@@ -1,6 +1,6 @@
 [package]
 name = "vixen"
-version = "0.0.9"
+version = "0.0.10"
 description = "Local mail catcher and service manager"
 license = "MIT"
 edition = "2024"
