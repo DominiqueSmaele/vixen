@@ -60,8 +60,9 @@ pub struct Browser {
     status: Mutex<BrowserStatus>,
     announce: Announce,
     /// One download at a time: agents that need the browser together wait for the same one.
+    /// Never taken while `running` is held.
     installing: tokio::sync::Mutex<()>,
-    /// The browser while it runs. Taken before `tabs` when both are wanted.
+    /// The browser while it runs. Taken after `installing` and before `tabs` when both are wanted.
     running: tokio::sync::Mutex<Option<Running>>,
     /// Each agent's tab, by agent id.
     tabs: Mutex<HashMap<String, Arc<Page>>>,
@@ -194,15 +195,22 @@ impl Browser {
 
     /// `owner`'s tab, opening the browser and the tab first if needed.
     pub async fn tab(self: &Arc<Self>, owner: &str) -> Result<Arc<Page>, String> {
+        // An agent with a tab gets it without waiting for another agent's download or launch.
+        if let Some(tab) = self.open_tab(owner) {
+            return Ok(tab);
+        }
+        // Downloaded before `running` is taken, so a download holds up nobody who already has a
+        // browser, and `installing` is never wanted while `running` is held.
+        let program = self.program().await?;
         let mut running = self.running.lock().await;
-        if let Some(tab) = self.tabs.lock().unwrap().get(owner).filter(|tab| !tab.is_closed()) {
-            return Ok(tab.clone());
+        if let Some(tab) = self.open_tab(owner) {
+            return Ok(tab);
         }
         if running.as_ref().is_none_or(|browser| browser.connection.is_closed()) {
             if let Some(stopped) = running.take() {
                 stopped.stop();
             }
-            *running = Some(self.launch().await?);
+            *running = Some(self.launch(&program).await?);
             self.watch_idle();
         }
         let Some(browser) = running.as_ref() else { return Err(cdp::STOPPED.into()) };
@@ -228,14 +236,13 @@ impl Browser {
         }
     }
 
-    async fn launch(&self) -> Result<Running, String> {
-        let program = self.program().await?;
+    async fn launch(&self, program: &std::path::Path) -> Result<Running, String> {
         let profile = std::env::temp_dir().join(format!("vixen-browser-{}-{}", std::process::id(), PROFILES.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&profile);
         let pipe_error = |e: std::io::Error| format!("Couldn't start the browser: {e}");
         let (child_reads, we_write) = std::io::pipe().map_err(pipe_error)?;
         let (we_read, child_writes) = std::io::pipe().map_err(pipe_error)?;
-        let mut command = tokio::process::Command::new(&program);
+        let mut command = tokio::process::Command::new(program);
         command.args(SWITCHES);
         // In an agent's sandbox (its tests start this browser) Chrome can't start a sandbox of its own.
         if std::env::var_os(crate::engine::sandbox::SANDBOXED_VARIABLE).is_some() {
@@ -336,5 +343,25 @@ mod status_tests {
 
         browser.remove().await.unwrap();
         assert_eq!(browser.status(), BrowserStatus::default());
+    }
+
+    /// A browser that isn't downloaded, with a tab for `owner` open on a fake one.
+    async fn with_a_tab(name: &str, owner: &str) -> (Arc<Browser>, Arc<Page>) {
+        let dir = std::env::temp_dir().join(format!("vixen-browser-{name}-{}", std::process::id()));
+        let browser = Browser::with_index(dir, "http://127.0.0.1:9/index.json".into(), Arc::new(|_: &BrowserStatus| {}));
+        let (connection, _) = page::tests::fake_browser("");
+        let tab = Page::create(connection, "").await.unwrap();
+        browser.tabs.lock().unwrap().insert(owner.to_string(), tab.clone());
+        (browser, tab)
+    }
+
+    #[tokio::test]
+    async fn an_agent_with_a_tab_gets_it_while_another_agent_waits_for_the_browser() {
+        let (browser, tab) = with_a_tab("busy", "agent-1").await;
+        let _another_agents_launch = browser.running.lock().await;
+
+        let got = tokio::time::timeout(Duration::from_secs(5), browser.tab("agent-1")).await.expect("it waited for the other agent").unwrap();
+
+        assert!(Arc::ptr_eq(&got, &tab));
     }
 }

@@ -496,11 +496,11 @@ fn navigation_error(url: &str, error: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A browser that answers every command, fails `failing`, and notes each method it was sent.
-    fn fake_browser(failing: &'static str) -> (Arc<Connection>, Arc<Mutex<Vec<Value>>>) {
+    pub(in crate::browser) fn fake_browser(failing: &'static str) -> (Arc<Connection>, Arc<Mutex<Vec<Value>>>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let (our_reader, our_writer) = tokio::io::split(ours);
