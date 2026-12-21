@@ -1376,13 +1376,18 @@ async function pickEffort(value: string): Promise<void> {
 /** Fetch the project's branches; the list changes as you work, so it's fetched each time. */
 /**
  * The branch the next agent starts from, and the branches it could: local ones with the
- * default first, then the most recent; and the remotes', such as origin/main.
+ * default first, then the most recent; and the remotes', such as origin/main. The default is
+ * what's pushed, origin/main, when the remote has it: then local main leads the local ones.
  */
 function baseBranches(project: Project | null): { value: string; current: string | null | undefined; local: string[]; remote: string[] } {
     const known = project ? agentState.branches[project.id] : undefined;
     const fallback = known?.default ?? project?.base_branch ?? '';
-    const local = [fallback, ...(known?.branches ?? []).filter((branch) => branch !== fallback)].filter(Boolean);
-    return { value: agentState.baseChoice ?? fallback, current: known?.current, local, remote: known?.remote ?? [] };
+    const remote = known?.remote ?? [];
+    const branches = known?.branches ?? [];
+    const pushed = remote.includes(fallback);
+    const first = pushed ? fallback.slice(fallback.indexOf('/') + 1) : fallback;
+    const local = [...(pushed && !branches.includes(first) ? [] : [first]), ...branches.filter((branch) => branch !== first)].filter(Boolean);
+    return { value: agentState.baseChoice ?? fallback, current: known?.current, local, remote };
 }
 
 const pickerChevron = '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>';

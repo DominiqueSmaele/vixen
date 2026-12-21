@@ -269,6 +269,14 @@ pub fn catch_up(repo: &Path, branch: &str) {
     }
 }
 
+/// How many commits `branch` has that `remote` doesn't, and the other way round. None when
+/// git can't compare them, such as when one doesn't exist.
+pub fn ahead_behind(repo: &Path, branch: &str, remote: &str) -> Option<(u32, u32)> {
+    let out = run(repo, &["rev-list", "--left-right", "--count", &format!("{branch}...{remote}")]).ok()?;
+    let mut counts = out.split_whitespace().map(|count| count.parse::<u32>().ok());
+    Some((counts.next()??, counts.next()??))
+}
+
 /// Move the local `branch` up to `remote` (such as origin/main), the way `git pull --ff-only`
 /// would, when it's only behind. Where `repo` has it checked out, git refuses rather than
 /// overwrite changes there that aren't committed. A branch checked out in another worktree

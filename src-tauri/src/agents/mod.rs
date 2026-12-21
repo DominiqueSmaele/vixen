@@ -428,7 +428,8 @@ pub struct Picks {
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct Branches {
-    /// Where new agents start unless another branch is picked: main.
+    /// Where new agents start unless another branch is picked: what's pushed, such as
+    /// origin/main, when the remote has it; else the local main.
     pub default: Option<String>,
     /// The branch the project's checkout is on.
     pub current: Option<String>,
@@ -1156,7 +1157,8 @@ impl AgentManager {
         let branches: Vec<String> = git::local_branches(&project.path)?.into_iter().filter(|branch| !branch.starts_with(BRANCH_PREFIX)).collect();
         let remote = remote_bases(&project.path);
         let current = git::current_branch(&project.path).ok();
-        Ok(Branches { default: Some(default_base(&branches, current.as_deref(), &project)), current, branches, remote })
+        let default = default_start(&project.path, &branches, &remote, current.as_deref(), &project);
+        Ok(Branches { default: Some(default), current, branches, remote })
     }
 
     /// A project by its id. The scratch project's repository is made the first time it's needed.
@@ -1267,16 +1269,23 @@ impl AgentManager {
             return self.create_reviewer(&project, prompt, parent.ok_or("A reviewer needs an agent to review.")?, choice, effort, reports);
         }
         let local = git::local_branches(&project.path)?;
+        let remote = remote_bases(&project.path);
         // A remote's branch, such as origin/main, starts from what's pushed; the agent merges
         // into the local branch of that name, made to follow the remote's if there isn't one.
+        let from_remote = |branch: String| -> Result<(String, Option<String>), String> {
+            match git::local_name(&branch) {
+                Some(name) if local.iter().any(|own| own == name) => Ok((name.to_string(), Some(branch))),
+                _ => Ok((git::track(&project.path, &branch)?, Some(branch))),
+            }
+        };
         let (base_branch, start_from) = match base_branch.filter(|branch| !branch.is_empty()) {
             Some(branch) if local.contains(&branch) => (branch, None),
-            Some(branch) if remote_bases(&project.path).contains(&branch) => match git::local_name(&branch) {
-                Some(name) if local.iter().any(|own| own == name) => (name.to_string(), Some(branch)),
-                _ => (git::track(&project.path, &branch)?, Some(branch)),
-            },
+            Some(branch) if remote.contains(&branch) => from_remote(branch)?,
             Some(branch) => return Err(format!("There's no branch '{branch}' in {}.", project.name)),
-            None => (default_base(&local, git::current_branch(&project.path).ok().as_deref(), &project), None),
+            None => match default_start(&project.path, &local, &remote, git::current_branch(&project.path).ok().as_deref(), &project) {
+                start if remote.contains(&start) => from_remote(start)?,
+                start => (start, None),
+            },
         };
         // Only now that nothing else refuses the task: committing changes the task below.
         if let Some(below) = &below {
@@ -2490,9 +2499,9 @@ impl AgentManager {
     /// with the files of its source's snapshot.
     async fn prepare_worktree(&self, id: &str, project: &Project, branch_from: archive::Branch, fork: Option<fork::Start>) -> Result<(), String> {
         let on_its_branch = branch_from != archive::Branch::New;
-        let (worktree, branch, base, picked) = self.with_agent(id, |saved| {
+        let (worktree, branch, base, start_from) = self.with_agent(id, |saved| {
             let agent = &saved.agent;
-            (agent.worktree.clone(), agent.branch.clone(), agent.start_from.clone().unwrap_or_else(|| agent.base_branch.clone()), agent.start_from.is_some())
+            (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.start_from.clone())
         })?;
         let repo = project.path.clone();
         let settings = project.settings.clone();
@@ -2506,22 +2515,10 @@ impl AgentManager {
                     fork::create_worktree(&repo, &target, &branch, &fork.snapshot)?;
                     (fork.base_commit, None)
                 }
-                // A remote branch picked by name starts from it as it is; a lead's branch is
-                // Vixen's own. Otherwise what was merged on the remote isn't left out.
-                (archive::Branch::New, None) if picked || base.starts_with(BRANCH_PREFIX) => (git::create_worktree(&repo, &target, &branch, &base)?, None),
+                // A lead's branch is Vixen's own: its team starts from it as it is.
+                (archive::Branch::New, None) if start_from.is_none() && base.starts_with(BRANCH_PREFIX) => (git::create_worktree(&repo, &target, &branch, &base)?, None),
                 (archive::Branch::New, None) => {
-                    let mut start = git::freshest_start(&repo, &base);
-                    let mut text = None;
-                    if start != base {
-                        // Pulled, both start from the same commit; if git refuses, the task still starts from the remote's.
-                        text = Some(if pull_base && git::fast_forward(&repo, &base, &start).is_ok() {
-                            let pulled = format!("Pulled {start} into your local {base} first.");
-                            start.clone_from(&base);
-                            pulled
-                        } else {
-                            format!("Started from {start}, which has commits your local {base} doesn't have yet. Pull {base} to get them in your own checkout too.")
-                        });
-                    }
+                    let (start, text) = starting_point(&repo, &base, start_from.as_deref(), pull_base);
                     let note = text.map(|text| Entry::Notice { text, is_error: false });
                     (git::create_worktree(&repo, &target, &branch, &start)?, note)
                 }
@@ -3957,6 +3954,53 @@ fn default_base(branches: &[String], current: Option<&str>, project: &Project) -
         .map(str::to_string)
         .or_else(|| current.map(str::to_string))
         .unwrap_or_else(|| project.base_branch.clone())
+}
+
+/// Where new agents start unless another branch is picked: what's pushed, such as origin/main,
+/// whenever the remote has it, so commits that are only local are left out of new tasks.
+/// Otherwise the local default branch. `remote` is what `remote_bases` lists.
+fn default_start(repo: &Path, local: &[String], remote: &[String], current: Option<&str>, project: &Project) -> String {
+    let has_main = |branches: &[String]| ["main", "master"].into_iter().any(|name| branches.iter().any(|branch| branch == name));
+    // Without a local main, origin's main still beats whatever happens to be checked out.
+    if !has_main(local)
+        && let Some(name) = ["origin/main", "origin/master"].into_iter().find(|name| remote.iter().any(|branch| branch == name))
+    {
+        return name.to_string();
+    }
+    let base = default_base(local, current, project);
+    git::remote_of(repo, &base).filter(|pushed| remote.contains(pushed)).unwrap_or(base)
+}
+
+/// Where a new task's branch off `base` starts from, and what to tell the user about it.
+/// Started from `remote` (origin/main), it's what's pushed: when the local `base` only lags
+/// behind, it's pulled first if `pull_base` says so, and commits that are only local are left
+/// out. Started from the local `base`, its commits are never left out (see `git::freshest_start`).
+fn starting_point(repo: &Path, base: &str, remote: Option<&str>, pull_base: bool) -> (String, Option<String>) {
+    let (start, only_behind) = if let Some(remote) = remote {
+        git::fetch_branch(repo, remote);
+        match git::ahead_behind(repo, base, remote) {
+            Some((0, behind)) if behind > 0 => (remote.to_string(), true),
+            Some((0, _)) | None => return (remote.to_string(), None),
+            Some(_) => {
+                let text = format!("Started from {remote}, what's pushed. Your local {base} has commits that aren't there; this task leaves them out.");
+                return (remote.to_string(), Some(text));
+            }
+        }
+    } else {
+        let start = git::freshest_start(repo, base);
+        let only_behind = start != base;
+        (start, only_behind)
+    };
+    if !only_behind {
+        return (start, None);
+    }
+    // Pulled, both start from the same commit; if git refuses, the task still starts from the remote's.
+    if pull_base && git::fast_forward(repo, base, &start).is_ok() {
+        (base.to_string(), Some(format!("Pulled {start} into your local {base} first.")))
+    } else {
+        let text = format!("Started from {start}, which has commits your local {base} doesn't have yet. Pull {base} to get them in your own checkout too.");
+        (start, Some(text))
+    }
 }
 
 /// How long Claude Code lets one of Vixen's tools run, in milliseconds. Its own default is a

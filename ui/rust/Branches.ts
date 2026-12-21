@@ -5,7 +5,8 @@
  */
 export type Branches = { 
 /**
- * Where new agents start unless another branch is picked: main.
+ * Where new agents start unless another branch is picked: what's pushed, such as
+ * origin/main, when the remote has it; else the local main.
  */
 default: string | null, 
 /**
