@@ -787,6 +787,15 @@ test('splitting big requests and pulling before a task starts are on until turne
     }
 });
 
+test('runtime context is off until turned on in Settings', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="runtime_context"]').getAttribute('aria-checked')`)).toBe('false');
+    await page.click('[data-toggle-pref="runtime_context"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.runtime_context === true)`, 'runtime context to be turned on');
+});
+
 test('the subagent model and clearing leftover folders can be changed in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

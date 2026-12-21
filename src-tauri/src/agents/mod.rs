@@ -121,6 +121,13 @@ pub trait AgentTools: Send + Sync + 'static {
     fn browser(&self) -> Option<Arc<crate::browser::Browser>> {
         None
     }
+    /// Where the agent's app reports what it did on each request, and the token it reports
+    /// with, for runtime context.
+    fn runtime_reporter(&self, _agent_id: &str) -> Option<(String, String)> {
+        None
+    }
+    /// Runtime context was turned off: what apps reported goes, and their tokens stop working.
+    fn runtime_context_off(&self) {}
 }
 
 /// What Vixen's tools need to serve a Claude Code agent that runs on them instead of its own.
@@ -681,6 +688,8 @@ pub struct AgentOptions {
     pub split_requests: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
+    /// Agents' apps report what they did on each request, and agents read it.
+    pub runtime_context: bool,
 }
 
 impl Default for AgentOptions {
@@ -706,6 +715,7 @@ impl Default for AgentOptions {
             pull_base: false,
             split_requests: false,
             linear: None,
+            runtime_context: false,
         }
     }
 }
@@ -873,11 +883,18 @@ impl AgentManager {
 
     /// Used from the next time an agent's process starts; a running process keeps its settings.
     pub fn set_options(&self, options: AgentOptions) {
-        let turned_off = !options.code_map;
-        let was_on = std::mem::replace(&mut *self.options.lock().unwrap(), options).code_map;
+        let (turned_off, runtime_off) = (!options.code_map, !options.runtime_context);
+        let was = std::mem::replace(&mut *self.options.lock().unwrap(), options);
         // Turned off, the code map keeps nothing about the projects' code.
-        if was_on && turned_off {
+        if was.code_map && turned_off {
             self.code_maps.forget_all();
+        }
+        // Turned off, nothing apps reported is kept, and nothing more is taken.
+        if was.runtime_context
+            && runtime_off
+            && let Some(tools) = self.tools.get()
+        {
+            tools.runtime_context_off();
         }
         // A higher limit makes room for waiting tasks.
         self.start_queued();
@@ -2008,7 +2025,18 @@ impl AgentManager {
         let project = self.project(&project_id)?;
         let command =
             environment::dev_command(&project.settings.dev_command, &worktree).ok_or("Vixen can't tell how to run this app. Set a dev command in the project's settings.")?;
-        let variables = self.script_env(id)?;
+        let mut variables = self.script_env(id)?;
+        // Without its reporter the app still starts; its output says why requests aren't recorded.
+        let mut logs = VecDeque::from([format!("$ {command}")]);
+        match self.runtime_env(id, &variables) {
+            Ok(added) => {
+                for (key, value) in added {
+                    variables.retain(|(k, _)| *k != key);
+                    variables.push((key, value));
+                }
+            }
+            Err(error) => logs.push_back(format!("[Vixen] Runtime context won't record this app's requests: {error}")),
+        }
 
         let mut child = Command::new("/bin/bash")
             .args(["-c", &command])
@@ -2024,7 +2052,7 @@ impl AgentManager {
             .map_err(|e| format!("Couldn't start the app: {e}"))?;
         let pid = child.id().unwrap_or_default();
         let token = new_token();
-        self.dev.lock().unwrap().insert(id.to_string(), DevServer { pid, token, logs: VecDeque::from([format!("$ {command}")]) });
+        self.dev.lock().unwrap().insert(id.to_string(), DevServer { pid, token, logs });
         for stream in [
             child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
             child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -2082,6 +2110,21 @@ impl AgentManager {
             }
         }
         self.host.emit("dev-server-log", json!(DevServerLog { agent_id: id, line: &line }));
+    }
+
+    /// What the agent's dev server gets so its app reports each request, while runtime context
+    /// is on; nothing while it's off.
+    fn runtime_env(&self, id: &str, env: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+        if !self.runtime_context_on() {
+            return Ok(Vec::new());
+        }
+        let Some((url, token)) = self.tools.get().and_then(|tools| tools.runtime_reporter(id)) else { return Ok(Vec::new()) };
+        crate::runtime_context::reporter_env(&self.runtime_context_dir(id), &url, &token, env)
+    }
+
+    /// Where the files that load the runtime reporter into the agent's app live.
+    fn runtime_context_dir(&self, id: &str) -> PathBuf {
+        self.data_dir.join("runtime_context").join(id)
     }
 
     /// The environment setup scripts and the dev server run with: the login shell's, plus
@@ -3107,6 +3150,11 @@ impl AgentManager {
         self.options.lock().unwrap().code_map
     }
 
+    /// Whether agents' apps report what they did on each request, and agents get the tools to read it.
+    pub fn runtime_context_on(&self) -> bool {
+        self.options.lock().unwrap().runtime_context
+    }
+
     /// Whether agents the user started may suggest splitting a request into tasks, and start them.
     pub fn split_requests_on(&self) -> bool {
         self.options.lock().unwrap().split_requests
@@ -3444,6 +3492,7 @@ impl AgentManager {
         self.start_queued();
         self.remove_saved(id);
         let _ = std::fs::remove_file(self.history_file(id));
+        let _ = std::fs::remove_dir_all(self.runtime_context_dir(id));
         self.forget_images(id);
         self.host.emit("agent-removed", json!(AgentRemoved { id }));
         self.host.attention_changed();

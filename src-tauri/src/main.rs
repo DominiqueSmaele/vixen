@@ -16,6 +16,7 @@ mod providers;
 mod pty;
 mod real_path;
 mod reports;
+mod runtime_context;
 mod schedules;
 mod screenshot;
 mod secrets;

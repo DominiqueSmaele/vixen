@@ -73,7 +73,12 @@ pull_base_branch: boolean,
 /**
  * Agents suggest one task per feature when asked for several at once, and start them.
  */
-split_requests: boolean, editor: string, terminal: string, 
+split_requests: boolean, 
+/**
+ * Tasks' apps report their queries, logs, jobs, dumps and HTTP calls for agents to read.
+ * Off unless the user turns it on, in older settings too.
+ */
+runtime_context: boolean, editor: string, terminal: string, 
 /**
  * Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
  */
