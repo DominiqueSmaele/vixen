@@ -1009,6 +1009,8 @@ if (!page.__TAURI__) {
             if (message) refused.set(command, { message, left: times });
             else refused.delete(command);
         },
+        /** Let the oldest held call of `command` finish, holding back the rest. */
+        releaseOldest: (command: string) => held.get(command)?.shift()?.(),
         /** Let held calls of `command` finish, oldest first unless `newestFirst`, as answers that cross. */
         release: (command: string, newestFirst = false) => {
             const waiting = held.get(command) ?? [];

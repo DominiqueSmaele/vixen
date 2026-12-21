@@ -563,6 +563,22 @@ test('a task with a worktree shows its branch, app and Changes', async () => {
     expect(await page.text('#agent-main')).toContain('confirmation page');
 });
 
+test('Changes keeps loading for the open task while the task before’s changes answer late', async () => {
+    const task = (id: string, title: string) => agent({ id, project_id: 'shop', title, base_commit: 'abc123', changed_files: ['server.js'] });
+    const page = await open({ agents: [task('first', 'Serve the confirmation page'), task('other', 'Tidy the server')] });
+    await page.eval(`window.vixenFake.hold('agent_diff')`);
+    await openTask(page, 'first');
+    await page.waitFor(`window.vixenFake.callsOf('agent_diff').length === 1`, 'the first task’s changes to load');
+    await openTask(page, 'other');
+    await page.waitFor(`window.vixenFake.callsOf('agent_diff').length === 2`, 'the other task’s changes to load');
+    await page.eval(`window.vixenFake.releaseOldest('agent_diff')`);
+    // What the late answer would change shows within a frame or two.
+    await sleep(200);
+    expect(await page.eval<boolean>(`!!document.querySelector('.panel-row[data-agent-view="changes"] .spinner')`), 'still loading').toBe(true);
+    await page.eval(`window.vixenFake.release('agent_diff')`);
+    await page.waitFor(`!document.querySelector('.panel-row[data-agent-view="changes"] .spinner')`, 'the changes to load');
+});
+
 test('Changes loads again while the agent works, once an edit finishes', async () => {
     const page = await open();
     await openTask(page, 'ready');

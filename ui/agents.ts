@@ -2180,6 +2180,9 @@ function fileDiffHtml(file: FileDiff, comments: DiffComment[] = []): string {
 /** A diff load waiting for a burst of tool calls to settle. */
 let diffRefresh: ReturnType<typeof setTimeout> | undefined;
 
+/** The newest diff load: an older one answering later, or for a task no longer open, is dropped. */
+let diffRequest = 0;
+
 async function loadDiff(): Promise<void> {
     const agent = selectedAgent();
     if (!agent) return;
@@ -2188,25 +2191,30 @@ async function loadDiff(): Promise<void> {
         renderDiff();
         return;
     }
+    const request = ++diffRequest;
+    const current = () => request === diffRequest && selectedAgent()?.id === agent.id;
     agentState.diffLoading = true;
     renderSidePanel();
     try {
         const diff = await call<FileDiff[]>('agent_diff', { id: agent.id });
-        if (selectedAgent()?.id === agent.id) {
+        if (current()) {
             agentState.diff = diff;
             agentState.diffFor = agent.id;
             agentState.diffError = null;
         }
     } catch (error) {
-        if (selectedAgent()?.id === agent.id) {
+        if (current()) {
             agentState.diff = null;
             agentState.diffFor = agent.id;
             agentState.diffError = error instanceof Error ? error.message : String(error);
         }
     } finally {
-        agentState.diffLoading = false;
-        renderSidePanel();
-        renderDiff();
+        // Only the newest load says when loading is over.
+        if (request === diffRequest) {
+            agentState.diffLoading = false;
+            renderSidePanel();
+            renderDiff();
+        }
     }
 }
 
