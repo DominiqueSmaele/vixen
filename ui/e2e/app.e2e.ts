@@ -1630,6 +1630,42 @@ test('a database list that arrives after another server’s drawer opened stays 
     await page.waitFor(`!document.querySelector('#db-list [data-snapshot]:disabled')`, 'the snapshot to finish');
 });
 
+test('a service’s port and the outgoing server’s port are only saved when they are ports', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="services"]');
+    // Its port can only change while it's stopped.
+    const mysql = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_services')`)).find((service) => service.id === 'mysql');
+    await page.emit('service-changed', { ...mysql, status: { state: 'stopped' } });
+    await page.waitFor(`!document.querySelector('[data-port="mysql"]').disabled`, 'MySQL to stop');
+    await page.click('[data-port="mysql"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the port dialog');
+    await page.eval(`document.querySelector('#dialog-body input').value = ''`);
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Use a port between 1024 and 65535.')`, 'the port to be refused');
+    await page.click('[data-port="mysql"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the port dialog again');
+    await page.eval(`document.querySelector('#dialog-body input').value = '3307'`);
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('set_service_port').length === 1`, 'the port to be saved');
+    expect(await page.calls('set_service_port')).toEqual([{ id: 'mysql', port: 3307 }]);
+
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="mail"]');
+    await page.click('#relay-form input[name="host"]');
+    await page.type('smtp.example.com');
+    await page.eval(`document.querySelector('#relay-form input[name="port"]').value = '99999'`);
+    await page.click('#relay-form button[type="submit"]');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Use a port between 1 and 65535')`, 'the relay port to be refused');
+    expect(await page.calls('save_relay')).toEqual([]);
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+    await page.eval(`document.querySelector('#relay-form input[name="port"]').value = '25'`);
+    await page.click('#relay-form button[type="submit"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_relay').length === 1`, 'the outgoing server to be saved');
+    expect(((await page.calls('save_relay'))[0] as { relay: { port: number } }).relay.port).toBe(25);
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
 test('Redis shows its databases 0 to 15 with the task each belongs to, their keys and values, and MongoDB its documents a page at a time', async () => {
     const owner = agent({
         id: 'owner',

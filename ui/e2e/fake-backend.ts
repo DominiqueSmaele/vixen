@@ -496,6 +496,8 @@ const quiet = new Set([
     'stop_agent',
     'send_to_agent',
     'take_snapshot',
+    'set_service_port',
+    'save_relay',
     'mark_all_read',
     'delete_mail',
     'clear_mails',

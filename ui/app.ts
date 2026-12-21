@@ -958,8 +958,12 @@ async function changePort(id: string): Promise<void> {
         ],
     });
     if (!result) return;
-
-    await call('set_service_port', { id, port: Number(result.value) });
+    const port = SettingsLogic.parsePort(result.value);
+    if (port === null) {
+        toast(SettingsLogic.PORT_PROBLEM, 'error');
+        return;
+    }
+    await call('set_service_port', { id, port });
 }
 
 /** The versions that can run beside a service, as a menu under its button. */

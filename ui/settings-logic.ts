@@ -246,6 +246,9 @@ function withPreference<T extends object>(preferences: T, key: string, value: un
 }
 
 /** A valid SMTP port, or null. Ports below 1024 need root on macOS. */
+/** What a port field that holds no usable port says. */
+const PORT_PROBLEM = 'Use a port between 1024 and 65535.';
+
 function parsePort(value: string | null | undefined): number | null {
     const text = String(value ?? '').trim();
     if (!/^\d+$/.test(text)) return null;
@@ -480,6 +483,18 @@ function choiceKind(value: string, groups: ChoiceGroup[]): string | null {
 const RELAY_PORTS: Record<string, number> = { starttls: 587, tls: 465, none: 25 };
 
 /** The port to show once `security` is picked: the usual one, unless the user typed their own. */
+/**
+ * The outgoing server's port as typed, or null when it isn't one. Left empty, it's the usual
+ * port for `security`. Mail servers listen below 1024 too, such as on 25 and 587.
+ */
+function parseRelayPort(value: string | null | undefined, security: string): number | null {
+    const text = String(value ?? '').trim();
+    if (!text) return relayPort(security, null);
+    if (!/^\d+$/.test(text)) return null;
+    const port = Number(text);
+    return port >= 1 && port <= 65535 ? port : null;
+}
+
 function relayPort(security: string, current: number | null): number {
     const usual = Object.values(RELAY_PORTS);
     return current && !usual.includes(current) ? current : (RELAY_PORTS[security] ?? 587);
@@ -567,6 +582,7 @@ export {
     CLEAN_UP_DAYS,
     isView,
     relayPort,
+    parseRelayPort,
     relayHelp,
     appearances,
     efforts,
@@ -603,6 +619,7 @@ export {
     choiceKind,
     withPreference,
     parsePort,
+    PORT_PROBLEM,
     sections,
     sectionOrDefault,
     baseModelId,

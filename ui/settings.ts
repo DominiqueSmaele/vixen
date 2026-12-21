@@ -655,9 +655,14 @@ async function saveRelay(form: HTMLFormElement): Promise<void> {
         return input instanceof HTMLInputElement ? input.value.trim() : '';
     };
     const view = loaded();
+    const port = Settings.parseRelayPort(field('port'), field('security'));
+    if (port === null) {
+        toast('Use a port between 1 and 65535, or leave it empty for the usual one.', 'error');
+        return;
+    }
     const relay = {
         host: field('host'),
-        port: Number(field('port')) || 0,
+        port,
         security: field('security'),
         username: field('username'),
         from: field('from'),
@@ -1161,7 +1166,7 @@ function saveInstructionsSoon(text: string): void {
 async function applySmtpPort(): Promise<void> {
     const port = Settings.parsePort($<HTMLInputElement>('#smtp-port')?.value);
     if (port == null) {
-        toast('Use a port between 1024 and 65535', 'error');
+        toast(Settings.PORT_PROBLEM, 'error');
         return;
     }
     const status = await call<MailServerStatus>('set_smtp_port', { port });
