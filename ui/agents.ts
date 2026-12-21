@@ -1846,6 +1846,21 @@ function planCardHtml(entry: Agents.PermissionEntry, agent: AgentView): string {
         </div>`;
 }
 
+/** Questions answered, as an agent's id and the request's: their buttons may show until the agent's next update. */
+const answered = new Set<string>();
+
+/**
+ * Answer a permission question or plan once: a double click, Deny right after Allow, or a click
+ * before the buttons go sends nothing more. One that couldn't be sent can be answered again.
+ */
+async function answerOnce(question: string, send: () => Promise<unknown>): Promise<void> {
+    if (answered.has(question)) return;
+    await once(`answer:${question}`, async () => {
+        // False: nothing was sent yet, as a plan sent back without a word on what should change.
+        if ((await send()) !== false) answered.add(question);
+    }).catch(() => {});
+}
+
 /** Approve a plan in the mode picked on its card, as the user may have edited it. */
 async function approvePlan(agent: AgentView, requestId: string): Promise<void> {
     const draft = planDraft(agent.id, requestId);
@@ -1854,15 +1869,16 @@ async function approvePlan(agent: AgentView, requestId: string): Promise<void> {
     delete agentState.planDrafts[planDraftKey(agent.id, requestId)];
 }
 
-/** Send a plan back with what should change; an empty note asks for one first. */
-async function revisePlan(agent: AgentView, requestId: string): Promise<void> {
+/** Send a plan back with what should change; an empty note asks for one first, and gives false. */
+async function revisePlan(agent: AgentView, requestId: string): Promise<boolean> {
     const draft = planDraft(agent.id, requestId);
     if (!draft.feedback.trim()) {
         $<HTMLTextAreaElement>(`[data-plan-feedback="${CSS.escape(requestId)}"]`)?.focus();
-        return;
+        return false;
     }
     await call('revise_plan', { id: agent.id, requestId, feedback: draft.feedback });
     delete agentState.planDrafts[planDraftKey(agent.id, requestId)];
+    return true;
 }
 
 /** How to find a plan's text box again after a re-render, or null for any other box. */
@@ -3169,8 +3185,7 @@ function bindAgentEvents(): void {
             editor?.focus();
             return;
         }
-        // A question is answered once: a double click, or Deny right after Allow, sends nothing more.
-        const answer = (requestId: string, send: () => Promise<void>) => once(`answer:${agent?.id}:${requestId}`, send).catch(() => {});
+        const answer = (requestId: string, send: () => Promise<unknown>) => answerOnce(`${agent?.id}:${requestId}`, send);
         if (target.dataset.planApprove && agent) {
             const requestId = target.dataset.planApprove;
             void answer(requestId, () => approvePlan(agent, requestId));
@@ -3257,7 +3272,7 @@ function bindAgentEvents(): void {
             event.preventDefault();
             const agent = selectedAgent();
             const requestId = target.dataset.planFeedback;
-            if (agent) once(`answer:${agent.id}:${requestId}`, () => revisePlan(agent, requestId)).catch(() => {});
+            if (agent) void answerOnce(`${agent.id}:${requestId}`, () => revisePlan(agent, requestId));
             return;
         }
         if (target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;

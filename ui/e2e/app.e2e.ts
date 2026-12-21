@@ -1459,6 +1459,24 @@ test('a permission question clicked twice, or Allow then Deny, is answered once'
     await page.eval(`window.vixenFake.release('answer_permission')`);
     await page.waitFor(`window.vixenFake.callsOf('answer_permission').length === 1`, 'the answer to be sent');
     expect(await page.calls('answer_permission')).toEqual([{ id: 'asking', requestId: 'r1', allow: true }]);
+    // The buttons stay until the agent's next update: a click now sends nothing either.
+    await page.click('[data-permission="r1"][data-allow="false"]');
+    await page.eval(`new Promise(resolve => setTimeout(resolve, 50))`);
+    expect(await page.calls('answer_permission')).toHaveLength(1);
+});
+
+test('a permission answer that could not be sent can be sent again', async () => {
+    const asking = agent({ id: 'asking', project_id: 'shop', title: 'Take card payments', base_commit: 'abc123', status: 'needs_you', pending_permissions: 1 });
+    const question: Entry = { kind: 'permission', request_id: 'r1', tool_name: 'Bash', summary: 'npm install stripe', input: { command: 'npm install stripe' }, decision: null };
+    const page = await open({ agents: [asking], transcripts: { asking: [{ kind: 'user', text: 'Take card payments.' }, question] } });
+    await openTask(page, 'asking');
+    await page.waitFor(`document.querySelector('[data-permission="r1"][data-allow="true"]')`, 'the question');
+    await page.eval(`window.vixenFake.refuse('answer_permission', 'The task stopped before the answer arrived.', 1)`);
+    await page.click('[data-permission="r1"][data-allow="true"]');
+    await page.waitFor(`document.querySelector('.toast')`, 'the refusal');
+    await page.eval(`document.querySelectorAll('.toast').forEach(toast => toast.remove())`);
+    await page.click('[data-permission="r1"][data-allow="true"]');
+    await page.waitFor(`window.vixenFake.callsOf('answer_permission').length === 2`, 'the second try');
 });
 
 test('a task waiting on a permission question says so and takes the answer', async () => {
