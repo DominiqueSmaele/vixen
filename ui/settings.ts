@@ -357,7 +357,7 @@ function agentsSectionHtml(view: SettingsView): string {
                 escapeHtml(Settings.permissionHelp(preferences.permission_mode)),
                 segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes),
             ) +
-                rowHtml('Sandbox commands', 'Commands can only write inside the agent’s worktree.', toggleHtml('sandbox', preferences.sandbox ?? true)) +
+                rowHtml('Sandbox commands', 'On Vixen’s tools, commands can only write inside the worktree.', toggleHtml('sandbox', preferences.sandbox ?? true)) +
                 rowHtml(
                     'Claude Code’s tools',
                     escapeHtml(Settings.claudeCodeToolsHelp(preferences.claude_code_tools)),
