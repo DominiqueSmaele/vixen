@@ -366,6 +366,7 @@ const preferences: Preferences = {
     code_map: true,
     pull_base_branch: true,
     split_requests: true,
+    runtime_context: false,
     editor: 'Visual Studio Code',
     terminal: 'Terminal',
     sound: '',

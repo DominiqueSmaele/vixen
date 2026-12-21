@@ -7511,3 +7511,128 @@ async fn only_task_files_load_and_one_that_doesnt_read_is_left_alone_with_the_fo
     assert_eq!(cleared, 0, "nobody can tell which folders it owns");
     assert!(theirs.exists());
 }
+
+// ---- Runtime context ----------------------------------------------------------------
+
+/// A dev command that writes the environment it got to `env-<task>.txt` beside the worktrees,
+/// then serves the worktree.
+fn env_recording_dev_command(fixture: &Fixture) {
+    let mut settings = fixture.manager.projects()[0].settings.clone();
+    settings.dev_command = format!("env > '{}/env-'\"$VIXEN_AGENT\".txt; exec python3 -m http.server $PORT --bind 127.0.0.1", fixture.test.root.display());
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+}
+
+/// The environment task `agent`'s dev server got, once it's running.
+async fn dev_server_env(fixture: &Fixture, agent: &Agent) -> Vec<(String, String)> {
+    fixture.manager.preview(&agent.id).await.unwrap();
+    let slug = agent.branch.strip_prefix(BRANCH_PREFIX).unwrap_or(&agent.branch).to_string();
+    let file = fixture.test.root.join(format!("env-{slug}.txt"));
+    fixture.wait_until(|| file.is_file()).await;
+    crate::agents::environment::parse(&std::fs::read_to_string(&file).unwrap())
+}
+
+/// Post a report the way an app's reporter does.
+async fn report(url: &str, token: &str, body: Value) -> u16 {
+    reqwest::Client::new().post(url).bearer_auth(token).json(&body).send().await.unwrap().status().as_u16()
+}
+
+/// What a Vixen tool said to an agent.
+async fn tool_text(port: u16, token: &str, name: &str, arguments: Value) -> String {
+    let called = mcp(port, token, "tools/call", json!({"name": name, "arguments": arguments})).await;
+    called["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn with_runtime_context_off_nothing_is_injected_into_the_app_and_no_tools_are_offered() {
+    let fixture = Fixture::new("runtime-off");
+    let (hub, port) = with_hub(&fixture, false).await;
+    env_recording_dev_command(&fixture);
+    let agent = fixture.manager.create(&fixture.project.id, "please-write the checkout page").unwrap().agent;
+    let agent = fixture.wait_for(&agent.id, AgentStatus::Idle).await.agent;
+
+    let env = dev_server_env(&fixture, &agent).await;
+    fixture.manager.stop_dev_server(&agent.id);
+
+    let keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
+    assert!(!keys.contains(&crate::runtime_context::TOKEN_KEY) && !keys.contains(&crate::runtime_context::URL_KEY), "{keys:?}");
+    assert!(!env.iter().any(|(key, value)| key.ends_with("INI_SCAN_DIR") && value.contains("runtime_context")), "PHP isn't told to load the reporter");
+    assert!(!fixture.test.root.join("data/runtime_context").join(&agent.id).exists(), "no reporter files are written");
+    assert!(!tool_names(port, &hub.token_for(&agent.id)).await.iter().any(|name| name.starts_with("request_")));
+    // Even a token handed out before can't leave anything.
+    let token = hub.runtime.token_for(&agent.id);
+    assert_eq!(report(&format!("http://127.0.0.1:{port}/runtime"), &token, json!({"url": "/"})).await, 403);
+    assert!(hub.runtime.list(&agent.id).is_empty());
+}
+
+#[tokio::test]
+async fn each_task_reads_only_what_its_own_app_reported_while_runtime_context_is_on() {
+    let fixture = Fixture::new("runtime-on");
+    let (hub, port) = with_hub(&fixture, false).await;
+    fixture.manager.set_options(AgentOptions { runtime_context: true, ..AgentOptions::default() });
+    env_recording_dev_command(&fixture);
+    let first = fixture.manager.create(&fixture.project.id, "please-write the checkout page").unwrap().agent;
+    let first = fixture.wait_for(&first.id, AgentStatus::Idle).await.agent;
+    let second = fixture.manager.create(&fixture.project.id, "please-write the login page").unwrap().agent;
+    let second = fixture.wait_for(&second.id, AgentStatus::Idle).await.agent;
+
+    let env = dev_server_env(&fixture, &first).await;
+    let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, value)| value.clone()).unwrap_or_default();
+    let (url, token) = (get(crate::runtime_context::URL_KEY), get(crate::runtime_context::TOKEN_KEY));
+    assert_eq!(url, format!("http://127.0.0.1:{port}/runtime"), "the endpoint is on this Mac only");
+    assert!(get("PHP_INI_SCAN_DIR").ends_with(&format!("runtime_context/{}/php", first.id)), "{}", get("PHP_INI_SCAN_DIR"));
+    let second_env = dev_server_env(&fixture, &second).await;
+    let second_token = second_env.iter().find(|(key, _)| key == crate::runtime_context::TOKEN_KEY).map(|(_, value)| value.clone()).unwrap();
+    assert_ne!(token, second_token, "each task's app reports with its own token");
+
+    let checkout = json!({"method": "POST", "url": "/checkout", "status": 500, "duration_ms": 42.0,
+        "queries": [{"sql": "select * from orders where id = 7", "duration_ms": 1.5, "connection": "mysql"}],
+        "logs": [{"level": "error", "message": "Payment failed", "context": "{\"order\":7}"}],
+        "jobs": [{"name": "App\\Jobs\\SendReceipt", "queue": "mails", "connection": "redis", "status": "queued"}],
+        "dumps": [{"text": "array:1 [\"total\" => 1999]", "source": "app/Http/Controllers/CheckoutController.php:31"}],
+        "http": [{"method": "POST", "url": "https://api.example.com/charges", "status": 402, "duration_ms": 30.0}]});
+    assert_eq!(report(&url, &token, checkout).await, 202);
+    assert_eq!(report(&url, &second_token, json!({"method": "GET", "url": "/login", "status": 200})).await, 202);
+    assert_eq!(report(&url, "not-a-token", json!({"url": "/sneaky"})).await, 401);
+    assert_eq!(report(&url, &hub.token_for(&first.id), json!({"url": "/sneaky"})).await, 401, "an agent's MCP token isn't a reporter's");
+    let from_page = reqwest::Client::new().post(&url).bearer_auth(&token).header("origin", "http://127.0.0.1:8100").json(&json!({})).send().await.unwrap();
+    assert_eq!(from_page.status().as_u16(), 403, "a web page can't post reports");
+
+    let first_mcp = hub.token_for(&first.id);
+    assert!(tool_names(port, &first_mcp).await.contains(&"request_read".to_string()));
+    assert!(tool_text(port, &first_mcp, "environment", json!({})).await.contains("Runtime context: on"));
+    let listed = tool_text(port, &first_mcp, "request_list", json!({})).await;
+    assert!(listed.starts_with("1 request newest first:") && listed.contains("POST /checkout → 500 in 42 ms"), "{listed}");
+    assert!(!listed.contains("/login") && !listed.contains("/sneaky"), "{listed}");
+    let read = tool_text(port, &first_mcp, "request_read", json!({})).await;
+    for part in [
+        "select * from orders where id = 7",
+        "- error: Payment failed  {\"order\":7}",
+        "App\\Jobs\\SendReceipt queued on redis/mails",
+        "CheckoutController.php:31",
+        "POST https://api.example.com/charges → 402",
+    ] {
+        assert!(read.contains(part), "{part} in {read}");
+    }
+    let first_id = hub.runtime.list(&first.id)[0].id.clone();
+    let second_mcp = hub.token_for(&second.id);
+    let theirs = mcp(port, &second_mcp, "tools/call", json!({"name": "request_read", "arguments": {"id": first_id}})).await;
+    assert_eq!(theirs["result"]["isError"], true, "another task's request is never shown: {theirs}");
+    assert!(tool_text(port, &second_mcp, "request_list", json!({})).await.contains("GET /login"));
+    assert!(tool_text(port, &second_mcp, "request_list", json!({"errors": true})).await.contains("No recorded request matches."));
+
+    // Discarded, a task's token stops working and what its app reported goes.
+    fixture.manager.discard(&second.id).await.unwrap();
+    assert_eq!(report(&url, &second_token, json!({"url": "/after"})).await, 401);
+    assert!(hub.runtime.list(&second.id).is_empty());
+    assert!(!fixture.test.root.join("data/runtime_context").join(&second.id).exists(), "its reporter files go too");
+
+    // Switched off, nothing gathered is kept and nothing more is taken.
+    fixture.manager.set_options(AgentOptions { runtime_context: false, ..AgentOptions::default() });
+    assert!(hub.runtime.list(&first.id).is_empty());
+    assert_eq!(report(&url, &token, json!({"url": "/later"})).await, 403);
+    assert!(!tool_names(port, &first_mcp).await.contains(&"request_list".to_string()));
+    fixture.manager.set_options(AgentOptions { runtime_context: true, ..AgentOptions::default() });
+    assert_eq!(report(&url, &token, json!({"url": "/later"})).await, 401, "its token was forgotten: the app reports again once restarted");
+    assert!(hub.runtime.list(&first.id).is_empty());
+    fixture.manager.stop_dev_server(&first.id);
+}

@@ -5,6 +5,7 @@ mod browser;
 mod code;
 pub mod http;
 mod mail_api;
+mod requests;
 mod tasks;
 pub mod team;
 mod tools;
@@ -26,6 +27,8 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
 
+/// Where the apps of Vixen's tasks send what they did on each request.
+pub const RUNTIME_PATH: &str = "/runtime";
 /// Where the hub listens unless that port is taken.
 pub const DEFAULT_PORT: u16 = 2580;
 /// The MCP server's name: Claude Code calls its tools `mcp__vixen__…`.
@@ -61,6 +64,8 @@ pub struct Hub {
     waited: Mutex<std::collections::HashSet<String>>,
     /// Whether the window's page has loaded and asked for the tasks.
     ui_loaded: std::sync::atomic::AtomicBool,
+    /// What each task's app reported doing on each request, while runtime context is on.
+    pub runtime: crate::runtime_context::RuntimeContext,
 }
 
 /// How long before a wait starts a mail may have arrived and still be the one it waits for.
@@ -117,6 +122,7 @@ impl Hub {
             calls: Mutex::new(HashMap::new()),
             waited: Mutex::new(std::collections::HashSet::new()),
             ui_loaded: std::sync::atomic::AtomicBool::new(false),
+            runtime: crate::runtime_context::RuntimeContext::default(),
         })
     }
 
@@ -155,6 +161,7 @@ impl Hub {
             "mcp": "/mcp",
             "mails": "/api/mails",
             "webhooks": "/api/webhooks",
+            "runtime": RUNTIME_PATH,
             "claude_code": agents.as_ref().and_then(|agents| agents.claude_path()).map(|path| path.display().to_string()),
             "agent_path": agents.as_ref().and_then(|agents| agents.agent_path()),
             "projects": agents.as_ref().map_or(0, |agents| agents.projects().len()),
@@ -246,11 +253,12 @@ impl Hub {
         // them without asking first, and any site can make a GET with an image, so what comes
         // from a browser is turned away. Test suites send neither header.
         let from_page = request.header("origin").is_some() || request.header("sec-fetch-site").is_some_and(|site| !matches!(site, "none" | "same-origin"));
-        if request.path.starts_with("/api/") && from_page {
-            return Response::text(403, "Vixen's mail and webhook APIs only answer programs, not web pages.");
+        if (request.path.starts_with("/api/") || request.path == RUNTIME_PATH) && from_page {
+            return Response::text(403, "Vixen's mail, webhook and runtime APIs only answer programs, not web pages.");
         }
         match request.path.as_str() {
             "/mcp" => self.mcp(&request).await,
+            RUNTIME_PATH => self.take_report(&request),
             "/" => Response::json(200, &self.status()),
             _ => match mail_api::answer(&self, &request).await {
                 Some(response) => response,
@@ -286,10 +294,37 @@ impl Hub {
         self.tokens.lock().unwrap().remove(token);
     }
 
-    /// The agent is gone: its tokens stop working and its calls still running end.
+    /// The agent is gone: its tokens stop working, its calls still running end, and what its
+    /// app reported goes.
     pub fn forget_agent(&self, agent_id: &str) {
         self.tokens.lock().unwrap().retain(|_, caller| caller.agent != agent_id);
         self.cancel_calls(agent_id);
+        self.runtime.forget(agent_id);
+    }
+
+    /// Where task `agent_id`'s app sends what it did on each request, and the token it sends with.
+    pub fn runtime_reporter(&self, agent_id: &str) -> Option<(String, String)> {
+        let port = self.port();
+        (port != 0).then(|| (format!("http://127.0.0.1:{port}{RUNTIME_PATH}"), self.runtime.token_for(agent_id)))
+    }
+
+    /// Keep a report from a task's app, under the task its token belongs to. Nothing is kept
+    /// while runtime context is off.
+    fn take_report(&self, request: &Request) -> Response {
+        if request.method != "POST" {
+            return Response::text(405, "Only POST");
+        }
+        if !self.agents().is_some_and(|agents| agents.runtime_context_on()) {
+            return Response::json(403, &json!({ "error": "Runtime context is off in Vixen's settings." }));
+        }
+        // Turning it off forgets every token after the switch flips, so a report that got
+        // past the check above meanwhile is either refused here or forgotten with the rest.
+        let token = request.header("authorization").and_then(|value| value.strip_prefix("Bearer ")).map(str::trim).unwrap_or_default();
+        match self.runtime.take(token, &request.body) {
+            Ok(id) => Response::json(202, &json!({ "id": id })),
+            Err(crate::runtime_context::Refused::Stranger) => Response::json(401, &json!({ "error": "This endpoint only takes reports from the apps of Vixen's tasks." })),
+            Err(crate::runtime_context::Refused::Unreadable(error)) => Response::json(400, &json!({ "error": error })),
+        }
     }
 
     /// The caller's token and who it belongs to.
@@ -500,6 +535,14 @@ impl AgentTools for HubTools {
 
     fn browser(&self) -> Option<Arc<crate::browser::Browser>> {
         self.0.browser().cloned()
+    }
+
+    fn runtime_reporter(&self, agent_id: &str) -> Option<(String, String)> {
+        self.0.runtime_reporter(agent_id)
+    }
+
+    fn runtime_context_off(&self) {
+        self.0.runtime.forget_all();
     }
 }
 
