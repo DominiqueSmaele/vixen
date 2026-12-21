@@ -38,7 +38,10 @@ pub struct RedisDatabase {
 #[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct RedisKey {
+    /// The key's name as text; bytes that aren't UTF-8 are shown replaced.
     pub name: String,
+    /// The key's exact bytes in base64, which opens its value whatever bytes it holds.
+    pub key: String,
     pub kind: String,
     #[ts(type = "number")]
     pub ttl: i64,
@@ -147,11 +150,12 @@ impl Resp {
 }
 
 /// A command as Redis reads it: an array of bulk strings.
-pub fn resp_command(args: &[&str]) -> Vec<u8> {
+pub fn resp_command(args: &[impl AsRef<[u8]>]) -> Vec<u8> {
     let mut out = format!("*{}\r\n", args.len()).into_bytes();
     for arg in args {
+        let arg = arg.as_ref();
         out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
-        out.extend_from_slice(arg.as_bytes());
+        out.extend_from_slice(arg);
         out.extend_from_slice(b"\r\n");
     }
     out
@@ -201,6 +205,11 @@ pub fn read_resp(reader: &mut impl BufRead, limit: usize) -> Result<Resp, String
     }
 }
 
+/// `command key rest…`, with the key as the bytes it is.
+fn key_command<'a>(command: &'a str, key: &'a [u8], rest: &[&'a str]) -> Vec<&'a [u8]> {
+    [command.as_bytes(), key].into_iter().chain(rest.iter().map(|arg| arg.as_bytes())).collect()
+}
+
 /// A connection to Redis on `port`, in database `db`.
 struct Redis {
     reader: BufReader<TcpStream>,
@@ -217,18 +226,23 @@ impl Redis {
     }
 
     fn call(&mut self, args: &[&str]) -> Result<Resp, String> {
-        self.call_within(args, usize::MAX)
+        self.send(args, usize::MAX)
+    }
+
+    /// Call `command` on `key`, whose name may hold any bytes, followed by `rest`.
+    fn call_key(&mut self, command: &str, key: &[u8], rest: &[&str]) -> Result<Resp, String> {
+        self.send(&key_command(command, key, rest), usize::MAX)
     }
 
     /// Call for some of a value's items, keeping the start of each; `cut` becomes true when one was longer.
-    fn call_items(&mut self, args: &[&str], cut: &mut bool) -> Result<Resp, String> {
-        let reply = self.call_within(args, MAX_ITEM_TEXT)?;
+    fn call_items(&mut self, command: &str, key: &[u8], rest: &[&str], cut: &mut bool) -> Result<Resp, String> {
+        let reply = self.send(&key_command(command, key, rest), MAX_ITEM_TEXT)?;
         *cut |= reply.holds_cut();
         Ok(reply)
     }
 
-    /// Call, keeping only the first `limit` bytes of each value in the reply.
-    fn call_within(&mut self, args: &[&str], limit: usize) -> Result<Resp, String> {
+    /// Send a command, keeping only the first `limit` bytes of each value in the reply.
+    fn send(&mut self, args: &[impl AsRef<[u8]>], limit: usize) -> Result<Resp, String> {
         self.reader.get_mut().write_all(&resp_command(args)).map_err(|e| format!("Vixen couldn't reach Redis: {e}"))?;
         match read_resp(&mut self.reader, limit)? {
             Resp::Error(error) => Err(format!("Redis said: {error}")),
@@ -280,7 +294,10 @@ fn redis_keys(port: u16, db: u32, pattern: &str) -> Result<RedisKeys, String> {
         let mut reply = redis.call(&["SCAN", &cursor, "MATCH", &pattern, "COUNT", "500"])?.items();
         let batch = if reply.len() == 2 { reply.pop().map(Resp::items).unwrap_or_default() } else { Vec::new() };
         cursor = reply.first().map(Resp::text).unwrap_or_default();
-        names.extend(batch.iter().map(Resp::text));
+        names.extend(batch.into_iter().filter_map(|name| match name {
+            Resp::Bulk(Some(bytes)) => Some(bytes),
+            _ => None,
+        }));
         if cursor == "0" || cursor.is_empty() || names.len() > MAX_KEYS {
             break;
         }
@@ -291,19 +308,19 @@ fn redis_keys(port: u16, db: u32, pattern: &str) -> Result<RedisKeys, String> {
     names.truncate(MAX_KEYS);
     let keys = names
         .into_iter()
-        .map(|name| {
-            let kind = redis.call(&["TYPE", &name])?.text();
-            let ttl = redis.call(&["TTL", &name])?.integer();
-            Ok(RedisKey { name, kind, ttl })
+        .map(|bytes| {
+            let kind = redis.call_key("TYPE", &bytes, &[])?.text();
+            let ttl = redis.call_key("TTL", &bytes, &[])?.integer();
+            Ok(RedisKey { name: String::from_utf8_lossy(&bytes).into_owned(), key: base64::engine::general_purpose::STANDARD.encode(&bytes), kind, ttl })
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(RedisKeys { keys, more })
 }
 
-fn redis_value(port: u16, db: u32, key: &str) -> Result<RedisValue, String> {
+fn redis_value(port: u16, db: u32, key: &[u8]) -> Result<RedisValue, String> {
     let mut redis = Redis::connect(port, Some(db))?;
-    let kind = redis.call(&["TYPE", key])?.text();
-    let ttl = redis.call(&["TTL", key])?.integer();
+    let kind = redis.call_key("TYPE", key, &[])?.text();
+    let ttl = redis.call_key("TTL", key, &[])?.integer();
     let last = (MAX_ITEMS - 1).to_string();
     let mut cut_item = false;
     let count = MAX_ITEMS.to_string();
@@ -312,38 +329,38 @@ fn redis_value(port: u16, db: u32, key: &str) -> Result<RedisValue, String> {
         "none" => return Err("That key is gone: it may have expired. Refresh the list.".into()),
         "string" => {
             // Only the start is fetched: a string can hold 512 MB.
-            let length = length(redis.call(&["STRLEN", key])?);
+            let length = length(redis.call_key("STRLEN", key, &[])?);
             let end = (MAX_TEXT - 1).to_string();
-            let start = match redis.call(&["GETRANGE", key, "0", &end])? {
+            let start = match redis.call_key("GETRANGE", key, &["0", &end])? {
                 Resp::Bulk(Some(bytes)) | Resp::Cut(bytes) => bytes,
                 _ => Vec::new(),
             };
             (length, Some(whole_characters(&start)), Vec::new())
         }
         "list" => {
-            let length = length(redis.call(&["LLEN", key])?);
-            let items = redis.call_items(&["LRANGE", key, "0", &last], &mut cut_item)?.items();
+            let length = length(redis.call_key("LLEN", key, &[])?);
+            let items = redis.call_items("LRANGE", key, &["0", &last], &mut cut_item)?.items();
             (length, None, items.iter().enumerate().map(|(index, item)| vec![index.to_string(), item.text()]).collect())
         }
         "hash" => {
-            let length = length(redis.call(&["HLEN", key])?);
-            let reply = redis.call_items(&["HSCAN", key, "0", "COUNT", &count], &mut cut_item)?.items();
+            let length = length(redis.call_key("HLEN", key, &[])?);
+            let reply = redis.call_items("HSCAN", key, &["0", "COUNT", &count], &mut cut_item)?.items();
             (length, None, pairs(reply.into_iter().nth(1).map(Resp::items).unwrap_or_default()))
         }
         "set" => {
-            let length = length(redis.call(&["SCARD", key])?);
-            let reply = redis.call_items(&["SSCAN", key, "0", "COUNT", &count], &mut cut_item)?.items();
+            let length = length(redis.call_key("SCARD", key, &[])?);
+            let reply = redis.call_items("SSCAN", key, &["0", "COUNT", &count], &mut cut_item)?.items();
             let mut members: Vec<Vec<String>> = reply.into_iter().nth(1).map(Resp::items).unwrap_or_default().iter().map(|member| vec![member.text()]).collect();
             members.sort();
             (length, None, members)
         }
         "zset" => {
-            let length = length(redis.call(&["ZCARD", key])?);
-            (length, None, pairs(redis.call_items(&["ZRANGE", key, "0", &last, "WITHSCORES"], &mut cut_item)?.items()))
+            let length = length(redis.call_key("ZCARD", key, &[])?);
+            (length, None, pairs(redis.call_items("ZRANGE", key, &["0", &last, "WITHSCORES"], &mut cut_item)?.items()))
         }
         "stream" => {
-            let length = length(redis.call(&["XLEN", key])?);
-            let entries = redis.call_items(&["XRANGE", key, "-", "+", "COUNT", &count], &mut cut_item)?.items();
+            let length = length(redis.call_key("XLEN", key, &[])?);
+            let entries = redis.call_items("XRANGE", key, &["-", "+", "COUNT", &count], &mut cut_item)?.items();
             let rows = entries
                 .into_iter()
                 .map(|entry| {
@@ -676,8 +693,10 @@ impl ServiceManager {
         Self::blocking(move || redis_keys(port, db, &pattern)).await
     }
 
+    /// The value of the key whose bytes are `key`, in base64 as the key list gives them.
     pub async fn redis_value(&self, id: &str, db: u32, key: String) -> Result<RedisValue, String> {
         let port = self.browsable(id, "redis")?;
+        let key = base64::engine::general_purpose::STANDARD.decode(key).map_err(|_| "Vixen doesn't know that key. Refresh the list.".to_string())?;
         Self::blocking(move || redis_value(port, db, &key)).await
     }
 
@@ -726,6 +745,8 @@ mod tests {
         let mut cut: &[u8] = b"$10\r\nabc";
         assert!(read_resp(&mut cut, usize::MAX).is_err());
         assert_eq!(resp_command(&["GET", "a b"]), b"*2\r\n$3\r\nGET\r\n$3\r\na b\r\n", "a key with a space stays one argument");
+        assert_eq!(key_command("TYPE", b"key\xe9", &[]), [b"TYPE".as_slice(), b"key\xe9"], "a key that isn't UTF-8 goes as its bytes");
+        assert_eq!(resp_command(&key_command("TTL", b"\xff", &[])), b"*2\r\n$3\r\nTTL\r\n$1\r\n\xff\r\n");
     }
 
     #[test]

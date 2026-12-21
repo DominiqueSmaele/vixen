@@ -647,11 +647,11 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                     .replace(/\*/g, '.*')
                     .replace(/\?/g, '.')}$`,
             );
-            const keys = (redisData[Number(args.db)] ?? []).filter((key) => glob.test(key.name)).map(({ name, kind, ttl }) => ({ name, kind, ttl }));
+            const keys = (redisData[Number(args.db)] ?? []).filter((key) => glob.test(key.name)).map(({ name, kind, ttl }) => ({ name, key: btoa(name), kind, ttl }));
             return { keys, more: false };
         }
         case 'redis_value': {
-            const key = (redisData[Number(args.db)] ?? []).find((candidate) => candidate.name === args.key);
+            const key = (redisData[Number(args.db)] ?? []).find((candidate) => btoa(candidate.name) === args.key);
             if (!key) throw 'That key is gone: it may have expired. Refresh the list.';
             return { kind: key.kind, ttl: key.ttl, cut: false, ...key.value };
         }
