@@ -349,6 +349,11 @@ function agentsSectionHtml(view: SettingsView): string {
                 toggleHtml('worktree_when_needed', preferences.worktree_when_needed ?? true),
             ) +
                 rowHtml('Code map', 'Agents look up your code instead of reading whole files.', toggleHtml('code_map', preferences.code_map ?? true)) +
+                rowHtml(
+                    'Auto-start dev servers',
+                    'When a task’s worktree is ready, and when you open it.',
+                    toggleHtml('auto_start_dev_servers', preferences.auto_start_dev_servers ?? false),
+                ) +
                 rowHtml('Split big requests', 'Agents suggest one task per feature you ask for.', toggleHtml('split_requests', preferences.split_requests ?? true)) +
                 rowHtml(
                     'Runtime context',

@@ -1133,6 +1133,27 @@ export const CHECK_PREFIX = '[Check] ';
 /** How often a project's check may fail in a row, as the project settings offer it. */
 export const CHECK_TRIES = [1, 2, 3, 5, 10];
 
+/** A project's choice to start each task's app by itself, as the project settings offer it. */
+export const AUTO_START_CHOICES = [
+    { value: '', label: 'As in Settings' },
+    { value: 'on', label: 'Always' },
+    { value: 'off', label: 'Never' },
+];
+
+/** The menu value for a project's auto-start setting: none follows the Settings page. */
+export function autoStartChoice(setting: boolean | null | undefined): string {
+    if (setting === true) return 'on';
+    if (setting === false) return 'off';
+    return '';
+}
+
+/** The project's auto-start setting for a menu value. */
+export function autoStartSetting(choice: string): boolean | null {
+    if (choice === 'on') return true;
+    if (choice === 'off') return false;
+    return null;
+}
+
 /** The check Vixen guessed from the project's test runner, offered while the field holds something else. */
 export function checkOffer(current: string, suggested: string | null | undefined): string | null {
     if (!suggested?.trim() || current.trim() === suggested.trim()) return null;

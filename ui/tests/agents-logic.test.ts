@@ -989,3 +989,10 @@ test('the pictures of a conversation are its messages’ images and its tools’
     ];
     expect(logic.imagePaths(entries)).toStrictEqual(['/data/a.png', '/data/b.png', '/data/shot.png']);
 });
+
+test('a project follows the Settings page for auto-start until it picks always or never', () => {
+    for (const setting of [null, true, false]) expect(logic.autoStartSetting(logic.autoStartChoice(setting))).toBe(setting);
+    expect(logic.autoStartChoice(undefined)).toBe('');
+    expect(logic.autoStartSetting('something else')).toBeNull();
+    expect(logic.AUTO_START_CHOICES.map((choice) => choice.value)).toEqual(['', 'on', 'off']);
+});

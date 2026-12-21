@@ -599,6 +599,8 @@ pub struct AgentManager {
     spending_file: Mutex<()>,
     /// Agents' apps running for a preview. Never locked while `agents` is wanted.
     dev: Mutex<HashMap<String, DevServer>>,
+    /// Tasks whose app the user stopped: auto-start leaves them alone until it's started again.
+    dev_stopped: Mutex<std::collections::HashSet<String>>,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     /// One setup at a time per agent that is only looking, while its first changes come in.
@@ -686,6 +688,9 @@ pub struct AgentOptions {
     /// Agents the user started suggest one task per feature when asked for several at once,
     /// and start those tasks once the user agrees.
     pub split_requests: bool,
+    /// Start a task's app when its worktree is ready and when it's opened, unless its
+    /// project says otherwise.
+    pub auto_start_dev_servers: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
     /// Agents' apps report what they did on each request, and agents read it.
@@ -714,6 +719,7 @@ impl Default for AgentOptions {
             code_map: true,
             pull_base: false,
             split_requests: false,
+            auto_start_dev_servers: false,
             linear: None,
             runtime_context: false,
         }
@@ -863,6 +869,7 @@ impl AgentManager {
             spending: Mutex::new(ledger),
             spending_file: Mutex::new(()),
             dev: Mutex::new(HashMap::new()),
+            dev_stopped: Mutex::new(std::collections::HashSet::new()),
             terminals: Mutex::new(HashMap::new()),
             setup_gates: Mutex::new(HashMap::new()),
             checkouts: Mutex::new(HashMap::new()),
@@ -2009,7 +2016,47 @@ impl AgentManager {
     }
 
     /// Start the agent's app in its worktree, unless it runs already. Returns its address.
+    /// Started on purpose, it's no longer one the user stopped.
     pub fn start_dev_server(self: &Arc<Self>, id: &str) -> Result<String, String> {
+        self.dev_stopped.lock().unwrap().remove(id);
+        self.spawn_dev_server(id)
+    }
+
+    /// Start the task's app when auto-start is on for its project, and it can run: its
+    /// worktree is ready, it has a port and a dev command, and the user didn't stop it. Called
+    /// when its worktree is ready and when the user opens the task. Turning auto-start off
+    /// never stops an app that runs.
+    pub fn auto_start_dev_server(self: &Arc<Self>, id: &str) {
+        let Ok((project_id, worktree, ready, has_port)) =
+            self.with_agent(id, |saved| (saved.agent.project_id.clone(), saved.agent.worktree.clone(), !saved.agent.base_commit.is_empty(), saved.agent.env.port.is_some()))
+        else {
+            return;
+        };
+        let Ok(project) = self.project(&project_id) else { return };
+        let everywhere = self.options.lock().unwrap().auto_start_dev_servers;
+        if !project.settings.auto_start_dev_server.unwrap_or(everywhere)
+            || !ready
+            || !has_port
+            || self.is_archived(id)
+            || self.dev_stopped.lock().unwrap().contains(id)
+            || environment::dev_command(&project.settings.dev_command, &worktree).is_none()
+        {
+            return;
+        }
+        if let Err(error) = self.spawn_dev_server(id)
+            && let Ok(index) = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: format!("Couldn't start the app by itself: {error}"), is_error: true }))
+        {
+            self.emit_entry(id, index);
+        }
+    }
+
+    /// The user stopped the task's app: auto-start leaves it stopped until it's started again.
+    pub fn stop_dev_server_for_user(&self, id: &str) {
+        self.dev_stopped.lock().unwrap().insert(id.to_string());
+        self.stop_dev_server(id);
+    }
+
+    fn spawn_dev_server(self: &Arc<Self>, id: &str) -> Result<String, String> {
         let (worktree, env, project_id, base_commit) =
             self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.env.clone(), saved.agent.project_id.clone(), saved.agent.base_commit.clone()))?;
         if self.is_archived(id) {
@@ -2038,6 +2085,12 @@ impl AgentManager {
             Err(error) => logs.push_back(format!("[Vixen] Runtime context won't record this app's requests: {error}")),
         }
 
+        // Looked at again and filled in under one lock, so two starts at once (opening the task
+        // while its worktree gets ready, say) never run the app twice on its one port.
+        let mut dev = self.dev.lock().unwrap();
+        if dev.contains_key(id) {
+            return Ok(url);
+        }
         let mut child = Command::new("/bin/bash")
             .args(["-c", &command])
             .current_dir(&worktree)
@@ -2052,7 +2105,8 @@ impl AgentManager {
             .map_err(|e| format!("Couldn't start the app: {e}"))?;
         let pid = child.id().unwrap_or_default();
         let token = new_token();
-        self.dev.lock().unwrap().insert(id.to_string(), DevServer { pid, token, logs });
+        dev.insert(id.to_string(), DevServer { pid, token, logs });
+        drop(dev);
         for stream in [
             child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
             child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -2458,6 +2512,9 @@ impl AgentManager {
                 saved.agent.status = AgentStatus::Working;
             }
         })?;
+        if let Some(manager) = self.this.upgrade() {
+            manager.auto_start_dev_server(id);
+        }
         Ok(())
     }
 
@@ -3488,6 +3545,7 @@ impl AgentManager {
         }
         self.start_gates.lock().unwrap().remove(id);
         self.setup_gates.lock().unwrap().remove(id);
+        self.dev_stopped.lock().unwrap().remove(id);
         self.agents.lock().unwrap().remove(id);
         self.start_queued();
         self.remove_saved(id);

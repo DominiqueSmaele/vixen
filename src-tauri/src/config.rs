@@ -356,6 +356,10 @@ pub struct Preferences {
     /// Agents suggest one task per feature when asked for several at once, and start them.
     #[serde(default = "yes")]
     pub split_requests: bool,
+    /// Start a task's app when its worktree is ready and when the task is opened. Projects
+    /// with their own setting keep it.
+    #[serde(default)]
+    pub auto_start_dev_servers: bool,
     /// Tasks' apps report their queries, logs, jobs, dumps and HTTP calls for agents to read.
     /// Off unless the user turns it on, in older settings too.
     #[serde(default)]
@@ -411,6 +415,7 @@ impl Default for Preferences {
             code_map: true,
             pull_base_branch: true,
             split_requests: true,
+            auto_start_dev_servers: false,
             runtime_context: false,
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
@@ -656,6 +661,7 @@ mod tests {
         assert!(preferences.code_map, "and the code map on");
         assert!(preferences.pull_base_branch, "and the base branch pulled before a task starts");
         assert!(preferences.split_requests, "and big requests split into tasks");
+        assert!(!preferences.auto_start_dev_servers, "and no app started by itself");
         assert!(!preferences.runtime_context, "and runtime context off, so nothing is added to their apps");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert!(preferences.check_for_updates, "and Vixen looking for updates");

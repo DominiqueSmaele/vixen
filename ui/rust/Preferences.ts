@@ -75,6 +75,11 @@ pull_base_branch: boolean,
  */
 split_requests: boolean, 
 /**
+ * Start a task's app when its worktree is ready and when the task is opened. Projects
+ * with their own setting keep it.
+ */
+auto_start_dev_servers: boolean, 
+/**
  * Tasks' apps report their queries, logs, jobs, dumps and HTTP calls for agents to read.
  * Off unless the user turns it on, in older settings too.
  */
