@@ -89,11 +89,17 @@ function valueColumns(kind: string): string[] {
 
 /** The line over a value: its kind, its size, when it expires, and how much is shown. */
 function valueSummary(value: RedisValue): string {
-    const size = value.kind === 'string' ? count(value.length, 'character', 'characters') : count(value.length, 'item', 'items');
-    // Counted in code points, as Rust counts the characters it keeps.
-    const shown = value.text === null ? value.rows.length : Array.from(value.text).length;
-    const parts = [kindName(value.kind), size, ttlText(value.ttl), value.cut ? `First ${shown.toLocaleString('en-US')} shown` : ''];
+    const size = value.kind === 'string' ? count(value.length, 'byte', 'bytes') : count(value.length, 'item', 'items');
+    const parts = [kindName(value.kind), size, ttlText(value.ttl), value.cut ? cutText(value) : ''];
     return parts.filter(Boolean).join(' · ');
+}
+
+/** How much of a value that is cut is shown: the first bytes or items, or the start of long items. */
+function cutText(value: RedisValue): string {
+    // Counted in UTF-8 bytes, as Redis counts a string's length.
+    if (value.text !== null) return `First ${new TextEncoder().encode(value.text).length.toLocaleString('en-US')} bytes shown`;
+    if (value.rows.length < value.length) return `First ${value.rows.length.toLocaleString('en-US')} shown`;
+    return 'Long items shortened';
 }
 
 /** A string value, laid out when it's JSON, as caches and sessions often are. */

@@ -271,6 +271,16 @@ async fn real_services_redis_answers_and_keeps_a_value() {
     let user = manager.redis_value("redis", 3, "user:1".into()).await.unwrap();
     assert_eq!(user.rows, [["name", "Ada"]]);
     assert_eq!(manager.redis_value("redis", 0, "greeting".into()).await.unwrap().text.as_deref(), Some("hello"));
+    // Long values: only their start is read and shown.
+    let long = "x".repeat(100_000);
+    writer.write_all(&super::browse::resp_command(&["SET", "big", &long])).await.unwrap();
+    writer.write_all(&super::browse::resp_command(&["RPUSH", "bigs", &long, "small"])).await.unwrap();
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("+OK"));
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(":2"));
+    let big = manager.redis_value("redis", 3, "big".into()).await.unwrap();
+    assert_eq!((big.length, big.text.as_ref().map(String::len), big.cut), (100_000, Some(64 * 1024), true));
+    let bigs = manager.redis_value("redis", 3, "bigs".into()).await.unwrap();
+    assert!(bigs.cut && bigs.rows[0][1].len() < 5000 && bigs.rows[0][1].ends_with('…') && bigs.rows[1][1] == "small", "{:?}", bigs.rows[1]);
     assert!(manager.redis_value("redis", 3, "nothing".into()).await.unwrap_err().contains("gone"));
 
     stopped(&manager, "redis").await;

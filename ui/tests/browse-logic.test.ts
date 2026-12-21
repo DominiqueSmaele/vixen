@@ -38,7 +38,9 @@ test('a key that lives for ever says nothing about expiring', () => {
 });
 
 test('a value says its kind, size and expiry, and when only part of it is shown', () => {
-    expect(Browse.valueSummary({ kind: 'string', ttl: 600, length: 3, text: 'abc', rows: [], cut: false })).toBe('String · 3 characters · Expires in 10 min');
+    expect(Browse.valueSummary({ kind: 'string', ttl: 600, length: 3, text: 'abc', rows: [], cut: false })).toBe('String · 3 bytes · Expires in 10 min');
+    expect(Browse.valueSummary({ kind: 'string', ttl: -1, length: 100_000, text: 'é'.repeat(10), rows: [], cut: true })).toBe('String · 100,000 bytes · First 20 bytes shown');
+    expect(Browse.valueSummary({ kind: 'list', ttl: -1, length: 1, text: null, rows: [['0', 'xx…']], cut: true })).toBe('List · 1 item · Long items shortened');
     const rows = Array.from({ length: 200 }, (_, index) => [String(index), 'job']);
     expect(Browse.valueSummary({ kind: 'list', ttl: -1, length: 5000, text: null, rows, cut: true })).toBe('List · 5,000 items · First 200 shown');
     expect(Browse.valueSummary({ kind: 'hash', ttl: -1, length: 1, text: null, rows: [['name', 'Ada']], cut: false })).toBe('Hash · 1 item');
