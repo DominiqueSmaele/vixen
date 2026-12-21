@@ -8,6 +8,7 @@ import { Terminal } from '@xterm/xterm';
 import { call, copyText, invoke, listen } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { AgentRemoved } from './rust/AgentRemoved.ts';
+import type { ArchivedTask } from './rust/ArchivedTask.ts';
 import type { TerminalExited } from './rust/TerminalExited.ts';
 import type { TerminalOutput } from './rust/TerminalOutput.ts';
 import * as TerminalLogic from './terminal-logic.ts';
@@ -119,6 +120,15 @@ function mountTerminal(agentId: string, slot: HTMLElement, { focus = false }: { 
     if (focus) session.term.focus();
 }
 
+/** Let go of the agent's terminal screen, and stop watching its size. */
+function dropSession(agentId: string): void {
+    const session = sessions.get(agentId);
+    if (!session) return;
+    resizes.unobserve(session.host);
+    session.term.dispose();
+    sessions.delete(agentId);
+}
+
 /** Put the keyboard in the agent's terminal, if it's shown. */
 function focusTerminal(agentId: string): void {
     sessions.get(agentId)?.term.focus();
@@ -169,10 +179,9 @@ async function initTerminals(): Promise<void> {
         session.term.write('\r\n\x1b[2mThe shell ended. Press any key to start a new one.\x1b[0m\r\n');
     });
 
-    await listen<AgentRemoved>('agent-removed', ({ payload }) => {
-        sessions.get(payload.id)?.term.dispose();
-        sessions.delete(payload.id);
-    });
+    // An archived task's worktree is gone, and so is its shell.
+    await listen<AgentRemoved>('agent-removed', ({ payload }) => dropSession(payload.id));
+    await listen<ArchivedTask>('agent-archived', ({ payload }) => dropSession(payload.id));
 }
 
 export { endShell, focusTerminal, initTerminals, mountTerminal };

@@ -81,3 +81,19 @@ test('a mail darkens the way Apple Mail and Gmail darken it', () => {
     expect(light).toContain('@media screen and (min-width: 0px){.logo');
     expect(logic.SCHEMES.map((scheme) => scheme.id)).toEqual(['light', 'apple', 'gmail']);
 });
+
+test('a link to a place inside the mail is told apart from one that leaves it', () => {
+    expect(logic.anchorName('#top')).toBe('top');
+    expect(logic.anchorName('#')).toBe('');
+    expect(logic.anchorName('#jos%C3%A9')).toBe('josé');
+    expect(logic.anchorName('#%E0%A4%A')).toBe('%E0%A4%A');
+    expect(logic.anchorName('https://shop.test/#top')).toBeNull();
+    expect(logic.anchorName(null)).toBeNull();
+});
+
+test('Bcc recipients are the envelope’s addresses named in neither To nor Cc, whatever their case', () => {
+    expect(logic.bccRecipients(['ada@example.com', 'boss@example.com'], ['Ada <ada@example.com>'], [])).toEqual(['boss@example.com']);
+    expect(logic.bccRecipients(['ada@example.com'], ['Ada <Ada@Example.COM>'], []), 'case differs').toEqual([]);
+    expect(logic.bccRecipients(['a@example.com'], ['ada@example.com'], []), 'a different address that contains it').toEqual(['a@example.com']);
+    expect(logic.bccRecipients(['cc@example.com'], [], ['"Team, CC" <cc@example.com>'])).toEqual([]);
+});

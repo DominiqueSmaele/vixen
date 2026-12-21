@@ -27,7 +27,25 @@ import { sizeText } from './database-logic.ts';
 import type { KindInfo } from './settings-logic.ts';
 import { openSetup } from './setup.ts';
 import { showShortcuts } from './shortcuts.ts';
-import { $, call, choiceMenuHtml, closest, need, copyText, escapeHtml, invoke, listen, relativeTime, renderSmtp, setView, showDialog, stackEnvHtml, state, toast } from './app.ts';
+import {
+    $,
+    call,
+    choiceMenuHtml,
+    closest,
+    need,
+    copyText,
+    escapeHtml,
+    invoke,
+    listen,
+    redrawKeepingTyped,
+    relativeTime,
+    renderSmtp,
+    setView,
+    showDialog,
+    stackEnvHtml,
+    state,
+    toast,
+} from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Settings from './settings-logic.ts';
 import { checkResult } from './updates-logic.ts';
@@ -637,9 +655,14 @@ async function saveRelay(form: HTMLFormElement): Promise<void> {
         return input instanceof HTMLInputElement ? input.value.trim() : '';
     };
     const view = loaded();
+    const port = Settings.parseRelayPort(field('port'), field('security'));
+    if (port === null) {
+        toast('Use a port between 1 and 65535, or leave it empty for the usual one.', 'error');
+        return;
+    }
     const relay = {
         host: field('host'),
-        port: Number(field('port')) || 0,
+        port,
         security: field('security'),
         username: field('username'),
         from: field('from'),
@@ -1064,7 +1087,7 @@ function renderSettings() {
 /** The SMTP status changed: refresh only the mail section, so nothing else loses focus. */
 function renderSettingsMail() {
     const section = $('#settings-mail');
-    if (section) section.outerHTML = mailSectionHtml();
+    if (section) redrawKeepingTyped(section, mailSectionHtml());
 }
 
 /** Open Settings on one section, from another view. */
@@ -1127,9 +1150,10 @@ async function setOpenAtLogin(enabled: boolean): Promise<void> {
 }
 
 function saveInstructionsSoon(text: string): void {
+    // Kept at once, so a setting changed meanwhile draws and saves them as typed.
+    loaded().preferences = Settings.withPreference(loaded().preferences, 'instructions', text);
     clearTimeout(settingsState.instructionsTimer);
     settingsState.instructionsTimer = window.setTimeout(async () => {
-        loaded().preferences = Settings.withPreference(loaded().preferences, 'instructions', text);
         await call('save_preferences', { preferences: loaded().preferences }).catch(() => {});
         const hint = $('#instructions-saved');
         if (hint) {
@@ -1142,7 +1166,7 @@ function saveInstructionsSoon(text: string): void {
 async function applySmtpPort(): Promise<void> {
     const port = Settings.parsePort($<HTMLInputElement>('#smtp-port')?.value);
     if (port == null) {
-        toast('Use a port between 1024 and 65535', 'error');
+        toast(Settings.PORT_PROBLEM, 'error');
         return;
     }
     const status = await call<MailServerStatus>('set_smtp_port', { port });
@@ -1200,8 +1224,12 @@ function changeProvider(id: string, change: Partial<Provider>, redraw: 'all' | '
             announceProviders();
             if (defaultChanged) toast('Your default model is no longer available, so agents use Claude Code’s own sign-in again.', 'error');
         } catch {
-            settingsState.view = await invoke<SettingsView>('get_settings');
-            renderSettings();
+            // Show what was saved instead. If that can't be read either, the screen keeps the change.
+            const saved = await invoke<SettingsView>('get_settings').catch(() => null);
+            if (saved) {
+                settingsState.view = saved;
+                renderSettings();
+            }
         }
     });
 }

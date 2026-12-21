@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { SHORTCUTS, actionFor, keysOf, stepTask, togglesPlan } from '../shortcuts-logic.ts';
+import { SHORTCUTS, actionFor, keysOf, listKeyFor, stepTask, togglesPlan } from '../shortcuts-logic.ts';
 import type { Press } from '../shortcuts-logic.ts';
 
 const press = (key: string, more: Partial<Press> = {}): Press => ({ key, metaKey: true, shiftKey: false, altKey: false, ctrlKey: false, ...more });
@@ -56,4 +56,28 @@ test('shift tab in the message box switches plan on or off, and tab alone moves 
     expect(togglesPlan(press('Tab', { shiftKey: true }))).toBe(false);
     expect(actionFor(press('Tab', { metaKey: false, shiftKey: true })), 'it is no app-wide shortcut').toBe(null);
     expect(keysOf('plan-mode')).toBe('⇧Tab');
+});
+
+/** A key press without ⌘, unless `more` holds it. */
+const bare = (key: string, more: Partial<Press> = {}): Press => press(key, { metaKey: false, ...more });
+
+test('the mail and webhook lists move, delete and search with bare keys, and ⌘F searches too', () => {
+    expect(listKeyFor(bare('j'))).toBe('next');
+    expect(listKeyFor(bare('ArrowDown'))).toBe('next');
+    expect(listKeyFor(bare('k'))).toBe('previous');
+    expect(listKeyFor(bare('ArrowUp'))).toBe('previous');
+    expect(listKeyFor(bare('Backspace'))).toBe('delete');
+    expect(listKeyFor(bare('Delete'))).toBe('delete');
+    expect(listKeyFor(bare('/'))).toBe('search');
+    expect(listKeyFor(bare('f', { metaKey: true }))).toBe('search');
+});
+
+test('keys held with a modifier leave the mail and webhook lists alone, as they are shortcuts of their own', () => {
+    expect(listKeyFor(bare('k', { metaKey: true }))).toBeNull();
+    expect(listKeyFor(bare('j', { metaKey: true }))).toBeNull();
+    expect(listKeyFor(bare('ArrowDown', { metaKey: true, altKey: true }))).toBeNull();
+    expect(listKeyFor(bare('/', { metaKey: true }))).toBeNull();
+    expect(listKeyFor(bare('Backspace', { altKey: true }))).toBeNull();
+    expect(listKeyFor(bare('j', { ctrlKey: true }))).toBeNull();
+    expect(listKeyFor(bare('f', { metaKey: true, shiftKey: true }))).toBeNull();
 });

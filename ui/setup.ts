@@ -31,8 +31,8 @@ const setupState = {
     finding: false,
     ticked: new Set<string>(),
     showAll: false,
-    /** A button whose action is running, so it can't be pressed twice. */
-    busy: null as string | null,
+    /** Buttons whose actions are running, as `action:id`, so they can't be pressed twice. */
+    busy: new Set<string>(),
 };
 
 const toolIcons: Record<string, string> = {
@@ -54,7 +54,7 @@ const check = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 
 function rowHtml(row: Row, mark: string): string {
     const status = row.tone === 'ready' ? `${check}<span>${escapeHtml(row.status)}</span>` : `<span>${escapeHtml(row.status)}</span>`;
     const button = row.action
-        ? `<button class="button ${row.action.primary ? 'button-primary' : ''}" type="button" data-setup-action="${row.action.id}" data-setup-id="${escapeHtml(row.id)}" ${setupState.busy === `${row.action.id}:${row.id}` ? 'disabled' : ''}>${escapeHtml(row.action.label)}</button>`
+        ? `<button class="button ${row.action.primary ? 'button-primary' : ''}" type="button" data-setup-action="${row.action.id}" data-setup-id="${escapeHtml(row.id)}" ${setupState.busy.has(`${row.action.id}:${row.id}`) ? 'disabled' : ''}>${escapeHtml(row.action.label)}</button>`
         : '';
     return `
         <div class="setup-row" data-setup-row="${escapeHtml(row.id)}">
@@ -107,7 +107,7 @@ function foundHtml(found: FoundProject[]): string {
         <div class="setup-found-list">${items}</div>
         <div class="setup-found-foot">
             ${more}
-            <button class="button button-primary" type="button" data-setup-action="add-found" ${count && setupState.busy !== 'add-found' ? '' : 'disabled'}>${count === 1 ? 'Add 1 project' : `Add ${count} projects`}</button>
+            <button class="button button-primary" type="button" data-setup-action="add-found" ${count && !setupState.busy.has('add-found:') ? '' : 'disabled'}>${count === 1 ? 'Add 1 project' : `Add ${count} projects`}</button>
         </div>`;
 }
 
@@ -281,12 +281,15 @@ function bindSetupEvents(): void {
         if (!button || button.matches(':disabled')) return;
         const action = button.dataset.setupAction ?? '';
         const id = button.dataset.setupId ?? '';
-        setupState.busy = `${action}:${id}`;
-        if (action === 'add-found') setupState.busy = 'add-found';
+        const key = `${action}:${id}`;
+        if (setupState.busy.has(key)) return;
+        setupState.busy.add(key);
+        // Drawn disabled at once, before a second click can land on it.
+        button.setAttribute('disabled', '');
         act(action, id)
             .catch(() => {})
             .finally(() => {
-                setupState.busy = null;
+                setupState.busy.delete(key);
                 if (!root.hidden) renderSetup();
             });
     });

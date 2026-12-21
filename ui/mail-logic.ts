@@ -104,5 +104,27 @@ function darkenedHtml(html: string, scheme: Scheme): string {
     return `${queries}<style>:root{color-scheme:light;background:#fff;${invert}}img,picture,video,svg,[style*="background-image"]{${invert}}</style>`;
 }
 
-export { issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, SCHEMES };
+/** The place a link inside the mail points to, such as `top` for `#top`, or null for a link that leaves the mail. */
+function anchorName(href: string | null): string | null {
+    if (!href?.startsWith('#')) return null;
+    try {
+        return decodeURIComponent(href.slice(1));
+    } catch {
+        return href.slice(1);
+    }
+}
+
+/** The bare address in a header's recipient, such as `ada@example.com` in `Ada <Ada@Example.com>`, lowercased to compare. */
+function bareAddress(recipient: string): string {
+    const bracketed = /<([^<>]*)>\s*$/.exec(recipient);
+    return (bracketed ? bracketed[1] : recipient).trim().toLowerCase();
+}
+
+/** Who the mail was sent to without being named in To or Cc: its Bcc recipients, as the envelope has them. */
+function bccRecipients(envelope: string[], to: string[], cc: string[]): string[] {
+    const named = new Set([...to, ...cc].map(bareAddress));
+    return envelope.filter((address) => !named.has(bareAddress(address)));
+}
+
+export { anchorName, bccRecipients, issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, SCHEMES };
 export type { Scheme };

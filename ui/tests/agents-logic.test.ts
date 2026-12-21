@@ -447,6 +447,24 @@ test('agents started by another agent are listed under it, in its most urgent se
     expect(logic.roleLabel(agents[3])).toBe('');
 });
 
+test("a worker's reviewer is listed in its lead's family, and keeps the family in sight when selected", () => {
+    const at = (minute: number) => `2026-12-15T10:${String(minute).padStart(2, '0')}:00`;
+    const agents = [
+        agent({ id: 'lead', role: 'lead', status: 'idle', unseen: false, created_at: at(0), updated_at: at(1) }),
+        agent({ id: 'worker', role: 'worker', parent_id: 'lead', status: 'idle', unseen: false, created_at: at(2), updated_at: at(2) }),
+        agent({ id: 'reviewer', role: 'reviewer', parent_id: 'worker', status: 'idle', unseen: false, created_at: at(3), updated_at: at(3) }),
+    ];
+    const sections = logic.sectionFamilies(agents);
+    expect(sections.settled.map((family) => family.agent.id)).toStrictEqual(['lead']);
+    expect(sections.settled[0]?.children.map((child) => child.id)).toStrictEqual(['worker', 'reviewer']);
+
+    const layout = logic.sidebarLayout(sections, false, 'reviewer', { working: true, settled: false });
+    expect(
+        layout.top.map((family) => family.agent.id),
+        'the reviewer brings its family out of the closed group',
+    ).toStrictEqual(['lead']);
+});
+
 test('agents changing the same files are warned about, reviewers aside', () => {
     const mine = agent({ id: 'a', project_id: 'p', worktree: '/w/a', changed_files: ['src/app.js', 'README.md'], base_files: ['README.md', 'other.txt'] });
     const agents = [
@@ -542,6 +560,7 @@ test('files can be restored to before a message with a snapshot, between turns',
     expect(logic.canRestore(idle, 2), 'no snapshot for that message').toBe(false);
     expect(logic.canRestore({ ...idle, status: 'working' }, 4), 'not while it works').toBe(false);
     expect(logic.canRestore(agent({ status: 'idle' }), 0), 'an agent saved before checkpoints has none').toBe(false);
+    expect(logic.canRestore({ ...idle, archived: { at: '2026-12-20T10:00:00+01:00', work: null } }, 4), 'an archived task has no worktree').toBe(false);
 });
 
 test('a task can be forked once it has started, and from before any message with a snapshot, even while it works', () => {
@@ -552,6 +571,7 @@ test('a task can be forked once it has started, and from before any message with
     expect(logic.canFork(agent({ status: 'queued' }))).toBe(false);
     expect(logic.canFork(agent({ status: 'preparing' }))).toBe(false);
     expect(logic.canForkFrom(agent({ role: 'reviewer', checkpoints: [{ entry: 0, commit: 'a' }] }), 0), 'a review has nothing of its own').toBe(false);
+    expect(logic.canForkFrom({ ...working, archived: { at: '2026-12-20T10:00:00+01:00', work: null } }, 0), 'not from an archived task').toBe(false);
 });
 
 test('a fork from a message starts with that message in its composer', () => {
@@ -895,4 +915,68 @@ test('only a stacked task or a worker is offered a merge, which names where the 
     // The task below was merged since: it builds on the base branch, which isn't offered.
     expect(logic.mergeWording(agent({ stacked_on: 'below', base_branch: 'main' }), [below])).toBeNull();
     expect(logic.mergeWording(agent({ role: 'worker' }), [below])?.menu).toBe('Commit & Merge into Lead');
+});
+
+test('entries reported while a conversation loads are put in their places once it has loaded', () => {
+    const loaded: Entry[] = [{ kind: 'user', text: 'Fix the cart.' }];
+    const tool: Entry = { kind: 'tool', id: 't1', name: 'Read', summary: 'cart.js', input: {}, output: null, is_error: false };
+    const done: Entry = { ...tool, output: 'Read 40 lines' };
+    const reply: Entry = { kind: 'assistant', text: 'Fixed.' };
+    const replayed = logic.replayEntries(loaded, [
+        { index: 1, entry: tool },
+        { index: 1, entry: done },
+        { index: 2, entry: reply },
+    ]);
+    expect(replayed).toStrictEqual([loaded[0], done, reply]);
+    expect(loaded, 'the loaded transcript is left as it was').toHaveLength(1);
+});
+
+test('what an agent is doing is still told when its conversation has a gap', () => {
+    const entries: Entry[] = [{ kind: 'user', text: 'Fix the cart.' }];
+    const gapped = logic.applyEntry(entries, 2, { kind: 'tool', id: 't2', name: 'Bash', summary: 'npm test', input: {}, output: null, is_error: false });
+    expect(logic.activity(gapped, 'working')?.verb).toBe('Running');
+    const ending = logic.applyEntry(entries, 3, { kind: 'thinking', text: '', duration_ms: 0, live: true });
+    expect(() => logic.activity(ending, 'working')).not.toThrow();
+});
+
+test('a message that could not be sent goes back in the composer, above what was typed since', () => {
+    expect(logic.restoredDraft('Fix the cart.', '')).toBe('Fix the cart.');
+    expect(logic.restoredDraft('Fix the cart.', '  ')).toBe('Fix the cart.');
+    expect(logic.restoredDraft('Fix the cart.', 'And the tests.')).toBe('Fix the cart.\nAnd the tests.');
+});
+
+test('an action started again while it is under way does nothing, and can run again once it has finished or failed', async () => {
+    const once = logic.oneAtATime();
+    const ran: string[] = [];
+    let finish = () => {};
+    const first = once('send:a', () => new Promise<void>((done) => ((finish = done), ran.push('first'))));
+    await once('send:a', async () => void ran.push('again'));
+    await once('send:b', async () => void ran.push('other agent'));
+    expect(once.has('send:a'), 'under way').toBe(true);
+    expect(once.has('send:b'), 'finished').toBe(false);
+    finish();
+    await first;
+    await once('send:a', () => Promise.reject(new Error('refused'))).catch(() => ran.push('failed'));
+    await once('send:a', async () => void ran.push('after'));
+    expect(ran).toStrictEqual(['first', 'other agent', 'failed', 'after']);
+    expect(once.has('send:a')).toBe(false);
+});
+
+test("the box for a comment shows only on the line and the agent's diff it was opened on", () => {
+    const draft = { agentId: 'a', path: 'server.js', line: 2, side: 'new' as const };
+    expect(logic.writingCommentOn(draft, 'a', 'server.js', { number: 2, side: 'new' })).toBe(true);
+    expect(logic.writingCommentOn(draft, 'b', 'server.js', { number: 2, side: 'new' }), "another agent's diff").toBe(false);
+    expect(logic.writingCommentOn(draft, 'a', 'server.js', { number: 2, side: 'old' })).toBe(false);
+    expect(logic.writingCommentOn(draft, 'a', 'cart.js', { number: 2, side: 'new' })).toBe(false);
+    expect(logic.writingCommentOn(null, 'a', 'server.js', { number: 2, side: 'new' })).toBe(false);
+});
+
+test('the pictures of a conversation are its messages’ images and its tools’ screenshots', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Like this.', images: ['/data/a.png', '/data/b.png'] },
+        { kind: 'tool', id: 't1', name: 'browser_screenshot', summary: '', input: {}, output: 'Taken', is_error: false, image: '/data/shot.png' },
+        { kind: 'tool', id: 't2', name: 'Read', summary: 'cart.js', input: {}, output: 'Read', is_error: false },
+        { kind: 'assistant', text: 'Done.' },
+    ];
+    expect(logic.imagePaths(entries)).toStrictEqual(['/data/a.png', '/data/b.png', '/data/shot.png']);
 });

@@ -121,7 +121,8 @@ async function loadItems(): Promise<void> {
         drawer.more = false;
     }
     if (drawer.item && drawer.items.some((item) => item.name === drawer.item)) {
-        await chooseItem(drawer.item);
+        // Refreshed on the page it was on, not back on the first.
+        await chooseItem(drawer.item, drawer.view.kind === 'documents' ? drawer.view.page.skip : 0);
         return;
     }
     drawer.item = null;

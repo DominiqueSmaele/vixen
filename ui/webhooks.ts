@@ -4,7 +4,7 @@
 // Uses the helpers app.ts defines ($, need, closest, call, invoke, listen, toast, escapeHtml,
 // relativeTime, copyText, setView, showDialog, state).
 
-import { $, call, closest, copyText, escapeHtml, invoke, listen, need, pageCovered, relativeTime, setView, showDialog, state, toast } from './app.ts';
+import { $, call, closest, copyText, escapeHtml, invoke, listen, need, pageCovered, redrawKeepingTyped, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { TargetView } from './rust/TargetView.ts';
 import type { TunnelProvider } from './rust/TunnelProvider.ts';
@@ -13,6 +13,7 @@ import type { WebhookDetail } from './rust/WebhookDetail.ts';
 import type { WebhookStatus } from './rust/WebhookStatus.ts';
 import type { WebhookSummary } from './rust/WebhookSummary.ts';
 import { openSettingsSection } from './settings.ts';
+import { listKeyFor } from './shortcuts-logic.ts';
 import * as Logic from './webhooks-logic.ts';
 
 type WebhookState = {
@@ -383,9 +384,12 @@ function webhooksSectionHtml(mailApi?: string): string {
         </section>`;
 }
 
-function renderSettingsWebhooks(): void {
+/** Draw the Webhooks section of Settings again; with `keepTyped`, as the tunnel's status changes, without losing what is being typed in its form. */
+function renderSettingsWebhooks(keepTyped = false): void {
     const section = $('#settings-webhooks');
-    if (section) section.outerHTML = webhooksSectionHtml();
+    if (!section) return;
+    if (keepTyped) redrawKeepingTyped(section, webhooksSectionHtml());
+    else section.outerHTML = webhooksSectionHtml();
 }
 
 function settingsFromForm(form: HTMLFormElement | null, provider: TunnelProvider): TunnelSettings {
@@ -478,17 +482,14 @@ function bindEvents(): void {
     document.addEventListener('keydown', (event) => {
         const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName ?? '');
         if (typing || pageCovered() || state.view !== 'webhooks') return;
-        if (event.key === 'ArrowDown' || event.key === 'j') {
-            event.preventDefault();
-            moveSelection(1);
-        }
-        if (event.key === 'ArrowUp' || event.key === 'k') {
-            event.preventDefault();
-            moveSelection(-1);
-        }
         if (event.key === 'Escape' && hooks.selectedId) void selectWebhook(null);
-        if ((event.key === 'Backspace' || event.key === 'Delete') && hooks.selectedId) void deleteWebhook(hooks.selectedId);
-        if (event.key === '/' || (event.metaKey && event.key === 'f')) {
+        const key = listKeyFor(event);
+        if (key === 'next' || key === 'previous') {
+            event.preventDefault();
+            moveSelection(key === 'next' ? 1 : -1);
+        }
+        if (key === 'delete' && hooks.selectedId) void deleteWebhook(hooks.selectedId);
+        if (key === 'search') {
             event.preventDefault();
             need('#webhook-search').focus();
         }
@@ -510,7 +511,7 @@ async function listenToBackend(): Promise<void> {
         hooks.status = payload;
         renderTunnel();
         if (!hooks.detail) renderDetail();
-        renderSettingsWebhooks();
+        renderSettingsWebhooks(true);
     });
 }
 

@@ -1,6 +1,7 @@
 // Pure helpers for the Browse drawer, which shows what's in Redis and MongoDB: no DOM, no
 // Tauri, so they can be tested without a browser.
 import { sizeText } from './database-logic.ts';
+import { prettyJson } from './json-logic.ts';
 import type { MongoDatabase } from './rust/MongoDatabase.ts';
 import type { MongoDocuments } from './rust/MongoDocuments.ts';
 import type { RedisDatabase } from './rust/RedisDatabase.ts';
@@ -99,11 +100,7 @@ function valueSummary(value: RedisValue): string {
 function prettyText(text: string): string {
     const trimmed = text.trim();
     if (!/^[[{]/.test(trimmed)) return text;
-    try {
-        return JSON.stringify(JSON.parse(trimmed), null, 2);
-    } catch {
-        return text;
-    }
+    return prettyJson(trimmed) ?? text;
 }
 
 /** Which page of a collection is shown: "1–50 of 120". */
@@ -115,11 +112,15 @@ function pageText(page: MongoDocuments): string {
     return `${(page.skip + 1).toLocaleString('en-US')}–${last.toLocaleString('en-US')} of ${page.total.toLocaleString('en-US')}`;
 }
 
-/** Where the previous and next pages start, or null when there isn't one. */
+/**
+ * Where the previous and next pages start, or null when there isn't one. A page past the end,
+ * as when documents were deleted since they were counted, has no next: it would be itself.
+ */
 function pages(page: MongoDocuments, size: number): { previous: number | null; next: number | null } {
+    const end = page.skip + page.documents.length;
     return {
         previous: page.skip > 0 ? Math.max(0, page.skip - size) : null,
-        next: page.skip + page.documents.length < page.total ? page.skip + page.documents.length : null,
+        next: page.documents.length > 0 && end < page.total ? end : null,
     };
 }
 

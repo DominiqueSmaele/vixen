@@ -16,6 +16,7 @@ import { projectTitle } from './agents-logic.ts';
 import * as MailLogic from './mail-logic.ts';
 import * as ServicesLogic from './services-logic.ts';
 import * as SettingsLogic from './settings-logic.ts';
+import { listKeyFor } from './shortcuts-logic.ts';
 import { openBrowser } from './browse.ts';
 import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
@@ -88,7 +89,7 @@ function need<T extends HTMLElement = HTMLElement>(selector: string): T {
 
 /** Whether something covers the page, so a list's keys mustn't act on the view underneath. */
 function pageCovered(): boolean {
-    return !need('#dialog').hidden || !need('#code-graph').hidden;
+    return ['#dialog', '#code-graph', '#setup', '#palette'].some((selector) => !need(selector).hidden);
 }
 
 /**
@@ -338,6 +339,36 @@ function extension(name: string): string {
     return match ? match[1] : 'file';
 }
 
+/**
+ * Draw `element` again as `html`, keeping what was typed in its fields and the caret of the one
+ * being typed in, for a part that redraws when the backend reports a change. Fields are told
+ * apart by their id, or their form's id and their name.
+ */
+function redrawKeepingTyped(element: Element, html: string): void {
+    const key = (field: HTMLInputElement | HTMLTextAreaElement) => field.id || `${field.form?.id ?? ''}:${field.name}`;
+    const fields = (root: Element) => [...root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea')];
+    // A field whose value is still the one it was drawn with holds nothing typed.
+    const typed = new Map(fields(element).flatMap((field) => (field.value !== field.defaultValue ? [[key(field), field.value] as const] : [])));
+    const active = document.activeElement;
+    const focused = (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) && element.contains(active) ? active : null;
+    const caret = focused ? { key: key(focused), start: focused.selectionStart, end: focused.selectionEnd } : null;
+
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const fresh = template.content.firstElementChild;
+    if (!fresh) return;
+    element.replaceWith(fresh);
+    for (const field of fields(fresh)) {
+        const value = typed.get(key(field));
+        if (value !== undefined) field.value = value;
+        if (caret && key(field) === caret.key) {
+            field.focus();
+            // Some inputs, such as numbers, have no caret to put back.
+            if (caret.start !== null && caret.end !== null) field.setSelectionRange(caret.start, caret.end);
+        }
+    }
+}
+
 // ---- Dialog -----------------------------------------------------------------
 
 /** A button of a dialog; a null value cancels it. */
@@ -397,6 +428,8 @@ function showDialog({
         };
         const onKey = (event: KeyboardEvent) => {
             if (event.key === 'Escape') close(null);
+            // A focused button, such as Cancel, does what it says on Enter, and nothing more.
+            if (event.target instanceof HTMLButtonElement) return;
             // Enter confirms, except in a dialog's own text areas, where it starts a new line.
             const ownTextarea = event.target instanceof HTMLTextAreaElement && event.target !== field;
             if (event.key === 'Enter' && !ownTextarea && !(event.shiftKey && field instanceof HTMLTextAreaElement)) {
@@ -583,7 +616,7 @@ function renderMailDetail() {
     const mail = detail.summary;
     const recipients = [`To ${mail.to.join(', ')}`];
     if (detail.cc.length) recipients.push(`Cc ${detail.cc.join(', ')}`);
-    const bcc = mail.envelope_to.filter((address) => !mail.to.some((to) => to.includes(address)) && !detail.cc.some((cc) => cc.includes(address)));
+    const bcc = MailLogic.bccRecipients(mail.envelope_to, mail.to, detail.cc);
     if (bcc.length) recipients.push(`Bcc ${bcc.join(', ')}`);
 
     const attachments = detail.attachments
@@ -662,6 +695,14 @@ function renderMailBody() {
                 const link = closest<HTMLAnchorElement>(event, 'a[href]');
                 if (!link) return;
                 event.preventDefault();
+                // A link to a place in the mail, such as “Back to top”, scrolls the preview there.
+                const anchor = MailLogic.anchorName(link.getAttribute('href'));
+                if (anchor !== null) {
+                    const place = anchor ? (frame.contentDocument?.getElementById(anchor) ?? frame.contentDocument?.getElementsByName(anchor)[0]) : null;
+                    if (place) place.scrollIntoView();
+                    else frame.contentWindow?.scrollTo({ top: 0 });
+                    return;
+                }
                 call('open_url', { url: link.href }).catch(() => {});
             });
             // The preview is its own page, so it gets Vixen's menu too: links and selected text.
@@ -786,8 +827,21 @@ async function deleteSelectedMail() {
     if (state.selectedId) await deleteMail(state.selectedId);
 }
 
+/** Mails being deleted: Backspace pressed again meanwhile deletes nothing more. */
+const deleting = new Set<string>();
+
 /** Delete a mail; deleting the open one moves on to the next. */
 async function deleteMail(id: string): Promise<void> {
+    if (deleting.has(id)) return;
+    deleting.add(id);
+    try {
+        await deleteMailNow(id);
+    } finally {
+        deleting.delete(id);
+    }
+}
+
+async function deleteMailNow(id: string): Promise<void> {
     if (id !== state.selectedId) {
         await call('delete_mail', { id });
         state.mails = state.mails.filter((mail) => mail.id !== id);
@@ -925,8 +979,12 @@ async function changePort(id: string): Promise<void> {
         ],
     });
     if (!result) return;
-
-    await call('set_service_port', { id, port: Number(result.value) });
+    const port = SettingsLogic.parsePort(result.value);
+    if (port === null) {
+        toast(SettingsLogic.PORT_PROBLEM, 'error');
+        return;
+    }
+    await call('set_service_port', { id, port });
 }
 
 /** The versions that can run beside a service, as a menu under its button. */
@@ -1180,16 +1238,13 @@ function bindEvents() {
         if (event.key === 'Escape' && state.logServiceId) closeLogs();
         if (typing || pageCovered() || state.view !== 'mail') return;
 
-        if (event.key === 'ArrowDown' || event.key === 'j') {
+        const key = listKeyFor(event);
+        if (key === 'next' || key === 'previous') {
             event.preventDefault();
-            moveSelection(1);
+            moveSelection(key === 'next' ? 1 : -1);
         }
-        if (event.key === 'ArrowUp' || event.key === 'k') {
-            event.preventDefault();
-            moveSelection(-1);
-        }
-        if (event.key === 'Backspace' || event.key === 'Delete') void deleteSelectedMail();
-        if (event.key === '/' || (event.metaKey && event.key === 'f')) {
+        if (key === 'delete') void deleteSelectedMail();
+        if (key === 'search') {
             event.preventDefault();
             need('#mail-search').focus();
         }
@@ -1307,11 +1362,12 @@ async function init() {
     bindEvents();
     await listenToBackend();
 
+    // Each on its own: one that fails, with its toast, leaves the rest of the window working.
     const [mails, services, smtp, usage] = await Promise.all([
-        invoke<MailSummary[]>('list_mails'),
-        invoke<ServiceView[]>('list_services'),
-        invoke<MailServerStatus>('mail_server_status'),
-        invoke<Usage | null>('claude_usage'),
+        call<MailSummary[]>('list_mails').catch(() => []),
+        call<ServiceView[]>('list_services').catch(() => []),
+        call<MailServerStatus>('mail_server_status').catch(() => null),
+        invoke<Usage | null>('claude_usage').catch(() => null),
     ]);
     state.spending = await invoke<Spending>('spending').catch(() => null);
     state.mails = mails;
@@ -1440,6 +1496,7 @@ export {
     listen,
     need,
     openLogDrawer,
+    redrawKeepingTyped,
     relativeTime,
     renderSmtp,
     setView,

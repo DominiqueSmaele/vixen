@@ -299,6 +299,38 @@ function applyEntry(entries: Entry[], index: number, entry: Entry): Entry[] {
     return next;
 }
 
+/**
+ * A runner of actions that does nothing while the action of the same `key` is still under way,
+ * so a second click or Enter doesn't send or start something twice.
+ */
+function oneAtATime(): ((key: string, action: () => Promise<void>) => Promise<void>) & { has: (key: string) => boolean } {
+    const underWay = new Set<string>();
+    const run = async (key: string, action: () => Promise<void>): Promise<void> => {
+        if (underWay.has(key)) return;
+        underWay.add(key);
+        try {
+            await action();
+        } finally {
+            underWay.delete(key);
+        }
+    };
+    // Whether the action of `key` is under way, so its buttons can say so.
+    return Object.assign(run, { has: (key: string) => underWay.has(key) });
+}
+
+/** The composer's text after a message couldn't be sent: the message back, above anything typed since. */
+function restoredDraft(sent: string, typedSince: string): string {
+    return typedSince.trim() ? `${sent}\n${typedSince}` : sent;
+}
+
+/** An entry the backend reported, at its index in the transcript. */
+export type ReportedEntry = { index: number; entry: Entry };
+
+/** A transcript as it was loaded, with the entries reported while it loaded put in their places. */
+function replayEntries(entries: Entry[], reported: ReportedEntry[]): Entry[] {
+    return reported.reduce((next, { index, entry }) => applyEntry(next, index, entry), entries);
+}
+
 function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
     const index = list.findIndex((existing) => existing.id === item.id);
     if (index === -1) return [...list, item];
@@ -396,9 +428,10 @@ function activity(entries: Entry[], status: AgentView['status']): Activity | nul
     if (status !== 'working') return null;
     // The newest call without an answer, among the calls since the last message.
     for (let index = entries.length - 1; index >= 0; index--) {
+        // A transcript may have a gap where an entry hasn't come yet.
         const entry = entries[index];
-        if (entry.kind === 'thinking') continue;
-        if (entry.kind !== 'tool') break;
+        if (entry?.kind === 'thinking') continue;
+        if (entry?.kind !== 'tool') break;
         if (entry.output != null) continue;
         const name = entry.name.replace(/^mcp__vixen__/, '');
         const verb = TOOL_VERBS[name];
@@ -470,6 +503,16 @@ function attachable<T extends { type: string; size: number }>(files: T[], alread
 /** Whether a comment on the diff sits on this line of this file. */
 function commentOn(comment: DiffComment, path: string, line: LineSpot): boolean {
     return comment.path === path && comment.line === line.number && comment.side === line.side;
+}
+
+/** Whether the box to write a comment is open on this line of agent `agentId`'s diff: a box opened on another agent's diff stays there. */
+function writingCommentOn(
+    draft: { agentId: string; path: string; line: number; side: LineSpot['side'] } | null,
+    agentId: string | undefined,
+    path: string,
+    line: LineSpot,
+): boolean {
+    return !!draft && draft.agentId === agentId && draft.path === path && draft.line === line.number && draft.side === line.side;
 }
 
 /** Where a diff line is, for comments: its number in the new file, or the old one for a removed line. */
@@ -548,12 +591,12 @@ function budgetState(agent: Pick<AgentView, 'budget_usd' | 'cost_usd'> | null | 
 
 /** Whether the files can go back to before the user message at `index`: Vixen took a snapshot then, and the agent is between turns. */
 function canRestore(agent: AgentView | null | undefined, index: number): boolean {
-    return !!agent && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
+    return !!agent && !agent.archived && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
 }
 
 /** Whether a new task can start from this one: a review has nothing of its own, and a task still to start or being set up has nothing yet. */
 function canFork(agent: AgentView | null | undefined): boolean {
-    return !!agent && agent.role !== 'reviewer' && !['queued', 'preparing'].includes(agent.status);
+    return !!agent && !agent.archived && agent.role !== 'reviewer' && !['queued', 'preparing'].includes(agent.status);
 }
 
 /** Whether a new task can start from before the user message at `index`: Vixen took a snapshot then. It works while the agent does. */
@@ -619,6 +662,15 @@ function toolNames(entries: Entry[], indices: number[]): string {
     return [...new Set(indices.flatMap((index) => (entries[index]?.kind === 'tool' ? [toolLabel(entries[index].name)] : [])))].join(', ');
 }
 
+/** Every picture in a conversation: the images sent with messages, and the screenshots tools took. */
+function imagePaths(entries: Entry[]): string[] {
+    return entries.flatMap((entry) => {
+        if (entry?.kind === 'user') return entry.images ?? [];
+        if (entry?.kind === 'tool' && entry.image) return [entry.image];
+        return [];
+    });
+}
+
 /** The screenshots tools took in a group, in order. */
 function toolImages(entries: Entry[], indices: number[]): string[] {
     return indices.flatMap((index) => {
@@ -642,8 +694,8 @@ function sectionAgents(agents: AgentView[]): Record<'attention' | 'working' | 'r
 }
 
 /**
- * Agents with the agents they started (a lead's workers, an author's reviewers) under
- * them, in the list's sections. A family goes where its most urgent member belongs.
+ * Agents with the agents they started (a lead's workers, an author's reviewers, and the
+ * workers' own reviewers) under them, in the list's sections. A family goes where its most urgent member belongs.
  * An agent whose parent isn't shown stands on its own.
  */
 function sectionFamilies(agents: AgentView[]): Sections {
@@ -651,7 +703,11 @@ function sectionFamilies(agents: AgentView[]): Sections {
     const byCreated = (a: AgentView, b: AgentView) => a.created_at.localeCompare(b.created_at);
     const families = agents
         .filter((agent) => !agent.parent_id || !shown.has(agent.parent_id))
-        .map((agent) => ({ agent, children: agents.filter((child) => child.parent_id === agent.id).sort(byCreated) }));
+        .map((agent) => {
+            // A worker's reviewer is the lead's grandchild: every descendant goes in the family.
+            const descendants = new Set(goingWith(agents, agent.id).slice(1));
+            return { agent, children: agents.filter((child) => descendants.has(child.id)).sort(byCreated) };
+        });
     const sections: Sections = { attention: [], working: [], queued: [], ready: [], settled: [] };
     for (const family of families) {
         const members = [family.agent, ...family.children];
@@ -968,6 +1024,7 @@ export {
     modelMenuProvider,
     attachable,
     commentOn,
+    writingCommentOn,
     commentsMessage,
     lineSpot,
     pullRequestLabel,
@@ -1004,6 +1061,9 @@ export {
     defaultModelLabel,
     changesView,
     applyEntry,
+    replayEntries,
+    restoredDraft,
+    oneAtATime,
     upsertById,
     describeInput,
     leavesSandbox,
@@ -1017,6 +1077,7 @@ export {
     toolNames,
     toolLabel,
     toolImages,
+    imagePaths,
     sectionAgents,
     sectionFamilies,
     sidebarLayout,

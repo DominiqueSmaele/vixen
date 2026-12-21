@@ -1,5 +1,20 @@
+import { readFileSync } from 'node:fs';
 import process from 'node:process';
 import { defineConfig } from 'vite-plus';
+
+/** The window's Content-Security-Policy, as tauri.conf.json gives it to the built app. */
+const csp: Record<string, string> = JSON.parse(readFileSync(new URL('./src-tauri/tauri.conf.json', import.meta.url), 'utf8')).app.security.csp;
+
+/**
+ * The same policy for the dev server, so `cargo tauri dev`, previews and the UI tests run under
+ * the rules the built app has, with Vite's socket for reloading added.
+ */
+function devCsp(): string {
+    const directives = { ...csp, 'connect-src': `${csp['connect-src']} ws://localhost:* ws://127.0.0.1:*` };
+    return Object.entries(directives)
+        .map(([name, sources]) => `${name} ${sources}`)
+        .join('; ');
+}
 
 // One config for the whole UI toolchain: the dev server and build Tauri loads, Vitest,
 // Oxlint and Oxfmt. The Rust side has its own tools (rustfmt, clippy, nextest).
@@ -28,6 +43,7 @@ export default defineConfig({
         // Tauri's devUrl points here, so the port can't move.
         port: 1420,
         strictPort: true,
+        headers: { 'Content-Security-Policy': devCsp() },
     },
     build: {
         outDir: '../dist',
