@@ -78,13 +78,21 @@ impl<'a> Files<'a> {
                 (folder, &segments[supers..])
             }
             Some("crate") => (self.rust_crate_root(from)?, &segments[1..]),
-            // A module the crate root brought in, or another crate, which has no file here.
-            _ => (self.rust_crate_root(from)?, &segments[..]),
+            // A module of the file's own, as Rust 2018 has it; else one the crate root brought
+            // in, as Rust 2015 has it; else another crate, which has no file here.
+            _ => {
+                return self.rust_module(&rust_module_folder(from), &segments, false).or_else(|| self.rust_module(&self.rust_crate_root(from)?, &segments, false));
+            }
         };
-        // `a::b::C` is in `a/b.rs` or `a/b/mod.rs`, or `a.rs` if `b` is something `a` defines,
-        // or else in the module `base` is the folder of.
+        self.rust_module(&base, rest, named)
+    }
+
+    /// The file of module path `rest` under folder `base`. `a::b::C` is in `a/b.rs` or
+    /// `a/b/mod.rs`, or `a.rs` if `b` is something `a` defines; and, when `named` lets the path
+    /// be empty, in the module `base` is the folder of.
+    fn rust_module(&self, base: &str, rest: &[&str], named: bool) -> Option<&'a str> {
         (usize::from(!named)..=rest.len()).rev().find_map(|count| {
-            let module = join(&base, &rest[..count].join("/"));
+            let module = join(base, &rest[..count].join("/"));
             let mut candidates = vec![format!("{module}.rs"), join(&module, "mod.rs")];
             if count == 0 {
                 candidates.extend([join(&module, "lib.rs"), join(&module, "main.rs")]);
@@ -308,6 +316,8 @@ mod tests {
         assert_eq!(files.resolve("src/agents/git.rs", Lang::Rust, "super::super::clock::today"), ["src/clock.rs"]);
         assert_eq!(files.resolve("src/main.rs", Lang::Rust, "clock::Stamp"), ["src/clock.rs"], "a module the crate root declared");
         assert!(files.resolve("src/hub/tools.rs", Lang::Rust, "serde_json::Value").is_empty(), "another crate");
+        assert_eq!(files.resolve("src/hub/mod.rs", Lang::Rust, "tools::Thing"), ["src/hub/tools.rs"], "a module of the file's own, without `self::`");
+        assert_eq!(files.resolve("src/hub/tools.rs", Lang::Rust, "clock::Stamp"), ["src/clock.rs"], "from the crate's root, as Rust 2015 has it");
     }
 
     #[test]
