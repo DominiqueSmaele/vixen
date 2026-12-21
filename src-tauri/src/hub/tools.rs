@@ -9,19 +9,19 @@ use crate::webhooks::WebhookSummary;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const MAIL_LIST_LIMIT: usize = 20;
-const MAX_WAIT: u64 = 120;
+pub(super) const MAIL_LIST_LIMIT: usize = 20;
+pub(super) const MAX_WAIT: u64 = 120;
 const DEV_LOG_TAIL: usize = 60;
 
-struct Def {
-    name: &'static str,
-    description: &'static str,
-    schema: fn() -> Value,
+pub(super) struct Def {
+    pub(super) name: &'static str,
+    pub(super) description: &'static str,
+    pub(super) schema: fn() -> Value,
     /// Only looks: runs without asking in every permission mode.
     read_only: bool,
 }
 
-const DEFS: &[Def] = &[
+pub(super) const DEFS: &[Def] = &[
     Def {
         name: "environment",
         description: "Describe this worktree's app as Vixen set it up: its URL and port, its own database, the SMTP username its mail is tagged with, whether its dev server runs, and Vixen's local services with their ports.",
@@ -246,22 +246,7 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
             (None, _) => Err("id is required.".to_string()),
             (_, None) => Err(NO_WEBHOOKS.to_string()),
         },
-        "services" => Ok(services(hub)),
-        "service_start" => match text("service") {
-            Some(id) => hub.services.start(&id).await.map(|()| format!("{id} is running.")),
-            None => Err("service is required.".to_string()),
-        },
-        "service_stop" => match text("service") {
-            Some(id) => hub.services.stop(&id).map(|()| format!("Stopping {id}.")),
-            None => Err("service is required.".to_string()),
-        },
-        "database_create" => match (text("service"), text("name")) {
-            (Some(service), Some(name)) => match hub.services.start(&service).await {
-                Ok(()) => hub.services.create_database(&service, &name).await,
-                Err(error) => Err(error),
-            },
-            _ => Err("service and name are required.".to_string()),
-        },
+        "services" | "service_start" | "service_stop" | "database_create" => service_call(hub, name, input).await,
         "dev_server" => dev_server(hub, agent, text("action").as_deref().unwrap_or("status")).await,
         _ if code::is_code_tool(name) && code::offered(hub) => code::call(hub, agent, name, input, true).await,
         _ if browser::is_browser_tool(name) && browser::offered(hub) => browser::call(hub, agent, name, input).await,
@@ -278,6 +263,33 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
     match result {
         Ok(output) => ok(output),
         Err(error) => fail(error),
+    }
+}
+
+/// The tools on Vixen's services, which belong to no agent.
+pub(super) const SERVICE_TOOLS: &[&str] = &["services", "service_start", "service_stop", "database_create"];
+
+/// Run one of `SERVICE_TOOLS`.
+pub(super) async fn service_call(hub: &Hub, name: &str, input: &Value) -> Result<String, String> {
+    let text = |key: &str| input[key].as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+    match name {
+        "services" => Ok(services(hub)),
+        "service_start" => match text("service") {
+            Some(id) => hub.services.start(&id).await.map(|()| format!("{id} is running.")),
+            None => Err("service is required.".to_string()),
+        },
+        "service_stop" => match text("service") {
+            Some(id) => hub.services.stop(&id).map(|()| format!("Stopping {id}.")),
+            None => Err("service is required.".to_string()),
+        },
+        "database_create" => match (text("service"), text("name")) {
+            (Some(service), Some(name)) => match hub.services.start(&service).await {
+                Ok(()) => hub.services.create_database(&service, &name).await,
+                Err(error) => Err(error),
+            },
+            _ => Err("service and name are required.".to_string()),
+        },
+        _ => Err(format!("There is no Vixen tool called {name}.")),
     }
 }
 
@@ -337,7 +349,7 @@ fn environment(hub: &Hub, agent: &str) -> String {
     lines.join("\n")
 }
 
-fn matches(mail: &MailSummary, to: Option<&str>, subject: Option<&str>, user: Option<&str>) -> bool {
+pub(super) fn matches(mail: &MailSummary, to: Option<&str>, subject: Option<&str>, user: Option<&str>) -> bool {
     let to_ok = to.is_none_or(|to| {
         let to = to.to_lowercase();
         mail.to.iter().chain(&mail.envelope_to).any(|address| address.to_lowercase().contains(&to))
@@ -347,7 +359,7 @@ fn matches(mail: &MailSummary, to: Option<&str>, subject: Option<&str>, user: Op
     to_ok && subject_ok && user_ok
 }
 
-fn line(mail: &MailSummary) -> String {
+pub(super) fn line(mail: &MailSummary) -> String {
     format!("{}  {}  from {}  to {}  “{}”", mail.id, mail.received_at.get(..19).unwrap_or(&mail.received_at).replace('T', " "), mail.from, mail.to.join(", "), mail.subject)
 }
 
@@ -363,7 +375,7 @@ fn mail_list(hub: &Hub, agent: &str, input: &Value) -> String {
     out
 }
 
-fn mail_read(hub: &Hub, id: &str) -> Result<String, String> {
+pub(super) fn mail_read(hub: &Hub, id: &str) -> Result<String, String> {
     let detail = hub.mail.peek(id)?;
     let summary = &detail.summary;
     let mut out = format!("From: {}\nTo: {}\nSubject: {}\nReceived: {}\n", summary.from, summary.to.join(", "), summary.subject, summary.received_at);
@@ -421,9 +433,9 @@ fn mail_clear(hub: &Hub, agent: &str, all: bool) -> String {
     format!("Deleted {} {}.", doomed.len(), if doomed.len() == 1 { "mail" } else { "mails" })
 }
 
-const NO_WEBHOOKS: &str = "Vixen's webhook catcher isn't running.";
+pub(super) const NO_WEBHOOKS: &str = "Vixen's webhook catcher isn't running.";
 
-fn webhook_matches(webhook: &WebhookSummary, target: Option<&str>, path: Option<&str>) -> bool {
+pub(super) fn webhook_matches(webhook: &WebhookSummary, target: Option<&str>, path: Option<&str>) -> bool {
     target.is_none_or(|target| webhook.target == target) && path.is_none_or(|path| webhook.path.contains(path))
 }
 
@@ -432,7 +444,7 @@ fn webhook_target(agent: &str, input: &Value) -> Option<String> {
     (!input["all"].as_bool().unwrap_or(false)).then(|| format!("agent:{agent}"))
 }
 
-fn webhook_line(webhook: &WebhookSummary) -> String {
+pub(super) fn webhook_line(webhook: &WebhookSummary) -> String {
     let answer = match (webhook.status, &webhook.error) {
         (Some(status), _) => format!("answered {status} in {} ms", webhook.duration_ms),
         (None, Some(error)) => format!("not delivered: {error}"),
@@ -461,7 +473,7 @@ fn webhook_list(hub: &Hub, agent: &str, input: &Value) -> Result<String, String>
     Ok(out)
 }
 
-fn webhook_read(hub: &Hub, id: &str) -> Result<String, String> {
+pub(super) fn webhook_read(hub: &Hub, id: &str) -> Result<String, String> {
     let detail = hub.webhooks().ok_or(NO_WEBHOOKS)?.store.detail(id)?;
     let summary = &detail.summary;
     let headers = |list: &[(String, String)]| list.iter().map(|(name, value)| format!("{name}: {value}")).collect::<Vec<_>>().join("\n");
@@ -498,7 +510,7 @@ async fn webhook_wait(hub: &Hub, agent: &str, input: &Value) -> Result<String, S
     }
 }
 
-fn services(hub: &Hub) -> String {
+pub(super) fn services(hub: &Hub) -> String {
     let mut out = String::from("Vixen's services:\n");
     for service in hub.services.list() {
         let state = match &service.status {

@@ -5,6 +5,7 @@
 import type { AgentView } from '../rust/AgentView.ts';
 import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
+import type { ClientStatus } from '../rust/ClientStatus.ts';
 import type { CliView } from '../rust/CliView.ts';
 import type { Entry } from '../rust/Entry.ts';
 import type { AgentDiff } from '../rust/AgentDiff.ts';
@@ -376,6 +377,7 @@ const preferences: Preferences = {
     phone_when: '',
     error_reports: true,
     check_for_updates: true,
+    coding_agents_mcp: false,
 };
 
 function settingsView(): SettingsView {
@@ -401,6 +403,7 @@ function settingsView(): SettingsView {
         mail_api: 'http://127.0.0.1:2580/api/mails',
         relay: { host: '', port: 587, security: 'starttls', username: '', from: '', last_to: '' },
         relay_password: false,
+        coding_agents: state.codingAgents,
     };
 }
 
@@ -426,6 +429,12 @@ const state = {
     deletedFolders: [] as string[],
     schedules: scenario.schedules ?? [],
     phone: { ntfy: { hint: '', error: '' }, pushover: { hint: '', error: '' } },
+    /** How Vixen's entry stands in each coding agent outside Vixen. */
+    codingAgents: [
+        { client: 'Claude Code', file: '~/.claude.json', state: 'not_added', problem: null },
+        { client: 'Codex', file: '~/.codex/config.toml', state: 'not_installed', problem: null },
+        { client: 'Cursor', file: '~/.cursor/mcp.json', state: 'not_added', problem: null },
+    ] as ClientStatus[],
     /** The update Check Now started downloading, as Rust does. */
     updateDownloading: null as string | null,
 };
@@ -934,6 +943,12 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         }
         case 'update_status':
             return { supported: true, current: '0.0.0-test', ready: null, downloading: state.updateDownloading, ...scenario.update } satisfies UpdateStatus;
+        case 'set_coding_agents_mcp': {
+            const on = Boolean(args.enabled);
+            state.preferences = { ...state.preferences, coding_agents_mcp: on };
+            state.codingAgents = state.codingAgents.map((client) => (client.state === 'not_installed' ? client : { ...client, state: on ? 'added' : 'not_added' }));
+            return state.codingAgents;
+        }
         case 'check_for_updates':
             state.updateDownloading = scenario.updateFound ?? null;
             return scenario.updateFound ?? null;

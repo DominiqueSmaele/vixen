@@ -1,5 +1,6 @@
 // Pure helpers for the sidebar's footer and the Settings page: no DOM, no Tauri, so they can be tested without a browser.
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
+import type { ClientStatus } from './rust/ClientStatus.ts';
 import type { CliView } from './rust/CliView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
@@ -105,6 +106,24 @@ function subagentModelHelp(value: string): string {
 
 function maxAgentsHelp(value: string): string {
     return value ? 'The rest wait in a queue.' : 'Every task starts right away.';
+}
+
+/** Names as a sentence lists them: “A”, “A and B”, “A, B and C”. */
+function listOf(names: string[]): string {
+    return names.length < 2 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+}
+
+/**
+ * What the “Use Vixen in your coding agents” row says: what the switch does while it's off,
+ * where Vixen was added while it's on, and why Vixen left a file alone when it had to.
+ */
+function codingAgentsHelp(on: boolean, clients: ClientStatus[]): string {
+    const refused = clients.find((client) => client.state === 'refused' && client.problem);
+    if (refused?.problem) return refused.problem;
+    if (!on) return 'Claude Code, Codex and Cursor get Vixen’s mail, services and browser.';
+    const added = clients.filter((client) => client.state === 'added').map((client) => client.client);
+    if (added.length) return `Added to ${listOf(added)}.`;
+    return 'None of Claude Code, Codex or Cursor is installed.';
 }
 
 /** The web search menu: off, then each service. */
@@ -577,6 +596,7 @@ function spendingSummary(
 export type { StorageRow, SpendingRow };
 
 export {
+    codingAgentsHelp,
     spendingSummary,
     storageRows,
     CLEAN_UP_DAYS,

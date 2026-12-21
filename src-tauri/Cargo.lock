@@ -4281,6 +4281,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "tokio-native-tls",
+ "toml",
  "tree-sitter",
  "tree-sitter-go",
  "tree-sitter-javascript",

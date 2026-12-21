@@ -3143,14 +3143,18 @@ impl AgentManager {
         }
         let project_id = self.with_agent(id, |saved| saved.agent.project_id.clone())?;
         let (rules, folder) = self.rules_for(id).ok_or("That agent no longer exists.")?;
-        let mut snapshot = self.code_maps.snapshot(&project_id, &folder).await?;
-        if !rules.deny.is_empty() {
-            let denied = |tool: &str, input: Value| matches!(rules.decide(tool, &input, &folder), Some(Ruling::Deny(_)));
-            snapshot.files.retain(|file| {
-                !denied("Read", json!({ "file_path": file.path })) && !denied("Grep", json!({ "path": file.path })) && !denied("Glob", json!({ "path": file.path }))
-            });
+        let snapshot = self.code_maps.snapshot(&project_id, &folder).await?;
+        Ok(without_denied(snapshot, &rules, &folder))
+    }
+
+    /// The code in a project's own checkout as Vixen's code map knows it, for coding agents
+    /// outside Vixen: what `code_snapshot` is for an agent.
+    pub async fn project_code_snapshot(&self, project: &Project) -> Result<crate::code_map::Snapshot, String> {
+        if !self.code_map_on() {
+            return Err("The code map is off. Turn it on in Vixen's Settings, under Tasks.".into());
         }
-        Ok(snapshot)
+        let snapshot = self.code_maps.snapshot(&project.id, &project.path).await?;
+        Ok(without_denied(snapshot, &project.settings.rules, &project.path))
     }
 
     /// Answer what Claude Code asks about an agent that is only looking, or that started so
@@ -3886,6 +3890,18 @@ fn stop_leftover_processes(data_dir: &Path) {
 /// Save `contents` as `path` whole or not at all: a crash or a full disk halfway through leaves
 /// the old file as it was, never half of the new one. The new file is on disk, not only in the
 /// cache, before it takes the old one's place.
+/// The snapshot without the files the project's rules never let an agent read or search, so
+/// no lookup shows or quotes what's in them.
+fn without_denied(mut snapshot: crate::code_map::Snapshot, rules: &Rules, folder: &Path) -> crate::code_map::Snapshot {
+    if !rules.deny.is_empty() {
+        let denied = |tool: &str, input: Value| matches!(rules.decide(tool, &input, folder), Some(Ruling::Deny(_)));
+        snapshot
+            .files
+            .retain(|file| !denied("Read", json!({ "file_path": file.path })) && !denied("Grep", json!({ "path": file.path })) && !denied("Glob", json!({ "path": file.path })));
+    }
+    snapshot
+}
+
 pub(crate) fn write_atomically(path: &Path, contents: &str) -> Result<(), String> {
     use std::io::Write;
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();

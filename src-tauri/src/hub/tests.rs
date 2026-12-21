@@ -335,7 +335,7 @@ async fn real_claude_calls_vixens_tools() {
 }
 
 /// A webhook catcher whose one app is agent-1's, answering at `app_url`.
-struct OneApp(String);
+pub(crate) struct OneApp(pub(crate) String);
 
 impl crate::webhooks::Host for OneApp {
     fn settings(&self) -> crate::webhooks::TunnelSettings {
@@ -552,4 +552,131 @@ async fn web_pages_on_this_mac_cant_use_the_mail_and_webhook_apis() {
     assert_eq!(typed.status().as_u16(), 200, "an address typed into a browser");
     let status = client.get(format!("http://127.0.0.1:{port}/")).header("origin", "http://localhost:1420").send().await.unwrap();
     assert_eq!(status.status().as_u16(), 200, "the status page is as before");
+}
+
+// ---- Coding agents outside Vixen ------------------------------------------------------
+
+const OUTSIDE: &str = "fedcba9876543210fedcba9876543210fedcba9876543210";
+
+/// A JSON-RPC message as an outside coding agent sends it, in `session` when it has one.
+async fn outside_rpc(client: &reqwest::Client, port: u16, session: Option<&str>, body: Value) -> (u16, Option<String>, Value) {
+    let mut request = client.post(format!("http://127.0.0.1:{port}/mcp")).bearer_auth(OUTSIDE).json(&body);
+    if let Some(session) = session {
+        request = request.header("mcp-session-id", session);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let session = response.headers().get("mcp-session-id").and_then(|value| value.to_str().ok()).map(str::to_string);
+    (status, session, response.json().await.unwrap_or(Value::Null))
+}
+
+async fn outside_call(client: &reqwest::Client, port: u16, name: &str, arguments: Value) -> (bool, String) {
+    let (_, _, answer) = outside_rpc(client, port, None, json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": arguments}})).await;
+    (answer["result"]["isError"] == true, answer["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string())
+}
+
+#[tokio::test]
+async fn a_coding_agent_outside_vixen_gets_in_only_while_the_switch_is_on_and_only_with_its_own_tools() {
+    let (hub, port, client) = started("outside").await;
+    let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "codex", "version": "1"}}});
+    assert_eq!(outside_rpc(&client, port, None, initialize.clone()).await.0, 401, "the switch is off");
+
+    hub.set_external_token(Some(OUTSIDE));
+    let (status, session, init) = outside_rpc(&client, port, None, initialize.clone()).await;
+    assert_eq!(status, 200);
+    assert!(session.is_some_and(|session| !session.is_empty()), "it gets a session of its own");
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("Vixen task"), "{init}");
+
+    let (_, _, listed) = outside_rpc(&client, port, None, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    for wanted in ["environment", "mail_list", "mail_wait", "webhook_list", "services", "database_create"] {
+        assert!(names.contains(&wanted), "{wanted} in {names:?}");
+    }
+    for task_only in ["dev_server", "agent_spawn", "task_start", "Bash", "Write", "ExitPlanMode"] {
+        assert!(!names.contains(&task_only), "{task_only} in {names:?}");
+    }
+
+    let (failed, text) = outside_call(&client, port, "dev_server", json!({"action": "start"})).await;
+    assert!(failed && text.contains("needs a Vixen task"), "{text}");
+    let (failed, text) = outside_call(&client, port, "services", json!({})).await;
+    assert!(!failed && text.contains("MySQL (mysql): running"), "{text}");
+    let (failed, text) = outside_call(&client, port, "webhook_list", json!({})).await;
+    assert!(failed && text.contains("projects aren't available"), "no project, no webhooks: {text}");
+
+    hub.set_external_token(None);
+    assert_eq!(outside_rpc(&client, port, None, initialize).await.0, 401, "switched off, the token stops working at once");
+}
+
+#[tokio::test]
+async fn the_outside_token_can_never_be_or_become_one_of_vixens_agents() {
+    let (hub, port, client) = started("outside-not-agent").await;
+    let agent = hub.token_for("agent-1");
+    hub.set_external_token(Some(&agent));
+    assert_eq!(*hub.external_token.lock().unwrap(), None, "an agent's token is refused as the outside token");
+    hub.set_external_token(Some(""));
+    assert_eq!(*hub.external_token.lock().unwrap(), None);
+    let (status, _) = rpc(&client, port, "", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).await;
+    assert_eq!(status, 401, "an empty token is nobody's");
+
+    hub.set_external_token(Some(OUTSIDE));
+    let (_, listed) = rpc(&client, port, &agent, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    assert!(listed.to_string().contains("\"dev_server\""), "the agent stays an agent");
+    let (_, listed) = rpc(&client, port, OUTSIDE, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    assert!(!listed.to_string().contains("\"dev_server\""));
+    hub.forget_agent("agent-1");
+    let (_, listed) = rpc(&client, port, OUTSIDE, json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).await;
+    assert!(listed["result"].is_object(), "forgetting an agent leaves the outside token alone");
+}
+
+#[tokio::test]
+async fn outside_coding_agents_see_no_mail_a_tasks_app_sent() {
+    let (hub, port, client) = started("outside-mail").await;
+    hub.set_external_token(Some(OUTSIDE));
+    let raw = |subject: &str| format!("From: shop@example.com\r\nTo: ann@example.com\r\nSubject: {subject}\r\n\r\nHello").into_bytes();
+    let task = hub.mail.add(raw("From a task"), vec![], Some("agent-fix-login".into())).unwrap();
+    let own = hub.mail.add(raw("From the checkout"), vec![], Some("shop".into())).unwrap();
+    hub.mail.add(raw("Signed in as nobody"), vec![], None).unwrap();
+
+    let (_, listed) = outside_call(&client, port, "mail_list", json!({})).await;
+    assert!(listed.starts_with("2 mails") && !listed.contains("From a task"), "{listed}");
+    let (failed, read) = outside_call(&client, port, "mail_read", json!({"id": task.id})).await;
+    assert!(failed && !read.contains("Hello"), "{read}");
+    let (failed, read) = outside_call(&client, port, "mail_read", json!({"id": own.id})).await;
+    assert!(!failed && read.contains("Hello"), "{read}");
+    let (_, waited) = outside_call(&client, port, "mail_wait", json!({"subject": "task", "timeout_seconds": 1})).await;
+    assert!(waited.contains("No matching mail"), "a task's mail doesn't end a wait: {waited}");
+    let (_, cleared) = outside_call(&client, port, "mail_clear", json!({})).await;
+    assert_eq!(cleared, "Deleted 2 mails.");
+    assert_eq!(hub.mail.list().len(), 1, "the task's mail stays");
+}
+
+#[tokio::test]
+async fn outside_sessions_cancel_only_their_own_calls_and_switching_off_ends_them_all() {
+    let (hub, port, client) = started("outside-cancel").await;
+    hub.set_external_token(Some(OUTSIDE));
+    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}});
+    let first = outside_rpc(&client, port, None, initialize.clone()).await.1.unwrap();
+    let second = outside_rpc(&client, port, None, initialize).await.1.unwrap();
+    assert_ne!(first, second);
+    let wait = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mail_wait", "arguments": {"timeout_seconds": 60}}});
+    let start = |session: String| {
+        let (client, wait) = (client.clone(), wait.clone());
+        tokio::spawn(async move { outside_rpc(&client, port, Some(&session), wait).await })
+    };
+    let first_wait = start(first.clone());
+    let second_wait = start(second.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hub.calls.lock().unwrap().len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "the waits never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    outside_rpc(&client, port, Some(&second), json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).await;
+    let (_, _, stopped) = tokio::time::timeout(Duration::from_secs(10), second_wait).await.expect("the cancel reached its own wait").unwrap();
+    assert_eq!(stopped["result"]["content"][0]["text"], "Stopped before it finished.");
+    assert!(!first_wait.is_finished(), "the other session's call 1 still runs");
+
+    hub.set_external_token(None);
+    let (_, _, ended) = tokio::time::timeout(Duration::from_secs(10), first_wait).await.expect("switching off ended it").unwrap();
+    assert_eq!(ended["result"]["content"][0]["text"], "Stopped before it finished.");
 }

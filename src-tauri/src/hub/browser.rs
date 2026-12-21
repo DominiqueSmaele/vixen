@@ -123,14 +123,20 @@ pub fn address(url: &str, app: Option<&str>) -> Result<String, String> {
 
 /// Take a screenshot and save it with the agent's attachments, where the conversation shows it.
 pub async fn screenshot(hub: &Hub, agent: &str, input: &Value) -> Outcome {
+    screenshot_for(hub, agent, input, hub.agents().is_some()).await
+}
+
+/// Take a screenshot of `owner`'s tab. An agent's is kept with its attachments when
+/// `with_agent`; any other goes to a temporary file, and comes with the answer as well.
+pub async fn screenshot_for(hub: &Hub, owner: &str, input: &Value, with_agent: bool) -> Outcome {
     let taken = async {
-        let tab = hub.browser().and_then(|browser| browser.open_tab(agent)).ok_or("No page is open. Open one with browser_open first.")?;
+        let tab = hub.browser().and_then(|browser| browser.open_tab(owner)).ok_or("No page is open. Open one with browser_open first.")?;
         let jpeg = tab.screenshot(input["full_page"].as_bool().unwrap_or(false)).await?;
-        if let Some(agents) = hub.agents() {
-            return agents.store_screenshot(agent, &jpeg);
+        if with_agent && let Some(agents) = hub.agents() {
+            return agents.store_screenshot(owner, &jpeg);
         }
-        // Only tests run the hub without agents.
-        let path = std::env::temp_dir().join(format!("vixen-screenshot-{agent}-{}.jpg", std::process::id()));
+        let name: String = owner.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
+        let path = std::env::temp_dir().join(format!("vixen-screenshot-{name}-{}-{}.jpg", std::process::id(), super::random_token()));
         std::fs::write(&path, &jpeg).map_err(|e| format!("Vixen couldn't save the screenshot: {e}"))?;
         Ok(Attachment { media_type: "image/jpeg".into(), path })
     }
@@ -142,18 +148,23 @@ pub async fn screenshot(hub: &Hub, agent: &str, input: &Value) -> Outcome {
 }
 
 pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<String, String> {
+    let app = hub.agents().and_then(|agents| agents.agent(agent).ok()).and_then(|found| found.env.url());
+    call_for(hub, agent, app.as_deref(), name, input).await
+}
+
+/// A browser tool on `owner`'s tab, where a path opens on `app`.
+pub async fn call_for(hub: &Hub, owner: &str, app: Option<&str>, name: &str, input: &Value) -> Result<String, String> {
     let browser = hub.browser().ok_or("The browser isn't available in this Vixen.")?;
     let text = |key: &str| input[key].as_str().map(str::trim).unwrap_or_default().to_string();
     let reference = || {
         let reference = text("ref");
         if reference.is_empty() { Err("ref is required: use one the outline shows, such as e12.".to_string()) } else { Ok(reference) }
     };
-    let open_tab = || browser.open_tab(agent).ok_or("No page is open. Open one with browser_open first.".to_string());
+    let open_tab = || browser.open_tab(owner).ok_or("No page is open. Open one with browser_open first.".to_string());
     match name {
         "browser_open" => {
-            let app = hub.agents().and_then(|agents| agents.agent(agent).ok()).and_then(|found| found.env.url());
-            let url = address(&text("url"), app.as_deref())?;
-            browser.tab(agent).await?.open(&url).await
+            let url = address(&text("url"), app)?;
+            browser.tab(owner).await?.open(&url).await
         }
         "browser_snapshot" => open_tab()?.snapshot().await,
         "browser_click" => open_tab()?.click(&reference()?).await,
@@ -161,7 +172,7 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<S
         "browser_select" => open_tab()?.select(&reference()?, &text("option")).await,
         "browser_press" => open_tab()?.press(&text("key")).await,
         "browser_console" => Ok(open_tab()?.console()),
-        "browser_close" => Ok(if browser.close_tab(agent).await { "Closed the tab; its cookies are gone." } else { "No tab was open." }.to_string()),
+        "browser_close" => Ok(if browser.close_tab(owner).await { "Closed the tab; its cookies are gone." } else { "No tab was open." }.to_string()),
         _ => Err(format!("There is no browser tool called {name}.")),
     }
 }
