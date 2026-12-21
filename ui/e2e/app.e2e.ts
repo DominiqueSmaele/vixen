@@ -1717,6 +1717,22 @@ test('a service’s port and the outgoing server’s port are only saved when th
     await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
 });
 
+test('Refresh in the MongoDB browser stays on the page of documents shown', async () => {
+    const page = await open({ browsable: true });
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-browse="mongodb"]');
+    await page.waitFor(`getComputedStyle(document.querySelector('#browse-drawer')).transform === 'none'`, 'the drawer to slide in');
+    await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('orders')`, 'the collections');
+    await page.click('[data-item="orders"]');
+    await page.waitFor(`document.querySelector('#browse-page')?.innerText === '1–50 of 120'`, 'the first page');
+    await page.clickText('#browse-view button', 'Next');
+    await page.waitFor(`document.querySelector('#browse-page')?.innerText === '51–100 of 120'`, 'the next page');
+    const before = (await page.calls('mongo_documents')).length;
+    await page.click('#browse-refresh');
+    await page.waitFor(`window.vixenFake.callsOf('mongo_documents').length > ${before}`, 'the documents to load again');
+    await page.waitFor(`document.querySelector('#browse-page')?.innerText === '51–100 of 120'`, 'the same page after Refresh');
+});
+
 test('Redis shows its databases 0 to 15 with the task each belongs to, their keys and values, and MongoDB its documents a page at a time', async () => {
     const owner = agent({
         id: 'owner',
