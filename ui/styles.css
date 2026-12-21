@@ -2783,6 +2783,11 @@ svg.provider-icon.plain {
     font-size: 11px;
 }
 
+/* A meter's reset time, after its name. */
+.usage-text .usage-reset {
+    margin-left: 2px;
+}
+
 /* What agents spent in the last seven days, under the plan's usage. */
 .usage-section {
     display: flex;
@@ -2820,6 +2825,12 @@ svg.provider-icon.plain {
 
 .spending-cost {
     font-variant-numeric: tabular-nums;
+}
+
+/* How many more projects spent something than the usage card lists. */
+.usage-more {
+    color: var(--muted);
+    font-size: 11px;
 }
 
 /* What the code map saved, under what was spent. */
@@ -2957,7 +2968,7 @@ svg.provider-icon.plain {
     background: var(--amber);
 }
 
-.usage-row.warning .usage-text span:last-child {
+.usage-row.warning .usage-text > span:last-child {
     color: var(--amber);
 }
 
@@ -2965,7 +2976,7 @@ svg.provider-icon.plain {
     background: var(--red);
 }
 
-.usage-row.error .usage-text span:last-child {
+.usage-row.error .usage-text > span:last-child {
     color: var(--red);
 }
 

@@ -330,13 +330,13 @@ test('usage meters show each window, warn near the limit and restart after a res
         ['Session', 27, 'ok'],
         ['Week', 80, 'warning'],
     ]);
-    expect(meters[0].resetText).toBe('Resets in 2 h');
+    expect(meters[0].resetText).toBe('resets in 2 h');
 
     const [limited] = logic.usageMeters({ session: { utilization: 1, resets_at: now + 60, status: 'rejected' }, weekly: null }, now);
     expect(limited.tone).toBe('error');
 
     const [reset] = logic.usageMeters({ session: { utilization: 0.9, resets_at: now - 1, status: 'allowed' }, weekly: null }, now);
-    expect([reset.percent, reset.tone]).toStrictEqual([0, 'ok']);
+    expect([reset.percent, reset.tone, reset.resetText]).toStrictEqual([0, 'ok', 'just reset']);
 });
 
 test("Ollama's key is optional: only its cloud needs one", () => {
@@ -438,7 +438,7 @@ test('storage names each task by its project, says what a folder no task here ow
     expect(logic.CLEAN_UP_DAYS).toBe(30);
 });
 
-test('the week’s spending reads by project and provider, by the names the user knows', () => {
+test('the week’s spending lists the costliest projects, by the names the user knows', () => {
     const spending = {
         since: '2026-12-12',
         total_usd: 4,
@@ -449,17 +449,25 @@ test('the week’s spending reads by project and provider, by the names the user
         providers: [{ id: 'claude_code', cost_usd: 4 }],
         code_map: { tokens: 0, cost_usd: 0 },
     };
-    const summary = logic.spendingSummary(spending, { shop: 'Shop' }, { claude_code: 'Claude Code' });
+    const summary = logic.spendingSummary(spending, { shop: 'Shop' });
     expect(summary).toEqual({
         total: '$4.00',
         projects: [
-            { id: 'shop', label: 'Shop', cost: '$3.00', percent: 75 },
-            { id: 'gone', label: 'gone', cost: '$1.00', percent: 25 },
+            { id: 'shop', label: 'Shop', cost: '$3.00' },
+            { id: 'gone', label: 'gone', cost: '$1.00' },
         ],
-        providers: [{ id: 'claude_code', label: 'Claude Code', cost: '$4.00', percent: 100 }],
+        moreProjects: 0,
     });
-    expect(logic.spendingSummary({ ...spending, total_usd: 0, projects: [], providers: [] }, {}, {}), 'nothing spent shows nothing').toBeNull();
-    expect(logic.spendingSummary(null, {}, {})).toBeNull();
+    expect(logic.spendingSummary({ ...spending, total_usd: 0, projects: [], providers: [] }, {}), 'nothing spent shows nothing').toBeNull();
+    expect(logic.spendingSummary(null, {})).toBeNull();
+});
+
+test('the week’s spending lists only a few projects, and counts the rest', () => {
+    const projects = ['a', 'b', 'c', 'd', 'e'].map((id, index) => ({ id, cost_usd: 5 - index }));
+    const summary = logic.spendingSummary({ since: '2026-12-12', total_usd: 15, projects, providers: [], code_map: { tokens: 0, cost_usd: 0 } }, {});
+    expect(summary?.projects.map((row) => row.id)).toStrictEqual(['a', 'b', 'c']);
+    expect(summary?.moreProjects).toBe(2);
+    expect(logic.CARD_PROJECTS).toBe(3);
 });
 
 test('the phone row says how to set it up, where it sends, and why the last one didn’t arrive', () => {

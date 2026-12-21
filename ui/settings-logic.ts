@@ -16,7 +16,6 @@ import type { SearchService } from './rust/SearchService.ts';
 import type { TaskSize } from './rust/TaskSize.ts';
 import type { Project } from './rust/Project.ts';
 import type { Usage } from './rust/Usage.ts';
-import type { Share } from './rust/Share.ts';
 import type { Spending } from './rust/Spending.ts';
 import { formatCost } from './agents-logic.ts';
 import type { Window } from './rust/Window.ts';
@@ -221,7 +220,8 @@ function usageMeters(usage: Usage | null | undefined, nowSeconds: number): Meter
         const reset = window.resets_at <= nowSeconds;
         const percent = reset ? 0 : Math.round(window.utilization * 100);
         const tone: Tone = reset ? 'ok' : window.status === 'rejected' || percent >= 90 ? 'error' : window.status === 'allowed_warning' || percent >= 75 ? 'warning' : 'ok';
-        const resetText = reset ? 'Reset since the last report' : `Resets in ${formatResetIn(window.resets_at - nowSeconds)}`;
+        // Lowercase: it follows the meter's name, as in “This session · resets in 2 h”.
+        const resetText = reset ? 'just reset' : `resets in ${formatResetIn(window.resets_at - nowSeconds)}`;
         return [{ id, label, percent, tone, resetText }];
     });
 }
@@ -571,27 +571,26 @@ function storageRows(sizes: TaskSize[], projects: Project[]): { rows: StorageRow
     return { rows, total: sizes.reduce((sum, size) => sum + size.bytes, 0) };
 }
 
-/** One line of the usage card's spending: who spent it, how much, and its share of the week. */
-type SpendingRow = { id: string; label: string; cost: string; percent: number };
+/** One line of the usage card's spending: which project spent it, and how much. */
+type SpendingRow = { id: string; label: string; cost: string };
+
+/** The projects the usage card lists; the rest are in the usage history. */
+const CARD_PROJECTS = 3;
 
 /**
- * The usage card's spending, by project and by provider, named as the user knows them. A
- * project or provider that's gone keeps its line, by its id. Null when nothing was spent.
+ * The usage card's spending: the total and the costliest projects, named as the user knows
+ * them, with how many more spent something. A project that's gone keeps its line, by its id.
+ * Null when nothing was spent.
  */
-function spendingSummary(
-    spending: Spending | null | undefined,
-    projects: Record<string, string>,
-    providers: Record<string, string>,
-): { total: string; projects: SpendingRow[]; providers: SpendingRow[] } | null {
+function spendingSummary(spending: Spending | null | undefined, projects: Record<string, string>): { total: string; projects: SpendingRow[]; moreProjects: number } | null {
     if (!spending || spending.total_usd <= 0) return null;
-    const rows = (shares: Share[], names: Record<string, string>) =>
-        shares.map((share) => ({
-            id: share.id,
-            label: names[share.id] ?? share.id,
-            cost: formatCost(share.cost_usd),
-            percent: Math.round((share.cost_usd / spending.total_usd) * 100),
-        }));
-    return { total: formatCost(spending.total_usd), projects: rows(spending.projects, projects), providers: rows(spending.providers, providers) };
+    // The week's projects come costliest first.
+    const shown = spending.projects.slice(0, CARD_PROJECTS).map((share) => ({
+        id: share.id,
+        label: projects[share.id] ?? share.id,
+        cost: formatCost(share.cost_usd),
+    }));
+    return { total: formatCost(spending.total_usd), projects: shown, moreProjects: spending.projects.length - shown.length };
 }
 
 export type { StorageRow, SpendingRow };
@@ -599,6 +598,7 @@ export type { StorageRow, SpendingRow };
 export {
     codingAgentsHelp,
     spendingSummary,
+    CARD_PROJECTS,
     storageRows,
     CLEAN_UP_DAYS,
     isView,

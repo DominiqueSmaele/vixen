@@ -22,7 +22,6 @@ import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
 import { openUsageHistory } from './usage.ts';
 import { closeCodeGraph } from './graph.ts';
-import { Usage as UsageLogic } from './usage-logic.ts';
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -1294,9 +1293,8 @@ function renderUsage() {
     const usage = need('#usage');
     const meters = SettingsLogic.usageMeters(state.usage, Date.now() / 1000);
     const ring = SettingsLogic.usageRing(meters);
-    const { projects, providers } = spendingNames();
-    const spent = SettingsLogic.spendingSummary(state.spending, projects, providers);
-    const saved = UsageLogic.savedText(state.spending?.code_map);
+    const { projects } = spendingNames();
+    const spent = SettingsLogic.spendingSummary(state.spending, projects);
     usage.hidden = !ring && !spent;
     if (!ring && !spent) return;
     const button = need('#usage-ring');
@@ -1315,28 +1313,24 @@ function renderUsage() {
               .map(
                   (item) => `
                 <div class="usage-row ${item.tone}">
-                    <div class="usage-text"><span>${item.label === 'Week' ? 'This week' : 'This session'}</span><span>${item.percent}%</span></div>
+                    <div class="usage-text"><span>${item.label === 'Week' ? 'This week' : 'This session'} <span class="usage-reset">· ${escapeHtml(item.resetText)}</span></span><span>${item.percent}%</span></div>
                     <div class="usage-bar"><span style="width:${item.percent}%"></span></div>
-                    <div class="usage-reset">${escapeHtml(item.resetText)}</div>
                 </div>`,
               )
-              .join('') +
-          '<div class="usage-note">Updated whenever an agent runs on Claude Code.</div>'
+              .join('')
         : '';
-    const shares = (title: string, rows: SettingsLogic.SpendingRow[]) =>
-        `<div class="spending-group"><div class="usage-reset">${title}</div>${rows
-            .map(
-                (row) =>
-                    `<div class="spending-row"><span class="spending-name" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}</span><span class="spending-cost">${escapeHtml(row.cost)}</span><div class="usage-bar"><span style="width:${row.percent}%"></span></div></div>`,
-            )
-            .join('')}</div>`;
+    // Only names and costs: the usage history has the bars and the other breakdowns.
+    const projectRows = (spent?.projects ?? [])
+        .map(
+            (row) =>
+                `<div class="spending-row"><span class="spending-name" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}</span><span class="spending-cost">${escapeHtml(row.cost)}</span></div>`,
+        )
+        .join('');
+    const more = spent?.moreProjects ? `<div class="usage-more">${spent.moreProjects} more ${spent.moreProjects === 1 ? 'project' : 'projects'} in the usage history</div>` : '';
     const spending = spent
         ? `<div class="usage-section" id="usage-spending">
                <div class="usage-text usage-card-title"><span>Spent in the last 7 days</span><span>${escapeHtml(spent.total)}</span></div>
-               ${shares('By project', spent.projects)}
-               ${shares('By provider', spent.providers)}
-               ${saved ? `<div class="usage-saved" title="Files agents didn’t read because a code map lookup told them enough.">${escapeHtml(saved)}</div>` : ''}
-               <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>
+               <div class="spending-group">${projectRows}${more}</div>
            </div>`
         : '';
     const history = `<button type="button" class="link-button usage-history-link" data-usage-history>Usage history…</button>`;

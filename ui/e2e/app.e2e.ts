@@ -419,7 +419,7 @@ test('effort is picked in the model menu and named next to the model', async () 
     expect((await page.calls('create_agent'))[0]).toMatchObject({ effort: 'high' });
 });
 
-test('the usage card adds up the week’s spending by project and provider, even without a Claude plan', async () => {
+test('the usage card adds up the week’s spending by its costliest projects, even without a Claude plan', async () => {
     const spending = {
         since: '2026-12-12',
         total_usd: 12.5,
@@ -438,15 +438,22 @@ test('the usage card adds up the week’s spending by project and provider, even
     expect(await page.eval<boolean>(`!!document.querySelector('#usage-ring .usage-coin')`), 'a coin, as there is no plan to show').toBe(true);
     await page.click('#usage-ring');
     const rows = await page.eval<string[]>(`[...document.querySelectorAll('#usage-spending .spending-row')].map((row) => row.innerText.replace(/\\s+/g, ' ').trim())`);
-    expect(rows).toEqual(['Shop $10.00', 'Blog $2.50', 'Claude Code $8.00', 'openrouter $4.50']);
+    expect(rows, 'projects only: providers are in the usage history').toEqual(['Shop $10.00', 'Blog $2.50']);
+    expect(await page.eval<number>(`document.querySelectorAll('#usage-spending .usage-bar').length`), 'no bars for spending').toBe(0);
     expect(await page.text('#usage-spending')).toContain('Spent in the last 7 days');
     expect(await page.text('#usage-spending')).toContain('$12.50');
-    expect(await page.text('#usage-spending')).toContain('The code map saved about 1.2M tokens, about $3.40.');
+    expect(await page.text('#usage-card'), 'the code map’s savings are in the usage history').not.toContain('code map');
+    expect(await page.eval<boolean>(`!document.querySelector('#usage-spending .usage-more')`), 'every project shows').toBe(true);
     expect(await page.text('#usage-card'), 'no plan to show').not.toContain('This session');
     expect(await page.clipped('#usage-card')).toEqual([]);
 
     await page.emit('spending-changed', { ...spending, total_usd: 13, projects: [{ id: 'shop', cost_usd: 13 }], providers: [{ id: 'claude_code', cost_usd: 13 }] });
     await page.waitFor(`document.querySelector('#usage-spending')?.innerText.includes('$13.00')`, 'a new turn’s cost to add up');
+
+    const many = ['a', 'b', 'c', 'd', 'e'].map((id, index) => ({ id, cost_usd: 5 - index }));
+    await page.emit('spending-changed', { ...spending, total_usd: 15, projects: many });
+    await page.waitFor(`document.querySelectorAll('#usage-spending .spending-row').length === 3`, 'only the costliest three projects');
+    expect(await page.text('#usage-spending .usage-more'), 'the rest are in the history').toBe('2 more projects in the usage history');
 });
 
 test('the usage history charts each day, lists the costliest tasks and models, says how often tasks were merged, and changes its range', async () => {
@@ -519,6 +526,9 @@ test('opening the usage card keeps the window’s content', async () => {
     await page.click('#usage-ring');
     expect(await page.visible('#usage-card')).toBe(true);
     expect(await page.text('#usage-card')).toContain('This session');
+    expect(await page.text('#usage-card .usage-row .usage-text'), 'the reset time on the meter’s own line').toMatch(/This session · (resets in|just reset)/);
+    expect(await page.text('#usage-card'), 'no footnotes').not.toContain('Updated whenever');
+    expect(await page.text('#usage-card')).not.toContain('API prices');
     expect(await page.visible('#view-agents')).toBe(true);
     expect(await page.text('#agent-main')).toBe(before);
     await page.press('Escape');
