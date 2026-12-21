@@ -998,6 +998,16 @@ test('Settings checks for updates now and can stop checking automatically', asyn
     expect(saved.preferences.check_for_updates).toBe(false);
 });
 
+test('the window still shows mail and services when the mail catcher’s status can’t be read at start', async () => {
+    const page = await open({ refuses: { mail_server_status: 'Vixen couldn’t read the mail catcher’s port. Restart Vixen.' } });
+    await page.waitFor(`[...document.querySelectorAll('.toast.error')].some((toast) => toast.innerText.includes('Restart Vixen.'))`, 'the problem to be told');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+    await page.click('.nav-item[data-view="mail"]');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail list');
+    await page.click('.nav-item[data-view="services"]');
+    await page.waitFor(`document.querySelector('[data-port="mysql"]')`, 'the services');
+});
+
 test('a caught mail opens with its message and its links', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');

@@ -43,6 +43,8 @@ export type Scenario = {
     sizes?: TaskSize[];
     /** What agents spent in the last seven days. */
     spending?: Spending;
+    /** Commands that fail from the start, with the message Rust gives. */
+    refuses?: Record<string, string>;
     /** The caught mail's HTML, instead of the welcome mail's. */
     mailHtml?: string;
     /** MySQL holds the databases shop and blog, and PostgreSQL runs too, holding analytics. */
@@ -445,7 +447,7 @@ const calls: Call[] = [];
 const held = new Map<string, (() => void)[]>();
 const unhandled: string[] = [];
 /** Commands a test makes fail, with the message Rust would give, and how many calls more fail (Infinity: all). */
-const refused = new Map<string, { message: string; left: number }>();
+const refused = new Map<string, { message: string; left: number }>(Object.entries(scenario.refuses ?? {}).map(([command, message]) => [command, { message, left: Infinity }]));
 const handlers = new Map<string, Set<Handler>>();
 
 function emit(event: string, payload: unknown): void {

@@ -1349,11 +1349,12 @@ async function init() {
     bindEvents();
     await listenToBackend();
 
+    // Each on its own: one that fails, with its toast, leaves the rest of the window working.
     const [mails, services, smtp, usage] = await Promise.all([
-        invoke<MailSummary[]>('list_mails'),
-        invoke<ServiceView[]>('list_services'),
-        invoke<MailServerStatus>('mail_server_status'),
-        invoke<Usage | null>('claude_usage'),
+        call<MailSummary[]>('list_mails').catch(() => []),
+        call<ServiceView[]>('list_services').catch(() => []),
+        call<MailServerStatus>('mail_server_status').catch(() => null),
+        invoke<Usage | null>('claude_usage').catch(() => null),
     ]);
     state.spending = await invoke<Spending>('spending').catch(() => null);
     state.mails = mails;
