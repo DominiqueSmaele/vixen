@@ -3,6 +3,7 @@
 //! events Claude Code's stream gives, so the rest of Vixen treats both alike.
 
 mod jobs;
+mod output;
 pub mod plan;
 pub mod prices;
 pub mod rules;
@@ -282,6 +283,18 @@ impl Client {
 
     /// Ask the model. Text is handed to `live` as it streams in, if given.
     async fn send(&mut self, system: &str, history: &[Item], tools: &[tools::Spec], native_search: bool, live: Option<&Live>) -> Result<Reply, Failure> {
+        let extras = self.extras;
+        let sent = self.send_once(system, history, tools, native_search, live).await;
+        // The request failed without the optional settings too, so they weren't what the
+        // provider refused: the next request has them again.
+        if sent.is_err() {
+            self.extras = extras;
+        }
+        sent
+    }
+
+    /// `send`, which may leave the optional settings off for good when that made it work.
+    async fn send_once(&mut self, system: &str, history: &[Item], tools: &[tools::Spec], native_search: bool, live: Option<&Live>) -> Result<Reply, Failure> {
         let endpoint = self.endpoint.clone();
         let mut failures = 0;
         let mut shown = false;
@@ -332,6 +345,8 @@ impl Client {
                         tokio::time::sleep(backoff(failures, None)).await;
                         continue;
                     }
+                    // As when the provider says so before it streams anything: summarize to make room.
+                    Err(broken) if says_overflow(&broken.message) => return Err(Failure::Overflow),
                     Err(broken) => return Err(Failure::Other(format!("{}: {}", endpoint.name, broken.message))),
                 }
             } else {
@@ -340,13 +355,13 @@ impl Client {
                     200..=299 => serde_json::from_str(&text).map_err(|_| Failure::Other(format!("{} sent an answer Vixen couldn't read.", endpoint.name)))?,
                     _ if is_overflow(status, &text) => return Err(Failure::Overflow),
                     _ if !tools.is_empty() && cannot_use_tools(status, &text) => return Err(Failure::NoTools),
+                    400 | 422 if self.max_tokens > 4096 && text.to_lowercase().contains("max_tokens") => {
+                        self.max_tokens /= 2;
+                        continue;
+                    }
                     // Optional settings (effort, caching, usage in streams): drop them once and ask again.
                     400 | 422 if self.extras => {
                         self.extras = false;
-                        continue;
-                    }
-                    400 | 422 if self.max_tokens > 4096 && text.to_lowercase().contains("max_tokens") => {
-                        self.max_tokens /= 2;
                         continue;
                     }
                     408 | 409 | 425 | 429 | 500..=599 if failures < RETRIES => {
@@ -365,7 +380,7 @@ impl Client {
             let mut reply = wire::parse(endpoint.api, &json).map_err(Failure::Other)?;
             if reply.cost.is_none() {
                 // A fallback may have answered on another model; price the one that did.
-                reply.cost = prices::cost(endpoint.kind, reply.model.as_deref().unwrap_or(&self.model), &reply.usage);
+                reply.cost = prices::cost(endpoint.kind, reply.model.as_deref().unwrap_or(&self.model), &reply.usage).map(|cost| cost + prices::web_searches(&json["usage"]));
             }
             return Ok(reply);
         }
@@ -433,6 +448,11 @@ async fn read_stream(mut response: reqwest::Response, api: Api, live: Option<&Li
 
 /// Whether an error answer says the request was too big for the model.
 fn is_overflow(status: u16, body: &str) -> bool {
+    matches!(status, 400 | 413 | 422) && says_overflow(body)
+}
+
+/// Whether an error message says the request was too big for the model.
+fn says_overflow(message: &str) -> bool {
     const SIGNS: &[&str] = &[
         "context length",
         "context_length",
@@ -447,8 +467,8 @@ fn is_overflow(status: u16, body: &str) -> bool {
         "reduce the length",
         "request too large",
     ];
-    let body = body.to_lowercase();
-    matches!(status, 400 | 413 | 422) && SIGNS.iter().any(|sign| body.contains(sign))
+    let message = message.to_lowercase();
+    SIGNS.iter().any(|sign| message.contains(sign))
 }
 
 /// Whether an error answer says the model can't take tools.
@@ -544,6 +564,13 @@ impl Engine {
             match &reply.stop {
                 Stop::Refused(reason) => {
                     (self.emit)(Event::Notice { text: reason.clone(), is_error: true });
+                    // Providers refuse a conversation with a call that has no answer, so the next
+                    // message would fail too.
+                    if !reply.calls.is_empty() {
+                        let not_run =
+                            |call: &Call| ToolOutput { id: call.id.clone(), name: call.name.clone(), output: "Not run: the provider stopped the reply.".into(), is_error: true };
+                        self.record_results(reply.calls.iter().map(not_run).collect(), Vec::new());
+                    }
                     return self.end(started, true);
                 }
                 Stop::Length => {

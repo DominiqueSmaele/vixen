@@ -1026,9 +1026,18 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     let given = Path::new(path.trim());
     let joined = if given.is_absolute() { given.to_path_buf() } else { root.join(given) };
 
-    // Normalise without touching the disk, so new files work too.
+    let outside = || format!("{path} is outside the project. Tools only work inside the agent's worktree.");
+    let real = real_path(&normalized(&joined), MAX_LINKS).ok_or_else(outside)?;
+    if real.starts_with(&root) { Ok(real) } else { Err(outside()) }
+}
+
+/// The most links `resolve` follows in one path, as the system's own limit for a loop of links.
+const MAX_LINKS: u32 = 32;
+
+/// A path with `.` and `..` worked out without touching the disk, so new files work too.
+pub(super) fn normalized(path: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
-    for part in joined.components() {
+    for part in path.components() {
         match part {
             Component::ParentDir => {
                 clean.pop();
@@ -1037,10 +1046,18 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
             other => clean.push(other),
         }
     }
-    // Follow symlinks of the part that exists, so a link can't point outside.
-    let mut existing = clean.clone();
+    clean
+}
+
+/// Where an absolute, normalized path really leads, its links followed, so a link can't
+/// point outside: the part that exists is resolved and the rest added. A link whose target
+/// doesn't exist yet counts as its target, since writing to it would create that. None for
+/// a loop of links.
+fn real_path(path: &Path, links_left: u32) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
-    while !existing.exists() {
+    // `symlink_metadata`, unlike `exists`, sees a link whose target is missing.
+    while std::fs::symlink_metadata(&existing).is_err() {
         match (existing.file_name().map(std::ffi::OsStr::to_os_string), existing.parent()) {
             (Some(name), Some(parent)) => {
                 rest.push(name);
@@ -1049,11 +1066,23 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
             _ => break,
         }
     }
-    let mut real = std::fs::canonicalize(&existing).unwrap_or(existing);
+    let mut real = match (std::fs::canonicalize(&existing), std::fs::read_link(&existing)) {
+        (Ok(real), _) => real,
+        // A dangling link, or a loop: follow it by hand, one link at a time.
+        (Err(_), Ok(target)) => {
+            let links_left = links_left.checked_sub(1)?;
+            let parent = match existing.parent() {
+                Some(parent) => real_path(parent, links_left)?,
+                None => PathBuf::from("/"),
+            };
+            real_path(&normalized(&parent.join(target)), links_left)?
+        }
+        (Err(_), Err(_)) => existing,
+    };
     for name in rest.into_iter().rev() {
         real.push(name);
     }
-    if real.starts_with(&root) { Ok(real) } else { Err(format!("{path} is outside the project. Tools only work inside the agent's worktree.")) }
+    Some(real)
 }
 
 /// A picture in the project, shown to the model as one; copied into `pictures` when given.
@@ -1113,8 +1142,28 @@ fn write(root: &Path, path: &str, content: &str) -> Result<String, String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let existed = file.exists();
-    std::fs::write(&file, content).map_err(|e| format!("Couldn't write {path}: {e}"))?;
+    // A file with Windows line ends keeps them: models write lines as Read shows them, without \r.
+    let content = if existed && std::fs::read(&file).is_ok_and(|old| uses_crlf(&String::from_utf8_lossy(&old))) { with_crlf(content) } else { content.to_string() };
+    write_no_follow(&file, content.as_bytes()).map_err(|e| format!("Couldn't write {path}: {e}"))?;
     Ok(format!("{} {path} ({} lines).", if existed { "Replaced" } else { "Created" }, content.lines().count()))
+}
+
+/// Whether a file's text ends its lines the Windows way, with \r\n.
+fn uses_crlf(text: &str) -> bool {
+    text.contains("\r\n")
+}
+
+/// Text with every line ending in \r\n.
+fn with_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// Write a file `resolve` found, without following a link put in its place since: that
+/// could lead outside the worktree.
+fn write_no_follow(file: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(file)?.write_all(content)
 }
 
 /// One change Edit makes: `old` replaced by `new`, everywhere when `all`.
@@ -1148,15 +1197,17 @@ fn edit(root: &Path, path: &str, replacements: &[Replacement]) -> Result<String,
         if old.is_empty() {
             return Err(format!("{which}old_string is empty. Use Write to create a file.{unchanged}"));
         }
+        // Read shows lines without the \r of Windows line ends, so the model's lines have none.
+        let (old, new) = if uses_crlf(&text) && text.contains(&with_crlf(old)) { (with_crlf(old), with_crlf(new)) } else { (old.clone(), new.clone()) };
         let count = text.matches(old.as_str()).count();
         text = match (count, all) {
             (0, _) => return Err(format!("{which}old_string isn't in {path}. Read the file and copy the text exactly, spaces included.{unchanged}")),
-            (1, _) | (_, true) => text.replace(old.as_str(), new),
+            (1, _) | (_, true) => text.replace(old.as_str(), &new),
             (n, false) => return Err(format!("{which}old_string appears {n} times in {path}. Add surrounding lines to make it unique, or set replace_all.{unchanged}")),
         };
         total += count;
     }
-    std::fs::write(&file, text).map_err(|e| format!("Couldn't write {path}: {e}"))?;
+    write_no_follow(&file, text.as_bytes()).map_err(|e| format!("Couldn't write {path}: {e}"))?;
     Ok(format!("Edited {path} ({total} {}).", if total == 1 { "replacement" } else { "replacements" }))
 }
 
@@ -1182,8 +1233,13 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 }
 
 async fn glob(root: &Path, pattern: &str) -> Result<String, String> {
-    let output =
-        tokio::process::Command::new("git").args(["ls-files", "--cached", "--others", "--exclude-standard"]).current_dir(root).output().await.map_err(|e| e.to_string())?;
+    let output = tokio::process::Command::new("git")
+        .args(crate::agents::git::SAFE_SETTINGS)
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .current_dir(root)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
     let listing = String::from_utf8_lossy(&output.stdout);
     let found: Vec<&str> = listing.lines().filter(|path| glob_match(pattern, path)).collect();
     if found.is_empty() {
@@ -1204,7 +1260,7 @@ async fn grep(root: &Path, pattern: &str, path: Option<&str>) -> Result<String, 
         let relative = full.strip_prefix(&root).map(|p| p.display().to_string()).unwrap_or_default();
         args.push(if relative.is_empty() { ".".into() } else { relative });
     }
-    let output = tokio::process::Command::new("git").args(&args).current_dir(root).output().await.map_err(|e| e.to_string())?;
+    let output = tokio::process::Command::new("git").args(crate::agents::git::SAFE_SETTINGS).args(&args).current_dir(root).output().await.map_err(|e| e.to_string())?;
     match output.status.code() {
         Some(0) => Ok(cut(&String::from_utf8_lossy(&output.stdout))),
         Some(1) => Ok(format!("No matches for {pattern}.")),
@@ -1236,31 +1292,36 @@ async fn bash(root: &Path, env: &[(String, String)], sandbox: Option<&super::san
         Ok(bash) => bash,
         Err(error) => return fail(error),
     };
-    let child = match bash.kill_on_drop(true).spawn() {
+    let mut child = match bash.kill_on_drop(true).spawn() {
         Ok(child) => child,
         Err(error) => return fail(format!("Couldn't start bash: {error}")),
     };
     // If the agent is stopped mid-command, or the command times out, its whole process group goes.
     let mut group = Group(child.id());
-    let finished = tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    // Read as it comes, keeping only the start and end: a command may print without end.
+    let work = async {
+        let (stdout, stderr) = tokio::join!(keep_output(stdout), keep_output(stderr));
+        (stdout, stderr, child.wait().await)
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(timeout), work).await;
     if finished.is_ok() {
         group.0 = None;
     }
     match finished {
-        Ok(Ok(output)) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        Ok((mut kept, kept_stderr, Ok(status))) => {
+            let stderr = kept_stderr.text();
             if !stderr.trim().is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
+                if kept.last().is_some_and(|last| last != '\n') {
+                    kept.push("\n");
                 }
-                text.push_str(&stderr);
+                kept.append(&kept_stderr);
             }
-            let code = output.status.code();
+            let code = status.code();
+            let mut text = kept.text();
             if text.trim().is_empty() {
                 text = "(no output)".into();
             }
-            let mut text = cut(&text);
             // Only a command that failed was stopped by the sandbox; one that worked may just
             // have shown text with these words in it.
             if sandbox.is_some() && code != Some(0) && super::sandbox::blocked(&stderr) {
@@ -1272,9 +1333,26 @@ async fn bash(root: &Path, env: &[(String, String)], sandbox: Option<&super::san
                 None => fail(format!("{text}\nStopped by a signal.")),
             }
         }
-        Ok(Err(error)) => fail(error.to_string()),
+        Ok((_, _, Err(error))) => fail(format!("Vixen lost track of the command: {error}")),
         Err(_) => fail(format!("The command was stopped after {timeout} seconds.")),
     }
+}
+
+/// The start and end of what a command prints on one of its pipes, read until it closes.
+async fn keep_output(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> super::output::Kept {
+    use tokio::io::AsyncReadExt;
+    let mut kept = super::output::Kept::new(MAX_OUTPUT / 2);
+    let Some(mut pipe) = pipe else { return kept };
+    let mut decoder = super::output::Decoder::default();
+    let mut buffer = vec![0u8; 8192];
+    loop {
+        match pipe.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => kept.push(&decoder.text(&buffer[..read])),
+        }
+    }
+    kept.push(&decoder.finish());
+    kept
 }
 
 /// Kills a command's process group when dropped, unless it finished.
@@ -1460,7 +1538,8 @@ pub fn html_to_text(html: &str) -> String {
 }
 
 fn attribute(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_lowercase();
+    // ASCII only, so every offset in `lower` is the same in `tag`.
+    let lower = tag.to_ascii_lowercase();
     let start = lower.find(&format!("{name}="))? + name.len() + 1;
     let rest = &tag[start..];
     let value = match rest.chars().next()? {
@@ -1513,12 +1592,9 @@ fn decode_entities(text: &str) -> String {
 
 /// Keep long output to its start and end.
 pub(super) fn cut(text: &str) -> String {
-    if text.len() <= MAX_OUTPUT {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(MAX_OUTPUT / 2).collect();
-    let tail: String = text.chars().rev().take(MAX_OUTPUT / 2).collect::<Vec<_>>().into_iter().rev().collect();
-    format!("{head}\n… {} characters cut …\n{tail}", text.chars().count() - head.chars().count() - tail.chars().count())
+    let mut kept = super::output::Kept::new(MAX_OUTPUT / 2);
+    kept.push(text);
+    kept.text()
 }
 
 #[cfg(test)]
@@ -1551,6 +1627,40 @@ mod tests {
         }
         std::os::unix::fs::symlink("/etc", root.join("sneaky")).unwrap();
         assert!(resolve(&root, "sneaky/passwd").is_err(), "symlinks out are refused");
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_file_that_doesnt_exist_yet_cant_lead_writes_outside_the_worktree() {
+        let root = project("dangling");
+        let outside = root.parent().unwrap().join(format!("vixen-tools-dangling-target-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        std::os::unix::fs::symlink("../../escape", root.join("src/relative")).unwrap();
+        std::os::unix::fs::symlink("loop-b", root.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink("loop-a", root.join("loop-b")).unwrap();
+        for bad in ["link", "src/relative", "src/relative/deeper.txt", "loop-a"] {
+            assert!(resolve(&root, bad).is_err(), "{bad} leads outside");
+        }
+        let written = run("Write", &json!({"file_path": "link", "content": "planted"}), &tools(&root)).await;
+        assert!(written.is_error && written.output.contains("outside the project"), "{}", written.output);
+        assert!(!outside.exists(), "nothing was written outside");
+
+        std::os::unix::fs::symlink("notes/new.md", root.join("inside")).unwrap();
+        assert_eq!(resolve(&root, "inside").unwrap(), root.join("notes/new.md"), "a link to a new file inside is that file");
+        let inside = run("Write", &json!({"file_path": "inside", "content": "fine\n"}), &tools(&root)).await;
+        assert!(!inside.is_error, "{}", inside.output);
+        assert_eq!(std::fs::read_to_string(root.join("notes/new.md")).unwrap(), "fine\n");
+    }
+
+    #[test]
+    fn writing_never_follows_a_link_put_in_place_of_the_file() {
+        let root = project("no-follow");
+        let outside = root.parent().unwrap().join(format!("vixen-tools-no-follow-target-{}", std::process::id()));
+        std::fs::write(&outside, "theirs").unwrap();
+        // As if the link appeared after the path was checked.
+        std::os::unix::fs::symlink(&outside, root.join("swapped")).unwrap();
+        assert!(write_no_follow(&root.join("swapped"), b"mine").is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "theirs");
     }
 
     #[tokio::test]
@@ -1630,6 +1740,30 @@ mod tests {
         assert!(outside.is_error);
     }
 
+    #[tokio::test]
+    async fn files_with_windows_line_ends_are_edited_and_replaced_keeping_them() {
+        let root = project("crlf");
+        std::fs::write(root.join("app.ini"), "[app]\r\nname = one\r\ncolor = red\r\n").unwrap();
+        let read = run("Read", &json!({"file_path": "app.ini"}), &tools(&root)).await;
+        assert!(read.output.contains("     2\tname = one\n"), "Read shows lines without \\r: {:?}", read.output);
+
+        let edited =
+            run("Edit", &json!({"file_path": "app.ini", "old_string": "name = one\ncolor = red", "new_string": "name = two\ncolor = blue\nsize = big"}), &tools(&root)).await;
+        assert!(!edited.is_error, "lines copied from Read match: {}", edited.output);
+        assert_eq!(std::fs::read_to_string(root.join("app.ini")).unwrap(), "[app]\r\nname = two\r\ncolor = blue\r\nsize = big\r\n");
+
+        let replaced = run("Write", &json!({"file_path": "app.ini", "content": "[app]\nname = three\n"}), &tools(&root)).await;
+        assert!(!replaced.is_error, "{}", replaced.output);
+        assert_eq!(std::fs::read_to_string(root.join("app.ini")).unwrap(), "[app]\r\nname = three\r\n");
+
+        let created = run("Write", &json!({"file_path": "new.ini", "content": "a\nb\n"}), &tools(&root)).await;
+        assert!(!created.is_error);
+        assert_eq!(std::fs::read_to_string(root.join("new.ini")).unwrap(), "a\nb\n", "a new file is written as given");
+        let unix = run("Edit", &json!({"file_path": "new.ini", "old_string": "a\nb", "new_string": "c\nd"}), &tools(&root)).await;
+        assert!(!unix.is_error);
+        assert_eq!(std::fs::read_to_string(root.join("new.ini")).unwrap(), "c\nd\n", "a file with plain line ends keeps them");
+    }
+
     #[test]
     fn globs_match_like_shells_do() {
         assert!(glob_match("*.rs", "src/main.rs"));
@@ -1665,6 +1799,20 @@ mod tests {
 
         let slow = run("Bash", &json!({"command": "sleep 5", "timeout_seconds": 1}), &tools(&root)).await;
         assert!(slow.is_error && slow.output.contains("stopped after 1 seconds"), "{}", slow.output);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_prints_a_lot_shows_its_start_and_end_of_both_pipes() {
+        let root = project("bash-long");
+        // Three million characters on stdout, then a few on stderr, cut together as one text.
+        let command = r"head -c 3000000 /dev/zero | tr '\0' a; echo; echo END; printf 'ending\n' >&2";
+        let long = run("Bash", &json!({"command": command}), &tools(&root)).await;
+        assert!(!long.is_error, "{}", &long.output[..100]);
+        let (head, rest) = long.output.split_once('\n').unwrap();
+        assert_eq!(head, "a".repeat(MAX_OUTPUT / 2));
+        let total = 3_000_000 + "\nEND\nending\n".len();
+        assert!(rest.starts_with(&format!("… {} characters cut …\n", total - MAX_OUTPUT)), "{}", &rest[..60]);
+        assert!(rest.ends_with("aaa\nEND\nending\n"), "{}", &rest[rest.len() - 60..]);
     }
 
     #[tokio::test]
@@ -1756,6 +1904,27 @@ mod tests {
         assert!(text.contains("- One") && text.contains("- Two — ✓"), "{text}");
         assert!(text.contains("| a | b"), "{text}");
         assert!(!text.contains("alert") && !text.contains("color") && !text.contains("hidden"), "{text}");
+    }
+
+    #[test]
+    fn links_keep_their_address_when_the_tag_has_letters_that_change_length_in_lower_case() {
+        // The Kelvin sign is three bytes and its lower case one; İ is two bytes and its lower case three.
+        let kelvin = html_to_text("<p><a title=\"\u{212A}\u{212A}\u{212A}\u{212A}\" href=\"https://ok.test/\">start</a></p>");
+        assert!(kelvin.contains("start (https://ok.test/)"), "{kelvin}");
+        let dotted = html_to_text("<p><a title=\"\u{130}\u{130}\u{130}\" href=\"https://ok.test/\u{e9}\">start</a></p>");
+        assert!(dotted.contains("start (https://ok.test/\u{e9})"), "{dotted}");
+    }
+
+    #[test]
+    fn long_output_in_other_scripts_is_cut_to_its_start_and_end_without_crashing() {
+        let short = "\u{e9}".repeat(MAX_OUTPUT - 1);
+        assert_eq!(cut(&short), short, "fewer characters than the limit, though more bytes, stays whole");
+        let long = format!("{}{}", "\u{65e5}".repeat(MAX_OUTPUT), "\u{672c}".repeat(MAX_OUTPUT));
+        let kept = cut(&long);
+        let (head, rest) = kept.split_once('\n').unwrap();
+        assert_eq!(head, "\u{65e5}".repeat(MAX_OUTPUT / 2));
+        assert!(rest.starts_with(&format!("\u{2026} {MAX_OUTPUT} characters cut \u{2026}\n")), "{}", rest.chars().take(40).collect::<String>());
+        assert!(rest.ends_with(&"\u{672c}".repeat(MAX_OUTPUT / 2)));
     }
 
     #[test]

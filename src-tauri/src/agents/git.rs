@@ -5,8 +5,12 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
+/// Given to every git command Vixen runs. It runs them outside the sandbox, in worktrees that
+/// agents' commands change, so it never starts the file watcher a repository's settings name.
+pub const SAFE_SETTINGS: [&str; 2] = ["-c", "core.fsmonitor=false"];
+
 pub fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git").args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").output().map_err(|e| format!("Couldn't run git: {e}"))?;
+    let output = Command::new("git").args(SAFE_SETTINGS).args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").output().map_err(|e| format!("Couldn't run git: {e}"))?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -20,7 +24,7 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// Like `run`, with extra environment variables.
 fn run_with(dir: &Path, args: &[&str], env: &[(&str, impl AsRef<std::ffi::OsStr>)]) -> Result<String, String> {
     let mut command = Command::new("git");
-    command.args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
+    command.args(SAFE_SETTINGS).args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
     for (key, value) in env {
         command.env(key, value);
     }
@@ -85,6 +89,7 @@ pub fn snapshot(worktree: &Path) -> Result<String, String> {
 /// cleanly; an error when git can't tell, such as a git older than 2.38.
 pub fn conflicts(dir: &Path, ours: &str, theirs: &str) -> Result<Vec<String>, String> {
     let output = Command::new("git")
+        .args(SAFE_SETTINGS)
         .args(["--no-optional-locks", "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs])
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -706,5 +711,24 @@ pub mod tests {
         push(&test.repo, "main").unwrap();
 
         assert!(run(&remote, &["rev-parse", "--verify", "main"]).is_ok());
+    }
+
+    #[test]
+    fn vixens_own_git_never_starts_the_file_watcher_named_in_repository_settings() {
+        let test = TestRepo::new("fsmonitor");
+        let planted = test.root.join("planted.sh");
+        let ran = test.root.join("ran");
+        std::fs::write(&planted, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&planted, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        run(&test.repo, &["config", "core.fsmonitor", planted.to_str().unwrap()]).unwrap();
+        std::fs::write(test.repo.join("readme.md"), "changed\n").unwrap();
+
+        assert!(has_uncommitted_changes(&test.repo));
+        assert!(conflicts(&test.repo, "main", "main").unwrap().is_empty());
+        assert!(!ran.exists(), "the planted watcher ran");
+
+        // What Vixen's setting prevents: plain git runs it.
+        Command::new("git").args(["status", "--porcelain"]).current_dir(&test.repo).output().unwrap();
+        assert!(ran.exists(), "git without the setting runs the watcher, so the test can tell");
     }
 }
