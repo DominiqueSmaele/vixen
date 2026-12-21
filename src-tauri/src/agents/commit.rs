@@ -99,6 +99,7 @@ impl AgentManager {
     /// Commit everything the agent changed on its own branch. The worktree and the agent
     /// stay. Returns a sentence to show.
     pub async fn commit(&self, id: &str, message: &str) -> Result<String, String> {
+        let _committing = self.start_git_work(id, super::COMMITTING).await?;
         let (agent, _) = self.finishable(id)?;
         if agent.role == Role::Reviewer {
             return Err("A reviewer changes nothing, so there's nothing to commit.".into());
@@ -123,6 +124,7 @@ impl AgentManager {
     /// Commit everything and push the agent's branch to origin, without a pull request.
     /// The worktree and the agent stay. Returns a sentence to show.
     pub async fn push(&self, id: &str, message: &str) -> Result<String, String> {
+        let _pushing = self.start_git_work(id, super::PUSHING).await?;
         let (agent, project) = self.finishable(id)?;
         match agent.role {
             Role::Reviewer => return Err("A reviewer changes nothing, so there's nothing to push.".into()),

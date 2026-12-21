@@ -224,7 +224,7 @@ impl AgentManager {
                 self.give_up(id, "Vixen merges a pull request once it watches it. Turn on watching pull requests in Settings.");
                 return;
             }
-            match self.open_pull_request(id, "").await {
+            match self.open_pull_request_held(id, "").await {
                 Ok(_) => {
                     let _ = self.update(id, |saved| {
                         saved.agent.merge_when_ready.pushed = Some(files);
@@ -380,7 +380,7 @@ impl AgentManager {
                 }
                 self.host.notify(Alert::Finished, &agent.title, "Its pull request was merged on its own.");
                 // Its work is in: the worktree, app and database go, the conversation stays.
-                let _ = self.archive(id).await;
+                let _ = self.archive_held(id).await;
                 true
             }
             // Pushed to since it was looked at: the next look sees what changed.

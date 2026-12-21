@@ -150,6 +150,7 @@ impl AgentManager {
     /// Put the agent's work on top of its base branch's latest commit. Refuses, changing
     /// nothing, when they conflict: then the agent can be asked to do it and resolve them.
     pub async fn update_from_base(&self, id: &str) -> Result<String, String> {
+        let _updating = self.start_git_work(id, super::UPDATING).await?;
         let agent = self.agent(id)?;
         match agent.role {
             Role::Reviewer => return Err("A reviewer works in its author's worktree. Update the author instead.".into()),

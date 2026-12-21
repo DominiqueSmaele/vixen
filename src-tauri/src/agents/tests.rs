@@ -1925,6 +1925,48 @@ async fn merging_refuses_a_worktree_off_its_branch_or_mid_rebase_and_loses_no_co
 }
 
 #[tokio::test]
+async fn one_git_step_runs_on_a_task_at_a_time_and_messages_wait_until_it_is_done() {
+    let fixture = Fixture::new("one-git-step");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let entry = fixture.manager.transcript(&id).unwrap().iter().position(|entry| matches!(entry, Entry::User { .. })).unwrap();
+
+    // A commit whose message the model is still writing.
+    let hold = fixture.test.root.join("claude.log.hold-commit");
+    std::fs::write(&hold, "").unwrap();
+    let manager = fixture.manager.clone();
+    let committing = tokio::spawn({
+        let id = id.clone();
+        async move { manager.commit(&id, "").await }
+    });
+    fixture.wait_until(|| fixture.test.root.join("claude.log.commit").exists()).await;
+
+    let manager = &fixture.manager;
+    let refusals = [
+        ("a message", manager.send(&id, "Change more").unwrap_err()),
+        ("a second commit", manager.commit(&id, "Another").await.unwrap_err()),
+        ("a push", manager.push(&id, "Another").await.unwrap_err()),
+        ("a pull request", manager.open_pull_request(&id, "Another").await.unwrap_err()),
+        ("a merge", manager.merge(&id, "Another").await.unwrap_err()),
+        ("an update", manager.update_from_base(&id).await.unwrap_err()),
+        ("a restore", manager.restore_checkpoint(&id, entry).unwrap_err()),
+        ("archiving", manager.archive(&id).await.unwrap_err()),
+        ("discarding", manager.discard(&id).await.unwrap_err()),
+    ];
+    for (what, refused) in refusals {
+        assert!(refused.contains("Vixen is committing this task's work"), "{what}: {refused}");
+    }
+    assert!(view.agent.worktree.is_dir() && fixture.agent(&id).agent.archived.is_none(), "nothing was thrown away");
+
+    std::fs::remove_file(&hold).unwrap();
+    assert!(committing.await.unwrap().unwrap().starts_with("Committed"));
+    // Once it's done, the next step goes ahead; one that fails lets the next go too.
+    assert!(fixture.manager.commit(&id, "Nothing new").await.unwrap_err().contains("nothing new to commit"));
+    fixture.manager.send(&id, "Carry on").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
 async fn merging_pushes_when_there_is_a_remote() {
     let fixture = Fixture::new("merge-push");
     let remote = fixture.test.root.join("remote.git");

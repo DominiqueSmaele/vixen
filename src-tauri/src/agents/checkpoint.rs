@@ -39,6 +39,8 @@ impl AgentManager {
     /// Put the agent's files and branch back to how they were before the user message at
     /// `entry`, and tell the agent so with the next message.
     pub fn restore_checkpoint(&self, id: &str, entry: usize) -> Result<(), String> {
+        // Not while the files are merged, committed or rebased: that would mix the two.
+        let _restoring = self.start_git_work_now(id, super::RESTORING)?;
         let (status, worktree, commit, message) = self.with_agent(id, |saved| {
             let commit = saved.agent.checkpoints.iter().find(|checkpoint| checkpoint.entry == entry).map(|checkpoint| checkpoint.commit.clone());
             let message = match saved.transcript.entries.get(entry) {
