@@ -21,6 +21,7 @@ import type { ScheduleInput } from '../rust/ScheduleInput.ts';
 import type { ScheduleView } from '../rust/ScheduleView.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
+import type { CodingToolView } from '../rust/CodingToolView.ts';
 import type { SetupView } from '../rust/SetupView.ts';
 import type { UpdateStatus } from '../rust/UpdateStatus.ts';
 import type { Usage } from '../rust/Usage.ts';
@@ -379,6 +380,7 @@ const preferences: Preferences = {
     error_reports: true,
     check_for_updates: true,
     coding_agents_mcp: false,
+    update_coding_tools: true,
 };
 
 function settingsView(): SettingsView {
@@ -393,6 +395,7 @@ function settingsView(): SettingsView {
         search_services: [],
         claude_path: '/usr/local/bin/claude',
         clis: scenario.clis ?? [],
+        coding_tools: state.codingTools,
         worktree_root: '/Users/me/.vixen/worktrees',
         data_dir: '/Users/me/Library/Application Support/be.vulpo.vixen',
         version: '0.0.0-test',
@@ -407,6 +410,20 @@ function settingsView(): SettingsView {
         coding_agents: state.codingAgents,
     };
 }
+
+/** The coding CLIs under Settings › General › Updates. */
+const codingTools: CodingToolView[] = [
+    { name: 'Claude Code', program: 'claude', standing: 'ready', version: '2.1.351', status: 'Updates with its own updater.', checked_at: null },
+    {
+        name: 'Codex',
+        program: 'codex',
+        standing: 'manual',
+        version: '0.46.0',
+        status: 'Installed in a way Vixen can’t update.',
+        checked_at: null,
+    },
+    { name: 'Gemini', program: 'gemini', standing: 'missing', version: null, status: 'Not installed.', checked_at: null },
+];
 
 const scenario: Scenario = (window as unknown as { vixenScenario?: Scenario }).vixenScenario ?? {};
 const state = {
@@ -438,6 +455,8 @@ const state = {
     ] as ClientStatus[],
     /** The update Check Now started downloading, as Rust does. */
     updateDownloading: null as string | null,
+    /** The coding CLIs, as Update Now leaves them. */
+    codingTools,
 };
 
 function setupView(): SetupView {
@@ -950,6 +969,9 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             state.codingAgents = state.codingAgents.map((client) => (client.state === 'not_installed' ? client : { ...client, state: on ? 'added' : 'not_added' }));
             return state.codingAgents;
         }
+        case 'update_coding_tool':
+            state.codingTools = state.codingTools.map((tool) => (tool.program === args.program ? { ...tool, version: '2.1.400', status: 'Updated to 2.1.400.' } : tool));
+            return state.codingTools;
         case 'check_for_updates':
             state.updateDownloading = scenario.updateFound ?? null;
             return scenario.updateFound ?? null;

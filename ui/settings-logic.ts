@@ -2,6 +2,7 @@
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
 import type { ClientStatus } from './rust/ClientStatus.ts';
 import type { CliView } from './rust/CliView.ts';
+import type { CodingToolView } from './rust/CodingToolView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
@@ -659,3 +660,25 @@ export {
     choicesForRuntime,
     choiceLabel,
 };
+
+/** A coding CLI's row under Updates: name and version, what Vixen says about its updates, and its button. */
+export type CodingToolRow = { program: string; label: string; help: string; failed: boolean; button: { label: string; disabled: boolean } | null };
+
+/**
+ * The installed coding CLIs, each with Update Now while updates are switched on and Vixen can
+ * update it, or Checking… while it does.
+ */
+export function codingToolRows(tools: CodingToolView[], enabled: boolean): CodingToolRow[] {
+    return tools
+        .filter((tool) => tool.standing !== 'missing')
+        .map((tool) => {
+            const updatable = enabled && tool.standing !== 'manual';
+            return {
+                program: tool.program,
+                label: tool.version ? `${tool.name} ${tool.version}` : tool.name,
+                help: tool.status,
+                failed: tool.standing === 'failed',
+                button: updatable ? { label: tool.standing === 'busy' ? 'Checking…' : 'Update Now', disabled: tool.standing === 'busy' } : null,
+            };
+        });
+}

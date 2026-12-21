@@ -1070,6 +1070,8 @@ struct SettingsView {
     claude_path: Option<String>,
     /// The other coding CLIs agents can run in, and where the login shell finds them.
     clis: Vec<CliView>,
+    /// Every coding CLI's version and updates.
+    coding_tools: Vec<agents::cli_updates::CodingToolView>,
     worktree_root: String,
     data_dir: String,
     version: String,
@@ -1149,6 +1151,7 @@ fn get_settings(
         search_services: search_services(&state),
         claude_path: manager.claude_path().map(|path| path.display().to_string()),
         clis: cli_views(&manager),
+        coding_tools: manager.coding_tools(),
         worktree_root: manager.worktree_root().display().to_string(),
         data_dir: state.data_dir.display().to_string(),
         version: app.package_info().version.to_string(),
@@ -1683,6 +1686,13 @@ async fn check_for_updates(app: AppHandle, updates: State<'_, Arc<updates::Updat
     updates::check_now(&app, &updates).await
 }
 
+/// Update Now beside a coding CLI on the Settings page: look for a newer version of it and
+/// install it, unless something uses it. Every CLI as it is afterwards; how it went is in its status.
+#[tauri::command]
+async fn update_coding_tool(manager: State<'_, Arc<AgentManager>>, program: String) -> Result<Vec<agents::cli_updates::CodingToolView>, String> {
+    manager.update_coding_tool_now(&program).await
+}
+
 /// Put the downloaded update in place and restart into it. Quitting stops agents' turns the
 /// way any quit does; they pick up where they left off with Continue.
 #[tauri::command]
@@ -1763,6 +1773,7 @@ fn main() {
             agents.refresh_all();
             agents.watch_pull_requests();
             agents.keep_awake();
+            agents.keep_coding_tools_updated();
             let starter = agents.clone();
             let told = app.handle().clone();
             schedules::watch(
@@ -1975,6 +1986,7 @@ fn main() {
             report_window_error,
             update_status,
             check_for_updates,
+            update_coding_tool,
             install_update,
         ])
         .build(tauri::generate_context!())

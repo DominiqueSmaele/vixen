@@ -2,6 +2,7 @@
 
 import type { AgentView } from '../rust/AgentView.ts';
 import type { ArchivedTask } from '../rust/ArchivedTask.ts';
+import type { CodingToolView } from '../rust/CodingToolView.ts';
 import type { Entry } from '../rust/Entry.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
 import type { Kind } from '../rust/Kind.ts';
@@ -91,6 +92,10 @@ export function project(fields: Partial<Project> = {}): Project {
         },
         ...fields,
     };
+}
+
+export function codingTool(fields: Partial<CodingToolView> = {}): CodingToolView {
+    return { name: 'Codex', program: 'codex', standing: 'ready', version: '0.46.0', status: 'Updates with npm.', checked_at: null, ...fields };
 }
 
 export function fileDiff(fields: Partial<FileDiff> = {}): FileDiff {

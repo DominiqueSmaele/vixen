@@ -8,7 +8,7 @@ import type { Provider } from '../rust/Provider.ts';
 import type { Runtime } from '../rust/Runtime.ts';
 import type { ChoiceGroup, Meter } from '../settings-logic.ts';
 import * as logic from '../settings-logic.ts';
-import { kind, model, project, provider, searchService } from './fixtures.ts';
+import { codingTool, kind, model, project, provider, searchService } from './fixtures.ts';
 
 test('badges hide at zero and cap at 99+', () => {
     expect(logic.badgeText(0)).toBe('');
@@ -498,4 +498,30 @@ test('the coding agents row says what it does, where Vixen was added, and why it
     const broken = 'Vixen left ~/.cursor/mcp.json alone because it isn’t valid JSON. Fix it, then switch this off and on again.';
     expect(logic.codingAgentsHelp(true, [...all, client('Cursor', 'refused', broken)])).toBe(broken);
     expect(logic.codingAgentsHelp(false, [client('Cursor', 'refused', broken)]), 'even off, a file it couldn’t clean up').toBe(broken);
+});
+
+test('coding tools show their version and status, and only installed ones are listed', () => {
+    const tools = [
+        codingTool({ name: 'Claude Code', program: 'claude', version: '2.1.3', status: 'Up to date.' }),
+        codingTool({ name: 'Codex', program: 'codex', standing: 'missing', version: null, status: 'Not installed.' }),
+        codingTool({ name: 'Gemini', program: 'gemini', standing: 'failed', version: '0.11.0', status: 'The update failed, so 0.11.0 stays.' }),
+    ];
+    expect(logic.codingToolRows(tools, true)).toEqual([
+        { program: 'claude', label: 'Claude Code 2.1.3', help: 'Up to date.', failed: false, button: { label: 'Update Now', disabled: false } },
+        { program: 'gemini', label: 'Gemini 0.11.0', help: 'The update failed, so 0.11.0 stays.', failed: true, button: { label: 'Update Now', disabled: false } },
+    ]);
+});
+
+test('a coding tool being checked can’t be asked again, and one Vixen can’t update has no button', () => {
+    const [busy, manual, unread] = logic.codingToolRows(
+        [codingTool({ standing: 'busy' }), codingTool({ standing: 'manual', status: 'Installed in a way Vixen can’t update.' }), codingTool({ version: null })],
+        true,
+    );
+    expect(busy?.button).toEqual({ label: 'Checking…', disabled: true });
+    expect(manual?.button).toBeNull();
+    expect(unread?.label).toBe('Codex');
+});
+
+test('with coding tool updates switched off, no tool offers Update Now', () => {
+    expect(logic.codingToolRows([codingTool(), codingTool({ standing: 'failed' })], false).map((row) => row.button)).toEqual([null, null]);
 });

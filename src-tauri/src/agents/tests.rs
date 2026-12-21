@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 mod cli_agents;
+mod cli_updates;
 mod engine_replies;
 mod outside_agents;
 mod races;

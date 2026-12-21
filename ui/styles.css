@@ -5342,6 +5342,10 @@ a.panel-row {
     color: var(--red);
 }
 
+.settings-row-failed .settings-help {
+    color: var(--red);
+}
+
 .field textarea.input {
     height: auto;
     padding: 7px 9px;

@@ -387,6 +387,10 @@ pub struct Preferences {
     /// `set_coding_agents_mcp` changes it, since it edits their settings files.
     #[serde(default)]
     pub coding_agents_mcp: bool,
+    /// Keep Claude Code, Codex and Gemini up to date, the way each was installed, while no agent
+    /// uses them. Settings saved before there was this switch have it on.
+    #[serde(default = "yes")]
+    pub update_coding_tools: bool,
 }
 
 impl Default for Preferences {
@@ -423,6 +427,7 @@ impl Default for Preferences {
             error_reports: true,
             check_for_updates: true,
             coding_agents_mcp: false,
+            update_coding_tools: true,
         }
     }
 }
@@ -659,8 +664,18 @@ mod tests {
         assert!(!preferences.runtime_context, "and runtime context off, so nothing is added to their apps");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
         assert!(preferences.check_for_updates, "and Vixen looking for updates");
+        assert!(preferences.update_coding_tools, "and the coding tools kept up to date");
         assert_eq!((preferences.phone.as_str(), preferences.phone_when.as_str()), ("", ""), "and nothing sent to a phone");
         assert_eq!(preferences.sound, "Glass");
+    }
+
+    #[test]
+    fn settings_from_before_the_coding_tools_switch_keep_them_up_to_date_even_with_vixen_updates_off() {
+        let saved: Preferences = serde_json::from_str(r#"{"check_for_updates": false}"#).unwrap();
+        assert!(!saved.check_for_updates);
+        assert!(saved.update_coding_tools, "its own switch, on by default");
+        let saved: Preferences = serde_json::from_str(r#"{"update_coding_tools": false}"#).unwrap();
+        assert!(!saved.update_coding_tools);
     }
 
     #[test]

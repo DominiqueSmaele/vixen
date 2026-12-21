@@ -2,6 +2,7 @@
 import type { BrowserStatus } from "./BrowserStatus.ts";
 import type { CliView } from "./CliView.ts";
 import type { ClientStatus } from "./ClientStatus.ts";
+import type { CodingToolView } from "./CodingToolView.ts";
 import type { Kind } from "./Kind.ts";
 import type { PhoneView } from "./PhoneView.ts";
 import type { Preferences } from "./Preferences.ts";
@@ -20,7 +21,11 @@ search_services: Array<SearchService>, claude_path: string | null,
 /**
  * The other coding CLIs agents can run in, and where the login shell finds them.
  */
-clis: Array<CliView>, worktree_root: string, data_dir: string, version: string, templates: Array<Template>, schedules: Array<ScheduleView>, 
+clis: Array<CliView>, 
+/**
+ * Every coding CLI's version and updates.
+ */
+coding_tools: Array<CodingToolView>, worktree_root: string, data_dir: string, version: string, templates: Array<Template>, schedules: Array<ScheduleView>, 
 /**
  * The end of the saved Linear API key; empty when there's none.
  */

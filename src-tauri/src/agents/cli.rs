@@ -74,6 +74,8 @@ pub struct Cli {
     pub program: &'static str,
     /// How to install it, as a command for a terminal.
     pub install: &'static str,
+    /// Its package on npm, which an npm install of it keeps under `lib/node_modules`.
+    pub package: &'static str,
 }
 
 impl Cli {
@@ -88,11 +90,15 @@ impl Cli {
     }
 }
 
+/// Anthropic's Claude Code. Agents find it through `AgentManager::claude_path`, which also
+/// looks where its own installer puts it.
+pub const CLAUDE: Cli = Cli { name: "Claude Code", program: "claude", install: "curl -fsSL https://claude.ai/install.sh | bash", package: "@anthropic-ai/claude-code" };
+
 /// OpenAI's Codex CLI.
-pub const CODEX: Cli = Cli { name: "Codex", program: "codex", install: "npm install -g @openai/codex" };
+pub const CODEX: Cli = Cli { name: "Codex", program: "codex", install: "npm install -g @openai/codex", package: "@openai/codex" };
 
 /// Google's Gemini CLI.
-pub const GEMINI: Cli = Cli { name: "Gemini", program: "gemini", install: "npm install -g @google/gemini-cli" };
+pub const GEMINI: Cli = Cli { name: "Gemini", program: "gemini", install: "npm install -g @google/gemini-cli", package: "@google/gemini-cli" };
 
 /// What an agent in a coding CLI starts with.
 pub(super) struct Setup {
@@ -125,6 +131,8 @@ pub(super) struct Launching {
     pub cwd: PathBuf,
     /// The agent's permission mode: Vixen answers what the CLI asks by it.
     pub permission_mode: String,
+    /// Keeps the CLI from updating until the process ends.
+    pub lease: super::cli_updates::Lease,
 }
 
 impl AgentManager {
@@ -184,6 +192,7 @@ impl AgentManager {
 
         let manager = self.clone();
         let id = id.to_string();
+        let lease = launching.lease;
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -197,6 +206,8 @@ impl AgentManager {
                 }
             }
             let status = child.wait().await.ok();
+            // The CLI may update again now its process has ended.
+            drop(lease);
             forget_process(&manager.data_dir, &id, pid);
             // The stderr reader may still be draining.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

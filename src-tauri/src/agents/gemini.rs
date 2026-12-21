@@ -21,6 +21,7 @@
 //! ACP has no system prompt, so Vixen's instructions lead the first prompt of a new session.
 
 use super::cli::{self, GEMINI, Launching, Protocol, Reply, Setup};
+use super::cli_updates::Lease;
 use super::stream::{Event, Tokens, truncate};
 use super::{AgentManager, Runtime};
 use crate::engine::{Input, Message};
@@ -36,14 +37,14 @@ const AUTH_REQUIRED: i64 = -32000;
 
 impl AgentManager {
     /// Run the agent in Gemini CLI's ACP mode.
-    pub(super) fn start_gemini(self: &Arc<Self>, id: &str, setup: Setup) -> Result<(), String> {
+    pub(super) fn start_gemini(self: &Arc<Self>, id: &str, setup: Setup, lease: Lease) -> Result<(), String> {
         let path = self.cli_path(GEMINI.program).ok_or_else(|| GEMINI.missing())?;
         // Vixen's worktrees are the user's own projects: no need to ask Gemini to trust each.
         let mut args = vec!["--acp".to_string(), "--skip-trust".to_string()];
         if let Some(model) = &setup.model {
             args.extend(["--model".to_string(), model.clone()]);
         }
-        let launching = Launching { cli: GEMINI, path, args, env: Vec::new(), cwd: setup.cwd.clone(), permission_mode: setup.permission_mode.clone() };
+        let launching = Launching { cli: GEMINI, path, args, env: Vec::new(), cwd: setup.cwd.clone(), permission_mode: setup.permission_mode.clone(), lease };
         self.update(id, |saved| saved.agent.session_runtime = Some(Runtime::Gemini))?;
         self.start_cli(id, launching, Box::new(Gemini::new(setup)))
     }

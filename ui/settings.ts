@@ -7,6 +7,7 @@ import { agentState } from './agents.ts';
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
 import type { ClientStatus } from './rust/ClientStatus.ts';
 import type { CliView } from './rust/CliView.ts';
+import type { CodingToolView } from './rust/CodingToolView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
@@ -241,6 +242,22 @@ function versionRowHtml(view: SettingsView): string {
     );
 }
 
+/** Each installed coding CLI's version and how its last update went, with Update Now. */
+function codingToolsHtml(view: SettingsView): string {
+    return Settings.codingToolRows(view.coding_tools, view.preferences.update_coding_tools ?? true)
+        .map((row) =>
+            rowHtml(
+                escapeHtml(row.label),
+                escapeHtml(row.help),
+                row.button
+                    ? `<button class="button" type="button" data-update-tool="${escapeHtml(row.program)}" ${row.button.disabled ? 'disabled' : ''}>${escapeHtml(row.button.label)}</button>`
+                    : '',
+                row.failed ? 'settings-row-failed' : '',
+            ),
+        )
+        .join('');
+}
+
 function generalSectionHtml(view: SettingsView): string {
     const options = (values: string[]): Option[] => values.map((value) => ({ value, label: value }));
     return (
@@ -259,7 +276,13 @@ function generalSectionHtml(view: SettingsView): string {
         sectionHtml(
             'Updates',
             rowHtml('Check automatically', 'Download new versions in the background.', toggleHtml('check_for_updates', view.preferences.check_for_updates ?? true)) +
-                versionRowHtml(view),
+                versionRowHtml(view) +
+                rowHtml(
+                    'Keep coding tools up to date',
+                    'Claude Code, Codex and Gemini, while no agent uses them.',
+                    toggleHtml('update_coding_tools', view.preferences.update_coding_tools ?? true),
+                ) +
+                codingToolsHtml(view),
         ) +
         sectionHtml('Privacy', rowHtml('Error reports', 'Without code, prompts or keys.', toggleHtml('error_reports', view.preferences.error_reports ?? true)))
     );
@@ -1351,6 +1374,11 @@ function bindSettingsEvents() {
             void checkForUpdates();
             return;
         }
+        const tool = button?.dataset.updateTool;
+        if (tool) {
+            void updateCodingTool(tool);
+            return;
+        }
         if (button?.hasAttribute('data-settings-restart')) {
             void restartToUpdate();
             return;
@@ -1608,6 +1636,24 @@ async function checkForUpdates(): Promise<void> {
     renderSettings();
 }
 
+/** Show the coding CLIs as they are now, redrawing General only, where they are. */
+function takeCodingTools(tools: CodingToolView[]): void {
+    if (!settingsState.view) return;
+    settingsState.view.coding_tools = tools;
+    if (settingsState.section === 'general') renderSettings();
+}
+
+/** Update Now beside a coding CLI: how it went shows in its row. A failure to ask shows its own toast. */
+async function updateCodingTool(program: string): Promise<void> {
+    const before = loaded().coding_tools;
+    takeCodingTools(before.map((tool) => (tool.program === program ? { ...tool, standing: 'busy' } : tool)));
+    try {
+        takeCodingTools(await call<CodingToolView[]>('update_coding_tool', { program }));
+    } catch {
+        takeCodingTools(before);
+    }
+}
+
 async function initSettings(): Promise<void> {
     bindSettingsEvents();
     window.addEventListener('vixen:update-changed', () => {
@@ -1615,6 +1661,7 @@ async function initSettings(): Promise<void> {
     });
     await listen<BrowserStatus>('browser-changed', ({ payload }) => showBrowserStatus(payload));
     await listen('schedules-changed', () => void refreshSchedules().catch(() => {}));
+    await listen<CodingToolView[]>('coding-tools-changed', ({ payload }) => takeCodingTools(payload));
     bindScheduleDialog();
     settingsState.view = await invoke<SettingsView>('get_settings');
     renderSettings();

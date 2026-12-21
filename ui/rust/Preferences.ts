@@ -116,4 +116,9 @@ check_for_updates: boolean,
  * Vixen's tools are added to Claude Code, Codex and Cursor as an MCP server. Only
  * `set_coding_agents_mcp` changes it, since it edits their settings files.
  */
-coding_agents_mcp: boolean, };
+coding_agents_mcp: boolean, 
+/**
+ * Keep Claude Code, Codex and Gemini up to date, the way each was installed, while no agent
+ * uses them. Settings saved before there was this switch have it on.
+ */
+update_coding_tools: boolean, };
