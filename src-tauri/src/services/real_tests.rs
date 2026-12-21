@@ -448,11 +448,34 @@ async fn real_services_mongodb_stores_a_document_and_finds_it() {
     assert!(mongo_ok(&found) && found.windows(7).any(|window| window == b"plum-42"), "it found the document: {}", String::from_utf8_lossy(&found));
     assert!(manager.data_dir_of("mongodb").unwrap().read_dir().unwrap().next().is_some(), "MongoDB keeps its data in the service's folder");
 
+    // Stored out of order: plum-0 comes last.
+    for word in ["plum-1", "plum-2", "plum-3"] {
+        let document = Bson::Document(vec![("_id", Bson::Text(word))]);
+        let inserted = mongo_command(&mut stream, &[("insert", Bson::Text("ordered")), ("documents", Bson::Array(vec![document])), ("$db", Bson::Text("shop"))]).await;
+        assert!(mongo_ok(&inserted));
+    }
+    mongo_command(
+        &mut stream,
+        &[
+            ("delete", Bson::Text("ordered")),
+            ("deletes", Bson::Array(vec![Bson::Document(vec![("q", Bson::Document(vec![("_id", Bson::Text("plum-1"))])), ("limit", Bson::Number(1))])])),
+            ("$db", Bson::Text("shop")),
+        ],
+    )
+    .await;
+    let document = Bson::Document(vec![("_id", Bson::Text("plum-0"))]);
+    mongo_command(&mut stream, &[("insert", Bson::Text("ordered")), ("documents", Bson::Array(vec![document])), ("$db", Bson::Text("shop"))]).await;
+
     // Browsing it: the app's databases, their collections and a page of documents.
     let databases = manager.mongo_databases("mongodb").await.unwrap();
     assert_eq!(databases.iter().map(|db| db.name.as_str()).collect::<Vec<_>>(), ["shop"], "MongoDB's own databases stay out of the list");
     let collections = manager.mongo_collections("mongodb", "shop".into()).await.unwrap();
-    assert_eq!(collections.iter().map(|c| (c.name.as_str(), c.count)).collect::<Vec<_>>(), [("greetings", 1)]);
+    assert_eq!(collections.iter().map(|c| (c.name.as_str(), c.count)).collect::<Vec<_>>(), [("greetings", 1), ("ordered", 3)]);
+    // Pages follow each other in order of _id, not in the order the documents were stored.
+    let ordered = manager.mongo_documents("mongodb", "shop".into(), "ordered".into(), 0).await.unwrap();
+    let ids: Vec<bool> = ["plum-0", "plum-2", "plum-3"].iter().zip(&ordered.documents).map(|(id, document)| document.contains(id)).collect();
+    assert_eq!(ids, [true, true, true], "{:?}", ordered.documents);
+
     let page = manager.mongo_documents("mongodb", "shop".into(), "greetings".into(), 0).await.unwrap();
     assert_eq!((page.total, page.documents.len()), (1, 1));
     assert!(page.documents[0].contains("\"word\": \"plum-42\"") && page.documents[0].contains("\"$oid\""), "{}", page.documents[0]);

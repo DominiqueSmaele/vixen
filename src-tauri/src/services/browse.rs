@@ -681,7 +681,8 @@ fn mongo_collections(port: u16, db: &str) -> Result<Vec<MongoCollection>, String
 
 fn mongo_documents(port: u16, db: &str, collection: &str, skip: u64) -> Result<MongoDocuments, String> {
     let total = count(port, db, collection)?;
-    let answer = mongo(port, db, &[("find", json!(collection)), ("skip", json!(skip)), ("limit", json!(PAGE)), ("batchSize", json!(PAGE))])?;
+    // Sorted, so pages follow on from each other: the order a collection is stored in can change between them.
+    let answer = mongo(port, db, &[("find", json!(collection)), ("sort", json!({ "_id": 1 })), ("skip", json!(skip)), ("limit", json!(PAGE)), ("batchSize", json!(PAGE))])?;
     let documents = first_batch(&answer).iter().map(|document| serde_json::to_string_pretty(document).unwrap_or_default()).collect();
     Ok(MongoDocuments { documents, total, skip })
 }
