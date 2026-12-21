@@ -577,9 +577,12 @@ pub fn has_branch(repo: &Path, branch: &str) -> bool {
     run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
 }
 
-/// Whether the worktree has changes that aren't committed, new files included.
-pub fn has_uncommitted_changes(worktree: &Path) -> bool {
-    run(worktree, &["status", "--porcelain"]).is_ok_and(|status| !status.trim().is_empty())
+/// Whether the worktree has changes that aren't committed, new files included. An error when
+/// git can't tell, which must never pass for a clean worktree.
+pub fn has_uncommitted_changes(worktree: &Path) -> Result<bool, String> {
+    run(worktree, &["status", "--porcelain"])
+        .map(|status| !status.trim().is_empty())
+        .map_err(|error| format!("Vixen couldn't tell whether the worktree has changes that aren't committed: {error}"))
 }
 
 /// A short, branch-safe slug from a task description: "Fix the login page!" → "fix-the-login-page".
@@ -984,7 +987,7 @@ pub mod tests {
         run(&test.repo, &["config", "core.fsmonitor", planted.to_str().unwrap()]).unwrap();
         std::fs::write(test.repo.join("readme.md"), "changed\n").unwrap();
 
-        assert!(has_uncommitted_changes(&test.repo));
+        assert!(has_uncommitted_changes(&test.repo).unwrap());
         assert!(conflicts(&test.repo, "main", "main").unwrap().is_empty());
         assert!(!ran.exists(), "the planted watcher ran");
 

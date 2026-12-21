@@ -401,7 +401,7 @@ async fn a_folder_without_git_becomes_a_project_with_its_files_in_the_first_comm
     let project = fixture.manager.create_project(&folder).unwrap();
 
     assert_eq!(git::run(&folder, &["ls-files"]).unwrap().trim(), "ideas.md");
-    assert!(!git::has_uncommitted_changes(&folder));
+    assert!(!git::has_uncommitted_changes(&folder).unwrap());
     let again = fixture.manager.create_project(&folder).unwrap();
     assert_eq!(again.id, project.id, "an existing repository is only added");
     assert_eq!(git::run(&folder, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "1", "and gets no second first commit");
@@ -3396,7 +3396,7 @@ async fn a_stacked_task_that_is_refused_leaves_the_work_below_uncommitted() {
     let below_view = fixture.wait_for(&below, AgentStatus::Idle).await;
     let refused = fixture.manager.create_picked(&fixture.project.id, "  ", stacked_on(&below)).unwrap_err();
     assert!(refused.contains("Tell the agent what to do"), "{refused}");
-    assert!(git::has_uncommitted_changes(&below_view.agent.worktree), "nothing was committed below");
+    assert!(git::has_uncommitted_changes(&below_view.agent.worktree).unwrap(), "nothing was committed below");
     assert!(!entry_texts(&fixture.manager.transcript(&below).unwrap()).contains("Vixen committed the work so far"));
 }
 
@@ -3665,6 +3665,26 @@ async fn archiving_tears_down_drops_the_database_removes_the_worktree_and_keeps_
 }
 
 #[tokio::test]
+async fn a_task_isnt_archived_when_git_cant_tell_whether_its_work_is_committed() {
+    let fixture = Fixture::new("archive-unknown");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+    let index = git::run(&worktree, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).unwrap();
+    let index = PathBuf::from(index.trim());
+    let saved = std::fs::read(&index).unwrap();
+    std::fs::write(&index, "not an index").unwrap();
+
+    let error = fixture.manager.archive(&id).await.unwrap_err();
+    assert!(error.contains("couldn't tell whether the worktree has changes"), "{error}");
+    assert!(worktree.join("made.txt").exists(), "the uncommitted work is still there");
+    assert!(fixture.agent(&id).agent.archived.is_none(), "and the task stays in the list");
+
+    std::fs::write(&index, saved).unwrap();
+    fixture.manager.archive(&id).await.unwrap();
+    assert!(fixture.manager.agent(&id).unwrap().archived.unwrap().work.is_some(), "archived with a snapshot of the uncommitted work");
+}
+
+#[tokio::test]
 async fn restoring_makes_the_worktree_again_on_its_branch_and_the_agent_carries_on_its_conversation() {
     let fixture = Fixture::new("archive-restore");
     let (view, _) = archivable(&fixture).await;
@@ -3680,7 +3700,7 @@ async fn restoring_makes_the_worktree_again_on_its_branch_and_the_agent_carries_
     assert_eq!(git::current_branch(&back.agent.worktree).unwrap(), view.agent.branch);
     assert_eq!(back.agent.base_commit, view.agent.base_commit, "its changes still count from where it branched off");
     assert_eq!(std::fs::read_to_string(back.agent.worktree.join("made.txt")).unwrap(), "made\n", "what it hadn't committed is back");
-    assert!(git::has_uncommitted_changes(&back.agent.worktree), "and still uncommitted");
+    assert!(git::has_uncommitted_changes(&back.agent.worktree).unwrap(), "and still uncommitted");
     let folder = back.agent.worktree.file_name().unwrap().to_string_lossy().into_owned();
     assert_eq!(std::fs::read_to_string(fixture.test.root.join("setup.log")).unwrap(), format!("set up {folder}\n").repeat(2), "setup ran again, as for a new task");
     let database = back.agent.env.database.clone().expect("a fresh database").name;

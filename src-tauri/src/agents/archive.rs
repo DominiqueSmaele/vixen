@@ -197,7 +197,7 @@ impl AgentManager {
         let repo = self.project(&agent.project_id)?.path;
         let (worktree, agent_id) = (agent.worktree.clone(), agent.id.clone());
         // What isn't committed is kept as a snapshot, from before teardown touches anything.
-        let work = tokio::task::spawn_blocking(move || if git::has_uncommitted_changes(&worktree) { git::checkpoint(&worktree, &agent_id).map(Some) } else { Ok(None) })
+        let work = tokio::task::spawn_blocking(move || if git::has_uncommitted_changes(&worktree)? { git::checkpoint(&worktree, &agent_id).map(Some) } else { Ok(None) })
             .await
             .map_err(|e| e.to_string())??;
         let warning = self.run_teardown_scripts(&agent.id).await;
