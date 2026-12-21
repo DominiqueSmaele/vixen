@@ -56,8 +56,9 @@ impl AgentManager {
         if matches!(status, AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Preparing) {
             return Err("The agent is still working. Stop it, or wait for its turn to end, then restore the files.".into());
         }
-        // How things are now, in case the user wants them back: git keeps it under the agent's checkpoints.
-        let _ = git::checkpoint(&worktree, id);
+        // How things are now, in case the user wants them back: git keeps it under the agent's
+        // checkpoints. Without it, restoring would throw the work away for good.
+        git::checkpoint(&worktree, id).map_err(|error| format!("{error} So nothing was restored, and the files are as they were."))?;
         git::restore(&worktree, &commit)?;
 
         let index = self.update(id, |saved| {

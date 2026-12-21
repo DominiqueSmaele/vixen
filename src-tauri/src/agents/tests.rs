@@ -6426,6 +6426,30 @@ async fn restoring_a_checkpoint_undoes_the_turns_since_and_tells_the_agent() {
 }
 
 #[tokio::test]
+async fn files_are_not_restored_when_vixen_cant_keep_a_copy_of_them_as_they_are_now() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("checkpoint-unsaved");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "please-write a file").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let worktree = fixture.agent(&id).agent.worktree;
+    let entry = fixture.agent(&id).agent.checkpoints[1].entry;
+
+    // A file git can't read: the snapshot of how things are now fails.
+    std::fs::write(worktree.join("locked.txt"), "work in progress\n").unwrap();
+    std::fs::set_permissions(worktree.join("locked.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let error = fixture.manager.restore_checkpoint(&id, entry).unwrap_err();
+    std::fs::set_permissions(worktree.join("locked.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(error.contains("nothing was restored"), "{error}");
+    assert!(worktree.join("made.txt").exists(), "the later work is still there");
+    assert_eq!(std::fs::read_to_string(worktree.join("locked.txt")).unwrap(), "work in progress\n");
+
+    fixture.manager.restore_checkpoint(&id, entry).unwrap();
+    assert!(!worktree.join("made.txt").exists());
+}
+
+#[tokio::test]
 async fn files_are_only_restored_between_turns() {
     let fixture = Fixture::new("checkpoint-busy");
     let id = fixture.manager.create(&fixture.project.id, "please-ask first").unwrap().agent.id;
