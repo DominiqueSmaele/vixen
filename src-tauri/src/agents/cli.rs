@@ -227,6 +227,7 @@ impl AgentManager {
         let ends_plan_call = match &event {
             Event::TurnEnded { .. } => {
                 self.expire_turns_permissions(id);
+                self.say_limit_cant_apply(id);
                 true
             }
             Event::ToolResult { tool_use_id, .. } => self.is_plan_call(id, tool_use_id),
@@ -236,6 +237,25 @@ impl AgentManager {
             self.forget_plans(id);
         }
         self.handle_event(id, event);
+    }
+
+    /// A coding CLI doesn't say what its turns cost, so a spending limit can't stop its agent:
+    /// said once in its conversation, as Vixen's engine says it of a provider without prices.
+    fn say_limit_cant_apply(&self, id: &str) {
+        let Ok((budget, choice)) = self.with_agent(id, |saved| (saved.agent.budget_usd, saved.agent.choice.clone())) else { return };
+        if budget.is_none() {
+            return;
+        }
+        let name = self.options.lock().unwrap().runtime(choice.as_ref()).name();
+        let text =
+            format!("{name} doesn't say what its turns cost, so this agent's spending limit can't stop it. Agents on Claude Code, Anthropic or OpenRouter keep to their limit.");
+        let said = self.update(id, |saved| {
+            let told = saved.transcript.entries.iter().any(|entry| matches!(entry, Entry::Notice { text: said, .. } if *said == text));
+            (!told).then(|| saved.transcript.push(Entry::Notice { text, is_error: false }))
+        });
+        if let Ok(Some(index)) = said {
+            self.emit_entry(id, index);
+        }
     }
 
     /// Expire the permission cards agent `id`'s turn left unanswered, and show them so.
