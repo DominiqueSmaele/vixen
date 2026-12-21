@@ -3009,9 +3009,10 @@ async fn discarding_the_task_below_takes_its_commits_off_the_task_above_so_they_
 
     fixture.manager.discard(&below).await.unwrap();
     fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty())).await;
+    // The note follows the saved change, so it may come a moment after the restack empties.
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("Took the commits of")).await;
     assert!(!worktree.join("made.txt").exists(), "the discarded work is gone");
     assert_eq!(std::fs::read_to_string(worktree.join("more.txt")).unwrap(), "more\n", "its own work stays");
-    assert!(entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("Took the commits of"));
 
     fixture.manager.merge(&above, "Add more").await.unwrap();
     assert!(fixture.test.repo.join("more.txt").is_file());
