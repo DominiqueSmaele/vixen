@@ -2250,9 +2250,13 @@ async fn a_failed_merge_keeps_the_agent_and_explains_why() {
     fixture.wait_for(&id, AgentStatus::Idle).await;
     git::run(&fixture.test.repo, &["checkout", "--quiet", "-b", "elsewhere"]).unwrap();
 
+    let worktree = fixture.agent(&id).agent.worktree;
+    let head = git::run(&worktree, &["rev-parse", "HEAD"]).unwrap();
     let error = fixture.manager.merge(&id, "Won't land").await.unwrap_err();
 
     assert!(error.contains("'elsewhere'"), "{error}");
+    assert_eq!(git::run(&worktree, &["rev-parse", "HEAD"]).unwrap(), head, "the commit made for the merge is undone");
+    assert!(git::run(&worktree, &["status", "--porcelain"]).unwrap().contains("?? made.txt"), "and the work is uncommitted again, as it was");
     assert_eq!(fixture.manager.views().len(), 1);
     assert!(matches!(fixture.manager.transcript(&id).unwrap().last(), Some(Entry::Notice { is_error: true, .. })));
 }

@@ -479,6 +479,17 @@ pub fn commit_reviewed(worktree: &Path, message: &str, reviewed: Option<&str>) -
     Ok(committed)
 }
 
+/// After a merge that failed: undo `commit`, the commit it made of the worktree's work, while
+/// it's still on top, so the work is uncommitted again as it was. Otherwise the sentence to add
+/// to the error, saying where the work is.
+pub fn uncommit(worktree: &Path, commit: &str, branch: &str) -> Option<String> {
+    let on_top = run(worktree, &["rev-parse", "HEAD"]).is_ok_and(|head| head.trim() == commit);
+    if on_top && run(worktree, &["reset", "--quiet", "HEAD~1"]).is_ok() {
+        return None;
+    }
+    Some(format!("Its work is committed on {branch}, so nothing is lost."))
+}
+
 /// Replay the agent's branch onto `target` and fast-forward the main checkout to it.
 pub fn merge(repo: &Path, worktree: &Path, branch: &str, target: &str) -> Result<(), String> {
     check_worktree(worktree, branch)?;

@@ -1829,9 +1829,13 @@ impl AgentManager {
         let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
             let agent = merging;
             git::check_worktree(&agent.worktree, &agent.branch)?;
-            git::commit_reviewed(&agent.worktree, &message, reviewed.as_deref())?;
+            let committed = git::commit_reviewed(&agent.worktree, &message, reviewed.as_deref())?;
             let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
-            git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch)?;
+            if let Err(error) = git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch) {
+                // Not merged: the commit made for it goes again, so the work is as it was.
+                let kept = committed.then(|| git::uncommit(&agent.worktree, &tip, &agent.branch)).flatten();
+                return Err(kept.map_or(error.clone(), |kept| format!("{error}\n\n{kept}")));
+            }
             // Rebased onto a base that moved on, its commits went in as new ones.
             let rebased = git::run(&repo, &["merge-base", "--is-ancestor", &tip, &agent.base_branch]).is_err();
             let pushed = if git::has_remote(&repo) {

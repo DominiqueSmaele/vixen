@@ -304,10 +304,13 @@ impl AgentManager {
         let merged = tokio::task::spawn_blocking(move || -> Result<(), String> {
             git::check_worktree(&from, &branch)?;
             git::check_worktree(&into, &lead_branch)?;
-            git::commit_reviewed(&from, &message, reviewed.as_deref())?;
+            let committed = git::commit_reviewed(&from, &message, reviewed.as_deref())?;
+            let tip = git::run(&from, &["rev-parse", "HEAD"])?.trim().to_string();
             if let Err(error) = git::run(&into, &["merge", "--no-edit", &branch]) {
                 let _ = git::run(&into, &["merge", "--abort"]);
-                return Err(format!("{conflict}\n\n{error}"));
+                // Not merged: the commit made for it goes again, so the work is as it was.
+                let kept = committed.then(|| git::uncommit(&from, &tip, &branch)).flatten();
+                return Err(kept.map_or_else(|| format!("{conflict}\n\n{error}"), |kept| format!("{conflict} {kept}\n\n{error}")));
             }
             Ok(())
         })
