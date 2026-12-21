@@ -247,7 +247,7 @@ fn mark_all_read(app: AppHandle, store: State<Arc<MailStore>>, inbox: Option<Str
 #[tauri::command]
 fn open_attachment(app: AppHandle, store: State<Arc<MailStore>>, id: String, index: usize) -> Result<(), String> {
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("attachments").join(&id);
-    let path = store.export_attachment(&id, index, &dir)?;
+    let path = store.attachment_to_open(&id, index, &dir)?;
     open_with_system(&[path.display().to_string()])
 }
 

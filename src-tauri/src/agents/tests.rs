@@ -3014,9 +3014,10 @@ async fn discarding_the_task_below_takes_its_commits_off_the_task_above_so_they_
 
     fixture.manager.discard(&below).await.unwrap();
     fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty())).await;
+    // The note follows the saved change, so it may come a moment after the restack empties.
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("Took the commits of")).await;
     assert!(!worktree.join("made.txt").exists(), "the discarded work is gone");
     assert_eq!(std::fs::read_to_string(worktree.join("more.txt")).unwrap(), "more\n", "its own work stays");
-    assert!(entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("Took the commits of"));
 
     fixture.manager.merge(&above, "Add more").await.unwrap();
     assert!(fixture.test.repo.join("more.txt").is_file());
@@ -7028,6 +7029,20 @@ fn an_agent_with_an_app_hears_about_webhooks_even_while_the_tunnel_is_off() {
     let only_the_address = AgentEnv { port: Some(8101), changed: vec![(crate::webhooks::ENV_KEY.into(), "https://x.trycloudflare.com/abc".into())], ..AgentEnv::default() };
     assert!(!environment_prompt(&only_the_address).contains("keep them"));
     assert!(!environment_prompt(&AgentEnv::default()).contains("Webhooks"), "an agent without an app of its own gets no webhooks");
+}
+
+#[tokio::test]
+async fn a_discarded_agents_hub_token_stops_working() {
+    let fixture = Fixture::new("discarded-token");
+    let (hub, port) = with_hub(&fixture, false).await;
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let token = hub.token_for(&id);
+    assert!(mcp(port, &token, "ping", json!({})).await["result"].is_object());
+
+    fixture.manager.discard(&id).await.unwrap();
+
+    assert_eq!(mcp(port, &token, "ping", json!({})).await["error"], "This MCP server is only for Vixen's agents.");
 }
 
 #[test]

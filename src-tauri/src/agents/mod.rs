@@ -114,6 +114,8 @@ pub trait AgentTools: Send + Sync + 'static {
     fn decide(&self, agent_id: &str, permission_mode: &str, name: &str, input: &Value) -> Decision;
     /// The agent stopped: its tool calls still running are cancelled.
     fn stopped(&self, _agent_id: &str) {}
+    /// The agent was deleted: whatever was handed out for it stops working.
+    fn removed(&self, _agent_id: &str) {}
     /// Vixen's headless browser, which Vixen's WebFetch uses for pages built by their scripts.
     fn browser(&self) -> Option<Arc<crate::browser::Browser>> {
         None
@@ -3301,6 +3303,9 @@ impl AgentManager {
 
     fn forget(&self, id: &str) {
         self.close_terminal(id);
+        if let Some(tools) = self.tools.get() {
+            tools.removed(id);
+        }
         self.start_gates.lock().unwrap().remove(id);
         self.setup_gates.lock().unwrap().remove(id);
         self.agents.lock().unwrap().remove(id);

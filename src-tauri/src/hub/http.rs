@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 const MAX_HEAD: usize = 64 * 1024;
@@ -106,22 +106,34 @@ where
     }
 }
 
+/// Read one line, `\n` included, of at most `limit` bytes: None at the end of the stream, an
+/// error once the line runs longer. A longer line is never held in memory whole, so a client
+/// can't fill the memory by never ending one.
+pub(crate) async fn read_line_within<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let cap = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
+    if reader.take(cap).read_until(b'\n', &mut line).await? == 0 {
+        return Ok(None);
+    }
+    if line.len() > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "The line is too long."));
+    }
+    Ok(Some(line))
+}
+
 async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R, max_body: usize) -> std::io::Result<Option<Request>> {
     let invalid = |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string());
     let too_big = || std::io::Error::new(std::io::ErrorKind::FileTooLarge, "The request body is too big.");
+    let head_too_big = |_| invalid("The request head is too big.");
     let mut head = Vec::new();
     loop {
-        let mut line = Vec::new();
-        if reader.read_until(b'\n', &mut line).await? == 0 {
+        let Some(line) = read_line_within(reader, MAX_HEAD - head.len()).await.map_err(head_too_big)? else {
             return if head.is_empty() { Ok(None) } else { Err(invalid("The request broke off.")) };
-        }
+        };
         if head.is_empty() && (line == b"\r\n" || line == b"\n") {
             continue;
         }
         head.extend_from_slice(&line);
-        if head.len() > MAX_HEAD {
-            return Err(invalid("The request head is too big."));
-        }
         if line == b"\r\n" || line == b"\n" {
             break;
         }
@@ -148,21 +160,22 @@ async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R, max_body: usiz
 
     if request.header("transfer-encoding").is_some_and(|value| value.to_ascii_lowercase().contains("chunked")) {
         loop {
-            let mut size = String::new();
-            reader.read_line(&mut size).await?;
+            let size = read_line_within(reader, MAX_HEAD).await.map_err(head_too_big)?.ok_or_else(|| invalid("The request broke off."))?;
+            let size = String::from_utf8_lossy(&size);
             let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or_default(), 16).map_err(|_| invalid("Bad chunk size."))?;
-            if request.body.len() + size > max_body {
+            // A size near usize::MAX must not wrap around and pass.
+            if request.body.len().checked_add(size).is_none_or(|total| total > max_body) {
                 return Err(too_big());
             }
             let mut chunk = vec![0; size + 2];
             reader.read_exact(&mut chunk).await?;
+            if size > 0 && !chunk.ends_with(b"\r\n") {
+                return Err(invalid("A chunk is longer than its size says."));
+            }
             if size == 0 {
                 // Trailers, if any, end with an empty line.
                 if chunk != b"\r\n" {
-                    let mut rest = String::new();
-                    while reader.read_line(&mut rest).await? > 2 {
-                        rest.clear();
-                    }
+                    while read_line_within(reader, MAX_HEAD).await.map_err(head_too_big)?.is_some_and(|line| line.len() > 2) {}
                 }
                 break;
             }
@@ -266,6 +279,54 @@ mod tests {
         assert_eq!(percent_decode("a%40b.com"), "a@b.com");
         assert_eq!(percent_decode("Reset+your%20password"), "Reset your password");
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[tokio::test]
+    async fn a_line_that_never_ends_is_refused_once_it_passes_the_limit() {
+        let mut endless = BufReader::new(tokio::io::repeat(b'x'));
+        let read = tokio::time::timeout(Duration::from_secs(10), read_line_within(&mut endless, 1024)).await.expect("it stops reading at the limit");
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+
+        let mut two = BufReader::new(&b"short\nlast"[..]);
+        assert_eq!(read_line_within(&mut two, 1024).await.unwrap().as_deref(), Some(&b"short\n"[..]));
+        assert_eq!(read_line_within(&mut two, 1024).await.unwrap().as_deref(), Some(&b"last"[..]));
+        assert_eq!(read_line_within(&mut two, 1024).await.unwrap(), None);
+    }
+
+    /// What a server answering every request with 200 says to `request`, sent on its own connection.
+    async fn answer_to(request: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, |request: Request| async move { Response::text(200, format!("got {} bytes", request.body.len())) }));
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        // The server may answer and hang up before it has read all of it.
+        let _ = stream.write_all(request).await;
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
+        assert!(read.is_ok(), "no answer: {}", String::from_utf8_lossy(&answer));
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_header_that_never_ends_is_turned_away_before_it_fills_the_memory() {
+        let mut request = b"GET / HTTP/1.1\r\nx-endless: ".to_vec();
+        request.extend(std::iter::repeat_n(b'x', MAX_HEAD * 4));
+
+        let answer = answer_to(&request).await;
+
+        assert!(answer.starts_with("HTTP/1.1 400") && answer.contains("The request head is too big."), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_size_that_would_wrap_around_is_too_big_not_a_crash() {
+        let answer = answer_to(b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\nb\r\n0\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_longer_than_its_size_is_refused() {
+        let answer = answer_to(b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabcde\r\n0\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 400") && answer.contains("longer than its size"), "{answer}");
     }
 
     #[tokio::test]

@@ -52,9 +52,12 @@ pub struct Hub {
     tokens: Mutex<HashMap<String, Caller>>,
     port: AtomicU16,
     mail_events: broadcast::Sender<MailSummary>,
-    /// Tool calls still running, by agent and JSON-RPC id, so they can be cancelled.
-    calls: Mutex<HashMap<(String, String), AbortHandle>>,
-    /// Mail a wait has returned already, so the next wait gets the next mail.
+    /// Tool calls still running, by the caller's token and JSON-RPC id, so they can be
+    /// cancelled, with the agent they're for. An agent's main session and its research sessions
+    /// each count their ids from the start, so the token tells their calls apart.
+    calls: Mutex<HashMap<(String, String), RunningCall>>,
+    /// Mail a wait has returned already, so the next wait gets the next mail. Only ids still
+    /// in the store are kept.
     waited: Mutex<std::collections::HashSet<String>>,
     /// Whether the window's page has loaded and asked for the tasks.
     ui_loaded: std::sync::atomic::AtomicBool,
@@ -64,6 +67,32 @@ pub struct Hub {
 /// Apps usually send mail while the request that causes it runs, so by the time anyone
 /// asks, it's often there.
 const RECENT_MAIL: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
+
+/// A research session's token, which stops working once this is dropped.
+pub(crate) struct ResearchToken<'a> {
+    hub: &'a Hub,
+    token: String,
+}
+
+impl std::ops::Deref for ResearchToken<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.token
+    }
+}
+
+impl Drop for ResearchToken<'_> {
+    fn drop(&mut self) {
+        self.hub.revoke(&self.token);
+    }
+}
+
+/// A tool call still running.
+struct RunningCall {
+    agent: String,
+    abort: AbortHandle,
+}
 
 /// Who is calling the MCP endpoint.
 #[derive(Debug, Clone, PartialEq)]
@@ -157,11 +186,19 @@ impl Hub {
     pub async fn wait_for_mail(&self, timeout: Duration, wanted: impl Fn(&MailSummary) -> bool) -> Option<MailSummary> {
         // Listening first, a mail that arrives while the store is read isn't missed.
         let mut arrivals = self.subscribe_mail();
-        let fresh = |mail: &MailSummary| wanted(mail) && !self.waited.lock().unwrap().contains(&mail.id);
+        {
+            // Forget mail that's been deleted. The list is read under `waited`'s lock, so a
+            // mail claimed meanwhile is in it.
+            let mut waited = self.waited.lock().unwrap();
+            let kept: std::collections::HashSet<String> = self.mail.list().into_iter().map(|mail| mail.id).collect();
+            waited.retain(|id| kept.contains(id));
+        }
+        // Claiming is one insert under the lock, so two waits at once never get the same mail.
+        let fresh = |mail: &MailSummary| wanted(mail) && self.waited.lock().unwrap().insert(mail.id.clone());
         let since = jiff::Timestamp::now() - RECENT_MAIL;
         // The store lists the newest first; the oldest waiting mail comes first.
         let recent = self.mail.list().into_iter().rev().find(|mail| mail.received_at.parse::<jiff::Timestamp>().is_ok_and(|at| at >= since) && fresh(mail));
-        let found = match recent {
+        match recent {
             Some(mail) => Some(mail),
             None => tokio::time::timeout(timeout, async {
                 loop {
@@ -175,11 +212,7 @@ impl Hub {
             .await
             .ok()
             .flatten(),
-        };
-        if let Some(mail) = &found {
-            self.waited.lock().unwrap().insert(mail.id.clone());
         }
-        found
     }
 
     /// Listen on `preferred`, or the next free port after it. Returns the port it got.
@@ -209,6 +242,13 @@ impl Hub {
         if !local_host || !origin_ok {
             return Response::text(403, "Vixen's hub only answers programs on this Mac.");
         }
+        // The mail and webhook APIs take no token. A page on any local port could still post to
+        // them without asking first, and any site can make a GET with an image, so what comes
+        // from a browser is turned away. Test suites send neither header.
+        let from_page = request.header("origin").is_some() || request.header("sec-fetch-site").is_some_and(|site| !matches!(site, "none" | "same-origin"));
+        if request.path.starts_with("/api/") && from_page {
+            return Response::text(403, "Vixen's mail and webhook APIs only answer programs, not web pages.");
+        }
         match request.path.as_str() {
             "/mcp" => self.mcp(&request).await,
             "/" => Response::json(200, &self.status()),
@@ -234,20 +274,29 @@ impl Hub {
         token
     }
 
-    /// A token for one of an agent's research sessions; revoke it when the session ends.
-    pub(crate) fn research_token(&self, agent_id: &str) -> String {
+    /// A token for one of an agent's research sessions, revoked when it's dropped: also when
+    /// the Task that holds it is cancelled midway.
+    pub(crate) fn research_token(&self, agent_id: &str) -> ResearchToken<'_> {
         let token = random_token();
         self.tokens.lock().unwrap().insert(token.clone(), Caller { agent: agent_id.to_string(), research: true });
-        token
+        ResearchToken { hub: self, token }
     }
 
     fn revoke(&self, token: &str) {
         self.tokens.lock().unwrap().remove(token);
     }
 
-    fn caller_for(&self, request: &Request) -> Option<Caller> {
+    /// The agent is gone: its tokens stop working and its calls still running end.
+    pub fn forget_agent(&self, agent_id: &str) {
+        self.tokens.lock().unwrap().retain(|_, caller| caller.agent != agent_id);
+        self.cancel_calls(agent_id);
+    }
+
+    /// The caller's token and who it belongs to.
+    fn caller_for(&self, request: &Request) -> Option<(String, Caller)> {
         let token = request.header("authorization")?.strip_prefix("Bearer ")?.trim();
-        self.tokens.lock().unwrap().get(token).cloned()
+        let caller = self.tokens.lock().unwrap().get(token).cloned()?;
+        Some((token.to_string(), caller))
     }
 
     /// The `--mcp-config` JSON that reaches the hub with `token`.
@@ -262,10 +311,10 @@ impl Hub {
 
     /// Cancel the agent's tool calls that are still running, its research sessions' too.
     pub fn cancel_calls(&self, agent_id: &str) {
-        self.calls.lock().unwrap().retain(|(agent, _), call| {
-            let mine = agent == agent_id;
+        self.calls.lock().unwrap().retain(|_, call| {
+            let mine = call.agent == agent_id;
             if mine {
-                call.abort();
+                call.abort.abort();
             }
             !mine
         });
@@ -278,7 +327,7 @@ impl Hub {
             // No server-to-client stream: every answer comes with its request.
             return Response::text(405, "Only POST");
         }
-        let Some(caller) = self.caller_for(request) else {
+        let Some((token, caller)) = self.caller_for(request) else {
             return Response::json(401, &json!({ "error": "This MCP server is only for Vixen's agents." }));
         };
         let Ok(message) = serde_json::from_slice::<Value>(&request.body) else {
@@ -288,13 +337,13 @@ impl Hub {
             Value::Array(batch) => {
                 let mut answers = Vec::new();
                 for message in batch {
-                    if let Some(answer) = self.rpc(&caller, &message).await {
+                    if let Some(answer) = self.rpc(&token, &caller, &message).await {
                         answers.push(answer);
                     }
                 }
                 (!answers.is_empty()).then_some(Value::Array(answers))
             }
-            message => self.rpc(&caller, &message).await,
+            message => self.rpc(&token, &caller, &message).await,
         };
         match answers {
             Some(answer) => Response::json(200, &answer),
@@ -303,11 +352,11 @@ impl Hub {
     }
 
     /// Answer one JSON-RPC message; notifications get no answer.
-    async fn rpc(self: &Arc<Self>, caller: &Caller, message: &Value) -> Option<Value> {
+    async fn rpc(self: &Arc<Self>, token: &str, caller: &Caller, message: &Value) -> Option<Value> {
         if message["method"] == "notifications/cancelled" {
-            let key = (caller.agent.clone(), message["params"]["requestId"].to_string());
+            let key = (token.to_string(), message["params"]["requestId"].to_string());
             if let Some(call) = self.calls.lock().unwrap().remove(&key) {
-                call.abort();
+                call.abort.abort();
             }
             return None;
         }
@@ -327,7 +376,7 @@ impl Hub {
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default().to_string();
                 let arguments = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
-                let outcome = self.call_for(caller, &id, name, arguments).await;
+                let outcome = self.call_for(token, caller, &id, name, arguments).await;
                 let mut content = vec![json!({ "type": "text", "text": outcome.output })];
                 if let Some(data) = outcome.image.as_ref().and_then(crate::engine::Attachment::base64) {
                     content.push(json!({ "type": "image", "data": data, "mimeType": outcome.image.as_ref().map(|image| image.media_type.as_str()) }));
@@ -358,8 +407,8 @@ impl Hub {
 
     /// Run a call as its own task, so a cancellation or the agent stopping can end it:
     /// a command it runs goes with it.
-    async fn call_for(self: &Arc<Self>, caller: &Caller, id: &Value, name: String, arguments: Value) -> Outcome {
-        let key = (caller.agent.clone(), id.to_string());
+    async fn call_for(self: &Arc<Self>, token: &str, caller: &Caller, id: &Value, name: String, arguments: Value) -> Outcome {
+        let key = (token.to_string(), id.to_string());
         let (hub, caller_now) = (self.clone(), caller.clone());
         let task = tokio::spawn(async move {
             if let Some(refusal) = hub.agents().and_then(|agents| agents.refusal(&caller_now.agent, &name, &arguments)) {
@@ -379,7 +428,7 @@ impl Hub {
                 None => fail("The agent this subagent works for has stopped."),
             }
         });
-        self.calls.lock().unwrap().insert(key.clone(), task.abort_handle());
+        self.calls.lock().unwrap().insert(key.clone(), RunningCall { agent: caller.agent.clone(), abort: task.abort_handle() });
         let outcome = task.await.unwrap_or_else(|_| fail("Stopped before it finished."));
         self.calls.lock().unwrap().remove(&key);
         outcome
@@ -443,6 +492,10 @@ impl AgentTools for HubTools {
 
     fn stopped(&self, agent_id: &str) {
         self.0.cancel_calls(agent_id);
+    }
+
+    fn removed(&self, agent_id: &str) {
+        self.0.forget_agent(agent_id);
     }
 
     fn browser(&self) -> Option<Arc<crate::browser::Browser>> {

@@ -51,6 +51,43 @@ pub struct MailDetail {
     pub issues: Vec<crate::mail_check::Issue>,
 }
 
+/// How many caught mails are kept; older ones are deleted as new ones arrive.
+const MAX_KEPT: usize = 1000;
+/// How many bytes of caught mail are kept in all; past it the oldest mails go. One mail may be
+/// up to 50 MB.
+const MAX_KEPT_BYTES: usize = 500 * 1024 * 1024;
+
+/// Kinds of file that run a program, install something or point at one when opened, so an
+/// attachment of these kinds is only ever saved, never opened for the user.
+const RISKY_TO_OPEN: &[&str] = &[
+    "app",
+    "command",
+    "tool",
+    "terminal",
+    "pkg",
+    "mpkg",
+    "jar",
+    "fileloc",
+    "webloc",
+    "inetloc",
+    "url",
+    "workflow",
+    "action",
+    "prefpane",
+    "mobileconfig",
+    "scpt",
+    "scptd",
+    "applescript",
+    "sh",
+    "zsh",
+    "bash",
+    "csh",
+    "ksh",
+    "py",
+    "rb",
+    "pl",
+];
+
 /// Names the inbox for an SMTP username, or None to use the username itself.
 pub type InboxNamer = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -60,6 +97,10 @@ pub struct MailStore {
     mails: Mutex<Vec<MailSummary>>,
     counter: AtomicU64,
     namer: OnceLock<InboxNamer>,
+    /// How many mails are kept, at least one.
+    limit: usize,
+    /// How many bytes of mail are kept; the newest mail stays whatever its size.
+    max_bytes: usize,
 }
 
 /// Remove the files in `dir` whose mail has no summary that reads, named in `kept`: what a
@@ -81,6 +122,11 @@ pub fn in_inbox(mail: &MailSummary, inbox: Option<&str>) -> bool {
 
 impl MailStore {
     pub fn open(dir: PathBuf) -> Self {
+        Self::open_limited(dir, MAX_KEPT, MAX_KEPT_BYTES)
+    }
+
+    /// `open`, keeping at most `limit` mails and `max_bytes` bytes of them.
+    fn open_limited(dir: PathBuf, limit: usize, max_bytes: usize) -> Self {
         let _ = std::fs::create_dir_all(&dir);
 
         let mut kept = std::collections::HashSet::new();
@@ -99,9 +145,34 @@ impl MailStore {
             .map(|mail| MailSummary { inbox: mail.inbox.clone().or_else(|| mail.smtp_user.clone()), ..mail })
             .collect();
         remove_files_without_summary(&dir, &kept);
-        mails.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+        // Newest first, by the moment it came: the text's offset changes with the clocks.
+        mails.sort_by_key(|mail| std::cmp::Reverse(arrival(mail)));
 
-        Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0), namer: OnceLock::new() }
+        let store = Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0), namer: OnceLock::new(), limit: limit.max(1), max_bytes };
+        // Mail caught before there was a limit, or under a higher one.
+        store.prune();
+        store
+    }
+
+    /// Delete the oldest mails past the limits.
+    fn prune(&self) {
+        let doomed: Vec<String> = {
+            let mut mails = self.mails.lock().unwrap();
+            let mut total = 0;
+            let keep = mails
+                .iter()
+                .take(self.limit)
+                .take_while(|mail| {
+                    let first = total == 0;
+                    total += mail.size.max(1);
+                    first || total <= self.max_bytes
+                })
+                .count();
+            mails.split_off(keep).into_iter().map(|mail| mail.id).collect()
+        };
+        for id in &doomed {
+            self.remove_files(id);
+        }
     }
 
     /// Set how SMTP usernames become inbox names; the first call wins.
@@ -146,6 +217,7 @@ impl MailStore {
             return Err(error);
         }
         self.mails.lock().unwrap().insert(0, summary.clone());
+        self.prune();
 
         Ok(summary)
     }
@@ -159,6 +231,14 @@ impl MailStore {
     pub fn peek(&self, id: &str) -> Result<MailDetail, String> {
         let summary = self.mails.lock().unwrap().iter().find(|mail| mail.id == id).cloned().ok_or("Mail not found")?;
         self.parse(summary)
+    }
+
+    /// The mail exactly as it came, byte for byte: `MailDetail::source` is text for showing.
+    pub fn source(&self, id: &str) -> Result<Vec<u8>, String> {
+        if !self.mails.lock().unwrap().iter().any(|mail| mail.id == id) {
+            return Err("Mail not found".into());
+        }
+        self.raw(id)
     }
 
     fn parse(&self, summary: MailSummary) -> Result<MailDetail, String> {
@@ -218,10 +298,28 @@ impl MailStore {
         Ok(path)
     }
 
+    /// `export_attachment` for opening it: refuses kinds of file that would run something.
+    pub fn attachment_to_open(&self, id: &str, index: usize, target_dir: &Path) -> Result<PathBuf, String> {
+        let raw = self.raw(id)?;
+        let message = MessageParser::new().parse(&raw).ok_or("This mail could not be parsed")?;
+        let part = message.attachments().nth(index).ok_or("Attachment not found")?;
+        let name = part.attachment_name().map(sanitize_file_name).unwrap_or_default();
+        if is_risky_to_open(&name) {
+            return Err(format!("“{name}” could run a program, so Vixen won't open it. Save it and look at it in Finder instead."));
+        }
+        self.export_attachment(id, index, target_dir)
+    }
+
     pub fn delete(&self, id: &str) {
-        let _ = std::fs::remove_file(self.eml_path(id));
-        let _ = std::fs::remove_file(self.summary_path(id));
+        self.remove_files(id);
         self.mails.lock().unwrap().retain(|mail| mail.id != id);
+    }
+
+    /// Remove a mail's files, its summary first: a crash in between leaves only the `.eml`,
+    /// which the next `open` clears, never a summary that shows a mail that's gone.
+    fn remove_files(&self, id: &str) {
+        let _ = std::fs::remove_file(self.summary_path(id));
+        let _ = std::fs::remove_file(self.eml_path(id));
     }
 
     /// Delete the mail in `inbox`, or all mail with None.
@@ -270,6 +368,13 @@ impl MailStore {
     fn summary_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{}.json", sanitize_file_name(id)))
     }
+}
+
+/// When a mail came, for ordering: the instant, then its place among mails of the same
+/// millisecond (the number after the dash in its id).
+fn arrival(mail: &MailSummary) -> (Option<jiff::Timestamp>, u64) {
+    let counter = mail.id.rsplit_once('-').and_then(|(_, counter)| counter.parse().ok()).unwrap_or(0);
+    (mail.received_at.parse().ok(), counter)
 }
 
 /// The addresses an HTML body links to, once each, in order. Same-page anchors are left out.
@@ -336,10 +441,38 @@ fn inline_cid_images(message: &Message, html: &str) -> String {
         let content_type = part.content_type().map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream"))).unwrap_or_else(|| "application/octet-stream".into());
         let data = base64::engine::general_purpose::STANDARD.encode(part.decoded());
 
-        html = html.replace(&format!("cid:{content_id}"), &format!("data:{content_type};base64,{data}"));
+        html = replace_cid(&html, content_id, &format!("data:{content_type};base64,{data}"));
     }
 
     html
+}
+
+/// `html` with each whole `cid:{content_id}` reference swapped for `with`: the id must end where
+/// the value does, so `cid:logo` leaves `cid:logo2` alone, and an empty id matches nothing.
+fn replace_cid(html: &str, content_id: &str, with: &str) -> String {
+    if content_id.is_empty() {
+        return html.to_string();
+    }
+    let reference = format!("cid:{content_id}");
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find(&reference) {
+        let after = &rest[at + reference.len()..];
+        let whole = after.chars().next().is_none_or(|next| matches!(next, '"' | '\'' | '>' | ')') || next.is_whitespace());
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { with } else { &reference });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether opening a file of this name could run something.
+fn is_risky_to_open(name: &str) -> bool {
+    Path::new(name.trim_end_matches(['.', ' ']))
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| RISKY_TO_OPEN.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
 fn collapse_whitespace(value: &str) -> String {
@@ -439,6 +572,92 @@ mod tests {
 
         assert_eq!(mails.len(), 1);
         assert_eq!(mails[0].inbox.as_deref(), Some("agent-fix-login"));
+    }
+
+    #[test]
+    fn an_inline_image_replaces_only_its_own_cid_reference() {
+        let html = r#"<img src="cid:logo"><img src='cid:logo2'><td style="background:url(cid:logo)"><img src="cid:other">"#;
+        assert_eq!(replace_cid(html, "logo", "data:x"), r#"<img src="data:x"><img src='cid:logo2'><td style="background:url(data:x)"><img src="cid:other">"#);
+        assert_eq!(replace_cid(html, "", "data:x"), html, "an empty id matches nothing");
+    }
+
+    #[test]
+    fn an_inline_image_is_shown_where_the_html_refers_to_it() {
+        let store = MailStore::open(folder("cid"));
+        let raw = b"Subject: Logo\r\nContent-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo\"><img src=\"cid:logo2\">\r\n--x\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--x--\r\n";
+        let summary = store.add(raw.to_vec(), vec![], None).unwrap();
+        let html = store.peek(&summary.id).unwrap().html.unwrap();
+        assert!(html.contains("src=\"data:image/png;base64,aGk=\"") && html.contains("src=\"cid:logo2\""), "{html}");
+    }
+
+    #[test]
+    fn the_oldest_mail_goes_once_there_is_too_much() {
+        let dir = folder("limits");
+        let store = MailStore::open_limited(dir.clone(), 3, 1024);
+        let first = store.add(raw("1"), vec![], None).unwrap();
+        for subject in ["2", "3", "4"] {
+            store.add(raw(subject), vec![], None).unwrap();
+        }
+        let subjects = |store: &MailStore| store.list().into_iter().map(|mail| mail.subject).collect::<Vec<_>>();
+        assert_eq!(subjects(&store), ["4", "3", "2"], "three at most");
+        assert!(!dir.join(format!("{}.eml", first.id)).exists() && !dir.join(format!("{}.json", first.id)).exists(), "its files are gone too");
+
+        let big = format!("Subject: Big\r\n\r\n{}", "x".repeat(1000)).into_bytes();
+        store.add(big, vec![], None).unwrap();
+        assert_eq!(subjects(&store), ["Big"], "past the bytes, only the newest stays");
+
+        let reopened = MailStore::open_limited(dir, 3, 1024);
+        assert_eq!(subjects(&reopened), ["Big"]);
+    }
+
+    #[test]
+    fn mail_kept_from_before_a_limit_is_cut_down_when_it_loads() {
+        let dir = folder("limits-reload");
+        let store = MailStore::open(dir.clone());
+        for subject in ["1", "2", "3"] {
+            store.add(raw(subject), vec![], None).unwrap();
+        }
+        let reopened = MailStore::open_limited(dir, 2, 1024 * 1024);
+        assert_eq!(reopened.list().into_iter().map(|mail| mail.subject).collect::<Vec<_>>(), ["3", "2"]);
+    }
+
+    #[test]
+    fn an_attachment_that_would_run_something_is_never_opened_only_saved() {
+        let dir = folder("risky");
+        let store = MailStore::open(dir.join("mail"));
+        let attachment = |name: &str| {
+            format!(
+                "Subject: Files\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nHi\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\necho hi\r\n--x--\r\n"
+            )
+            .into_bytes()
+        };
+        for name in ["run.command", "Setup.PKG", "open.terminal", "x.fileloc", "tool.sh."] {
+            let id = store.add(attachment(name), vec![], None).unwrap().id;
+            let error = store.attachment_to_open(&id, 0, &dir.join("open")).unwrap_err();
+            assert!(error.contains("won't open it") && error.contains("Save it"), "{name}: {error}");
+            assert!(store.export_attachment(&id, 0, &dir.join("saved")).is_ok(), "{name} can still be saved");
+        }
+        assert!(!dir.join("open").exists(), "nothing was written to open");
+
+        let id = store.add(attachment("invoice.pdf"), vec![], None).unwrap().id;
+        assert!(store.attachment_to_open(&id, 0, &dir.join("open")).unwrap().ends_with("invoice.pdf"));
+    }
+
+    #[test]
+    fn mail_loads_newest_first_across_a_change_of_the_clocks() {
+        let dir = folder("clocks");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 02:50 summer time is 00:50 UTC; 02:20 winter time, half an hour later, is 01:20 UTC.
+        for (id, at, subject) in [("1-0", "2026-10-25T02:50:00+02:00", "Before"), ("2-0", "2026-10-25T02:20:00+01:00", "After")] {
+            let summary = format!(
+                r#"{{"id":"{id}","from":"","to":[],"envelope_to":[],"subject":"{subject}","preview":"","received_at":"{at}","size":1,"has_attachments":false,"read":false}}"#
+            );
+            std::fs::write(dir.join(format!("{id}.json")), summary).unwrap();
+        }
+
+        let subjects: Vec<String> = MailStore::open(dir).list().into_iter().map(|mail| mail.subject).collect();
+
+        assert_eq!(subjects, ["After", "Before"]);
     }
 
     #[test]

@@ -84,7 +84,7 @@ pub async fn call_for_research(vixen: &VixenTools, name: &str, input: &Value) ->
 }
 
 /// Run Task: a one-off Claude Code session that reaches the hub with its own token, which
-/// only offers the looking tools. Its token is gone once it answers.
+/// only offers the looking tools. Its token is gone once it answers or is cancelled.
 async fn research(hub: &Hub, agent: &str, vixen: &VixenTools, input: &Value) -> Outcome {
     let prompt = input["prompt"].as_str().unwrap_or_default().trim();
     if prompt.is_empty() {
@@ -97,11 +97,12 @@ async fn research(hub: &Hub, agent: &str, vixen: &VixenTools, input: &Value) -> 
         Ok(picked) => picked.or_else(|| vixen.model.clone()),
         Err(error) => return fail(error),
     };
+    // Revoked when dropped, so a Task cancelled midway doesn't leave it working.
     let token = hub.research_token(agent);
     let code = if super::code::offered(hub) { super::code::specs() } else { Vec::new() };
     let allowed: Vec<String> = research_specs(vixen).iter().chain(&code).map(|spec| format!("mcp__{}__{}", super::SERVER_NAME, spec.name)).collect();
     let answer = agents.research(agent, &hub.mcp_config(&token), &allowed, model.as_deref(), prompt).await;
-    hub.revoke(&token);
+    drop(token);
     match answer {
         Ok(answer) => ok(answer),
         Err(error) => fail(error),
