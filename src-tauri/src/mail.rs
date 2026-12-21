@@ -57,6 +57,37 @@ const MAX_KEPT: usize = 1000;
 /// up to 50 MB.
 const MAX_KEPT_BYTES: usize = 500 * 1024 * 1024;
 
+/// Kinds of file that run a program, install something or point at one when opened, so an
+/// attachment of these kinds is only ever saved, never opened for the user.
+const RISKY_TO_OPEN: &[&str] = &[
+    "app",
+    "command",
+    "tool",
+    "terminal",
+    "pkg",
+    "mpkg",
+    "jar",
+    "fileloc",
+    "webloc",
+    "inetloc",
+    "url",
+    "workflow",
+    "action",
+    "prefpane",
+    "mobileconfig",
+    "scpt",
+    "scptd",
+    "applescript",
+    "sh",
+    "zsh",
+    "bash",
+    "csh",
+    "ksh",
+    "py",
+    "rb",
+    "pl",
+];
+
 /// Names the inbox for an SMTP username, or None to use the username itself.
 pub type InboxNamer = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -246,6 +277,18 @@ impl MailStore {
         Ok(path)
     }
 
+    /// `export_attachment` for opening it: refuses kinds of file that would run something.
+    pub fn attachment_to_open(&self, id: &str, index: usize, target_dir: &Path) -> Result<PathBuf, String> {
+        let raw = self.raw(id)?;
+        let message = MessageParser::new().parse(&raw).ok_or("This mail could not be parsed")?;
+        let part = message.attachments().nth(index).ok_or("Attachment not found")?;
+        let name = part.attachment_name().map(sanitize_file_name).unwrap_or_default();
+        if is_risky_to_open(&name) {
+            return Err(format!("“{name}” could run a program, so Vixen won't open it. Save it and look at it in Finder instead."));
+        }
+        self.export_attachment(id, index, target_dir)
+    }
+
     pub fn delete(&self, id: &str) {
         let _ = std::fs::remove_file(self.eml_path(id));
         let _ = std::fs::remove_file(self.summary_path(id));
@@ -396,6 +439,14 @@ fn replace_cid(html: &str, content_id: &str, with: &str) -> String {
     out
 }
 
+/// Whether opening a file of this name could run something.
+fn is_risky_to_open(name: &str) -> bool {
+    Path::new(name.trim_end_matches(['.', ' ']))
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| RISKY_TO_OPEN.contains(&extension.to_ascii_lowercase().as_str()))
+}
+
 fn collapse_whitespace(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -540,6 +591,28 @@ mod tests {
         }
         let reopened = MailStore::open_limited(dir, 2, 1024 * 1024);
         assert_eq!(reopened.list().into_iter().map(|mail| mail.subject).collect::<Vec<_>>(), ["3", "2"]);
+    }
+
+    #[test]
+    fn an_attachment_that_would_run_something_is_never_opened_only_saved() {
+        let dir = folder("risky");
+        let store = MailStore::open(dir.join("mail"));
+        let attachment = |name: &str| {
+            format!(
+                "Subject: Files\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nHi\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\necho hi\r\n--x--\r\n"
+            )
+            .into_bytes()
+        };
+        for name in ["run.command", "Setup.PKG", "open.terminal", "x.fileloc", "tool.sh."] {
+            let id = store.add(attachment(name), vec![], None).unwrap().id;
+            let error = store.attachment_to_open(&id, 0, &dir.join("open")).unwrap_err();
+            assert!(error.contains("won't open it") && error.contains("Save it"), "{name}: {error}");
+            assert!(store.export_attachment(&id, 0, &dir.join("saved")).is_ok(), "{name} can still be saved");
+        }
+        assert!(!dir.join("open").exists(), "nothing was written to open");
+
+        let id = store.add(attachment("invoice.pdf"), vec![], None).unwrap().id;
+        assert!(store.attachment_to_open(&id, 0, &dir.join("open")).unwrap().ends_with("invoice.pdf"));
     }
 
     #[test]
