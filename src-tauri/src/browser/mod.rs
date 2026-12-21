@@ -70,6 +70,8 @@ pub struct Browser {
 
 /// A running browser.
 struct Running {
+    /// Which launch it is: an idle watcher only stops the browser it was started for.
+    generation: u64,
     connection: Arc<cdp::Connection>,
     /// Its process group, which its helper processes share.
     pid: u32,
@@ -86,8 +88,13 @@ impl Running {
     }
 }
 
-/// Numbers each browser's profile folder, so two never share one.
+/// Numbers each launch and its profile folder, so two never share one.
 static PROFILES: AtomicU64 = AtomicU64::new(0);
+/// Whether a tab can go: its browser stopped, or nobody used it for a while.
+fn is_idle(tab: &Page) -> bool {
+    tab.is_closed() || tab.idle_for() >= IDLE
+}
+
 /// Numbers the tabs pages are rendered in for WebFetch.
 static RENDERS: AtomicU64 = AtomicU64::new(0);
 
@@ -210,8 +217,9 @@ impl Browser {
             if let Some(stopped) = running.take() {
                 stopped.stop();
             }
-            *running = Some(self.launch(&program).await?);
-            self.watch_idle();
+            let launched = self.launch(&program).await?;
+            self.watch_idle(launched.generation);
+            *running = Some(launched);
         }
         let Some(browser) = running.as_ref() else { return Err(cdp::STOPPED.into()) };
         let tab = Page::create(browser.connection.clone(), &browser.user_agent).await?;
@@ -237,7 +245,8 @@ impl Browser {
     }
 
     async fn launch(&self, program: &std::path::Path) -> Result<Running, String> {
-        let profile = std::env::temp_dir().join(format!("vixen-browser-{}-{}", std::process::id(), PROFILES.fetch_add(1, Ordering::Relaxed)));
+        let generation = PROFILES.fetch_add(1, Ordering::Relaxed);
+        let profile = std::env::temp_dir().join(format!("vixen-browser-{}-{generation}", std::process::id()));
         let _ = std::fs::remove_dir_all(&profile);
         let pipe_error = |e: std::io::Error| format!("Couldn't start the browser: {e}");
         let (child_reads, we_write) = std::io::pipe().map_err(pipe_error)?;
@@ -264,7 +273,7 @@ impl Browser {
         let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(we_read.into()).map_err(pipe_error)?;
         let writer = tokio::net::unix::pipe::Sender::from_owned_fd(we_write.into()).map_err(pipe_error)?;
         let connection = cdp::Connection::start(reader, writer);
-        let running = Running { connection: connection.clone(), pid, profile, user_agent: String::new(), _child: child };
+        let running = Running { generation, connection: connection.clone(), pid, profile, user_agent: String::new(), _child: child };
         let version = match connection.call(None, "Browser.getVersion", serde_json::json!({})).await {
             Ok(version) => version,
             Err(error) => {
@@ -278,23 +287,46 @@ impl Browser {
         Ok(Running { user_agent, ..running })
     }
 
-    /// Close tabs nobody used for a while, and the browser once none are left.
-    fn watch_idle(self: &Arc<Self>) {
+    /// Close tabs nobody used for a while, and the browser launched as `generation` once none are left.
+    fn watch_idle(self: &Arc<Self>, generation: u64) {
         let browser: Weak<Self> = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(IDLE_CHECK).await;
                 let Some(browser) = browser.upgrade() else { return };
-                let idle: Vec<String> = browser.tabs.lock().unwrap().iter().filter(|(_, tab)| tab.is_closed() || tab.idle_for() >= IDLE).map(|(owner, _)| owner.clone()).collect();
-                for owner in idle {
-                    browser.close_tab(&owner).await;
-                }
-                if browser.tabs.lock().unwrap().is_empty() {
-                    browser.stop().await;
+                if browser.tidy(generation).await {
                     return;
                 }
             }
         });
+    }
+
+    /// Close the tabs nobody used for a while, and stop the browser launched as `generation` if
+    /// no tab is left. Whether that browser is gone, so there's nothing more to watch.
+    async fn tidy(&self, generation: u64) -> bool {
+        let idle: Vec<String> = self.tabs.lock().unwrap().iter().filter(|(_, tab)| is_idle(tab)).map(|(owner, _)| owner.clone()).collect();
+        for owner in idle {
+            // Checked again: the agent may have used it since.
+            let tab = {
+                let mut tabs = self.tabs.lock().unwrap();
+                if tabs.get(&owner).is_some_and(|tab| is_idle(tab)) { tabs.remove(&owner) } else { None }
+            };
+            if let Some(tab) = tab {
+                tab.close().await;
+            }
+        }
+        // Under `running`, which a new tab is opened under: one opened just now keeps the browser.
+        let mut running = self.running.lock().await;
+        if running.as_ref().is_none_or(|browser| browser.generation != generation) {
+            return true;
+        }
+        if !self.tabs.lock().unwrap().is_empty() {
+            return false;
+        }
+        if let Some(browser) = running.take() {
+            browser.stop();
+        }
+        true
     }
 
     /// Stop the browser, closing every tab.
@@ -353,6 +385,31 @@ mod status_tests {
         let tab = Page::create(connection, "").await.unwrap();
         browser.tabs.lock().unwrap().insert(owner.to_string(), tab.clone());
         (browser, tab)
+    }
+
+    /// A browser that runs as `generation`: a process in its own group, talking over a fake pipe.
+    fn fake_running(generation: u64) -> Running {
+        let child = tokio::process::Command::new("/bin/sleep").arg("60").process_group(0).kill_on_drop(true).spawn().unwrap();
+        let (connection, _) = page::tests::fake_browser("");
+        let profile = std::env::temp_dir().join(format!("vixen-browser-fake-{}-{generation}", std::process::id()));
+        std::fs::create_dir_all(&profile).unwrap();
+        Running { generation, connection, pid: child.id().unwrap(), profile, user_agent: String::new(), _child: child }
+    }
+
+    #[tokio::test]
+    async fn the_idle_check_leaves_the_browser_running_for_a_tab_opened_meanwhile_and_for_a_later_launch() {
+        let (browser, _tab) = with_a_tab("idle", "agent-1").await;
+        *browser.running.lock().await = Some(fake_running(5));
+        let pid = browser.running.lock().await.as_ref().unwrap().pid;
+
+        assert!(!browser.tidy(5).await, "a tab in use keeps its browser");
+        assert!(browser.tidy(4).await, "a watcher of an earlier launch stops watching");
+        browser.tabs.lock().unwrap().clear();
+        assert!(browser.tidy(4).await);
+        assert!(browser.running.lock().await.is_some() && crate::process::alive(pid), "and leaves the later launch alone");
+
+        assert!(browser.tidy(5).await);
+        assert!(browser.running.lock().await.is_none(), "with no tab left, its own browser stops");
     }
 
     #[tokio::test]
