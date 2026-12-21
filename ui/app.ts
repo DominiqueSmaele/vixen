@@ -695,6 +695,14 @@ function renderMailBody() {
                 const link = closest<HTMLAnchorElement>(event, 'a[href]');
                 if (!link) return;
                 event.preventDefault();
+                // A link to a place in the mail, such as “Back to top”, scrolls the preview there.
+                const anchor = MailLogic.anchorName(link.getAttribute('href'));
+                if (anchor !== null) {
+                    const place = anchor ? (frame.contentDocument?.getElementById(anchor) ?? frame.contentDocument?.getElementsByName(anchor)[0]) : null;
+                    if (place) place.scrollIntoView();
+                    else frame.contentWindow?.scrollTo({ top: 0 });
+                    return;
+                }
                 call('open_url', { url: link.href }).catch(() => {});
             });
             // The preview is its own page, so it gets Vixen's menu too: links and selected text.

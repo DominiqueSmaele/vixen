@@ -104,5 +104,15 @@ function darkenedHtml(html: string, scheme: Scheme): string {
     return `${queries}<style>:root{color-scheme:light;background:#fff;${invert}}img,picture,video,svg,[style*="background-image"]{${invert}}</style>`;
 }
 
-export { issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, SCHEMES };
+/** The place a link inside the mail points to, such as `top` for `#top`, or null for a link that leaves the mail. */
+function anchorName(href: string | null): string | null {
+    if (!href?.startsWith('#')) return null;
+    try {
+        return decodeURIComponent(href.slice(1));
+    } catch {
+        return href.slice(1);
+    }
+}
+
+export { anchorName, issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, SCHEMES };
 export type { Scheme };

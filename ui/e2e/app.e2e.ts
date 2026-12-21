@@ -1078,6 +1078,19 @@ test('Backspace with ⌘K open over the mail leaves the selected mail alone', as
     expect(await page.eval<string | null>(`document.querySelector('.mail-item.selected')?.dataset.id ?? null`), 'the same mail selected').toBe('m1');
 });
 
+test('a link to a place inside a mail scrolls its preview there instead of opening a browser', async () => {
+    const page = await open({ mailHtml: '<p><a href="#terms">Read the terms</a></p><div style="height:3000px"></div><h2 id="terms">Terms</h2><p><a href="#">Back to top</a></p>' });
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    const frame = `document.querySelector('#detail-body iframe')`;
+    await page.waitFor(`${frame}?.contentDocument?.querySelector('a[href="#terms"]')`, 'the mail’s preview');
+    await page.eval(`${frame}.contentDocument.querySelector('a[href="#terms"]').click()`);
+    await page.waitFor(`${frame}.contentWindow.scrollY > 1000`, 'the preview to scroll to the terms');
+    await page.eval(`${frame}.contentDocument.querySelector('a[href="#"]').click()`);
+    await page.waitFor(`${frame}.contentWindow.scrollY === 0`, 'the preview to scroll back to the top');
+    expect(await page.calls('open_url')).toEqual([]);
+});
+
 test('keys pressed in the code map graph leave the mail underneath alone', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');

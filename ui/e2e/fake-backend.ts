@@ -43,6 +43,8 @@ export type Scenario = {
     sizes?: TaskSize[];
     /** What agents spent in the last seven days. */
     spending?: Spending;
+    /** The caught mail's HTML, instead of the welcome mail's. */
+    mailHtml?: string;
     /** MySQL holds the databases shop and blog, and PostgreSQL runs too, holding analytics. */
     databases?: boolean;
     /** Redis is installed and running, and so is MongoDB, both with data to browse. */
@@ -621,7 +623,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'list_mails':
             return mails;
         case 'get_mail':
-            return mailDetail;
+            return scenario.mailHtml ? { ...mailDetail, html: scenario.mailHtml } : mailDetail;
         case 'list_services':
             return scenario.browsable
                 ? [
