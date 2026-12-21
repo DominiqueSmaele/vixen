@@ -67,6 +67,9 @@ impl Broken {
     }
 }
 
+/// The most tool calls one streamed reply may number.
+const MAX_TOOL_CALLS: usize = 256;
+
 pub struct Assembler {
     api: Api,
     /// The reply so far, in the provider's non-streaming shape.
@@ -133,6 +136,8 @@ impl Assembler {
                     let calls = calls
                         .into_iter()
                         .zip(&self.pieces)
+                        // A number skipped in the stream leaves a slot no call came for.
+                        .filter(|(call, _)| call["function"]["name"].as_str().is_some_and(|name| !name.is_empty()))
                         .map(|(mut call, arguments)| {
                             call["function"]["arguments"] = json!(arguments);
                             call
@@ -290,6 +295,10 @@ impl Assembler {
                 None if call["id"].is_string() => calls,
                 None => calls.saturating_sub(1),
             };
+            // A number far past any real reply would have Vixen make room for all the calls before it.
+            if index >= MAX_TOOL_CALLS {
+                return Err(Broken::new("The reply numbered its tool calls past what Vixen takes.", false));
+            }
             if !message["tool_calls"].is_array() {
                 message["tool_calls"] = json!([]);
             }
@@ -512,6 +521,23 @@ mod tests {
         assert_eq!(reply.calls[0].input, json!({"file_path": "a.rs"}));
         assert_eq!((reply.calls[1].id.as_str(), reply.calls[1].name.as_str()), ("c2", "Glob"));
         assert_eq!((reply.usage.output, reply.cost, reply.model.as_deref()), (20, Some(0.004), Some("gpt-x")));
+    }
+
+    #[test]
+    fn an_openai_stream_skipping_call_numbers_keeps_only_real_calls_and_refuses_absurd_numbers() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"c3\",\"function\":{\"name\":\"Read\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (body, _, _) = assemble(Api::OpenAi, stream);
+        let reply = parse(Api::OpenAi, &body).unwrap();
+        assert_eq!(reply.calls.len(), 1, "{body}");
+        assert_eq!((reply.calls[0].id.as_str(), reply.calls[0].name.as_str()), ("c3", "Read"));
+
+        let mut assembler = Assembler::new(Api::OpenAi);
+        let huge = Event { name: String::new(), data: r#"{"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615,"id":"x","function":{"name":"Read"}}]}}]}"#.into() };
+        assert!(!assembler.take(&huge).unwrap_err().retry, "refused at once, without making room for it");
     }
 
     #[test]

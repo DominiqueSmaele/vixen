@@ -345,6 +345,8 @@ impl Client {
                         tokio::time::sleep(backoff(failures, None)).await;
                         continue;
                     }
+                    // As when the provider says so before it streams anything: summarize to make room.
+                    Err(broken) if says_overflow(&broken.message) => return Err(Failure::Overflow),
                     Err(broken) => return Err(Failure::Other(format!("{}: {}", endpoint.name, broken.message))),
                 }
             } else {
@@ -562,6 +564,13 @@ impl Engine {
             match &reply.stop {
                 Stop::Refused(reason) => {
                     (self.emit)(Event::Notice { text: reason.clone(), is_error: true });
+                    // Providers refuse a conversation with a call that has no answer, so the next
+                    // message would fail too.
+                    if !reply.calls.is_empty() {
+                        let not_run =
+                            |call: &Call| ToolOutput { id: call.id.clone(), name: call.name.clone(), output: "Not run: the provider stopped the reply.".into(), is_error: true };
+                        self.record_results(reply.calls.iter().map(not_run).collect(), Vec::new());
+                    }
                     return self.end(started, true);
                 }
                 Stop::Length => {
