@@ -112,11 +112,15 @@ function pageText(page: MongoDocuments): string {
     return `${(page.skip + 1).toLocaleString('en-US')}–${last.toLocaleString('en-US')} of ${page.total.toLocaleString('en-US')}`;
 }
 
-/** Where the previous and next pages start, or null when there isn't one. */
+/**
+ * Where the previous and next pages start, or null when there isn't one. A page past the end,
+ * as when documents were deleted since they were counted, has no next: it would be itself.
+ */
 function pages(page: MongoDocuments, size: number): { previous: number | null; next: number | null } {
+    const end = page.skip + page.documents.length;
     return {
         previous: page.skip > 0 ? Math.max(0, page.skip - size) : null,
-        next: page.skip + page.documents.length < page.total ? page.skip + page.documents.length : null,
+        next: page.documents.length > 0 && end < page.total ? end : null,
     };
 }
 
