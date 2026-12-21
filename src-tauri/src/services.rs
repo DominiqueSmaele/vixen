@@ -258,6 +258,8 @@ pub struct ServiceManager {
     config: Arc<Mutex<Config>>,
     runtimes: Mutex<HashMap<String, Runtime>>,
     patience: Patience,
+    /// Becomes true once servers left running by a Vixen that crashed are gone; starts wait for it.
+    leftovers_gone: tokio::sync::watch::Sender<bool>,
 }
 
 impl ServiceManager {
@@ -269,10 +271,26 @@ impl ServiceManager {
 
     /// A manager that runs `brew` and the servers under `brew_prefix`; tests give it a fake Homebrew.
     fn with_homebrew(events: Arc<dyn ServiceEvents>, data_root: PathBuf, config: Arc<Mutex<Config>>, brew: Option<PathBuf>, brew_prefix: PathBuf, patience: Patience) -> Arc<Self> {
-        let manager = Arc::new_cyclic(|me| Self { events, me: me.clone(), brew, brew_prefix, data_root, config, runtimes: Mutex::new(HashMap::new()), patience });
-        for instance in manager.instances() {
-            manager.stop_leftover_process(&instance);
-        }
+        let manager = Arc::new_cyclic(|me| Self {
+            events,
+            me: me.clone(),
+            brew,
+            brew_prefix,
+            data_root,
+            config,
+            runtimes: Mutex::new(HashMap::new()),
+            patience,
+            leftovers_gone: tokio::sync::watch::Sender::new(false),
+        });
+        // Off the thread that made the manager, which is the app's main thread: stopping takes a while.
+        let leftovers: Vec<(u32, &'static str)> = manager.instances().iter().filter_map(|instance| manager.leftover_process(instance)).collect();
+        let me = Arc::downgrade(&manager);
+        std::thread::spawn(move || {
+            stop_leftovers(&leftovers, patience.stop);
+            if let Some(manager) = me.upgrade() {
+                manager.leftovers_gone.send_replace(true);
+            }
+        });
         manager
     }
 
@@ -387,6 +405,8 @@ impl ServiceManager {
         });
         let Some(before) = claimed else { return Ok(()) };
         self.announce(&instance);
+        // A server left from a crash may still hold the port and the data folder.
+        let _ = self.leftovers_gone.subscribe().wait_for(|gone| *gone).await;
 
         let port = self.service_config(&instance).port;
         let ready = if !self.is_installed(&instance) {
@@ -938,22 +958,13 @@ impl ServiceManager {
         format!("{prefix}/bin:{prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin")
     }
 
-    /// A process from a session that crashed would hold the port and data folder.
-    fn stop_leftover_process(&self, instance: &Instance) {
+    /// The server a session that crashed left running, with what it runs: it would hold the
+    /// port and data folder. Only when that pid still runs our server, not a recycled pid.
+    fn leftover_process(&self, instance: &Instance) -> Option<(u32, &'static str)> {
         let pid_file = self.pid_file(instance);
-        let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|pid| pid.trim().parse::<u32>().ok()) else {
-            return;
-        };
+        let pid = std::fs::read_to_string(&pid_file).ok()?.trim().parse::<u32>().ok()?;
         let _ = std::fs::remove_file(&pid_file);
-
-        // Only stop it when that pid still is our server, not a recycled pid.
-        if runs_program(pid, instance.def.binary) {
-            signal(pid, libc::SIGTERM);
-            let deadline = Instant::now() + STOP_TIMEOUT;
-            while Instant::now() < deadline && crate::process::alive(pid) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
+        runs_program(pid, instance.def.binary).then_some((pid, instance.def.binary))
     }
 }
 
@@ -980,6 +991,28 @@ impl ServiceManager {
     /// The manager itself, for work that outlives a borrow; None only while it's being dropped.
     fn shared(&self) -> Option<Arc<ServiceManager>> {
         self.me.upgrade()
+    }
+}
+
+/// Ask the servers in `leftovers` (pid, program) to stop, all at once, and force those still
+/// running after `patience`, with the helpers in their process group.
+fn stop_leftovers(leftovers: &[(u32, &'static str)], patience: Duration) {
+    let still_running = || leftovers.iter().filter(|(pid, binary)| runs_program(*pid, binary)).map(|(pid, _)| *pid).collect::<Vec<u32>>();
+    for (pid, _) in leftovers {
+        signal(*pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + patience;
+    while Instant::now() < deadline && !still_running().is_empty() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let stuck = still_running();
+    for pid in &stuck {
+        crate::process::signal_group(*pid, libc::SIGKILL);
+    }
+    // A killed process is gone almost at once; wait a moment so the port is free.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && stuck.iter().any(|pid| crate::process::alive(*pid)) {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1277,6 +1310,45 @@ esac"#
         assert_eq!(brew.calls(), ["init", "init", "server"]);
         assert!(brew.dir.join("services/mysql.unfinished/ibdata1").exists(), "what the failed start left is kept aside");
         assert!(brew.dir.join("services/mysql/mysql").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_left_from_a_crash_is_stopped_in_the_background_even_when_it_ignores_being_asked() {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+        let dir = std::env::temp_dir().join(format!("vx-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("opt/memcached/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(dir.join("services")).unwrap();
+        // A real program called memcached that shrugs off SIGTERM, as a stuck server would. It's
+        // compiled here: macOS won't run a copy of a system program such as sleep.
+        let program = bin.join("memcached");
+        let mut compiler = std::process::Command::new("cc").args(["-x", "c", "-", "-o"]).arg(&program).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let source =
+            b"#include <signal.h>\n#include <stdio.h>\n#include <unistd.h>\nint main(void) { signal(SIGTERM, SIG_IGN); puts(\"ready\"); fflush(stdout); sleep(60); return 0; }\n";
+        compiler.stdin.take().unwrap().write_all(source).unwrap();
+        assert!(compiler.wait().unwrap().success());
+        let mut leftover = std::process::Command::new(&program).stdout(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
+        let pid = leftover.id();
+        let mut ready = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(leftover.stdout.take().unwrap()), &mut ready).unwrap();
+        assert_eq!(ready, "ready\n", "it ignores SIGTERM from here on");
+        std::fs::write(dir.join("services/memcached.pid"), pid.to_string()).unwrap();
+
+        let made = Instant::now();
+        let config = Arc::new(Mutex::new(Config::load(&dir.join("config.json"))));
+        let patience = Patience { startup: Duration::from_secs(1), stop: Duration::from_secs(1) };
+        let manager = ServiceManager::with_homebrew(Arc::new(Quiet), dir.join("services"), config, None, dir.clone(), patience);
+        assert!(made.elapsed() < Duration::from_millis(500), "making the manager doesn't wait for the leftover: {:?}", made.elapsed());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while leftover.try_wait().unwrap().is_none() || !*manager.leftovers_gone.borrow() {
+            assert!(Instant::now() < deadline, "the leftover is still running");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(made.elapsed() >= Duration::from_millis(900), "it was forced once the patience ran out: {:?}", made.elapsed());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
