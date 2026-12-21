@@ -120,10 +120,17 @@ impl Stamp {
 }
 
 /// A project's map as it is saved.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Saved {
     format: u32,
     files: HashMap<String, FileSymbols>,
+}
+
+/// `Saved` as it is written: borrowed from the map, not a second copy of it.
+#[derive(Serialize)]
+struct Saving<'a> {
+    format: u32,
+    files: HashMap<&'a str, &'a FileSymbols>,
 }
 
 /// The code in one folder as the map knows it: what a lookup reads.
@@ -353,8 +360,8 @@ impl Store {
     fn save(&mut self, saved: &Path, forgotten: &AtomicBool) {
         self.unsaved = 0;
         self.saved_at = Some(Instant::now());
-        let files = self.files.iter().map(|(key, symbols)| (key.clone(), (**symbols).clone())).collect();
-        let Ok(json) = serde_json::to_string(&Saved { format: FORMAT, files }) else { return };
+        let files = self.files.iter().map(|(key, symbols)| (key.as_str(), &**symbols)).collect();
+        let Ok(json) = serde_json::to_string(&Saving { format: FORMAT, files }) else { return };
         if let Some(parent) = saved.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

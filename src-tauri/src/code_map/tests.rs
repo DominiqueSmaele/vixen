@@ -677,6 +677,20 @@ async fn a_file_git_converts_on_checkout_is_parsed_once_not_at_every_lookup() {
 }
 
 #[test]
+fn a_saved_map_reads_back_as_it_was_written() {
+    let folder = std::env::temp_dir().join(format!("vixen-code-map-round-trip-{}", std::process::id()));
+    let saved = folder.join("shop.json");
+    let mut store = Store::default();
+    store.files.insert(key(&blob_hash(LIB.as_bytes()), Lang::Rust), Arc::new(languages::read(Lang::Rust, LIB)));
+    store.files.insert(key(&blob_hash(CART.as_bytes()), Lang::Rust), Arc::new(languages::read(Lang::Rust, CART)));
+    store.save(&saved, &AtomicBool::new(false));
+    let back = load(&saved);
+    assert_eq!(back.len(), 2);
+    assert!(store.files.iter().all(|(key, symbols)| back.get(key) == Some(symbols)));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
 fn a_map_is_saved_once_enough_is_new_or_enough_time_has_passed() {
     assert!(save_due(1, None), "a map never saved");
     assert!(!save_due(0, None));
