@@ -629,3 +629,25 @@ exec sleep 600"#,
     assert_eq!(webhooks.status().error.as_deref(), Some("ngrok lost its connection: session closed. Switch it on again."));
     wait_until(|| !crate::process::alive(pid)).await;
 }
+
+#[tokio::test]
+async fn a_webhook_with_a_malformed_header_still_reaches_its_app_without_it() {
+    let dir = folder("bad-header");
+    let (app_url, got) = app().await;
+    let (webhooks, _) = catcher(&dir, cloudflared(&dir), vec![target("agent:fix-checkout", Ok(app_url), None, true)]);
+    let status = webhooks.switch_on().await.unwrap();
+    let token = token_in(status.targets[0].url.as_deref().unwrap());
+    let request = mollie(&format!("/{token}/webhooks/mollie")).replace("user-agent:", "x bad name: oops\r\nuser-agent:");
+
+    let answer = send(status.port, &request).await;
+
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let kept = webhooks.store.list();
+    assert!(webhooks.replay(&kept[0].id).await.unwrap().status == Some(200), "a replay goes through too");
+    let got = got.lock().unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].header("user-agent"), Some("Mollie HTTP client"), "the other headers go on");
+    assert_eq!(got[0].header("x bad name"), None);
+    drop(got);
+    webhooks.switch_off();
+}

@@ -108,6 +108,10 @@ impl Webhooks {
         let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| format!("{method} isn't an HTTP method Vixen can send on."))?;
         let mut request = self.client.request(method, &url).body(body);
         for (name, value) in headers.iter().filter(|(name, _)| !NOT_SENT_ON.contains(&name.as_str())) {
+            // One header that isn't valid HTTP would fail the whole request, and every replay of it.
+            let (Ok(name), Ok(value)) = (reqwest::header::HeaderName::from_bytes(name.as_bytes()), reqwest::header::HeaderValue::from_str(value)) else {
+                continue;
+            };
             request = request.header(name, value);
         }
         let response = request.send().await.map_err(|error| {
