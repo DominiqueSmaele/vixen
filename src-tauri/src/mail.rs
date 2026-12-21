@@ -51,6 +51,12 @@ pub struct MailDetail {
     pub issues: Vec<crate::mail_check::Issue>,
 }
 
+/// How many caught mails are kept; older ones are deleted as new ones arrive.
+const MAX_KEPT: usize = 1000;
+/// How many bytes of caught mail are kept in all; past it the oldest mails go. One mail may be
+/// up to 50 MB.
+const MAX_KEPT_BYTES: usize = 500 * 1024 * 1024;
+
 /// Names the inbox for an SMTP username, or None to use the username itself.
 pub type InboxNamer = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -60,6 +66,10 @@ pub struct MailStore {
     mails: Mutex<Vec<MailSummary>>,
     counter: AtomicU64,
     namer: OnceLock<InboxNamer>,
+    /// How many mails are kept, at least one.
+    limit: usize,
+    /// How many bytes of mail are kept; the newest mail stays whatever its size.
+    max_bytes: usize,
 }
 
 /// Whether `mail` is in `inbox`: None means every inbox, and "" the mail of apps that didn't sign in.
@@ -69,6 +79,11 @@ pub fn in_inbox(mail: &MailSummary, inbox: Option<&str>) -> bool {
 
 impl MailStore {
     pub fn open(dir: PathBuf) -> Self {
+        Self::open_limited(dir, MAX_KEPT, MAX_KEPT_BYTES)
+    }
+
+    /// `open`, keeping at most `limit` mails and `max_bytes` bytes of them.
+    fn open_limited(dir: PathBuf, limit: usize, max_bytes: usize) -> Self {
         let _ = std::fs::create_dir_all(&dir);
 
         let mut mails: Vec<MailSummary> = std::fs::read_dir(&dir)
@@ -84,7 +99,32 @@ impl MailStore {
         // Newest first, by the moment it came: the text's offset changes with the clocks.
         mails.sort_by_key(|mail| std::cmp::Reverse(arrival(mail)));
 
-        Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0), namer: OnceLock::new() }
+        let store = Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0), namer: OnceLock::new(), limit: limit.max(1), max_bytes };
+        // Mail caught before there was a limit, or under a higher one.
+        store.prune();
+        store
+    }
+
+    /// Delete the oldest mails past the limits.
+    fn prune(&self) {
+        let doomed: Vec<String> = {
+            let mut mails = self.mails.lock().unwrap();
+            let mut total = 0;
+            let keep = mails
+                .iter()
+                .take(self.limit)
+                .take_while(|mail| {
+                    let first = total == 0;
+                    total += mail.size.max(1);
+                    first || total <= self.max_bytes
+                })
+                .count();
+            mails.split_off(keep).into_iter().map(|mail| mail.id).collect()
+        };
+        for id in &doomed {
+            let _ = std::fs::remove_file(self.eml_path(id));
+            let _ = std::fs::remove_file(self.summary_path(id));
+        }
     }
 
     /// Set how SMTP usernames become inbox names; the first call wins.
@@ -125,6 +165,7 @@ impl MailStore {
         std::fs::write(self.eml_path(&id), &raw)?;
         self.write_summary(&summary)?;
         self.mails.lock().unwrap().insert(0, summary.clone());
+        self.prune();
 
         Ok(summary)
     }
@@ -468,6 +509,37 @@ mod tests {
         let summary = store.add(raw.to_vec(), vec![], None).unwrap();
         let html = store.peek(&summary.id).unwrap().html.unwrap();
         assert!(html.contains("src=\"data:image/png;base64,aGk=\"") && html.contains("src=\"cid:logo2\""), "{html}");
+    }
+
+    #[test]
+    fn the_oldest_mail_goes_once_there_is_too_much() {
+        let dir = folder("limits");
+        let store = MailStore::open_limited(dir.clone(), 3, 1024);
+        let first = store.add(raw("1"), vec![], None).unwrap();
+        for subject in ["2", "3", "4"] {
+            store.add(raw(subject), vec![], None).unwrap();
+        }
+        let subjects = |store: &MailStore| store.list().into_iter().map(|mail| mail.subject).collect::<Vec<_>>();
+        assert_eq!(subjects(&store), ["4", "3", "2"], "three at most");
+        assert!(!dir.join(format!("{}.eml", first.id)).exists() && !dir.join(format!("{}.json", first.id)).exists(), "its files are gone too");
+
+        let big = format!("Subject: Big\r\n\r\n{}", "x".repeat(1000)).into_bytes();
+        store.add(big, vec![], None).unwrap();
+        assert_eq!(subjects(&store), ["Big"], "past the bytes, only the newest stays");
+
+        let reopened = MailStore::open_limited(dir, 3, 1024);
+        assert_eq!(subjects(&reopened), ["Big"]);
+    }
+
+    #[test]
+    fn mail_kept_from_before_a_limit_is_cut_down_when_it_loads() {
+        let dir = folder("limits-reload");
+        let store = MailStore::open(dir.clone());
+        for subject in ["1", "2", "3"] {
+            store.add(raw(subject), vec![], None).unwrap();
+        }
+        let reopened = MailStore::open_limited(dir, 2, 1024 * 1024);
+        assert_eq!(reopened.list().into_iter().map(|mail| mail.subject).collect::<Vec<_>>(), ["3", "2"]);
     }
 
     #[test]
