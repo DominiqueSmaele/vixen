@@ -1373,6 +1373,37 @@ async fn stopping_the_engine_ends_a_slow_command() {
 }
 
 #[tokio::test]
+async fn an_engine_turn_the_user_stopped_isnt_checked_or_merged_as_if_it_had_finished() {
+    let api = MockApi::start(vec![
+        (200, text_reply("Hi.")),
+        (200, tool_reply("", "Write", json!({ "file_path": "made.txt", "content": "made\n" }))),
+        (200, tool_reply("", "Bash", json!({ "command": "sleep 30" }))),
+        (200, text_reply("never asked")),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-stop-not-done");
+    fixture.manager.set_options(api.options());
+    with_check(&fixture, "test -f made.txt", 3);
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.host.notifications.lock().unwrap().clear();
+
+    fixture.manager.send(&id, "Write it, then wait").unwrap();
+    fixture.wait_until(|| api.count() == 3).await;
+    fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { name, .. } if name == "Bash"))).await;
+    fixture.manager.stop(&id).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let agent = fixture.manager.agent(&id).expect("a half-done turn isn't merged");
+    assert!(agent.worktree.join("made.txt").is_file() && !fixture.test.repo.join("made.txt").exists());
+    let told = fixture.host.notifications.lock().unwrap().clone();
+    assert!(!told.iter().any(|(_, body)| body.starts_with("Finished") || body.starts_with("Merged")), "{told:?}");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Stopped."));
+}
+
+#[tokio::test]
 async fn a_conversation_too_long_for_the_model_is_summarized_and_continues() {
     let api = MockApi::start(vec![
         (400, json!({ "error": { "message": "This model's maximum context length is 8192 tokens." } })),
