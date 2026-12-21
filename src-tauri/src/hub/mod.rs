@@ -242,6 +242,13 @@ impl Hub {
         if !local_host || !origin_ok {
             return Response::text(403, "Vixen's hub only answers programs on this Mac.");
         }
+        // The mail and webhook APIs take no token. A page on any local port could still post to
+        // them without asking first, and any site can make a GET with an image, so what comes
+        // from a browser is turned away. Test suites send neither header.
+        let from_page = request.header("origin").is_some() || request.header("sec-fetch-site").is_some_and(|site| !matches!(site, "none" | "same-origin"));
+        if request.path.starts_with("/api/") && from_page {
+            return Response::text(403, "Vixen's mail and webhook APIs only answer programs, not web pages.");
+        }
         match request.path.as_str() {
             "/mcp" => self.mcp(&request).await,
             "/" => Response::json(200, &self.status()),

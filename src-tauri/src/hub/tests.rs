@@ -533,3 +533,23 @@ async fn a_deleted_agents_tokens_stop_working() {
     assert_eq!(rpc(&client, port, &other, ping).await.0, 200, "other agents keep theirs");
     assert_ne!(hub.token_for("agent-1"), main, "a new token, if it's ever brought back");
 }
+
+#[tokio::test]
+async fn web_pages_on_this_mac_cant_use_the_mail_and_webhook_apis() {
+    let (hub, port, client) = started("api-pages").await;
+    hub.mail.add(b"Subject: Hi\r\n\r\nHi".to_vec(), vec![], None).unwrap();
+    let api = |path: &str| format!("http://127.0.0.1:{port}/api/{path}");
+
+    let posted = client.post(api("webhooks/1-0/replay")).header("origin", "http://localhost:3000").send().await.unwrap();
+    assert_eq!(posted.status().as_u16(), 403, "a local page's post");
+    let image = client.get(api("mails/wait?timeout=1")).header("sec-fetch-site", "cross-site").send().await.unwrap();
+    assert_eq!(image.status().as_u16(), 403, "an image on some site");
+    assert!(hub.waited.lock().unwrap().is_empty(), "the mail is still there for a real wait");
+
+    let suite = client.get(api("mails")).send().await.unwrap();
+    assert_eq!(suite.status().as_u16(), 200, "a test suite");
+    let typed = client.get(api("mails")).header("sec-fetch-site", "none").send().await.unwrap();
+    assert_eq!(typed.status().as_u16(), 200, "an address typed into a browser");
+    let status = client.get(format!("http://127.0.0.1:{port}/")).header("origin", "http://localhost:1420").send().await.unwrap();
+    assert_eq!(status.status().as_u16(), 200, "the status page is as before");
+}
