@@ -9,6 +9,7 @@ pub mod auto_merge;
 pub mod awake;
 pub mod check;
 mod checkpoint;
+mod claude_costs;
 pub mod cli;
 pub mod cli_updates;
 mod codex;
@@ -502,6 +503,11 @@ struct Saved {
     /// What the code map saved it, kept so a restart neither forgets nor repeats credits.
     #[serde(default)]
     savings: savings::Savings,
+    /// What its Claude Code conversation cost in all, as Claude Code last reported it: a turn costs
+    /// what that went up. None in agents saved before Vixen kept it: `Saved::claude_total` then
+    /// finds it in their turns.
+    #[serde(default)]
+    claude_total: Option<claude_costs::SessionTotal>,
 }
 
 /// An agent's app, running for a preview.
@@ -1354,7 +1360,7 @@ impl AgentManager {
         let images = self.store_images(&id, &images)?;
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images });
-        let saved = Saved { agent, transcript, savings: savings::Savings::default() };
+        let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(id.clone(), saved);
@@ -2838,7 +2844,13 @@ impl AgentManager {
             return Ok(cli_updates::Started::Now);
         }
         if runtime == Runtime::ClaudeCode {
-            self.update(id, |saved| saved.agent.session_runtime = Some(Runtime::ClaudeCode))?;
+            self.update(id, |saved| {
+                saved.agent.session_runtime = Some(Runtime::ClaudeCode);
+                // A new conversation: what an earlier one cost can't be in its totals.
+                if session_id.is_none() {
+                    saved.claude_total = Some(claude_costs::SessionTotal::default());
+                }
+            })?;
         }
         // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
         let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
@@ -3008,10 +3020,22 @@ impl AgentManager {
 
         let manager = self.clone();
         let id = id.to_string();
+        let mut spent = claude_costs::ProcessTotal::new(token, session_id.is_some());
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                for event in stream::parse_line(&line) {
+                let mut turn_cost = 0.0;
+                for mut event in stream::parse_line(&line) {
+                    match &mut event {
+                        Event::Init { session_id, .. } => spent.in_session(session_id),
+                        Event::RunningTotal { session_id, total_usd } => {
+                            spent.in_session(session_id);
+                            turn_cost = manager.turn_cost(&id, &mut spent, *total_usd);
+                            continue;
+                        }
+                        Event::TurnEnded { cost_usd, .. } => *cost_usd = turn_cost,
+                        _ => {}
+                    }
                     manager.handle_event(&id, event);
                 }
             }
@@ -3151,7 +3175,7 @@ impl AgentManager {
                     notification = Some((alert, saved.agent.title.clone(), body.to_string()));
                 }
                 Event::Message { id } => saved.agent.last_message = Some(id.clone()),
-                Event::Usage(_) | Event::Notice { .. } => {}
+                Event::Usage(_) | Event::Notice { .. } | Event::RunningTotal { .. } => {}
                 Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
                     if saved.agent.status == AgentStatus::Idle {
                         saved.agent.status = AgentStatus::Working;
