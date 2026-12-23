@@ -1142,6 +1142,38 @@ test('Enter on a dialog’s focused Cancel cancels, and Enter on its confirming 
     await page.waitFor(`window.vixenFake.callsOf('clear_mails').length === 1`, 'the mail to be deleted');
 });
 
+test('a dialog that opens over another cancels it, so Enter later doesn’t confirm the hidden one', async () => {
+    const lead = agent({ id: 'cart', project_id: 'shop', title: 'Speed up the cart', role: 'lead', base_commit: 'abc', status: 'idle' });
+    const worker = agent({ id: 'cart-worker', project_id: 'shop', title: 'Cache the prices', role: 'worker', parent_id: 'cart', base_commit: 'abc', status: 'idle' });
+    const page = await open({ agents: [lead, worker], transcripts: { cart: [], 'cart-worker': [] } });
+    await page.eval(`window.vixenFake.hold('agent_diff')`);
+    await openTask(page, 'cart-worker');
+    // Merging first asks which files the user sees; Discard is opened while it waits.
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Commit and Merge into Lead');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Discard');
+    await page.waitFor(`document.querySelector('#dialog-title').textContent.includes('Discard')`, 'the discard dialog');
+    await page.eval(`window.vixenFake.release('agent_diff')`);
+    await page.waitFor(`document.querySelector('#dialog-title').textContent.includes('merge')`, 'the merge dialog in its place');
+
+    await page.clickText('#dialog-actions button', 'Cancel');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
+    // Outside any field, where Enter confirms the dialog that is open.
+    await page.click('#agent-body');
+    await page.press('Enter');
+    // What Enter would confirm is called within a frame or two.
+    await sleep(200);
+    expect(await page.calls('discard_agent'), 'nothing is discarded').toEqual([]);
+    expect(await page.calls('merge_agent'), 'nor merged').toEqual([]);
+
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Discard');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the discard dialog again');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('discard_agent').length === 1`, 'the next dialog to work as always');
+});
+
 /** A mail that arrives while the test runs, above the scenario's own. */
 const secondMail = {
     id: 'm2',
