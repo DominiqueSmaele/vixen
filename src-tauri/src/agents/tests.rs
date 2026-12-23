@@ -7147,6 +7147,86 @@ async fn a_research_subagents_lookups_count_toward_no_savings() {
     assert_eq!(fixture.manager.usage_history(7).code_map, spending::CodeMapSaved::default());
 }
 
+/// Commit a long code file, `big.rs`, and one the project's rules never let agents search, `hidden.rs`.
+fn commit_long_files(fixture: &Fixture) {
+    let body: String = (0..40).map(|at| format!("pub fn step_{at}() {{\n{}}}\n", "    // One more line of what this step does.\n".repeat(12))).collect();
+    for name in ["big.rs", "hidden.rs"] {
+        std::fs::write(fixture.test.repo.join(name), &body).unwrap();
+    }
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Steps"]).unwrap();
+    let mut settings = fixture.project.settings.clone();
+    settings.rules = Rules { allow: vec![], deny: vec!["Grep(hidden.rs)".into()] };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+}
+
+#[tokio::test]
+async fn a_long_code_file_read_whole_comes_back_as_its_outline_and_any_part_of_it_as_text() {
+    let fixture = Fixture::new("steer-to-map");
+    commit_long_files(&fixture);
+    let (hub, port) = with_hub(&fixture, true).await;
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let (token, research) = (hub.token_for(&id), hub.research_token(&id));
+    let ask = async |token: &str, tool: &str, arguments: Value| {
+        let answer = mcp(port, token, "tools/call", json!({"name": tool, "arguments": arguments})).await;
+        answer["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    };
+
+    let turn =
+        || Event::TurnEnded { is_error: false, cost_usd: 1.0, tokens: Tokens { input: 0, cache_read: 0, cache_write: 0, output: 0 }, duration_ms: 1, summary: String::new() };
+    let saved = || fixture.manager.usage_history(7).code_map.tokens;
+    let reads = |call: &str| Event::ToolUse { id: call.into(), name: "mcp__vixen__Read".into(), input: json!({"file_path": "big.rs"}) };
+    let answers = |call: &str, output: String| Event::ToolResult { tool_use_id: call.into(), output, is_error: false };
+
+    ask(&research, "Read", json!({"file_path": "big.rs"})).await;
+    fixture.manager.handle_event(&id, turn());
+    assert_eq!(saved(), 0, "a subagent's outline isn't in the agent's own conversation");
+    // Claude Code may say it reads the file before or after Vixen answered the call.
+    fixture.manager.handle_event(&id, reads("r1"));
+    let outline = ask(&token, "Read", json!({"file_path": "big.rs"})).await;
+    fixture.manager.handle_event(&id, answers("r1", outline));
+    fixture.manager.handle_event(&id, turn());
+    let credited = saved();
+    assert!(credited > 0, "the outline saved reading the file");
+    fixture.manager.handle_event(&id, reads("r2"));
+    fixture.manager.handle_event(&id, answers("r2", "     1\tpub fn step_0() {".into()));
+    fixture.manager.handle_event(&id, turn());
+    assert_eq!(saved(), 0, "its text read after all, nothing was saved");
+
+    for token in [token.as_str(), &research] {
+        let whole = ask(token, "Read", json!({"file_path": "big.rs"})).await;
+        assert!(whole.contains("pub fn step_39()") && !whole.contains("One more line"), "the outline: {whole}");
+        let part = ask(token, "Read", json!({"file_path": "big.rs", "limit": 2000})).await;
+        assert!(part.contains("One more line") && !part.contains("outline"), "asked for by lines, the text");
+    }
+    assert!(ask(&token, "Read", json!({"file_path": "hidden.rs"})).await.contains("One more line"), "a file left out of the map is read as it is");
+
+    let printed = ask(&token, "Bash", json!({"command": "cat big.rs"})).await;
+    assert!(printed.contains("One more line") && printed.contains("code_outline on big.rs"), "the output is all there, with a hint");
+    assert!(!ask(&token, "Bash", json!({"command": "cat hidden.rs"})).await.contains("[Vixen:"));
+    assert!(!ask(&token, "Bash", json!({"command": "head -5 big.rs"})).await.contains("[Vixen:"), "a few lines are fine");
+
+    fixture.manager.set_options(AgentOptions { vixen_tools: true, code_map: false, ..AgentOptions::default() });
+    assert!(ask(&token, "Read", json!({"file_path": "big.rs"})).await.contains("One more line"), "with the map off, nothing changes");
+}
+
+#[tokio::test]
+async fn an_agent_in_vixens_engine_gets_a_long_code_files_outline_too() {
+    let api = MockApi::start(vec![(200, tool_reply("", "Read", json!({ "file_path": "big.rs" }))), (200, text_reply("Read it."))]).await;
+    let fixture = Fixture::new("engine-steer-to-map");
+    commit_long_files(&fixture);
+    with_hub(&fixture, false).await;
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Read the steps", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let answered = api.request(1);
+    let result = answered["messages"].as_array().unwrap().iter().find(|message| message["role"] == "tool").unwrap()["content"].as_str().unwrap();
+    assert!(result.contains("pub fn step_39()") && !result.contains("One more line"), "{result}");
+    // What that saved is counted just after the agent shows as idle.
+    fixture.wait_until(|| fixture.manager.usage_history(7).code_map.tokens > 0).await;
+}
+
 #[tokio::test]
 async fn an_agent_looks_up_the_code_in_its_own_worktree_without_asking() {
     let fixture = Fixture::new("code-map");

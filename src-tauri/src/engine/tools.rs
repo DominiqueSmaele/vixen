@@ -143,6 +143,8 @@ pub trait Extras: Send + Sync {
     fn decide(&self, mode: &str, name: &str, input: &Value) -> Option<Decision>;
     /// Run one of these tools. None if it isn't one of them.
     fn call<'a>(&'a self, name: &'a str, input: &'a Value) -> BoxFuture<'a, Option<Outcome>>;
+    /// What the model gets for a call of one of the engine's own tools that answered `outcome`.
+    fn after<'a>(&'a self, name: &'a str, input: &'a Value, outcome: Outcome) -> BoxFuture<'a, Outcome>;
 }
 
 pub const TOOLS: &[Tool] = &[
@@ -227,7 +229,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "Bash",
-        description: "Run a shell command in the project root, for example tests, builds, git status or a package manager. Output is cut to the start and end when long. For something that runs long or never ends (a slow test suite, a watcher, a server), use run_in_background and read its output with BashOutput.",
+        description: "Run a shell command in the project root, for example tests, builds, git status or a package manager. Don't read or search code with it: Read with offset and limit, and Grep, take far less of your context than cat, sed or grep. Output is cut to the start and end when long. For something that runs long or never ends (a slow test suite, a watcher, a server), use run_in_background and read its output with BashOutput.",
         schema: || {
             json!({"type": "object", "properties": {
                 "command": {"type": "string", "description": "The command to run with bash."},
@@ -950,6 +952,14 @@ fn only_local_addresses(command: &str) -> bool {
 
 /// Run one tool call.
 pub async fn run(name: &str, input: &Value, toolbox: &Toolbox) -> Outcome {
+    let outcome = run_tool(name, input, toolbox).await;
+    match &toolbox.extras {
+        Some(extras) if TOOLS.iter().any(|tool| tool.name == name) => extras.after(name, input, outcome).await,
+        _ => outcome,
+    }
+}
+
+async fn run_tool(name: &str, input: &Value, toolbox: &Toolbox) -> Outcome {
     let (root, env) = (toolbox.root.as_path(), toolbox.env.as_slice());
     let text = |key: &str| input[key].as_str().map(str::to_string);
     let result = match name {

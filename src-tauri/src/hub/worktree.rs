@@ -4,6 +4,7 @@
 //! here that look. An agent that plans also gets `ExitPlanMode`, to hand the user its plan.
 
 use super::Hub;
+use super::steer::steer;
 use crate::agents::VixenTools;
 use crate::engine::plan;
 use crate::engine::tools::{self as engine_tools, Outcome, Spec, fail, ok};
@@ -72,15 +73,17 @@ pub async fn call(hub: &Hub, agent: &str, vixen: &VixenTools, name: &str, input:
         };
         return fail(agents.set_up_now(agent).await.unwrap_or_else(|error| format!("Vixen couldn't set up this task's worktree, so nothing ran. {error}")));
     }
-    engine_tools::run(name, input, &vixen.toolbox).await
+    let outcome = engine_tools::run(name, input, &vixen.toolbox).await;
+    steer(hub, agent, name, input, outcome).await
 }
 
-/// A call from a research session: only the tools it was given.
-pub async fn call_for_research(vixen: &VixenTools, name: &str, input: &Value) -> Outcome {
+/// A call from a research session of agent `agent`: only the tools it was given.
+pub async fn call_for_research(hub: &Hub, agent: &str, vixen: &VixenTools, name: &str, input: &Value) -> Outcome {
     if !research_specs(vixen).iter().any(|spec| spec.name == name) {
         return fail(format!("{name} isn't available to a subagent: it can only read, search and look things up."));
     }
-    engine_tools::run(name, input, &vixen.toolbox).await
+    let outcome = engine_tools::run(name, input, &vixen.toolbox).await;
+    steer(hub, agent, name, input, outcome).await
 }
 
 /// Run Task: a one-off Claude Code session that reaches the hub with its own token, which

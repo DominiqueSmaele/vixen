@@ -3231,10 +3231,13 @@ impl AgentManager {
         let mut spent = None;
         let mut turn = None;
         let mut expired = Vec::new();
-        if let Event::ToolUse { name, input, .. } = &event
+        if let Event::ToolUse { id: call, name, input } = &event
             && let tool @ ("Read" | "Bash") = name.strip_prefix("mcp__vixen__").unwrap_or(name)
         {
-            self.note_read(id, tool, input);
+            self.note_read(id, call, tool, input);
+        }
+        if let Event::ToolResult { tool_use_id, output, is_error } = &event {
+            self.note_answer(id, tool_use_id, output, *is_error);
         }
         // Text still being written changes many times a second; only the finished text is saved.
         // So is a message's id: the events that come with it save it.
