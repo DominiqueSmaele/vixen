@@ -203,7 +203,7 @@ function mailEnvLines(): EnvLine[] {
 function envLinesFor(source: string): EnvLine[] {
     if (source === 'mail') return mailEnvLines();
     const service = serviceById(source);
-    return service ? EnvLogic.serviceLines(currentStack(), service.id, service.port) : [];
+    return service ? EnvLogic.serviceLines(currentStack(), service.id, service.port, service.key) : [];
 }
 
 /** A stack picker over the `.env` lines for 'mail' or a service; every one on screen follows the pick. */

@@ -17,7 +17,11 @@ install: string, port: number, autostart: boolean, installed: boolean, version: 
 /**
  * How any app reaches it, whatever its language: `mysql://root@127.0.0.1:3306`.
  */
-url: string, can_create_database: boolean, 
+url: string, 
+/**
+ * The API key apps need, for an installed server that asks for one.
+ */
+key: string | null, can_create_database: boolean, 
 /**
  * Versions that can still be added beside this one; only on the usual version.
  */
