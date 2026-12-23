@@ -55,14 +55,17 @@ fn steered(snapshot: &Snapshot, name: &str, input: &Value, mut outcome: Outcome)
     if name == "Read" {
         let outline = input["file_path"].as_str().and_then(|path| lookup::outline_of_code(snapshot, path));
         if let Some(outline) = outline.filter(|outline| outline.chars().count() * WORTH_IT <= outcome.output.chars().count()) {
-            outcome.output = format!("{} Read the lines you need with offset and limit; that always shows the text itself.\n\n{outline}", lookup::OUTLINE_INSTEAD);
+            outcome.output = format!(
+                "{} Get the code of its definitions by name with code_symbols, several at once, or Read the lines you need with offset and limit; that always shows the text itself.\n\n{outline}",
+                lookup::OUTLINE_INSTEAD
+            );
         }
         return outcome;
     }
     let files = lookup::files_named(snapshot, input["command"].as_str().unwrap_or_default());
     if let Some(first) = files.first() {
         outcome.output.push_str(&format!(
-            "\n\n[Vixen: this printed a lot of code, which stays in your context for every later turn. Next time, find the lines first: code_outline on {first} lists its definitions with their lines, and code_symbols finds one by name. Then Read only those lines.]"
+            "\n\n[Vixen: this printed a lot of code, which stays in your context for every later turn. Next time, get only what you need: code_symbols gives the code of definitions by name, several at once, and code_outline on {first} lists what it defines.]"
         ));
     }
     outcome

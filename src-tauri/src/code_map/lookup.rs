@@ -3,9 +3,12 @@
 
 use super::imports::Files;
 use super::languages::{self, FileSymbols, Kind, LANGS, Symbol};
+use super::links::{self, Callables, Uses};
 use super::{Content, IndexedFile, Snapshot};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// The most folders a map lists before it asks to narrow down.
 const MAP_FOLDERS: usize = 80;
@@ -19,9 +22,26 @@ const NAMES_PER_FILE: usize = 10;
 const MAX_OUTLINE: usize = 300;
 /// The most definitions a search shows.
 const MAX_FOUND: usize = 40;
-/// The files one search for definitions stands in for reading: the best match's only, the one
-/// the agent would have opened. Crediting every match's file would count reads it never needed.
-const STANDS_IN_FOR_FILES: usize = 1;
+/// The most names one search looks for.
+const MAX_NAMES: usize = 10;
+/// The most characters of code one search answers with, for all its names: about 4,000 tokens.
+const MAX_CODE: usize = 16_000;
+/// The most characters of code shown of one definition.
+const MAX_DEFINITION: usize = 8_000;
+/// More definitions of one name than this are listed instead of shown: `new` says too little.
+const MAX_SHOWN: usize = 3;
+/// The most definitions listed that are only named alike, next to one that is shown.
+const MAX_ALIKE: usize = 5;
+/// The most places an answer says use, test or are called by one definition.
+const MAX_PLACES: usize = 8;
+/// The same when it shows more than a few definitions.
+const FEW_PLACES: usize = 4;
+/// The longest an answer looks for what uses its definitions.
+const USES_TIME: Duration = Duration::from_secs(2);
+/// The most lines of comments and attributes shown above a definition.
+const MAX_ABOVE: usize = 30;
+/// The longest line of code shown whole.
+const MAX_LINE: usize = 500;
 /// The most uses `references` shows.
 const MAX_REFERENCES: usize = 80;
 /// The longest line of code `references` quotes.
@@ -188,17 +208,231 @@ pub fn symbols(snapshot: &Snapshot, query: &str, kind: Option<Kind>) -> Result<S
     }
     let mut out = String::new();
     for (_, path, symbols, symbol) in found.iter().take(MAX_FOUND) {
-        let inside = symbol
-            .parent
-            .and_then(|index| symbols.symbols.get(usize::try_from(index).ok()?))
-            .map(|parent| format!(" (in {} {})", parent.kind.name(), parent.name))
-            .unwrap_or_default();
-        out.push_str(&format!("{path}:{} {}{inside}{}\n", lines(symbol), symbol.signature, doc(symbol)));
+        out.push_str(&found_line(path, symbols, symbol));
     }
     if found.len() > MAX_FOUND {
         out.push_str(&format!("… and {} more. Give more of the name, or a kind.\n", found.len() - MAX_FOUND));
     }
     Ok(out)
+}
+
+/// A definition in a list: where it is, how it's declared and what it's for.
+pub(super) fn found_line(path: &str, symbols: &FileSymbols, symbol: &Symbol) -> String {
+    format!("{path}:{} {}{}{}\n", lines(symbol), symbol.signature, inside(symbols, symbol), doc(symbol))
+}
+
+/// The definition one is right inside of, as ` (in impl Cart)`; nothing for one at a file's top.
+fn inside(symbols: &FileSymbols, symbol: &Symbol) -> String {
+    outer(symbols, symbol).next().map(|parent| format!(" (in {} {})", parent.kind.name(), parent.name)).unwrap_or_default()
+}
+
+/// The names a search asks for: one, or several between commas.
+fn names_asked(query: &str) -> impl Iterator<Item = &str> {
+    query.split(',').map(str::trim).filter(|name| !name.is_empty())
+}
+
+/// The code of the definitions called what `query` asks for, one name or several between
+/// commas, each line numbered as Read does, with what uses, tests and is called by each. Where
+/// a name says too little, or its definitions are too long, they're listed as `symbols` does.
+/// Reads the files, so call it off the async runtime.
+pub fn definitions(snapshot: &Snapshot, query: &str, kind: Option<Kind>) -> Result<String, String> {
+    let asked: Vec<&str> = names_asked(query).collect();
+    let picked = match asked.as_slice() {
+        [] | [_] => vec![Ok(Picked::of(snapshot, asked.first().copied().unwrap_or_default(), kind)?)],
+        // One name that can't be looked up doesn't cost the answer to the others.
+        several => several.iter().take(MAX_NAMES).map(|name| Picked::of(snapshot, name, kind).map_err(|error| format!("{name}: {error}\n"))).collect(),
+    };
+    let root = snapshot.folder.canonicalize().map_err(|e| format!("Couldn't read {}: {e}", snapshot.folder.display()))?;
+    let shown: Vec<&Match> = picked.iter().flatten().flat_map(|one| &one.shown).collect();
+    let names: HashSet<&str> = shown.iter().map(|(.., symbol)| symbol.name.as_str()).collect();
+    let mut answer = Answer {
+        snapshot,
+        uses: Uses::of(snapshot, &root, &names, Instant::now() + USES_TIME),
+        root,
+        callables: Callables::of(snapshot),
+        places: if shown.len() > MAX_SHOWN { FEW_PLACES } else { MAX_PLACES },
+        shown: Shown::with_room(MAX_CODE, MAX_DEFINITION),
+    };
+    let answers: Vec<String> = picked
+        .into_iter()
+        .map(|one| match one {
+            Ok(one) => answer.to(&one),
+            Err(error) => error,
+        })
+        .collect();
+    let mut out = answers.iter().map(|answer| answer.trim_end()).collect::<Vec<&str>>().join("\n\n");
+    out.push('\n');
+    if asked.len() > MAX_NAMES {
+        out.push_str(&format!("Only the first {MAX_NAMES} names were looked up. Ask for the rest separately.\n"));
+    }
+    Ok(out)
+}
+
+/// The code an answer shows so far, and how much it may.
+pub struct Shown {
+    room: usize,
+    per_definition: usize,
+    /// Each definition shown to its end: its file, first and last line.
+    whole: Vec<(String, u32, u32)>,
+}
+
+impl Shown {
+    /// `room` characters of code in all, and `per_definition` for one.
+    pub fn with_room(room: usize, per_definition: usize) -> Self {
+        Self { room, per_definition, whole: Vec::new() }
+    }
+
+    /// Whether a definition is in the code shown.
+    pub fn has(&self, path: &str, symbol: &Symbol) -> bool {
+        self.whole.iter().any(|(file, start, end)| file == path && *start <= symbol.start && symbol.end <= *end)
+    }
+
+    /// Whether there's too little room left for another definition to be worth it.
+    pub fn is_full(&self) -> bool {
+        self.room < 400
+    }
+}
+
+/// A definition found by name: how well it fits, its file, that file's definitions, and itself.
+type Match<'a> = (u8, &'a str, &'a FileSymbols, &'a Symbol);
+
+/// What one name asked for finds.
+struct Picked<'a> {
+    query: &'a str,
+    kind: Option<Kind>,
+    /// Those whose code to show; none when the name says too little.
+    shown: Vec<Match<'a>>,
+    others: Vec<Match<'a>>,
+}
+
+impl<'a> Picked<'a> {
+    fn of(snapshot: &'a Snapshot, query: &'a str, kind: Option<Kind>) -> Result<Self, String> {
+        let found = matches(snapshot, query, kind)?;
+        // An `impl` or a module is mostly other definitions: listed, unless it was asked for by kind.
+        let has_code = |symbol: &Symbol| kind.is_some() || !matches!(symbol.kind, Kind::Impl | Kind::Module);
+        let best = found.iter().filter(|(.., symbol)| has_code(symbol)).map(|(rank, ..)| *rank).min();
+        // Part of a name is enough when only one definition has it.
+        let precise = best.is_some_and(|rank| rank <= 1) || found.len() == 1;
+        let (shown, others): (Vec<Match>, Vec<Match>) = found.into_iter().partition(|(rank, .., symbol)| precise && Some(*rank) == best && has_code(symbol));
+        if shown.len() > MAX_SHOWN {
+            return Ok(Self { query, kind, others: shown.into_iter().chain(others).collect(), shown: Vec::new() });
+        }
+        Ok(Self { query, kind, shown, others })
+    }
+}
+
+/// An answer in the making, for all the names asked for.
+struct Answer<'a> {
+    snapshot: &'a Snapshot,
+    root: PathBuf,
+    uses: Uses<'a>,
+    callables: Callables<'a>,
+    /// The most places each of its lines of uses and calls names.
+    places: usize,
+    shown: Shown,
+}
+
+impl Answer<'_> {
+    /// The code of the definitions one name finds, or a list of those named like it.
+    fn to(&mut self, picked: &Picked) -> String {
+        if picked.shown.is_empty() {
+            let mut list = symbols(self.snapshot, picked.query, picked.kind).unwrap_or_else(|error| error);
+            if !picked.others.is_empty() {
+                list.push_str("Give a whole name, or Type::name, to get its code.\n");
+            }
+            return list;
+        }
+        let mut out = String::new();
+        for (_, path, symbols, symbol) in &picked.shown {
+            if self.shown.has(path, symbol) {
+                out.push_str(&format!("{path}:{} is in the code above.\n", lines(symbol)));
+                continue;
+            }
+            let text = match super::read_inside(&self.snapshot.folder, &self.root, path) {
+                Content::Text(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Content::TooBig | Content::Unreadable => String::new(),
+            };
+            out.push_str(&code_of(path, symbols, symbol, &text, &mut self.shown));
+            if is_where_it_was(symbol, &text) {
+                out.push_str(&self.uses.describe(self.snapshot, path, symbols, symbol, self.places));
+                out.push_str(&self.callables.describe(path, symbols, symbol, &text, self.places));
+            }
+        }
+        if !picked.others.is_empty() {
+            out.push_str("Named alike:\n");
+        }
+        for (_, path, symbols, symbol) in picked.others.iter().take(MAX_ALIKE) {
+            out.push_str(&found_line(path, symbols, symbol));
+        }
+        if picked.others.len() > MAX_ALIKE {
+            out.push_str(&format!("… and {} more.\n", picked.others.len() - MAX_ALIKE));
+        }
+        out
+    }
+}
+
+/// Whether a definition's name is still on its line of its file's `text`. Written to since the
+/// map read it, its lines may be another definition's by now.
+fn is_where_it_was(symbol: &Symbol, text: &str) -> bool {
+    let index = |line: u32| usize::try_from(line).unwrap_or(usize::MAX).saturating_sub(1);
+    text.lines().nth(index(symbol.name_line)).is_some_and(|line| line.contains(&symbol.name)) && text.lines().count() > index(symbol.end)
+}
+
+/// One definition's code from its file's `text`, with the comments and attributes above it, as
+/// far as there's room for it.
+pub(super) fn code_of(path: &str, symbols: &FileSymbols, symbol: &Symbol, text: &str, shown: &mut Shown) -> String {
+    let source: Vec<&str> = text.lines().collect();
+    let index = |line: u32| usize::try_from(line).unwrap_or(usize::MAX).saturating_sub(1);
+    let (first, end) = (index(symbol.start), index(symbol.end).saturating_add(1));
+    if !is_where_it_was(symbol, text) {
+        return format!("{}It changed just now. Look it up again for its code.\n", found_line(path, symbols, symbol));
+    }
+    let above = source[..first].iter().rev().take(MAX_ABOVE).take_while(|line| is_about_the_next(line)).count();
+    let start = first - above;
+    let room = shown.per_definition.min(shown.room);
+    let (mut code, mut used, mut next) = (String::new(), 0, start);
+    for line in &source[start..end] {
+        let line = format!("{:>6}\t{}\n", next + 1, languages::shorten(line, MAX_LINE));
+        let chars = line.chars().count();
+        if used + chars > room {
+            break;
+        }
+        code.push_str(&line);
+        used += chars;
+        next += 1;
+    }
+    let members: Vec<&Symbol> = symbols.symbols.iter().filter(|inner| outer(symbols, inner).next().is_some_and(|around| std::ptr::eq(around, symbol))).collect();
+    if next < end && !members.is_empty() {
+        // A long type's start says less than what it consists of.
+        let mut out = format!("{}It's too long to show here. It has:\n", found_line(path, symbols, symbol));
+        for member in members.iter().take(MAX_FOUND) {
+            out.push_str(&format!("  {} {}{}\n", lines(member), member.signature, doc(member)));
+        }
+        if members.len() > MAX_FOUND {
+            out.push_str(&format!("  … and {} more. code_outline lists them.\n", members.len() - MAX_FOUND));
+        }
+        shown.room = shown.room.saturating_sub(out.chars().count());
+        return out;
+    }
+    shown.room -= used;
+    // Only from the definition itself on: comments alone aren't its code.
+    if next <= first {
+        return format!("{}There was no room left for its code. Ask for it by itself, or Read it from offset {}.\n", found_line(path, symbols, symbol), start + 1);
+    }
+    let mut out = format!("{path}:{}{}\n{code}", lines(symbol), inside(symbols, symbol));
+    if next < end {
+        out.push_str(&format!("… {} more lines. Read on with offset {}.\n", end - next, next + 1));
+    } else {
+        shown.whole.push((path.to_string(), symbol.start, symbol.end));
+    }
+    out
+}
+
+/// Whether a line is a comment, attribute or decorator, which belongs to the definition under it.
+pub(super) fn is_about_the_next(line: &str) -> bool {
+    let line = line.trim_start();
+    // A file's own comment isn't about its first definition.
+    !line.starts_with("//!") && !line.starts_with("#!") && ["//", "/*", "*", "#", "@"].iter().any(|start| line.starts_with(start))
 }
 
 /// The definitions named like `query`, best matches first: how well, in which file, and where.
@@ -243,8 +477,8 @@ fn matches<'a>(snapshot: &'a Snapshot, query: &str, kind: Option<Kind>) -> Resul
 }
 
 /// The files an agent would have read without a lookup: the file an outline or its imports
-/// describe, and the files the best definitions found are in, up to three. Nothing for the map
-/// of a folder or the uses of a name: listing folders and grepping cost about as much.
+/// describe, and the file the best definition found is in. Nothing for the map of a folder or
+/// the uses of a name: listing folders and grepping cost about as much.
 pub fn stands_in_for(snapshot: &Snapshot, tool: &str, path: &str, name: &str, kind: Option<Kind>) -> Vec<String> {
     match tool {
         "code_outline" | "code_related" => {
@@ -252,16 +486,9 @@ pub fn stands_in_for(snapshot: &Snapshot, tool: &str, path: &str, name: &str, ki
             find(snapshot, &path).filter(|file| !file.symbols.too_big).map(|file| vec![file.path.clone()]).unwrap_or_default()
         }
         "code_symbols" => {
-            let mut files: Vec<String> = Vec::new();
-            for (_, path, symbols, _) in matches(snapshot, name.trim(), kind).unwrap_or_default() {
-                if !symbols.too_big && !files.iter().any(|file| file == path) {
-                    files.push(path.to_string());
-                }
-                if files.len() == STANDS_IN_FOR_FILES {
-                    break;
-                }
-            }
-            files
+            // Only the first name's: a file for each would count reads it may never have needed.
+            let found = names_asked(name).next().and_then(|name| matches(snapshot, name, kind).ok()).unwrap_or_default();
+            found.iter().find(|(_, _, symbols, _)| !symbols.too_big).map(|(_, path, ..)| vec![(*path).to_string()]).unwrap_or_default()
         }
         _ => Vec::new(),
     }
@@ -272,7 +499,7 @@ pub fn stands_in_for(snapshot: &Snapshot, tool: &str, path: &str, name: &str, ki
 /// async runtime.
 pub fn references(snapshot: &Snapshot, name: &str, within: &str) -> Result<String, String> {
     let name = name.trim().rsplit([':', '.', '\\', '>']).next().unwrap_or_default().trim_start_matches('$');
-    if name.is_empty() || !name.chars().all(is_name_char) {
+    if name.is_empty() || !name.chars().all(links::is_name_char) {
         return Err("Give one name, such as a function, type or method: letters, digits and underscores.".into());
     }
     let within = clean(snapshot, within);
@@ -283,15 +510,18 @@ pub fn references(snapshot: &Snapshot, name: &str, within: &str) -> Result<Strin
     for file in snapshot.files.iter().filter(wanted) {
         // The same rules as the map's own reading: no links, nothing bigger than it reads.
         let Content::Text(bytes) = super::read_inside(&snapshot.folder, &root, &file.path) else { continue };
-        let found = uses_in(&String::from_utf8_lossy(&bytes), file, name);
+        let source = String::from_utf8_lossy(&bytes);
+        // Parsing is what takes time: only for a file that has the name.
+        let Some(tree) = source.contains(name).then(|| file.symbols.lang.parse(&source)).flatten() else { continue };
+        let found = links::uses_in(&source, &tree, &file.symbols, name);
         if !found.is_empty() {
             files_with_uses += 1;
             total += found.len();
         }
-        for (line, inside, text) in found {
-            if uses.len() < MAX_REFERENCES {
-                uses.push((&file.path, line, inside, text));
-            }
+        for found in found.into_iter().take(MAX_REFERENCES - uses.len()) {
+            let around = found.inside.and_then(|index| file.symbols.symbols.get(index));
+            let inside = around.map(|symbol| format!(" (in {} {})", symbol.kind.name(), symbol.name)).unwrap_or_default();
+            uses.push((&file.path, found.line, inside, languages::shorten(source[found.text].trim(), MAX_QUOTE)));
         }
     }
     if total == 0 {
@@ -311,48 +541,6 @@ pub fn references(snapshot: &Snapshot, name: &str, within: &str) -> Result<Strin
         out.push_str(&format!("… and {} more. Narrow it down with path.\n", total - uses.len()));
     }
     Ok(out)
-}
-
-/// The uses of `name` in one file: line, the definition it's in, and the line's text.
-fn uses_in(source: &str, file: &IndexedFile, name: &str) -> Vec<(u32, String, String)> {
-    let starts: Vec<usize> = source
-        .match_indices(name)
-        .map(|(at, _)| at)
-        .filter(|&at| {
-            let before = source[..at].chars().next_back();
-            let after = source[at + name.len()..].chars().next();
-            !before.is_some_and(is_name_char) && !after.is_some_and(is_name_char)
-        })
-        .collect();
-    if starts.is_empty() {
-        return Vec::new();
-    }
-    let Some(tree) = file.symbols.lang.parse(source) else { return Vec::new() };
-    let symbols = &file.symbols.symbols;
-    // Where each line starts, found once: a common name may be used many times in a long file.
-    let line_starts: Vec<usize> = std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect();
-    let mut found: Vec<(u32, String, String)> = Vec::new();
-    for at in starts {
-        if !languages::is_name_at(&tree, at, at + name.len()) {
-            continue;
-        }
-        let index = line_starts.partition_point(|&start| start <= at) - 1;
-        let line = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        // An `impl` of a type is a use of it, not its definition.
-        if symbols.iter().any(|symbol| symbol.name == name && symbol.name_line == line && symbol.kind != Kind::Impl) || found.last().is_some_and(|(last, _, _)| *last == line) {
-            continue;
-        }
-        let inside = symbols
-            .iter()
-            .filter(|symbol| symbol.start <= line && line <= symbol.end && symbol.kind != Kind::Module)
-            .max_by_key(|symbol| symbol.start)
-            .map(|symbol| format!(" (in {} {})", symbol.kind.name(), symbol.name))
-            .unwrap_or_default();
-        let end = line_starts.get(index + 1).map_or(source.len(), |next| next - 1);
-        let text = source[line_starts[index]..end].trim();
-        found.push((line, inside, languages::shorten(text, MAX_QUOTE)));
-    }
-    found
 }
 
 /// What a file imports, resolved to the project's files, and which files import it.
@@ -413,7 +601,7 @@ pub fn related(snapshot: &Snapshot, path: &str) -> Result<String, String> {
 
 /// A path as the map writes it: relative to the folder, without `./` or a trailing `/`. The
 /// folder's own path, absolute, works too.
-fn clean(snapshot: &Snapshot, path: &str) -> String {
+pub(super) fn clean(snapshot: &Snapshot, path: &str) -> String {
     let path = path.trim();
     let relative = std::path::Path::new(path).strip_prefix(&snapshot.folder).map(|inner| inner.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
     let relative = relative.trim_start_matches("./").trim_matches('/');
@@ -433,19 +621,19 @@ fn nothing_at(snapshot: &Snapshot, path: &str) -> String {
 }
 
 /// The definitions around one, from the closest out.
-fn outer<'a>(symbols: &'a FileSymbols, symbol: &Symbol) -> impl Iterator<Item = &'a Symbol> {
+pub(super) fn outer<'a>(symbols: &'a FileSymbols, symbol: &Symbol) -> impl Iterator<Item = &'a Symbol> {
     let parent = |symbol: &Symbol| symbol.parent.and_then(|index| symbols.symbols.get(usize::try_from(index).ok()?));
     std::iter::successors(parent(symbol), move |around| parent(around))
 }
 
 /// Whether a definition is a file's module of tests, which an outline shows as one line: its
 /// tests are often half the file's definitions, and rarely what the outline was asked for.
-fn is_tests(symbol: &Symbol) -> bool {
+pub(super) fn is_tests(symbol: &Symbol) -> bool {
     symbol.kind == Kind::Module && symbol.name == "tests"
 }
 
 /// A definition's lines, as `12` or `12-40`.
-fn lines(symbol: &Symbol) -> String {
+pub(super) fn lines(symbol: &Symbol) -> String {
     if symbol.start == symbol.end { symbol.start.to_string() } else { format!("{}-{}", symbol.start, symbol.end) }
 }
 
@@ -498,10 +686,6 @@ fn files(count: usize) -> String {
 
 fn times(count: usize) -> String {
     if count == 1 { "once".into() } else { format!("{count} times") }
-}
-
-fn is_name_char(character: char) -> bool {
-    character.is_alphanumeric() || character == '_'
 }
 
 /// The package an import outside the project comes from: `serde_json` for `serde_json::json`,

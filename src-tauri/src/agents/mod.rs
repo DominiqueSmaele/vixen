@@ -273,7 +273,8 @@ pub struct Agent {
     /// How full its conversation is. None until its provider said so.
     #[serde(default)]
     pub context: Option<Context>,
-    /// What the code map saved it in all: tokens it didn't read, and about what they'd have cost.
+    /// What the code map saved it in all: tokens left out of its requests, counted with each as
+    /// `tokens` is, and about what they'd have cost.
     #[serde(default)]
     pub code_map_saved: spending::CodeMapSaved,
     /// Finished or asking for something since the user last looked.
@@ -3297,6 +3298,10 @@ impl AgentManager {
             self.take_context(id, context);
             return;
         }
+        if event == Event::Requested {
+            self.note_request(id);
+            return;
+        }
         if self.hear_limits(id, &event) {
             return;
         }
@@ -3361,6 +3366,7 @@ impl AgentManager {
                     // after a message of the old one.
                     if saved.agent.session_fork.is_none() && saved.agent.session_id.as_ref().is_some_and(|before| before != session_id) {
                         saved.agent.last_message = None;
+                        saved.savings.start_over();
                     }
                     saved.agent.session_id = Some(session_id.clone());
                     // A fork's conversation is its own from now on.
@@ -3382,7 +3388,7 @@ impl AgentManager {
                     saved.agent.cost_usd += cost_usd;
                     saved.agent.tokens += *tokens;
                     spent = Some((saved.agent.project_id.clone(), saved.agent.choice.clone(), *cost_usd));
-                    turn = Some(saved.agent.project_id.clone());
+                    turn = Some((saved.agent.project_id.clone(), saved.settle_savings(!is_error || *tokens != Tokens::default())));
                     // Once its turn ended, the agent no longer waits for what it asked, as when the
                     // user stopped it mid-question: only a plan's answer still reaches it, as a new message.
                     expired = saved.transcript.expire_permissions_but_plans();
@@ -3410,8 +3416,9 @@ impl AgentManager {
                     let alert = if *is_error || saved.agent.status == AgentStatus::NeedsYou { Alert::NeedsYou } else { Alert::Finished };
                     notification = Some((alert, saved.agent.title.clone(), body.to_string()));
                 }
+                Event::Compacted => saved.savings.start_over(),
                 Event::Message { id } => saved.agent.last_message = Some(id.clone()),
-                Event::Usage(_) | Event::PlanLimit(_) | Event::LimitReached | Event::Context(_) | Event::Compacted | Event::Notice { .. } | Event::RunningTotal { .. } => {}
+                Event::Usage(_) | Event::PlanLimit(_) | Event::LimitReached | Event::Context(_) | Event::Requested | Event::Notice { .. } | Event::RunningTotal { .. } => {}
                 Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
                     if saved.agent.status == AgentStatus::Idle {
                         saved.agent.status = AgentStatus::Working;
@@ -3443,8 +3450,8 @@ impl AgentManager {
         if let Some((project_id, choice, cost)) = spent {
             self.record_spending(id, &project_id, choice.as_ref(), cost);
         }
-        if let Some(project_id) = turn {
-            self.settle_savings(id, &project_id);
+        if let Some((project_id, settled)) = turn {
+            self.count_savings(id, &project_id, settled);
         }
         if let Some(command) = check {
             self.refresh_standing(id);

@@ -9,7 +9,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_OUTPUT: usize = 30_000;
+/// The most characters a tool answers with.
+pub const MAX_OUTPUT: usize = 30_000;
 const MAX_READ_LINES: usize = 2_000;
 const MAX_LISTED: usize = 500;
 const DEFAULT_TIMEOUT: u64 = 120;

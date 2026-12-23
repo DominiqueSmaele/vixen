@@ -807,7 +807,7 @@ function sidePanelHtml(agent: AgentView): string {
 function savedRowHtml(agent: AgentView): string {
     if (Agents.tokenTotal(agent.tokens) === 0 && agent.code_map_saved.tokens <= 0) return '';
     const saved = Agents.savedLabel(agent.code_map_saved);
-    return `<div class="panel-row static" id="panel-code-map-saved" title="What the code map saved: files it didn’t read because a lookup told it enough.">${agentIcons.codeMap}<span>Saved</span><span class="panel-value">${escapeHtml(saved)}</span></div>`;
+    return `<div class="panel-row static" id="panel-code-map-saved" title="Code the chat left out, counted with every request like Tokens.">${agentIcons.codeMap}<span>Saved</span><span class="panel-value">${escapeHtml(saved)}</span></div>`;
 }
 
 /** The branch, finishing, pull request and changes: only once the agent has a worktree. */

@@ -35,6 +35,12 @@ pub enum Lang {
 pub const LANGS: [Lang; 7] = [Lang::Rust, Lang::TypeScript, Lang::Tsx, Lang::JavaScript, Lang::Php, Lang::Python, Lang::Go];
 
 impl Lang {
+    /// Whether code in one can use what the other defines by its name.
+    pub fn shares_names_with(self, other: Self) -> bool {
+        let script = |lang: Self| matches!(lang, Self::TypeScript | Self::Tsx | Self::JavaScript);
+        self == other || (script(self) && script(other))
+    }
+
     /// The language of a file, by its name; None for one the code map doesn't read.
     pub fn of(path: &str) -> Option<Self> {
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -282,6 +288,68 @@ pub fn is_name_at(tree: &Tree, start: usize, end: usize) -> bool {
             && (node.kind() == "name" || node.kind().ends_with("identifier"))
             && node.parent().is_none_or(|parent| parent.kind() != "variable_name")
     })
+}
+
+/// Whether the name from `start` to `end` is a field rather than a function of that name: it's
+/// declared, set or read as one, and not called. `this.pay` may well hand the function on.
+pub fn is_field_at(tree: &Tree, source: &str, start: usize, end: usize) -> bool {
+    if is_called_at(source, end) {
+        return false;
+    }
+    let kind = tree.root_node().descendant_for_byte_range(start, end).map(|node| node.kind()).unwrap_or_default();
+    matches!(kind, "field_identifier" | "shorthand_field_identifier")
+        || called_on(&source[..start]).is_some_and(|owner| !matches!(owner, "this" | "self" | "cls") && !owner.starts_with(char::is_uppercase))
+}
+
+/// Whether what ends at `end` is called: its arguments follow.
+fn is_called_at(source: &str, end: usize) -> bool {
+    let after = source[end..].trim_start();
+    ["(", "::<", "!(", "!["].iter().any(|call| after.starts_with(call))
+}
+
+/// Whether the name from `start` to `end` is part of an import.
+pub fn is_import_at(tree: &Tree, start: usize, end: usize) -> bool {
+    let node = tree.root_node().descendant_for_byte_range(start, end);
+    std::iter::successors(node, Node::parent)
+        .any(|node| matches!(node.kind(), "use_declaration" | "import_statement" | "import_from_statement" | "import_declaration" | "namespace_use_declaration"))
+}
+
+/// The calls on lines `first` to `last` (counting from 1), in order: the name called, and the
+/// type or value right before it, as `Cart` in `Cart::new()` or `cart` in `cart.total()`.
+/// None there for a plain call; an empty name for what isn't one, as in `carts[0].total()`.
+pub fn calls<'a>(tree: &Tree, source: &'a str, first: u32, last: u32) -> Vec<(Option<&'a str>, &'a str)> {
+    let row = |line: u32| usize::try_from(line).unwrap_or(usize::MAX).saturating_sub(1);
+    let (first, last) = (row(first), row(last));
+    let mut found = Vec::new();
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        let outside = node.end_position().row < first || node.start_position().row > last;
+        let (start, end) = (node.start_byte(), node.end_byte());
+        if !outside && node.child_count() == 0 && start < end && is_name_at(tree, start, end) && start_position_in(&node, first, last) && is_called_at(source, end) {
+            found.push((called_on(&source[..start]), &source[start..end]));
+        }
+        if !outside && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return found;
+            }
+        }
+    }
+}
+
+fn start_position_in(node: &Node, first: usize, last: usize) -> bool {
+    (first..=last).contains(&node.start_position().row)
+}
+
+/// What the name after `before` is called on; see `calls`.
+pub fn called_on(before: &str) -> Option<&str> {
+    let before = before.trim_end();
+    let owner = ["::", "?->", "->", "?.", "."].iter().find_map(|dot| before.strip_suffix(dot))?;
+    let start = owner.char_indices().rev().take_while(|(_, character)| character.is_alphanumeric() || *character == '_').last().map_or(owner.len(), |(at, _)| at);
+    Some(&owner[start..])
 }
 
 /// A definition found by the query, before it knows what it's inside.

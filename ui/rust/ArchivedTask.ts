@@ -72,7 +72,8 @@ tokens: Tokens,
  */
 context: Context | null, 
 /**
- * What the code map saved it in all: tokens it didn't read, and about what they'd have cost.
+ * What the code map saved it in all: tokens left out of its requests, counted with each as
+ * `tokens` is, and about what they'd have cost.
  */
 code_map_saved: CodeMapSaved, 
 /**

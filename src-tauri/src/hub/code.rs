@@ -5,7 +5,7 @@
 use super::Hub;
 use super::team::Def;
 use crate::code_map::languages::{KINDS, Kind};
-use crate::code_map::lookup;
+use crate::code_map::{lookup, search};
 use serde_json::{Value, json};
 
 pub const DEFS: &[Def] = &[
@@ -23,12 +23,23 @@ pub const DEFS: &[Def] = &[
     },
     Def {
         name: "code_symbols",
-        description: "Find where types, functions, methods or constants are defined, by name or part of one, from Vixen's code map: each with its file, lines and declaration. Type::method finds a method of one type. Quicker and more precise than Grep for “where is X defined”.",
+        description: "Get the code of types, functions, methods or constants by name, from Vixen's code map: each with its file and numbered lines, ready to edit, and with what uses it, which tests do, and what it calls. Ask for several names at once instead of searching for each and then printing its lines. Type::method finds a method of one type; part of a name lists what is named like it.",
         schema: || {
             json!({"type": "object", "properties": {
-                "name": {"type": "string", "description": "The name, part of it, or Type::name."},
+                "name": {"type": "string", "description": "The name, part of it, or Type::name. Several go between commas, such as Cart, Cart::total, checkout."},
                 "kind": {"type": "string", "enum": KINDS, "description": "Only definitions of this kind."}
             }, "required": ["name"]})
+        },
+        read_only: true,
+    },
+    Def {
+        name: "code_search",
+        description: "Ask Vixen's code map about the project in plain words, such as “how is a refund paid out?”: get the code of the few definitions that fit best, and a list of others likely. One call instead of several searches when you don't know the names yet. It matches words, so use ones the code would.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "question": {"type": "string", "description": "What you want to find or understand, in a few specific words."},
+                "path": {"type": "string", "description": "Only code in this folder or file."}
+            }, "required": ["question"]})
         },
         read_only: true,
     },
@@ -82,7 +93,8 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value, credit: boo
     answer
 }
 
-/// Answer a lookup in `snapshot`.
+/// Answer a lookup in `snapshot`. Those that read files, or resolve every file's imports, run
+/// off the async runtime's threads.
 pub async fn answer(snapshot: crate::code_map::Snapshot, name: &str, input: &Value) -> Result<String, String> {
     let text = |key: &str| input[key].as_str().map(str::trim).unwrap_or_default().to_string();
     match name {
@@ -96,9 +108,13 @@ pub async fn answer(snapshot: crate::code_map::Snapshot, name: &str, input: &Val
                 kind if kind.is_empty() => None,
                 kind => Some(Kind::from_name(&kind).ok_or_else(|| format!("kind is one of {}.", KINDS.join(", ")))?),
             };
-            lookup::symbols(&snapshot, &text("name"), kind)
+            let name = text("name");
+            off_runtime(move || lookup::definitions(&snapshot, &name, kind)).await
         }
-        // These read files, or resolve every file's imports, which is no work for the async runtime's threads.
+        "code_search" => {
+            let (question, path) = (text("question"), text("path"));
+            off_runtime(move || search::search(&snapshot, &question, &path)).await
+        }
         "code_references" => {
             let (name, path) = (text("name"), text("path"));
             off_runtime(move || lookup::references(&snapshot, &name, &path)).await

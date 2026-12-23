@@ -1669,6 +1669,10 @@ async fn claude_code_is_asked_how_full_the_conversation_is_without_starting_a_tu
     assert_eq!(transcript.iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count(), 2, "{transcript:?}");
     assert_eq!(entry_texts(&transcript).matches("summarized to make room").count(), 1);
 
+    // A change is written to disk just after it shows.
+    let file = fixture.test.root.join("data/agents").join(format!("{id}.json"));
+    let on_disk = || serde_json::from_str::<Value>(&std::fs::read_to_string(&file).unwrap_or_default()).unwrap_or_default();
+    fixture.wait_until(|| on_disk()["agent"]["context"]["used"] == 5_000).await;
     let again = Fixture::manager_on(&fixture.test, Arc::new(RecordingHost::default()), "data");
     assert_eq!(again.agent(&id).unwrap().context, Some(Context { used: 5_000, limit: Some(167_000) }), "kept over a restart");
 }
@@ -4839,13 +4843,14 @@ async fn a_chat_shows_what_the_code_map_saved_it_in_all_over_a_restart() {
     fixture.manager.credit_lookup(&id, &["big.rs".to_string()], 400);
     assert_eq!(fixture.agent(&id).agent.code_map_saved.tokens, 0, "counted once the turn ends");
     fixture.manager.send(&id, "Carry on").unwrap();
-    fixture.wait_until(|| fixture.agent(&id).agent.code_map_saved.tokens == 9_900).await;
+    fixture.wait_until(|| fixture.agent(&id).agent.code_map_saved.tokens == 7_400).await;
     fixture.wait_for(&id, AgentStatus::Idle).await;
-    assert_eq!(fixture.manager.spending().code_map.tokens, 9_900, "the usage card counts the same");
+    // The usage card counts the same, just after the chat does.
+    fixture.wait_until(|| fixture.manager.spending().code_map.tokens == 7_400).await;
 
     let again = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
     let back = again.views().into_iter().find(|view| view.agent.id == id).unwrap();
-    assert_eq!(back.agent.code_map_saved.tokens, 9_900, "read back with the agent");
+    assert_eq!(back.agent.code_map_saved.tokens, 7_400, "read back with the agent");
 }
 
 #[tokio::test]
@@ -6490,13 +6495,13 @@ async fn an_engine_task_subagent_looks_things_up_in_the_code_map() {
 
     let sub = api.request(1);
     let sub_tools: Vec<&str> = sub["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap_or_default()).collect();
-    for name in ["code_map", "code_outline", "code_symbols", "code_references", "code_related"] {
+    for name in ["code_map", "code_search", "code_outline", "code_symbols", "code_references", "code_related"] {
         assert!(sub_tools.contains(&name), "{name} in {sub_tools:?}");
     }
     assert!(!sub_tools.iter().any(|name| ["Bash", "Edit", "mail_clear", "dev_server"].contains(name)), "it still only looks: {sub_tools:?}");
     let answered = api.request(2);
     let result = answered["messages"].as_array().unwrap().iter().find(|message| message["role"] == "tool").unwrap();
-    assert_eq!(result["content"], "shop.rs:1 pub struct Cart\n");
+    assert_eq!(result["content"], "shop.rs:1\n     1\tpub struct Cart;\nUsed by: nothing found by its name.\n");
 }
 
 #[tokio::test]
@@ -7492,7 +7497,7 @@ async fn with_the_code_map_off_agents_get_none_of_its_tools_and_no_map_is_kept()
 
     let names = tool_names(port, &token).await;
     assert!(names.iter().any(|name| name == "Read") && !names.iter().any(|name| name.starts_with("code_")), "{names:?}");
-    assert!(!fixture.log().contains("code_map, code_outline"), "nor is the agent told about them");
+    assert!(!fixture.log().contains("code_search, code_symbols"), "nor is the agent told about them");
     let refused = mcp(port, &token, "tools/call", json!({"name": "code_map", "arguments": {}})).await;
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     let answered = mcp(port, &token, "tools/call", json!({"name": "Task", "arguments": {"description": "Look", "prompt": "Where is Cart?"}})).await;
@@ -7567,11 +7572,11 @@ async fn an_outline_in_place_of_reading_a_file_counts_as_saved_until_the_agent_r
     let worktree = fixture.agent(&id).agent.worktree;
     fixture.manager.handle_event(&id, Event::ToolUse { id: "r1".into(), name: "mcp__vixen__Read".into(), input: json!({"file_path": worktree.join("big.rs")}) });
     fixture.manager.handle_event(&id, turn(1.0));
-    assert_eq!(fixture.manager.usage_history(7).code_map, spending::CodeMapSaved::default(), "read in full after all, nothing was saved");
+    assert_eq!(fixture.manager.usage_history(7).code_map, saved, "read in full after all: it saves nothing more, and what it saved stays");
 }
 
 #[tokio::test]
-async fn a_credit_from_before_vixen_restarted_is_taken_back_when_a_shell_command_prints_the_file() {
+async fn a_saving_from_before_vixen_restarted_ends_when_a_shell_command_prints_the_file() {
     let fixture = Fixture::new("code-map-saved-restart");
     let body: String = (0..400).map(|line| format!("pub fn step_{line}(total: u32) -> u32 {{ total + {line} }}\n")).collect();
     std::fs::write(fixture.test.repo.join("big.rs"), body).unwrap();
@@ -7602,15 +7607,49 @@ async fn a_credit_from_before_vixen_restarted_is_taken_back_when_a_shell_command
     let worktree = restarted.with_agent(&id, |saved| saved.agent.worktree.clone()).unwrap();
     restarted
         .handle_event(&id, Event::ToolUse { id: "b1".into(), name: "Bash".into(), input: json!({"command": format!("sed -n '1,400p' {}", worktree.join("big.rs").display())}) });
+    restarted.handle_event(&id, Event::ToolResult { tool_use_id: "b1".into(), output: "x".repeat(30_000), is_error: false });
+    let before = restarted.usage_history(7).code_map;
     restarted.handle_event(&id, turn());
-    assert_eq!(restarted.usage_history(7).code_map, spending::CodeMapSaved::default(), "printed in full after all, nothing was saved");
+    assert_eq!(restarted.usage_history(7).code_map, before, "printed in full after all, it saves nothing more");
+}
+
+#[tokio::test]
+async fn what_the_code_map_saves_counts_with_every_request_until_the_chat_is_summarized() {
+    let fixture = Fixture::new("savings-per-request");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let folder = fixture.manager.workplace(&id).unwrap();
+    std::fs::write(folder.join("big.rs"), "x".repeat(20_000)).unwrap();
+    fixture.manager.credit_lookup(&id, &["big.rs".to_string()], 0);
+    let line = |line: &str| {
+        for event in stream::parse_line(line) {
+            fixture.manager.handle_event(&id, event);
+        }
+    };
+    let request = || line(r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}},"parent_tool_use_id":null}"#);
+    let end = || line(r#"{"type":"result","is_error":false,"session_id":"s","usage":{"input_tokens":5,"cache_read_input_tokens":1000,"output_tokens":5}}"#);
+    let saved = || fixture.agent(&id).agent.code_map_saved.tokens;
+    for _ in 0..3 {
+        request();
+    }
+    line(r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}},"parent_tool_use_id":"a_subagents"}"#);
+    end();
+    assert_eq!(saved(), 15_000, "with each of the agent's own three requests");
+    request();
+    line(r#"{"type":"system","subtype":"compact_boundary"}"#);
+    request();
+    end();
+    assert_eq!(saved(), 20_000, "the summary would have dropped the file too");
+    request();
+    end();
+    assert_eq!(saved(), 20_000, "and nothing takes it back");
 }
 
 #[test]
 fn an_agent_saved_before_code_map_savings_loads_with_none() {
     let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
     let mut saved: Saved = serde_json::from_str(saved).unwrap();
-    assert_eq!(saved.savings.settle(), (0, 0.0));
+    assert_eq!(saved.savings.settle(true, None), (0, 0.0));
     assert_eq!(saved.agent.code_map_saved, spending::CodeMapSaved::default(), "its chat shows nothing saved");
 }
 
@@ -7663,7 +7702,7 @@ async fn a_long_code_file_read_whole_comes_back_as_its_outline_and_any_part_of_i
     };
 
     let turn =
-        || Event::TurnEnded { is_error: false, cost_usd: 1.0, tokens: Tokens { input: 0, cache_read: 0, cache_write: 0, output: 0 }, duration_ms: 1, summary: String::new() };
+        || Event::TurnEnded { is_error: false, cost_usd: 1.0, tokens: Tokens { input: 0, cache_read: 1_000, cache_write: 0, output: 0 }, duration_ms: 1, summary: String::new() };
     let saved = || fixture.manager.usage_history(7).code_map.tokens;
     let reads = |call: &str| Event::ToolUse { id: call.into(), name: "mcp__vixen__Read".into(), input: json!({"file_path": "big.rs"}) };
     let answers = |call: &str, output: String| Event::ToolResult { tool_use_id: call.into(), output, is_error: false };
@@ -7681,7 +7720,7 @@ async fn a_long_code_file_read_whole_comes_back_as_its_outline_and_any_part_of_i
     fixture.manager.handle_event(&id, reads("r2"));
     fixture.manager.handle_event(&id, answers("r2", "     1\tpub fn step_0() {".into()));
     fixture.manager.handle_event(&id, turn());
-    assert_eq!(saved(), 0, "its text read after all, nothing was saved");
+    assert_eq!(saved(), credited, "its text read after all, it saves nothing more");
 
     for token in [token.as_str(), &research] {
         let whole = ask(token, "Read", json!({"file_path": "big.rs"})).await;
@@ -7736,11 +7775,11 @@ async fn an_agent_looks_up_the_code_in_its_own_worktree_without_asking() {
     let token = hub.token_for(&id);
 
     let start = last_start(&fixture.log());
-    for name in ["code_map", "code_outline", "code_symbols", "code_references", "code_related"] {
+    for name in ["code_map", "code_search", "code_outline", "code_symbols", "code_references", "code_related"] {
         assert!(tool_names(port, &token).await.iter().any(|known| known == name), "{name}");
         assert!(start.contains(&format!("mcp__vixen__{name}")), "{name} runs without asking: {start}");
     }
-    assert!(fixture.log().contains("code_map, code_outline, code_symbols, code_references and code_related look things up"), "the agent is told about them");
+    assert!(fixture.log().contains("code_search, code_symbols, code_outline, code_references, code_related and code_map look things up"), "the agent is told about them");
     assert!(fixture.log().contains("Reach for them first, before Read, Grep or a shell command"), "and to look things up before reading");
 
     // A change the agent hasn't committed, in its worktree and not in the project's folder.
@@ -7748,7 +7787,7 @@ async fn an_agent_looks_up_the_code_in_its_own_worktree_without_asking() {
     std::fs::write(worktree.join("shop.rs"), "/// What a customer is about to buy.\npub struct Cart;\n\npub fn checkout(cart: Cart) {}\n").unwrap();
     let found = mcp(port, &token, "tools/call", json!({"name": "code_symbols", "arguments": {"name": "checkout"}})).await;
     assert_eq!(found["result"]["isError"], false, "{found}");
-    assert_eq!(found["result"]["content"][0]["text"], "shop.rs:4 pub fn checkout(cart: Cart)\n");
+    assert_eq!(found["result"]["content"][0]["text"], "shop.rs:4\n     4\tpub fn checkout(cart: Cart) {}\nUsed by: nothing found by its name.\n");
     let outline = mcp(port, &token, "tools/call", json!({"name": "code_outline", "arguments": {"path": "shop.rs"}})).await;
     assert_eq!(outline["result"]["content"][0]["text"], "shop.rs (Rust, 4 lines)\n2 pub struct Cart // What a customer is about to buy.\n4 pub fn checkout(cart: Cart)\n");
     let used = mcp(port, &token, "tools/call", json!({"name": "code_references", "arguments": {"name": "Cart"}})).await;
