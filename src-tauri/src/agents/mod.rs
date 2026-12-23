@@ -13,6 +13,7 @@ mod claude_costs;
 pub mod cli;
 pub mod cli_updates;
 mod codex;
+pub mod commands;
 mod commit;
 pub mod diff;
 pub mod disk;
@@ -1538,6 +1539,7 @@ impl AgentManager {
             .ok()
             .flatten()
             .unwrap_or_default();
+        let prompt = self.told_for(id, &prompt);
         self.write(id, Input::User(attachments::message(prompt, &images)));
     }
 
@@ -1558,6 +1560,16 @@ impl AgentManager {
             "" => "Look at the attached image.",
             text => text,
         };
+        // Only what the user wrote is read as a command.
+        let compact = commands::compact_instructions(text).filter(|_| by_user && uploads.is_empty());
+        let choice = self.with_agent(id, |saved| saved.agent.choice.clone())?;
+        let runtime = self.options.lock().unwrap().runtime(choice.as_ref());
+        if let Some(refusal) = compact.and_then(|instructions| commands::compact_refusal(runtime, instructions)) {
+            return Err(refusal.into());
+        }
+        if compact.is_some() && matches!(self.with_agent(id, |saved| saved.agent.status)?, AgentStatus::Working | AgentStatus::NeedsYou) {
+            return Err(commands::COMPACT_WHILE_BUSY.into());
+        }
         // Its branch is being changed under it: a turn now would work in a half-done rebase.
         if self.is_settling(id) {
             return Err(stack::SETTLING.into());
@@ -1599,7 +1611,11 @@ impl AgentManager {
         // while the agent works joins that turn.
         let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
         let images = self.store_images(id, uploads)?;
-        let (index, after) = self.update(id, |saved| {
+        let started = self.update(id, |saved| {
+            // Looked at again as it's set: another message may have started a turn meanwhile.
+            if compact.is_some() && matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou) {
+                return None;
+            }
             saved.agent.status = AgentStatus::Working;
             saved.agent.error = None;
             saved.agent.unseen = false;
@@ -1607,8 +1623,9 @@ impl AgentManager {
             if by_user {
                 saved.agent.check.failures = 0;
             }
-            (saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone())
+            Some((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone()))
         })?;
+        let (index, after) = started.ok_or(commands::COMPACT_WHILE_BUSY)?;
         self.keep_checkpoint(id, index, snapshot, after);
         self.emit_entry(id, index);
         // From idle, failed or asking: later events of the turn don't change the status
@@ -1618,9 +1635,18 @@ impl AgentManager {
             self.host.attention_changed();
         }
 
-        let (agent, text) = (id.to_string(), text.to_string());
+        let agent = id.to_string();
+        let text = if by_user { self.told_for(id, text) } else { text.to_string() };
+        // Claude Code compacts when it's sent the command, as it runs its other ones.
+        let by_request = compact.filter(|_| runtime != Runtime::ClaudeCode).map(str::to_string);
         // Once started: starting may leave a note for the agent, such as a fork's summary.
-        let give = move |manager: &Arc<Self>| manager.write(&agent, Input::User(attachments::message(manager.with_note(&agent, text), &images)));
+        let give = move |manager: &Arc<Self>| {
+            let input = match by_request {
+                Some(instructions) => Input::Compact { instructions },
+                None => Input::User(attachments::message(manager.with_note_beside(&agent, text), &images)),
+            };
+            manager.write(&agent, input);
+        };
         if let Err(error) = self.start_then(id, Box::new(give)) {
             self.fail(id, error.clone());
             return Err(error);
@@ -3075,6 +3101,10 @@ impl AgentManager {
                     Some(Input::ApprovePlan { request_id, input, mode }) => {
                         format!("{}\n{}", stream::plan_approval(&request_id, &input, &mode), stream::permission_mode_request(&new_id(), &mode))
                     }
+                    // Asked after it as after a message: the chat is emptier once it's done.
+                    Some(Input::Compact { instructions }) => {
+                        format!("{}\n{}", stream::user_message(&format!("/{} {instructions}", commands::COMPACT).into()), stream::context_request(&new_id()))
+                    }
                     Some(Input::Interrupt) => stream::interrupt_request(&new_id()),
                 };
                 if stdin.write_all(format!("{line}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
@@ -3221,6 +3251,11 @@ impl AgentManager {
             let settled = saved.transcript.take_settled().filter(|settled| Some(*settled) != index);
             match &event {
                 Event::Init { session_id, model } => {
+                    // Cleared with /clear, the conversation is a new one: a fork can't be cut
+                    // after a message of the old one.
+                    if saved.agent.session_fork.is_none() && saved.agent.session_id.as_ref().is_some_and(|before| before != session_id) {
+                        saved.agent.last_message = None;
+                    }
                     saved.agent.session_id = Some(session_id.clone());
                     // A fork's conversation is its own from now on.
                     saved.agent.session_fork = None;

@@ -580,6 +580,13 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                 }),
             );
         }
+        case 'chat_commands': {
+            const skill = { name: 'fix-issue', description: 'Fix an issue with a test', argument_hint: '[issue]', kind: 'skill' };
+            const tidy = { name: 'tidy', description: 'Tidy up the code', argument_hint: '', kind: 'skill' };
+            const compact = { name: 'compact', description: 'Free up context by summarizing the conversation', argument_hint: '', kind: 'command' };
+            const context = { name: 'context', description: 'Show current context usage', argument_hint: '', kind: 'command' };
+            return args.id ? [skill, tidy, compact, context] : [skill, tidy];
+        }
         case 'take_screenshot':
             return true;
         case 'attachment_data':

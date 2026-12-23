@@ -280,7 +280,7 @@ impl AgentManager {
                 self.forget_plans(id);
                 return Err(input);
             }
-            Input::User(_) => return Err(input),
+            Input::User(_) | Input::Compact { .. } => return Err(input),
         };
         let waiting = self.plans.lock().unwrap().remove(&request_id);
         match waiting {

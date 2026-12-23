@@ -374,6 +374,8 @@ impl Protocol for Gemini {
                 self.waiting.push(message);
                 self.start_prompt()
             }
+            // Gemini has no request for it; the user heard so before it came this far.
+            Input::Compact { .. } => Vec::new(),
             Input::Permission { request_id, allow, .. } => self.decide(&request_id, allow),
             // Plans are answered on Vixen's hub; Gemini only asked to call it.
             Input::ApprovePlan { request_id, .. } => self.decide(&request_id, true),

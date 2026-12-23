@@ -4454,6 +4454,7 @@ button.panel-row:hover {
 }
 
 .composer {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -4469,6 +4470,90 @@ button.panel-row:hover {
 .composer:focus-within {
     border-color: color-mix(in srgb, var(--accent) 60%, var(--border-strong));
     box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* The commands offered after a slash, over the message box they're typed in. */
+.command-menu {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    left: 0;
+    z-index: 20;
+    max-height: 300px;
+    padding: 4px;
+    overflow-y: auto;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: var(--surface-2);
+    box-shadow: var(--shadow-md);
+    animation: fade 0.12s var(--ease);
+}
+
+.command-menu[hidden] {
+    display: none;
+}
+
+.command-menu.opens-down {
+    top: calc(100% + 6px);
+    bottom: auto;
+}
+
+.command-option {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    width: 100%;
+    padding: 5px 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    text-align: left;
+    white-space: nowrap;
+    cursor: default;
+}
+
+.command-option:hover {
+    background: var(--surface-3);
+}
+
+.command-option.marked {
+    background: var(--accent-soft);
+}
+
+.command-name {
+    flex-shrink: 0;
+    max-width: 60%;
+    overflow: hidden;
+    font-weight: 550;
+    text-overflow: ellipsis;
+}
+
+.command-hint {
+    flex-shrink: 0;
+    max-width: 25%;
+    overflow: hidden;
+    color: var(--faint);
+    text-overflow: ellipsis;
+}
+
+.command-description {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--muted);
+    text-overflow: ellipsis;
+}
+
+.command-none {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    color: var(--muted);
+    font-size: 12.5px;
 }
 
 .composer textarea {

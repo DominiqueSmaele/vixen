@@ -798,6 +798,17 @@ fn project_branches(manager: State<Arc<AgentManager>>, project_id: String) -> Re
     manager.branches(&project_id)
 }
 
+/// The commands the message box offers after a slash: an open agent's, or a new task's.
+#[tauri::command]
+async fn chat_commands(
+    manager: State<'_, Arc<AgentManager>>,
+    id: Option<String>,
+    project_id: String,
+    choice: Option<agents::ModelChoice>,
+) -> Result<Vec<agents::commands::ChatCommand>, String> {
+    manager.chat_commands(id.as_deref(), &project_id, choice.as_ref()).await
+}
+
 #[tauri::command]
 fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String, images: Option<Vec<agents::Upload>>) -> Result<(), String> {
     manager.send_from_user(&id, &text, &images.unwrap_or_default())
@@ -1934,6 +1945,7 @@ fn main() {
             agent_transcript,
             create_agent,
             send_to_agent,
+            chat_commands,
             answer_permission,
             approve_plan,
             revise_plan,

@@ -3,6 +3,7 @@
 import { init } from './app.ts';
 import { initAgents } from './agents.ts';
 import { initBrowser } from './browse.ts';
+import { initCommands } from './commands.ts';
 import { initDatabases } from './databases.ts';
 import { installContextMenu } from './context-menu.ts';
 import { installErrorReports } from './error-reports.ts';
@@ -30,4 +31,5 @@ void initTerminals();
 void initUpdates();
 void initWebhooks();
 initDatabases();
+initCommands();
 initBrowser();
