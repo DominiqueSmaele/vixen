@@ -39,6 +39,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         watch_pull_requests: preferences.watch_pull_requests,
         archive_merged: preferences.archive_merged,
         keep_awake: preferences.keep_awake,
+        continue_after_limit: preferences.continue_after_limit,
         subagents_pick_model: preferences.subagent_model.is_empty(),
         clear_leftover_folders: preferences.clear_leftover_folders,
         code_map: preferences.code_map,

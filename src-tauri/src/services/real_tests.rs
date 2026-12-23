@@ -1,5 +1,5 @@
 //! Services installed with Homebrew and run for real, through Vixen's own code. They install
-//! MySQL (two versions), PostgreSQL, Redis, Memcached, Meilisearch, Typesense and MongoDB if
+//! MySQL (two versions), PostgreSQL, Redis, Memcached, Meilisearch, Typesense, MongoDB and S3 storage if
 //! they're missing and take minutes, so they're ignored unless asked for: `npm run test:services`.
 
 use super::{Created, ServiceEvents, ServiceManager, ServiceView, Status};
@@ -539,4 +539,37 @@ async fn real_services_mongodb_stores_a_document_and_finds_it() {
 
     stopped(&manager, "mongodb").await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs VersityGW with Homebrew and runs it; npm run test:services"]
+async fn real_services_s3_storage_keeps_a_file_in_a_bucket_and_refuses_other_keys() {
+    let (manager, dir) = manager("s3");
+    running(&manager, "s3").await;
+    s3_keeps_a_file(&manager).await;
+    stopped(&manager, "s3").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Put a file in the first bucket and one made later, and read it back, signing as Amazon's SDKs do.
+async fn s3_keeps_a_file(manager: &Arc<ServiceManager>) {
+    let base = format!("http://127.0.0.1:{}", port(manager, "s3"));
+    let secret = manager.key(&manager.instance("s3").unwrap()).unwrap();
+    let curl = async |secret: &str, args: &[&str]| {
+        let user = format!("{}:{secret}", super::S3_ACCESS_KEY);
+        // A region that isn't the server's own, as an app may come with any.
+        let mut command = tokio::process::Command::new("/usr/bin/curl");
+        command.args(["-s", "-w", "\n%{http_code}", "--aws-sigv4", "aws:amz:eu-west-1:s3", "--user", &user]).args(args);
+        String::from_utf8(command.output().await.unwrap().stdout).unwrap()
+    };
+
+    manager.create_database("s3", "photos").await.unwrap();
+    for bucket in ["app", "photos"] {
+        let file = format!("{base}/{bucket}/fruit/plum.txt");
+        let put = curl(&secret, &["-X", "PUT", "--data-binary", "a plum", &file]).await;
+        assert!(put.ends_with("200"), "{put}\n{}", manager.logs("s3").unwrap().join("\n"));
+        assert_eq!(curl(&secret, &[&file]).await, "a plum\n200");
+        assert!(curl("wrong", &[&file]).await.ends_with("403"), "only its own key works");
+        assert_eq!(reqwest::get(&file).await.unwrap().status(), reqwest::StatusCode::FORBIDDEN, "and no key at all doesn't");
+    }
 }

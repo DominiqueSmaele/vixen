@@ -51,9 +51,16 @@ fn key_variable(kind: &str) -> Option<&'static str> {
     match kind {
         "meilisearch" => Some("MEILI_MASTER_KEY"),
         "typesense" => Some("TYPESENSE_API_KEY"),
+        "s3" => Some("ROOT_SECRET_ACCESS_KEY"),
         _ => None,
     }
 }
+
+/// The access key id apps sign in to S3 storage with; its secret key is the service's own key.
+pub const S3_ACCESS_KEY: &str = "vixen";
+
+/// The bucket S3 storage starts with, which the `.env` lines name.
+const S3_FIRST_BUCKET: &str = "app";
 
 pub const SERVICES: &[ServiceDef] = &[
     ServiceDef {
@@ -117,6 +124,17 @@ pub const SERVICES: &[ServiceDef] = &[
         versions: &["8.0", "7.0"],
     },
     ServiceDef { id: "memcached", name: "Memcached", description: "Cache", formula: "memcached", install: "memcached", binary: "memcached", default_port: 11211, versions: &[] },
+    // VersityGW rather than MinIO, whose makers archived it: Homebrew drops it in 2027.
+    ServiceDef {
+        id: "s3",
+        name: "S3 Storage",
+        description: "File storage that works like Amazon S3",
+        formula: "versitygw",
+        install: "versitygw",
+        binary: "versitygw",
+        default_port: 7070,
+        versions: &[],
+    },
 ];
 
 /// One server Vixen can run: a service at its usual version, with the id `mysql`, or another
@@ -455,6 +473,7 @@ impl ServiceManager {
             .current_dir(&data_dir)
             .env("PATH", self.path_env())
             .envs(key)
+            .envs((instance.kind() == "s3").then_some(("ROOT_ACCESS_KEY_ID", S3_ACCESS_KEY)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -656,8 +675,24 @@ impl ServiceManager {
     /// Make a database for the user, or for an agent that asks for one by name. On MySQL one
     /// that's there already is fine: nothing drops it later on the word of this call.
     pub async fn create_database(&self, id: &str, name: &str) -> Result<String, String> {
+        if self.instance(id)?.kind() == "s3" {
+            return self.create_bucket(id, name);
+        }
         self.run_create_database(id, name, "CREATE DATABASE IF NOT EXISTS").await?;
         Ok(format!("Database “{name}” is ready."))
+    }
+
+    /// Make a bucket in S3 storage; one that's there already is fine, and keeps its files.
+    fn create_bucket(&self, id: &str, name: &str) -> Result<String, String> {
+        let instance = self.instance(id)?;
+        check_bucket_name(name)?;
+        if self.status(&instance) != Status::Running {
+            return Err(format!("Start {} first.", instance.name()));
+        }
+        // The server keeps each bucket as a folder, and takes any folder there for one.
+        std::fs::create_dir_all(self.data_dir(&instance).join(name)).map_err(|e| format!("Couldn't make the bucket “{name}”: {e}"))?;
+        self.log(&instance, format!("$ create bucket {name}"));
+        Ok(format!("Bucket “{name}” is ready."))
     }
 
     /// Make the database `name` for an agent on the service at `port`, starting it first if it's
@@ -808,6 +843,10 @@ impl ServiceManager {
                 command.arg("-D").arg(data_dir).args(["-U", "root", "--auth=trust", "-E", "UTF8", "--locale=C"]);
                 command
             }
+            // Only with a new data folder: a first bucket the user deleted stays away.
+            "s3" if !data_dir.exists() => {
+                return std::fs::create_dir_all(data_dir.join(S3_FIRST_BUCKET)).map_err(|e| format!("Couldn't make the folder {} keeps files in: {e}", instance.name()));
+            }
             _ => {
                 std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
                 return Ok(());
@@ -868,6 +907,9 @@ impl ServiceManager {
             "mongodb" => vec!["--dbpath".into(), data, "--port".into(), port, "--bind_ip".into(), "127.0.0.1".into()],
             // -U 0 turns UDP off, which Memcached otherwise opens on the same port.
             "memcached" => vec!["-l".into(), "127.0.0.1".into(), "-p".into(), port, "-U".into(), "0".into()],
+            // Any region, as apps come with their own. Pages may upload straight to it, as they do
+            // to Amazon's with a signed address: without the key's signature it refuses everyone.
+            "s3" => vec!["--port".into(), format!("127.0.0.1:{port}"), "--allow-any-region".into(), "--cors-allow-origin".into(), "*".into(), "posix".into(), data],
             _ => vec![],
         }
     }
@@ -1095,6 +1137,14 @@ fn refused_from_tap(log: &[String], install: &str) -> Option<String> {
         let formula = line.split("Refusing to load formula ").nth(1)?.split(" from untrusted tap ").next()?.trim();
         (formula.rsplit_once('/').map(|(from, _)| from) == Some(tap)).then(|| formula.to_string())
     })
+}
+
+/// Whether `name` is one S3 takes for a bucket. Dots, which it also takes, are left out: they
+/// break secure addresses on Amazon's own.
+fn check_bucket_name(name: &str) -> Result<(), String> {
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let valid = (3..=63).contains(&name.len()) && name.chars().all(|c| plain(c) || c == '-') && name.starts_with(plain) && name.ends_with(plain);
+    if valid { Ok(()) } else { Err(format!("Name buckets with 3 to 63 small letters, numbers and -, not at the start or end, so not “{name}”.")) }
 }
 
 /// The port Typesense talks to other Typesense servers on: 10000 away from its API port.
@@ -1570,11 +1620,13 @@ if [ -f {there}/../full ]; then echo "createdb: error: no space left" >&2; exit 
     }
 
     #[tokio::test]
-    async fn a_search_server_gets_a_key_of_its_own_that_stays_and_never_shows_in_its_arguments() {
-        for (id, formula, program, variable) in
-            [("meilisearch", "meilisearch", "meilisearch", "MEILI_MASTER_KEY"), ("typesense", "typesense-server@30.2", "typesense-server", "TYPESENSE_API_KEY")]
-        {
-            let homebrew = FakeHomebrew::new(&format!("key-{}", &id[..4]));
+    async fn a_server_that_asks_for_a_key_gets_a_key_of_its_own_that_stays_and_never_shows_in_its_arguments() {
+        for (id, formula, program, variable) in [
+            ("meilisearch", "meilisearch", "meilisearch", "MEILI_MASTER_KEY"),
+            ("typesense", "typesense-server@30.2", "typesense-server", "TYPESENSE_API_KEY"),
+            ("s3", "versitygw", "versitygw", "ROOT_SECRET_ACCESS_KEY"),
+        ] {
+            let homebrew = FakeHomebrew::new(&format!("key-{}", &id[..2]));
             let instance = homebrew.manager.instance(id).unwrap();
             assert_eq!(homebrew.manager.view(&instance).key, None, "not installed yet");
             homebrew.program(formula, program, &format!("echo \"$*\" >> {0}; echo \"key ${variable}\" >> {0}; exec sleep 60", homebrew.calls_file()));
@@ -1595,6 +1647,41 @@ if [ -f {there}/../full ]; then echo "createdb: error: no space left" >&2; exit 
         let homebrew = FakeHomebrew::new("key-none");
         homebrew.slow_postgres();
         assert_eq!(homebrew.manager.view(&homebrew.manager.instance("postgres").unwrap()).key, None);
+    }
+
+    #[tokio::test]
+    async fn s3_storage_starts_with_a_bucket_and_makes_more_but_never_brings_a_deleted_one_back() {
+        let brew = FakeHomebrew::new("s3");
+        brew.program(
+            "versitygw",
+            "versitygw",
+            // Started as `versitygw --port 127.0.0.1:<port> …`.
+            &format!(
+                r#"echo "id $ROOT_ACCESS_KEY_ID" >> {}; exec perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalAddr => $ARGV[0], Listen => 5, ReuseAddr => 1) or die; while ($c = $s->accept) {{ close $c }}' "$2""#,
+                brew.calls_file()
+            ),
+        );
+        brew.free_port("s3");
+        let data = brew.manager.data_dir_of("s3").unwrap();
+        assert!(brew.manager.create_database("s3", "photos").await.unwrap_err().contains("Start S3 Storage first"));
+
+        brew.manager.ensure_running("s3").await.unwrap();
+        assert!(data.join("app").is_dir(), "the bucket its .env lines name");
+        assert_eq!(brew.calls(), ["id vixen"]);
+        assert_eq!(brew.manager.create_database("s3", "photos").await.unwrap(), "Bucket “photos” is ready.");
+        std::fs::write(data.join("photos/cat.jpg"), "meow").unwrap();
+        brew.manager.create_database("s3", "photos").await.unwrap();
+        assert!(data.join("photos/cat.jpg").exists(), "making it again keeps its files");
+        for bad in ["../up", "a/b", ".vgwlocks", "Photos", "ab", "-photos", "photos-", ""] {
+            assert!(brew.manager.create_database("s3", bad).await.unwrap_err().contains("Name buckets"), "{bad}");
+        }
+
+        std::fs::remove_dir(data.join("app")).unwrap();
+        brew.manager.stop("s3").unwrap();
+        brew.wait_for("s3", |status| *status == Status::Stopped).await;
+        brew.manager.ensure_running("s3").await.unwrap();
+        assert!(!data.join("app").exists());
+        brew.manager.stop("s3").unwrap();
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub mod environment;
 mod fork;
 mod gemini;
 pub mod git;
+mod limits;
 mod mcp_file;
 mod plan;
 mod projects;
@@ -335,6 +336,9 @@ pub struct Agent {
     /// Vixen closed during its last turn, which stopped part-way.
     #[serde(default)]
     pub interrupted: bool,
+    /// The Claude limit stopped its last turn part-way: Vixen has it go on once that resets.
+    #[serde(default)]
+    pub limit_wait: Option<limits::LimitWait>,
     /// Only looking so far: it reads the project in place, from the empty folder its
     /// worktree will be in, and Vixen sets the worktree up the first time it changes something.
     #[serde(default)]
@@ -592,6 +596,16 @@ struct Running {
     planning: Option<plan::Planner>,
 }
 
+/// Who a message to an agent comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sender {
+    User,
+    /// Vixen, or another agent through it.
+    Vixen,
+    /// Vixen, having a task the Claude limit stopped go on: only while it still waits.
+    AfterLimit,
+}
+
 pub struct AgentManager {
     host: Arc<dyn Host>,
     data_dir: PathBuf,
@@ -615,6 +629,9 @@ pub struct AgentManager {
     options: Mutex<AgentOptions>,
     /// The Claude plan's session and weekly usage, as last reported by any agent.
     usage: Mutex<Option<Usage>>,
+    /// What each agent's Claude Code last said about the plan's limits. Never held while
+    /// another lock is taken.
+    limits: Mutex<HashMap<String, limits::Heard>>,
     /// What agents spent, by day, project and provider.
     spending: Mutex<spending::Ledger>,
     /// Held while `spending.json` is written, so the last write holds the latest totals. Taken
@@ -705,6 +722,8 @@ pub struct AgentOptions {
     pub archive_merged: bool,
     /// Keep the Mac from going to sleep while a task works.
     pub keep_awake: bool,
+    /// Tasks the Claude limit stopped go on once it resets, and waiting ones start then.
+    pub continue_after_limit: bool,
     /// An agent picks the model of each Task subagent; otherwise they run on its own.
     pub subagents_pick_model: bool,
     /// Delete folders no task owns, when nothing in them would be lost.
@@ -747,6 +766,7 @@ impl Default for AgentOptions {
             watch_pull_requests: false,
             archive_merged: false,
             keep_awake: false,
+            continue_after_limit: true,
             subagents_pick_model: true,
             clear_leftover_folders: true,
             code_map: true,
@@ -900,6 +920,7 @@ impl AgentManager {
             written: Mutex::new(HashMap::new()),
             plans: Mutex::new(HashMap::new()),
             options: Mutex::new(AgentOptions::default()),
+            limits: Mutex::default(),
             usage: Mutex::new(usage),
             spending: Mutex::new(ledger),
             spending_file: Mutex::new(()),
@@ -927,6 +948,7 @@ impl AgentManager {
     /// Used from the next time an agent's process starts; a running process keeps its settings.
     pub fn set_options(&self, options: AgentOptions) {
         let (turned_off, runtime_off) = (!options.code_map, !options.runtime_context);
+        let continues = options.continue_after_limit;
         let was = std::mem::replace(&mut *self.options.lock().unwrap(), options);
         // Turned off, the code map keeps nothing about the projects' code.
         if was.code_map && turned_off {
@@ -938,6 +960,9 @@ impl AgentManager {
             && let Some(tools) = self.tools.get()
         {
             tools.runtime_context_off();
+        }
+        if was.continue_after_limit && !continues {
+            self.cancel_limit_waits();
         }
         // A higher limit makes room for waiting tasks.
         self.start_queued();
@@ -1250,12 +1275,10 @@ impl AgentManager {
     /// overlap, skipped while the task its last run started still works, waits for the user or
     /// waits to start, so runs don't pile up.
     pub fn start_scheduled(self: &Arc<Self>, schedule: &crate::schedules::Schedule) -> Result<String, String> {
-        let still = schedule
-            .last_agent
-            .as_deref()
-            .filter(|_| !schedule.overlap)
-            .and_then(|last| self.agent(last).ok())
-            .filter(|last| last.archived.is_none() && matches!(last.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Queued));
+        let still = schedule.last_agent.as_deref().filter(|_| !schedule.overlap).and_then(|last| self.agent(last).ok()).filter(|last| {
+            let busy = matches!(last.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Queued);
+            last.archived.is_none() && (busy || last.limit_wait.is_some())
+        });
         if let Some(last) = still {
             return Err(format!("{} a run, as “{}”, which its last run started, isn't done yet.", crate::schedules::SKIPPED, last.title));
         }
@@ -1327,7 +1350,7 @@ impl AgentManager {
         let stacked_on = below.map(|below| below.id);
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None);
-        let starts_now = after.is_none() && self.has_room();
+        let starts_now = after.is_none() && self.may_start(choice.as_ref());
         let now = Stamp::now();
 
         let agent = Agent {
@@ -1373,6 +1396,7 @@ impl AgentManager {
             checkpoints: Vec::new(),
             note: None,
             interrupted: false,
+            limit_wait: None,
             looking: false,
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: pull_request::Watch::default(),
@@ -1545,16 +1569,17 @@ impl AgentManager {
 
     /// Send a follow-up. A stopped agent (after a restart, or a crash) is resumed first.
     pub fn send(self: &Arc<Self>, id: &str, text: &str) -> Result<(), String> {
-        self.send_message(id, text, &[], false)
+        self.send_message(id, text, &[], Sender::Vixen)
     }
 
     /// Send what the user wrote, with any images. Only this gives the check its tries again:
     /// a lead, reviewer or pull request telling the agent to fix it doesn't.
     pub fn send_from_user(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload]) -> Result<(), String> {
-        self.send_message(id, text, uploads, true)
+        self.send_message(id, text, uploads, Sender::User)
     }
 
-    fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], by_user: bool) -> Result<(), String> {
+    fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], sender: Sender) -> Result<(), String> {
+        let by_user = sender == Sender::User;
         let text = match text.trim() {
             "" if uploads.is_empty() => return Ok(()),
             "" => "Look at the attached image.",
@@ -1616,6 +1641,12 @@ impl AgentManager {
             if compact.is_some() && matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou) {
                 return None;
             }
+            // The same for a task that goes on after the limit: a message sent meanwhile, or
+            // the user cancelling it, ended the wait.
+            if sender == Sender::AfterLimit && saved.agent.limit_wait.is_none() {
+                return None;
+            }
+            saved.agent.limit_wait = None;
             saved.agent.status = AgentStatus::Working;
             saved.agent.error = None;
             saved.agent.unseen = false;
@@ -1625,7 +1656,7 @@ impl AgentManager {
             }
             Some((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone()))
         })?;
-        let (index, after) = started.ok_or(commands::COMPACT_WHILE_BUSY)?;
+        let (index, after) = started.ok_or(if sender == Sender::AfterLimit { limits::NOT_WAITING } else { commands::COMPACT_WHILE_BUSY })?;
         self.keep_checkpoint(id, index, snapshot, after);
         self.emit_entry(id, index);
         // From idle, failed or asking: later events of the turn don't change the status
@@ -1654,8 +1685,12 @@ impl AgentManager {
         Ok(())
     }
 
-    /// Pick up a turn that stopped part-way, because Vixen closed or the agent failed.
+    /// Pick up a turn that stopped part-way, because Vixen closed, the agent failed or the
+    /// Claude limit was reached.
     pub fn continue_agent(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        if self.with_agent(id, |saved| saved.agent.limit_wait.is_some())? {
+            return self.go_on_after_limit(id);
+        }
         let (status, interrupted) = self.with_agent(id, |saved| (saved.agent.status, saved.agent.interrupted))?;
         let text = match (status, interrupted) {
             (AgentStatus::Idle, true) => "Vixen was closed while you were working, so your last turn stopped part-way. Carry on where you left off.",
@@ -3200,6 +3235,9 @@ impl AgentManager {
             self.take_context(id, context);
             return;
         }
+        if self.hear_limits(id, &event) {
+            return;
+        }
         if let Event::PermissionRequest { request_id, tool_name, input } = &event {
             let ruling = self.rules_for(id).and_then(|(rules, worktree)| rules.decide(tool_name, input, &worktree));
             if let Some(Ruling::Deny(rule)) = ruling {
@@ -3243,8 +3281,11 @@ impl AgentManager {
         // So is a message's id: the events that come with it save it.
         let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Message { .. });
         // A turn that ends well is checked first, if the project has a check: it isn't done till then.
+        // One the Claude limit stopped isn't done: it goes on once the limit resets.
+        let limit_wait = matches!(event, Event::TurnEnded { .. }).then(|| self.take_limit_stop(id)).flatten();
+        let mut held = false;
         let mut check = match &event {
-            Event::TurnEnded { is_error: false, .. } => self.check_command(id),
+            Event::TurnEnded { is_error: false, .. } if limit_wait.is_none() => self.check_command(id),
             _ => None,
         };
         let outcome = self.change(id, save, |saved| {
@@ -3286,6 +3327,15 @@ impl AgentManager {
                     if saved.transcript.pending_permissions() > 0 {
                         check = None;
                     }
+                    if let Some(wait) = limit_wait.filter(|_| saved.transcript.pending_permissions() == 0) {
+                        held = true;
+                        saved.agent.limit_wait = Some(wait);
+                        saved.agent.status = AgentStatus::Idle;
+                        // Its lead hears once it's really done.
+                        saved.agent.unreported = false;
+                        notification = Some((Alert::NeedsYou, saved.agent.title.clone(), "Stopped at the Claude limit. It goes on once that resets.".to_string()));
+                        return (index, settled, before != saved.agent.status);
+                    }
                     if check.is_some() {
                         saved.agent.status = AgentStatus::Working;
                         return (index, settled, before != saved.agent.status);
@@ -3299,10 +3349,11 @@ impl AgentManager {
                     notification = Some((alert, saved.agent.title.clone(), body.to_string()));
                 }
                 Event::Message { id } => saved.agent.last_message = Some(id.clone()),
-                Event::Usage(_) | Event::Context(_) | Event::Compacted | Event::Notice { .. } | Event::RunningTotal { .. } => {}
+                Event::Usage(_) | Event::PlanLimit(_) | Event::LimitReached | Event::Context(_) | Event::Compacted | Event::Notice { .. } | Event::RunningTotal { .. } => {}
                 Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
                     if saved.agent.status == AgentStatus::Idle {
                         saved.agent.status = AgentStatus::Working;
+                        saved.agent.limit_wait = None;
                     }
                 }
             }
@@ -3336,6 +3387,9 @@ impl AgentManager {
         if let Some(command) = check {
             self.refresh_standing(id);
             self.check_after_turn(id, command);
+        } else if held {
+            self.refresh_standing(id);
+            self.start_queued();
         } else if matches!(event, Event::TurnEnded { .. }) {
             self.report_after_turn(id);
             self.refresh_standing(id);
@@ -3389,6 +3443,7 @@ impl AgentManager {
     fn fail(&self, id: &str, error: String) {
         let index = self.update(id, |saved| {
             saved.agent.status = AgentStatus::Failed;
+            saved.agent.limit_wait = None;
             saved.agent.error = Some(error.clone());
             saved.agent.unseen = true;
             saved.agent.unreported = saved.agent.reports;
@@ -3774,6 +3829,7 @@ impl AgentManager {
         self.start_gates.lock().unwrap().remove(id);
         self.setup_gates.lock().unwrap().remove(id);
         self.dev_stopped.lock().unwrap().remove(id);
+        self.limits.lock().unwrap().remove(id);
         self.agents.lock().unwrap().remove(id);
         self.start_queued();
         self.remove_saved(id);

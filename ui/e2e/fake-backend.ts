@@ -52,6 +52,8 @@ export type Scenario = {
     mailHtml?: string;
     /** MySQL holds the databases shop and blog, and PostgreSQL runs too, holding analytics. */
     databases?: boolean;
+    /** S3 storage runs beside the other services. */
+    storage?: boolean;
     /** Redis is installed and running, and so is MongoDB, both with data to browse. */
     browsable?: boolean;
     preferences?: Partial<Preferences>;
@@ -367,6 +369,7 @@ const preferences: Preferences = {
     watch_pull_requests: true,
     archive_merged: true,
     keep_awake: true,
+    continue_after_limit: true,
     subagent_model: '',
     clear_leftover_folders: true,
     code_map: true,
@@ -542,6 +545,8 @@ const quiet = new Set([
     'open_url',
     'stop_agent',
     'send_to_agent',
+    'continue_agent',
+    'cancel_limit_wait',
     'take_snapshot',
     'set_service_port',
     'save_relay',
@@ -676,9 +681,15 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return [];
         case 'list_mails':
             return mails;
+        case 'search_mail_bodies':
+            // Only the first mail's text is known here.
+            return mailDetail.text?.toLowerCase().includes(String(args.query).trim().toLowerCase()) ? ['m1'] : [];
         case 'get_mail':
             return scenario.mailHtml ? { ...mailDetail, html: scenario.mailHtml } : mailDetail;
+        case 'create_database':
+            return `Bucket “${String(args.name)}” is ready.`;
         case 'list_services':
+            if (scenario.storage) return [...services, service({ id: 's3', name: 'S3 Storage', port: 7070, status: { state: 'running' }, key: 's3cret' })];
             return scenario.browsable
                 ? [
                       services[0],

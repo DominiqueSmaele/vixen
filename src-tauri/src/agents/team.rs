@@ -19,12 +19,12 @@ const REPORT_CHARS: usize = 4_000;
 const REVIEW_RUNNING: &str = "A review of these changes is still running. Wait for it to finish, or discard it, then review again.";
 
 /// Whether `agent` reviews `author` and isn't done yet: it's being set up, at work, waiting
-/// for room to start or for the user. A finished, failed or archived reviewer doesn't count.
+/// for room to start, for the user or for the Claude limit to reset. A finished, failed or archived reviewer doesn't count.
 fn reviews_now(agent: &Agent, author: &str) -> bool {
     agent.role == Role::Reviewer
         && agent.parent_id.as_deref() == Some(author)
         && agent.archived.is_none()
-        && matches!(agent.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::Queued | AgentStatus::NeedsYou)
+        && (agent.limit_wait.is_some() || matches!(agent.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::Queued | AgentStatus::NeedsYou))
 }
 
 /// What a lead hears about one of its agents.
@@ -35,6 +35,8 @@ pub struct ChildView {
     pub role: Role,
     pub branch: String,
     pub status: AgentStatus,
+    /// The Claude limit stopped it part-way: it goes on by itself once that resets.
+    pub waits_for_limit: bool,
     pub error: Option<String>,
     /// Its last message: for a finished turn, its report.
     pub last_message: Option<String>,
@@ -54,7 +56,16 @@ impl AgentManager {
         if agent.parent_id.as_deref() != Some(parent) {
             return Err(format!("Agent {id} isn't one you started."));
         }
-        Ok(ChildView { last_message: self.last_message(id), id: agent.id, title: agent.title, role: agent.role, branch: agent.branch, status: agent.status, error: agent.error })
+        Ok(ChildView {
+            last_message: self.last_message(id),
+            id: agent.id,
+            title: agent.title,
+            role: agent.role,
+            branch: agent.branch,
+            status: agent.status,
+            waits_for_limit: agent.limit_wait.is_some(),
+            error: agent.error,
+        })
     }
 
     /// Whether one of the agent's reviewers is still running.
@@ -227,6 +238,7 @@ impl AgentManager {
             checkpoints: Vec::new(),
             note: None,
             interrupted: false,
+            limit_wait: None,
             looking: false,
             // A reviewer spends too, on every round merging when ready starts: it keeps to the limit other agents get.
             budget_usd: self.options.lock().unwrap().budget_usd,
@@ -382,8 +394,8 @@ impl AgentManager {
 
     fn report_to(&self, parent: &str) {
         let Ok(lead) = self.agent(parent) else { return };
-        if lead.status != AgentStatus::Idle {
-            // Busy: it hears of them when its turn ends, unless it looks itself first.
+        if lead.status != AgentStatus::Idle || lead.limit_wait.is_some() {
+            // Busy, or stopped at the Claude limit: it hears of them when its turn ends, unless it looks itself first.
             return;
         }
         let finished: Vec<Agent> = self.children(parent).into_iter().filter(|child| child.unreported).collect();

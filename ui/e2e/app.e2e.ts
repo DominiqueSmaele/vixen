@@ -1159,6 +1159,24 @@ test('a caught mail opens with its message and its links', async () => {
     expect(await page.clipped('#view-mail')).toEqual([]);
 });
 
+test('searching mail also finds words only its body says, and says so when nothing does', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail list');
+    const search = (text: string) =>
+        page.eval(`(() => { const search = document.querySelector('#mail-search'); search.value = ${JSON.stringify(text)}; search.dispatchEvent(new Event('input')); })()`);
+
+    // In the body's link, and nowhere the list shows.
+    await search('token=abc');
+    await page.waitFor(`document.querySelector('#mail-list')?.innerText.includes('Searching…')`, 'the search to be under way');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail to be found by its body');
+
+    await search('nowhere');
+    await page.waitFor(`document.querySelector('#mail-list')?.innerText.includes('No mail matches your search')`, 'nothing to be found');
+    await search('');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'every mail again');
+});
+
 test('Enter on a dialog’s focused Cancel cancels, and Enter on its confirming button confirms', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');
@@ -2068,6 +2086,23 @@ test('a database list that arrives after another server’s drawer opened stays 
     expect(await page.eval<string[]>(`[...document.querySelectorAll('#db-list .db-name')].map((name) => name.innerText)`)).toEqual(['analytics']);
     await page.eval(`window.vixenFake.release('take_snapshot')`);
     await page.waitFor(`!document.querySelector('#db-list [data-snapshot]:disabled')`, 'the snapshot to finish');
+});
+
+test('S3 storage gives an app its .env lines and gets a new bucket', async () => {
+    const page = await open({ storage: true });
+    await page.click('.nav-item[data-view="services"]');
+    await page.waitFor(`document.querySelector('[data-new-bucket="s3"]')`, 'the S3 card');
+    expect(await page.clipped('.service-card[data-service="s3"]')).toEqual([]);
+
+    await page.click('[data-new-bucket="s3"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog');
+    await page.type(' photos ');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_database').length === 1`, 'the bucket to be made');
+    expect(await page.calls('create_database')).toEqual([{ id: 's3', name: 'photos' }]);
+
+    await page.click('[data-env="s3"]');
+    await page.waitFor(`document.querySelector('#dialog-body')?.innerText.includes('AWS_SECRET_ACCESS_KEY=s3cret')`, 'its .env lines');
 });
 
 test('a service’s port and the outgoing server’s port are only saved when they are ports', async () => {
@@ -3539,4 +3574,36 @@ test('clicking /model opens the model menu and leaves it open', async () => {
     await page.waitFor(`document.querySelector('#model-slot .model-menu')`, 'the model menu');
     await page.eval(`new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))`);
     expect(await page.visible('#model-slot .model-menu')).toBe(true);
+});
+
+test('a task the Claude limit stopped says when it goes on, and can go on now or not at all', async () => {
+    const until = Math.floor(Date.now() / 1000) + 3600;
+    const stopped = agent({ id: 'stopped', project_id: 'shop', title: 'Work all night', limit_wait: { until, whole_plan: true } });
+    const held = agent({ id: 'held', project_id: 'shop', title: 'Next task', status: 'queued' });
+    const page = await open({ agents: [stopped, held], transcripts: { stopped: [], held: [] } }, { width: 1000, height: 700 });
+    expect(await page.text('.task-card[data-agent="stopped"] .card-status')).toContain('Waiting');
+
+    await page.click('.task-card[data-agent="stopped"]');
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Stopped at the Claude limit. Goes on')`, 'when it goes on');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    await page.click('[data-action="continue"]');
+    await page.click('[data-action="cancel-limit-wait"]');
+    expect(await page.calls('continue_agent')).toEqual([{ id: 'stopped' }]);
+    expect(await page.calls('cancel_limit_wait')).toEqual([{ id: 'stopped' }]);
+
+    await page.click('.task-card[data-agent="held"]');
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Starts once the Claude limit resets')`, 'what the queued task waits for');
+    await page.click('.task-card[data-agent="stopped"]');
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Stopped at')`, 'the stopped task again');
+});
+
+test('going on after the Claude limit is on until turned off in Settings', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="continue_after_limit"]').getAttribute('aria-checked')`)).toBe('true');
+    await page.click('[data-toggle-pref="continue_after_limit"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the setting to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { continue_after_limit: boolean } };
+    expect(saved.preferences.continue_after_limit).toBe(false);
 });

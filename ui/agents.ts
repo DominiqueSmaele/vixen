@@ -320,6 +320,7 @@ function cardStatus(agent: AgentView): string {
     if (agent.status === 'preparing') return '<span class="card-status busy"><span class="spinner"></span> Setting up</span>';
     if (agent.status === 'queued') return `<span class="card-status">${agentIcons.clock} ${agent.after ? 'Waiting' : 'Queued'}</span>`;
     if (agent.status === 'working') return '<span class="card-status busy"><span class="spinner"></span> Working</span>';
+    if (agent.limit_wait) return `<span class="card-status" title="${escapeHtml(Agents.limitWaitLabel(agent.limit_wait))}">${agentIcons.clock} Waiting</span>`;
     if (agent.unseen) return `<span class="card-status ready">${agentIcons.checkCircle} Done</span>`;
     return `<span class="card-status">${escapeHtml(relativeTime(agent.updated_at))}</span>`;
 }
@@ -662,13 +663,16 @@ function statusLineHtml(agent: AgentView): string {
         case 'queued': {
             const first = agent.after ? agentState.agents.find((candidate) => candidate.id === agent.after) : null;
             const archivedFirst = agent.after ? agentState.archived.find((candidate) => candidate.id === agent.after) : null;
+            const limited = Agents.heldByLimitUntil(agent, agentState.agents, Settings.parseChoice(agentState.defaultModel).provider) !== null;
             const why = agent.after
                 ? first
                     ? `Starts once “${escapeHtml(first.title)}” is merged`
                     : archivedFirst
                       ? `Waits for “${escapeHtml(archivedFirst.title)}”, which is archived`
                       : 'The task it waited for was discarded'
-                : 'Starts when another agent finishes';
+                : limited
+                  ? 'Starts once the Claude limit resets'
+                  : 'Starts when another agent finishes';
             return `<div class="status-line">${agentIcons.clock} ${why}<button class="link-button" data-action="start-now">Start now</button></div>`;
         }
         case 'working': {
@@ -685,6 +689,9 @@ function statusLineHtml(agent: AgentView): string {
             if (Agents.budgetState(agent)?.reached) {
                 const step = agentState.budgetStep;
                 return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${escapeHtml(Agents.formatCost(step))} more</button></div>`;
+            }
+            if (agent.limit_wait) {
+                return `<div class="status-line">${agentIcons.clock} ${escapeHtml(Agents.limitWaitLabel(agent.limit_wait))}<button class="link-button" data-action="continue">Continue now</button><button class="link-button" data-action="cancel-limit-wait" title="Leave it stopped after the reset">Cancel</button></div>`;
             }
             const ending = Agents.pullRequestEnding(agent);
             if (ending) {
@@ -3187,6 +3194,9 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'continue':
             if (agent) call('continue_agent', { id: agent.id }).catch(() => {});
+            break;
+        case 'cancel-limit-wait':
+            if (agent) call('cancel_limit_wait', { id: agent.id }).catch(() => {});
             break;
         case 'start-now':
             if (agent) call('start_agent_now', { id: agent.id }).catch(() => {});

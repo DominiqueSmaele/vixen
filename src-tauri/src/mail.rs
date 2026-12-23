@@ -1,9 +1,10 @@
 use base64::Engine;
 use mail_parser::{AddressList, Message, MessageParser};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// What the inbox list shows. Stored next to the raw `.eml` as `<id>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
@@ -57,6 +58,10 @@ const MAX_KEPT: usize = 1000;
 /// up to 50 MB.
 const MAX_KEPT_BYTES: usize = 500 * 1024 * 1024;
 
+/// How many characters of a mail's body a search looks through; only a mail that carries a
+/// file as its text comes near.
+const MAX_SEARCHED: usize = 1_000_000;
+
 /// Kinds of file that run a program, install something or point at one when opened, so an
 /// attachment of these kinds is only ever saved, never opened for the user.
 const RISKY_TO_OPEN: &[&str] = &[
@@ -96,6 +101,9 @@ pub struct MailStore {
     dir: PathBuf,
     mails: Mutex<Vec<MailSummary>>,
     counter: AtomicU64,
+    /// What a search looks through in each mail's body, by id, once a search read it. Taken
+    /// after `mails` or on its own, never before it.
+    bodies: Mutex<HashMap<String, Arc<str>>>,
     namer: OnceLock<InboxNamer>,
     /// How many mails are kept, at least one.
     limit: usize,
@@ -148,7 +156,7 @@ impl MailStore {
         // Newest first, by the moment it came: the text's offset changes with the clocks.
         mails.sort_by_key(|mail| std::cmp::Reverse(arrival(mail)));
 
-        let store = Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0), namer: OnceLock::new(), limit: limit.max(1), max_bytes };
+        let store = Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0), bodies: Mutex::new(HashMap::new()), namer: OnceLock::new(), limit: limit.max(1), max_bytes };
         // Mail caught before there was a limit, or under a higher one.
         store.prune();
         store
@@ -182,6 +190,32 @@ impl MailStore {
 
     pub fn list(&self) -> Vec<MailSummary> {
         self.mails.lock().unwrap().clone()
+    }
+
+    /// The ids of the mails whose body says `query`, newest first, whatever the capitals and
+    /// line breaks. An empty query finds nothing.
+    pub fn search_bodies(&self, query: &str) -> Vec<String> {
+        let query = collapse_whitespace(query).to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<String> = self.mails.lock().unwrap().iter().map(|mail| mail.id.clone()).collect();
+        let found: Vec<String> = ids.into_iter().filter(|id| self.searched_body(id).is_some_and(|body| body.contains(&query))).collect();
+        // A mail deleted while it was read would keep its text here for good.
+        let mails = self.mails.lock().unwrap();
+        let there: std::collections::HashSet<&str> = mails.iter().map(|mail| mail.id.as_str()).collect();
+        self.bodies.lock().unwrap().retain(|id, _| there.contains(id.as_str()));
+        found.into_iter().filter(|id| there.contains(id.as_str())).collect()
+    }
+
+    /// A mail's body as a search reads it. Kept, so only the first search reads every mail from disk.
+    fn searched_body(&self, id: &str) -> Option<Arc<str>> {
+        if let Some(body) = self.bodies.lock().unwrap().get(id) {
+            return Some(body.clone());
+        }
+        let body: Arc<str> = searchable(&MessageParser::new().parse(&self.raw(id).ok()?)?).into();
+        self.bodies.lock().unwrap().insert(id.to_string(), body.clone());
+        Some(body)
     }
 
     pub fn unread_count(&self) -> usize {
@@ -320,6 +354,7 @@ impl MailStore {
     fn remove_files(&self, id: &str) {
         let _ = std::fs::remove_file(self.summary_path(id));
         let _ = std::fs::remove_file(self.eml_path(id));
+        self.bodies.lock().unwrap().remove(id);
     }
 
     /// Delete the mail in `inbox`, or all mail with None.
@@ -475,6 +510,26 @@ fn is_risky_to_open(name: &str) -> bool {
         .is_some_and(|extension| RISKY_TO_OPEN.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
+/// The words of a mail's plain text and of what its HTML shows, in lower case on one line: the
+/// two versions may say different things.
+fn searchable(message: &Message) -> String {
+    let mut words = String::new();
+    for part in message.text_body().chain(message.html_body()) {
+        let text = match part.kind() {
+            mail_parser::PartKind::Text => part.text().map(std::borrow::Cow::into_owned),
+            mail_parser::PartKind::Html => part.text().map(|html| mail_parser::html_to_text(&html)),
+            _ => None,
+        };
+        // A mail with only one version offers it as both.
+        let text = collapse_whitespace(&text.unwrap_or_default()).to_lowercase();
+        if !words.contains(&text) {
+            words.push_str(&text);
+            words.push('\n');
+        }
+    }
+    words.chars().take(MAX_SEARCHED).collect()
+}
+
 fn collapse_whitespace(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -588,6 +643,42 @@ mod tests {
         let summary = store.add(raw.to_vec(), vec![], None).unwrap();
         let html = store.peek(&summary.id).unwrap().html.unwrap();
         assert!(html.contains("src=\"data:image/png;base64,aGk=\"") && html.contains("src=\"cid:logo2\""), "{html}");
+    }
+
+    #[test]
+    fn a_search_finds_words_deep_in_the_body_whatever_their_capitals_line_breaks_and_encoding() {
+        let store = MailStore::open(folder("search"));
+        let long = format!("Subject: Order\r\n\r\n{}\r\nYour voucher is\r\nPLUM-77.", "Thank you. ".repeat(100));
+        let order = store.add(long.into_bytes(), vec![], None).unwrap();
+        assert!(!order.preview.contains("voucher"), "past what the list shows");
+        // "Zoë" as quoted-printable, in HTML with a tag inside the sentence.
+        let html = "Subject: Lunch\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<style>.voucher{}</style><p>Meet with <b>Zo=C3=AB</b> at noon</p>";
+        let lunch = store.add(html.as_bytes().to_vec(), vec![], None).unwrap();
+
+        assert_eq!(store.search_bodies("voucher is plum-77"), std::slice::from_ref(&order.id), "not the style sheet's word");
+        assert_eq!(store.search_bodies("  ZOË at  NOON "), [lunch.id]);
+        assert!(store.search_bodies("nowhere").is_empty() && store.search_bodies("  ").is_empty());
+    }
+
+    #[test]
+    fn a_search_reads_both_versions_of_a_mail_but_not_its_attachments() {
+        let store = MailStore::open(folder("search-parts"));
+        let raw = "Subject: Both\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: multipart/alternative; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nOnly in plain\r\n--x\r\nContent-Type: text/html\r\n\r\n<p>Only in rich</p>\r\n--x--\r\n--m\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\r\nOnly in the file\r\n--m--\r\n";
+        let id = store.add(raw.as_bytes().to_vec(), vec![], None).unwrap().id;
+        assert_eq!(store.search_bodies("only in plain"), std::slice::from_ref(&id));
+        assert_eq!(store.search_bodies("only in rich"), [id]);
+        assert!(store.search_bodies("only in the file").is_empty());
+    }
+
+    #[test]
+    fn a_deleted_mail_is_no_longer_found_nor_kept_for_searching() {
+        let store = MailStore::open(folder("search-deleted"));
+        let gone = store.add(raw("Gone"), vec![], None).unwrap();
+        let stays = store.add(raw("Stays"), vec![], None).unwrap();
+        assert_eq!(store.search_bodies("hello"), [stays.id.clone(), gone.id.clone()], "newest first");
+        store.delete(&gone.id);
+        assert_eq!(store.search_bodies("hello"), std::slice::from_ref(&stays.id));
+        assert_eq!(store.bodies.lock().unwrap().keys().collect::<Vec<_>>(), [&stays.id]);
     }
 
     #[test]

@@ -400,7 +400,16 @@ function agentsSectionHtml(view: SettingsView): string {
                     dropdownHtml('compact_at', preferences.compact_at ?? '400000', Settings.compactAt),
                 ) +
                 rowHtml('Archive merged tasks', 'Keeps their conversation; otherwise merged tasks are deleted.', toggleHtml('archive_merged', preferences.archive_merged ?? true)) +
-                rowHtml('Keep the Mac awake', 'While a task works. A closed lid on battery still sleeps.', toggleHtml('keep_awake', preferences.keep_awake ?? true)),
+                rowHtml(
+                    'Keep the Mac awake',
+                    'Also while waiting for the Claude limit. A closed lid on battery still sleeps.',
+                    toggleHtml('keep_awake', preferences.keep_awake ?? true),
+                ) +
+                rowHtml(
+                    'Go on after the Claude limit',
+                    'Stopped and queued tasks continue once it resets.',
+                    toggleHtml('continue_after_limit', preferences.continue_after_limit ?? true),
+                ),
         ) +
         sectionHtml(
             'Instructions',

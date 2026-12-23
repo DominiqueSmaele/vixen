@@ -126,3 +126,16 @@ test('Bcc recipients are the envelope’s addresses named in neither To nor Cc, 
     expect(logic.bccRecipients(['a@example.com'], ['ada@example.com'], []), 'a different address that contains it').toEqual(['a@example.com']);
     expect(logic.bccRecipients(['cc@example.com'], [], ['"Team, CC" <cc@example.com>'])).toEqual([]);
 });
+
+test('a search finds a mail by its sender, recipient, subject and body, and only trusts the answer to that search', () => {
+    const order = { ...mail(null), id: 'order', subject: 'Your order', to: ['ann@example.com'] };
+    const reset = { ...mail(null), id: 'reset', subject: 'Reset your password', to: ['bob@example.com'] };
+    const found = (search: string, hits: logic.BodyHits | null = null) => logic.searchMails([order, reset], search, hits).map(({ id }) => id);
+
+    expect(found('')).toEqual(['order', 'reset']);
+    expect(found(' ANN@ ')).toEqual(['order']);
+    expect(found('voucher'), 'not answered yet').toEqual([]);
+    expect(found('voucher', { query: 'voucher', ids: new Set(['reset']) })).toEqual(['reset']);
+    expect(found('password', { query: 'password', ids: new Set(['order']) }), 'both, in the order they came').toEqual(['order', 'reset']);
+    expect(found('vouchers', { query: 'voucher', ids: new Set(['reset']) }), 'an answer to an earlier search').toEqual([]);
+});

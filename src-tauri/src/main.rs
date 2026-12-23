@@ -179,6 +179,14 @@ fn list_mails(store: State<Arc<MailStore>>) -> Vec<MailSummary> {
     store.list()
 }
 
+/// The ids of the mails whose body says `query`; the list itself holds the rest of what a search looks at.
+#[tauri::command]
+async fn search_mail_bodies(store: State<'_, Arc<MailStore>>, query: String) -> Result<Vec<String>, String> {
+    let store = store.inner().clone();
+    // The first search reads every mail from disk.
+    tauri::async_runtime::spawn_blocking(move || store.search_bodies(&query)).await.map_err(|e| format!("Couldn't search the mail: {e}"))
+}
+
 #[tauri::command]
 fn get_mail(app: AppHandle, store: State<Arc<MailStore>>, id: String) -> Result<MailDetail, String> {
     let detail = store.detail(&id);
@@ -839,6 +847,12 @@ fn revise_plan(manager: State<Arc<AgentManager>>, id: String, request_id: String
 #[tauri::command]
 fn continue_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.continue_agent(&id)
+}
+
+/// Leave a task the Claude limit stopped as it is, rather than have it go on after the reset.
+#[tauri::command]
+fn cancel_limit_wait(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.cancel_limit_wait(&id)
 }
 
 #[tauri::command]
@@ -1808,6 +1822,7 @@ fn main() {
             agents.refresh_all();
             agents.watch_pull_requests();
             agents.keep_awake();
+            agents.continue_after_limits();
             agents.keep_coding_tools_updated();
             let starter = agents.clone();
             let told = app.handle().clone();
@@ -1885,6 +1900,7 @@ fn main() {
             needs_setup,
             finish_setup,
             list_mails,
+            search_mail_bodies,
             get_mail,
             check_mail_links,
             save_relay,
@@ -1952,6 +1968,7 @@ fn main() {
             restore_checkpoint,
             fork_agent,
             continue_agent,
+            cancel_limit_wait,
             raise_budget,
             attachment_data,
             set_linear_key,

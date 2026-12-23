@@ -117,7 +117,7 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
         "agent_wait" => {
             let ids: Vec<String> = match input["ids"].as_array() {
                 Some(ids) if !ids.is_empty() => ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect(),
-                _ => agents.children(lead).into_iter().filter(|child| busy(child.status)).map(|child| child.id).collect(),
+                _ => agents.children(lead).into_iter().filter(|child| busy(child.status, child.limit_wait.is_some())).map(|child| child.id).collect(),
             };
             if ids.is_empty() {
                 return Ok("None of your agents is working.".into());
@@ -129,9 +129,9 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
             let started = Instant::now();
             loop {
                 let views: Vec<ChildView> = ids.iter().filter_map(|id| own(id).ok()).collect();
-                let done = views.iter().all(|view| !busy(view.status));
+                let done = views.iter().all(|view| !busy(view.status, view.waits_for_limit));
                 if done || started.elapsed() >= timeout {
-                    let settled: Vec<String> = views.iter().filter(|view| !busy(view.status)).map(|view| view.id.clone()).collect();
+                    let settled: Vec<String> = views.iter().filter(|view| !busy(view.status, view.waits_for_limit)).map(|view| view.id.clone()).collect();
                     agents.mark_reported(&settled);
                     let gone = ids.len() - views.len();
                     let mut out = if done {
@@ -142,7 +142,7 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
                             timeout.as_secs()
                         )
                     };
-                    out.push_str(&views.iter().map(|view| line(view, if busy(view.status) { 200 } else { 4_000 })).collect::<Vec<_>>().join("\n\n"));
+                    out.push_str(&views.iter().map(|view| line(view, if busy(view.status, view.waits_for_limit) { 200 } else { 4_000 })).collect::<Vec<_>>().join("\n\n"));
                     if gone > 0 {
                         out.push_str(&format!("\n\n{gone} of them no longer exist (merged or discarded)."));
                     }
@@ -169,6 +169,9 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
             if view.role != Role::Worker {
                 return Err("Only a worker's changes can be merged. A reviewer changes nothing.".into());
             }
+            if view.waits_for_limit {
+                return Err("It isn't done: the Claude limit stopped it part-way. It goes on by itself once that resets, and you'll be told when it finishes.".into());
+            }
             let message = text("message").ok_or("message is required: the commit message.")?;
             agents.merge(&view.id, &message).await
         }
@@ -183,8 +186,9 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
     }
 }
 
-fn busy(status: AgentStatus) -> bool {
-    matches!(status, AgentStatus::Queued | AgentStatus::Preparing | AgentStatus::Working)
+/// Not done yet: at work, waiting to start, or stopped at the Claude limit until it resets.
+fn busy(status: AgentStatus, waits_for_limit: bool) -> bool {
+    waits_for_limit || matches!(status, AgentStatus::Queued | AgentStatus::Preparing | AgentStatus::Working)
 }
 
 fn line(view: &ChildView, max: usize) -> String {
@@ -193,6 +197,7 @@ fn line(view: &ChildView, max: usize) -> String {
         AgentStatus::Preparing => "preparing",
         AgentStatus::Working => "working",
         AgentStatus::NeedsYou => "needs_you (waiting for the user to allow something)",
+        AgentStatus::Idle if view.waits_for_limit => "stopped part-way at the user's Claude limit (goes on by itself once that resets)",
         AgentStatus::Idle => "idle (turn finished)",
         AgentStatus::Failed => "failed",
     };
