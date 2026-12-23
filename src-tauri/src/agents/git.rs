@@ -643,7 +643,8 @@ pub fn has_branch(repo: &Path, branch: &str) -> bool {
 /// Whether the worktree has changes that aren't committed, new files included. An error when
 /// git can't tell, which must never pass for a clean worktree.
 pub fn has_uncommitted_changes(worktree: &Path) -> Result<bool, String> {
-    run(worktree, &["status", "--porcelain"])
+    // Asked for outright: with `status.showUntrackedFiles=no` in the user's git settings, new files would be left out.
+    run(worktree, &["status", "--porcelain", "--untracked-files=normal"])
         .map(|status| !status.trim().is_empty())
         .map_err(|error| format!("Vixen couldn't tell whether the worktree has changes that aren't committed: {error}"))
 }
@@ -1109,5 +1110,14 @@ pub mod tests {
         // What Vixen's setting prevents: plain git runs it.
         Command::new("git").args(["status", "--porcelain"]).current_dir(&test.repo).output().unwrap();
         assert!(ran.exists(), "git without the setting runs the watcher, so the test can tell");
+    }
+
+    #[test]
+    fn new_files_count_as_uncommitted_when_the_users_git_hides_untracked_files() {
+        let test = TestRepo::new("hidden-untracked");
+        run(&test.repo, &["config", "status.showUntrackedFiles", "no"]).unwrap();
+        assert!(!has_uncommitted_changes(&test.repo).unwrap());
+        std::fs::write(test.repo.join("new.txt"), "work\n").unwrap();
+        assert!(has_uncommitted_changes(&test.repo).unwrap());
     }
 }

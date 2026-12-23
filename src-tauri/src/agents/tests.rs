@@ -4287,6 +4287,20 @@ async fn a_task_isnt_archived_when_git_cant_tell_whether_its_work_is_committed()
 }
 
 #[tokio::test]
+async fn archiving_keeps_new_files_when_the_users_git_hides_untracked_files() {
+    let fixture = Fixture::new("archive-hidden-untracked");
+    git::run(&fixture.test.repo, &["config", "status.showUntrackedFiles", "no"]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    fixture.manager.archive(&id).await.unwrap();
+    fixture.manager.restore(&id).unwrap();
+
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    assert_eq!(std::fs::read_to_string(back.worktree.join("made.txt")).unwrap(), "made\n");
+}
+
+#[tokio::test]
 async fn restoring_makes_the_worktree_again_on_its_branch_and_the_agent_carries_on_its_conversation() {
     let fixture = Fixture::new("archive-restore");
     let (view, _) = archivable(&fixture).await;
