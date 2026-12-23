@@ -100,6 +100,7 @@ const ready = agent({
     worktree: '/Users/me/.vixen/worktrees/shop/add-a-confirmation-page-after-signing-up',
     base_commit: 'abc123',
     cost_usd: 0.42,
+    context: { used: 63_000, limit: 150_000 },
     code_map_saved: { tokens: 120_000, cost_usd: 0.48 },
     env: {
         port: 8101,
@@ -362,6 +363,7 @@ const preferences: Preferences = {
     instructions: '',
     max_agents: '',
     agent_budget: '',
+    compact_at: '400000',
     watch_pull_requests: true,
     archive_merged: true,
     keep_awake: true,

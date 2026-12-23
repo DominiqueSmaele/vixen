@@ -49,6 +49,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         update_coding_tools: preferences.update_coding_tools,
         linear: key_of(config::LINEAR_ACCOUNT).map(|key| crate::agents::tickets::Linear { key, url: crate::agents::tickets::LINEAR_API.into() }),
         budget_usd: preferences.agent_budget.parse().ok().filter(|limit: &f64| *limit > 0.0),
+        compact_at: preferences.compact_at.parse().unwrap_or(crate::agents::DEFAULT_COMPACT_AT),
         endpoints,
         search: (!preferences.web_search.is_empty())
             .then(|| key_of(&config::search_account(&preferences.web_search)))

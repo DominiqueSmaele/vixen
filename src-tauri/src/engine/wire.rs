@@ -452,7 +452,7 @@ mod tests {
     static ALL: std::sync::LazyLock<Vec<Spec>> = std::sync::LazyLock::new(|| super::super::tools::TOOLS.iter().map(super::super::tools::Tool::spec).collect());
 
     fn endpoint(api: Api, kind: &'static str, url: &str) -> Endpoint {
-        Endpoint { api, kind, name: kind.into(), url: url.into(), headers: Vec::new(), models: Vec::new() }
+        Endpoint { api, kind, name: kind.into(), url: url.into(), headers: Vec::new(), models: Vec::new(), windows: std::collections::HashMap::new() }
     }
 
     fn ask<'a>(endpoint: &'a Endpoint, effort: Option<&'a str>) -> Ask<'a> {

@@ -22,7 +22,7 @@
 
 use super::cli::{self, GEMINI, Launching, Protocol, Reply, Setup};
 use super::cli_updates::Lease;
-use super::stream::{Event, Tokens, truncate};
+use super::stream::{Context, Event, Tokens, truncate};
 use super::{AgentManager, Runtime};
 use crate::engine::{Input, Message};
 use serde_json::{Value, json};
@@ -341,6 +341,10 @@ impl Gemini {
                 events.extend(call_ended(update));
                 events
             }
+            // ACP's report of how full the session is, for versions that send it.
+            Some("usage_update") => {
+                update["used"].as_u64().map(|used| Event::Context(Context { used, limit: update["size"].as_u64().filter(|size| *size > 0) })).into_iter().collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -523,6 +527,7 @@ mod tests {
             writable: Vec::new(),
             mcp: Some(McpAccess { url: "http://127.0.0.1:2580/mcp".into(), token: "secret".into(), allowed: Vec::new() }),
             fork: None,
+            compact_at: 400_000,
         }
     }
 
@@ -611,6 +616,14 @@ mod tests {
         let reply = gemini.read(&line(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error","data":{"details":"Invalid session identifier"}}}"#));
         assert_eq!(reply.send[0]["method"], "session/new");
         assert!(matches!(&reply.events[0], Event::Notice { is_error: false, .. }));
+    }
+
+    #[test]
+    fn reports_how_full_the_session_is() {
+        let mut gemini = ready(setup());
+        let reply =
+            gemini.read(&line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":53000,"size":1000000}}}"#));
+        assert_eq!(reply.events, [Event::Context(Context { used: 53_000, limit: Some(1_000_000) })]);
     }
 
     #[test]

@@ -265,6 +265,24 @@ test('an open agent’s bar holds only the model and send until its mode is chan
     expect(await page.clipped('#agent-composer')).toEqual([]);
 });
 
+test('the context meter fills as the chat grows, keeps what is being typed, and empties once it is summarized', async () => {
+    const chat = agent({ id: 'chat', project_id: 'shop', title: 'Long chat', base_commit: 'abc123' });
+    const page = await open({ agents: [chat] }, { width: 1000, height: 700 });
+    await openTask(page, 'chat');
+    await page.waitFor(`document.querySelector('#agent-composer')`);
+    expect(await page.eval<boolean>(`!!document.querySelector('.context-meter')`), 'nothing before the first reply').toBe(false);
+    await page.eval(`document.querySelector('#agent-input').value = 'Half a thought'`);
+
+    await page.emit('agent-changed', { ...chat, context: { used: 135_000, limit: 150_000 } });
+    await page.waitFor(`document.querySelector('.context-meter.high')?.innerText.includes('90%')`, 'a nearly full meter');
+    expect(await page.eval<string>(`document.querySelector('.context-meter').title`)).toBe('135k of 150k tokens. Summarized automatically when full.');
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('Half a thought');
+    expect(await page.clipped('#agent-composer')).toEqual([]);
+
+    await page.emit('agent-changed', { ...chat, context: { used: 6000, limit: 150_000 } });
+    await page.waitFor(`document.querySelector('.context-meter:not(.high)')?.innerText.includes('4%')`, 'the emptied meter');
+});
+
 test('the model button shows the provider’s mark and the version an alias last ran on', async () => {
     const opus = { provider: 'claude_code', model: 'opus' };
     const page = await open({
@@ -694,6 +712,15 @@ test('the terminal of a task that only reads waits for its worktree, then opens'
     await page.emit('agent-changed', { ...looking, looking: false, base_commit: 'def456', status: 'working' });
     await page.waitFor(`document.querySelector('#terminal-panel .xterm')`, 'the terminal to open');
     expect((await page.calls('open_terminal'))[0].id).toBe('looking');
+});
+
+test('long chats are summarized at 400k tokens unless Settings says otherwise', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    const button = `[...document.querySelectorAll('.setting-row, .settings-row, .row')].find((row) => row.innerText.includes('Summarize long chats at'))`;
+    await page.waitFor(button, 'the setting');
+    expect(await page.eval<string>(`${button}.innerText`)).toContain('400k tokens');
 });
 
 test('Allow all can be picked for a new task and in Settings', async () => {

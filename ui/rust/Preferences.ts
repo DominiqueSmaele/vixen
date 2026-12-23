@@ -47,6 +47,11 @@ max_agents: string,
  */
 agent_budget: string, 
 /**
+ * How many tokens a chat may hold before it is summarized: one of `COMPACT_AT`. Settings
+ * from before it could be picked get the default.
+ */
+compact_at: string, 
+/**
  * Tell agents about failed checks and comments on their pull requests.
  */
 watch_pull_requests: boolean, 

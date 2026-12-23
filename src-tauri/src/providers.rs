@@ -6,6 +6,7 @@
 use crate::clock::Stamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// How a provider wants its key sent.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, ts_rs::TS)]
@@ -395,6 +396,10 @@ pub struct Model {
     /// Typed in by the user rather than listed by the provider; kept across refreshes.
     #[serde(default)]
     pub custom: bool,
+    /// How many tokens it reads at once, when the provider's list says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context_window: Option<u64>,
 }
 
 /// One provider the user added. Several of the same kind are fine (a work and a personal key).
@@ -433,7 +438,7 @@ impl Provider {
         let missing: Vec<&Seed> = kind.seeds.iter().filter(|seed| !self.available.iter().any(|model| model.id == seed.id)).collect();
         for seed in &missing {
             let at = kind.seeds.iter().position(|other| other.id == seed.id).unwrap_or(0).min(self.available.len());
-            self.available.insert(at, Model { id: seed.id.into(), name: seed.name.into(), custom: false });
+            self.available.insert(at, Model { id: seed.id.into(), name: seed.name.into(), custom: false, context_window: None });
             let at = at.min(self.models.len());
             self.models.insert(at, seed.id.into());
         }
@@ -455,7 +460,7 @@ impl Provider {
     pub fn new(id: String, kind: &Kind, existing: &[Provider]) -> Self {
         let same = existing.iter().filter(|provider| provider.kind == kind.id).count();
         let name = if same == 0 { kind.name.to_string() } else { format!("{} {}", kind.name, same + 1) };
-        let available: Vec<Model> = kind.seeds.iter().map(|seed| Model { id: seed.id.into(), name: seed.name.into(), custom: false }).collect();
+        let available: Vec<Model> = kind.seeds.iter().map(|seed| Model { id: seed.id.into(), name: seed.name.into(), custom: false, context_window: None }).collect();
         Self {
             id,
             kind: kind.id.into(),
@@ -588,6 +593,13 @@ pub fn models_request(provider: &Provider, key: Option<&str>) -> (String, Vec<St
     (url, headers)
 }
 
+/// A listed model's context window, under the name each provider has for it.
+fn context_window(model: &Value) -> Option<u64> {
+    // OpenRouter and Together, Groq, Mistral, Anthropic, Google.
+    const NAMES: &[&str] = &["context_length", "context_window", "max_context_length", "max_input_tokens", "inputTokenLimit"];
+    NAMES.iter().find_map(|name| model[*name].as_u64()).filter(|window| *window > 0)
+}
+
 /// The models in a list-models answer, sorted, without duplicates.
 pub fn parse_models(listing: Listing, body: &str) -> Result<Vec<Model>, String> {
     let json: Value = serde_json::from_str(body).map_err(|_| "The provider didn't answer with a model list.".to_string())?;
@@ -602,6 +614,7 @@ pub fn parse_models(listing: Listing, body: &str) -> Result<Vec<Model>, String> 
                 id: text(item, "id"),
                 name: [text(item, "display_name"), text(item, "name")].into_iter().find(|name| !name.is_empty()).unwrap_or_default(),
                 custom: false,
+                context_window: context_window(item),
             })
             .collect(),
         Listing::Google => json
@@ -613,14 +626,19 @@ pub fn parse_models(listing: Listing, body: &str) -> Result<Vec<Model>, String> 
                 // Embedding and other models that can't chat are left out.
                 item.get("supportedGenerationMethods").and_then(Value::as_array).is_none_or(|methods| methods.iter().any(|method| method == "generateContent"))
             })
-            .map(|item| Model { id: text(item, "name").trim_start_matches("models/").to_string(), name: text(item, "displayName"), custom: false })
+            .map(|item| Model {
+                id: text(item, "name").trim_start_matches("models/").to_string(),
+                name: text(item, "displayName"),
+                custom: false,
+                context_window: context_window(item),
+            })
             .collect(),
         Listing::Ollama => json
             .get("models")
             .and_then(Value::as_array)
             .ok_or("Ollama didn't answer with a model list.")?
             .iter()
-            .map(|item| Model { id: text(item, "name"), name: String::new(), custom: false })
+            .map(|item| Model { id: text(item, "name"), name: String::new(), custom: false, context_window: None })
             .collect(),
     };
     models.retain(|model| validate_model_id(&model.id).is_ok());
@@ -710,6 +728,8 @@ pub struct Endpoint {
     pub headers: Vec<(String, String)>,
     /// The models the user turned on for this provider: the ones a Task subagent may run on.
     pub models: Vec<String>,
+    /// The context windows of its models, by model id, where its list says.
+    pub windows: HashMap<String, u64>,
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -732,6 +752,7 @@ pub fn endpoint(provider: &Provider, key: Option<&str>) -> Option<Endpoint> {
         url: format!("{}{}", provider.base_url(), kind.chat_path),
         headers: auth_headers(kind, key),
         models: provider.models.clone(),
+        windows: provider.available.iter().filter_map(|model| Some((model.id.clone(), model.context_window?))).collect(),
     })
 }
 
@@ -848,7 +869,7 @@ mod tests {
         assert!(proxied.validate(&claude).is_err());
 
         let mut custom = claude.clone();
-        custom.available.push(Model { id: "claude-opus-5-5".into(), name: String::new(), custom: true });
+        custom.available.push(Model { id: "claude-opus-5-5".into(), name: String::new(), custom: true, context_window: None });
         custom.models.push("claude-opus-5-5".into());
         assert!(custom.validate(&claude).is_ok());
     }
@@ -877,13 +898,13 @@ mod tests {
     #[test]
     fn a_refresh_keeps_custom_models_and_drops_vanished_ones() {
         let mut provider = provider("openai");
-        provider.available.push(Model { id: "my-finetune".into(), name: String::new(), custom: true });
+        provider.available.push(Model { id: "my-finetune".into(), name: String::new(), custom: true, context_window: None });
         provider.models = vec!["gpt-5".into(), "o3".into(), "my-finetune".into()];
 
         provider.take_listing(vec![
-            Model { id: "gpt-5".into(), name: String::new(), custom: false },
-            Model { id: "gpt-5-2025-08-07".into(), name: String::new(), custom: false },
-            Model { id: "gpt-5".into(), name: String::new(), custom: false },
+            Model { id: "gpt-5".into(), name: String::new(), custom: false, context_window: None },
+            Model { id: "gpt-5-2025-08-07".into(), name: String::new(), custom: false, context_window: None },
+            Model { id: "gpt-5".into(), name: String::new(), custom: false, context_window: None },
         ]);
 
         let ids: Vec<&str> = provider.available.iter().map(|model| model.id.as_str()).collect();
@@ -952,6 +973,25 @@ mod tests {
 
         assert!(parse_models(Listing::Data, "<html>").is_err());
         assert!(parse_models(Listing::Data, r#"{"models":[]}"#).is_err());
+    }
+
+    #[test]
+    fn a_models_context_window_is_read_under_each_providers_name_for_it() {
+        let listed = r#"{"data":[{"id":"a","context_length":128000},{"id":"b","max_input_tokens":200000},{"id":"c","context_window":0},{"id":"d"}]}"#;
+        let windows: Vec<Option<u64>> = parse_models(Listing::Data, listed).unwrap().into_iter().map(|model| model.context_window).collect();
+        assert_eq!(windows, [Some(128_000), Some(200_000), None, None]);
+        let google = r#"{"models":[{"name":"models/gemini-2.5-pro","inputTokenLimit":1048576}]}"#;
+        assert_eq!(parse_models(Listing::Google, google).unwrap()[0].context_window, Some(1_048_576));
+
+        let mut provider = provider("openrouter");
+        provider.take_listing(parse_models(Listing::Data, listed).unwrap());
+        assert_eq!(endpoint(&provider, None).unwrap().windows, HashMap::from([("a".to_string(), 128_000), ("b".to_string(), 200_000)]));
+    }
+
+    #[test]
+    fn a_model_saved_before_context_windows_loads_without_one() {
+        let saved: Model = serde_json::from_str(r#"{"id":"gpt-5","name":"GPT-5","custom":false}"#).unwrap();
+        assert_eq!((saved.id.as_str(), saved.context_window), ("gpt-5", None));
     }
 
     #[test]
