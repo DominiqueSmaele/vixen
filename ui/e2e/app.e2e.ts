@@ -1742,6 +1742,20 @@ test('a comment box opened on one task’s diff doesn’t follow to another task
     expect(await page.eval<boolean>(`!!document.querySelector('#comment-input')`), 'no box on the other diff').toBe(false);
 });
 
+test('a comment typed on the diff stays out of the message being written, which waits in the composer', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('#agent-input');
+    await page.type('Also add a test.');
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.activeElement?.id === 'comment-input'`, 'the comment box');
+    await page.type('Use the port from the environment.');
+    await page.click('[data-agent-view="chat"]');
+    await page.waitFor(`document.querySelector('#agent-input')`, 'the composer');
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('Also add a test.');
+});
+
 test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
     const page = await open();
     await page.eval(`(async () => {

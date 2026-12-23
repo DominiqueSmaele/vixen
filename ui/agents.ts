@@ -42,8 +42,8 @@ import { openCodeGraph } from './graph.ts';
 /** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
 type Upload = { media_type: string; data: string; url: string };
 
-/** The diff line a comment is being written on. */
-type CommentDraft = { agentId: string; path: string; line: number; side: 'old' | 'new'; code: string };
+/** The comment being written on a line of an agent's diff, with its text so far. */
+type CommentDraft = DiffComment & { agentId: string };
 
 /** The answer to a plan, while it's written: the mode picked (null: the one offered first), what to change, and the plan as edited (null: as written). */
 type PlanDraft = { mode: string | null; feedback: string; edit: string | null };
@@ -2752,8 +2752,8 @@ async function mergeAgentNow(): Promise<void> {
 /** Keep the comment written on a diff line, and close its box. */
 function addDiffComment(agent: AgentView): void {
     const draft = agentState.commentDraft;
-    const text = $<HTMLTextAreaElement>('#comment-input')?.value.trim();
     if (!draft || draft.agentId !== agent.id) return;
+    const text = draft.text.trim();
     if (text) agentState.diffComments[agent.id] = [...(agentState.diffComments[agent.id] ?? []), { path: draft.path, line: draft.line, side: draft.side, code: draft.code, text }];
     agentState.commentDraft = null;
     renderDiff();
@@ -3302,7 +3302,7 @@ function bindAgentEvents(): void {
         if (target.dataset.panelMenu && agent) openPanelMenu(target, agent);
         if (target.dataset.commentLine && agent) {
             const { commentPath: path = '', commentSide: side, commentCode: code = '' } = target.dataset;
-            agentState.commentDraft = { agentId: agent.id, path, line: Number(target.dataset.commentLine), side: side === 'old' ? 'old' : 'new', code };
+            agentState.commentDraft = { agentId: agent.id, path, line: Number(target.dataset.commentLine), side: side === 'old' ? 'old' : 'new', code, text: '' };
             renderDiff();
             return;
         }
@@ -3411,7 +3411,13 @@ function bindAgentEvents(): void {
             else draft.feedback = target.value;
             return;
         }
-        const key = target.id === 'new-agent-input' ? `new:${closest(event, 'form')?.dataset.project}` : selectedAgent()?.id;
+        if (target.id === 'comment-input') {
+            if (agentState.commentDraft) agentState.commentDraft.text = target.value;
+            return;
+        }
+        // Only the composers hold a message: any other box keeps its text itself.
+        const form = target.id === 'new-agent-input' || target.id === 'agent-input' ? closest(event, 'form.composer') : null;
+        const key = form ? composerKey(form) : undefined;
         if (key) agentState.drafts[key] = target.value;
     });
 
