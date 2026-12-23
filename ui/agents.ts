@@ -3,6 +3,8 @@
 
 import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
+import * as Comparisons from './comparisons-logic.ts';
+import { drawComparisons } from './comparisons.ts';
 import { Archive } from './archive-logic.ts';
 import { envEditorNote } from './env-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
@@ -72,7 +74,7 @@ type AgentState = {
     planDrafts: Record<string, PlanDraft>;
     attachments: Record<string, Upload[]>;
     imageUrls: Record<string, string>;
-    view: 'chat' | 'changes';
+    view: 'chat' | 'changes' | 'compare';
     diff: FileDiff[] | null;
     /** The files the diff shows, which merging gets back so it merges only those. */
     diffFingerprint: string | null;
@@ -241,6 +243,7 @@ const agentIcons = {
     editor: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4"/></svg>',
     terminal: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>',
     chat: '<svg viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/></svg>',
+    compare: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M12 2v20M6.5 12h2M15.5 12h2"/></svg>',
     diff: '<svg viewBox="0 0 24 24"><path d="M12 4v6M9 7h6M9 17h6"/><rect x="4" y="2" width="16" height="20" rx="3"/></svg>',
     panel: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>',
     check: '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>',
@@ -517,10 +520,7 @@ function renderAgentMain(): void {
                 ${forkedFromHtml(agent)}
             </div>
             <div class="toolbar">
-                <div class="segmented segmented-icons">
-                    <button data-agent-view="chat" class="${agentState.view === 'chat' ? 'active' : ''}" title="Conversation">${agentIcons.chat}</button>
-                    <button data-agent-view="changes" class="${agentState.view === 'changes' ? 'active' : ''}" title="Changes">${agentIcons.diff}</button>
-                </div>
+                <div class="segmented segmented-icons" id="view-tabs">${viewTabsHtml(agent)}</div>
                 <button class="icon-button ${agentState.terminalOpen ? 'active' : ''}" data-action="toggle-terminal" title="Terminal (⌘J)">${agentIcons.terminal}</button>
                 <button class="icon-button ${agentState.panelOpen ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
             </div>
@@ -542,9 +542,52 @@ function renderAgentMain(): void {
     if (agentState.view === 'chat') {
         renderTranscript(true);
         autosize($<HTMLTextAreaElement>('#agent-input'));
-    } else {
+    } else if (agentState.view === 'changes') {
         renderDiff({ place });
+    } else {
+        renderComparisons();
     }
+}
+
+/** The before and after pictures in an agent's conversation. */
+function comparisonsOf(agent: AgentView): Comparisons.Comparison[] {
+    return Comparisons.comparisons(agentState.transcripts[agent.id] ?? []);
+}
+
+/** The task's views: Before and after only once there's a picture in it. */
+function viewTabsHtml(agent: AgentView): string {
+    const tab = (view: AgentState['view'], title: string, icon: string) =>
+        `<button type="button" data-agent-view="${view}" class="${agentState.view === view ? 'active' : ''}" title="${title}">${icon}</button>`;
+    const compare = agentState.view === 'compare' || comparisonsOf(agent).length > 0;
+    return tab('chat', 'Conversation', agentIcons.chat) + tab('changes', 'Changes', agentIcons.diff) + (compare ? tab('compare', 'Before and after', agentIcons.compare) : '');
+}
+
+function renderComparisons(): void {
+    const body = $('#agent-body');
+    const agent = selectedAgent();
+    if (!body || !agent || agentState.view !== 'compare') return;
+    const list = comparisonsOf(agent);
+    if (!list.length) {
+        body.innerHTML = `
+            <div class="empty">
+                <div class="empty-icon">${agentIcons.compare}</div>
+                <div class="empty-title">Nothing to compare yet</div>
+                <div>The agent takes pictures when it changes how a page looks.</div>
+            </div>`;
+        return;
+    }
+    drawComparisons(body, agent.id, list);
+    loadImages(body);
+}
+
+/** Show a picture the agent just kept to compare: its tab, the panel's count and the view. */
+function noteCompared(entry: Entry): void {
+    const agent = selectedAgent();
+    if (!agent || entry.kind !== 'tool' || !entry.compared) return;
+    const tabs = $('#view-tabs');
+    if (tabs) tabs.innerHTML = viewTabsHtml(agent);
+    renderSidePanel();
+    renderComparisons();
 }
 
 /** An archived task: its conversation to read, and Restore or Delete. */
@@ -770,6 +813,7 @@ function savedRowHtml(agent: AgentView): string {
 /** The branch, finishing, pull request and changes: only once the agent has a worktree. */
 function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<typeof Agents.diffTotals> | null): string {
     const changed = totals && (totals.additions || totals.deletions);
+    const compared = comparisonsOf(agent).length;
     return `
             <div class="panel-row static" title="${escapeHtml(agent.branch)}, branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
             ${belowRowHtml(agent)}
@@ -777,7 +821,8 @@ function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<
             ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(Agents.pullRequestLabel(agent))}</span></a>` : ''}
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${changed ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : totals ? 'None' : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
-            </button>`;
+            </button>
+            ${compared ? `<button type="button" class="panel-row" data-agent-view="compare">${agentIcons.compare}<span>Before and after</span><span class="panel-value">${Comparisons.pagesLabel(compared)}</span></button>` : ''}`;
 }
 
 /** For a stacked task, the task it builds on, to open; it merges into that task's branch. */
@@ -3488,7 +3533,8 @@ function bindAgentEvents(): void {
             void answer(requestId, () => call('answer_permission', { id: agent.id, requestId, allow }));
         }
         if (target.dataset.agentView && target.dataset.agentView !== agentState.view) {
-            agentState.view = target.dataset.agentView === 'changes' ? 'changes' : 'chat';
+            const { agentView } = target.dataset;
+            agentState.view = agentView === 'changes' || agentView === 'compare' ? agentView : 'chat';
             renderAgentMain();
             if (agentState.view === 'changes') void loadDiff();
         }
@@ -3810,6 +3856,7 @@ async function listenToAgents(): Promise<void> {
         if (payload.agent_id === agentState.selectedAgentId) {
             renderTranscript();
             renderStatusLine();
+            noteCompared(payload.entry);
             // Changes keeps up while the agent works, not only when its turn ends.
             if (Agents.mayChangeFiles(payload.entry) && selectedAgent()?.base_commit) {
                 clearTimeout(diffRefresh);

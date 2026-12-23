@@ -7350,6 +7350,83 @@ async fn real_browser_screenshots_reach_the_model_and_claude_code() {
 }
 
 #[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_before_and_after_pictures_are_kept_to_compare() {
+    let site = crate::browser::tests::site().await;
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "browser_open", json!({ "url": format!("{site}/") }))),
+        (200, tool_reply("", "browser_screenshot", json!({"before": "Sign up"}))),
+        (200, tool_reply("", "browser_screenshot", json!({"after": "Sign-up form"}))),
+        (200, tool_reply("", "browser_screenshot", json!({"after": "sign up"}))),
+        (200, text_reply("The button is green now.")),
+    ])
+    .await;
+    let fixture = Fixture::new("browser-compare");
+    let (hub, _) = with_hub(&fixture, false).await;
+    hub.set_browser(crate::browser::tests::real_browser());
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Make the button green", Some(on_test("gpt-test")), None).unwrap().agent.id;
+    fixture.wait_until(|| api.count() >= 5).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    let kept: Vec<(comparison::Side, String, bool)> = fixture
+        .manager
+        .transcript(&id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Tool { image: Some(image), compared: Some(compared), .. } => Some((compared.side, compared.page, image.is_file())),
+            _ => None,
+        })
+        .collect();
+    let picture = |side, page: &str| (side, page.to_string(), true);
+    assert_eq!(kept, [picture(comparison::Side::Before, "Sign up"), picture(comparison::Side::After, "Sign-up form"), picture(comparison::Side::After, "sign up")]);
+    assert!(api.request(3).to_string().contains("Before pictures so far: “Sign up”"), "it hears that the names differ: {}", api.request(3));
+    assert_eq!(api.request(4).to_string().matches("There is no before picture").count(), 1, "and nothing once they match");
+    hub.browser().unwrap().stop().await;
+}
+
+#[tokio::test]
+async fn starting_the_app_before_the_first_change_sets_up_the_worktree_once() {
+    let fixture = Fixture::new("start-while-looking");
+    let (hub, port) = with_hub(&fixture, false).await;
+    fixture.manager.set_options(AgentOptions { worktree_when_needed: true, permission_mode: "auto".into(), ..AgentOptions::default() });
+    let dev_command = "exec python3 -m http.server $PORT --bind 127.0.0.1".into();
+    fixture.manager.save_project_settings(&fixture.project.id, setup::ProjectSettings { dev_command, ..setup::ProjectSettings::default() }).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Hello there").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(fixture.agent(&id).agent.looking);
+
+    let token = hub.token_for(&id);
+    let start = || mcp(port, &token, "tools/call", json!({"name": "dev_server", "arguments": {"action": "start"}}));
+    let (first, second) = tokio::join!(start(), start());
+    for answer in [&first, &second] {
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(stream::SET_UP_NOTE) || text.starts_with("The app answers at"), "{text}");
+    }
+    let view = fixture.agent(&id);
+    assert!(!view.agent.looking && !view.agent.base_commit.is_empty(), "{:?}", view.agent);
+    assert_eq!(branches(&fixture).lines().count(), 1, "one worktree, however many calls asked for it: {}", branches(&fixture));
+
+    let again = start().await;
+    assert!(again.to_string().contains("The app answers at http://127.0.0.1:"), "{again}");
+    fixture.manager.discard(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn starting_the_app_while_planning_sets_up_no_worktree() {
+    let fixture = Fixture::new("start-while-planning");
+    let (hub, port) = with_hub(&fixture, false).await;
+    fixture.manager.set_options(AgentOptions { worktree_when_needed: true, permission_mode: engine::plan::PLAN.into(), ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Hello there").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let answer = mcp(port, &hub.token_for(&id), "tools/call", json!({"name": "dev_server", "arguments": {"action": "start"}})).await;
+    assert!(answer.to_string().contains("isn't ready yet"), "{answer}");
+    assert!(fixture.agent(&id).agent.looking);
+    assert_eq!(branches(&fixture), "");
+}
+
+#[tokio::test]
 async fn a_claude_code_agent_on_vixens_tools_starts_without_its_own() {
     let fixture = Fixture::new("vixen-tools-start");
     let (hub, port) = with_hub(&fixture, true).await;

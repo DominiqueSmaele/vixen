@@ -276,8 +276,8 @@ impl AgentManager {
     fn adopt_images(&self, entry: Entry, from: &str, to: &str) -> Entry {
         match entry {
             Entry::User { text, images } => Entry::User { text, images: images.iter().map(|path| self.adopt_image(path, from, to)).collect() },
-            Entry::Tool { id, name, summary, input, output, is_error, image } => {
-                Entry::Tool { id, name, summary, input, output, is_error, image: image.map(|path| self.adopt_image(&path, from, to)) }
+            Entry::Tool { id, name, summary, input, output, is_error, image, compared } => {
+                Entry::Tool { id, name, summary, input, output, is_error, image: image.map(|path| self.adopt_image(&path, from, to)), compared }
             }
             other => other,
         }
@@ -450,7 +450,7 @@ mod tests {
     }
 
     fn edit(path: &str) -> Entry {
-        Entry::Tool { id: "t".into(), name: "Edit".into(), summary: path.into(), input: json!({}), output: Some("ok".into()), is_error: false, image: None }
+        Entry::Tool { id: "t".into(), name: "Edit".into(), summary: path.into(), input: json!({}), output: Some("ok".into()), is_error: false, image: None, compared: None }
     }
 
     #[test]

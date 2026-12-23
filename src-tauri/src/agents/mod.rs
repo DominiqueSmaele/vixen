@@ -15,6 +15,7 @@ pub mod cli_updates;
 mod codex;
 pub mod commands;
 mod commit;
+pub mod comparison;
 pub mod diff;
 pub mod disk;
 pub mod environment;
@@ -3646,6 +3647,13 @@ impl AgentManager {
             return true;
         }
         false
+    }
+
+    /// Whether an agent only looked so far and isn't planning, so running its app sets up its
+    /// worktree.
+    pub fn may_set_up(&self, id: &str) -> bool {
+        let settings_mode = self.options.lock().unwrap().permission_mode.clone();
+        self.with_agent(id, |saved| saved.agent.looking && saved.agent.permission_mode.as_deref().unwrap_or(&settings_mode) != engine::plan::PLAN).unwrap_or(false)
     }
 
     /// Set up the worktree of an agent that was only looking, and say so for the agent. It
