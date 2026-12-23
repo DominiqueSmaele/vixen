@@ -184,6 +184,7 @@ impl AgentManager {
             checkpoints: source.checkpoints.iter().filter(|checkpoint| checkpoint.entry < cut).cloned().collect(),
             note,
             interrupted: false,
+            limit_wait: None,
             looking: false,
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: super::pull_request::Watch::default(),

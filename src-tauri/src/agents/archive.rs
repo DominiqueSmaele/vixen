@@ -215,6 +215,7 @@ impl AgentManager {
             saved.agent.status = AgentStatus::Idle;
             saved.agent.merged = true;
             saved.agent.merge_when_ready.on = false;
+            saved.agent.limit_wait = None;
             saved.agent.archived = Some(Archived::now(Step::Done));
             saved.agent.env = AgentEnv::default();
             saved.transcript.push(Entry::Notice { text: "Merged and archived. This conversation is kept.".into(), is_error: false })
@@ -253,6 +254,7 @@ impl AgentManager {
             if matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou) {
                 saved.agent.status = AgentStatus::Idle;
             }
+            saved.agent.limit_wait = None;
             // A reviewer has no files of its own to save: the worktree is its author's.
             saved.agent.archived = Some(Archived::now(if saved.agent.role == Role::Reviewer { Step::Done } else { Step::Saving }));
             saved.agent.restoring = None;

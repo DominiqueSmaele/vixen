@@ -7,6 +7,7 @@ import type { Checkpoint } from "./Checkpoint.ts";
 import type { CodeMapSaved } from "./CodeMapSaved.ts";
 import type { Context } from "./Context.ts";
 import type { ForkedFrom } from "./ForkedFrom.ts";
+import type { LimitWait } from "./LimitWait.ts";
 import type { MergeWhenReady } from "./MergeWhenReady.ts";
 import type { ModelChoice } from "./ModelChoice.ts";
 import type { Role } from "./Role.ts";
@@ -143,6 +144,10 @@ note: string | null,
  * Vixen closed during its last turn, which stopped part-way.
  */
 interrupted: boolean, 
+/**
+ * The Claude limit stopped its last turn part-way: Vixen has it go on once that resets.
+ */
+limit_wait: LimitWait | null, 
 /**
  * Only looking so far: it reads the project in place, from the empty folder its
  * worktree will be in, and Vixen sets the worktree up the first time it changes something.

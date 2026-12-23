@@ -222,8 +222,35 @@ function statusInfo(agent: AgentView): StatusInfo {
         case 'failed':
             return { label: 'Failed', tone: 'error' };
         default:
+            if (agent.limit_wait) return { label: 'Waiting for the Claude limit', tone: 'idle' };
             return agent.unseen ? { label: 'Ready for review', tone: 'ready' } : { label: 'Idle', tone: 'idle' };
     }
+}
+
+/** What a task the Claude limit stopped says: when it goes on. */
+export function limitWaitLabel(wait: { until: number }, now = new Date()): string {
+    const at = new Date(wait.until * 1000);
+    if (at <= now) return 'Stopped at the Claude limit. Goes on in a moment.';
+    const time = at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const day = at.toDateString() === now.toDateString() ? '' : `${at.toLocaleDateString([], { weekday: 'long' })} `;
+    return `Stopped at the Claude limit. Goes on ${day}at ${time}.`;
+}
+
+/**
+ * When a waiting task can start, in Unix seconds, if the Claude limit is what holds it: it would
+ * run on Claude Code's sign-in, and that plan's limit stopped another task. Null otherwise.
+ */
+export function heldByLimitUntil(
+    agent: Pick<AgentView, 'choice'>,
+    agents: Pick<AgentView, 'limit_wait' | 'archived'>[],
+    defaultProvider: string,
+    nowSeconds = Date.now() / 1000,
+): number | null {
+    const provider = agent.choice ? agent.choice.provider : defaultProvider;
+    if (provider !== '' && provider !== 'claude_code') return null;
+    const waits = agents.filter((other) => !other.archived && other.limit_wait?.whole_plan).map((other) => other.limit_wait?.until ?? 0);
+    const until = Math.max(0, ...waits);
+    return until > nowSeconds ? until : null;
 }
 
 function needsAttention(agent: AgentView): boolean {
@@ -308,12 +335,12 @@ const REVIEWING: AgentView['status'][] = ['preparing', 'working', 'queued', 'nee
  * Whether a reviewer of the agent is still running. An agent has at most one running reviewer,
  * as the backend's `review` keeps it: a finished, failed, discarded or archived one doesn't count.
  */
-function isBeingReviewed(agent: Pick<AgentView, 'id'>, agents: Pick<AgentView, 'role' | 'parent_id' | 'archived' | 'status'>[]): boolean {
-    return agents.some((other) => other.role === 'reviewer' && other.parent_id === agent.id && !other.archived && REVIEWING.includes(other.status));
+function isBeingReviewed(agent: Pick<AgentView, 'id'>, agents: Pick<AgentView, 'role' | 'parent_id' | 'archived' | 'status' | 'limit_wait'>[]): boolean {
+    return agents.some((other) => other.role === 'reviewer' && other.parent_id === agent.id && !other.archived && (!!other.limit_wait || REVIEWING.includes(other.status)));
 }
 
 /** Review Changes is offered once the agent is done and no review of it is still running. */
-function canReview(agent: AgentView, agents: Pick<AgentView, 'role' | 'parent_id' | 'archived' | 'status'>[]): boolean {
+function canReview(agent: AgentView, agents: Pick<AgentView, 'role' | 'parent_id' | 'archived' | 'status' | 'limit_wait'>[]): boolean {
     return agent.role !== 'reviewer' && canFinish(agent) && !isBeingReviewed(agent, agents);
 }
 
@@ -756,6 +783,8 @@ function sectionFamilies(agents: AgentView[]): Sections {
         if (family.agent.status === 'queued') sections.queued.push(family);
         else if (members.some((agent) => agent.status === 'needs_you' || (agent.status === 'failed' && agent.unseen))) sections.attention.push(family);
         else if (members.some((agent) => agent.status === 'working' || agent.status === 'preparing')) sections.working.push(family);
+        // Stopped at the Claude limit: it waits to go on, as a queued one does to start.
+        else if (members.some((agent) => agent.limit_wait)) sections.queued.push(family);
         else if (members.some((agent) => agent.unseen)) sections.ready.push(family);
         else sections.settled.push(family);
     }

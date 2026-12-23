@@ -849,6 +849,12 @@ fn continue_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), S
     manager.continue_agent(&id)
 }
 
+/// Leave a task the Claude limit stopped as it is, rather than have it go on after the reset.
+#[tauri::command]
+fn cancel_limit_wait(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.cancel_limit_wait(&id)
+}
+
 #[tauri::command]
 fn list_templates(state: State<AppState>) -> Vec<config::Template> {
     state.config.lock().unwrap().templates.clone()
@@ -1816,6 +1822,7 @@ fn main() {
             agents.refresh_all();
             agents.watch_pull_requests();
             agents.keep_awake();
+            agents.continue_after_limits();
             agents.keep_coding_tools_updated();
             let starter = agents.clone();
             let told = app.handle().clone();
@@ -1961,6 +1968,7 @@ fn main() {
             restore_checkpoint,
             fork_agent,
             continue_agent,
+            cancel_limit_wait,
             raise_budget,
             attachment_data,
             set_linear_key,
