@@ -2,7 +2,7 @@
 //! MySQL (two versions), PostgreSQL, Redis, Memcached, Typesense and MongoDB if they're
 //! missing and take minutes, so they're ignored unless asked for: `npm run test:services`.
 
-use super::{ServiceEvents, ServiceManager, ServiceView, Status};
+use super::{Created, ServiceEvents, ServiceManager, ServiceView, Status};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -84,6 +84,11 @@ async fn snapshot_round_trip(id: &str) {
     running(&manager, id).await;
 
     manager.create_database(id, "shop").await.unwrap();
+    // An agent never gets it, as its database is dropped with it.
+    let port = port(&manager, id);
+    assert_eq!(manager.create_agent_database(port, "shop").await, Ok(Created::Taken));
+    assert_eq!(manager.create_agent_database(port, "shop_task").await, Ok(Created::Made));
+    manager.drop_agent_database(port, "shop_task").await.unwrap();
     sql(&manager, id, "shop", "CREATE TABLE orders (id INT); INSERT INTO orders VALUES (1), (2);").await;
     let snapshot = manager.take_snapshot(id, "shop").await.unwrap();
     assert!(snapshot.size > 0, "the dump has something in it");

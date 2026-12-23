@@ -47,7 +47,7 @@ use crate::providers::Endpoint;
 pub use archive::ArchivedTask;
 pub use attachments::Upload;
 pub use checkpoint::Checkpoint;
-use environment::{AgentEnv, Database};
+use environment::{AgentEnv, Created, Database};
 pub use fork::{ForkedFrom, SessionFork};
 pub use projects::SCRATCH_ID;
 pub use search::ConversationHit;
@@ -69,6 +69,8 @@ const STDERR_LINES: usize = 30;
 const DEV_LOG_LINES: usize = 500;
 /// How long a preview waits for the app to start listening.
 const DEV_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How many names to try for an agent's database when the first ones are taken.
+const DATABASE_TRIES: u32 = 20;
 /// How often Vixen lets go of project code maps that no lookup has used for a while.
 const CODE_MAP_CHECK: std::time::Duration = std::time::Duration::from_mins(5);
 /// How long a Claude Code process left by a Vixen that crashed gets to stop before it's killed.
@@ -83,8 +85,9 @@ pub trait Host: Send + Sync + 'static {
     fn smtp_port(&self) -> Option<u16> {
         None
     }
-    /// Create a database on the local server listening on its port.
-    fn create_database(&self, _database: &Database) -> BoxFuture<'static, Result<(), String>> {
+    /// Create a database on the local server listening on its port, unless there's one of that
+    /// name already: an agent's database is dropped with it, so it's never one from before.
+    fn create_database(&self, _database: &Database) -> BoxFuture<'static, Result<Created, String>> {
         Box::pin(async { Err("Vixen's services aren't available.".to_string()) })
     }
     /// Drop a database Vixen made for an agent.
@@ -2049,7 +2052,9 @@ impl AgentManager {
 
     /// Give back what the agent's app was given: its database goes.
     async fn release(&self, id: &str) {
-        let Ok(Some(database)) = self.with_agent(id, |saved| saved.agent.env.database.clone()) else { return };
+        // Forgotten before it's dropped, so it's dropped once: by a second time, another
+        // task or the user may have a database of that name.
+        let Ok(Some(database)) = self.update(id, |saved| saved.agent.env.database.take()) else { return };
         let _ = self.host.drop_database(&database).await;
     }
 
@@ -2537,6 +2542,8 @@ impl AgentManager {
             return Err(self.undo_discarded_setup(&project.path, &worktree, &own_branch, None).await);
         }
 
+        // One from a setup that stopped part-way: a new one takes its place.
+        self.release(id).await;
         let (env, problems) = self.give_environment(id, &worktree, &project.settings).await;
         let index = self.update(id, |saved| {
             // The agent reports resolved paths (/private/var, not /var); match them in summaries.
@@ -2618,29 +2625,43 @@ impl AgentManager {
         let env_file = worktree.join(".env");
         let Ok(text) = std::fs::read_to_string(&env_file) else { return (env, problems) };
 
-        let mut plan = environment::plan(&environment::Inputs {
-            env: &text,
-            slug: &slug,
-            port: env.port.unwrap_or(environment::FIRST_PORT),
-            smtp_port: self.host.smtp_port(),
-            own_database: settings.own_database,
-            redis_db,
-        });
+        let smtp_port = self.host.smtp_port();
+        let plan_with = |database_try| {
+            environment::plan(&environment::Inputs {
+                env: &text,
+                slug: &slug,
+                port: env.port.unwrap_or(environment::FIRST_PORT),
+                smtp_port,
+                own_database: settings.own_database,
+                database_try,
+                redis_db,
+            })
+        };
+        // The plan that names the database it got, so every key in the `.env` agrees with it.
+        let mut plan = plan_with(1);
+        let mut database_try = 1;
+        while let Some(database) = plan.database.take() {
+            let error = match self.host.create_database(&database).await {
+                Ok(Created::Made) => {
+                    env.database = Some(database);
+                    break;
+                }
+                Ok(Created::Taken) if database_try < DATABASE_TRIES => {
+                    database_try += 1;
+                    plan = plan_with(database_try);
+                    continue;
+                }
+                Ok(Created::Taken) => format!("“{}” and the names before it are taken. Delete the databases you no longer need in Services.", database.name),
+                Err(error) => error,
+            };
+            plan.changes.retain(|(_, value)| !value.contains(&database.name));
+            problems.push(format!("Couldn't give this agent its own database, so it shares the project's: {error}"));
+        }
         if env.port.is_none() {
             // Without a port of its own the app keeps its usual address.
             let address_keys: Vec<String> =
                 plan.changes.iter().filter(|(_, value)| value.starts_with("http://127.0.0.1:") || value.parse::<u16>().is_ok()).map(|(key, _)| key.clone()).collect();
             plan.changes.retain(|(key, _)| !address_keys.contains(key));
-        }
-        if let Some(database) = plan.database.take() {
-            match self.host.create_database(&database).await {
-                Ok(()) => env.database = Some(database),
-                Err(error) => {
-                    let name = database.name.clone();
-                    plan.changes.retain(|(_, value)| !value.contains(&name));
-                    problems.push(format!("Couldn't give this agent its own database, so it shares the project's: {error}"));
-                }
-            }
         }
         // Apps that take webhooks read their address from here; Vixen keeps it up to date while
         // the tunnel is on. The .env copied from the project's checkout may hold the project's

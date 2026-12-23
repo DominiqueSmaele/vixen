@@ -568,16 +568,10 @@ impl agents::Host for TauriHost {
     }
 
     /// On the local server listening on the database's port; started first if it's stopped.
-    fn create_database(&self, database: &agents::environment::Database) -> engine::tools::BoxFuture<'static, Result<(), String>> {
+    fn create_database(&self, database: &agents::environment::Database) -> engine::tools::BoxFuture<'static, Result<agents::environment::Created, String>> {
         let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
         let database = database.clone();
-        Box::pin(async move {
-            let id = manager
-                .id_on_port(database.port)
-                .ok_or_else(|| format!("No Vixen service listens on port {}. Run the database in Vixen's Services to give agents their own.", database.port))?;
-            manager.ensure_running(&id).await?;
-            manager.create_database(&id, &database.name).await.map(|_| ())
-        })
+        Box::pin(async move { manager.create_agent_database(database.port, &database.name).await })
     }
 
     fn drop_database(&self, database: &agents::environment::Database) -> engine::tools::BoxFuture<'static, Result<(), String>> {
