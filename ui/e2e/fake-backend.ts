@@ -366,6 +366,7 @@ const preferences: Preferences = {
     compact_at: '400000',
     watch_pull_requests: true,
     archive_merged: true,
+    archive_merged_on_github: false,
     keep_awake: true,
     subagent_model: '',
     clear_leftover_folders: true,

@@ -400,6 +400,11 @@ function agentsSectionHtml(view: SettingsView): string {
                     dropdownHtml('compact_at', preferences.compact_at ?? '400000', Settings.compactAt),
                 ) +
                 rowHtml('Archive merged tasks', 'Keeps their conversation; otherwise merged tasks are deleted.', toggleHtml('archive_merged', preferences.archive_merged ?? true)) +
+                rowHtml(
+                    'Archive tasks merged on GitHub',
+                    'Once idle. Needs “GitHub pull requests” switched on.',
+                    toggleHtml('archive_merged_on_github', preferences.archive_merged_on_github ?? false),
+                ) +
                 rowHtml('Keep the Mac awake', 'While a task works. A closed lid on battery still sleeps.', toggleHtml('keep_awake', preferences.keep_awake ?? true)),
         ) +
         sectionHtml(

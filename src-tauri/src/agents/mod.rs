@@ -703,6 +703,8 @@ pub struct AgentOptions {
     pub watch_pull_requests: bool,
     /// A merged task goes into the archive with its conversation, rather than away for good.
     pub archive_merged: bool,
+    /// A task whose pull request was merged on GitHub goes into the archive once it's idle.
+    pub archive_merged_on_github: bool,
     /// Keep the Mac from going to sleep while a task works.
     pub keep_awake: bool,
     /// An agent picks the model of each Task subagent; otherwise they run on its own.
@@ -746,6 +748,7 @@ impl Default for AgentOptions {
             compact_at: DEFAULT_COMPACT_AT,
             watch_pull_requests: false,
             archive_merged: false,
+            archive_merged_on_github: false,
             keep_awake: false,
             subagents_pick_model: true,
             clear_leftover_folders: true,
@@ -1560,6 +1563,11 @@ impl AgentManager {
             "" => "Look at the attached image.",
             text => text,
         };
+        // The user goes on with a merged task, so it stays. Before looking whether it's being
+        // archived: either this comes first and it isn't, or the message is refused below.
+        if by_user {
+            self.keep_out_of_archive(id);
+        }
         // Only what the user wrote is read as a command.
         let compact = commands::compact_instructions(text).filter(|_| by_user && uploads.is_empty());
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone())?;

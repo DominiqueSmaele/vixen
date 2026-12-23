@@ -306,6 +306,9 @@ pub enum Alert {
     Finished,
     /// A task asks for permission, has a plan to approve, stopped with an error or failed.
     NeedsYou,
+    /// A task's pull request was found merged on GitHub: shown without a sound, as no task
+    /// just finished or needs the user.
+    MergedOnGitHub,
 }
 
 /// The choices on the Settings page.
@@ -351,6 +354,10 @@ pub struct Preferences {
     /// Keep a merged task's conversation in the archive, rather than deleting the task.
     #[serde(default = "yes")]
     pub archive_merged: bool,
+    /// Archive a task by itself once its pull request was merged on GitHub. Off unless the user
+    /// turns it on, in older settings too.
+    #[serde(default)]
+    pub archive_merged_on_github: bool,
     /// Keep the Mac from going to sleep while a task works.
     #[serde(default = "yes")]
     pub keep_awake: bool,
@@ -432,6 +439,7 @@ impl Default for Preferences {
             compact_at: default_compact_at(),
             watch_pull_requests: true,
             archive_merged: true,
+            archive_merged_on_github: false,
             keep_awake: true,
             subagent_model: String::new(),
             clear_leftover_folders: true,
@@ -556,6 +564,7 @@ impl Preferences {
         match alert {
             Alert::Finished => &self.sound,
             Alert::NeedsYou => &self.needs_you_sound,
+            Alert::MergedOnGitHub => "",
         }
     }
 }
@@ -690,6 +699,7 @@ mod tests {
         assert_eq!(preferences.compact_at, "400000", "and long chats summarized at 400k");
         assert!(preferences.watch_pull_requests, "and pull requests watched");
         assert!(preferences.archive_merged, "and merged tasks kept in the archive");
+        assert!(!preferences.archive_merged_on_github, "and tasks merged on GitHub left for the user to archive");
         assert!(preferences.keep_awake, "and the Mac kept awake while tasks work");
         assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
         assert!(preferences.clear_leftover_folders, "and leftover folders cleared");

@@ -3022,6 +3022,17 @@ test('Settings keeps merged tasks in the archive until switched off', async () =
     expect(saved.preferences.archive_merged).toBe(false);
 });
 
+test('Settings archives tasks merged on GitHub once switched on', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="archive_merged_on_github"]').getAttribute('aria-checked')`)).toBe('false');
+    await page.click('[data-toggle-pref="archive_merged_on_github"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the preferences to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { archive_merged_on_github: boolean } };
+    expect(saved.preferences.archive_merged_on_github).toBe(true);
+});
+
 test('an archived task waits under Archived, a search finds it by what was said, and Restore brings it back', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');
