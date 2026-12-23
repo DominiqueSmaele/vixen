@@ -27,6 +27,8 @@ mod plan;
 mod projects;
 pub mod pull_request;
 mod queue;
+mod ratings;
+mod redo;
 mod review;
 mod savings;
 mod search;
@@ -53,6 +55,7 @@ pub use checkpoint::Checkpoint;
 use environment::{AgentEnv, Created, Database};
 pub use fork::{ForkedFrom, SessionFork};
 pub use projects::SCRATCH_ID;
+pub use ratings::{RatedReply, Writer};
 pub use search::ConversationHit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -330,6 +333,13 @@ pub struct Agent {
     /// Snapshots of its files from before each turn, to go back to.
     #[serde(default)]
     pub checkpoints: Vec<Checkpoint>,
+    /// The replies the user gave a thumbs up or down. None in agents saved before Vixen had them.
+    #[serde(default)]
+    pub ratings: Vec<RatedReply>,
+    /// The models its turns ran on, in order. Empty in agents saved before Vixen noted them.
+    #[serde(default)]
+    #[ts(skip)]
+    pub writers: Vec<Writer>,
     /// What Vixen tells the agent with the user's next message.
     #[serde(default)]
     pub note: Option<String>,
@@ -604,6 +614,10 @@ enum Sender {
     Vixen,
     /// Vixen, having a task the Claude limit stopped go on: only while it still waits.
     AfterLimit,
+    /// The user, asking again what the reply at `reply` answered: only while it is the last.
+    Redo {
+        reply: usize,
+    },
 }
 
 pub struct AgentManager {
@@ -1397,6 +1411,8 @@ impl AgentManager {
             base_conflicts: None,
             conflicts: BTreeMap::new(),
             checkpoints: Vec::new(),
+            ratings: Vec::new(),
+            writers: Vec::new(),
             note: None,
             interrupted: false,
             limit_wait: None,
@@ -1553,6 +1569,7 @@ impl AgentManager {
         if let Some(first) = first {
             // The conversation's first message: nothing comes before it.
             self.keep_checkpoint(id, first, self.snapshot(id), None);
+            self.note_writer(id, first);
         }
         // Set up and running: the screen still shows "Setting up" until it hears so.
         self.emit_agent(id);
@@ -1572,17 +1589,18 @@ impl AgentManager {
 
     /// Send a follow-up. A stopped agent (after a restart, or a crash) is resumed first.
     pub fn send(self: &Arc<Self>, id: &str, text: &str) -> Result<(), String> {
-        self.send_message(id, text, &[], Sender::Vixen)
+        self.send_message(id, text, &[], &[], Sender::Vixen)
     }
 
     /// Send what the user wrote, with any images. Only this gives the check its tries again:
     /// a lead, reviewer or pull request telling the agent to fix it doesn't.
     pub fn send_from_user(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload]) -> Result<(), String> {
-        self.send_message(id, text, uploads, Sender::User)
+        self.send_message(id, text, uploads, &[], Sender::User)
     }
 
-    fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], sender: Sender) -> Result<(), String> {
-        let by_user = sender == Sender::User;
+    /// Send a message with new images (`uploads`) and ones the conversation has already (`kept`).
+    fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], kept: &[PathBuf], sender: Sender) -> Result<(), String> {
+        let by_user = matches!(sender, Sender::User | Sender::Redo { .. });
         let text = match text.trim() {
             "" if uploads.is_empty() => return Ok(()),
             "" => "Look at the attached image.",
@@ -1643,7 +1661,7 @@ impl AgentManager {
         // A message that starts a turn gets a snapshot of the files from before it; one sent
         // while the agent works joins that turn.
         let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
-        let images = self.store_images(id, uploads)?;
+        let images = [kept.to_vec(), self.store_images(id, uploads)?].concat();
         let started = self.update(id, |saved| {
             // Looked at again as it's set: another message may have started a turn meanwhile.
             if compact.is_some() && matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou) {
@@ -1652,6 +1670,12 @@ impl AgentManager {
             // The same for a task that goes on after the limit: a message sent meanwhile, or
             // the user cancelling it, ended the wait.
             if sender == Sender::AfterLimit && saved.agent.limit_wait.is_none() {
+                return None;
+            }
+            // And for a reply redone: only once, and not when the task went on meanwhile.
+            if let Sender::Redo { reply } = sender
+                && !(matches!(saved.agent.status, AgentStatus::Idle | AgentStatus::Failed) && redo::is_last_reply(&saved.transcript.entries, reply))
+            {
                 return None;
             }
             saved.agent.limit_wait = None;
@@ -1664,8 +1688,16 @@ impl AgentManager {
             }
             Some((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone()))
         })?;
-        let (index, after) = started.ok_or(if sender == Sender::AfterLimit { limits::NOT_WAITING } else { commands::COMPACT_WHILE_BUSY })?;
+        let (index, after) = started.ok_or(match sender {
+            Sender::AfterLimit => limits::NOT_WAITING,
+            Sender::Redo { .. } => redo::MOVED_ON,
+            Sender::User | Sender::Vixen => commands::COMPACT_WHILE_BUSY,
+        })?;
         self.keep_checkpoint(id, index, snapshot, after);
+        // One sent while the agent works joins a turn whose model is noted already.
+        if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
+            self.note_writer(id, index);
+        }
         self.emit_entry(id, index);
         // From idle, failed or asking: later events of the turn don't change the status
         // again, so the screen hears now that it works.

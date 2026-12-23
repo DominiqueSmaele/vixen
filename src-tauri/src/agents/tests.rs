@@ -14,6 +14,7 @@ mod engine_replies;
 mod limits;
 mod outside_agents;
 mod races;
+mod redo;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
 /// such as the engine's pause before it asks again, and a busy machine runs them slower.
@@ -5363,6 +5364,8 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 base_conflicts: None,
                 conflicts: std::collections::BTreeMap::new(),
                 checkpoints: Vec::new(),
+                ratings: Vec::new(),
+                writers: Vec::new(),
                 note: None,
                 interrupted: false,
                 limit_wait: None,

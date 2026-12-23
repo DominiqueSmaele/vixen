@@ -236,6 +236,8 @@ impl AgentManager {
             base_conflicts: None,
             conflicts: std::collections::BTreeMap::new(),
             checkpoints: Vec::new(),
+            ratings: Vec::new(),
+            writers: Vec::new(),
             note: None,
             interrupted: false,
             limit_wait: None,

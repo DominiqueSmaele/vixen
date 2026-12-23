@@ -182,6 +182,9 @@ impl AgentManager {
             base_conflicts: None,
             conflicts: std::collections::BTreeMap::new(),
             checkpoints: source.checkpoints.iter().filter(|checkpoint| checkpoint.entry < cut).cloned().collect(),
+            // The source's ratings: counted there, and not again here.
+            ratings: Vec::new(),
+            writers: source.writers.iter().filter(|writer| writer.from < cut).cloned().collect(),
             note,
             interrupted: false,
             limit_wait: None,

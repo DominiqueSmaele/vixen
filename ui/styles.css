@@ -3777,7 +3777,8 @@ svg.provider-icon.plain {
     color: var(--text);
 }
 
-/* Copy sits under the agent's reply, on hover too, and says it copied with a check mark. */
+/* The buttons under the agent's reply show on hover too. Copy says it copied with a check mark,
+   and a thumb the user gave stays. */
 .message-actions {
     display: flex;
     height: 22px;
@@ -3785,6 +3786,7 @@ svg.provider-icon.plain {
 }
 
 .message-assistant:hover .message-restore,
+.message-restore.rated,
 .message-restore.copied {
     opacity: 1;
 }
@@ -3792,6 +3794,14 @@ svg.provider-icon.plain {
 .message-restore.copied,
 .message-restore.copied:hover {
     color: var(--green);
+}
+
+.message-restore.rated {
+    color: var(--text);
+}
+
+.message-restore.rated svg {
+    fill: color-mix(in srgb, currentColor 30%, transparent);
 }
 
 .bubble {

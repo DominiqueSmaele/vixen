@@ -663,6 +663,50 @@ function canRestore(agent: AgentView | null | undefined, index: number): boolean
     return !!agent && !agent.archived && ['idle', 'failed'].includes(agent.status) && (agent.checkpoints ?? []).some((checkpoint) => checkpoint.entry === index);
 }
 
+/**
+ * Whether the reply at `index` is what the agent ended a turn with, rather than words between
+ * its tool calls: that one can be rated and redone.
+ */
+function endsTurn(entries: Entry[], index: number, status: AgentView['status']): boolean {
+    const reply = entries[index];
+    if (reply?.kind !== 'assistant' || !reply.text.trim()) return false;
+    for (const entry of entries.slice(index + 1)) {
+        if (entry.kind === 'user' || entry.kind === 'turn_ended') return true;
+        if (entry.kind === 'assistant' && entry.text.trim()) return false;
+    }
+    return status === 'idle' || status === 'failed';
+}
+
+/** The user's thumbs up (true) or down (false) on the reply at `index`; null without one. */
+function ratingOf(agent: Pick<AgentView, 'ratings'>, index: number): boolean | null {
+    return agent.ratings.find((rated) => rated.entry === index)?.good ?? null;
+}
+
+/** How messages start that Vixen wrote rather than the user. */
+const FROM_VIXEN = ['[Vixen] ', '[Check] ', '[GitHub] '];
+
+/**
+ * What redoing the reply at `index` does: null when it can't be redone. Only the last reply
+ * can, between turns, and only when the user asked for it. `restores` says whether files go
+ * back first: an agent that is only looking has none.
+ */
+function redoOf(agent: AgentView | null | undefined, entries: Entry[], index: number): { restores: boolean } | null {
+    if (!agent || agent.archived || agent.role === 'reviewer' || !['idle', 'failed'].includes(agent.status)) return null;
+    if (!endsTurn(entries, index, agent.status)) return null;
+    if (entries.slice(index + 1).some((entry) => entry.kind === 'user' || (entry.kind === 'assistant' && entry.text.trim()))) return null;
+    const saved = new Set(agent.checkpoints.map((checkpoint) => checkpoint.entry));
+    let asked = false;
+    for (let at = index - 1; at >= 0; at--) {
+        const entry = entries[at];
+        if (entry?.kind === 'turn_ended' && asked) break;
+        if (entry?.kind !== 'user') continue;
+        if (FROM_VIXEN.some((prefix) => entry.text.startsWith(prefix))) return null;
+        asked = true;
+        if (saved.has(at)) return { restores: !agent.looking };
+    }
+    return asked && agent.looking ? { restores: false } : null;
+}
+
 /** Whether a new task can start from this one: a review has nothing of its own, and a task still to start or being set up has nothing yet. */
 function canFork(agent: AgentView | null | undefined): boolean {
     return !!agent && !agent.archived && agent.role !== 'reviewer' && !['queued', 'preparing'].includes(agent.status);
@@ -1103,6 +1147,9 @@ export {
     templateMenu,
     rerunDraft,
     canRestore,
+    endsTurn,
+    ratingOf,
+    redoOf,
     canFork,
     canForkFrom,
     forkDraft,

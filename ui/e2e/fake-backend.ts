@@ -547,6 +547,7 @@ const quiet = new Set([
     'stop_agent',
     'send_to_agent',
     'continue_agent',
+    'redo_reply',
     'cancel_limit_wait',
     'take_snapshot',
     'set_service_port',
@@ -605,6 +606,16 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             state.agents = state.agents.filter((candidate) => candidate.id !== id);
             state.archived = [...state.archived, task];
             emit('agent-archived', task);
+            return null;
+        }
+        case 'rate_reply': {
+            const task = state.agents.find((candidate) => candidate.id === id);
+            if (!task) throw 'That agent no longer exists.';
+            const entry = Number(args.entry);
+            const others = task.ratings.filter((rated) => rated.entry !== entry);
+            const rated = { ...task, ratings: typeof args.good === 'boolean' ? [...others, { entry, good: args.good }] : others };
+            state.agents = state.agents.map((candidate) => (candidate.id === id ? rated : candidate));
+            emit('agent-changed', rated);
             return null;
         }
         case 'restore_agent': {
@@ -806,6 +817,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                     merged: 0,
                     discarded: 0,
                     code_map: { tokens: 0, cost_usd: 0 },
+                    ratings: [],
                 };
             }
             return {
@@ -826,6 +838,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                 merged: 3,
                 discarded: 1,
                 code_map: { tokens: 2_500_000, cost_usd: 6.25 },
+                ratings: [{ id: 'claude_code/claude-opus-5-5', good: 3, bad: 1 }],
             };
         }
         case 'spending':
