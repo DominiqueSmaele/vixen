@@ -165,6 +165,7 @@ impl AgentManager {
             unseen: false,
             // A fork of an archived task is a task of its own, out in the list.
             archived: None,
+            restoring: None,
             choice: source.choice.clone(),
             model: source.model.clone(),
             session_runtime: source.session_runtime,

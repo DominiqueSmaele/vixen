@@ -43,6 +43,15 @@ pub struct Database {
     pub name: String,
 }
 
+/// What came of making a database for an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Created {
+    /// It's new, so it's the agent's, and goes with it.
+    Made,
+    /// There's one of that name already, which stays as it is.
+    Taken,
+}
+
 /// What to change in an agent's `.env`.
 #[derive(Debug, Default, PartialEq)]
 pub struct Plan {
@@ -63,6 +72,8 @@ pub struct Inputs<'a> {
     /// Vixen's mail catcher.
     pub smtp_port: Option<u16>,
     pub own_database: bool,
+    /// Which name to try for its database, from 1: the later ones end in this number.
+    pub database_try: u32,
     /// A Redis database number no other agent uses, for apps configured with `REDIS_URL`.
     pub redis_db: Option<u8>,
 }
@@ -189,7 +200,8 @@ pub fn plan(inputs: &Inputs) -> Plan {
             (is_local(url.host_str()?) && !name.is_empty()).then_some((kind, port, name))
         });
         if let Some((kind, port, original)) = separate.or(in_url) {
-            let name = database_name(&identifier(&original), &token);
+            let numbered = if inputs.database_try > 1 { format!("{token}_{}", inputs.database_try) } else { token.clone() };
+            let name = database_name(&identifier(&original), &numbered);
             for key in DB_NAME_KEYS {
                 if get(key) == Some(original.as_str()) {
                     set(&mut plan, key, name.clone());
@@ -401,7 +413,7 @@ mod tests {
     const LARAVEL: &str = "APP_NAME=Shop\nAPP_ENV=local\nAPP_KEY=base64:abc\nAPP_URL=http://shop.test\n\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3306\nDB_DATABASE=shop\n\nREDIS_HOST=127.0.0.1\nCACHE_STORE=redis\n\nMAIL_MAILER=smtp\nMAIL_HOST=127.0.0.1\nMAIL_PORT=2525\nMAIL_USERNAME=null\nMAIL_PASSWORD=null\n";
 
     fn inputs(env: &str) -> Inputs<'_> {
-        Inputs { env, slug: "fix-login", port: 8101, smtp_port: Some(2525), own_database: true, redis_db: Some(3) }
+        Inputs { env, slug: "fix-login", port: 8101, smtp_port: Some(2525), own_database: true, database_try: 1, redis_db: Some(3) }
     }
 
     #[test]
@@ -490,6 +502,20 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.len() <= 63 && second.len() <= 63);
         assert_eq!(database_name("shop", "fix_login"), "shop_fix_login");
+    }
+
+    #[test]
+    fn a_later_try_changes_only_the_databases_name_and_everywhere_it_is_used() {
+        let env = format!("{LARAVEL}DATABASE_URL=mysql://root@127.0.0.1:3306/shop\n");
+        let (first, second) = (plan(&inputs(&env)), plan(&Inputs { database_try: 2, ..inputs(&env) }));
+        assert_eq!(second.database.unwrap().name, "shop_fix_login_2");
+        let renamed: Vec<_> = first.changes.iter().zip(&second.changes).filter(|(before, after)| before != after).map(|(_, after)| after.clone()).collect();
+        let expected = [("DB_DATABASE", "shop_fix_login_2"), ("DATABASE_URL", "mysql://root@127.0.0.1:3306/shop_fix_login_2")];
+        assert_eq!(renamed, expected.map(|(key, value)| (key.to_string(), value.to_string())));
+
+        let long = "a-task-whose-name-fills-well-over-forty-characters";
+        let names: Vec<String> = [1, 2, 3].map(|database_try| plan(&Inputs { slug: long, database_try, ..inputs(LARAVEL) }).database.unwrap().name).into();
+        assert!(names[0] != names[1] && names[1] != names[2] && names.iter().all(|name| name.len() <= 63), "{names:?}");
     }
 
     #[test]

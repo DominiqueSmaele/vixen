@@ -70,7 +70,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
 
 export function archivedTask(fields: Partial<ArchivedTask> = {}): ArchivedTask {
     const { pending_permissions: _permissions, running: _running, dev_server: _devServer, runtime: _runtime, ...task } = agent();
-    return { ...task, archived: { at: '2026-12-16T09:00:00+01:00', work: null }, base_commit: 'abc', text: '', branch_exists: true, ...fields };
+    return { ...task, archived: { at: '2026-12-16T09:00:00+01:00', work: null }, base_commit: 'abc', text: '', branch_exists: true, with_its_task: false, ...fields };
 }
 
 export function project(fields: Partial<Project> = {}): Project {

@@ -168,7 +168,7 @@ fn remove_if_nothing_lost(folder: &Path) -> bool {
         return std::fs::remove_dir(folder).is_ok();
     }
     let Some(repo) = worktree_repo(folder) else { return false };
-    let clean = git::run(folder, &["status", "--porcelain"]).is_ok_and(|status| status.trim().is_empty());
+    let clean = git::has_uncommitted_changes(folder).is_ok_and(|changed| !changed);
     // Commits made on a detached HEAD, as in the middle of a rebase, are on no branch: they'd go with it.
     let on_a_branch = git::run(folder, &["for-each-ref", "--count=1", "--contains", "HEAD", "refs/heads", "refs/remotes"]).is_ok_and(|refs| !refs.trim().is_empty());
     // Git isn't asked about changes inside submodules, so a worktree with any is kept.
@@ -306,11 +306,10 @@ impl AgentManager {
     /// The archived tasks archived more than `days` days ago.
     fn archived_before(&self, days: u32) -> Vec<String> {
         let before = days_before(Stamp::now(), days);
-        self.agents
-            .lock()
-            .unwrap()
+        let agents = self.agents.lock().unwrap();
+        agents
             .values()
-            .filter(|saved| saved.agent.parent_id.is_none() && saved.agent.archived.as_ref().is_some_and(|archived| archived.at.millis() < before))
+            .filter(|saved| !super::archive::is_with_its_task(&agents, &saved.agent) && saved.agent.archived.as_ref().is_some_and(|archived| archived.at.millis() < before))
             .map(|saved| saved.agent.id.clone())
             .collect()
     }
@@ -421,6 +420,20 @@ mod tests {
         assert!(remove_if_nothing_lost(&worktree), "on a branch, nothing is lost");
         assert!(!worktree.exists());
         assert!(git::has_branch(&test.repo, "vixen/left"));
+    }
+
+    #[test]
+    fn a_leftover_worktree_with_new_files_is_kept_when_the_users_git_hides_untracked_files() {
+        let test = super::super::git::tests::TestRepo::new("leftover-hidden");
+        git::run(&test.repo, &["config", "status.showUntrackedFiles", "no"]).unwrap();
+        let worktree = test.worktree("left");
+        git::create_worktree(&test.repo, &worktree, "vixen/left", "main").unwrap();
+        std::fs::write(worktree.join("only-here.txt"), "work\n").unwrap();
+        assert!(!remove_if_nothing_lost(&worktree), "its new file isn't committed");
+        assert!(worktree.join("only-here.txt").exists());
+
+        std::fs::remove_file(worktree.join("only-here.txt")).unwrap();
+        assert!(remove_if_nothing_lost(&worktree), "with nothing new in it, it goes");
     }
 
     #[test]

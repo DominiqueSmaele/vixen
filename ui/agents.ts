@@ -3015,8 +3015,11 @@ async function archiveAgentNow(): Promise<void> {
 async function restoreArchived(task: ArchivedTask | null): Promise<void> {
     if (!task) return;
     const restored = await call<AgentView>('restore_agent', { id: task.id });
-    agentState.archived = Archive.without(agentState.archived, task.id);
-    agentState.agents = Agents.upsertById(agentState.agents, restored);
+    // Its worktree couldn't be made, and it was archived again before this answer came.
+    if (!Archive.archivedAgain(agentState.archived, task)) {
+        agentState.archived = Archive.without(agentState.archived, task.id);
+        agentState.agents = Agents.upsertById(agentState.agents, restored);
+    }
     await selectAgent(restored.id);
 }
 
@@ -3673,14 +3676,13 @@ async function listenToAgents(): Promise<void> {
 
     await listen<ArchivedTask>('agent-archived', ({ payload }) => {
         agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
-        // Workers and reviewers come back with their lead, so only the lead is listed.
-        if (!payload.parent_id) agentState.archived = Agents.upsertById(agentState.archived, payload);
+        agentState.archived = Archive.withArchived(agentState.archived, payload);
         // Opening it from the archive loads it again.
         if (agentState.selectedAgentId !== payload.id) forgetConversation(payload.id);
-        // A worker or reviewer isn't listed in the archive: the pane goes back to a new task, and
+        // One archived with its lead isn't listed in the archive: the pane goes back to a new task, and
         // it isn't picked again by itself once its lead is restored.
         const shown = agentState.selectedAgentId === payload.id;
-        if (shown && payload.parent_id) {
+        if (shown && payload.with_its_task) {
             agentState.selectedAgentId = null;
             agentState.newTaskProjectId = payload.project_id;
             forgetConversation(payload.id);

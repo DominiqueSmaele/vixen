@@ -2442,12 +2442,23 @@ test('a worker archived with its lead while open leaves nothing selected, and is
     const worker = agent({ id: 'points', role: 'worker', parent_id: 'lead', project_id: 'shop', title: 'Award points for each order', base_commit: 'abc123' });
     const page = await open({ agents: [lead, worker] });
     await openTask(page, 'points');
-    await page.emit('agent-archived', archivedTask({ ...worker, id: 'points', parent_id: 'lead' }));
+    await page.emit('agent-archived', archivedTask({ ...worker, id: 'points', parent_id: 'lead', with_its_task: true }));
     await page.waitFor(`document.querySelector('#new-agent-input')`, 'the pane to go back to a new task');
     await page.emit('agent-changed', worker);
     await page.waitFor(`document.querySelector('.task-card[data-agent="points"]')`, 'the worker back in the list');
     expect(await page.eval<boolean>(`!!document.querySelector('.task-card.selected')`), 'nothing picked by itself').toBe(false);
     expect(await page.visible('#new-agent-input')).toBe(true);
+});
+
+test('a worker whose restore failed waits in the archive by itself while its lead is open', async () => {
+    const lead = agent({ id: 'lead', role: 'lead', project_id: 'shop', title: 'Build the loyalty programme', base_commit: 'abc123' });
+    const worker = agent({ id: 'points', role: 'worker', parent_id: 'lead', project_id: 'shop', title: 'Award points for each order', base_commit: 'abc123' });
+    const page = await open({ agents: [lead, worker] });
+    await openTask(page, 'points');
+    await page.emit('agent-archived', archivedTask({ ...worker, id: 'points', parent_id: 'lead' }));
+    await page.waitFor(`document.querySelector('.archived-card[data-archived="points"]')`, 'the worker in the archive');
+    await page.waitFor(`document.querySelector('#archived-bar [data-action="restore"]')`, 'it to stay open, with Restore');
+    expect(await page.visible('.task-child[data-agent="points"]'), 'no longer under its lead').toBe(false);
 });
 
 test('a lead and each of its workers show their own mode on the bar', async () => {

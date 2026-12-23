@@ -6,6 +6,7 @@ use super::*;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod archive_interrupted;
 mod cli_agents;
 mod cli_updates;
 mod engine_replies;
@@ -220,6 +221,8 @@ struct RecordingHost {
     alerts: Mutex<Vec<(Alert, String)>>,
     /// "create `shop_x`" and "drop `shop_x`", in order.
     databases: Arc<Mutex<Vec<String>>>,
+    /// The names of the databases on the server, those that were there before any agent too.
+    server: Arc<Mutex<std::collections::HashSet<String>>>,
     /// The port of the test's own mail catcher; 2525 when it has none.
     smtp: std::sync::OnceLock<u16>,
     /// The webhook address agents get; None while the tunnel is off.
@@ -243,16 +246,20 @@ impl Host for RecordingHost {
     fn smtp_port(&self) -> Option<u16> {
         Some(self.smtp.get().copied().unwrap_or(2525))
     }
-    fn create_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<(), String>> {
+    fn create_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<Created, String>> {
+        if !self.server.lock().unwrap().insert(database.name.clone()) {
+            return Box::pin(async { Ok(Created::Taken) });
+        }
         self.databases.lock().unwrap().push(format!("create {}", database.name));
         let delay = *self.create_delay.lock().unwrap();
         Box::pin(async move {
             tokio::time::sleep(delay).await;
-            Ok(())
+            Ok(Created::Made)
         })
     }
     fn drop_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<(), String>> {
         self.databases.lock().unwrap().push(format!("drop {}", database.name));
+        self.server.lock().unwrap().remove(&database.name);
         Box::pin(async { Ok(()) })
     }
 }
@@ -284,6 +291,11 @@ impl Fixture {
     }
 
     fn manager(test: &TestRepo, host: Arc<RecordingHost>) -> Arc<AgentManager> {
+        Self::manager_on(test, host, "data")
+    }
+
+    /// A manager on the data folder called `data`, such as a copy of the usual one.
+    fn manager_on(test: &TestRepo, host: Arc<RecordingHost>, data: &str) -> Arc<AgentManager> {
         let env = vec![
             ("PATH".to_string(), format!("{}:/usr/bin:/bin", test.root.join("bin").display())),
             ("FAKE_CLAUDE_LOG".to_string(), test.root.join("claude.log").display().to_string()),
@@ -293,7 +305,7 @@ impl Fixture {
             ("CLAUDE_CONFIG_DIR".to_string(), test.root.join("claude-config").display().to_string()),
         ];
         let claude = test.root.join("fake-claude");
-        AgentManager::new(host, test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env })
+        AgentManager::new(host, test.root.join(data), test.root.join("worktrees"), move || Launch { claude, env })
     }
 
     fn log(&self) -> String {
@@ -4016,6 +4028,93 @@ async fn gives_each_agent_its_own_app_database_and_setup() {
     assert!(reqwest::get(&url).await.is_err(), "its app stopped");
 }
 
+/// Give the fixture's project a MySQL database called shop, named on its own and in a URL.
+fn with_shop_database(fixture: &Fixture) {
+    let env = "APP_KEY=x\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=shop\nDATABASE_URL=mysql://root@127.0.0.1:3306/shop\n";
+    std::fs::write(fixture.test.repo.join(".env"), env).unwrap();
+}
+
+/// The database an agent was given, after checking that its `.env` names that one everywhere.
+fn database_in_use(agent: &Agent) -> String {
+    let name = agent.env.database.as_ref().expect("a database of its own").name.clone();
+    let env = environment::parse(&std::fs::read_to_string(agent.worktree.join(".env")).unwrap());
+    let value = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, value)| value.clone()).unwrap();
+    assert_eq!((value("DB_DATABASE"), value("DATABASE_URL")), (name.clone(), format!("mysql://root@127.0.0.1:3306/{name}")));
+    name
+}
+
+#[tokio::test]
+async fn an_agent_never_takes_or_drops_a_database_that_was_there_before_it() {
+    let fixture = Fixture::new("database-taken");
+    with_shop_database(&fixture);
+    fixture.host.server.lock().unwrap().insert("shop_add_a_checkout_page".into());
+
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    let agent = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    assert_eq!(database_in_use(&agent), "shop_add_a_checkout_page_2");
+
+    fixture.manager.discard(&id).await.unwrap();
+    assert_eq!(*fixture.host.server.lock().unwrap(), std::collections::HashSet::from(["shop_add_a_checkout_page".to_string()]), "only its own went");
+}
+
+#[tokio::test]
+async fn an_agent_shares_the_projects_database_and_says_so_when_every_name_is_taken() {
+    let fixture = Fixture::new("database-all-taken");
+    with_shop_database(&fixture);
+    let taken: std::collections::HashSet<String> =
+        (1..=DATABASE_TRIES).map(|n| if n == 1 { "shop_add_a_checkout_page".to_string() } else { format!("shop_add_a_checkout_page_{n}") }).collect();
+    fixture.host.server.lock().unwrap().clone_from(&taken);
+
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    let agent = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+
+    assert_eq!(agent.env.database, None);
+    let env = std::fs::read_to_string(agent.worktree.join(".env")).unwrap();
+    assert!(env.contains("DB_DATABASE=shop\n") && env.contains("DATABASE_URL=mysql://root@127.0.0.1:3306/shop\n"), "{env}");
+    let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(said.contains("shares the project's: “shop_add_a_checkout_page_20” and the names before it are taken"), "{said}");
+    fixture.manager.discard(&id).await.unwrap();
+    assert_eq!(*fixture.host.server.lock().unwrap(), taken, "nothing was dropped");
+}
+
+#[tokio::test]
+async fn an_agent_saved_by_an_earlier_version_still_has_its_database_dropped_with_it() {
+    let fixture = Fixture::new("database-earlier");
+    let worktree = fixture.test.root.join("worktrees/project/old");
+    git::create_worktree(&fixture.test.repo, &worktree, "vixen/old", "main").unwrap();
+    let saved = r#"{"agent":{"id":"a1","project_id":"PROJECT","title":"Old","branch":"vixen/old","worktree":"WORKTREE","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"env":{"port":8101,"database":{"connection":"mysql","port":3306,"name":"shop_old"},"redis_db":null,"mail_user":null,"changed":[["DB_DATABASE","shop_old"]]},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
+    let saved = saved.replace("PROJECT", &fixture.project.id).replace("WORKTREE", &worktree.display().to_string());
+    std::fs::write(fixture.test.root.join("data/agents/a1.json"), saved).unwrap();
+    let host = Arc::new(RecordingHost::default());
+    host.server.lock().unwrap().extend(["shop".to_string(), "shop_old".to_string()]);
+
+    let manager = Fixture::manager(&fixture.test, host.clone());
+    assert_eq!(manager.agent("a1").unwrap().env.database.map(|database| database.name).as_deref(), Some("shop_old"));
+    manager.discard("a1").await.unwrap();
+
+    assert_eq!(*host.server.lock().unwrap(), std::collections::HashSet::from(["shop".to_string()]));
+    manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_restored_task_leaves_a_database_made_under_its_old_name_meanwhile_alone() {
+    let fixture = Fixture::new("database-taken-restore");
+    with_shop_database(&fixture);
+    let id = fixture.manager.create(&fixture.project.id, "Add a checkout page").unwrap().agent.id;
+    let agent = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    let name = database_in_use(&agent);
+    fixture.manager.archive(&id).await.unwrap();
+    assert!(fixture.host.server.lock().unwrap().is_empty(), "archiving dropped it");
+    fixture.host.server.lock().unwrap().insert(name.clone());
+
+    fixture.manager.restore(&id).unwrap();
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    assert_eq!(database_in_use(&back), format!("{name}_2"));
+
+    fixture.manager.archive(&id).await.unwrap();
+    assert_eq!(*fixture.host.server.lock().unwrap(), std::collections::HashSet::from([name]));
+}
+
 /// A dev command that notes each start in `started.log` before serving, and that log's path.
 fn counted_dev_command(fixture: &Fixture) -> (String, PathBuf) {
     let log = fixture.test.root.join("started.log");
@@ -4356,6 +4455,20 @@ async fn a_task_isnt_archived_when_git_cant_tell_whether_its_work_is_committed()
     std::fs::write(&index, saved).unwrap();
     fixture.manager.archive(&id).await.unwrap();
     assert!(fixture.manager.agent(&id).unwrap().archived.unwrap().work.is_some(), "archived with a snapshot of the uncommitted work");
+}
+
+#[tokio::test]
+async fn archiving_keeps_new_files_when_the_users_git_hides_untracked_files() {
+    let fixture = Fixture::new("archive-hidden-untracked");
+    git::run(&fixture.test.repo, &["config", "status.showUntrackedFiles", "no"]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    fixture.manager.archive(&id).await.unwrap();
+    fixture.manager.restore(&id).unwrap();
+
+    let back = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    assert_eq!(std::fs::read_to_string(back.worktree.join("made.txt")).unwrap(), "made\n");
 }
 
 #[tokio::test]
@@ -4991,6 +5104,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 code_map_saved: spending::CodeMapSaved::default(),
                 unseen: false,
                 archived: None,
+                restoring: None,
                 choice: None,
                 model: None,
                 session_runtime: None,
@@ -6291,7 +6405,7 @@ async fn a_reviewer_counts_as_running_until_it_is_idle_failed_or_archived() {
         .manager
         .update(&reviewer, |saved| {
             saved.agent.status = AgentStatus::Working;
-            saved.agent.archived = Some(archive::Archived { at: Stamp::now(), work: None });
+            saved.agent.archived = Some(archive::Archived { at: Stamp::now(), work: None, step: archive::Step::Done });
         })
         .unwrap();
     assert!(!fixture.manager.is_being_reviewed(&author.id), "an archived reviewer");

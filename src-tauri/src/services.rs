@@ -7,6 +7,7 @@ pub mod databases;
 #[cfg(test)]
 mod real_tests;
 
+use crate::agents::environment::Created;
 use crate::config::Config;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -652,7 +653,29 @@ impl ServiceManager {
         Ok(())
     }
 
+    /// Make a database for the user, or for an agent that asks for one by name. On MySQL one
+    /// that's there already is fine: nothing drops it later on the word of this call.
     pub async fn create_database(&self, id: &str, name: &str) -> Result<String, String> {
+        self.run_create_database(id, name, "CREATE DATABASE IF NOT EXISTS").await?;
+        Ok(format!("Database “{name}” is ready."))
+    }
+
+    /// Make the database `name` for an agent on the service at `port`, starting it first if it's
+    /// stopped. Only `Made` when it wasn't there before: Vixen drops an agent's database with the
+    /// agent, so it must never be given someone else's.
+    pub async fn create_agent_database(self: &Arc<Self>, port: u16, name: &str) -> Result<Created, String> {
+        let id = self.id_on_port(port).ok_or_else(|| format!("No Vixen service listens on port {port}. Run the database in Vixen's Services to give agents their own."))?;
+        self.ensure_running(&id).await?;
+        // The server itself refuses a name that's taken, so of two at once only one makes it.
+        let Err(error) = self.run_create_database(&id, name, "CREATE DATABASE").await else { return Ok(Created::Made) };
+        // MySQL on a Mac doesn't tell capitals apart in names.
+        let taken = self.databases(&id).await.is_ok_and(|there| there.iter().any(|database| database.size.is_some() && database.name.eq_ignore_ascii_case(name)));
+        if taken { Ok(Created::Taken) } else { Err(error) }
+    }
+
+    /// Run MySQL's `statement` for the database `name`, or PostgreSQL's `createdb`, which always
+    /// fails for a name that's taken.
+    async fn run_create_database(&self, id: &str, name: &str, statement: &str) -> Result<(), String> {
         let instance = self.instance(id)?;
         databases::check_name(name)?;
         if self.status(&instance) != Status::Running {
@@ -664,7 +687,7 @@ impl ServiceManager {
             "mysql" => {
                 let mut command = Command::new(self.binary_path(&instance, "mysql"));
                 command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "-e"]);
-                command.arg(format!("CREATE DATABASE IF NOT EXISTS `{name}`"));
+                command.arg(format!("{statement} `{name}`"));
                 command
             }
             "postgres" => {
@@ -676,9 +699,7 @@ impl ServiceManager {
         };
 
         self.log(&instance, format!("$ create database {name}"));
-        self.run_logged(&instance, &mut command).await?;
-
-        Ok(format!("Database “{name}” is ready."))
+        self.run_logged(&instance, &mut command).await
     }
 
     /// Drop a database Vixen made, such as an agent's own.
@@ -1414,6 +1435,75 @@ esac"#
 
         assert_eq!(brew.status("postgres"), Status::Running);
         assert_eq!(brew.calls(), [format!("dropdb -h 127.0.0.1 -p {port} -U root --if-exists --force -- shop_fix_login")]);
+    }
+
+    /// Two agents at once and a database from before them, on a server that has `shop_old` already.
+    async fn only_new_databases_go_to_agents(brew: &FakeHomebrew, port: u16) {
+        std::fs::create_dir_all(brew.dir.join("databases")).unwrap();
+        std::fs::write(brew.dir.join("databases/shop_old"), "").unwrap();
+
+        assert_eq!(brew.manager.create_agent_database(port, "shop_old").await, Ok(Created::Taken));
+        let (one, other) = tokio::join!(brew.manager.create_agent_database(port, "shop_new"), brew.manager.create_agent_database(port, "shop_new"));
+        let mut both = [one.unwrap(), other.unwrap()];
+        both.sort_by_key(|created| *created == Created::Taken);
+        assert_eq!(both, [Created::Made, Created::Taken], "of two at once, one gets it");
+
+        std::fs::write(brew.dir.join("full"), "").unwrap();
+        assert!(brew.manager.create_agent_database(port, "shop_other").await.unwrap_err().contains("Command failed"), "any other failure stays one");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_only_gets_a_mysql_database_that_wasnt_there_before() {
+        let brew = FakeHomebrew::new("new-mysql");
+        let there = brew.dir.join("databases").display().to_string();
+        brew.program(
+            "mysql",
+            "mysqld",
+            r#"case "$1" in
+  --initialize-insecure) mkdir -p "${2#--datadir=}/mysql" ;;
+  *) for arg in "$@"; do case "$arg" in --port=*) port="${arg#--port=}" ;; esac; done
+    exec perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $ARGV[0], Listen => 5, ReuseAddr => 1) or die; while ($c = $s->accept) { close $c }' "$port" ;;
+esac"#,
+        );
+        // Answers the statements as MySQL does; a folder holds a file for each database.
+        brew.program(
+            "mysql",
+            "mysql",
+            &format!(
+                r#"for statement in "$@"; do :; done
+name=$(echo "$statement" | cut -d '`' -f 2)
+case "$statement" in
+  SELECT*) for file in {there}/*; do printf '%s\t0\n' "$(basename "$file")"; done ;;
+  "CREATE DATABASE IF NOT EXISTS"*) touch "{there}/$name" ;;
+  CREATE*)
+    if [ -f {there}/../full ]; then echo "ERROR 3 (HY000) at line 1: Error writing file" >&2; exit 1; fi
+    (set -C; : > "{there}/$name") 2>/dev/null || {{ echo "ERROR 1007 (HY000) at line 1: Can't create database '$name'; database exists" >&2; exit 1; }} ;;
+esac"#
+            ),
+        );
+        let port = brew.free_port("mysql");
+
+        only_new_databases_go_to_agents(&brew, port).await;
+        assert_eq!(brew.manager.create_database("mysql", "shop_old").await.unwrap(), "Database “shop_old” is ready.", "the user may ask for one that's there");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_only_gets_a_postgresql_database_that_wasnt_there_before() {
+        let brew = FakeHomebrew::new("new-pg");
+        let there = brew.dir.join("databases").display().to_string();
+        let port = brew.listening_postgres();
+        brew.program("postgresql@18", "psql", &format!(r#"for file in {there}/*; do printf '%s\t0\n' "$(basename "$file")"; done"#));
+        brew.program(
+            "postgresql@18",
+            "createdb",
+            &format!(
+                r#"for name in "$@"; do :; done
+if [ -f {there}/../full ]; then echo "createdb: error: no space left" >&2; exit 1; fi
+(set -C; : > "{there}/$name") 2>/dev/null || {{ echo "createdb: error: database \"$name\" already exists" >&2; exit 1; }}"#
+            ),
+        );
+
+        only_new_databases_go_to_agents(&brew, port).await;
     }
 
     #[tokio::test]

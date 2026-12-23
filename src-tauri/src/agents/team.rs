@@ -209,6 +209,7 @@ impl AgentManager {
             code_map_saved: super::spending::CodeMapSaved::default(),
             unseen: false,
             archived: None,
+            restoring: None,
             choice,
             model: None,
             session_runtime: None,
@@ -270,6 +271,9 @@ impl AgentManager {
     pub(super) async fn clear_children_for_merge(&self, id: &str) -> Result<(), String> {
         let children = self.children(id);
         if let Some(worker) = children.iter().find(|child| child.role == Role::Worker) {
+            if worker.archived.is_some() {
+                return Err(format!("Its worker “{}” is in the archive. Restore and merge it, or delete it, first.", worker.title));
+            }
             return Err(format!("“{}” is still open. Merge or discard its workers first.", worker.title));
         }
         for reviewer in children {

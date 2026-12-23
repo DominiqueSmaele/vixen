@@ -48,7 +48,7 @@ use crate::providers::Endpoint;
 pub use archive::ArchivedTask;
 pub use attachments::Upload;
 pub use checkpoint::Checkpoint;
-use environment::{AgentEnv, Database};
+use environment::{AgentEnv, Created, Database};
 pub use fork::{ForkedFrom, SessionFork};
 pub use projects::SCRATCH_ID;
 pub use search::ConversationHit;
@@ -70,6 +70,8 @@ const STDERR_LINES: usize = 30;
 const DEV_LOG_LINES: usize = 500;
 /// How long a preview waits for the app to start listening.
 const DEV_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How many names to try for an agent's database when the first ones are taken.
+const DATABASE_TRIES: u32 = 20;
 /// How often Vixen lets go of project code maps that no lookup has used for a while.
 const CODE_MAP_CHECK: std::time::Duration = std::time::Duration::from_mins(5);
 /// How long a Claude Code process left by a Vixen that crashed gets to stop before it's killed.
@@ -84,8 +86,9 @@ pub trait Host: Send + Sync + 'static {
     fn smtp_port(&self) -> Option<u16> {
         None
     }
-    /// Create a database on the local server listening on its port.
-    fn create_database(&self, _database: &Database) -> BoxFuture<'static, Result<(), String>> {
+    /// Create a database on the local server listening on its port, unless there's one of that
+    /// name already: an agent's database is dropped with it, so it's never one from before.
+    fn create_database(&self, _database: &Database) -> BoxFuture<'static, Result<Created, String>> {
         Box::pin(async { Err("Vixen's services aren't available.".to_string()) })
     }
     /// Drop a database Vixen made for an agent.
@@ -269,6 +272,11 @@ pub struct Agent {
     /// conversation stay. None while it is in the task list.
     #[serde(default)]
     pub archived: Option<archive::Archived>,
+    /// On its way out of the archive: how it was archived, until its worktree is set up again.
+    /// None in agents saved before Vixen kept it.
+    #[serde(default)]
+    #[ts(skip)]
+    pub restoring: Option<archive::Restoring>,
     /// The model picked for this agent. None follows the Settings page.
     #[serde(default)]
     pub choice: Option<ModelChoice>,
@@ -842,6 +850,7 @@ impl AgentManager {
                 }
             };
             saved.transcript.expire_permissions();
+            archive::settle_after_closing(&mut saved);
             match saved.agent.status {
                 AgentStatus::Preparing => {
                     saved.agent.status = AgentStatus::Failed;
@@ -1328,6 +1337,7 @@ impl AgentManager {
             code_map_saved: spending::CodeMapSaved::default(),
             unseen: false,
             archived: None,
+            restoring: None,
             choice,
             model: None,
             session_runtime: None,
@@ -2066,7 +2076,9 @@ impl AgentManager {
 
     /// Give back what the agent's app was given: its database goes.
     async fn release(&self, id: &str) {
-        let Ok(Some(database)) = self.with_agent(id, |saved| saved.agent.env.database.clone()) else { return };
+        // Forgotten before it's dropped, so it's dropped once: by a second time, another
+        // task or the user may have a database of that name.
+        let Ok(Some(database)) = self.update(id, |saved| saved.agent.env.database.take()) else { return };
         let _ = self.host.drop_database(&database).await;
     }
 
@@ -2524,10 +2536,11 @@ impl AgentManager {
         let settings = project.settings.clone();
         let target = worktree.clone();
         let own_branch = branch.clone();
+        let agent_id = id.to_string();
         let pull_base = self.options.lock().unwrap().pull_base;
-        let (commit, copied, notice) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, Option<Entry>), String> {
+        let (commit, copied, notice) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let (commit, notice) = match (branch_from, fork) {
-                (archive::Branch::Existing { work }, _) => (git::add_worktree(&repo, &target, &branch)?, work.map(|work| archive::put_back_work(&target, &work))),
+                (archive::Branch::Existing { work, leftover }, _) => archive::bring_back_files(&repo, &target, &branch, &agent_id, work.as_deref(), leftover)?,
                 (archive::Branch::New, Some(fork)) => {
                     fork::create_worktree(&repo, &target, &branch, &fork.snapshot)?;
                     (fork.base_commit, None)
@@ -2540,11 +2553,18 @@ impl AgentManager {
                     (git::create_worktree(&repo, &target, &branch, &start)?, note)
                 }
             };
-            let copied = setup::copy(&repo, &target, &settings)?;
-            Ok((commit, copied, notice))
+            Ok((commit, setup::copy(&repo, &target, &settings), notice))
         })
         .await
         .map_err(|e| e.to_string())??;
+        if on_its_branch {
+            // From here on its worktree holds its work, whatever happens to the rest of the setup.
+            let _ = self.update(id, |saved| {
+                if let Some(restoring) = &mut saved.agent.restoring {
+                    restoring.files_back = true;
+                }
+            });
+        }
         if let Some(notice) = notice
             && let Ok(index) = self.update(id, |saved| saved.transcript.push(notice))
         {
@@ -2553,7 +2573,10 @@ impl AgentManager {
         if self.agent(id).is_err() {
             return Err(self.undo_discarded_setup(&project.path, &worktree, &own_branch, None).await);
         }
+        let copied = copied?;
 
+        // One from a setup that stopped part-way: a new one takes its place.
+        self.release(id).await;
         let (env, problems) = self.give_environment(id, &worktree, &project.settings).await;
         let index = self.update(id, |saved| {
             // The agent reports resolved paths (/private/var, not /var); match them in summaries.
@@ -2635,29 +2658,43 @@ impl AgentManager {
         let env_file = worktree.join(".env");
         let Ok(text) = std::fs::read_to_string(&env_file) else { return (env, problems) };
 
-        let mut plan = environment::plan(&environment::Inputs {
-            env: &text,
-            slug: &slug,
-            port: env.port.unwrap_or(environment::FIRST_PORT),
-            smtp_port: self.host.smtp_port(),
-            own_database: settings.own_database,
-            redis_db,
-        });
+        let smtp_port = self.host.smtp_port();
+        let plan_with = |database_try| {
+            environment::plan(&environment::Inputs {
+                env: &text,
+                slug: &slug,
+                port: env.port.unwrap_or(environment::FIRST_PORT),
+                smtp_port,
+                own_database: settings.own_database,
+                database_try,
+                redis_db,
+            })
+        };
+        // The plan that names the database it got, so every key in the `.env` agrees with it.
+        let mut plan = plan_with(1);
+        let mut database_try = 1;
+        while let Some(database) = plan.database.take() {
+            let error = match self.host.create_database(&database).await {
+                Ok(Created::Made) => {
+                    env.database = Some(database);
+                    break;
+                }
+                Ok(Created::Taken) if database_try < DATABASE_TRIES => {
+                    database_try += 1;
+                    plan = plan_with(database_try);
+                    continue;
+                }
+                Ok(Created::Taken) => format!("“{}” and the names before it are taken. Delete the databases you no longer need in Services.", database.name),
+                Err(error) => error,
+            };
+            plan.changes.retain(|(_, value)| !value.contains(&database.name));
+            problems.push(format!("Couldn't give this agent its own database, so it shares the project's: {error}"));
+        }
         if env.port.is_none() {
             // Without a port of its own the app keeps its usual address.
             let address_keys: Vec<String> =
                 plan.changes.iter().filter(|(_, value)| value.starts_with("http://127.0.0.1:") || value.parse::<u16>().is_ok()).map(|(key, _)| key.clone()).collect();
             plan.changes.retain(|(key, _)| !address_keys.contains(key));
-        }
-        if let Some(database) = plan.database.take() {
-            match self.host.create_database(&database).await {
-                Ok(()) => env.database = Some(database),
-                Err(error) => {
-                    let name = database.name.clone();
-                    plan.changes.retain(|(_, value)| !value.contains(&name));
-                    problems.push(format!("Couldn't give this agent its own database, so it shares the project's: {error}"));
-                }
-            }
         }
         // Apps that take webhooks read their address from here; Vixen keeps it up to date while
         // the tunnel is on. The .env copied from the project's checkout may hold the project's
@@ -3680,6 +3717,20 @@ impl AgentManager {
         self.change(id, true, change)
     }
 
+    /// `update`, for a change that has to be on disk before anything goes on: an error when it
+    /// couldn't be saved.
+    fn update_on_disk<T>(&self, id: &str, change: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
+        let (result, pending) = {
+            let mut agents = self.agents.lock().unwrap();
+            let saved = agents.get_mut(id).ok_or_else(|| "That agent no longer exists.".to_string())?;
+            let result = change(saved);
+            saved.agent.updated_at = Stamp::now();
+            (result, Self::serialize(saved).ok_or("Vixen couldn't save the task.")?)
+        };
+        self.try_write_saved(pending)?;
+        Ok(result)
+    }
+
     fn change<T>(&self, id: &str, save: bool, change: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
         let mut agents = self.agents.lock().unwrap();
         let saved = agents.get_mut(id).ok_or_else(|| "That agent no longer exists.".to_string())?;
@@ -3714,13 +3765,22 @@ impl AgentManager {
     /// Write an agent's file, unless a newer version of it was written already, or the agent
     /// was removed meanwhile: a save that waited never brings back an older one, or a deleted agent.
     fn write_saved(&self, pending: PendingSave) {
+        if let Err(error) = self.try_write_saved(pending) {
+            eprintln!("{error}");
+        }
+    }
+
+    /// `write_saved`, saying why the file couldn't be written.
+    fn try_write_saved(&self, pending: PendingSave) -> Result<(), String> {
         let mut written = self.written.lock().unwrap();
         let last = written.entry(pending.id.clone()).or_default();
         if *last >= pending.version {
-            return;
+            return Ok(());
         }
+        write_atomically(&self.agent_file(&pending.id), &pending.json)?;
+        // Only now: a newer version that couldn't be written doesn't stand for an older one.
         *last = pending.version;
-        write_atomically_or_log(&self.agent_file(&pending.id), &pending.json);
+        Ok(())
     }
 
     /// Remove the agent's file for good: a save still on its way is dropped.
