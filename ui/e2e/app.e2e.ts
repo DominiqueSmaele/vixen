@@ -562,6 +562,14 @@ test('a task that only reads shows no branch and no worktree rows', async () => 
     expect(await page.text('#task-pane')).toContain('No branch yet');
 });
 
+test('a task that used tokens says so while the code map saved it nothing', async () => {
+    const tokens = { input: 1200, cache_read: 40_000, cache_write: 0, output: 800 };
+    const page = await open({ agents: [agent({ id: 'reader', project_id: 'shop', title: 'Read it all', base_commit: 'abc123', tokens })] });
+    await openTask(page, 'reader');
+    await page.waitFor(`document.querySelector('#panel-code-map-saved')`, 'the savings row');
+    expect(await page.text('#panel-code-map-saved')).toMatch(/Saved\s+Nothing yet/);
+});
+
 test('a task with a worktree shows its branch, app and Changes', async () => {
     const page = await open();
     await openTask(page, 'ready');

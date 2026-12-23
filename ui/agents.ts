@@ -706,10 +706,10 @@ function sidePanelHtml(agent: AgentView): string {
         </div>`;
 }
 
-/** What the code map saved this chat in all, once it saved something. */
+/** What the code map saved this chat in all, once the chat used tokens. */
 function savedRowHtml(agent: AgentView): string {
+    if (Agents.tokenTotal(agent.tokens) === 0 && agent.code_map_saved.tokens <= 0) return '';
     const saved = Agents.savedLabel(agent.code_map_saved);
-    if (!saved) return '';
     return `<div class="panel-row static" id="panel-code-map-saved" title="What the code map saved: files it didn’t read because a lookup told it enough.">${agentIcons.codeMap}<span>Saved</span><span class="panel-value">${escapeHtml(saved)}</span></div>`;
 }
 

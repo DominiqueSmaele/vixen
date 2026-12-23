@@ -168,9 +168,9 @@ function formatTokens(count: number | null | undefined): string {
     return `${(value / 1_000_000).toFixed(value < 10_000_000 ? 1 : 0)}M`;
 }
 
-/** What the code map saved a chat, as "12k tokens · $0.05", or null while it saved nothing. */
-function savedLabel(saved: CodeMapSaved | null | undefined): string | null {
-    if (!saved || saved.tokens <= 0) return null;
+/** What the code map saved a chat, as "12k tokens · $0.05", or "Nothing yet". */
+function savedLabel(saved: CodeMapSaved | null | undefined): string {
+    if (!saved || saved.tokens <= 0) return 'Nothing yet';
     const cost = saved.cost_usd >= 0.01 ? ` · ${formatCost(saved.cost_usd)}` : '';
     return `${formatTokens(saved.tokens)} tokens${cost}`;
 }
