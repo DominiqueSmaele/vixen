@@ -130,6 +130,7 @@ const icons: Record<string, string> = {
     typesense: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/><path d="M11 8v6M9 8h4"/></svg>',
     mongodb: '<svg viewBox="0 0 24 24"><path d="M12 3c3 3.5 5 7 5 10.5S14.8 19 12 20c-2.8-1-5-3-5-6.5S9 6.5 12 3Z"/><path d="M12 9v12"/></svg>',
     memcached: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9v6M12 9v6M16 9v6"/></svg>',
+    s3: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="2.5"/><path d="m4 6 2.2 13c.2 1.1 2.7 2 5.8 2s5.6-.9 5.8-2L20 6"/></svg>',
 };
 
 const serviceColors: Record<string, string> = {
@@ -140,6 +141,7 @@ const serviceColors: Record<string, string> = {
     typesense: 'linear-gradient(135deg, #b16dff, #6d28d9)',
     mongodb: 'linear-gradient(135deg, #4cc26a, #13843a)',
     memcached: 'linear-gradient(135deg, #9aa6b5, #56606e)',
+    s3: 'linear-gradient(135deg, #f7a13d, #c9600c)',
 };
 
 const avatarColors = ['#5b47e0', '#e2387f', '#0ea5e9', '#16a34a', '#d97706', '#9333ea', '#0d9488', '#dc2626'];
@@ -951,6 +953,7 @@ function serviceCard(service: ServiceView): string {
         ? `
             <label class="checkbox"><input type="checkbox" data-autostart="${service.id}" ${service.autostart ? 'checked' : ''}> Start with Vixen</label>
             ${service.can_create_database ? `<button class="button button-ghost" data-databases="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to see its databases"'}>Databases</button>` : ''}
+            ${service.kind === 's3' ? `<button class="button button-ghost" data-new-bucket="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to add a bucket"'}>New bucket</button>` : ''}
             ${ServicesLogic.isAddedVersion(service) ? `<button class="button button-ghost" data-remove-version="${escapeHtml(service.id)}" ${on || busy ? 'disabled title="Stop it to remove it"' : ''}>Remove</button>` : ''}
             ${['redis', 'mongodb'].includes(service.kind) ? `<button class="button button-ghost" data-browse="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to browse it"'}>Browse</button>` : ''}
             <button class="button button-ghost" data-env="${service.id}">${icons.code} .env</button>
@@ -1017,6 +1020,21 @@ async function changePort(id: string): Promise<void> {
         return;
     }
     await call('set_service_port', { id, port });
+}
+
+/** Ask for a name and make a bucket of that name in S3 storage. */
+async function createBucket(id: string): Promise<void> {
+    const result = await showDialog({
+        title: 'New bucket',
+        body: 'Small letters, numbers and -.',
+        input: { placeholder: 'my-app', spellcheck: false },
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Create', value: 'create', className: 'button-primary' },
+        ],
+    });
+    if (!result?.value) return;
+    toast(await call<string>('create_database', { id, name: result.value.trim() }));
 }
 
 /** The versions that can run beside a service, as a menu under its button. */
@@ -1230,6 +1248,7 @@ function bindEvents() {
         if (target.dataset.env) showEnv(target.dataset.env);
         if (target.dataset.port) void changePort(target.dataset.port);
         if (target.dataset.databases) void openDatabases(target.dataset.databases);
+        if (target.dataset.newBucket) void createBucket(target.dataset.newBucket).catch(() => {});
         if (target.dataset.addVersion) showVersionMenu(target, target.dataset.addVersion);
         if (target.dataset.removeVersion) void removeVersion(target.dataset.removeVersion).catch(() => {});
         if (target.dataset.browse) void openBrowser(target.dataset.browse);
@@ -1477,6 +1496,7 @@ ContextMenu.register('.service-card[data-service]', (card) => {
         { label: 'Show .env Lines', run: () => showEnv(service.id) },
         { label: 'Copy .env Lines', disabled: !env, run: () => copyText(env) },
         { label: 'Databases…', hidden: !service.can_create_database, disabled: !running, run: () => openDatabases(service.id) },
+        { label: 'New Bucket…', hidden: service.kind !== 's3', disabled: !running, run: () => createBucket(service.id) },
         { label: 'Browse…', hidden: !['redis', 'mongodb'].includes(service.kind), disabled: !running, run: () => openBrowser(service.id) },
         {
             label: 'Open in TablePlus',

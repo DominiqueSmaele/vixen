@@ -52,6 +52,8 @@ export type Scenario = {
     mailHtml?: string;
     /** MySQL holds the databases shop and blog, and PostgreSQL runs too, holding analytics. */
     databases?: boolean;
+    /** S3 storage runs beside the other services. */
+    storage?: boolean;
     /** Redis is installed and running, and so is MongoDB, both with data to browse. */
     browsable?: boolean;
     preferences?: Partial<Preferences>;
@@ -681,7 +683,10 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return mailDetail.text?.toLowerCase().includes(String(args.query).trim().toLowerCase()) ? ['m1'] : [];
         case 'get_mail':
             return scenario.mailHtml ? { ...mailDetail, html: scenario.mailHtml } : mailDetail;
+        case 'create_database':
+            return `Bucket “${String(args.name)}” is ready.`;
         case 'list_services':
+            if (scenario.storage) return [...services, service({ id: 's3', name: 'S3 Storage', port: 7070, status: { state: 'running' }, key: 's3cret' })];
             return scenario.browsable
                 ? [
                       services[0],

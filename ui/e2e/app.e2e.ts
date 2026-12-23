@@ -2088,6 +2088,23 @@ test('a database list that arrives after another server’s drawer opened stays 
     await page.waitFor(`!document.querySelector('#db-list [data-snapshot]:disabled')`, 'the snapshot to finish');
 });
 
+test('S3 storage gives an app its .env lines and gets a new bucket', async () => {
+    const page = await open({ storage: true });
+    await page.click('.nav-item[data-view="services"]');
+    await page.waitFor(`document.querySelector('[data-new-bucket="s3"]')`, 'the S3 card');
+    expect(await page.clipped('.service-card[data-service="s3"]')).toEqual([]);
+
+    await page.click('[data-new-bucket="s3"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog');
+    await page.type(' photos ');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_database').length === 1`, 'the bucket to be made');
+    expect(await page.calls('create_database')).toEqual([{ id: 's3', name: 'photos' }]);
+
+    await page.click('[data-env="s3"]');
+    await page.waitFor(`document.querySelector('#dialog-body')?.innerText.includes('AWS_SECRET_ACCESS_KEY=s3cret')`, 'its .env lines');
+});
+
 test('a service’s port and the outgoing server’s port are only saved when they are ports', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="services"]');

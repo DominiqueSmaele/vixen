@@ -62,7 +62,7 @@ Point your app's SMTP at `127.0.0.1:2525` and every mail lands in Vixen instead 
 
 <img src="docs/screenshots/services.png" width="880" alt="Vixen's Services view with MySQL running and Redis ready to install">
 
-MySQL, PostgreSQL, Redis, Memcached, Meilisearch, Typesense and MongoDB. Vixen installs them with Homebrew and runs them on 127.0.0.1.
+MySQL, PostgreSQL, Redis, Memcached, Meilisearch, Typesense, MongoDB and S3 storage. Vixen installs them with Homebrew and runs them on 127.0.0.1.
 
 - Start and stop each one, or have it start with Vixen. Run several versions side by side.
 - Copy the `.env` lines for your project and read the logs.

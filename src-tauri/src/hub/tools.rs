@@ -104,7 +104,7 @@ pub(super) const DEFS: &[Def] = &[
     },
     Def {
         name: "services",
-        description: "List Vixen's local services (MySQL, PostgreSQL, Redis, …): installed or not, running or not, their ports and connection URLs (user root, no password), and the API key of those that ask for one.",
+        description: "List Vixen's local services (MySQL, PostgreSQL, Redis, S3 storage, …): installed or not, running or not, their ports and connection URLs (user root, no password), and the keys of those that ask for one.",
         schema: || json!({"type": "object", "properties": {}}),
         read_only: true,
     },
@@ -122,11 +122,11 @@ pub(super) const DEFS: &[Def] = &[
     },
     Def {
         name: "database_create",
-        description: "Create a database on one of Vixen's local database servers (mysql or postgres).",
+        description: "Create a database on one of Vixen's local database servers (mysql or postgres), or a bucket in its S3 storage (s3).",
         schema: || {
             json!({"type": "object", "properties": {
-                "service": {"type": "string", "description": "mysql or postgres."},
-                "name": {"type": "string", "description": "Letters, digits and underscores."}
+                "service": {"type": "string", "description": "mysql, postgres or s3."},
+                "name": {"type": "string", "description": "Letters, digits and underscores; for a bucket, small letters, digits and hyphens."}
             }, "required": ["service", "name"]})
         },
         read_only: false,
@@ -529,7 +529,11 @@ pub(super) fn services(hub: &Hub) -> String {
             crate::services::Status::Error(error) => format!("error: {error}"),
             other => format!("{other:?}").to_lowercase(),
         };
-        let key = service.key.map(|key| format!(", API key {key}")).unwrap_or_default();
+        let key = match service.key {
+            Some(key) if service.kind == "s3" => format!(", access key id {}, secret access key {key}, any region, path-style addresses", crate::services::S3_ACCESS_KEY),
+            Some(key) => format!(", API key {key}"),
+            None => String::new(),
+        };
         out.push_str(&format!("- {} ({}): {state}, port {}, {}{key}\n", service.name, service.id, service.port, service.url));
     }
     out
