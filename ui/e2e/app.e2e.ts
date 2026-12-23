@@ -1142,6 +1142,22 @@ test('Enter on a dialog’s focused Cancel cancels, and Enter on its confirming 
     await page.waitFor(`window.vixenFake.callsOf('clear_mails').length === 1`, 'the mail to be deleted');
 });
 
+test('an inbox named after an app’s SMTP username shows as text in the dialog that deletes its mail', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail list');
+    const inbox = '<button id="planted">Open</button>';
+    await page.emit('mail-received', { ...secondMail, smtp_user: inbox, inbox });
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m2"]')`, 'the new mail');
+    await page.click('[data-inbox-menu]');
+    await page.eval(`[...document.querySelectorAll('[data-inbox]')].find((option) => option.dataset.inbox.includes('planted')).click()`);
+
+    await page.click('#clear-mails');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog');
+    expect(await page.text('#dialog-body')).toContain(inbox);
+    expect(await page.eval<boolean>(`!!document.querySelector('#planted')`), 'the name became a button').toBe(false);
+});
+
 /** A mail that arrives while the test runs, above the scenario's own. */
 const secondMail = {
     id: 'm2',

@@ -1133,7 +1133,7 @@ function bindEvents() {
     need('#clear-mails').addEventListener('click', async () => {
         const doomed = inboxMails();
         if (doomed.length === 0) return;
-        const where = state.inbox === null ? '' : ` in ${MailLogic.inboxLabel(state.inbox)}`;
+        const where = state.inbox === null ? '' : ` in ${escapeHtml(MailLogic.inboxLabel(state.inbox))}`;
         const result = await showDialog({
             title: state.inbox === null ? 'Delete all mail?' : `Delete the mail in ${MailLogic.inboxLabel(state.inbox)}?`,
             body: `All ${doomed.length} caught mails${where} are removed. This can't be undone.`,
