@@ -13,7 +13,7 @@ mod text_tools;
 pub mod tools;
 pub mod wire;
 
-use crate::agents::stream::{Event, Tokens};
+use crate::agents::stream::{Context, Event, Tokens};
 use crate::providers::{Api, Endpoint, error_message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,8 +38,14 @@ const QUIET_TIMEOUT: Duration = Duration::from_secs(180);
 const LIVE_EVERY: Duration = Duration::from_millis(80);
 /// Retries for rate limits, overload and dropped connections.
 const RETRIES: u32 = 4;
-/// Summarize the conversation once a request is this big (in the provider's tokens).
-const COMPACT_AT: u64 = 150_000;
+/// The most a conversation may hold (in the provider's tokens) before it is summarized, on a
+/// model whose window the provider's list doesn't say.
+const UNKNOWN_COMPACT_AT: u64 = 150_000;
+/// How much of a model's window (in percent) the conversation may fill: the rest is for the
+/// next reply and the tool results before it.
+const WINDOW_SHARE: u64 = 80;
+/// Providers whose models may be small without their list saying so: no limit is shown for those.
+const UNSIZED: &[&str] = &["ollama", "custom_openai", "custom_anthropic"];
 /// How much of the conversation (in characters) goes into a summary request.
 const SUMMARY_SOURCE: usize = 80_000;
 /// Tool rounds a Task subagent gets before it must answer.
@@ -193,6 +199,9 @@ pub struct Setup {
     pub rules: rules::Source,
     /// What the agent may still spend before this turn; None is no limit.
     pub budget_left: Budget,
+    /// How many tokens the conversation may hold before it is summarized; a smaller model does
+    /// so sooner.
+    pub compact_at: u64,
     /// For an agent that is only looking, in the project's own folder: sets up its worktree
     /// before the first call that changes something. Answers with the worktree, and what to
     /// tell the agent.
@@ -498,8 +507,11 @@ struct Engine {
     toolbox: tools::Toolbox,
     emit: Emit,
     next_request: u64,
-    /// How big the last request was; past `COMPACT_AT` the conversation is summarized.
-    last_input: u64,
+    /// How big the conversation was after the last reply; past `compact_at` it is summarized.
+    filled: u64,
+    /// How big it was after the first reply since it was summarized; None while that reply is due.
+    /// 0 before any summary.
+    after_summary: Option<u64>,
     /// What the current turn has used so far, summaries included.
     spent: Tokens,
     cost_usd: f64,
@@ -526,7 +538,21 @@ impl Engine {
             .with_browser(setup.browser.clone())
             .with_pictures(setup.pictures.clone())
             .sandboxed(setup.sandbox);
-        Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0, text_tools: false, told_unpriced: false }
+        Self {
+            setup,
+            system,
+            history,
+            client,
+            toolbox,
+            emit,
+            next_request: 0,
+            filled: 0,
+            after_summary: Some(0),
+            spent: Tokens::default(),
+            cost_usd: 0.0,
+            text_tools: false,
+            told_unpriced: false,
+        }
     }
 
     async fn turn(&mut self, message: Message, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) {
@@ -600,7 +626,7 @@ impl Engine {
     /// grown large, or when the provider says it no longer fits. Comes with the text to show.
     /// None if the user stopped it.
     async fn ask(&mut self, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<Result<(Reply, String), String>> {
-        if self.last_input > COMPACT_AT
+        if self.needs_summary()
             && let Err(error) = until_interrupted(self.compact(), inbox, queued).await?
         {
             return Some(Err(error));
@@ -630,7 +656,7 @@ impl Engine {
             };
             match sent {
                 Ok(mut reply) => {
-                    self.last_input = reply.usage.prompt();
+                    self.measure(reply.usage);
                     self.charge(&reply);
                     let mut shown = reply.text.clone();
                     if text_tools {
@@ -702,6 +728,41 @@ impl Engine {
         })
     }
 
+    /// How big the conversation may get before it is summarized.
+    fn compact_at(&self) -> u64 {
+        let fits = self.window().map_or(UNKNOWN_COMPACT_AT, |window| window.saturating_mul(WINDOW_SHARE) / 100);
+        self.setup.compact_at.min(fits)
+    }
+
+    fn window(&self) -> Option<u64> {
+        self.setup.endpoint.windows.get(&self.client.model).copied()
+    }
+
+    /// Whether the conversation has outgrown its room. In a small window the instructions and
+    /// tools alone can come near the limit, where a summary frees nothing: it must have grown
+    /// well past the last summary, or every step would pay for another.
+    fn needs_summary(&self) -> bool {
+        let limit = self.compact_at();
+        self.filled > limit && self.after_summary.is_some_and(|size| size == 0 || self.filled > size + limit / 4)
+    }
+
+    /// Note how big the conversation is after a reply. A provider that doesn't count gives nothing.
+    fn measure(&mut self, usage: Tokens) {
+        if usage.prompt() == 0 {
+            return;
+        }
+        self.filled = usage.prompt() + usage.output;
+        self.after_summary.get_or_insert(self.filled);
+        self.show_context(self.filled);
+    }
+
+    fn show_context(&self, used: u64) {
+        if used > 0 {
+            let known = self.window().is_some() || !UNSIZED.contains(&self.setup.endpoint.kind);
+            (self.emit)(Event::Context(Context { used, limit: known.then(|| self.compact_at()) }));
+        }
+    }
+
     /// Replace the conversation with a summary the model writes of it, so it fits again.
     async fn compact(&mut self) -> Result<(), String> {
         let request = vec![Item::User { text: format!("{SUMMARY_REQUEST}\n\n<session>\n{}\n</session>", condense(&self.history)) }];
@@ -716,8 +777,11 @@ impl Engine {
         }
         self.history.clear();
         self.record(Item::User { text: format!("{SUMMARY_HEADER}\n\n{}", reply.text.trim()) });
-        self.last_input = 0;
-        (self.emit)(Event::Notice { text: "The conversation got long, so it was summarized to fit the model. The agent carries on from the summary.".into(), is_error: false });
+        self.filled = 0;
+        self.after_summary = None;
+        (self.emit)(Event::Compacted);
+        // The summary is all that's left, until the next reply says how much that is.
+        self.show_context(reply.usage.output);
         Ok(())
     }
 

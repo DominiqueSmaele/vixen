@@ -161,6 +161,8 @@ impl AgentManager {
             error: None,
             cost_usd: 0.0,
             tokens: super::Tokens::default(),
+            // Its first reply says: it may have only part of the source's conversation.
+            context: None,
             code_map_saved: super::spending::CodeMapSaved::default(),
             unseen: false,
             // A fork of an archived task is a task of its own, out in the list.

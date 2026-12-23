@@ -626,12 +626,25 @@ function composerHtml(agent: AgentView): string {
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
             <div class="composer-bar">
                 <div class="composer-actions">
+                    <span id="context-slot">${contextMeterHtml(agent)}</span>
                     <span id="permission-slot">${permissionChipHtml(agent)}</span>
                     <span id="model-slot">${modelPickerHtml(agent)}</span>
                     <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
                 </div>
             </div>
         </form>`;
+}
+
+/** How full the chat is: a ring that fills up until the chat is summarized. */
+function contextMeterHtml(agent: AgentView | null): string {
+    const meter = Agents.contextMeter(agent?.context);
+    if (!meter) return '';
+    const ring =
+        meter.percent === null
+            ? ''
+            : `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle class="context-fill" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray="${meter.percent} 100"/></svg>`;
+    const role = meter.percent === null ? '' : ` role="meter" aria-label="Context" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${meter.percent}"`;
+    return `<span class="context-meter ${meter.high ? 'high' : ''}"${role} title="${escapeHtml(meter.title)}">${ring}${escapeHtml(meter.label)}</span>`;
 }
 
 function statusLineHtml(agent: AgentView): string {
@@ -3629,6 +3642,9 @@ async function listenToAgents(): Promise<void> {
             }
         }
         const finished = previous && isBusy(previous) && !isBusy(payload);
+        const contextSlot = $('#context-slot');
+        const contextHtml = contextMeterHtml(payload);
+        if (contextSlot && contextHtml !== contextMeterHtml(previous ?? null)) contextSlot.innerHTML = contextHtml;
         // The first reply settles which models can continue the conversation.
         if (previous?.runtime !== payload.runtime) renderPickers();
         if (

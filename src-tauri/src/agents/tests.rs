@@ -56,7 +56,7 @@ echo "$@" >> "$FAKE_CLAUDE_LOG"
 # How it reaches Vixen's tools: the config file's permissions and what it holds.
 mcp_config=$(echo "$*" | sed -n 's/.*--mcp-config \([^ ]*\).*/\1/p')
 if [ -f "$mcp_config" ]; then echo "mcp-config $(stat -f %Lp "$mcp_config") $(cat "$mcp_config")" >> "$FAKE_CLAUDE_LOG"; fi
-echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset} MCP_TIMEOUT=${MCP_TOOL_TIMEOUT-unset}" >> "$FAKE_CLAUDE_LOG"
+echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset} MCP_TIMEOUT=${MCP_TOOL_TIMEOUT-unset} COMPACT=${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset}" >> "$FAKE_CLAUDE_LOG"
 # Like Claude Code, it keeps conversations by folder and resumes only those of its own folder;
 # a fork gets a session of its own.
 sid=sess-1
@@ -90,6 +90,17 @@ end_turn() {
 echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"claude-opus-5-5"}'
 replies=0
 while IFS= read -r line; do
+  # How full the conversation is: answered beside the turn, as Claude Code does.
+  case "$line" in
+    *get_context_usage*)
+      echo "$line" >> "$FAKE_CLAUDE_LOG.context"
+      if [ -f "$FAKE_CLAUDE_LOG.no-context" ]; then
+        echo '{"type":"control_response","response":{"subtype":"error","request_id":"c1","error":"Unsupported control request subtype: get_context_usage"}}'
+      else
+        echo '{"type":"control_response","response":{"subtype":"success","request_id":"c1","response":{"totalTokens":'${context-20000}',"maxTokens":200000,"autoCompactThreshold":167000,"isAutoCompactEnabled":true}}}'
+      fi
+      continue ;;
+  esac
   replies=$((replies + 1))
   printf '%s\n' "$line" >> "$FAKE_CLAUDE_LOG.stdin"
   case "$line" in
@@ -199,6 +210,11 @@ while IFS= read -r line; do
     *"A reviewer looked at your changes"*)
       echo approved > approve.txt
       echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Fixed what the review asked."}]},"parent_tool_use_id":null}'
+      end_turn 1
+      ;;
+    *please-compact*)
+      context=5000
+      echo '{"type":"system","subtype":"compact_boundary","session_id":"'$sid'","compact_metadata":{"trigger":"auto","pre_tokens":168000}}'
       end_turn 1
       ;;
     *usage-report*)
@@ -1022,6 +1038,7 @@ impl MockApi {
             url: format!("{}/v1/chat/completions", self.url),
             headers: vec![("Authorization".into(), "Bearer sk-test".into())],
             models: vec!["m".into(), "small".into()],
+            windows: HashMap::from([("small".to_string(), 10_000), ("large".to_string(), 1_000_000)]),
         };
         AgentOptions { endpoints: HashMap::from([("test".to_string(), endpoint)]), ..AgentOptions::default() }
     }
@@ -1207,6 +1224,7 @@ async fn an_engine_agent_shows_claudes_thinking_and_a_hidden_thought_as_its_time
         url: format!("{}/v1/messages", api.url),
         headers: Vec::new(),
         models: Vec::new(),
+        windows: HashMap::new(),
     };
     fixture.manager.set_options(AgentOptions { endpoints: HashMap::from([("test".to_string(), endpoint)]), ..AgentOptions::default() });
     let id = fixture.manager.create_with(&fixture.project.id, "Read the readme", Some(on_test("claude-test")), None).unwrap().agent.id;
@@ -1533,6 +1551,118 @@ async fn a_large_conversation_is_summarized_before_the_next_step() {
     assert_eq!(after.len(), 2, "{after:?}");
     assert!(api.request(2).get("tools").is_some(), "work goes on with the tools");
     assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Done."));
+}
+
+#[tokio::test]
+async fn the_context_meter_follows_the_engine_and_a_small_model_is_summarized_by_its_own_window() {
+    let sized = |mut reply: Value, prompt: u64| {
+        reply["usage"] = json!({ "prompt_tokens": prompt, "completion_tokens": 100 });
+        reply
+    };
+    let list = || tool_reply("", "Glob", json!({ "pattern": "*" }));
+    let api = MockApi::start(vec![
+        (200, sized(list(), 8_500)),
+        (200, sized(text_reply("SUMMARY: listed."), 9_000)),
+        // The instructions alone still fill it: another summary would free nothing.
+        (200, sized(list(), 8_200)),
+        (200, sized(text_reply("Done."), 8_300)),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-context");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "List the files", Some(on_test("small")), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    assert_eq!(api.count(), 4, "summarized once, past 80% of 10,000 tokens, and not again");
+    assert!(api.request(1).get("tools").is_none(), "the second request is the summary");
+    assert_eq!(view.agent.context, Some(Context { used: 8_400, limit: Some(8_000) }));
+    assert_eq!(entry_texts(&fixture.manager.transcript(&id).unwrap()).matches("summarized to make room").count(), 1);
+}
+
+#[tokio::test]
+async fn a_large_model_is_summarized_at_400k_or_at_the_length_picked_in_settings() {
+    for (picked, limit, requests) in [(None, 400_000, 2), (Some(200_000), 200_000, 3)] {
+        let mut big = tool_reply("", "Glob", json!({ "pattern": "*" }));
+        big["usage"] = json!({ "prompt_tokens": 250_000 });
+        let mut done = text_reply("Done.");
+        done["usage"] = json!({ "prompt_tokens": 9_000 });
+        let summary = picked.map(|_| (200, text_reply("SUMMARY: listed.")));
+        let api = MockApi::start([Some((200, big)), summary, Some((200, done))].into_iter().flatten().collect()).await;
+        let fixture = Fixture::new(&format!("engine-compact-at-{limit}"));
+        let mut options = api.options();
+        if let Some(picked) = picked {
+            options.compact_at = picked;
+        }
+        fixture.manager.set_options(options);
+        let id = fixture.manager.create_with(&fixture.project.id, "List the files", Some(on_test("large")), None).unwrap().agent.id;
+        let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+        assert_eq!(api.count(), requests, "at {limit}");
+        assert_eq!(view.agent.context, Some(Context { used: 9_000, limit: Some(limit) }));
+    }
+}
+
+#[tokio::test]
+async fn claude_code_summarizes_at_the_length_picked_in_settings() {
+    let fixture = Fixture::new("claude-compact-at");
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(fixture.log().contains("COMPACT=433000"), "400k, and what Claude Code keeps free: {}", fixture.log());
+
+    fixture.manager.set_options(AgentOptions { compact_at: 200_000, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up more").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(fixture.log().contains("COMPACT=233000"), "{}", fixture.log());
+}
+
+#[tokio::test]
+async fn a_model_of_unknown_size_shows_its_tokens_without_a_limit() {
+    let mut reply = text_reply("Hi.");
+    reply["usage"] = json!({ "prompt_tokens": 1000, "completion_tokens": 50 });
+    let api = MockApi::start(vec![(200, reply)]).await;
+    let fixture = Fixture::new("engine-context-unknown");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi", Some(on_test("m")), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.agent.context, Some(Context { used: 1050, limit: None }));
+}
+
+#[tokio::test]
+async fn claude_code_is_asked_how_full_the_conversation_is_without_starting_a_turn() {
+    let fixture = Fixture::new("claude-context");
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_until(|| fixture.agent(&id).agent.context == Some(Context { used: 20_000, limit: Some(167_000) })).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    // Once it was summarized it's asked again: no reply may follow to say how full it is.
+    fixture.manager.send(&id, "please-compact").unwrap();
+    fixture.wait_until(|| fixture.agent(&id).agent.context == Some(Context { used: 5_000, limit: Some(167_000) })).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let transcript = fixture.manager.transcript(&id).unwrap();
+    assert_eq!(transcript.iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count(), 2, "{transcript:?}");
+    assert_eq!(entry_texts(&transcript).matches("summarized to make room").count(), 1);
+
+    let again = Fixture::manager_on(&fixture.test, Arc::new(RecordingHost::default()), "data");
+    assert_eq!(again.agent(&id).unwrap().context, Some(Context { used: 5_000, limit: Some(167_000) }), "kept over a restart");
+}
+
+#[tokio::test]
+async fn a_claude_code_that_cant_say_how_full_the_conversation_is_works_as_before() {
+    let fixture = Fixture::new("claude-no-context");
+    std::fs::write(fixture.test.root.join("claude.log.no-context"), "").unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.wait_until(|| fixture.test.root.join("claude.log.context").exists()).await;
+    assert_eq!(fixture.agent(&id).agent.context, None);
+    fixture.manager.handle_event(&id, Event::Context(Context { used: 900, limit: Some(1000) }));
+    fixture.manager.handle_event(&id, Event::Context(Context { used: 950, limit: None }));
+    assert_eq!(fixture.agent(&id).agent.context, Some(Context { used: 950, limit: Some(1000) }), "a report without a limit keeps the last one");
+}
+
+#[test]
+fn an_agent_saved_before_the_context_meter_loads_without_one() {
+    let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
+    let saved: Saved = serde_json::from_str(saved).unwrap();
+    assert_eq!(saved.agent.context, None);
 }
 
 #[tokio::test]
@@ -5101,6 +5231,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 error: None,
                 cost_usd: 0.0,
                 tokens: Tokens::default(),
+                context: None,
                 code_map_saved: spending::CodeMapSaved::default(),
                 unseen: false,
                 archived: None,
@@ -5215,6 +5346,8 @@ async fn real_claude_round_trip() {
     };
 
     let entries = wait_for_turns(1).await;
+    let context = manager.agent(&id).unwrap().context.expect("Claude Code says how full the conversation is");
+    assert!(context.used > 0 && context.limit.is_some_and(|limit| limit > context.used), "{context:?}");
     for entry in &entries {
         println!("{entry:?}");
     }

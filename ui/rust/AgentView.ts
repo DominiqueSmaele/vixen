@@ -5,6 +5,7 @@ import type { Archived } from "./Archived.ts";
 import type { CheckState } from "./CheckState.ts";
 import type { Checkpoint } from "./Checkpoint.ts";
 import type { CodeMapSaved } from "./CodeMapSaved.ts";
+import type { Context } from "./Context.ts";
 import type { ForkedFrom } from "./ForkedFrom.ts";
 import type { MergeWhenReady } from "./MergeWhenReady.ts";
 import type { ModelChoice } from "./ModelChoice.ts";
@@ -57,6 +58,10 @@ base_commit: string, session_id: string | null, status: AgentStatus, error: stri
  * Every token the agent's turns used.
  */
 tokens: Tokens, 
+/**
+ * How full its conversation is. None until its provider said so.
+ */
+context: Context | null, 
 /**
  * What the code map saved it in all: tokens it didn't read, and about what they'd have cost.
  */

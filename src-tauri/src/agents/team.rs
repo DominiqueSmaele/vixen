@@ -206,6 +206,7 @@ impl AgentManager {
             error: None,
             cost_usd: 0.0,
             tokens: Tokens::default(),
+            context: None,
             code_map_saved: super::spending::CodeMapSaved::default(),
             unseen: false,
             archived: None,

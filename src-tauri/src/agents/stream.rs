@@ -58,6 +58,10 @@ pub enum Event {
     },
     /// How much of the Claude plan's session and weekly limits is used.
     Usage(Usage),
+    /// How full the conversation is now.
+    Context(Context),
+    /// The conversation was summarized to make room, and goes on from the summary.
+    Compacted,
     /// A line for the user from Vixen's engine, such as a provider's error.
     Notice {
         text: String,
@@ -101,6 +105,19 @@ impl Tokens {
         Self { input: count("input_tokens"), cache_read: count("cache_read_input_tokens"), cache_write: count("cache_creation_input_tokens"), output: count("output_tokens") }
     }
 }
+
+/// How full an agent's conversation is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(default)]
+pub struct Context {
+    /// The tokens the model reads with the next message.
+    pub used: u64,
+    /// How many it holds before it's summarized. None while the provider doesn't say.
+    pub limit: Option<u64>,
+}
+
+/// Said in the conversation once it was summarized, by whichever program runs the agent.
+const COMPACTED: &str = "The conversation got long, so it was summarized to make room. The agent carries on from the summary.";
 
 impl std::ops::AddAssign for Tokens {
     fn add_assign(&mut self, other: Self) {
@@ -157,8 +174,11 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             .map(|id| vec![Event::Init { session_id: id.to_string(), model: value["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string) }])
             .unwrap_or_default(),
         Some("stream_event") => partial_message(&value["event"]).into_iter().collect(),
+        Some("system") if value["subtype"] == "compact_boundary" => vec![Event::Compacted],
+        Some("control_response") => context_answer(&value["response"]["response"]).into_iter().collect(),
         Some("assistant") => message_id(&value)
             .into_iter()
+            .chain(context_after(&value["message"]["usage"]))
             .chain(content_blocks(&value).filter_map(|block| match block["type"].as_str() {
                 Some("text") => block["text"].as_str().filter(|text| !text.trim().is_empty()).map(|text| Event::Text(text.to_string())),
                 Some("thinking") => Some(Event::Thinking(block["thinking"].as_str().unwrap_or_default().trim().to_string())),
@@ -217,6 +237,21 @@ fn partial_message(event: &Value) -> Option<Event> {
         },
         _ => None,
     }
+}
+
+/// How full the conversation is after a reply, from what its request read and wrote. None for
+/// the lines Claude Code writes itself, which no request was made for.
+fn context_after(usage: &Value) -> Option<Event> {
+    let tokens = Tokens::from_anthropic(usage);
+    (tokens.prompt() > 0).then(|| Event::Context(Context { used: tokens.prompt() + tokens.output, limit: None }))
+}
+
+/// Claude Code's answer to `context_request`. Its answers to other requests, and a version that
+/// doesn't know this one, give nothing.
+fn context_answer(answer: &Value) -> Option<Event> {
+    let used = answer["totalTokens"].as_u64()?;
+    let threshold = answer["autoCompactThreshold"].as_u64().filter(|_| answer["isAutoCompactEnabled"] != false);
+    Some(Event::Context(Context { used, limit: threshold.or_else(|| answer["maxTokens"].as_u64()) }))
 }
 
 /// The id Claude Code gave a message of the conversation, first, so the events after it save it.
@@ -287,6 +322,12 @@ fn control_response(request_id: &str, decision: &Value) -> String {
 
 pub fn interrupt_request(request_id: &str) -> String {
     json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "interrupt" } }).to_string()
+}
+
+/// Ask Claude Code how full the conversation is and when it summarizes it. `summary` has it
+/// answer from what it knows, without a request to the API.
+pub fn context_request(request_id: &str) -> String {
+    json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "get_context_usage", "detail": "summary" } }).to_string()
 }
 
 /// Approve the plan Claude Code handed over with `ExitPlanMode`, with the plan as the user left
@@ -426,11 +467,11 @@ impl Transcript {
     }
 
     fn fold(&mut self, event: &Event, worktree: &str) -> Option<usize> {
-        if !matches!(event, Event::Init { .. } | Event::Usage(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Thinking(_)) {
+        if !matches!(event, Event::Init { .. } | Event::Usage(_) | Event::Context(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Thinking(_)) {
             self.settle_thinking();
         }
         match event {
-            Event::Init { .. } | Event::Usage(_) | Event::RunningTotal { .. } | Event::Message { .. } => None,
+            Event::Init { .. } | Event::Usage(_) | Event::Context(_) | Event::RunningTotal { .. } | Event::Message { .. } => None,
             Event::ThinkingDelta(piece) => {
                 if let Some(index) = self.live_thinking() {
                     if let Entry::Thinking { text, .. } = &mut self.entries[index] {
@@ -510,6 +551,7 @@ impl Transcript {
                 decision: None,
                 review: None,
             })),
+            Event::Compacted => Some(self.push(Entry::Notice { text: COMPACTED.into(), is_error: false })),
             Event::Notice { text, is_error } => Some(self.push(Entry::Notice { text: text.clone(), is_error: *is_error })),
             Event::TurnEnded { is_error, cost_usd, tokens, duration_ms, .. } => {
                 Some(self.push(Entry::TurnEnded { is_error: *is_error, cost_usd: *cost_usd, tokens: *tokens, duration_ms: *duration_ms }))
@@ -851,6 +893,30 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn a_reply_says_how_full_the_conversation_is() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hi"}],"usage":{"input_tokens":3,"cache_read_input_tokens":12000,"cache_creation_input_tokens":800,"output_tokens":95}},"parent_tool_use_id":null}"#;
+        assert_eq!(parse_line(line), [Event::Context(Context { used: 12_898, limit: None }), Event::Text("Hi".into())]);
+        let sub_agent = line.replace(r#""parent_tool_use_id":null"#, r#""parent_tool_use_id":"t9""#);
+        assert!(parse_line(&sub_agent).is_empty(), "a sub-agent's conversation is its own");
+        let written_by_claude_code = r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Hi"}],"usage":{"input_tokens":0,"output_tokens":0}},"parent_tool_use_id":null}"#;
+        assert_eq!(parse_line(written_by_claude_code), [Event::Text("Hi".into())]);
+    }
+
+    #[test]
+    fn claude_code_says_when_it_summarizes_the_conversation() {
+        // Recorded from Claude Code 2.1.357, without the breakdown.
+        let answer = r#"{"type":"control_response","response":{"subtype":"success","request_id":"c1","response":{"totalTokens":17744,"maxTokens":1000000,"rawMaxTokens":1000000,"percentage":2,"autoCompactThreshold":967000,"isAutoCompactEnabled":true}}}"#;
+        assert_eq!(parse_line(answer), [Event::Context(Context { used: 17_744, limit: Some(967_000) })]);
+        let off = answer.replace(r#""isAutoCompactEnabled":true"#, r#""isAutoCompactEnabled":false"#);
+        assert_eq!(parse_line(&off), [Event::Context(Context { used: 17_744, limit: Some(1_000_000) })], "never summarized: the whole window");
+        let refused = r#"{"type":"control_response","response":{"subtype":"error","request_id":"c1","error":"Unsupported control request subtype: get_context_usage"}}"#;
+        assert!(parse_line(refused).is_empty(), "an older version");
+        assert!(parse_line(r#"{"type":"control_response","response":{"subtype":"success","request_id":"int-1"}}"#).is_empty(), "another request's answer");
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","session_id":"s","compact_metadata":{"trigger":"auto","pre_tokens":967100}}"#;
+        assert_eq!(parse_line(boundary), [Event::Compacted]);
     }
 
     #[test]

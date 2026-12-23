@@ -4,4 +4,8 @@ export type Model = { id: string, name: string,
 /**
  * Typed in by the user rather than listed by the provider; kept across refreshes.
  */
-custom: boolean, };
+custom: boolean, 
+/**
+ * How many tokens it reads at once, when the provider's list says.
+ */
+context_window?: number, };

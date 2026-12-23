@@ -95,6 +95,8 @@ function agentBudgetHelp(value: string): string {
     return value ? `Stops at $${value} and asks to go on.` : 'No limit.';
 }
 
+const compactAt = ['100', '150', '200', '300', '400', '600', '800'].map((thousands) => ({ value: `${thousands}000`, label: `${thousands}k tokens` }));
+
 const subagentModels = [
     { value: '', label: 'Agent decides' },
     { value: 'same', label: 'Same as the agent' },
@@ -630,6 +632,7 @@ export {
     subagentModelHelp,
     agentBudgets,
     agentBudgetHelp,
+    compactAt,
     templatePreview,
     badgeText,
     smtpStatus,

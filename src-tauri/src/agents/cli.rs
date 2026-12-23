@@ -119,6 +119,8 @@ pub(super) struct Setup {
     /// A fork's first start: `session` is its source's conversation, to copy as a new one cut
     /// where the fork was made.
     pub fork: Option<super::fork::SessionFork>,
+    /// How many tokens the conversation may hold before it is summarized, where the CLI takes it.
+    pub compact_at: u64,
 }
 
 /// The CLI to start, and what it starts with.

@@ -73,6 +73,22 @@ test('formats token counts', () => {
     expect(logic.tokenBreakdown(tokens)).toBe('800 new input · 12k cached · 95 output');
 });
 
+test('the context meter says how full a chat is, and stands out once it is nearly full', () => {
+    expect(logic.contextMeter(null), 'before the first reply').toBeNull();
+    expect(logic.contextMeter({ used: 0, limit: 1000 })).toBeNull();
+    expect(logic.contextMeter({ used: 63_000, limit: 150_000 })).toEqual({
+        label: '42%',
+        title: '63k of 150k tokens. Summarized automatically when full.',
+        percent: 42,
+        high: false,
+    });
+    expect(logic.contextMeter({ used: 119_999, limit: 150_000 })?.high).toBe(false);
+    expect(logic.contextMeter({ used: 120_000, limit: 150_000 })?.high).toBe(true);
+    expect(logic.contextMeter({ used: 149_999, limit: 150_000 })?.label, 'not full yet').toBe('99%');
+    expect(logic.contextMeter({ used: 200_000, limit: 150_000 })?.percent, 'never past full').toBe(100);
+    expect(logic.contextMeter({ used: 63_000, limit: null }), 'a model of unknown size').toEqual({ label: '63k', title: '63k tokens in this chat', percent: null, high: false });
+});
+
 test('what the code map saved a chat reads as tokens, with dollars from a cent, and says so while it saved nothing', () => {
     expect(logic.savedLabel({ tokens: 120_000, cost_usd: 0.48 })).toBe('120k tokens · $0.48');
     expect(logic.savedLabel({ tokens: 9_900, cost_usd: 0.004 }), 'too little to price').toBe('10k tokens');
