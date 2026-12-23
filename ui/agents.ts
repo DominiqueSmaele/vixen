@@ -3731,9 +3731,17 @@ const openInItems = (open: (target: string) => unknown, disabled = false): MenuE
     { label: 'Show in Finder', disabled, run: () => open('finder') },
 ];
 
-/** Select the agent first: the merge, pull request and discard dialogs act on the selected one. */
+/**
+ * Select the agent first: committing, merging, discarding and the like act on the selected one.
+ * If the user opened another task while this one loaded, nothing is done, rather than doing it there.
+ */
 async function withAgent(id: string, action: () => unknown): Promise<unknown> {
     if (agentState.selectedAgentId !== id) await selectAgent(id);
+    if (agentState.selectedAgentId !== id) {
+        const title = agentState.agents.find((agent) => agent.id === id)?.title ?? 'that task';
+        toast(`Nothing was done to “${title}”, as you opened another task. Try again from its menu.`);
+        return undefined;
+    }
     return action();
 }
 

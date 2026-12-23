@@ -3385,3 +3385,26 @@ test('Commit and Commit and Push need no message, and a pull request’s title a
     await page.waitFor(`window.vixenFake.callsOf('open_pull_request').length === 1`, 'the pull request');
     expect(await page.calls('open_pull_request')).toEqual([{ id: 'ready', message: 'Add a confirmation page\n\nIt links from the signup mail.' }]);
 });
+
+test('Commit on a right-clicked task never commits the task opened while it loads', async () => {
+    const task = (id: string, title: string) => agent({ id, project_id: 'shop', title, base_commit: 'abc123', status: 'idle', changed_files: ['server.js'] });
+    const page = await open({ agents: [task('first', 'Serve the confirmation page'), task('other', 'Tidy the server')] });
+    await openTask(page, 'other');
+    await page.eval(`window.vixenFake.hold('agent_transcript')`);
+    await page.rightClick('.task-card[data-agent="first"]');
+    await page.clickText('.context-item', 'Commit');
+    await page.waitFor(`document.querySelector('.crumb-title').textContent === 'Serve the confirmation page'`, 'the right-clicked task to open');
+    await page.click('.task-card[data-agent="other"]');
+    await page.waitFor(`document.querySelector('.crumb-title').textContent === 'Tidy the server'`, 'the other task to open');
+    await page.eval(`window.vixenFake.release('agent_transcript')`);
+    await page.waitFor(
+        `window.vixenFake.callsOf('commit_agent').length || document.querySelector('#toasts').innerText.includes('Nothing was done')`,
+        'the menu’s action to be over',
+    );
+    expect(await page.calls('commit_agent')).toEqual([]);
+
+    await page.rightClick('.task-card[data-agent="first"]');
+    await page.clickText('.context-item', 'Commit');
+    await page.waitFor(`window.vixenFake.callsOf('commit_agent').length === 1`, 'the commit');
+    expect(await page.calls('commit_agent')).toEqual([{ id: 'first', message: '' }]);
+});
