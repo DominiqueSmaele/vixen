@@ -1661,8 +1661,9 @@ impl AgentManager {
             return Err("This project has no remote to push to. Add one, then open the pull request again.".into());
         }
         // The task below is pushed too, so it changes as its stack asks first; that can change
-        // what this one owes, so this one comes after.
-        if let Some(below) = self.idle_below(&agent)?.filter(|below| !below.restack.is_empty()) {
+        // what this one owes, so this one comes after. Also when nothing is owed any more: the
+        // change may be under way still.
+        if let Some(below) = self.idle_below(&agent)? {
             self.settle_before_finishing(&below).await.map_err(|error| format!("“{}”, which this task builds on, has to change first. {error}", below.title))?;
         }
         let agent = self.agent(id)?;
@@ -1874,9 +1875,15 @@ impl AgentManager {
     pub(super) async fn start_git_work(&self, id: &str, doing: &'static str) -> Result<Finishing<'_>, String> {
         let guard = self.mark_git_work(id, doing)?;
         // Checked after marking, while a settle marks before it checks: of the two, one waits.
+        self.settle_over(id).await?;
+        Ok(guard)
+    }
+
+    /// Wait until no change for the stack of task `id` is under way, a few seconds at most.
+    async fn settle_over(&self, id: &str) -> Result<(), String> {
         for _ in 0..SETTLE_WAITS {
             if !self.is_settling(id) {
-                return Ok(guard);
+                return Ok(());
             }
             tokio::time::sleep(SETTLE_POLL).await;
         }
@@ -1914,6 +1921,10 @@ impl AgentManager {
             Some(below) => Some(self.start_finishing(below).ok_or("Vixen is merging the task this one builds on. Try again once that's done.")?),
             None => None,
         };
+        // A change to its branch under way may still ask one of this task's.
+        if let Some(below) = &below_id {
+            self.settle_over(below).await?;
+        }
         let below = if agent.role == Role::Worker { None } else { self.idle_below(&agent)? };
         self.settle_before_finishing(&agent).await?;
         let agent = self.agent(id)?;
