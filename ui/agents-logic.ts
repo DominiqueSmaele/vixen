@@ -501,8 +501,18 @@ function attachable<T extends { type: string; size: number }>(files: T[], alread
 }
 
 /** Whether a comment on the diff sits on this line of this file. */
-function commentOn(comment: DiffComment, path: string, line: LineSpot): boolean {
+function commentOn(comment: Pick<DiffComment, 'path' | 'line' | 'side'>, path: string, line: LineSpot): boolean {
     return comment.path === path && comment.line === line.number && comment.side === line.side;
+}
+
+/** Whether the line a comment is on is still in the changes: the agent may have undone or moved it since. */
+function lineInDiff(files: FileDiff[], comment: Pick<DiffComment, 'path' | 'line' | 'side'>): boolean {
+    return files.some((file) => file.hunks.some((hunk) => hunk.lines.some((line) => commentOn(comment, file.path, lineSpot(line)))));
+}
+
+/** What a comment's line is called: "line 12", or "removed line 3" for one of the old file. */
+function lineName(comment: Pick<DiffComment, 'line' | 'side'>): string {
+    return `${comment.side === 'old' ? 'removed line' : 'line'} ${comment.line}`;
 }
 
 /** Whether the box to write a comment is open on this line of agent `agentId`'s diff: a box opened on another agent's diff stays there. */
@@ -523,7 +533,7 @@ function lineSpot(line: Line): LineSpot {
 /** The follow-up that sends comments on the diff to the agent, each with its file, line and code. */
 function commentsMessage(comments: DiffComment[]): string {
     const items = comments.map((comment) => {
-        const where = `\`${comment.path}\` ${comment.side === 'old' ? 'removed line' : 'line'} ${comment.line}`;
+        const where = `\`${comment.path}\` ${lineName(comment)}`;
         const code = comment.code.trim() ? ` (\`${comment.code.trim().slice(0, 120)}\`)` : '';
         return `- ${where}${code}: ${comment.text.trim()}`;
     });
@@ -1026,6 +1036,8 @@ export {
     modelMenuProvider,
     attachable,
     commentOn,
+    lineInDiff,
+    lineName,
     writingCommentOn,
     commentsMessage,
     lineSpot,

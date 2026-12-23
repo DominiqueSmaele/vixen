@@ -982,6 +982,31 @@ test("the box for a comment shows only on the line and the agent's diff it was o
     expect(logic.writingCommentOn(null, 'a', 'server.js', { number: 2, side: 'new' })).toBe(false);
 });
 
+test('a comment’s line is in the changes only in its own file and on its own side', () => {
+    const files = [
+        fileDiff({
+            path: 'server.js',
+            hunks: [
+                {
+                    header: '@@ -1,2 +1,1 @@',
+                    lines: [
+                        { kind: 'context', old_number: 1, new_number: 1, text: 'start();' },
+                        { kind: 'removed', old_number: 2, new_number: null, text: 'stop();' },
+                    ],
+                },
+            ],
+        }),
+        fileDiff({ path: 'logo.png', binary: true }),
+    ];
+    expect(logic.lineInDiff(files, { path: 'server.js', line: 1, side: 'new' })).toBe(true);
+    expect(logic.lineInDiff(files, { path: 'server.js', line: 2, side: 'old' })).toBe(true);
+    expect(logic.lineInDiff(files, { path: 'server.js', line: 2, side: 'new' }), 'only removed').toBe(false);
+    expect(logic.lineInDiff(files, { path: 'logo.png', line: 1, side: 'new' })).toBe(false);
+    expect(logic.lineInDiff([], { path: 'server.js', line: 1, side: 'new' }), 'everything undone').toBe(false);
+    expect(logic.lineName({ line: 2, side: 'old' })).toBe('removed line 2');
+    expect(logic.lineName({ line: 1, side: 'new' })).toBe('line 1');
+});
+
 test('the pictures of a conversation are its messages’ images and its tools’ screenshots', () => {
     const entries: Entry[] = [
         { kind: 'user', text: 'Like this.', images: ['/data/a.png', '/data/b.png'] },
