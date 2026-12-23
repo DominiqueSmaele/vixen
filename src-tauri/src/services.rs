@@ -43,8 +43,16 @@ pub struct ServiceDef {
     pub versions: &'static [&'static str],
 }
 
-/// The API key Vixen gives Typesense; it only listens on this Mac.
-pub const TYPESENSE_KEY: &str = "vixen";
+/// The environment variable a server of this kind reads its API key from; None for one without.
+/// Web pages can reach these over HTTP on this Mac, so only a key nobody can guess keeps them out.
+/// It isn't an argument, which every process could read.
+fn key_variable(kind: &str) -> Option<&'static str> {
+    match kind {
+        "meilisearch" => Some("MEILI_MASTER_KEY"),
+        "typesense" => Some("TYPESENSE_API_KEY"),
+        _ => None,
+    }
+}
 
 pub const SERVICES: &[ServiceDef] = &[
     ServiceDef {
@@ -196,6 +204,8 @@ pub struct ServiceView {
     pub data_dir: String,
     /// How any app reaches it, whatever its language: `mysql://root@127.0.0.1:3306`.
     pub url: String,
+    /// The API key apps need, for an installed server that asks for one.
+    pub key: Option<String>,
     pub can_create_database: bool,
     /// Versions that can still be added beside this one; only on the usual version.
     pub addable: Vec<String>,
@@ -335,7 +345,7 @@ impl ServiceManager {
                 let taken: Vec<u16> = config.services.values().map(|service| service.port).chain(SERVICES.iter().map(|def| def.default_port)).collect();
                 let port = first_free_port(instance.default_port(), &taken);
                 config.service_versions.push(instance.id.clone());
-                config.services.insert(instance.id.clone(), crate::config::ServiceConfig { port, autostart: false });
+                config.services.insert(instance.id.clone(), crate::config::ServiceConfig { port, autostart: false, key: None });
                 config.save();
             }
         }
@@ -435,10 +445,15 @@ impl ServiceManager {
             return Ok(());
         }
 
+        let key = key_variable(instance.kind()).zip(self.key(&instance));
+        if key.is_some() {
+            self.log(&instance, format!("{name} asks apps for its API key. It's in its .env lines on the Services page."));
+        }
         let mut child = Command::new(self.binary_path(&instance, instance.def.binary))
             .args(Self::start_args(instance.kind(), &data_dir, port))
             .current_dir(&data_dir)
             .env("PATH", self.path_env())
+            .envs(key)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -750,6 +765,7 @@ impl ServiceManager {
             status: self.status(instance),
             data_dir: self.data_dir(instance).display().to_string(),
             url: connection_url(instance.kind(), config.port),
+            key: installed.then(|| self.key(instance)).flatten(),
             can_create_database: matches!(instance.kind(), "mysql" | "postgres"),
             addable,
         }
@@ -822,7 +838,6 @@ impl ServiceManager {
             // otherwise; it stays on this Mac, away from the API ports of other versions.
             "typesense" => vec![
                 format!("--data-dir={data}"),
-                format!("--api-key={TYPESENSE_KEY}"),
                 "--api-address=127.0.0.1".into(),
                 format!("--api-port={port}"),
                 "--peering-address=127.0.0.1".into(),
@@ -932,6 +947,22 @@ impl ServiceManager {
 
     fn service_config(&self, instance: &Instance) -> crate::config::ServiceConfig {
         self.config.lock().unwrap().service(&instance.id, instance.default_port())
+    }
+
+    /// The server's own API key, made and saved the first time it's needed; None for a server
+    /// that asks for none.
+    fn key(&self, instance: &Instance) -> Option<String> {
+        key_variable(instance.kind())?;
+        let mut config = self.config.lock().unwrap();
+        let mut service = config.service(&instance.id, instance.default_port());
+        if let Some(key) = service.key.filter(|key| !key.is_empty()) {
+            return Some(key);
+        }
+        let key = crate::hub::random_token();
+        service.key = Some(key.clone());
+        config.services.insert(instance.id.clone(), service);
+        config.save();
+        Some(key)
     }
 
     fn binary_path(&self, instance: &Instance, binary: &str) -> PathBuf {
@@ -1446,6 +1477,34 @@ esac"#
         assert_eq!(Instance::parse("postgres").unwrap().formula(), "postgresql@18");
         assert!(Instance::parse("mysql@5.1").unwrap_err().contains("doesn't offer MySQL 5.1"));
         assert!(Instance::parse("oracle").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_search_server_gets_a_key_of_its_own_that_stays_and_never_shows_in_its_arguments() {
+        for (id, formula, program, variable) in
+            [("meilisearch", "meilisearch", "meilisearch", "MEILI_MASTER_KEY"), ("typesense", "typesense-server@30.2", "typesense-server", "TYPESENSE_API_KEY")]
+        {
+            let homebrew = FakeHomebrew::new(&format!("key-{}", &id[..4]));
+            let instance = homebrew.manager.instance(id).unwrap();
+            assert_eq!(homebrew.manager.view(&instance).key, None, "not installed yet");
+            homebrew.program(formula, program, &format!("echo \"$*\" >> {0}; echo \"key ${variable}\" >> {0}; exec sleep 60", homebrew.calls_file()));
+            homebrew.free_port(id);
+            let key = homebrew.manager.view(&instance).key.expect("a key");
+            assert!(key.len() >= 32, "{key}");
+
+            homebrew.manager.start(id).await.unwrap();
+            homebrew.wait_until("the server to start", || homebrew.calls().len() == 2).await;
+
+            let calls = homebrew.calls();
+            assert_eq!(calls[1], format!("key {key}"));
+            assert!(!calls[0].contains(&key), "every process can read arguments: {}", calls[0]);
+            homebrew.manager.set_autostart(id, true).unwrap();
+            assert_eq!(homebrew.manager.view(&instance).key.as_deref(), Some(key.as_str()), "it stays the same");
+            homebrew.manager.stop(id).unwrap();
+        }
+        let homebrew = FakeHomebrew::new("key-none");
+        homebrew.slow_postgres();
+        assert_eq!(homebrew.manager.view(&homebrew.manager.instance("postgres").unwrap()).key, None);
     }
 
     #[test]

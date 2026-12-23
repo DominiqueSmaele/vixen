@@ -300,6 +300,7 @@ function service(fields: Partial<ServiceView> & Pick<ServiceView, 'id' | 'name' 
         status: { state: 'stopped' },
         data_dir: `/opt/homebrew/var/${fields.id}`,
         url: `${fields.id}://127.0.0.1:${fields.port}`,
+        key: null,
         can_create_database: false,
         addable: [],
         ...fields,

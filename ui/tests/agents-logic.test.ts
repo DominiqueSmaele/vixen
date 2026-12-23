@@ -73,11 +73,11 @@ test('formats token counts', () => {
     expect(logic.tokenBreakdown(tokens)).toBe('800 new input · 12k cached · 95 output');
 });
 
-test('what the code map saved a chat reads as tokens, with dollars from a cent, and not at all while it saved nothing', () => {
+test('what the code map saved a chat reads as tokens, with dollars from a cent, and says so while it saved nothing', () => {
     expect(logic.savedLabel({ tokens: 120_000, cost_usd: 0.48 })).toBe('120k tokens · $0.48');
     expect(logic.savedLabel({ tokens: 9_900, cost_usd: 0.004 }), 'too little to price').toBe('10k tokens');
-    expect(logic.savedLabel({ tokens: 0, cost_usd: 0 })).toBeNull();
-    expect(logic.savedLabel({ tokens: -500, cost_usd: -0.01 }), 'it read more than lookups stood in for').toBeNull();
+    expect(logic.savedLabel({ tokens: 0, cost_usd: 0 })).toBe('Nothing yet');
+    expect(logic.savedLabel({ tokens: -500, cost_usd: -0.01 }), 'it read more than lookups stood in for').toBe('Nothing yet');
 });
 
 test('formats costs', () => {

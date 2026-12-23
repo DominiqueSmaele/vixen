@@ -36,6 +36,10 @@ fn with_suffix(folder: &Path, suffix: &str) -> PathBuf {
 pub struct ServiceConfig {
     pub port: u16,
     pub autostart: bool,
+    /// The API key Vixen made for a server that asks for one. Older files have none: it's made
+    /// when it's first needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// Everything the user can change, persisted as `config.json` in the app data folder.
@@ -204,7 +208,7 @@ impl Config {
     }
 
     pub fn service(&self, id: &str, default_port: u16) -> ServiceConfig {
-        self.services.get(id).cloned().unwrap_or(ServiceConfig { port: default_port, autostart: false })
+        self.services.get(id).cloned().unwrap_or(ServiceConfig { port: default_port, autostart: false, key: None })
     }
 }
 
@@ -546,6 +550,13 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn services_from_before_they_had_keys_keep_their_settings() {
+        let config: Config = serde_json::from_str(r#"{"services": {"typesense": {"port": 8200, "autostart": true}}}"#).unwrap();
+        let service = config.service("typesense", 8108);
+        assert_eq!((service.port, service.autostart, service.key), (8200, true, None));
+    }
 
     #[test]
     fn a_config_that_wont_read_is_moved_aside_not_overwritten() {

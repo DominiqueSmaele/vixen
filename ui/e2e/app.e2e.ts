@@ -562,6 +562,14 @@ test('a task that only reads shows no branch and no worktree rows', async () => 
     expect(await page.text('#task-pane')).toContain('No branch yet');
 });
 
+test('a task that used tokens says so while the code map saved it nothing', async () => {
+    const tokens = { input: 1200, cache_read: 40_000, cache_write: 0, output: 800 };
+    const page = await open({ agents: [agent({ id: 'reader', project_id: 'shop', title: 'Read it all', base_commit: 'abc123', tokens })] });
+    await openTask(page, 'reader');
+    await page.waitFor(`document.querySelector('#panel-code-map-saved')`, 'the savings row');
+    expect(await page.text('#panel-code-map-saved')).toMatch(/Saved\s+Nothing yet/);
+});
+
 test('a task with a worktree shows its branch, app and Changes', async () => {
     const page = await open();
     await openTask(page, 'ready');
@@ -1140,6 +1148,22 @@ test('Enter on a dialog’s focused Cancel cancels, and Enter on its confirming 
     await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog again');
     await page.press('Enter');
     await page.waitFor(`window.vixenFake.callsOf('clear_mails').length === 1`, 'the mail to be deleted');
+});
+
+test('an inbox named after an app’s SMTP username shows as text in the dialog that deletes its mail', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail list');
+    const inbox = '<button id="planted">Open</button>';
+    await page.emit('mail-received', { ...secondMail, smtp_user: inbox, inbox });
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m2"]')`, 'the new mail');
+    await page.click('[data-inbox-menu]');
+    await page.eval(`[...document.querySelectorAll('[data-inbox]')].find((option) => option.dataset.inbox.includes('planted')).click()`);
+
+    await page.click('#clear-mails');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog');
+    expect(await page.text('#dialog-body')).toContain(inbox);
+    expect(await page.eval<boolean>(`!!document.querySelector('#planted')`), 'the name became a button').toBe(false);
 });
 
 test('a dialog that opens over another cancels it, so Enter later doesn’t confirm the hidden one', async () => {

@@ -3860,6 +3860,47 @@ async fn a_stacked_pull_request_pushes_the_task_below_only_once_that_task_droppe
 }
 
 #[tokio::test]
+async fn a_stacked_task_is_pushed_or_merged_only_once_a_change_below_it_said_what_it_owes() {
+    for push in [true, false] {
+        let fixture = Fixture::new(if push { "stack-gap-push" } else { "stack-gap-merge" });
+        let remote = with_remote(&fixture);
+        fake_gh(&fixture);
+        let below = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+        let below_view = fixture.wait_for(&below, AgentStatus::Idle).await.agent;
+        std::fs::write(below_view.worktree.join("discarded.txt"), "discarded\n").unwrap();
+        let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+        let above_view = fixture.wait_for(&above, AgentStatus::Idle).await.agent;
+        std::fs::write(above_view.worktree.join("mine.txt"), "mine\n").unwrap();
+
+        // The task below just lost a commit and owes nothing more, but its settle hasn't told the
+        // task above yet.
+        fixture.manager.settling.lock().unwrap().insert(below.clone());
+        git::run(&below_view.worktree, &["reset", "--quiet", "--hard", "HEAD~1"]).unwrap();
+        let tip = git::run(&below_view.worktree, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let (manager, id) = (fixture.manager.clone(), above.clone());
+        let finishing = tokio::spawn(async move { if push { manager.open_pull_request(&id, "Add mine").await } else { manager.merge(&id, "Add mine").await } });
+        fixture.wait_until(|| fixture.manager.finishing.lock().unwrap().contains_key(&above)).await;
+        // Time to go on, were it not waiting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!finishing.is_finished(), "it waits for the change below");
+
+        fixture
+            .manager
+            .update(&above, |saved| saved.agent.restack.drop = Some(stack::Dropped { title: "Gone".into(), upto: saved.agent.base_commit.clone(), onto: Some(tip) }))
+            .unwrap();
+        fixture.manager.settling.lock().unwrap().remove(&below);
+        finishing.await.unwrap().unwrap();
+
+        let files = if push {
+            git::run(&remote, &["ls-tree", "--name-only", &above_view.branch]).unwrap()
+        } else {
+            git::run(&below_view.worktree, &["ls-tree", "--name-only", "HEAD"]).unwrap()
+        };
+        assert!(files.contains("mine.txt") && !files.contains("discarded.txt"), "push {push}: {files}");
+    }
+}
+
+#[tokio::test]
 async fn a_task_merged_after_main_moved_on_has_its_old_commits_taken_off_the_tasks_built_on_it() {
     let fixture = Fixture::new("stack-merged-rebased");
     let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;

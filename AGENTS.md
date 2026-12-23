@@ -24,7 +24,7 @@ npm run test:api     # the same tests in Vixen's engine, over an API provider se
 npm run test:codex   # tests against the real Codex CLI, signed in; uses your plan, ask first
 npm run test:gemini  # tests against the real Gemini CLI, signed in; uses your quota, ask first
 npm run test:browser # tests in a real headless Chrome (downloads it once, about 100 MB)
-npm run test:services # MySQL (two versions), PostgreSQL, Redis, Memcached, Typesense and MongoDB run for real (installs them with Homebrew)
+npm run test:services # MySQL (two versions), PostgreSQL, Redis, Memcached, Meilisearch, Typesense and MongoDB run for real (installs them with Homebrew)
 npm run test:ui      # the real UI in headless Chrome with a scripted backend (needs test:browser's Chrome)
 npm run test:runtimes # runtime context's reporters in real PHP, Node, Python and Ruby, whichever this Mac has
 npm run test:terminal # the built-in terminal with your own login shell
