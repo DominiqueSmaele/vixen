@@ -43,7 +43,7 @@ function historyHtml(summary: Summary): string {
         <div class="usage-chart-axis"><span>${escapeHtml(first)}</span><span>${escapeHtml(last)}</span></div>
         <div class="usage-history-columns">
             <div>${rowsHtml('Costliest tasks', summary.tasks, summary.beforeTasks)}</div>
-            <div>${rowsHtml('By project', summary.projects)}${rowsHtml('By provider', summary.providers)}${rowsHtml('By model', summary.models)}</div>
+            <div>${rowsHtml('By project', summary.projects)}${rowsHtml('By provider', summary.providers)}${rowsHtml('By model', summary.models)}${rowsHtml('Rated replies', summary.ratings)}</div>
         </div>
         ${summary.saved ? `<div class="usage-saved" id="usage-history-saved" title="Files agents didn’t read because a code map lookup told them enough.">${escapeHtml(summary.saved)}</div>` : ''}
         <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>`;

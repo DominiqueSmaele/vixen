@@ -602,6 +602,42 @@ test('files can be restored to before a message with a snapshot, between turns',
     expect(logic.canRestore({ ...idle, archived: { at: '2026-12-20T10:00:00+01:00', work: null } }, 4), 'an archived task has no worktree').toBe(false);
 });
 
+test('only the reply that ends a turn can be rated, once the turn is over', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Fix it' },
+        { kind: 'assistant', text: 'Looking first.' },
+        { kind: 'thinking', text: '', duration_ms: 1, live: false },
+        { kind: 'assistant', text: 'Fixed.' },
+    ];
+    expect(logic.endsTurn(entries, 3, 'idle')).toBe(true);
+    expect(logic.endsTurn(entries, 3, 'working'), 'more may come').toBe(false);
+    expect(logic.endsTurn(entries, 1, 'idle'), 'words on the way').toBe(false);
+    expect(logic.endsTurn(entries, 0, 'idle')).toBe(false);
+    expect(logic.endsTurn([...entries, { kind: 'user', text: 'Next' }], 3, 'working'), 'an earlier turn stays rateable').toBe(true);
+    const rated = agent({ ratings: [{ entry: 3, good: false }] });
+    expect([logic.ratingOf(rated, 3), logic.ratingOf(rated, 1)]).toEqual([false, null]);
+});
+
+test('only the last reply to the user can be redone, between turns, with a snapshot or without files', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Fix it' },
+        { kind: 'assistant', text: 'Fixed.' },
+        { kind: 'user', text: 'Now the tests' },
+        { kind: 'user', text: 'All of them' },
+        { kind: 'assistant', text: 'Tested.' },
+    ];
+    const idle = agent({ checkpoints: [0, 2].map((entry) => ({ entry, commit: 'a' })) });
+    expect(logic.redoOf(idle, entries, 4)).toEqual({ restores: true });
+    expect(logic.redoOf(idle, entries, 1), 'an earlier reply').toBeNull();
+    expect(logic.redoOf({ ...idle, status: 'working' }, entries, 4)).toBeNull();
+    expect(logic.redoOf({ ...idle, role: 'reviewer' }, entries, 4), 'its files are the author’s').toBeNull();
+    expect(logic.redoOf({ ...idle, archived: { at: '2026-12-20T10:00:00+01:00', work: null } }, entries, 4)).toBeNull();
+    expect(logic.redoOf(agent(), entries, 4), 'no snapshot to go back to').toBeNull();
+    expect(logic.redoOf(agent({ looking: true }), entries, 4), 'it only read').toEqual({ restores: false });
+    const checked: Entry[] = [...entries.slice(0, 2), { kind: 'user', text: '[Check] npm test failed' }, { kind: 'assistant', text: 'Fixed that.' }];
+    expect(logic.redoOf(idle, checked, 3), 'Vixen asked for it').toBeNull();
+});
+
 test('a task can be forked once it has started, and from before any message with a snapshot, even while it works', () => {
     const working = agent({ status: 'working', checkpoints: [{ entry: 0, commit: 'a' }] });
     expect(logic.canFork(working), 'the backend explains why it waits').toBe(true);

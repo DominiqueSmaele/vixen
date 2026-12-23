@@ -140,7 +140,7 @@ impl AgentManager {
 
     /// Have a task the limit stopped go on now, whether or not the limit has reset.
     pub(super) fn go_on_after_limit(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        self.send_message(id, GO_ON, &[], super::Sender::AfterLimit)
+        self.send_message(id, GO_ON, &[], &[], super::Sender::AfterLimit)
     }
 
     /// Have the tasks whose limit has reset go on, those due first ahead, while there's room.

@@ -253,6 +253,10 @@ const agentIcons = {
     refresh: '<svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.6"/><path d="M20 4v4.6h-4.6"/></svg>',
     repeat: '<svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>',
     template: '<svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg>',
+    thumbsUp:
+        '<svg viewBox="0 0 24 24"><path d="M7 10v11"/><path d="M15 5.9 14 10h5.8a2 2 0 0 1 2 2.6l-2.4 7a2 2 0 0 1-1.9 1.4H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h2.8a2 2 0 0 0 1.8-1.1L12 2a3.1 3.1 0 0 1 3 3.9Z"/></svg>',
+    thumbsDown:
+        '<svg viewBox="0 0 24 24"><path d="M17 14V3"/><path d="M9 18.1 10 14H4.2a2 2 0 0 1-2-2.6l2.4-7A2 2 0 0 1 6.5 3H20a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-2.8a2 2 0 0 0-1.8 1.1L12 22a3.1 3.1 0 0 1-3-3.9Z"/></svg>',
     undo: '<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
     fork: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="12" cy="19" r="2"/><path d="M6 7v1a4 4 0 0 0 4 4h4a4 4 0 0 0 4-4V7M12 12v5"/></svg>',
     tokens: '<svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg>',
@@ -1825,7 +1829,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
             return `
                 <div class="block message-assistant" data-entry="${index}">
                     <div class="markdown">${markdownOf(entry)}</div>
-                    <div class="message-actions">${Agents.isLiveReply(agentState.transcripts[agent.id] ?? [], index, agent.status) ? '' : copyButtonHtml(index, 'Copy Reply')}</div>
+                    <div class="message-actions">${replyActionsHtml(agentState.transcripts[agent.id] ?? [], index, agent)}</div>
                 </div>`;
         case 'thinking': {
             // A thought still going on is the status line's "Thinking…"; it shows once it ends.
@@ -1862,6 +1866,43 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
         default:
             return '';
     }
+}
+
+/** The buttons under a reply: Copy, and on one that ended a turn also thumbs up, thumbs down and Redo. */
+function replyActionsHtml(entries: Entry[], index: number, agent: AgentView): string {
+    if (Agents.isLiveReply(entries, index, agent.status)) return '';
+    const copy = copyButtonHtml(index, 'Copy Reply');
+    if (agent.archived || !Agents.endsTurn(entries, index, agent.status)) return copy;
+    const rating = Agents.ratingOf(agent, index);
+    const thumb = (good: boolean, label: string, icon: string) =>
+        `<button type="button" class="message-restore message-rate ${rating === good ? 'rated' : ''}" data-rate-entry="${index}" data-good="${good}" aria-pressed="${rating === good}" aria-label="${label}" title="${label}">${icon}</button>`;
+    const redo = Agents.redoOf(agent, entries, index)
+        ? `<button type="button" class="message-restore" data-redo-entry="${index}" aria-label="Redo Reply" title="Redo Reply">${agentIcons.refresh}</button>`
+        : '';
+    return thumb(true, 'Good Reply', agentIcons.thumbsUp) + thumb(false, 'Bad Reply', agentIcons.thumbsDown) + redo + copy;
+}
+
+/** Give a reply a thumbs up or down, or take it back when it has that one already. */
+async function rateReply(agent: AgentView, entry: number, good: boolean): Promise<void> {
+    await call('rate_reply', { id: agent.id, entry, good: Agents.ratingOf(agent, entry) === good ? null : good });
+}
+
+/** Have the agent answer again, after asking when that undoes changes to its files. */
+async function redoReply(agent: AgentView, reply: number): Promise<void> {
+    const redo = Agents.redoOf(agent, agentState.transcripts[agent.id] ?? [], reply);
+    if (!redo) return;
+    if (redo.restores) {
+        const result = await showDialog({
+            title: 'Redo this reply?',
+            body: `<p class="dialog-text">The files and the branch go back to how they were before your message, your own changes since and commits too. Then the agent gets your message again.</p>`,
+            actions: [
+                { label: 'Cancel', value: null },
+                { label: 'Redo reply', value: 'redo', className: 'button-danger' },
+            ],
+        });
+        if (!result) return;
+    }
+    await call('redo_reply', { id: agent.id, reply });
 }
 
 /** The Copy button of a message, shown when the pointer is on the message. */
@@ -3325,6 +3366,14 @@ function bindAgentEvents(): void {
             copyMessage(target);
             return;
         }
+        if (target.dataset.rateEntry !== undefined) {
+            if (agent) rateReply(agent, Number(target.dataset.rateEntry), target.dataset.good === 'true').catch(() => {});
+            return;
+        }
+        if (target.dataset.redoEntry !== undefined) {
+            if (agent) redoReply(agent, Number(target.dataset.redoEntry)).catch(() => {});
+            return;
+        }
 
         if (target.dataset.agentProjectMenu) {
             agentState.projectQuery = '';
@@ -3707,7 +3756,7 @@ async function listenToAgents(): Promise<void> {
             renderTranscript();
             const input = $<HTMLTextAreaElement>('#agent-input');
             if (input) input.placeholder = isBusy(payload) ? 'Add to this task…' : 'Ask a follow-up…';
-        }
+        } else if (JSON.stringify(previous.ratings) !== JSON.stringify(payload.ratings)) renderTranscript();
         if (finished || (!previous?.base_commit && payload.base_commit)) void loadDiff();
         if (!previous?.base_commit && payload.base_commit) renderTerminalPanel(payload);
         markSeenIfLooking();
@@ -3907,7 +3956,18 @@ ContextMenu.register('.message-assistant pre', (pre) => [{ label: 'Copy Code', r
 
 ContextMenu.register('.message-assistant[data-entry]', (block) => {
     const entry = entryOf(block);
-    return entry?.kind === 'assistant' ? [{ label: 'Copy Reply as Markdown', run: () => copyText(entry.text) }] : [];
+    if (entry?.kind !== 'assistant') return [];
+    const agent = selectedAgent();
+    const index = Number(block.dataset.entry);
+    const entries = agent ? (agentState.transcripts[agent.id] ?? []) : [];
+    const rateable = !!agent && Agents.endsTurn(entries, index, agent.status);
+    const rating = agent ? Agents.ratingOf(agent, index) : null;
+    return [
+        { label: 'Copy Reply as Markdown', run: () => copyText(entry.text) },
+        { label: rating === true ? 'Remove Good Rating' : 'Good Reply', hidden: !rateable, run: () => agent && rateReply(agent, index, true).catch(() => {}) },
+        { label: rating === false ? 'Remove Bad Rating' : 'Bad Reply', hidden: !rateable, run: () => agent && rateReply(agent, index, false).catch(() => {}) },
+        { label: 'Redo Reply', hidden: !Agents.redoOf(agent, entries, index), run: () => agent && redoReply(agent, index).catch(() => {}) },
+    ];
 });
 
 ContextMenu.register('.message-user[data-entry]', (block) => {

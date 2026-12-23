@@ -15,6 +15,7 @@ function history(fields: Partial<History> = {}): History {
         merged: 0,
         discarded: 0,
         code_map: { tokens: 0, cost_usd: 0 },
+        ratings: [],
         ...fields,
     };
 }
@@ -99,6 +100,17 @@ test('the summary names projects, providers and tasks as the user knows them, an
         ['Untitled task', 'Shop', 50],
     ]);
     expect(summary.merges).toBe('Merged 1 of 1 finished task (100%)');
+});
+
+test('rated replies show by model how many were good and bad, with a bar for the good ones', () => {
+    const ratings = [
+        { id: 'claude_code/opus', good: 3, bad: 1 },
+        { id: 'claude_code/', good: 0, bad: 2 },
+    ];
+    expect(Usage.summary(history({ ratings }), {}, { claude_code: 'Claude Code' }).ratings.map((row) => [row.label, row.cost, row.percent])).toEqual([
+        ['opus', '3 good · 1 bad', 75],
+        ['Claude Code default', '2 bad', 0],
+    ]);
 });
 
 test('what the code map saved reads as tokens and dollars, and not at all when it saved nothing', () => {

@@ -10,6 +10,7 @@ import type { ForkedFrom } from "./ForkedFrom.ts";
 import type { LimitWait } from "./LimitWait.ts";
 import type { MergeWhenReady } from "./MergeWhenReady.ts";
 import type { ModelChoice } from "./ModelChoice.ts";
+import type { RatedReply } from "./RatedReply.ts";
 import type { Role } from "./Role.ts";
 import type { Runtime } from "./Runtime.ts";
 import type { Stamp } from "./Stamp.ts";
@@ -136,6 +137,10 @@ conflicts: { [key in string]: Array<string> },
  * Snapshots of its files from before each turn, to go back to.
  */
 checkpoints: Array<Checkpoint>, 
+/**
+ * The replies the user gave a thumbs up or down. None in agents saved before Vixen had them.
+ */
+ratings: Array<RatedReply>, 
 /**
  * What Vixen tells the agent with the user's next message.
  */

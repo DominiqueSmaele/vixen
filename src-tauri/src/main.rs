@@ -930,6 +930,18 @@ fn restore_checkpoint(manager: State<Arc<AgentManager>>, id: String, entry: usiz
     manager.restore_checkpoint(&id, entry)
 }
 
+/// Give an agent's reply a thumbs up or down; without `good`, take the rating back.
+#[tauri::command]
+fn rate_reply(manager: State<Arc<AgentManager>>, id: String, entry: usize, good: Option<bool>) -> Result<(), String> {
+    manager.rate_reply(&id, entry, good)
+}
+
+/// Have an agent answer again what its last reply answered, from the files as they were then.
+#[tauri::command]
+fn redo_reply(manager: State<Arc<AgentManager>>, id: String, reply: usize) -> Result<(), String> {
+    manager.redo_reply(&id, reply)
+}
+
 /// Start a new task from this one: as it is now, or from before the user message at `entry`.
 #[tauri::command]
 fn fork_agent(manager: State<Arc<AgentManager>>, id: String, entry: Option<usize>) -> Result<AgentView, String> {
@@ -1966,6 +1978,8 @@ fn main() {
             approve_plan,
             revise_plan,
             restore_checkpoint,
+            rate_reply,
+            redo_reply,
             fork_agent,
             continue_agent,
             cancel_limit_wait,

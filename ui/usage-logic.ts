@@ -4,6 +4,7 @@
 import { formatCost, formatTokens } from './agents-logic.ts';
 import type { CodeMapSaved } from './rust/CodeMapSaved.ts';
 import type { History } from './rust/History.ts';
+import type { ModelRating } from './rust/ModelRating.ts';
 import type { Share } from './rust/Share.ts';
 
 /** The stretches of days the history can show. */
@@ -36,6 +37,8 @@ type Summary = {
     countedSince: string | null;
     /** How often finished tasks were merged, or null when none finished. */
     merges: string | null;
+    /** How the user rated each model's replies: the bar is the share of good ones. */
+    ratings: Row[];
     /** What the code map saved, or null when it saved nothing. */
     saved: string | null;
 };
@@ -77,6 +80,11 @@ function modelLabel(id: string, providers: Record<string, string>): string {
     const provider = slash < 0 ? id : id.slice(0, slash);
     const model = slash < 0 ? '' : id.slice(slash + 1);
     return model || `${providers[provider] ?? provider} default`;
+}
+
+/** "3 good · 1 bad", without the part that is none. */
+function ratingText(rating: ModelRating): string {
+    return [rating.good ? `${rating.good} good` : '', rating.bad ? `${rating.bad} bad` : ''].filter(Boolean).join(' · ');
 }
 
 /** "Merged 3 of 4 finished tasks (75%)", or null when none finished. */
@@ -127,6 +135,13 @@ function summary(history: History, projects: Record<string, string>, providers: 
         beforeTasks: history.before_tasks_usd >= 0.01 ? `${formatCost(history.before_tasks_usd)} more from before tasks were counted` : null,
         countedSince: countedSince(history),
         merges: mergeRate(history.merged, history.discarded),
+        ratings: history.ratings.map((rating) => ({
+            id: rating.id,
+            label: modelLabel(rating.id, providers),
+            detail: '',
+            cost: ratingText(rating),
+            percent: Math.round((rating.good / Math.max(rating.good + rating.bad, 1)) * 100),
+        })),
         saved: savedText(history.code_map),
     };
 }

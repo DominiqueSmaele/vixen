@@ -494,6 +494,7 @@ test('the usage history charts each day, lists the costliest tasks and models, s
         'Claude Code $465.00',
         'claude-opus-5-5 $464.00',
         'Claude Code default $1.00',
+        'claude-opus-5-5 3 good · 1 bad',
     ]);
     expect(await page.eval<string>(`document.querySelector('#usage-chart .usage-chart-bar:last-child span').style.height`), 'the costliest day is the tallest').toBe('100%');
     expect(await page.clipped('.dialog')).toEqual([]);
@@ -3400,6 +3401,39 @@ test('each message and reply has a Copy button that copies it and shows a check 
     await page.click('.message-user [data-copy-entry="0"]');
     await page.waitFor(`window.copied === 'Add a confirmation page after signing up.'`, 'the message as typed');
     await page.waitFor(`!document.querySelector('${reply}').classList.contains('copied')`, 'the check mark to go again');
+});
+
+test('a reply gets a thumbs up or down that stays, and Redo asks before files go back', async () => {
+    const done = agent({ id: 'done', project_id: 'shop', title: 'Add a footer', base_commit: 'abc123', checkpoints: [{ entry: 0, commit: 'def456' }] });
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Add a footer.' },
+        { kind: 'assistant', text: 'Added.' },
+    ];
+    const page = await open({ agents: [done], transcripts: { done: transcript } });
+    await openTask(page, 'done');
+    const pressed = (good: boolean) => `document.querySelector('[data-rate-entry="1"][data-good="${good}"]').getAttribute('aria-pressed') === 'true'`;
+
+    await page.hover('.message-assistant[data-entry="1"]');
+    const labels = await page.eval<string[]>(`[...document.querySelectorAll('.message-assistant .message-actions button')].map((button) => button.getAttribute('aria-label'))`);
+    expect(labels).toEqual(['Good Reply', 'Bad Reply', 'Redo Reply', 'Copy Reply']);
+    await page.click('[data-rate-entry="1"][data-good="true"]');
+    await page.waitFor(pressed(true), 'the thumbs up');
+    await page.click('[data-rate-entry="1"][data-good="false"]');
+    await page.waitFor(`${pressed(false)} && !(${pressed(true)})`, 'the thumbs down in its place');
+    await page.hover('.message-user[data-entry="0"]');
+    await page.waitFor(`getComputedStyle(document.querySelector('.message-rate.rated')).opacity === '1'`, 'the rating to stay without the pointer');
+    await page.click('[data-rate-entry="1"][data-good="false"]');
+    await page.waitFor(`!document.querySelector('.message-rate.rated')`, 'the rating to be taken back');
+    expect((await page.calls('rate_reply')).map((call) => call.good)).toEqual([true, false, null]);
+
+    await page.click('[data-redo-entry="1"]');
+    expect(await page.text('#dialog-title')).toBe('Redo this reply?');
+    await page.clickText('#dialog-actions button', 'Cancel');
+    expect(await page.calls('redo_reply')).toEqual([]);
+    await page.click('[data-redo-entry="1"]');
+    await page.clickText('#dialog-actions button', 'Redo reply');
+    await page.waitFor(`window.vixenFake.callsOf('redo_reply').length === 1`, 'the redo');
+    expect(await page.calls('redo_reply')).toEqual([{ id: 'done', reply: 1 }]);
 });
 
 test('discarding a task shows it being discarded until its worktree is gone', async () => {
