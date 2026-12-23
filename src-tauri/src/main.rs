@@ -179,6 +179,14 @@ fn list_mails(store: State<Arc<MailStore>>) -> Vec<MailSummary> {
     store.list()
 }
 
+/// The ids of the mails whose body says `query`; the list itself holds the rest of what a search looks at.
+#[tauri::command]
+async fn search_mail_bodies(store: State<'_, Arc<MailStore>>, query: String) -> Result<Vec<String>, String> {
+    let store = store.inner().clone();
+    // The first search reads every mail from disk.
+    tauri::async_runtime::spawn_blocking(move || store.search_bodies(&query)).await.map_err(|e| format!("Couldn't search the mail: {e}"))
+}
+
 #[tauri::command]
 fn get_mail(app: AppHandle, store: State<Arc<MailStore>>, id: String) -> Result<MailDetail, String> {
     let detail = store.detail(&id);
@@ -1885,6 +1893,7 @@ fn main() {
             needs_setup,
             finish_setup,
             list_mails,
+            search_mail_bodies,
             get_mail,
             check_mail_links,
             save_relay,

@@ -676,6 +676,9 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return [];
         case 'list_mails':
             return mails;
+        case 'search_mail_bodies':
+            // Only the first mail's text is known here.
+            return mailDetail.text?.toLowerCase().includes(String(args.query).trim().toLowerCase()) ? ['m1'] : [];
         case 'get_mail':
             return scenario.mailHtml ? { ...mailDetail, html: scenario.mailHtml } : mailDetail;
         case 'list_services':

@@ -39,6 +39,8 @@ type AppState = {
     /** The preview's colours: as written, or darkened the way a mail app does it. */
     scheme: MailLogic.Scheme;
     search: string;
+    /** The mails whose body says what was searched for last, by that search. */
+    bodyHits: MailLogic.BodyHits | null;
     services: ServiceView[];
     smtp: MailServerStatus | null;
     /** What the log drawer shows: a service's id, or `agent:<id>` for an agent's app. */
@@ -65,6 +67,7 @@ const state: AppState = {
     device: 'desktop',
     scheme: 'light',
     search: '',
+    bodyHits: null,
     services: [],
     smtp: null,
     logServiceId: null,
@@ -564,10 +567,29 @@ function pickInbox(value: string): void {
 // ---- Mail -------------------------------------------------------------------
 
 function filteredMails() {
-    const query = state.search.trim().toLowerCase();
-    if (!query) return inboxMails();
+    return MailLogic.searchMails(inboxMails(), state.search, state.bodyHits);
+}
 
-    return inboxMails().filter((mail) => [mail.from, mail.subject, mail.preview, ...mail.to].some((field) => field?.toLowerCase().includes(query)));
+/** How long typing pauses before mail bodies are searched. */
+const BODY_SEARCH_DELAY = 150;
+let bodySearch: ReturnType<typeof setTimeout> | undefined;
+
+/** Search the bodies too, which only Rust has, and draw the list again with what that finds. */
+function searchBodies(): void {
+    clearTimeout(bodySearch);
+    const query = state.search;
+    if (!query.trim()) return;
+    bodySearch = setTimeout(() => {
+        void call<string[]>('search_mail_bodies', { query })
+            // Without an answer the list says what it knows, rather than searching for ever.
+            .catch(() => [])
+            .then((ids) => {
+                // Typed on meanwhile: a later search answers for that.
+                if (state.search !== query) return;
+                state.bodyHits = { query, ids: new Set(ids) };
+                renderMailList();
+            });
+    }, BODY_SEARCH_DELAY);
 }
 
 function renderMailList() {
@@ -577,7 +599,8 @@ function renderMailList() {
     if (state.mails.length === 0) {
         list.innerHTML = '<div class="list-empty">No mail yet</div>';
     } else if (mails.length === 0) {
-        list.innerHTML = '<div class="list-empty">No mail matches your search</div>';
+        const searching = state.search.trim() !== '' && state.bodyHits?.query !== state.search;
+        list.innerHTML = `<div class="list-empty">${searching ? 'Searching…' : 'No mail matches your search'}</div>`;
     } else {
         // In "All inboxes", each mail says which project it came from.
         const showInboxes = state.inbox === null && MailLogic.inboxes(state.mails).length > 1;
@@ -1110,6 +1133,7 @@ function bindEvents() {
     search.addEventListener('input', () => {
         state.search = search.value;
         renderMailList();
+        searchBodies();
     });
 
     need('#mail-list').addEventListener('click', (event) => {
@@ -1268,6 +1292,7 @@ async function listenToBackend() {
         state.mails.unshift(payload);
         state.newIds.add(payload.id);
         renderMailList();
+        searchBodies();
         if (!state.detail) renderMailDetail();
         if (state.view !== 'mail') toast(`New mail: ${payload.subject}`);
     });

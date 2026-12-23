@@ -1159,6 +1159,24 @@ test('a caught mail opens with its message and its links', async () => {
     expect(await page.clipped('#view-mail')).toEqual([]);
 });
 
+test('searching mail also finds words only its body says, and says so when nothing does', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="mail"]');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail list');
+    const search = (text: string) =>
+        page.eval(`(() => { const search = document.querySelector('#mail-search'); search.value = ${JSON.stringify(text)}; search.dispatchEvent(new Event('input')); })()`);
+
+    // In the body's link, and nowhere the list shows.
+    await search('token=abc');
+    await page.waitFor(`document.querySelector('#mail-list')?.innerText.includes('Searching…')`, 'the search to be under way');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail to be found by its body');
+
+    await search('nowhere');
+    await page.waitFor(`document.querySelector('#mail-list')?.innerText.includes('No mail matches your search')`, 'nothing to be found');
+    await search('');
+    await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'every mail again');
+});
+
 test('Enter on a dialog’s focused Cancel cancels, and Enter on its confirming button confirms', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');

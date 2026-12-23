@@ -26,6 +26,20 @@ function inInbox(mail: MailSummary, picked: string | null): boolean {
     return picked === null || (mail.inbox ?? '') === picked;
 }
 
+/** The mails whose body says `query`, by id. */
+export type BodyHits = { query: string; ids: Set<string> };
+
+/**
+ * The mails a search finds, in the order they came: by sender, recipient, subject or preview,
+ * and by the rest of the body once `hits` has the answer to this very search.
+ */
+function searchMails(mails: MailSummary[], search: string, hits: BodyHits | null): MailSummary[] {
+    const query = search.trim().toLowerCase();
+    if (!query) return mails;
+    const inBody = hits?.query === search ? hits.ids : null;
+    return mails.filter((mail) => inBody?.has(mail.id) || [mail.from, mail.subject, mail.preview, ...mail.to].some((field) => field.toLowerCase().includes(query)));
+}
+
 /** What the picker's button says. */
 function inboxLabel(picked: string | null): string {
     if (picked === null) return 'All inboxes';
@@ -147,5 +161,5 @@ function bccRecipients(envelope: string[], to: string[], cc: string[]): string[]
     return envelope.filter((address) => !named.has(bareAddress(address)));
 }
 
-export { anchorName, bccRecipients, issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, previewHtml, SCHEMES };
+export { anchorName, bccRecipients, issueSummary, inboxes, inInbox, inboxLabel, linkRows, linkSummary, hasSkippedOneTime, darkenedHtml, previewHtml, searchMails, SCHEMES };
 export type { Scheme };
