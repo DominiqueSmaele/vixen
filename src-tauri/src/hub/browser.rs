@@ -4,6 +4,7 @@
 
 use super::Hub;
 use super::team::Def;
+use crate::agents::comparison::Compared;
 use crate::agents::stream::SCREENSHOT_SAVED;
 use crate::engine::Attachment;
 use crate::engine::tools::{Outcome, Spec, fail};
@@ -66,8 +67,14 @@ pub const DEFS: &[Def] = &[
     },
     Def {
         name: "browser_screenshot",
-        description: "A picture of the page open in your browser, to check layout and looks. The outline is cheaper for reading text and finding refs; take a screenshot only when how it looks matters and your model can see images.",
-        schema: || json!({"type": "object", "properties": {"full_page": {"type": "boolean", "description": "The whole page, not only the window."}}}),
+        description: "A picture of the page open in your browser, to check layout and looks. The outline is cheaper for reading text and finding refs; take a screenshot only when how it looks matters and your model can see images. With before or after, the user gets to compare the two pictures of a page you changed.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "full_page": {"type": "boolean", "description": "The whole page, not only the window."},
+                "before": {"type": "string", "description": "Keep this as the picture from before your change. A short name for the page and its state, such as “Checkout, empty cart”."},
+                "after": {"type": "string", "description": "Keep this as the picture from after your change. The same name as its before picture."}
+            }})
+        },
         read_only: true,
     },
     Def {
@@ -83,6 +90,10 @@ pub const DEFS: &[Def] = &[
         read_only: false,
     },
 ];
+
+/// For the agent's system prompt.
+pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_type, browser_select and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
+    \n- When you change how a page looks, let the user compare. Before your first edit, start the app with dev_server, open the page and call browser_screenshot with before set to a short name for it, such as “Checkout”. Once you're done, open it again and call browser_screenshot with after set to the same name, with the page in the same state and the same full_page. Do this for each page the change shows on, up to about five. Skip it when your model can't see images, the app can't run or nothing visible changes.";
 
 pub fn offered(hub: &Hub) -> bool {
     hub.browser().is_some()
@@ -129,6 +140,11 @@ pub async fn screenshot(hub: &Hub, agent: &str, input: &Value) -> Outcome {
 /// Take a screenshot of `owner`'s tab. An agent's is kept with its attachments when
 /// `with_agent`; any other goes to a temporary file, and comes with the answer as well.
 pub async fn screenshot_for(hub: &Hub, owner: &str, input: &Value, with_agent: bool) -> Outcome {
+    // Only an agent's own conversation has a view to compare pictures in.
+    let compared = match Compared::asked(input) {
+        Ok(compared) => compared.filter(|_| with_agent),
+        Err(error) => return fail(error),
+    };
     let taken = async {
         let tab = hub.browser().and_then(|browser| browser.open_tab(owner)).ok_or("No page is open. Open one with browser_open first.")?;
         let jpeg = tab.screenshot(input["full_page"].as_bool().unwrap_or(false)).await?;
@@ -142,7 +158,20 @@ pub async fn screenshot_for(hub: &Hub, owner: &str, input: &Value, with_agent: b
     }
     .await;
     match taken {
-        Ok(image) => Outcome { output: format!("{SCREENSHOT_SAVED}{}\nThe picture follows.", image.path.display()), is_error: false, image: Some(image) },
+        Ok(image) => {
+            let mut output = format!("{SCREENSHOT_SAVED}{}\n", image.path.display());
+            if let Some(compared) = compared {
+                output.push_str(&compared.note());
+                output.push('\n');
+                let entries = hub.agents().and_then(|agents| agents.transcript(owner).ok()).unwrap_or_default();
+                if let Some(unmatched) = compared.unmatched(&entries) {
+                    output.push_str(&unmatched);
+                    output.push('\n');
+                }
+            }
+            output.push_str("The picture follows.");
+            Outcome { output, is_error: false, image: Some(image) }
+        }
         Err(error) => fail(error),
     }
 }

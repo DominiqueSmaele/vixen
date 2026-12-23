@@ -3310,6 +3310,64 @@ test('a screenshot in the conversation is loaded once and still shows when its g
     expect(await page.calls('attachment_data'), 'loaded once').toHaveLength(1);
 });
 
+/** A screenshot the agent kept as one side of `page`, saved at `image`. */
+function kept(id: string, side: 'before' | 'after', page: string, image: string): Entry {
+    return { kind: 'tool', id, name: 'browser_screenshot', summary: `${page}, ${side}`, input: {}, output: 'Taken', is_error: false, image, compared: { side, page } };
+}
+
+test('before and after pictures get a view where a slider moves between them', async () => {
+    const restyled = agent({ id: 'restyled', project_id: 'shop', title: 'Restyle the checkout', status: 'idle' });
+    const transcript = [{ kind: 'user', text: 'Restyle the checkout.' } satisfies Entry, kept('t1', 'before', 'Checkout', '/compare-before.jpg')];
+    const page = await open({ agents: [restyled], transcripts: { restyled: transcript } });
+    await openTask(page, 'restyled');
+    await page.waitFor(`document.querySelector('.side-panel [data-agent-view="compare"]')`, 'the row in the panel');
+    await page.click('#view-tabs [data-agent-view="compare"]');
+    expect(await page.text('.compare-head')).toContain('No after picture yet');
+
+    await page.emit('agent-entry', { agent_id: 'restyled', index: 2, entry: kept('t2', 'after', 'checkout', '/compare-after.jpg') });
+    await page.waitFor(`[...document.querySelectorAll('.compare-stage img')].filter((image) => image.naturalWidth > 0).length === 2`, 'both pictures');
+    const [before, after, stage] = [await page.box('.compare-before img'), await page.box('.compare-after img'), await page.box('.compare-stage')];
+    expect([after.x, after.y, after.width], 'the pictures lie exactly on each other').toEqual([before.x, before.y, before.width]);
+    expect(stage.height, 'as tall as the taller one').toBeGreaterThanOrEqual(after.height);
+
+    const split = async () => {
+        const line = await page.box('.compare-line');
+        return (line.x + line.width / 2 - before.x) / before.width;
+    };
+    expect(await split()).toBeCloseTo(0.5, 2);
+    // Pressing on the pictures brings the line to the pointer, and dragging takes it along.
+    const y = Math.max(before.y, 0) + 150;
+    const at = (share: number) => ({ x: before.x + before.width * share, y, button: 'left', clickCount: 1 });
+    await page.mouse('mousePressed', at(0.25));
+    expect(await split(), 'where it was pressed').toBeCloseTo(0.25, 1);
+    await page.mouse('mouseMoved', { ...at(0.8), buttons: 1 });
+    await page.mouse('mouseReleased', at(0.8));
+    expect(await split(), 'where it was dragged').toBeCloseTo(0.8, 1);
+    const dragged = await split();
+    await page.press('ArrowLeft');
+    expect(await split(), 'the arrow keys move it too').toBeLessThan(dragged);
+    const left = await split();
+
+    // A new after picture keeps the slider where it is, and so does looking elsewhere.
+    await page.emit('agent-entry', { agent_id: 'restyled', index: 3, entry: kept('t3', 'after', 'Checkout', '/compare-after-2.jpg') });
+    await page.waitFor(`document.querySelector('.compare-after img')?.dataset.attachment === '/compare-after-2.jpg'`, 'the newer after');
+    expect(await split()).toBeCloseTo(left, 3);
+    await page.click('#view-tabs [data-agent-view="chat"]');
+    await page.waitFor(`document.querySelector('.composer')`, 'the conversation');
+    await page.click('#view-tabs [data-agent-view="compare"]');
+    await page.waitFor(`document.querySelector('.compare-after img')?.naturalWidth > 0`, 'the pictures again');
+    expect(await split()).toBeCloseTo(left, 3);
+    expect(await page.visible('.compare-handle')).toBe(true);
+    expect(await page.overflowsSideways()).toBe(false);
+});
+
+test('a task without pictures to compare has no Before and after view', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    expect(await page.visible('[data-agent-view="changes"]')).toBe(true);
+    expect(await page.visible('[data-agent-view="compare"]')).toBe(false);
+});
+
 test('an image in the conversation opens large on a click, and Escape or a click closes it', async () => {
     const shared = agent({ id: 'shared', project_id: 'shop', title: 'Fix the header', status: 'idle' });
     const transcript: Entry[] = [{ kind: 'user', text: 'The header overlaps here.', images: ['/attachments/shared/header.png'] }];

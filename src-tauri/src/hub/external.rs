@@ -114,6 +114,17 @@ const OWN: &[Def] = &[
 /// `browser_open`'s description here: there's no task's app, but the project's own.
 const BROWSER_OPEN: &str = "Open a page in a headless browser (it keeps cookies between calls) and wait for it to load. Returns the page as an outline: elements you can act on carry a ref such as [ref=e12]. A path such as /login opens on the project's app, at the address its .env gives.";
 
+/// `browser_screenshot`'s description here: its pictures aren't in a task, where the user could
+/// compare them.
+const BROWSER_SCREENSHOT: &str = "A picture of the page open in your browser, to check layout and looks. The outline is cheaper for reading text and finding refs; take a screenshot only when how it looks matters and your model can see images.";
+
+fn without_comparing(mut schema: Value) -> Value {
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        properties.retain(|name, _| name != "before" && name != "after");
+    }
+    schema
+}
+
 fn with_project(mut schema: Value) -> Value {
     if let Some(properties) = schema["properties"].as_object_mut() {
         properties
@@ -131,7 +142,14 @@ pub(super) fn specs(hub: &Hub) -> Vec<Spec> {
         specs.extend(code::DEFS.iter().map(|def| spec(def.name, def.description, with_project((def.schema)()))));
     }
     if browser::offered(hub) {
-        specs.extend(browser::DEFS.iter().map(|def| spec(def.name, if def.name == "browser_open" { BROWSER_OPEN } else { def.description }, with_project((def.schema)()))));
+        specs.extend(browser::DEFS.iter().map(|def| {
+            let schema = with_project((def.schema)());
+            match def.name {
+                "browser_open" => spec(def.name, BROWSER_OPEN, schema),
+                "browser_screenshot" => spec(def.name, BROWSER_SCREENSHOT, without_comparing(schema)),
+                _ => spec(def.name, def.description, schema),
+            }
+        }));
     }
     specs
 }
@@ -437,6 +455,13 @@ mod tests {
         let projects = [project("shop", "Shop", &root.join("shop"))];
         assert!(find_project(&projects, &root.join("worktrees"), root.join("shop-admin").to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_screenshot_outside_a_task_isnt_kept_to_compare() {
+        let screenshot = browser::DEFS.iter().find(|def| def.name == "browser_screenshot").unwrap();
+        let schema = without_comparing((screenshot.schema)());
+        assert_eq!(schema["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["full_page"]);
     }
 
     #[test]
