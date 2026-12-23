@@ -203,7 +203,7 @@ function mailEnvLines(): EnvLine[] {
 function envLinesFor(source: string): EnvLine[] {
     if (source === 'mail') return mailEnvLines();
     const service = serviceById(source);
-    return service ? EnvLogic.serviceLines(currentStack(), service.id, service.port) : [];
+    return service ? EnvLogic.serviceLines(currentStack(), service.id, service.port, service.key) : [];
 }
 
 /** A stack picker over the `.env` lines for 'mail' or a service; every one on screen follows the pick. */
@@ -376,10 +376,14 @@ type DialogAction = { label: string; value: string | null; className?: string };
 /** The button chosen, and what the field held. Null when the dialog was cancelled. */
 type DialogResult = { action: string; value: string | undefined } | null;
 
+/** Cancel the dialog that is open; null while none is. */
+let cancelOpenDialog: (() => void) | null = null;
+
 /**
  * A modal dialog with a message, an optional field (input properties, or a few rows with
  * `multiline`) and buttons. With `filling`, the field waits for that text, such as a message
  * a model writes, and takes it unless something was typed; confirming sooner leaves it empty.
+ * There is one dialog at a time: opening one cancels the one before it.
  */
 function showDialog({
     title,
@@ -397,6 +401,8 @@ function showDialog({
     filling?: Promise<string>;
     actions: DialogAction[];
 }): Promise<DialogResult> {
+    // Its Enter and Escape go with it, so a key meant for this dialog can't answer that one.
+    cancelOpenDialog?.();
     return new Promise((resolve) => {
         const dialog = need('#dialog');
         dialog.querySelector('.dialog')?.classList.toggle('wide', wide);
@@ -422,6 +428,7 @@ function showDialog({
 
         const close = (value: DialogResult) => {
             dialog.hidden = true;
+            cancelOpenDialog = null;
             document.removeEventListener('keydown', onKey);
             resolve(value);
         };
@@ -449,6 +456,7 @@ function showDialog({
         }
 
         dialog.hidden = false;
+        cancelOpenDialog = () => close(null);
         document.addEventListener('keydown', onKey);
         const typeable = field && !field.disabled ? field : null;
         (typeable ?? need('#dialog-actions').querySelector<HTMLButtonElement>('button:last-of-type'))?.focus();
@@ -1133,7 +1141,7 @@ function bindEvents() {
     need('#clear-mails').addEventListener('click', async () => {
         const doomed = inboxMails();
         if (doomed.length === 0) return;
-        const where = state.inbox === null ? '' : ` in ${MailLogic.inboxLabel(state.inbox)}`;
+        const where = state.inbox === null ? '' : ` in ${escapeHtml(MailLogic.inboxLabel(state.inbox))}`;
         const result = await showDialog({
             title: state.inbox === null ? 'Delete all mail?' : `Delete the mail in ${MailLogic.inboxLabel(state.inbox)}?`,
             body: `All ${doomed.length} caught mails${where} are removed. This can't be undone.`,

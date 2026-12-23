@@ -73,11 +73,11 @@ test('formats token counts', () => {
     expect(logic.tokenBreakdown(tokens)).toBe('800 new input · 12k cached · 95 output');
 });
 
-test('what the code map saved a chat reads as tokens, with dollars from a cent, and not at all while it saved nothing', () => {
+test('what the code map saved a chat reads as tokens, with dollars from a cent, and says so while it saved nothing', () => {
     expect(logic.savedLabel({ tokens: 120_000, cost_usd: 0.48 })).toBe('120k tokens · $0.48');
     expect(logic.savedLabel({ tokens: 9_900, cost_usd: 0.004 }), 'too little to price').toBe('10k tokens');
-    expect(logic.savedLabel({ tokens: 0, cost_usd: 0 })).toBeNull();
-    expect(logic.savedLabel({ tokens: -500, cost_usd: -0.01 }), 'it read more than lookups stood in for').toBeNull();
+    expect(logic.savedLabel({ tokens: 0, cost_usd: 0 })).toBe('Nothing yet');
+    expect(logic.savedLabel({ tokens: -500, cost_usd: -0.01 }), 'it read more than lookups stood in for').toBe('Nothing yet');
 });
 
 test('formats costs', () => {
@@ -980,6 +980,31 @@ test("the box for a comment shows only on the line and the agent's diff it was o
     expect(logic.writingCommentOn(draft, 'a', 'server.js', { number: 2, side: 'old' })).toBe(false);
     expect(logic.writingCommentOn(draft, 'a', 'cart.js', { number: 2, side: 'new' })).toBe(false);
     expect(logic.writingCommentOn(null, 'a', 'server.js', { number: 2, side: 'new' })).toBe(false);
+});
+
+test('a comment’s line is in the changes only in its own file and on its own side', () => {
+    const files = [
+        fileDiff({
+            path: 'server.js',
+            hunks: [
+                {
+                    header: '@@ -1,2 +1,1 @@',
+                    lines: [
+                        { kind: 'context', old_number: 1, new_number: 1, text: 'start();' },
+                        { kind: 'removed', old_number: 2, new_number: null, text: 'stop();' },
+                    ],
+                },
+            ],
+        }),
+        fileDiff({ path: 'logo.png', binary: true }),
+    ];
+    expect(logic.lineInDiff(files, { path: 'server.js', line: 1, side: 'new' })).toBe(true);
+    expect(logic.lineInDiff(files, { path: 'server.js', line: 2, side: 'old' })).toBe(true);
+    expect(logic.lineInDiff(files, { path: 'server.js', line: 2, side: 'new' }), 'only removed').toBe(false);
+    expect(logic.lineInDiff(files, { path: 'logo.png', line: 1, side: 'new' })).toBe(false);
+    expect(logic.lineInDiff([], { path: 'server.js', line: 1, side: 'new' }), 'everything undone').toBe(false);
+    expect(logic.lineName({ line: 2, side: 'old' })).toBe('removed line 2');
+    expect(logic.lineName({ line: 1, side: 'new' })).toBe('line 1');
 });
 
 test('the pictures of a conversation are its messages’ images and its tools’ screenshots', () => {

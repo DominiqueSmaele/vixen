@@ -104,7 +104,7 @@ pub(super) const DEFS: &[Def] = &[
     },
     Def {
         name: "services",
-        description: "List Vixen's local services (MySQL, PostgreSQL, Redis, …): installed or not, running or not, their ports and connection URLs (user root, no password).",
+        description: "List Vixen's local services (MySQL, PostgreSQL, Redis, …): installed or not, running or not, their ports and connection URLs (user root, no password), and the API key of those that ask for one.",
         schema: || json!({"type": "object", "properties": {}}),
         read_only: true,
     },
@@ -529,7 +529,8 @@ pub(super) fn services(hub: &Hub) -> String {
             crate::services::Status::Error(error) => format!("error: {error}"),
             other => format!("{other:?}").to_lowercase(),
         };
-        out.push_str(&format!("- {} ({}): {state}, port {}, {}\n", service.name, service.id, service.port, service.url));
+        let key = service.key.map(|key| format!(", API key {key}")).unwrap_or_default();
+        out.push_str(&format!("- {} ({}): {state}, port {}, {}{key}\n", service.name, service.id, service.port, service.url));
     }
     out
 }

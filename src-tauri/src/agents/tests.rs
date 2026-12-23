@@ -69,8 +69,24 @@ if [ -n "$CLAUDE_CONFIG_DIR" ]; then
     exit 1
   fi
   mkdir -p "$sessions"
+  # What the conversation cost before is restored, unless the test plays an older version.
+  if [ -n "$resumed" ] && [ ! -f "$FAKE_CLAUDE_LOG.starts-from-zero" ]; then
+    total=$(sed -n 's/.*"cents":\([0-9]*\).*/\1/p' "$sessions/$resumed.jsonl" | tail -1)
+  fi
   echo "{}" >> "$sessions/$sid.jsonl"
 fi
+total=${total:-0}
+# Report the running total of what was spent, in cents, as Claude Code does with every turn.
+report() {
+  printf '{"type":"result","subtype":"%s","is_error":%s,"duration_ms":5,"total_cost_usd":%d.%02d,"result":"done","session_id":"%s"}\n' "$1" "$2" $((total / 100)) $((total % 100)) "$sid"
+}
+# End a turn that cost $1 cents. Claude Code saves its total when it exits; here it's saved with
+# every turn, so a test needn't wait for the exit. A process the test has crash saves none.
+end_turn() {
+  total=$((total + $1))
+  if [ -n "$sessions" ] && [ ! -f "$FAKE_CLAUDE_LOG.saves-no-total" ]; then echo "{\"cents\":$total}" >> "$sessions/$sid.jsonl"; fi
+  report success false
+}
 echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"claude-opus-5-5"}'
 replies=0
 while IFS= read -r line; do
@@ -105,10 +121,25 @@ while IFS= read -r line; do
       if [ -n "$changing" ] && [ "$answer" = allowed ]; then echo made > made.txt; fi
       changing=
       echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"'$answer'"}]},"parent_tool_use_id":null}'
-      echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
+      end_turn 1
       ;;
     *interrupt*)
-      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":1,"total_cost_usd":0,"result":""}'
+      report error_during_execution true
+      ;;
+    *please-spend-*)
+      # A turn that costs that many cents.
+      echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Spent it"}]},"parent_tool_use_id":null}'
+      end_turn "$(printf '%s\n' "$line" | sed -n 's/.*please-spend-\([0-9]*\).*/\1/p')"
+      ;;
+    *please-zero*)
+      # The error after a session crash, which doesn't say what was spent.
+      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":1,"total_cost_usd":0,"result":"","session_id":"'$sid'"}'
+      ;;
+    *'"/clear"'*)
+      # A new conversation, whose total starts over.
+      sid=$sid-cleared
+      total=0
+      end_turn 0
       ;;
     *please-ask*)
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"touch x"}}]},"parent_tool_use_id":null}'
@@ -133,7 +164,7 @@ while IFS= read -r line; do
     *please-write*)
       echo made > made.txt
       echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Wrote made.txt"}]},"parent_tool_use_id":null}'
-      echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.02,"result":"done"}'
+      end_turn 2
       ;;
     *please-use-vixen*)
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__vixen__Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}'
@@ -163,20 +194,20 @@ while IFS= read -r line; do
       # A reviewer approves once the author made approve.txt, after a first review.
       if [ -f approve.txt ]; then verdict="Looks right.\\n\\nVerdict: ready to merge"; else verdict="made.txt needs a second line.\\n\\nVerdict: needs changes"; fi
       printf '%s\n' '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"'"$verdict"'"}]},"parent_tool_use_id":null}'
-      echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
+      end_turn 1
       ;;
     *"A reviewer looked at your changes"*)
       echo approved > approve.txt
       echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Fixed what the review asked."}]},"parent_tool_use_id":null}'
-      echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
+      end_turn 1
       ;;
     *usage-report*)
       echo '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.4,"resetsAt":1797339600,"status":"allowed"}}},"session_id":"sess-1"}'
-      echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
+      end_turn 1
       ;;
     *)
       echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Got it"}]},"parent_tool_use_id":null}'
-      echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"total_cost_usd":0.01,"result":"done"}'
+      end_turn 1
       ;;
   esac
 done
@@ -3841,6 +3872,47 @@ async fn a_stacked_pull_request_pushes_the_task_below_only_once_that_task_droppe
 }
 
 #[tokio::test]
+async fn a_stacked_task_is_pushed_or_merged_only_once_a_change_below_it_said_what_it_owes() {
+    for push in [true, false] {
+        let fixture = Fixture::new(if push { "stack-gap-push" } else { "stack-gap-merge" });
+        let remote = with_remote(&fixture);
+        fake_gh(&fixture);
+        let below = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+        let below_view = fixture.wait_for(&below, AgentStatus::Idle).await.agent;
+        std::fs::write(below_view.worktree.join("discarded.txt"), "discarded\n").unwrap();
+        let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+        let above_view = fixture.wait_for(&above, AgentStatus::Idle).await.agent;
+        std::fs::write(above_view.worktree.join("mine.txt"), "mine\n").unwrap();
+
+        // The task below just lost a commit and owes nothing more, but its settle hasn't told the
+        // task above yet.
+        fixture.manager.settling.lock().unwrap().insert(below.clone());
+        git::run(&below_view.worktree, &["reset", "--quiet", "--hard", "HEAD~1"]).unwrap();
+        let tip = git::run(&below_view.worktree, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let (manager, id) = (fixture.manager.clone(), above.clone());
+        let finishing = tokio::spawn(async move { if push { manager.open_pull_request(&id, "Add mine").await } else { manager.merge(&id, "Add mine").await } });
+        fixture.wait_until(|| fixture.manager.finishing.lock().unwrap().contains_key(&above)).await;
+        // Time to go on, were it not waiting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!finishing.is_finished(), "it waits for the change below");
+
+        fixture
+            .manager
+            .update(&above, |saved| saved.agent.restack.drop = Some(stack::Dropped { title: "Gone".into(), upto: saved.agent.base_commit.clone(), onto: Some(tip) }))
+            .unwrap();
+        fixture.manager.settling.lock().unwrap().remove(&below);
+        finishing.await.unwrap().unwrap();
+
+        let files = if push {
+            git::run(&remote, &["ls-tree", "--name-only", &above_view.branch]).unwrap()
+        } else {
+            git::run(&below_view.worktree, &["ls-tree", "--name-only", "HEAD"]).unwrap()
+        };
+        assert!(files.contains("mine.txt") && !files.contains("discarded.txt"), "push {push}: {files}");
+    }
+}
+
+#[tokio::test]
 async fn a_task_merged_after_main_moved_on_has_its_old_commits_taken_off_the_tasks_built_on_it() {
     let fixture = Fixture::new("stack-merged-rebased");
     let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
@@ -5045,6 +5117,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             },
             transcript,
             savings: super::savings::Savings::default(),
+            claude_total: None,
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
     };
@@ -7330,6 +7403,168 @@ async fn claude_code_is_told_what_an_agent_may_still_spend() {
     fixture.wait_for(&id, AgentStatus::Idle).await;
     assert!(last_start(&fixture.log()).contains("--max-budget-usd 5.00"), "{}", fixture.log());
     assert!(fixture.manager.raise_budget(&id, -1.0).is_err());
+}
+
+/// Send a message and wait for its turn to end, however short.
+async fn send_and_wait(fixture: &Fixture, id: &str, message: &str) {
+    let ended = || fixture.manager.transcript(id).unwrap().iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count();
+    let before = ended();
+    fixture.manager.send(id, message).unwrap();
+    fixture.wait_until(|| ended() > before).await;
+    fixture.wait_for(id, AgentStatus::Idle).await;
+}
+
+/// Start a task whose first turn costs a dollar.
+async fn dollar_task(fixture: &Fixture) -> String {
+    let id = fixture.manager.create(&fixture.project.id, "please-spend-100").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    id
+}
+
+/// Check what a task cost, in its total, its turns and the spending recorded for it. That's
+/// recorded last, after the task is saved, so it's waited for.
+async fn assert_cost(fixture: &Fixture, id: &str, turns: &[f64]) {
+    let same = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let (cost, total) = (fixture.agent(id).agent.cost_usd, turns.iter().sum::<f64>());
+    assert!(same(cost, total), "it cost {cost}, not {total}");
+    let entries = fixture.manager.transcript(id).unwrap();
+    let forked = entries.iter().position(|entry| matches!(entry, Entry::Notice { text, .. } if text.starts_with("Forked from"))).unwrap_or(0);
+    let shown: Vec<f64> = entries[forked..].iter().filter_map(|entry| if let Entry::TurnEnded { cost_usd, .. } = entry { Some(*cost_usd) } else { None }).collect();
+    assert!(shown.len() == turns.len() && shown.iter().zip(turns).all(|(a, b)| same(*a, *b)), "{shown:?}, not {turns:?}");
+    let recorded = || fixture.manager.usage_history(7).tasks.iter().find(|task| task.id == id).map_or(0.0, |task| task.cost_usd);
+    fixture.wait_until(|| same(recorded(), total)).await;
+}
+
+#[tokio::test]
+async fn turns_in_one_claude_code_process_each_count_once_so_the_budget_lasts() {
+    let fixture = Fixture::new("cost-turns");
+    fixture.manager.set_options(AgentOptions { budget_usd: Some(5.0), ..AgentOptions::default() });
+    let id = dollar_task(&fixture).await;
+    send_and_wait(&fixture, &id, "please-spend-100").await;
+    send_and_wait(&fixture, &id, "please-spend-100").await;
+    assert_cost(&fixture, &id, &[1.0, 1.0, 1.0]).await;
+
+    // $6 by the old count, which would have refused this one.
+    send_and_wait(&fixture, &id, "please-spend-50").await;
+    assert_cost(&fixture, &id, &[1.0, 1.0, 1.0, 0.5]).await;
+    assert_eq!(fixture.log().lines().filter(|line| line.starts_with("-p")).count(), 1, "all in one process");
+
+    fixture.manager.set_effort(&id, Some("low".into())).unwrap();
+    send_and_wait(&fixture, &id, "please-spend-50").await;
+    assert!(last_start(&fixture.log()).contains("--max-budget-usd 1.50"), "what is really left: {}", fixture.log());
+}
+
+#[tokio::test]
+async fn a_resumed_conversation_isnt_charged_again_whether_or_not_its_spend_is_restored() {
+    let fixture = Fixture::new("cost-resume");
+    let flag = |name: &str| fixture.test.root.join(format!("claude.log.{name}"));
+    let restart = |effort: &str| fixture.manager.set_effort(&fixture.manager.views()[0].agent.id, Some(effort.into())).unwrap();
+    let id = dollar_task(&fixture).await;
+    send_and_wait(&fixture, &id, "please-spend-200").await;
+
+    restart("low");
+    send_and_wait(&fixture, &id, "please-spend-50").await;
+    assert!(last_start(&fixture.log()).contains("--resume sess-1"), "{}", fixture.log());
+    assert_cost(&fixture, &id, &[1.0, 2.0, 0.5]).await;
+
+    // This process crashes: the next one restores the total from before it.
+    std::fs::write(flag("saves-no-total"), "").unwrap();
+    restart("high");
+    send_and_wait(&fixture, &id, "please-spend-100").await;
+    fixture.manager.send(&id, "please-crash").unwrap();
+    fixture.wait_for(&id, AgentStatus::Failed).await;
+    send_and_wait(&fixture, &id, "please-spend-25").await;
+    assert_cost(&fixture, &id, &[1.0, 2.0, 0.5, 1.0, 0.25]).await;
+
+    std::fs::write(flag("starts-from-zero"), "").unwrap();
+    restart("low");
+    send_and_wait(&fixture, &id, "please-spend-75").await;
+    send_and_wait(&fixture, &id, "please-spend-75").await;
+    assert_cost(&fixture, &id, &[1.0, 2.0, 0.5, 1.0, 0.25, 0.75, 0.75]).await;
+}
+
+#[tokio::test]
+async fn a_conversation_resumed_after_vixen_restarts_isnt_charged_again() {
+    let mut fixture = Fixture::new("cost-restart");
+    let id = dollar_task(&fixture).await;
+    send_and_wait(&fixture, &id, "please-spend-100").await;
+    let spending = fixture.test.root.join("data/spending.json");
+    fixture.wait_until(|| std::fs::read_to_string(&spending).is_ok_and(|saved| saved.contains(r#""cost_usd":2.0"#))).await;
+    fixture.manager.stop_all();
+
+    fixture.manager = Fixture::manager(&fixture.test, fixture.host.clone());
+    send_and_wait(&fixture, &id, "please-spend-100").await;
+    assert!(last_start(&fixture.log()).contains("--resume sess-1"), "{}", fixture.log());
+    assert_cost(&fixture, &id, &[1.0, 1.0, 1.0]).await;
+}
+
+#[tokio::test]
+async fn a_fork_isnt_charged_for_what_its_source_spent() {
+    let fixture = Fixture::new("cost-fork");
+    let id = dollar_task(&fixture).await;
+    send_and_wait(&fixture, &id, "please-spend-200").await;
+
+    let fork = fixture.manager.fork(&id, None).unwrap().agent.id;
+    fixture.wait_for(&fork, AgentStatus::Idle).await;
+    assert_cost(&fixture, &fork, &[]).await;
+    send_and_wait(&fixture, &fork, "please-spend-50").await;
+    send_and_wait(&fixture, &fork, "please-spend-50").await;
+    assert!(last_start(&fixture.log()).contains("--fork-session"), "{}", fixture.log());
+    assert_cost(&fixture, &fork, &[0.5, 0.5]).await;
+    assert_cost(&fixture, &id, &[1.0, 2.0]).await;
+
+    // Forked from its second message, Claude Code still restores all its source spent.
+    let second = user_entries(&fixture, &id)[1];
+    let earlier = fixture.manager.fork(&id, Some(second)).unwrap().agent.id;
+    fixture.wait_for(&earlier, AgentStatus::Idle).await;
+    send_and_wait(&fixture, &earlier, "please-spend-25").await;
+    assert!(last_start(&fixture.log()).contains("--fork-session --resume-session-at sess-1-reply-1"), "{}", fixture.log());
+    assert_cost(&fixture, &earlier, &[0.25]).await;
+}
+
+#[tokio::test]
+async fn clearing_the_conversation_starts_its_total_over() {
+    let fixture = Fixture::new("cost-clear");
+    let id = dollar_task(&fixture).await;
+    send_and_wait(&fixture, &id, "/clear").await;
+    // More than before it was cleared, so only the new conversation tells it started over.
+    send_and_wait(&fixture, &id, "please-spend-150").await;
+    send_and_wait(&fixture, &id, "please-spend-50").await;
+    assert_cost(&fixture, &id, &[1.0, 0.0, 1.5, 0.5]).await;
+}
+
+#[tokio::test]
+async fn an_error_that_reports_no_cost_doesnt_make_the_next_turn_count_everything_again() {
+    let fixture = Fixture::new("cost-zeroed");
+    let id = dollar_task(&fixture).await;
+    send_and_wait(&fixture, &id, "please-zero").await;
+    send_and_wait(&fixture, &id, "please-spend-100").await;
+    assert_cost(&fixture, &id, &[1.0, 0.0, 1.0]).await;
+
+    // The first result of a resumed conversation can be such an error too.
+    fixture.manager.set_effort(&id, Some("low".into())).unwrap();
+    send_and_wait(&fixture, &id, "please-zero").await;
+    send_and_wait(&fixture, &id, "please-spend-100").await;
+    assert_cost(&fixture, &id, &[1.0, 0.0, 1.0, 0.0, 1.0]).await;
+}
+
+#[test]
+fn an_agent_saved_when_turns_held_running_totals_keeps_its_cost_and_resumes_from_the_last_one() {
+    let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":"s","status":"idle","error":null,"cost_usd":6.0,"unseen":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[{"kind":"turn_ended","is_error":false,"cost_usd":1.0,"duration_ms":5},{"kind":"turn_ended","is_error":false,"cost_usd":2.0,"duration_ms":5},{"kind":"turn_ended","is_error":false,"cost_usd":3.0,"duration_ms":5}]}}"#;
+    let test = TestRepo::new("agents-old-costs");
+    let data = test.root.join("data");
+    std::fs::create_dir_all(data.join("agents")).unwrap();
+    std::fs::write(data.join("agents/a1.json"), saved).unwrap();
+    let load = || AgentManager::new(Arc::new(RecordingHost::default()), data.clone(), test.root.join("w"), || Launch { claude: PathBuf::from("/bin/false"), env: Vec::new() });
+    let manager = load();
+    assert!((manager.views()[0].agent.cost_usd - 6.0).abs() < 1e-9, "what was saved stays as it is");
+
+    let cost = manager.turn_cost("a1", &mut claude_costs::ProcessTotal::new(1, true), 3.5);
+    assert!((cost - 0.5).abs() < 1e-9, "{cost}");
+    // Saved in the new format, it goes on from there.
+    manager.update("a1", |_| ()).unwrap();
+    let cost = load().turn_cost("a1", &mut claude_costs::ProcessTotal::new(1, true), 4.5);
+    assert!((cost - 1.0).abs() < 1e-9, "{cost}");
 }
 
 fn png() -> Upload {

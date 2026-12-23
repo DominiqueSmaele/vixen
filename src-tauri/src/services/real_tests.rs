@@ -1,6 +1,6 @@
 //! Services installed with Homebrew and run for real, through Vixen's own code. They install
-//! MySQL (two versions), PostgreSQL, Redis, Memcached, Typesense and MongoDB if they're
-//! missing and take minutes, so they're ignored unless asked for: `npm run test:services`.
+//! MySQL (two versions), PostgreSQL, Redis, Memcached, Meilisearch, Typesense and MongoDB if
+//! they're missing and take minutes, so they're ignored unless asked for: `npm run test:services`.
 
 use super::{Created, ServiceEvents, ServiceManager, ServiceView, Status};
 use std::path::PathBuf;
@@ -327,7 +327,8 @@ async fn real_services_typesense_indexes_a_document_and_finds_it_with_vixens_key
     running(&manager, "typesense").await;
     let base = format!("http://127.0.0.1:{}", port(&manager, "typesense"));
     let client = reqwest::Client::new();
-    let api = |request: reqwest::RequestBuilder| request.header("X-TYPESENSE-API-KEY", super::TYPESENSE_KEY);
+    let key = manager.key(&manager.instance("typesense").unwrap()).unwrap();
+    let api = |request: reqwest::RequestBuilder| request.header("X-TYPESENSE-API-KEY", &key);
 
     // Typesense listens before it's ready to take writes.
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -351,10 +352,61 @@ async fn real_services_typesense_indexes_a_document_and_finds_it_with_vixens_key
     assert_eq!(found["found"], 1, "{found}");
     assert_eq!(found["hits"][0]["document"]["name"], "plum");
 
-    let refused = client.get(format!("{base}/collections")).header("X-TYPESENSE-API-KEY", "wrong").send().await.unwrap();
-    assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED, "only Vixen's key works");
+    // "vixen" was every Mac's key once.
+    for wrong in ["wrong", "vixen"] {
+        let refused = client.get(format!("{base}/collections")).header("X-TYPESENSE-API-KEY", wrong).send().await.unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED, "only its own key works, not {wrong}");
+    }
 
     stopped(&manager, "typesense").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs Meilisearch with Homebrew and runs it; npm run test:services"]
+async fn real_services_meilisearch_answers_only_with_its_key_and_keeps_what_it_held_before_it_had_one() {
+    let (manager, dir) = manager("meili");
+    let instance = manager.instance("meilisearch").unwrap();
+    if let Err(error) = manager.install("meilisearch").await {
+        panic!("installing: {error}");
+    }
+    let data = manager.data_dir(&instance);
+    std::fs::create_dir_all(&data).unwrap();
+    let client = reqwest::Client::new();
+
+    // An index made without a key, as Vixen ran Meilisearch before.
+    let old_port = free_port();
+    let mut keyless = tokio::process::Command::new(manager.binary_path(&instance, "meilisearch"))
+        .args(ServiceManager::start_args("meilisearch", &data, old_port))
+        .current_dir(&data)
+        .env_remove("MEILI_MASTER_KEY")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{old_port}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while client.get(format!("{base}/health")).send().await.is_err() {
+        assert!(Instant::now() < deadline, "Meilisearch never answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    client.post(format!("{base}/indexes")).json(&serde_json::json!({ "uid": "fruit" })).send().await.unwrap().error_for_status().unwrap();
+    while !client.get(format!("{base}/indexes/fruit")).send().await.unwrap().status().is_success() {
+        assert!(Instant::now() < deadline, "the index was never made");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    keyless.kill().await.unwrap();
+
+    running(&manager, "meilisearch").await;
+    let base = format!("http://127.0.0.1:{}", port(&manager, "meilisearch"));
+    let refused = client.get(format!("{base}/indexes")).send().await.unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED, "no key, no answer");
+    let key = manager.key(&instance).unwrap();
+    let kept = client.get(format!("{base}/indexes/fruit")).bearer_auth(key).send().await.unwrap();
+    assert!(kept.status().is_success(), "{}", kept.text().await.unwrap());
+
+    stopped(&manager, "meilisearch").await;
     let _ = std::fs::remove_dir_all(dir);
 }
 

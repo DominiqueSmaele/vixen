@@ -109,11 +109,12 @@ function databaseLines(stack: string, kind: string, port: string): EnvLine[] {
     }
 }
 
-/** Lines for one of Vixen's services listening on `port`. */
-function serviceLines(chosen: string, serviceId: string, servicePort: number): EnvLine[] {
+/** Lines for one of Vixen's services listening on `port`, with its API key if it asks for one. */
+function serviceLines(chosen: string, serviceId: string, servicePort: number, apiKey?: string | null): EnvLine[] {
     const stack = stackOf(chosen).id;
     const port = String(servicePort);
     const kind = kindOf(serviceId);
+    const key = apiKey ?? '';
     const url = (scheme: string) => `${scheme}://${HOST}:${port}`;
     switch (kind) {
         case 'mysql':
@@ -143,16 +144,16 @@ function serviceLines(chosen: string, serviceId: string, servicePort: number): E
                 return [
                     ['SCOUT_DRIVER', 'meilisearch'],
                     ['MEILISEARCH_HOST', url('http')],
-                    ['MEILISEARCH_KEY', ''],
+                    ['MEILISEARCH_KEY', key],
                 ];
             if (stack === 'symfony')
                 return [
                     ['MEILISEARCH_URL', url('http')],
-                    ['MEILISEARCH_API_KEY', ''],
+                    ['MEILISEARCH_API_KEY', key],
                 ];
             return [
                 ['MEILISEARCH_HOST', url('http')],
-                ['MEILISEARCH_API_KEY', ''],
+                ['MEILISEARCH_API_KEY', key],
             ];
         case 'memcached':
             if (stack === 'laravel')
@@ -179,13 +180,13 @@ function serviceLines(chosen: string, serviceId: string, servicePort: number): E
                     ['TYPESENSE_HOST', HOST],
                     ['TYPESENSE_PORT', port],
                     ['TYPESENSE_PROTOCOL', 'http'],
-                    ['TYPESENSE_API_KEY', 'vixen'],
+                    ['TYPESENSE_API_KEY', key],
                 ];
             return [
                 ['TYPESENSE_HOST', HOST],
                 ['TYPESENSE_PORT', port],
                 ['TYPESENSE_PROTOCOL', 'http'],
-                ['TYPESENSE_API_KEY', 'vixen'],
+                ['TYPESENSE_API_KEY', key],
             ];
         default:
             return [];

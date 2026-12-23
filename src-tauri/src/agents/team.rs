@@ -242,7 +242,7 @@ impl AgentManager {
         let id = agent.id.clone();
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new() });
-        let saved = Saved { agent, transcript, savings: super::savings::Savings::default() };
+        let saved = Saved { agent, transcript, savings: super::savings::Savings::default(), claude_total: None };
         let created = self.view(&saved, false);
         {
             // Checked and added under one lock, so two quick requests can't both start a reviewer.

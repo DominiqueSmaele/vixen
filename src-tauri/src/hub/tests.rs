@@ -22,6 +22,7 @@ impl Services for FakeServices {
             status: Status::Running,
             data_dir: String::new(),
             url: "mysql://root@127.0.0.1:3306".into(),
+            key: Some("its-own-key".into()),
             can_create_database: true,
             addable: Vec::new(),
         }]
@@ -82,7 +83,7 @@ async fn speaks_mcp_to_an_agent_with_its_token() {
 
     let (_, called) = rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "services", "arguments": {}}})).await;
     assert_eq!(called["result"]["isError"], false);
-    assert!(called["result"]["content"][0]["text"].as_str().unwrap().contains("MySQL (mysql): running, port 3306, mysql://root@127.0.0.1:3306"));
+    assert!(called["result"]["content"][0]["text"].as_str().unwrap().contains("MySQL (mysql): running, port 3306, mysql://root@127.0.0.1:3306, API key its-own-key"));
 
     let (_, unknown) =
         rpc(&client, port, &token, json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "service_start", "arguments": {"service": "oracle"}}})).await;

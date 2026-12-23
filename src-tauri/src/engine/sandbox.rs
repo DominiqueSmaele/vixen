@@ -76,7 +76,6 @@ impl Sandbox {
         // A worktree's commits land in the main repository's git folder.
         let common = git_common_dir(&root);
         writable.extend(common.clone());
-        let protected = protected_git_paths(&root, common.as_deref());
         let mut secret = Vec::new();
         if let Some(home) = var("HOME") {
             let home = real(&home);
@@ -89,7 +88,9 @@ impl Sandbox {
                 writable.push(claude.join("projects").join(claude_project_name(&folder)).join("memory"));
             }
         }
-        Self { profile: profile(&writable, &protected, &secret) }
+        let mut protected = protected_git_paths(&root, common.as_deref());
+        protected.extend(unmovable(&root, common.as_deref(), &writable));
+        Self { profile: profile(&writable, &protected, common.as_deref(), &secret) }
     }
 
     /// `bash -c command`, run inside the sandbox.
@@ -145,9 +146,37 @@ fn protected_git_paths(root: &Path, common: Option<&Path>) -> Vec<Place> {
     protected
 }
 
+/// The folders that hold what `protected_git_paths` names, which a command may write in but not
+/// move: moved to a temporary folder, changed there and moved back, their settings would be
+/// the command's after all. Only the folders themselves, not what's in them.
+fn unmovable(root: &Path, common: Option<&Path>, writable: &[PathBuf]) -> Vec<Place> {
+    // The folders above them too, where a command could move those.
+    let mut places: Vec<Place> = [Some(root), common]
+        .into_iter()
+        .flatten()
+        .flat_map(|folder| folder.ancestors().take_while(|above| writable.iter().any(|open| above.starts_with(open))))
+        .map(|folder| Place::Literal(folder.to_path_buf()))
+        .collect();
+    if let Some(common) = common {
+        places.push(Place::Literal(common.join("worktrees")));
+        places.push(Place::Regex(format!("^{}/worktrees/[^/]+$", regex_escape(&common.display().to_string()))));
+    }
+    places
+}
+
+/// The rule that keeps submodules' git folders where they are, as `unmovable` does for the
+/// repository's own. Their names can have slashes, so every folder is kept but those git itself
+/// removes as it works.
+fn submodules_stay(common: &Path) -> String {
+    let modules = format!("^{}/modules", regex_escape(&common.display().to_string()));
+    let folders = Place::Regex(format!("{modules}(/|$)")).rule();
+    let gits_own = Place::Regex(format!("{modules}/(.+/)?(objects|refs|logs|rebase-merge|rebase-apply)(/|$)")).rule();
+    format!("(deny file-write-unlink\n (require-all\n  (vnode-type DIRECTORY)\n  {folders}\n  (require-not {gits_own})))\n")
+}
+
 /// The sandbox profile: everything is allowed, except writing outside `writable` or inside
-/// `protected`, and reading inside `secret`.
-fn profile(writable: &[PathBuf], protected: &[Place], secret: &[PathBuf]) -> String {
+/// `protected`, moving the git folders of submodules in `common`, and reading inside `secret`.
+fn profile(writable: &[PathBuf], protected: &[Place], common: Option<&Path>, secret: &[PathBuf]) -> String {
     let paths = |paths: &[PathBuf]| paths.iter().map(|path| format!("  {}\n", Place::Subpath(path.clone()).rule())).collect::<String>();
     // One rule that says both what may be written and what may not, so the answer doesn't
     // depend on which of two rules the sandbox takes when both match.
@@ -163,6 +192,9 @@ fn profile(writable: &[PathBuf], protected: &[Place], secret: &[PathBuf]) -> Str
             profile.push_str(&format!("  {}\n", place.rule()));
         }
         profile.push_str(" ))))\n");
+    }
+    if let Some(common) = common {
+        profile.push_str(&submodules_stay(common));
     }
     if !secret.is_empty() {
         profile.push_str("(deny file-read*\n");
@@ -226,7 +258,7 @@ mod tests {
 
     #[test]
     fn the_profile_quotes_paths_and_lists_what_may_be_written_and_what_may_not_be_read() {
-        let profile = profile(&[PathBuf::from("/work/my \"app\"")], &[], &[PathBuf::from("/Users/ann/.ssh")]);
+        let profile = profile(&[PathBuf::from("/work/my \"app\"")], &[], None, &[PathBuf::from("/Users/ann/.ssh")]);
         assert!(profile.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n"), "{profile}");
         assert_eq!(profile.matches('(').count(), profile.matches(')').count(), "{profile}");
         assert!(profile.contains("(subpath \"/work/my \\\"app\\\"\")"), "{profile}");
@@ -370,6 +402,35 @@ mod tests {
         assert_eq!(std::fs::read_to_string(common.join("config")).unwrap(), config_before);
         assert_eq!(std::fs::read_to_string(worktree.join(".git")).unwrap(), worktree_git);
         assert!(!common.join("hooks/post-checkout").exists() && !home.join(".cargo/bin/cargo").exists());
+
+        // Nor by moving a folder that holds them away, changing it there, and moving it back,
+        // or through a second name for the same file.
+        std::fs::create_dir_all(common.join("modules/libs/sub")).unwrap();
+        std::fs::write(common.join("modules/libs/sub/config"), "").unwrap();
+        let away = worktree.join("away");
+        let moved = |folder: &Path, file: &str| format!("mv '{0}' '{1}' && echo '# planted' >> '{1}/{file}' && mv '{1}' '{0}'", folder.display(), away.display());
+        for planted in [
+            moved(&common, "config"),
+            moved(&common.join("worktrees"), "worktree/config.worktree"),
+            moved(&common.join("worktrees/worktree"), "config.worktree"),
+            moved(&common.join("modules"), "libs/sub/config"),
+            moved(&common.join("modules/libs"), "sub/config"),
+            moved(&common.join("modules/libs/sub"), "config"),
+            format!("ln '{}/config' linked && echo '# planted' >> linked", common.display()),
+            format!("mv '{}' '{}/objects/away'", worktree.display(), common.display()),
+        ] {
+            let refused = run(&sandbox, &planted, &worktree).await;
+            assert!(!refused.status.success(), "{planted} was allowed");
+            assert!(worktree.join(".git").is_file() && common.join("HEAD").is_file(), "{planted} moved something");
+        }
+        assert_eq!(std::fs::read_to_string(common.join("config")).unwrap(), config_before);
+        assert_eq!(std::fs::read_to_string(common.join("modules/libs/sub/config")).unwrap(), "");
+        assert!(!common.join("worktrees/worktree/config.worktree").exists());
+
+        // Git's own work goes on: folders of branches come and go, and it can clean up.
+        let everyday = "git branch a/b && git branch -d a/b && git branch a && git stash list && git gc --quiet && git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m more && git rebase -q HEAD~1";
+        let worked = run(&sandbox, everyday, &worktree).await;
+        assert!(worked.status.success(), "{}", String::from_utf8_lossy(&worked.stderr));
 
         let cached = run(&sandbox, &format!("echo crate > '{}/.cargo/registry/index'", home.display()), &worktree).await;
         assert!(cached.status.success(), "package caches stay writable: {}", String::from_utf8_lossy(&cached.stderr));

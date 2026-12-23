@@ -42,8 +42,15 @@ pub enum Event {
         tool_name: String,
         input: Value,
     },
+    /// What Claude Code spent so far, just before the turn it came with ends: see `claude_costs`.
+    RunningTotal {
+        /// The conversation it's the total of: another one once the user cleared it.
+        session_id: String,
+        total_usd: f64,
+    },
     TurnEnded {
         is_error: bool,
+        /// What this turn alone cost. 0 from `parse_line`, as Claude Code reports a running total.
         cost_usd: f64,
         tokens: Tokens,
         duration_ms: u64,
@@ -182,13 +189,16 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             tool_name: tool_name(value["request"]["tool_name"].as_str().unwrap_or_default()),
             input: value["request"]["input"].clone(),
         }],
-        Some("result") => vec![Event::TurnEnded {
-            is_error: value["is_error"].as_bool().unwrap_or(false),
-            cost_usd: value["total_cost_usd"].as_f64().unwrap_or(0.0),
-            tokens: Tokens::from_anthropic(&value["usage"]),
-            duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
-            summary: value["result"].as_str().unwrap_or_default().to_string(),
-        }],
+        Some("result") => vec![
+            Event::RunningTotal { session_id: value["session_id"].as_str().unwrap_or_default().to_string(), total_usd: value["total_cost_usd"].as_f64().unwrap_or(0.0) },
+            Event::TurnEnded {
+                is_error: value["is_error"].as_bool().unwrap_or(false),
+                cost_usd: 0.0,
+                tokens: Tokens::from_anthropic(&value["usage"]),
+                duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
+                summary: value["result"].as_str().unwrap_or_default().to_string(),
+            },
+        ],
         _ => Vec::new(),
     }
 }
@@ -420,7 +430,7 @@ impl Transcript {
             self.settle_thinking();
         }
         match event {
-            Event::Init { .. } | Event::Usage(_) | Event::Message { .. } => None,
+            Event::Init { .. } | Event::Usage(_) | Event::RunningTotal { .. } | Event::Message { .. } => None,
             Event::ThinkingDelta(piece) => {
                 if let Some(index) = self.live_thinking() {
                     if let Entry::Thinking { text, .. } = &mut self.entries[index] {
@@ -830,13 +840,16 @@ mod tests {
     fn parses_the_end_of_a_turn() {
         assert_eq!(
             parse_line(RESULT),
-            vec![Event::TurnEnded {
-                is_error: false,
-                cost_usd: 0.0053,
-                tokens: Tokens { input: 3, cache_read: 12000, cache_write: 800, output: 95 },
-                duration_ms: 2529,
-                summary: "Created b.txt".into()
-            }]
+            vec![
+                Event::RunningTotal { session_id: "f04eb1eb-fbf2".into(), total_usd: 0.0053 },
+                Event::TurnEnded {
+                    is_error: false,
+                    cost_usd: 0.0,
+                    tokens: Tokens { input: 3, cache_read: 12000, cache_write: 800, output: 95 },
+                    duration_ms: 2529,
+                    summary: "Created b.txt".into()
+                }
+            ]
         );
     }
 

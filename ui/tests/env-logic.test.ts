@@ -32,6 +32,18 @@ test('every service has lines for every stack', () => {
     expect(value(env.serviceLines('node', 'redis', 6380), 'REDIS_URL')).toBe('redis://127.0.0.1:6380');
 });
 
+test('the lines of a search service hold its own key in every stack', () => {
+    for (const service of ['meilisearch', 'typesense', 'typesense@29.0']) {
+        for (const stack of env.STACKS) {
+            const keys = env.serviceLines(stack.id, service, 1234, 'abc123').filter(([name]) => name.endsWith('_KEY'));
+            expect(
+                keys.map(([, key]) => key),
+                `${service} in ${stack.id}`,
+            ).toEqual(['abc123']);
+        }
+    }
+});
+
 test('the .env editor warns before saving over a change made while editing, and says when it creates the file', () => {
     expect(env.envEditorNote('A=1\n', false), 'an ordinary edit needs no note').toBeNull();
     expect(env.envEditorNote(null, false)).toStrictEqual({ text: 'There’s no .env yet. Saving creates one.', warning: false });

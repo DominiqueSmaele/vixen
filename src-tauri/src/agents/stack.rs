@@ -253,15 +253,18 @@ impl AgentManager {
     /// Before a task is merged or pushed: its branch changed as its stack asks, so it neither
     /// leaves out work merged into it on GitHub nor brings in a discarded task's.
     pub(super) async fn settle_before_finishing(&self, agent: &Agent) -> Result<(), String> {
-        if agent.restack.is_empty() {
-            return Ok(());
-        }
         // A settle under way, as one in the background, is waited for, and what it left is done
         // after it: five seconds at most.
         for _ in 0..100 {
             let now = self.agent(&agent.id)?;
             if now.restack.is_empty() {
-                return Ok(());
+                // Asked after what's owed: a settle that just took care of that still has to tell
+                // the tasks built on this one, and is under way until it did.
+                if !self.is_settling(&agent.id) {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
             }
             if busy(&now) {
                 return Err("A task in its stack changed, so its branch has to change first. Try again once its turn is over.".into());
