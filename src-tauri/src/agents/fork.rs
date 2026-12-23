@@ -181,6 +181,7 @@ impl AgentManager {
             snapshot: String::new(),
             base_conflicts: None,
             conflicts: std::collections::BTreeMap::new(),
+            told_conflicts: std::collections::BTreeMap::new(),
             checkpoints: source.checkpoints.iter().filter(|checkpoint| checkpoint.entry < cut).cloned().collect(),
             note,
             interrupted: false,

@@ -2281,7 +2281,7 @@ async fn two_workers_merged_into_their_lead_at_once_both_land() {
     fixture.wait_for(&lead, AgentStatus::Idle).await;
     let mut workers = Vec::new();
     for file in ["one.txt", "two.txt"] {
-        let worker = fixture.manager.spawn(&lead, "Tidy a part", false).unwrap().agent.id;
+        let worker = fixture.manager.spawn(&lead, "Tidy a part", false, None).unwrap().agent.id;
         let worktree = fixture.wait_for(&worker, AgentStatus::Idle).await.agent.worktree;
         std::fs::write(worktree.join(file), "work\n").unwrap();
         workers.push(worker);
@@ -3447,7 +3447,7 @@ fn with_remote(fixture: &Fixture) -> PathBuf {
 async fn lead_with_worker(fixture: &Fixture) -> (String, String) {
     let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
     fixture.wait_for(&lead, AgentStatus::Idle).await;
-    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false, None).unwrap().agent.id;
     fixture.wait_for(&worker, AgentStatus::Idle).await;
     fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
     fixture.wait_for(&lead, AgentStatus::Idle).await;
@@ -3491,7 +3491,7 @@ async fn a_leads_green_pull_request_isnt_merged_on_its_own_while_a_worker_is_ope
     fixture.wait_until_pushed(&lead).await;
 
     // A worker started after the push, as for a review comment.
-    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false, None).unwrap().agent.id;
     fixture.wait_for(&worker, AgentStatus::Idle).await;
     fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 3).await;
     fixture.wait_for(&lead, AgentStatus::Idle).await;
@@ -5070,7 +5070,7 @@ async fn a_lead_takes_its_workers_and_reviewers_into_the_archive_and_back() {
     let fixture = Fixture::new("archive-team");
     let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
     fixture.wait_for(&lead, AgentStatus::Idle).await;
-    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false, None).unwrap().agent.id;
     let worker_view = fixture.wait_for(&worker, AgentStatus::Idle).await;
     // The lead hears of its worker's turn, and answers.
     fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
@@ -5093,7 +5093,7 @@ async fn a_lead_takes_its_workers_and_reviewers_into_the_archive_and_back() {
     fixture.wait_for(&lead, AgentStatus::Idle).await;
     let worker_back = fixture.wait_for(&worker, AgentStatus::Idle).await;
     assert_eq!(git::current_branch(&worker_back.agent.worktree).unwrap(), worker_view.agent.branch);
-    assert_eq!(fixture.agent(&reviewer).agent.status, AgentStatus::Idle);
+    fixture.wait_for(&reviewer, AgentStatus::Idle).await;
     assert_eq!(fixture.manager.children(&lead).len(), 2);
 }
 
@@ -5102,7 +5102,7 @@ async fn a_lead_that_cant_be_archived_keeps_its_workers_in_the_task_list_with_it
     let fixture = Fixture::new("archive-team-fails");
     let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
     let lead_view = fixture.wait_for(&lead, AgentStatus::Idle).await;
-    let worker = fixture.manager.spawn(&lead, "please-write a file", false).unwrap().agent.id;
+    let worker = fixture.manager.spawn(&lead, "please-write a file", false, None).unwrap().agent.id;
     let worker_view = fixture.wait_for(&worker, AgentStatus::Idle).await;
     fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
     fixture.wait_for(&lead, AgentStatus::Idle).await;
@@ -5362,6 +5362,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 snapshot: String::new(),
                 base_conflicts: None,
                 conflicts: std::collections::BTreeMap::new(),
+                told_conflicts: std::collections::BTreeMap::new(),
                 checkpoints: Vec::new(),
                 note: None,
                 interrupted: false,
@@ -6543,7 +6544,7 @@ async fn a_lead_starts_workers_hears_when_they_finish_and_merges_their_work() {
     fixture.wait_for(&lead.id, AgentStatus::Idle).await;
     assert!(fixture.log().contains("You lead a team of agents"), "a lead is told how");
 
-    let worker = fixture.manager.spawn(&lead.id, "please-write the file", false).unwrap().agent;
+    let worker = fixture.manager.spawn(&lead.id, "please-write the file", false, None).unwrap().agent;
     assert_eq!(worker.role, Role::Worker);
     assert_eq!(worker.parent_id.as_deref(), Some(lead.id.as_str()));
     let lead_branch = fixture.agent(&lead.id).agent.branch;
@@ -6560,7 +6561,7 @@ async fn a_lead_starts_workers_hears_when_they_finish_and_merges_their_work() {
     assert!(!fixture.manager.agent(&worker.id).unwrap().unreported);
 
     // Workers can't start agents of their own, nor open pull requests.
-    assert!(fixture.manager.spawn(&worker.id, "more", false).is_err());
+    assert!(fixture.manager.spawn(&worker.id, "more", false, None).is_err());
     assert!(fixture.manager.merge(&lead.id, "Too soon").await.unwrap_err().contains("Merge or discard its workers first"));
 
     // The report quoted "please-write", so the fake lead wrote made.txt too: a clash, which leaves both alone.
@@ -6790,6 +6791,133 @@ async fn reviews_and_follow_ups_start_their_agent_from_the_main_thread_too() {
     reopened.stop_all();
 }
 
+/// A pick of one of Claude Code's own models.
+fn on_claude(model: &str) -> ModelChoice {
+    ModelChoice { provider: crate::providers::CLAUDE_CODE.into(), model: model.into() }
+}
+
+#[tokio::test]
+async fn a_reviewer_runs_on_the_model_picked_for_reviews_and_otherwise_on_its_authors() {
+    let fixture = Fixture::new("review-model");
+    let author = fixture.manager.create_with(&fixture.project.id, "please-write something", Some(on_claude("sonnet")), Some("max".into())).unwrap().agent.id;
+    fixture.wait_for(&author, AgentStatus::Idle).await;
+
+    let same = fixture.manager.review(&author).unwrap().agent;
+    assert_eq!((same.choice, same.effort.as_deref()), (Some(on_claude("sonnet")), Some("max")));
+    fixture.wait_for(&same.id, AgentStatus::Idle).await;
+
+    fixture.manager.set_options(AgentOptions { reviewer: Some(on_claude("opus")), effort: Some("low".into()), ..AgentOptions::default() });
+    let other = fixture.manager.review(&author).unwrap().agent;
+    fixture.wait_for(&other.id, AgentStatus::Idle).await;
+    let started = last_start(&fixture.log());
+    assert!(started.contains("--model opus") && started.contains("--effort low"), "not the effort picked for the author's model: {started}");
+    assert_eq!(fixture.agent(&author).agent.choice, Some(on_claude("sonnet")), "the author stays on its own");
+
+    // The author's own model picked for reviews too: it keeps the author's effort.
+    fixture.manager.set_options(AgentOptions { reviewer: Some(on_claude("sonnet")), ..AgentOptions::default() });
+    let third = fixture.manager.review(&author).unwrap().agent;
+    assert_eq!(third.effort.as_deref(), Some("max"));
+    fixture.wait_for(&third.id, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
+async fn a_task_isnt_merged_when_the_model_picked_for_reviews_cant_run() {
+    let fixture = Fixture::new("review-model-gone");
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    // As when its provider lost its key.
+    fixture.manager.set_options(AgentOptions { reviewer: Some(on_test("gpt-test")), ..AgentOptions::default() });
+    fixture.manager.set_merge_when_ready(&id, true, true).unwrap();
+    fixture.wait_until(|| !fixture.manager.agent(&id).unwrap().merge_when_ready.on).await;
+    let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(said.contains("Vixen couldn't start a reviewer: That provider isn't available to agents."), "{said}");
+    assert!(fixture.manager.children(&id).is_empty(), "no reviewer on another model in its place");
+    assert!(!fixture.test.repo.join("made.txt").exists(), "nothing was merged");
+}
+
+#[tokio::test]
+async fn a_reviewer_whose_provider_goes_before_it_starts_fails_rather_than_run_on_another_model() {
+    let api = MockApi::start(vec![(200, text_reply("Verdict: ready to merge"))]).await;
+    let fixture = Fixture::new("review-model-lost");
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_options(AgentOptions { reviewer: Some(on_test("gpt-test")), ..api.options() });
+    let reviewer = fixture.manager.review(&id).unwrap().agent.id;
+    fixture.wait_for(&reviewer, AgentStatus::Idle).await;
+    assert_eq!(api.request(0)["model"], "gpt-test", "a Claude Code task reviewed on another provider");
+
+    // The provider is switched off; the reviewer has to start again for a follow-up.
+    fixture.manager.stop_all();
+    fixture.manager.set_options(AgentOptions::default());
+    let starts = fixture.log().matches("You are a code reviewer").count();
+    let refused = fixture.manager.send(&reviewer, "Look again").err().or_else(|| fixture.agent(&reviewer).agent.error);
+    assert!(refused.as_deref().is_some_and(|error| error.contains("The provider this reviewer was started on is gone")), "{refused:?}");
+    assert_eq!(fixture.log().matches("You are a code reviewer").count(), starts, "Claude Code didn't take over");
+}
+
+#[tokio::test]
+async fn a_lead_picks_a_model_for_a_worker_or_reviewer_from_those_switched_on() {
+    use crate::hub::team::{call, specs};
+    let fixture = Fixture::new("team-models");
+    let codex = ModelChoice { provider: crate::providers::CODEX.into(), model: "gpt".into() };
+    let options = AgentOptions { models: vec![on_claude("sonnet"), on_claude("haiku"), codex], reviewer: Some(on_claude("opus")), ..AgentOptions::default() };
+    fixture.manager.set_options(options.clone());
+    let picks = Picks { lead: true, choice: Some(on_claude("sonnet")), effort: Some("max".into()), ..Picks::default() };
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead", picks).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let choices = || fixture.manager.children(&lead).into_iter().map(|child| (child.choice.unwrap().model, child.effort)).collect::<Vec<_>>();
+    let spawn = |input: Value| {
+        let (manager, lead) = (fixture.manager.clone(), lead.clone());
+        async move { call(&manager, &lead, "agent_spawn", &input).await }
+    };
+
+    let names: Vec<String> = fixture.manager.offered_models().into_iter().map(|(name, _)| name).collect();
+    assert!(names.starts_with(&["Claude Code/sonnet".into(), "Claude Code/haiku".into()]), "{names:?}");
+    let schema = |models: &[String]| specs(models).find(|spec| spec.name == "agent_spawn").unwrap().schema;
+    assert_eq!(schema(&names)["properties"]["model"]["enum"], json!(names));
+    assert!(schema(&[])["properties"].get("model").is_none(), "nothing to pick from");
+
+    let refused = spawn(json!({ "task": "Tidy", "model": "Claude Code/fable" })).await.unwrap_err();
+    assert!(refused.contains("Pick one of: Claude Code/sonnet, Claude Code/haiku"), "{refused}");
+    assert!(choices().is_empty(), "nothing started");
+
+    spawn(json!({ "task": "Tidy", "model": "Claude Code/haiku" })).await.unwrap();
+    assert_eq!(choices(), [("haiku".into(), None)]);
+    spawn(json!({ "task": "Tidy more" })).await.unwrap();
+    assert!(choices().contains(&("sonnet".into(), Some("max".into()))), "the lead's own: {:?}", choices());
+
+    // A reviewer: the user's pick, unless the lead names another.
+    let reviewer = |model: &str| fixture.manager.children(&lead).into_iter().find(|child| child.role == Role::Reviewer && child.choice == Some(on_claude(model)));
+    spawn(json!({ "task": "Look", "reviewer": true })).await.unwrap();
+    fixture.wait_for(&reviewer("opus").unwrap().id, AgentStatus::Idle).await;
+    spawn(json!({ "task": "Look", "reviewer": true, "model": "Claude Code/haiku" })).await.unwrap();
+    assert!(reviewer("haiku").is_some());
+
+    // The user has subagents run on their agent's own model.
+    fixture.manager.set_options(AgentOptions { subagents_pick_model: false, ..options });
+    assert!(fixture.manager.offered_models().is_empty());
+    assert!(spawn(json!({ "task": "Tidy", "model": "Claude Code/haiku" })).await.unwrap_err().contains("Leave model out"));
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_lead_sees_providers_by_name_and_two_of_one_name_by_id() {
+    let api = MockApi::start(vec![]).await;
+    let fixture = Fixture::new("team-model-names");
+    let mut options = api.options();
+    let endpoint = options.endpoints["test"].clone();
+    let name = endpoint.name.clone();
+    options.models = vec![on_test("gpt-test")];
+    fixture.manager.set_options(options.clone());
+    let offered = || fixture.manager.offered_models().into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    assert_eq!(offered(), [format!("{name}/gpt-test")]);
+
+    options.endpoints.insert("second".into(), endpoint);
+    options.models.push(ModelChoice { provider: "second".into(), model: "gpt-test".into() });
+    fixture.manager.set_options(options);
+    assert_eq!(offered(), ["test/gpt-test", "second/gpt-test"]);
+}
+
 #[tokio::test]
 async fn a_lead_runs_its_team_through_its_tools() {
     use crate::hub::team::call;
@@ -6807,7 +6935,7 @@ async fn a_lead_runs_its_team_through_its_tools() {
     let waited = call(&fixture.manager, &lead.id, "agent_wait", &json!({ "timeout_seconds": 10 })).await.unwrap();
     assert!(waited.contains("idle (turn finished)") && waited.contains("Last message: Got it"), "{waited}");
     let read = call(&fixture.manager, &lead.id, "agent_read", &json!({ "id": worker.id })).await.unwrap();
-    assert!(read.contains("Changes:\nNo changes."), "{read}");
+    assert!(read.contains("Changed files: none."), "{read}");
 
     // Only its own agents.
     assert!(call(&fixture.manager, &lead.id, "agent_discard", &json!({ "id": other.id })).await.unwrap_err().contains("isn't one you started"));
@@ -6851,6 +6979,134 @@ async fn agents_see_what_others_change_and_catch_up_with_their_base_branch() {
     assert_eq!(std::fs::read_to_string(c_tree.join("made.txt")).unwrap(), "mine\n");
     assert_eq!(git::run(&c_tree, &["rev-parse", "HEAD"]).unwrap(), c_head);
     assert_eq!(fixture.agent(&c).agent.behind, 1);
+}
+
+/// Two idle tasks whose uncommitted `made.txt` conflict, measured: the first's id, then the other's.
+async fn two_in_conflict(fixture: &Fixture) -> (String, String) {
+    let mut ids = Vec::new();
+    for (title, text) in [("Mine", "mine\n"), ("Theirs", "theirs\n")] {
+        let id = fixture.manager.create(&fixture.project.id, title).unwrap().agent.id;
+        let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+        std::fs::write(worktree.join("made.txt"), text).unwrap();
+        ids.push(id);
+    }
+    for id in &ids {
+        fixture.manager.measure(id).await.unwrap();
+    }
+    (ids[0].clone(), ids[1].clone())
+}
+
+/// Send `text` to agent `id`, wait for the turn to end, and return all that Claude Code got so far.
+async fn sent_after(fixture: &Fixture, id: &str, text: &str) -> String {
+    let turns = || fixture.manager.transcript(id).unwrap().iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count();
+    let before = turns();
+    fixture.manager.send_from_user(id, text, &[]).unwrap();
+    fixture.wait_until(|| turns() > before).await;
+    fixture.wait_for(id, AgentStatus::Idle).await;
+    std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap()
+}
+
+const CONFLICT_NOTE: &str = "Your changes conflict with other work";
+
+#[tokio::test]
+async fn an_agent_hears_once_of_a_conflict_with_the_next_message_and_again_when_more_files_conflict() {
+    let fixture = Fixture::new("conflict-told");
+    let (mine, theirs) = two_in_conflict(&fixture).await;
+    assert!(!std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap().contains(CONFLICT_NOTE), "finding one starts no turn");
+    assert_eq!(fixture.agent(&mine).agent.status, AgentStatus::Idle);
+
+    let sent = sent_after(&fixture, &mine, "Carry on").await;
+    assert_eq!(sent.matches(CONFLICT_NOTE).count(), 1, "{sent}");
+    assert!(sent.contains("- “Theirs”: made.txt"), "{sent}");
+    let transcript = fixture.manager.transcript(&mine).unwrap();
+    assert!(entry_texts(&transcript).contains("Told the agent that its changes conflict with “Theirs” in made.txt."), "the user sees it was told");
+    assert_eq!(user_texts(&transcript).last().unwrap(), "Carry on", "the user's message shows as they wrote it");
+    assert_eq!(sent_after(&fixture, &mine, "Go on").await.matches(CONFLICT_NOTE).count(), 1, "said once");
+
+    for (id, text) in [(&mine, "a\n"), (&theirs, "b\n")] {
+        std::fs::write(fixture.agent(id).agent.worktree.join("second.txt"), text).unwrap();
+        fixture.manager.measure(id).await.unwrap();
+    }
+    assert_eq!(sent_after(&fixture, &mine, "And on").await.matches(CONFLICT_NOTE).count(), 2, "another file conflicts now");
+
+    // What it was told is kept over a restart.
+    fixture.manager.stop_all();
+    let again = Fixture::manager(&fixture.test, fixture.host.clone());
+    assert!(again.conflict_note(&mine).is_none());
+    assert!(again.conflict_note(&theirs).is_some(), "the other one hasn't heard yet");
+}
+
+#[tokio::test]
+async fn a_conflict_waits_for_a_plain_message_and_two_at_once_tell_it_once() {
+    let fixture = Fixture::new("conflict-command");
+    let (mine, _) = two_in_conflict(&fixture).await;
+    let sent = sent_after(&fixture, &mine, "/tidy src").await;
+    assert!(!sent.contains(CONFLICT_NOTE), "a command would take it for its arguments: {sent}");
+
+    let told: Vec<_> = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..4).map(|_| scope.spawn(|| fixture.manager.conflict_note(&mine))).collect();
+        running.into_iter().filter_map(|thread| thread.join().unwrap()).collect()
+    });
+    assert_eq!(told.len(), 1, "{told:?}");
+}
+
+#[tokio::test]
+async fn no_agent_hears_of_a_conflict_that_is_switched_off_or_whose_other_side_is_merged_or_gone() {
+    let fixture = Fixture::new("conflict-over");
+    let (mine, theirs) = two_in_conflict(&fixture).await;
+    fixture.manager.set_options(AgentOptions { tell_conflicts: false, ..AgentOptions::default() });
+    assert!(fixture.manager.conflict_note(&mine).is_none());
+    fixture.manager.set_options(AgentOptions::default());
+
+    fixture.manager.update(&theirs, |saved| saved.agent.merged = true).unwrap();
+    assert!(fixture.manager.conflict_note(&mine).is_none(), "its work is in the base branch now");
+    fixture.manager.update(&theirs, |saved| saved.agent.merged = false).unwrap();
+    fixture.manager.discard(&theirs).await.unwrap();
+    assert!(fixture.manager.conflict_note(&mine).is_none(), "there's nothing left to conflict with");
+}
+
+#[tokio::test]
+async fn a_lead_gets_a_workers_files_check_and_conflicts_as_of_the_turn_that_just_ended() {
+    use crate::hub::team::call;
+    let fixture = Fixture::new("handoff");
+    with_check(&fixture, "test -f made.txt && test ! -f broken.txt", 1);
+    let lead = fixture.manager.create_picked(&fixture.project.id, "Lead", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    let reports = || user_texts(&fixture.manager.transcript(&lead).unwrap());
+
+    let first = fixture.manager.spawn(&lead, "Look around", false, None).unwrap().agent.id;
+    let worktree = fixture.wait_for(&first, AgentStatus::Idle).await.agent.worktree;
+    fixture.wait_until(|| reports().len() == 2).await;
+    assert!(reports()[1].contains("Changed files: none.") && !reports()[1].contains("Check:"), "nothing to check: {}", reports()[1]);
+    std::fs::write(worktree.join("made.txt"), "first\n").unwrap();
+    fixture.manager.measure(&first).await.unwrap();
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+
+    // The conflict only exists since this worker's turn, so its report has to look first.
+    let second = fixture.manager.spawn(&lead, "please-write the file", false, None).unwrap().agent.id;
+    fixture.wait_until(|| reports().len() == 3).await;
+    let report = reports()[2].clone();
+    assert!(report.contains("Its last message:\n\nWrote made.txt\n\nChanged files (1):\n- made.txt (+1 -0)\n"), "{report}");
+    assert!(report.contains("Check: the project's check passes on these files."), "{report}");
+    assert!(report.contains(&format!("- your worker “Look around” (id {first}): made.txt")) && report.contains("Merge one side first"), "{report}");
+    fixture.wait_for(&lead, AgentStatus::Idle).await;
+    assert!(fixture.agent(&lead).agent.told_conflicts.is_empty(), "a lead hears of its workers' conflicts in their reports");
+
+    // Changed since, the pass no longer counts, and a failed check is said to have failed.
+    std::fs::write(fixture.agent(&second).agent.worktree.join("broken.txt"), "x\n").unwrap();
+    let read = call(&fixture.manager, &lead, "agent_read", &json!({ "id": second })).await.unwrap();
+    assert!(read.contains("- broken.txt (+1 -0)") && read.contains("hasn't passed on these files yet"), "{read}");
+    fixture.manager.send(&second, "Go on").unwrap();
+    fixture.wait_until(|| reports().len() == 4).await;
+    assert!(reports()[3].contains("Check: the project's check failed the last time it ran."), "{}", reports()[3]);
+
+    let listed = call(&fixture.manager, &lead, "agent_list", &json!({})).await.unwrap();
+    assert!(listed.contains("Conflicts with work that isn't merged yet:"), "{listed}");
+    let waited = call(&fixture.manager, &lead, "agent_wait", &json!({ "ids": [second], "timeout_seconds": 10 })).await.unwrap();
+    assert!(waited.contains("Changed files (2):"), "{waited}");
+    fixture.manager.set_options(AgentOptions { tell_conflicts: false, ..AgentOptions::default() });
+    let listed = call(&fixture.manager, &lead, "agent_list", &json!({})).await.unwrap();
+    assert!(!listed.contains("Conflicts with"), "switched off for leads too: {listed}");
 }
 
 #[tokio::test]
@@ -6902,6 +7158,7 @@ fn an_agent_saved_before_conflicts_were_merged_in_memory_warns_by_the_files_both
     let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"changed_files":["a.rs"],"behind":2,"base_files":["a.rs"],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
     let saved: Saved = serde_json::from_str(saved).unwrap();
     assert_eq!((saved.agent.snapshot.as_str(), saved.agent.base_conflicts.clone(), saved.agent.conflicts.len()), ("", None, 0));
+    assert!(saved.agent.told_conflicts.is_empty(), "and was told of none");
 }
 
 #[tokio::test]
@@ -8464,7 +8721,7 @@ async fn a_fork_of_a_worker_is_a_task_of_its_own_that_stays_when_the_lead_is_dis
     let fixture = Fixture::new("fork-worker");
     let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
     fixture.wait_for(&lead, AgentStatus::Idle).await;
-    let worker = fixture.manager.spawn(&lead, "please-write a file", false).unwrap().agent.id;
+    let worker = fixture.manager.spawn(&lead, "please-write a file", false, None).unwrap().agent.id;
     fixture.wait_for(&worker, AgentStatus::Idle).await;
     fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
     fixture.wait_for(&lead, AgentStatus::Idle).await;
@@ -8488,7 +8745,7 @@ async fn a_fork_of_a_lead_leads_without_its_sources_workers() {
     let fixture = Fixture::new("fork-lead");
     let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
     fixture.wait_for(&lead, AgentStatus::Idle).await;
-    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false).unwrap().agent.id;
+    let worker = fixture.manager.spawn(&lead, "Tidy the readme", false, None).unwrap().agent.id;
     fixture.wait_for(&worker, AgentStatus::Idle).await;
     fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
     fixture.wait_for(&lead, AgentStatus::Idle).await;

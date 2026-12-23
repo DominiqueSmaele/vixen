@@ -394,6 +394,17 @@ test('subagents run on the model their agent picks, or on its own, as the user c
     expect(logic.subagentModelHelp('same')).toMatch(/agent’s model/);
 });
 
+test('reviewers run on the task’s model unless another is picked, and one that can’t run now says so', () => {
+    const groups = [{ provider: 'codex', kind: 'codex', label: 'Codex', builtin: true, options: [{ value: 'codex|gpt', label: 'GPT', model: 'gpt' }] }];
+    expect(logic.reviewerChoices(groups).flatMap((group) => group.options.map((option) => option.value))).toStrictEqual(['', 'codex|gpt']);
+    expect(logic.reviewerLabel(null, groups)).toBe('Same as the task');
+    expect(logic.reviewerLabel({ provider: 'codex', model: 'gpt' }, groups)).toBe('GPT · Codex');
+    expect(logic.reviewerLabel({ provider: 'gone', model: 'gpt' }, groups)).toBe('gpt (unavailable)');
+    for (const reviewer of [null, { provider: 'codex', model: 'gpt' }, { provider: 'codex', model: '' }]) {
+        expect(logic.parseReviewer(logic.reviewerValue(reviewer))).toStrictEqual(reviewer);
+    }
+});
+
 test('a template shows as one short line of its prompt', () => {
     expect(logic.templatePreview('Upgrade the\n  dependencies.')).toBe('Upgrade the dependencies.');
     expect(logic.templatePreview('x'.repeat(200)).length).toBe(90);

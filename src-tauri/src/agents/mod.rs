@@ -21,6 +21,7 @@ pub mod environment;
 mod fork;
 mod gemini;
 pub mod git;
+pub mod handoff;
 mod limits;
 mod mcp_file;
 mod plan;
@@ -327,6 +328,10 @@ pub struct Agent {
     /// then warns about every file both changed.
     #[serde(default)]
     pub conflicts: BTreeMap<String, Vec<String>>,
+    /// The conflicts it was last told of, by the other agent's id, so it hears of each once.
+    #[serde(default)]
+    #[ts(skip)]
+    pub told_conflicts: BTreeMap<String, Vec<String>>,
     /// Snapshots of its files from before each turn, to go back to.
     #[serde(default)]
     pub checkpoints: Vec<Checkpoint>,
@@ -726,8 +731,14 @@ pub struct AgentOptions {
     pub keep_awake: bool,
     /// Tasks the Claude limit stopped go on once it resets, and waiting ones start then.
     pub continue_after_limit: bool,
-    /// An agent picks the model of each Task subagent; otherwise they run on its own.
+    /// An agent picks the model of each Task subagent, and a lead of each worker; otherwise
+    /// they run on its own.
     pub subagents_pick_model: bool,
+    /// What reviewers run on; None is the model of the agent they review.
+    pub reviewer: Option<ModelChoice>,
+    /// Every model switched on in Settings, of the providers that can run agents: what a lead
+    /// may start a worker on.
+    pub models: Vec<ModelChoice>,
     /// Delete folders no task owns, when nothing in them would be lost.
     pub clear_leftover_folders: bool,
     /// Agents get the code map's tools, and Vixen keeps a map of each project's code.
@@ -738,6 +749,8 @@ pub struct AgentOptions {
     /// Agents the user started suggest one task per feature when asked for several at once,
     /// and start those tasks once the user agrees.
     pub split_requests: bool,
+    /// Agents hear when their changes conflict with another task's, and leads when their workers' do.
+    pub tell_conflicts: bool,
     /// Start a task's app when its worktree is ready and when it's opened, unless its
     /// project says otherwise.
     pub auto_start_dev_servers: bool,
@@ -771,10 +784,13 @@ impl Default for AgentOptions {
             keep_awake: false,
             continue_after_limit: true,
             subagents_pick_model: true,
+            reviewer: None,
+            models: Vec::new(),
             clear_leftover_folders: true,
             code_map: true,
             pull_base: false,
             split_requests: false,
+            tell_conflicts: true,
             auto_start_dev_servers: false,
             linear: None,
             runtime_context: false,
@@ -1396,6 +1412,7 @@ impl AgentManager {
             snapshot: String::new(),
             base_conflicts: None,
             conflicts: BTreeMap::new(),
+            told_conflicts: BTreeMap::new(),
             checkpoints: Vec::new(),
             note: None,
             interrupted: false,
@@ -2916,6 +2933,10 @@ impl AgentManager {
         })?;
 
         let options = self.options.lock().unwrap().clone();
+        // Its approval may merge the task, so it only counts from the model picked for it.
+        if role == Role::Reviewer && options.resolve(choice.as_ref()).2 {
+            return Err("The provider this reviewer was started on is gone or switched off. Check it on the Settings page, then review again.".into());
+        }
         // Before anything else, so an agent that waits for its CLI's update starts afresh after.
         let cli = cli_updates::cli_of(options.runtime(choice.as_ref()));
         let lease = match cli {

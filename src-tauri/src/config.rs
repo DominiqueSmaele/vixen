@@ -1,3 +1,4 @@
+use crate::agents::ModelChoice;
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -367,6 +368,10 @@ pub struct Preferences {
     /// Which model Task subagents run on: one of `SUBAGENT_MODELS`, empty for the agent's pick.
     #[serde(default)]
     pub subagent_model: String,
+    /// What reviewers run on; None, also in settings from before it could be picked, is the
+    /// model of the agent they review.
+    #[serde(default)]
+    pub reviewer: Option<ModelChoice>,
     /// Delete folders under the worktree root that no task owns, when nothing in them would be lost.
     #[serde(default = "yes")]
     pub clear_leftover_folders: bool,
@@ -379,6 +384,9 @@ pub struct Preferences {
     /// Agents suggest one task per feature when asked for several at once, and start them.
     #[serde(default = "yes")]
     pub split_requests: bool,
+    /// Agents hear when their changes conflict with another task's. On in older settings too.
+    #[serde(default = "yes")]
+    pub tell_conflicts: bool,
     /// Start a task's app when its worktree is ready and when the task is opened. Projects
     /// with their own setting keep it.
     #[serde(default)]
@@ -446,10 +454,12 @@ impl Default for Preferences {
             keep_awake: true,
             continue_after_limit: true,
             subagent_model: String::new(),
+            reviewer: None,
             clear_leftover_folders: true,
             code_map: true,
             pull_base_branch: true,
             split_requests: true,
+            tell_conflicts: true,
             auto_start_dev_servers: false,
             runtime_context: false,
             editor: "Visual Studio Code".into(),
@@ -468,6 +478,28 @@ impl Default for Preferences {
     }
 }
 
+/// Whether `provider` can run agents on `model`: it's switched on and offers it.
+fn check_model(provider: &str, model: &str, providers: &[Provider]) -> Result<(), String> {
+    if providers::is_builtin(provider) {
+        // Empty runs the CLI's own default; anything else must be switched on.
+        let id = if providers::is_claude_code(provider) { providers::CLAUDE_CODE } else { provider };
+        let builtin = providers.iter().find(|candidate| candidate.id == id);
+        let models = builtin.map(|builtin| builtin.models.clone()).or_else(|| providers::kind(id).map(|kind| Provider::builtin(kind).models)).unwrap_or_default();
+        if !model.is_empty() && !models.iter().any(|offered| offered == model) {
+            return Err(format!("Unknown model: {model}"));
+        }
+    } else {
+        let provider = providers.iter().find(|candidate| candidate.id == provider).ok_or("That provider no longer exists.")?;
+        if !provider.enabled {
+            return Err(format!("{} can't run agents.", provider.name));
+        }
+        if !provider.models.iter().any(|offered| offered == model) {
+            return Err(format!("Unknown model for {}: {model}", provider.name));
+        }
+    }
+    Ok(())
+}
+
 impl Preferences {
     /// Reject anything the Settings page can't offer, so a bad value never reaches a command line.
     pub fn validate(&self, providers: &[Provider]) -> Result<(), String> {
@@ -475,7 +507,10 @@ impl Preferences {
             if allowed.contains(&value) { Ok(()) } else { Err(format!("Unknown {what}: {value}")) }
         };
         check(&self.appearance, APPEARANCES, "appearance")?;
-        self.check_provider(providers)?;
+        check_model(&self.provider, &self.model, providers)?;
+        if let Some(reviewer) = &self.reviewer {
+            check_model(&reviewer.provider, &reviewer.model, providers)?;
+        }
         check(&self.permission_mode, PERMISSION_MODES, "permission mode")?;
         check(&self.claude_code_tools, CLAUDE_CODE_TOOLS, "choice of tools")?;
         check(&self.effort, EFFORTS, "effort")?;
@@ -499,32 +534,10 @@ impl Preferences {
         Ok(())
     }
 
-    /// Whether the default provider can run agents, on a model it offers.
-    fn check_provider(&self, providers: &[Provider]) -> Result<(), String> {
-        if providers::is_builtin(&self.provider) {
-            // Empty runs the CLI's own default; anything else must be switched on.
-            let id = if providers::is_claude_code(&self.provider) { providers::CLAUDE_CODE } else { self.provider.as_str() };
-            let builtin = providers.iter().find(|provider| provider.id == id);
-            let models = builtin.map(|provider| provider.models.clone()).or_else(|| providers::kind(id).map(|kind| Provider::builtin(kind).models)).unwrap_or_default();
-            if !self.model.is_empty() && !models.contains(&self.model) {
-                return Err(format!("Unknown model: {}", self.model));
-            }
-        } else {
-            let provider = providers.iter().find(|provider| provider.id == self.provider).ok_or("That provider no longer exists.")?;
-            if !provider.enabled {
-                return Err(format!("{} can't run agents.", provider.name));
-            }
-            if !provider.models.contains(&self.model) {
-                return Err(format!("Unknown model for {}: {}", provider.name, self.model));
-            }
-        }
-        Ok(())
-    }
-
     /// Put each setting a newer or older Vixen left with a value this one doesn't offer back
     /// to its default, leaving the others as they are: Claude Code's own sign-in if the
-    /// default provider or model went away, the default sound if Vixen no longer has the one
-    /// picked. Afterwards `validate` passes. Returns whether anything changed.
+    /// default provider or model went away, the author's model if the reviewers' did, the
+    /// default sound if Vixen no longer has the one picked. Afterwards `validate` passes. Returns whether anything changed.
     pub fn repair(&mut self, providers: &[Provider]) -> bool {
         let defaults = Self::default();
         let mut changed = false;
@@ -555,9 +568,13 @@ impl Preferences {
             self.instructions.truncate(end);
             changed = true;
         }
-        if self.check_provider(providers).is_err() {
+        if check_model(&self.provider, &self.model, providers).is_err() {
             self.provider = providers::CLAUDE_CODE.into();
             self.model.clear();
+            changed = true;
+        }
+        if self.reviewer.as_ref().is_some_and(|reviewer| check_model(&reviewer.provider, &reviewer.model, providers).is_err()) {
+            self.reviewer = None;
             changed = true;
         }
         changed
@@ -711,6 +728,7 @@ mod tests {
         assert!(preferences.code_map, "and the code map on");
         assert!(preferences.pull_base_branch, "and the base branch pulled before a task starts");
         assert!(preferences.split_requests, "and big requests split into tasks");
+        assert!(preferences.tell_conflicts, "and agents told of conflicts");
         assert!(!preferences.auto_start_dev_servers, "and no app started by itself");
         assert!(!preferences.runtime_context, "and runtime context off, so nothing is added to their apps");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
@@ -786,6 +804,30 @@ mod tests {
         openrouter.enabled = false;
         assert!(preferences.repair(&[openrouter]));
         assert_eq!((preferences.provider.as_str(), preferences.model.as_str()), (providers::CLAUDE_CODE, ""));
+    }
+
+    #[test]
+    fn settings_from_before_reviewers_had_a_model_keep_them_on_the_authors() {
+        let mut saved: Preferences = serde_json::from_str(r#"{"provider": "claude_code", "model": "opus", "subagent_model": "same"}"#).unwrap();
+        assert_eq!((saved.reviewer.clone(), saved.model.as_str()), (None, "opus"));
+        assert!(!saved.repair(&[]));
+    }
+
+    #[test]
+    fn the_reviewers_model_must_be_switched_on_and_goes_back_to_the_authors_when_its_provider_goes() {
+        let mut openrouter = Provider::new("or".into(), providers::kind("openrouter").unwrap(), &[]);
+        let on = |provider: &str, model: &str| Preferences { reviewer: Some(ModelChoice { provider: provider.into(), model: model.into() }), ..Preferences::default() };
+        let mut preferences = on("or", "openai/gpt-5");
+        assert_eq!(preferences.validate(std::slice::from_ref(&openrouter)), Ok(()));
+        assert!(!preferences.repair(std::slice::from_ref(&openrouter)));
+        assert!(on("or", "opus").validate(std::slice::from_ref(&openrouter)).is_err());
+        assert!(on("gone", "x").validate(std::slice::from_ref(&openrouter)).is_err());
+        assert_eq!(on(providers::CODEX, "").validate(&[]), Ok(()), "Codex's own default");
+
+        openrouter.enabled = false;
+        assert!(preferences.repair(std::slice::from_ref(&openrouter)));
+        assert_eq!(preferences.reviewer, None);
+        assert_eq!(preferences.validate(&[openrouter]), Ok(()), "so the next save of the settings works");
     }
 
     #[test]

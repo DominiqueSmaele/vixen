@@ -302,6 +302,20 @@ function defaultModelHtml(view: SettingsView): string {
     });
 }
 
+function reviewerModelHtml(view: SettingsView): string {
+    const groups = Settings.modelChoices(view.providers, view.provider_kinds, view.clis);
+    const reviewer = view.preferences.reviewer;
+    return choiceMenuHtml({
+        toggle: 'dropdown-reviewer',
+        option: 'reviewer-choice',
+        value: Settings.reviewerValue(reviewer),
+        label: Settings.reviewerLabel(reviewer, groups),
+        groups: Settings.reviewerChoices(groups),
+        open: settingsState.openMenu === 'reviewer',
+        className: 'dropdown-wide',
+    });
+}
+
 /** Saved prompts, to remove ones no longer wanted. They're saved from the composer. */
 function templatesHtml(templates: Template[]): string {
     if (!templates.length) return rowHtml('Templates', 'Save one from the composer’s Templates menu.', '');
@@ -348,7 +362,8 @@ function agentsSectionHtml(view: SettingsView): string {
                     'Subagent model',
                     escapeHtml(Settings.subagentModelHelp(preferences.subagent_model ?? '')),
                     dropdownHtml('subagent_model', preferences.subagent_model ?? '', Settings.subagentModels),
-                ),
+                ) +
+                rowHtml('Reviewer model', 'Another model may catch what the task’s own misses.', reviewerModelHtml(view)),
         ) +
         sectionHtml(
             'Permissions',
@@ -378,6 +393,7 @@ function agentsSectionHtml(view: SettingsView): string {
                     toggleHtml('auto_start_dev_servers', preferences.auto_start_dev_servers ?? false),
                 ) +
                 rowHtml('Split big requests', 'Agents suggest one task per feature you ask for.', toggleHtml('split_requests', preferences.split_requests ?? true)) +
+                rowHtml('Tell agents about conflicts', 'When another task changes the same lines.', toggleHtml('tell_conflicts', preferences.tell_conflicts ?? true)) +
                 rowHtml('Runtime context', 'Agents see each request’s queries, logs, jobs and HTTP calls.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
                 rowHtml(
                     'Pull before starting',
@@ -1421,7 +1437,13 @@ function bindSettingsEvents() {
         if (data.section) return showSection(data.section);
         if (data.sectionLink) return showSection(data.sectionLink);
 
-        const menus: Record<string, string> = { dropdownModel: 'model', dropdownAddProvider: 'add-provider', dropdownSound: 'sound', dropdownNeedsYouSound: 'needs-you-sound' };
+        const menus: Record<string, string> = {
+            dropdownModel: 'model',
+            dropdownReviewer: 'reviewer',
+            dropdownAddProvider: 'add-provider',
+            dropdownSound: 'sound',
+            dropdownNeedsYouSound: 'needs-you-sound',
+        };
         const menu = data.dropdown ?? Object.entries(menus).find(([attribute]) => data[attribute])?.[1];
         if (menu) {
             settingsState.openMenu = settingsState.openMenu === menu ? null : menu;
@@ -1433,6 +1455,11 @@ function bindSettingsEvents() {
             settingsState.openMenu = null;
             const choice = Settings.parseChoice(data.modelChoice);
             void savePreferences({ ...loaded().preferences, provider: choice.provider, model: choice.model });
+            return;
+        }
+        if (data.reviewerChoice !== undefined) {
+            settingsState.openMenu = null;
+            void savePreferences({ ...loaded().preferences, reviewer: Settings.parseReviewer(data.reviewerChoice) });
             return;
         }
         const sounds: [SoundPreference, string | undefined][] = [

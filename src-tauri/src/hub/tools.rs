@@ -157,7 +157,8 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
         specs.extend(requests::specs());
     }
     if team::offered(hub, agent) {
-        specs.extend(team::specs());
+        let models: Vec<String> = hub.agents().map(|agents| agents.offered_models().into_iter().map(|(name, _)| name).collect()).unwrap_or_default();
+        specs.extend(team::specs(&models));
     }
     if tasks::offered(hub, agent) {
         specs.extend(tasks::specs());
