@@ -214,6 +214,8 @@ impl Config {
 }
 
 pub const APPEARANCES: &[&str] = &["system", "light", "dark"];
+/// Where the built-in terminal opens: beside the conversation, or below it.
+pub const TERMINAL_POSITIONS: &[&str] = &["side", "bottom"];
 /// What agents may do without asking. Plan: they only plan until the user approves the plan.
 pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default", "allowAll", crate::engine::plan::PLAN];
 /// Whose tools Claude Code agents use: their own, or Vixen's (served over MCP, as engine agents use them).
@@ -397,6 +399,8 @@ pub struct Preferences {
     pub runtime_context: bool,
     pub editor: String,
     pub terminal: String,
+    /// Where the built-in terminal opens: one of `TERMINAL_POSITIONS`. Older settings get the side.
+    pub terminal_position: String,
     /// Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
     pub sound: String,
     /// Played when a task needs you: it asks for permission, has a plan, or stopped with an
@@ -464,6 +468,7 @@ impl Default for Preferences {
             runtime_context: false,
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
+            terminal_position: "side".into(),
             sound: "Glass".into(),
             needs_you_sound: "ding-ding".into(),
             banners: true,
@@ -521,6 +526,7 @@ impl Preferences {
         check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
+        check(&self.terminal_position, TERMINAL_POSITIONS, "place for the terminal")?;
         check(&self.phone, crate::phone::SERVICES, "phone notification service")?;
         check(&self.phone_when, crate::phone::WHEN, "time to notify the phone")?;
         for sound in [&self.sound, &self.needs_you_sound] {
@@ -559,6 +565,7 @@ impl Preferences {
         keep_offered(&mut self.subagent_model, &listed(SUBAGENT_MODELS), defaults.subagent_model);
         keep_offered(&mut self.editor, &listed(EDITORS), defaults.editor);
         keep_offered(&mut self.terminal, &listed(TERMINALS), defaults.terminal);
+        keep_offered(&mut self.terminal_position, &listed(TERMINAL_POSITIONS), defaults.terminal_position);
         keep_offered(&mut self.phone, &listed(crate::phone::SERVICES), defaults.phone);
         keep_offered(&mut self.phone_when, &listed(crate::phone::WHEN), defaults.phone_when);
         keep_offered(&mut self.sound, &is_sound, defaults.sound);
@@ -764,6 +771,7 @@ mod tests {
             ("web search", Box::new(|p| p.web_search = "google".into())),
             ("editor", Box::new(|p| p.editor = "/bin/sh".into())),
             ("terminal", Box::new(|p| p.terminal = "Hyper".into())),
+            ("place for the terminal", Box::new(|p| p.terminal_position = "top".into())),
             ("sound", Box::new(|p| p.sound = "../../etc/passwd".into())),
             ("sound", Box::new(|p| p.needs_you_sound = "../../etc/passwd".into())),
         ];
@@ -888,6 +896,19 @@ mod tests {
     fn settings_from_before_there_were_two_sounds_keep_theirs_for_finishing() {
         let saved: Preferences = serde_json::from_str(r#"{"sound": "Hero"}"#).unwrap();
         assert_eq!((saved.sound.as_str(), saved.needs_you_sound.as_str()), ("Hero", "ding-ding"));
+    }
+
+    #[test]
+    fn settings_from_before_the_terminal_could_move_keep_it_on_the_side() {
+        let saved: Preferences = serde_json::from_str(r#"{"terminal": "Ghostty"}"#).unwrap();
+        assert_eq!((saved.terminal.as_str(), saved.terminal_position.as_str()), ("Ghostty", "side"));
+    }
+
+    #[test]
+    fn a_terminal_position_vixen_doesnt_know_goes_back_to_the_side() {
+        let mut preferences = Preferences { terminal_position: "top".into(), terminal: "Ghostty".into(), ..Preferences::default() };
+        assert!(preferences.repair(&[]));
+        assert_eq!((preferences.terminal_position.as_str(), preferences.terminal.as_str()), ("side", "Ghostty"));
     }
 
     #[test]

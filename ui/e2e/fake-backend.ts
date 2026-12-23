@@ -390,6 +390,7 @@ const preferences: Preferences = {
     runtime_context: false,
     editor: 'Visual Studio Code',
     terminal: 'Terminal',
+    terminal_position: 'side',
     sound: '',
     needs_you_sound: '',
     banners: true,
@@ -548,7 +549,6 @@ const quiet = new Set([
     'agent_opened',
     'resize_terminal',
     'close_terminal',
-    'save_preferences',
     'set_agent_permission_mode',
     'set_agent_effort',
     'set_agent_model',
@@ -581,6 +581,9 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
     if (refusal) throw refusal.message;
     const id = typeof args.id === 'string' ? args.id : '';
     switch (command) {
+        case 'save_preferences':
+            state.preferences = args.preferences as Preferences;
+            return null;
         case 'list_projects':
             return state.projects;
         case 'list_agents':

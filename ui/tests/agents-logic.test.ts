@@ -1114,3 +1114,15 @@ test('a project follows the Settings page for auto-start until it picks always o
     expect(logic.autoStartSetting('something else')).toBeNull();
     expect(logic.AUTO_START_CHOICES.map((choice) => choice.value)).toEqual(['', 'on', 'off']);
 });
+
+test('the finish row does the usual next step: a pull request, a push to an open one, a merge for a worker', () => {
+    const url = 'https://github.com/acme/shop/pull/7';
+    const own = agent({ pull_request: null });
+    expect(logic.finishStep(own, false)).toEqual({ action: 'pull-request', label: 'Commit, push & PR' });
+    expect(logic.finishStep({ ...own, pull_request: url }, false)).toEqual({ action: 'pull-request', label: 'Commit & push' });
+    expect(logic.finishStep(own, true), 'nowhere to push to without a project').toEqual({ action: 'commit', label: 'Commit' });
+    expect(logic.finishStep(agent({ role: 'worker' }), false)).toEqual({ action: 'merge', label: 'Commit & merge' });
+    for (const state of ['MERGED', 'CLOSED']) {
+        expect(logic.finishStep({ ...own, pull_request: url, pull_request_watch: { state, seen: [] } }, false).action, `never pushes to a ${state} pull request`).toBe('commit');
+    }
+});

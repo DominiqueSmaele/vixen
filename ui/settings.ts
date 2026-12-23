@@ -264,6 +264,11 @@ function generalSectionHtml(view: SettingsView): string {
         sectionHtml(
             'General',
             rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
+                rowHtml(
+                    'Terminal position',
+                    'Where the built-in terminal opens in a task.',
+                    segmentedHtml('terminal_position', view.preferences.terminal_position ?? 'side', Settings.terminalPositions),
+                ) +
                 rowHtml('Open at login', 'Start Vixen in the menu bar.', toggleHtml('open_at_login', view.open_at_login)) +
                 rowHtml('Keyboard shortcuts', 'Press ⌘/ anywhere to see them.', '<button class="button" type="button" data-show-shortcuts>Show</button>') +
                 rowHtml('Setup', 'See what Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),

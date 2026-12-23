@@ -86,8 +86,10 @@ type AgentState = {
     drafts: Record<string, string>;
     search: string;
     panelOpen: boolean;
-    /** The built-in terminal shows beside the conversation. */
+    /** The built-in terminal shows beside the conversation, or below it. */
     terminalOpen: boolean;
+    /** The terminal opens below the conversation, from the Settings page. */
+    terminalBelow: boolean;
     groupsOpen: { working: boolean; settled: boolean; archived: boolean; projects: boolean };
     modelGroups: ChoiceGroup[];
     defaultModel: string;
@@ -148,6 +150,7 @@ const agentState: AgentState = {
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
     terminalOpen: localStorage.getItem('vixen.terminal') === 'open',
+    terminalBelow: false,
     /** Which of the sidebar's pinned groups are open: Working and Projects are unless closed, Settled and Archived aren't unless opened. */
     groupsOpen: {
         working: localStorage.getItem('vixen.working') !== 'closed',
@@ -525,7 +528,7 @@ function renderAgentMain(): void {
                 <button class="icon-button ${agentState.panelOpen ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
             </div>
         </header>
-        <div class="agent-split">
+        <div class="agent-split ${agentState.terminalBelow ? 'terminal-below' : ''}">
             <div class="agent-column">
                 <div class="agent-stage ${agentState.panelOpen ? 'with-panel' : ''}">
                     <div class="agent-body" id="agent-body"></div>
@@ -576,7 +579,7 @@ function renderComparisons(): void {
             </div>`;
         return;
     }
-    drawComparisons(body, agent.id, list);
+    drawComparisons(body, agent.id, list, renderComparisons);
     loadImages(body);
 }
 
@@ -625,7 +628,7 @@ function archivedBarHtml(task: ArchivedTask): string {
         <button type="button" class="button button-primary" data-action="restore" ${restorable ? '' : 'disabled'}>${agentIcons.undo} Restore</button>`;
 }
 
-/** The terminal column: the agent's shell, once its worktree exists. */
+/** The built-in terminal: the agent's shell, once its worktree exists. */
 function renderTerminalPanel(agent: AgentView, { focus = false }: { focus?: boolean } = {}): void {
     const panel = $('#terminal-panel');
     if (!panel) return;
@@ -843,12 +846,22 @@ function finishRowHtml(agent: AgentView, finish: boolean): string {
         return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.trash}<span>${agent.role === 'reviewer' ? 'Review' : 'Commit'}</span><span class="panel-value"><span class="spinner"></span> Discarding…</span></button>`;
     }
     const busy = finishingLabels.get(agent.id);
-    if (busy)
-        return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.merge}<span>Commit</span><span class="panel-value"><span class="spinner"></span> ${escapeHtml(busy)}</span></button>`;
+    if (busy) return finishBusyHtml(busy);
     if (agent.role === 'reviewer') return menuRowHtml('finish', agentIcons.send, 'Review', false, finish ? '<span class="panel-value">Ready</span>' : '');
     const auto = Agents.mergeWhenReadyLabel(agent);
     if (auto) return menuRowHtml('finish', agentIcons.merge, 'Commit', false, `<span class="panel-value merge-when-ready">${escapeHtml(auto)}</span>`);
-    return menuRowHtml('finish', agentIcons.merge, 'Commit', false, finish ? '' : '<span class="panel-value">After it finishes</span>');
+    const step = Agents.finishStep(agent, Agents.isScratch(projectOf(agent)));
+    const ready = finish && (step.action !== 'merge' || !!parentOf(agent));
+    return `
+        <div class="panel-split">
+            <button class="panel-row" data-action="${step.action}" ${ready ? '' : 'disabled'} title="${finish ? '' : 'Once the agent finishes'}">${step.action === 'pull-request' ? agentIcons.pullRequest : agentIcons.merge}<span>${escapeHtml(step.label)}</span></button>
+            <button class="panel-row panel-split-more" data-panel-menu="finish" aria-haspopup="menu" aria-label="More ways to finish" title="More ways to finish"><span class="panel-chevron">${agentIcons.chevron}</span></button>
+        </div>`;
+}
+
+/** The row that finishes the agent's work while that's under way: nothing to click until it's over. */
+function finishBusyHtml(text: string): string {
+    return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.merge}<span>Commit</span><span class="panel-value"><span class="spinner"></span> ${escapeHtml(text)}</span></button>`;
 }
 
 /** What each menu row offers. Items run the same actions the shortcuts and right-click menus do. */
@@ -927,6 +940,11 @@ function showRowBusy(menu: string, text: string): void {
     if (menu === 'finish' && id && once.has(finishKey(id))) finishingLabels.set(id, text);
     const row = document.querySelector<HTMLButtonElement>(`[data-panel-menu="${menu}"]`);
     if (!row) return;
+    const split = row.closest('.panel-split');
+    if (split) {
+        split.outerHTML = finishBusyHtml(text);
+        return;
+    }
     row.disabled = true;
     row.querySelector('.panel-chevron')?.remove();
     row.querySelector('.panel-value')?.remove();
@@ -935,7 +953,7 @@ function showRowBusy(menu: string, text: string): void {
 
 /** Open a panel row's menu just under it. */
 function openPanelMenu(row: HTMLElement, agent: AgentView): void {
-    const box = row.getBoundingClientRect();
+    const box = (row.closest('.panel-split') ?? row).getBoundingClientRect();
     ContextMenu.open(box.left, box.bottom + 4, panelMenuItems(row.dataset.panelMenu, agent));
 }
 
@@ -1728,6 +1746,9 @@ function toggleMenu(menu: Menu): void {
 function takeModelChoices({ providers, kinds, preferences, clis }: ProvidersChanged): void {
     agentState.defaultEffort = preferences.effort ?? '';
     agentState.budgetStep = Number(preferences.agent_budget) || 5;
+    agentState.terminalBelow = preferences.terminal_position === 'bottom';
+    // Moved in place: the terminal keeps its shell and fits its new size.
+    $('#terminal-panel')?.closest('.agent-split')?.classList.toggle('terminal-below', agentState.terminalBelow);
     if (agentState.effortChoice === agentState.defaultEffort) agentState.effortChoice = null;
     agentState.defaultPermission = preferences.permission_mode ?? 'auto';
     if (agentState.permissionChoice === agentState.defaultPermission) agentState.permissionChoice = null;
@@ -1836,6 +1857,12 @@ function groupRowHtml(entries: Entry[], index: number, agent: AgentView): string
     return '';
 }
 
+/** A screenshot in the conversation; one kept to compare says which side of which page it is. */
+function shotHtml(path: string, label: ReturnType<typeof Comparisons.shotLabel>): string {
+    const image = `<img class="tool-image" data-attachment="${escapeHtml(path)}" alt="${escapeHtml(label?.text ?? 'Screenshot the agent took')}">`;
+    return label ? `<figure class="tool-shot"><figcaption class="compare-tag ${label.side}">${escapeHtml(label.text)}</figcaption>${image}</figure>` : image;
+}
+
 /**
  * A run of tool calls as one quiet row that opens to them. It stays still while the agent
  * works: what it does right now is the status line's, so a quick call doesn't flash a row in
@@ -1852,9 +1879,7 @@ function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView): s
     const count = tools.length;
     // Screenshots show without opening the group: they're what the agent saw.
     const images = Agents.toolImages(entries, indices);
-    const shots = images.length
-        ? `<div class="tool-images">${images.map((path) => `<img class="tool-image" data-attachment="${escapeHtml(path)}" alt="Screenshot the agent took">`).join('')}</div>`
-        : '';
+    const shots = images.length ? `<div class="tool-images">${images.map((path) => shotHtml(path, Comparisons.shotLabel(tools, path))).join('')}</div>` : '';
     return `
         <div class="block tool-group ${open ? 'open' : ''}">
             <button class="tool-group-row" data-toggle="${key}">
@@ -2868,7 +2893,7 @@ function loadImages(root: ParentNode): void {
                 agentState.imageUrls[path] = url;
                 image.src = url;
             })
-            .catch(() => image.remove());
+            .catch(() => (image.closest('.tool-shot') ?? image).remove());
     });
 }
 
