@@ -432,6 +432,8 @@ const state = {
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
     transcripts: scenario.transcripts ?? transcripts,
+    /** The changes of every task's worktree. */
+    diff,
     usage:
         scenario.usage === undefined
             ? { session: { utilization: 0.12, resets_at: now + 2580, status: 'allowed' }, weekly: { utilization: 0.4, resets_at: now + 4 * 86400, status: 'allowed' } }
@@ -902,7 +904,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'agent_transcript':
             return state.transcripts[id] ?? [];
         case 'agent_diff':
-            return { files: diff, fingerprint: 'reviewed-files' } satisfies AgentDiff;
+            return { files: state.diff, fingerprint: 'reviewed-files' } satisfies AgentDiff;
         case 'agent_dev_server':
             return { running: false, url: null, command: null, logs: [] };
         case 'project_branches':
@@ -1057,6 +1059,10 @@ if (!page.__TAURI__) {
         calls,
         unhandled,
         emit,
+        /** Change what the worktrees hold, as an agent's edits do. */
+        diff: (files: FileDiff[]) => {
+            state.diff = files;
+        },
         /** What a project's own .env holds now, or change it as another editor would. */
         env: (projectId: string, text?: string | null) => {
             if (text !== undefined) state.envs[projectId] = text;

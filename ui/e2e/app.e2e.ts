@@ -1142,6 +1142,38 @@ test('Enter on a dialog’s focused Cancel cancels, and Enter on its confirming 
     await page.waitFor(`window.vixenFake.callsOf('clear_mails').length === 1`, 'the mail to be deleted');
 });
 
+test('a dialog that opens over another cancels it, so Enter later doesn’t confirm the hidden one', async () => {
+    const lead = agent({ id: 'cart', project_id: 'shop', title: 'Speed up the cart', role: 'lead', base_commit: 'abc', status: 'idle' });
+    const worker = agent({ id: 'cart-worker', project_id: 'shop', title: 'Cache the prices', role: 'worker', parent_id: 'cart', base_commit: 'abc', status: 'idle' });
+    const page = await open({ agents: [lead, worker], transcripts: { cart: [], 'cart-worker': [] } });
+    await page.eval(`window.vixenFake.hold('agent_diff')`);
+    await openTask(page, 'cart-worker');
+    // Merging first asks which files the user sees; Discard is opened while it waits.
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Commit and Merge into Lead');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Discard');
+    await page.waitFor(`document.querySelector('#dialog-title').textContent.includes('Discard')`, 'the discard dialog');
+    await page.eval(`window.vixenFake.release('agent_diff')`);
+    await page.waitFor(`document.querySelector('#dialog-title').textContent.includes('merge')`, 'the merge dialog in its place');
+
+    await page.clickText('#dialog-actions button', 'Cancel');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
+    // Outside any field, where Enter confirms the dialog that is open.
+    await page.click('#agent-body');
+    await page.press('Enter');
+    // What Enter would confirm is called within a frame or two.
+    await sleep(200);
+    expect(await page.calls('discard_agent'), 'nothing is discarded').toEqual([]);
+    expect(await page.calls('merge_agent'), 'nor merged').toEqual([]);
+
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Discard');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the discard dialog again');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('discard_agent').length === 1`, 'the next dialog to work as always');
+});
+
 /** A mail that arrives while the test runs, above the scenario's own. */
 const secondMail = {
     id: 'm2',
@@ -1740,6 +1772,120 @@ test('a comment box opened on one task’s diff doesn’t follow to another task
     await page.click('[data-agent-view="changes"]');
     await page.waitFor(`document.querySelector('.diff-comment-add')`, 'the other task’s diff');
     expect(await page.eval<boolean>(`!!document.querySelector('#comment-input')`), 'no box on the other diff').toBe(false);
+});
+
+test('a comment typed on the diff stays out of the message being written, which waits in the composer', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('#agent-input');
+    await page.type('Also add a test.');
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.activeElement?.id === 'comment-input'`, 'the comment box');
+    await page.type('Use the port from the environment.');
+    await page.click('[data-agent-view="chat"]');
+    await page.waitFor(`document.querySelector('#agent-input')`, 'the composer');
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('Also add a test.');
+});
+
+/** Open the task `ready` on its changes, with the box to comment on its first line open. */
+async function openCommentBox(page: Page): Promise<void> {
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.activeElement?.id === 'comment-input'`, 'the comment box');
+}
+
+/** Have the agent finish an edit, and wait until Changes is drawn again because of it. */
+async function redrawAfterEdit(page: Page): Promise<void> {
+    await page.eval(`document.querySelector('#agent-body').firstElementChild.setAttribute('data-before', '')`);
+    await page.emit('agent-entry', {
+        agent_id: 'ready',
+        index: 4,
+        entry: { kind: 'tool', id: 't9', name: 'Edit', summary: 'cart.js', input: {}, output: 'Edited', is_error: false },
+    });
+    await page.waitFor(`document.querySelector('#agent-body').firstElementChild && !document.querySelector('[data-before]')`, 'the changes to be drawn again');
+}
+
+test('a comment being written keeps its text, focus and selection while the agent’s edits redraw the changes', async () => {
+    const page = await open();
+    await openCommentBox(page);
+    await page.type('Use </textarea><b>the</b> port.');
+    await page.eval(`document.querySelector('#comment-input').setSelectionRange(0, 3)`);
+    await redrawAfterEdit(page);
+    expect(await page.eval<string>('document.activeElement.id'), 'still typing in it').toBe('comment-input');
+    await page.type('Take');
+    expect(await page.eval<string>(`document.querySelector('#comment-input').value`), 'typing replaces what was selected').toBe('Take </textarea><b>the</b> port.');
+
+    // Another view and back.
+    await page.click('[data-agent-view="chat"]');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('#comment-input')?.value === 'Take </textarea><b>the</b> port.'`, 'the text to be there again');
+    await page.click('[data-action="add-comment"]');
+    expect(await page.text('.diff-comment')).toContain('Take </textarea><b>the</b> port.');
+});
+
+test('changes drawn again behind the palette leave the focus there, and the comment’s text in its box', async () => {
+    const page = await open();
+    await openCommentBox(page);
+    await page.type('Use the port.');
+    await page.press('k', { meta: true });
+    await page.waitFor(`document.activeElement?.closest('#palette')`, 'the palette');
+    await redrawAfterEdit(page);
+    expect(await page.eval<boolean>(`!!document.activeElement.closest('#palette')`), 'still in the palette').toBe(true);
+    expect(await page.eval<string>(`document.querySelector('#comment-input').value`)).toBe('Use the port.');
+});
+
+test('removing a comment, or starting on another line, keeps the text of the one being written', async () => {
+    const page = await open();
+    await openCommentBox(page);
+    await page.type('Fine.');
+    await page.press('Enter');
+    await page.click('[data-comment-side="old"]');
+    await page.type('Why remove this?');
+    await page.click('[data-remove-comment="0"]');
+    await page.waitFor(`!document.querySelector('[data-remove-comment]')`, 'the comment to go');
+    expect(await page.eval<string>(`document.querySelector('#comment-input').value`)).toBe('Why remove this?');
+    await page.click('[data-comment-line="3"]');
+    expect(await page.eval<string>(`document.querySelector('.diff-line:has([data-comment-line="3"]) + .diff-comments #comment-input')?.value`), 'it moved along').toBe(
+        'Why remove this?',
+    );
+});
+
+test('comments whose lines are gone from the changes move to the top, to send or remove', async () => {
+    const page = await open();
+    await openCommentBox(page);
+    await page.type('Fine.');
+    await page.press('Enter');
+    await page.click('[data-comment-side="old"]');
+    await page.type('Why remove this?');
+    await page.eval('window.vixenFake.diff([])');
+    await redrawAfterEdit(page);
+    expect(await page.text('.diff-stray')).toContain('Fine.');
+    expect(await page.text('.diff-stray')).toContain('server.js, removed line 2');
+    expect(await page.eval<string>('document.activeElement.id'), 'still typing in it').toBe('comment-input');
+    expect(await page.eval<string>(`document.querySelector('#comment-input').value`)).toBe('Why remove this?');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelectorAll('.diff-stray .diff-comment').length === 2`, 'both comments at the top');
+    await page.click('[data-action="send-comments"]');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the comments to be sent');
+    expect(JSON.stringify(await page.calls('send_to_agent'))).toContain('removed line 2 (`app.listen(3000);`): Why remove this?');
+});
+
+test('a long file opened to comment on stays open as the changes are drawn again', async () => {
+    const page = await open();
+    const lines = Array.from({ length: 401 }, (_, index) => ({ kind: 'added', old_number: null, new_number: index + 1, text: `line ${index + 1}` }));
+    const long = { path: 'long.js', old_path: null, status: 'added', binary: false, additions: 401, deletions: 0, hunks: [{ header: '@@ -0,0 +1,401 @@', lines }] };
+    await page.eval(`window.vixenFake.diff(${JSON.stringify([long])})`);
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-file summary');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.activeElement?.id === 'comment-input'`, 'the comment box, not folded away');
+    await page.type('Split this file.');
+    await redrawAfterEdit(page);
+    expect(await page.eval<string>('document.activeElement.id')).toBe('comment-input');
+    expect(await page.visible('#comment-input')).toBe(true);
 });
 
 test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
@@ -3238,4 +3384,27 @@ test('Commit and Commit and Push need no message, and a pull request’s title a
     await page.clickText('#dialog-actions button', 'Open pull request');
     await page.waitFor(`window.vixenFake.callsOf('open_pull_request').length === 1`, 'the pull request');
     expect(await page.calls('open_pull_request')).toEqual([{ id: 'ready', message: 'Add a confirmation page\n\nIt links from the signup mail.' }]);
+});
+
+test('Commit on a right-clicked task never commits the task opened while it loads', async () => {
+    const task = (id: string, title: string) => agent({ id, project_id: 'shop', title, base_commit: 'abc123', status: 'idle', changed_files: ['server.js'] });
+    const page = await open({ agents: [task('first', 'Serve the confirmation page'), task('other', 'Tidy the server')] });
+    await openTask(page, 'other');
+    await page.eval(`window.vixenFake.hold('agent_transcript')`);
+    await page.rightClick('.task-card[data-agent="first"]');
+    await page.clickText('.context-item', 'Commit');
+    await page.waitFor(`document.querySelector('.crumb-title').textContent === 'Serve the confirmation page'`, 'the right-clicked task to open');
+    await page.click('.task-card[data-agent="other"]');
+    await page.waitFor(`document.querySelector('.crumb-title').textContent === 'Tidy the server'`, 'the other task to open');
+    await page.eval(`window.vixenFake.release('agent_transcript')`);
+    await page.waitFor(
+        `window.vixenFake.callsOf('commit_agent').length || document.querySelector('#toasts').innerText.includes('Nothing was done')`,
+        'the menu’s action to be over',
+    );
+    expect(await page.calls('commit_agent')).toEqual([]);
+
+    await page.rightClick('.task-card[data-agent="first"]');
+    await page.clickText('.context-item', 'Commit');
+    await page.waitFor(`window.vixenFake.callsOf('commit_agent').length === 1`, 'the commit');
+    expect(await page.calls('commit_agent')).toEqual([{ id: 'first', message: '' }]);
 });

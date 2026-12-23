@@ -5608,6 +5608,28 @@ button.crumb-fork:hover span {
     max-width: 640px;
 }
 
+/* Comments whose line went from the changes, above the files. */
+.diff-stray {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+}
+
+.diff-stray .diff-comment {
+    margin-top: 0;
+}
+
+.diff-stray-line {
+    display: block;
+    color: var(--muted);
+    font-size: 11.5px;
+}
+
 .diff-comment-actions {
     display: flex;
     justify-content: flex-end;
