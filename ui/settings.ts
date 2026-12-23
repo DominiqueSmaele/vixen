@@ -401,6 +401,11 @@ function agentsSectionHtml(view: SettingsView): string {
                 ) +
                 rowHtml('Archive merged tasks', 'Keeps their conversation; otherwise merged tasks are deleted.', toggleHtml('archive_merged', preferences.archive_merged ?? true)) +
                 rowHtml(
+                    'Archive tasks merged on GitHub',
+                    'Once idle. Needs “GitHub pull requests” switched on.',
+                    toggleHtml('archive_merged_on_github', preferences.archive_merged_on_github ?? false),
+                ) +
+                rowHtml(
                     'Keep the Mac awake',
                     'Also while waiting for the Claude limit. A closed lid on battery still sleeps.',
                     toggleHtml('keep_awake', preferences.keep_awake ?? true),

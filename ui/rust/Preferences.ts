@@ -60,6 +60,11 @@ watch_pull_requests: boolean,
  */
 archive_merged: boolean, 
 /**
+ * Archive a task by itself once its pull request was merged on GitHub. Off unless the user
+ * turns it on, in older settings too.
+ */
+archive_merged_on_github: boolean, 
+/**
  * Keep the Mac from going to sleep while a task works.
  */
 keep_awake: boolean, 

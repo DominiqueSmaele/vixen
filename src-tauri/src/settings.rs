@@ -38,6 +38,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         max_agents: preferences.max_agents.parse().ok().filter(|limit| *limit > 0),
         watch_pull_requests: preferences.watch_pull_requests,
         archive_merged: preferences.archive_merged,
+        archive_merged_on_github: preferences.archive_merged_on_github,
         keep_awake: preferences.keep_awake,
         continue_after_limit: preferences.continue_after_limit,
         subagents_pick_model: preferences.subagent_model.is_empty(),
@@ -308,6 +309,17 @@ mod tests {
         assert!(needs_you.banner.unwrap().1[3].contains("sound name \"Submarine\""));
         let finished = notification(true, &preferences, Alert::Finished, "Agent done", "", Path::new(VIXENS));
         assert_eq!(finished.sound, [now("/System/Library/Sounds/Hero.aiff")]);
+    }
+
+    #[test]
+    fn a_pull_request_merged_on_github_shows_a_banner_without_a_sound() {
+        for sound in ["Hero", "marimba"] {
+            let preferences = Preferences { sound: sound.into(), ..Preferences::default() };
+            let sent = |looking| notification(looking, &preferences, Alert::MergedOnGitHub, "Agent", "Its pull request was merged.", Path::new(VIXENS));
+            let background = sent(false);
+            assert!(!background.banner.unwrap().1[3].contains("sound name") && background.sound.is_empty());
+            assert_eq!(sent(true), Notification { banner: None, sound: vec![] });
+        }
     }
 
     #[test]

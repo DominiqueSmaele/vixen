@@ -77,6 +77,16 @@ pub(super) fn is_with_its_task(agents: &HashMap<String, Saved>, agent: &Agent) -
     agent.archived.is_some() && agent.parent_id.as_ref().and_then(|parent| agents.get(parent)).is_some_and(|parent| parent.agent.archived.is_some())
 }
 
+/// Whether `agent` goes into the archive by itself, as its pull request was merged on GitHub.
+fn waits_to_be_archived(agent: &Agent) -> bool {
+    agent.pull_request_watch.archive && agent.merged && agent.archived.is_none()
+}
+
+/// Whether archiving `agent` now would stop its work: it's busy, or goes on once the Claude limit resets.
+fn has_work_going(agent: &Agent) -> bool {
+    super::stack::busy(agent) || agent.limit_wait.is_some()
+}
+
 /// Put right a task Vixen closed during archiving or restoring it, as its file is read.
 pub(super) fn settle_after_closing(saved: &mut Saved) {
     let (text, is_error) = if let Some(Restoring { mut archived, files_back }) = saved.agent.restoring.take() {
@@ -228,6 +238,70 @@ impl AgentManager {
         self.start_queued();
     }
 
+    /// Archive the tasks whose pull request was merged on GitHub, as the user chose in Settings.
+    /// One that can't go yet is looked at again next time.
+    pub(super) async fn archive_merged_on_github(&self) {
+        if !self.options.lock().unwrap().archive_merged_on_github {
+            return;
+        }
+        let waiting: Vec<String> = self.agents.lock().unwrap().values().filter(|saved| waits_to_be_archived(&saved.agent)).map(|saved| saved.agent.id.clone()).collect();
+        for id in waiting {
+            self.archive_once_idle(&id).await;
+        }
+    }
+
+    /// Archive task `id`, merged on GitHub, unless it or a worker or reviewer of it is busy, or
+    /// another task builds on it.
+    async fn archive_once_idle(&self, id: &str) {
+        if self.cant_leave_yet(id) {
+            return;
+        }
+        let Ok(_archiving) = self.start_git_work(id, super::ARCHIVING).await else { return };
+        // Looked at again now that no message can start a turn: one may have come in between.
+        if self.cant_leave_yet(id) {
+            return;
+        }
+        // Taken off in one go with the last look, so it's tried once: what gets in the way from
+        // here on is said, not said again every few minutes.
+        let goes = self
+            .update(id, |saved| {
+                let goes = waits_to_be_archived(&saved.agent) && !has_work_going(&saved.agent);
+                if goes {
+                    saved.agent.pull_request_watch.archive = false;
+                }
+                goes
+            })
+            .unwrap_or(false);
+        if !goes {
+            return;
+        }
+        let said = match self.archive_held(id).await {
+            Ok(warning) => warning,
+            Err(error) => Some(format!("Vixen couldn't archive this task by itself, so archive it yourself. {error}")),
+        };
+        if let Some(said) = said {
+            let _ = self.note(id, said, true);
+        }
+    }
+
+    /// Whether archiving task `id` now would stop someone's work, or be refused.
+    fn cant_leave_yet(&self, id: &str) -> bool {
+        let Ok(agent) = self.agent(id) else { return true };
+        let team: Vec<Agent> = self.children(id).into_iter().filter(|child| child.archived.is_none()).collect();
+        let changing = {
+            let finishing = self.finishing.lock().unwrap();
+            team.iter().any(|child| finishing.contains_key(&child.id))
+        };
+        changing || std::iter::once(&agent).chain(&team).any(has_work_going) || !self.above(id).is_empty()
+    }
+
+    /// The user goes on with task `id` after its pull request was merged: it isn't archived by itself.
+    pub(super) fn keep_out_of_archive(&self, id: &str) {
+        if self.with_agent(id, |saved| saved.agent.pull_request_watch.archive).unwrap_or(false) {
+            let _ = self.update(id, |saved| saved.agent.pull_request_watch.archive = false);
+        }
+    }
+
     /// Take the workers and reviewers `ids` back out of the archive after their lead couldn't
     /// go in, and give the workers their worktrees again in the background.
     fn bring_back(&self, ids: &[String]) {
@@ -258,6 +332,8 @@ impl AgentManager {
             // A reviewer has no files of its own to save: the worktree is its author's.
             saved.agent.archived = Some(Archived::now(if saved.agent.role == Role::Reviewer { Step::Done } else { Step::Saving }));
             saved.agent.restoring = None;
+            // Restored later, it stays until the user archives it again.
+            saved.agent.pull_request_watch.archive = false;
             saved.agent.clone()
         })?;
         self.kill(id);

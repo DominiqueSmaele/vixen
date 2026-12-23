@@ -334,3 +334,25 @@ async fn the_mac_stays_awake_for_a_task_that_goes_on_within_hours_but_not_days()
     fixture.manager.agents.lock().unwrap().get_mut(&id).unwrap().agent.limit_wait.as_mut().unwrap().until += 3 * 24 * 3600;
     assert!(!fixture.manager.wants_awake());
 }
+
+#[tokio::test]
+async fn a_task_merged_on_github_that_waits_for_the_limit_is_archived_only_once_it_went_on() {
+    let fixture = Fixture::new("limit-archive");
+    fixture.manager.set_options(AgentOptions { archive_merged_on_github: true, ..AgentOptions::default() });
+    use_up(&fixture, 3600);
+    let id = stopped(&fixture, "Work all night").await;
+    let merged = |saved: &mut Saved| {
+        saved.agent.merged = true;
+        saved.agent.pull_request_watch.archive = true;
+    };
+    fixture.manager.change(&id, true, merged).unwrap();
+    fixture.manager.archive_merged_on_github().await;
+    assert!(!fixture.manager.is_archived(&id) && waits(&fixture, &id), "its turn isn't over");
+
+    reset(&fixture);
+    fixture.manager.go_on_after_resets();
+    fixture.wait_until(|| turns(&fixture, &id) == 2).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.archive_merged_on_github().await;
+    assert!(fixture.manager.is_archived(&id));
+}

@@ -18,6 +18,8 @@ const MAX_TEXT: usize = 1_500;
 
 /// What the conversation and a notification say once a task's pull request was merged.
 const MERGED_NOTE: &str = "Its pull request was merged. Archive the task once you're done with it.";
+/// What they say instead when Vixen archives the task by itself.
+const MERGED_ARCHIVES_NOTE: &str = "Its pull request was merged. Vixen archives the task once it's idle, unless you send it a message.";
 /// What the conversation says once it was closed without being merged.
 const CLOSED_NOTE: &str = "Its pull request was closed without being merged. Reopen it on GitHub to push to it again, or archive the task.";
 /// Why Vixen won't push to a merged pull request.
@@ -33,6 +35,10 @@ pub struct Watch {
     pub state: String,
     /// The checks and comments the agent was told about, so it hears of each once.
     pub seen: Vec<String>,
+    /// It was merged on GitHub, and the task goes into the archive by itself once it's idle.
+    /// Tasks saved before there was this setting stay.
+    #[ts(skip)]
+    pub archive: bool,
 }
 
 /// One thing on the pull request the agent should hear about.
@@ -183,6 +189,7 @@ fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
 
 impl AgentManager {
     /// Look at every pull request of an agent that isn't merged once, and tell agents what's new on the open ones.
+    /// Then archive the tasks whose pull request was merged, if the user chose that.
     pub async fn check_pull_requests(self: &std::sync::Arc<Self>) {
         let watched: Vec<(String, String)> = self
             .agents
@@ -199,10 +206,12 @@ impl AgentManager {
             let lookup = url.clone();
             let Ok(Ok((view, inline))) = tokio::task::spawn_blocking(move || ask(launch.wait(), &lookup)).await else { continue };
             let (state, news) = read(&view, &inline);
+            let archives = self.options.lock().unwrap().archive_merged_on_github;
             let Ok((message, changed)) = self.update(&id, |saved| {
                 let watch = &mut saved.agent.pull_request_watch;
                 let changed = watch.state != state;
                 watch.state.clone_from(&state);
+                watch.archive = changed && state == "MERGED" && archives;
                 (tell(&url, news, watch), changed)
             }) else {
                 continue;
@@ -227,6 +236,7 @@ impl AgentManager {
                 }
             }
         }
+        self.archive_merged_on_github().await;
     }
 
     /// Note that GitHub says task `id`'s pull request is in `state` now. True when that's news:
@@ -266,8 +276,9 @@ impl AgentManager {
                     None => self.ended(&agent, true),
                 }
                 self.followers_go(id);
-                let _ = self.note(id, MERGED_NOTE.into(), false);
-                self.host.notify(super::Alert::Finished, &agent.title, MERGED_NOTE);
+                let note = if agent.pull_request_watch.archive { MERGED_ARCHIVES_NOTE } else { MERGED_NOTE };
+                let _ = self.note(id, note.into(), false);
+                self.host.notify(super::Alert::MergedOnGitHub, &agent.title, note);
             }
             "CLOSED" => {
                 self.followers_held(id, "had its pull request closed without being merged");

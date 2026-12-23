@@ -3086,6 +3086,9 @@ async fn a_task_waiting_for_another_starts_once_its_pull_request_is_merged_on_gi
     let merged = fixture.agent(&first).agent;
     assert!(merged.merged && merged.archived.is_none(), "it stays for the user to archive");
     assert!(entry_texts(&fixture.manager.transcript(&first).unwrap()).contains("Its pull request was merged. Archive the task"));
+    let alerts = fixture.host.alerts.lock().unwrap().clone();
+    let told: Vec<Alert> = alerts.into_iter().filter(|(_, body)| body.starts_with("Its pull request was merged")).map(|(alert, _)| alert).collect();
+    assert_eq!(told, [Alert::MergedOnGitHub], "said once, without a sound");
 
     // A task to follow it now starts right away: there's nothing left to wait for.
     let later = fixture.manager.create_picked(&fixture.project.id, "After it", Picks { after: Some(first.clone()), ..Picks::default() }).unwrap().agent;
@@ -3100,6 +3103,140 @@ async fn a_task_waiting_for_another_starts_once_its_pull_request_is_merged_on_gi
     assert!(entry_texts(&fixture.manager.transcript(&first).unwrap()).contains("Couldn't push to the pull request: Its pull request was merged already"));
     assert!(fixture.manager.set_merge_when_ready(&first, true, false).is_err());
     fixture.manager.stop_all();
+}
+
+/// A task, idle, whose open pull request #7 the watcher saw, with tasks merged on GitHub archived.
+async fn task_to_merge_on_github(fixture: &Fixture, prompt: &str) -> (PathBuf, String) {
+    with_remote(fixture);
+    let root = merging_gh(fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    pr_in(&root, "OPEN", "abc");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, archive_merged_on_github: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, prompt).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.open_pull_request(&id, "Add made.txt").await.unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert!(!fixture.manager.is_archived(&id), "an open pull request archives nothing");
+    (root, id)
+}
+
+#[tokio::test]
+async fn a_task_merged_on_github_is_archived_by_itself_with_its_work_and_stays_once_restored() {
+    let fixture = Fixture::new("archive-merged-on-github");
+    let (root, id) = task_to_merge_on_github(&fixture, "please-write").await;
+    let then = fixture.manager.create_picked(&fixture.project.id, "Build on it", Picks { after: Some(id.clone()), ..Picks::default() }).unwrap().agent.id;
+    let worktree = fixture.agent(&id).agent.worktree;
+    std::fs::write(worktree.join("later.txt"), "later\n").unwrap();
+
+    pr_in(&root, "MERGED", "abc");
+    fixture.manager.check_pull_requests().await;
+    let agent = fixture.manager.agent(&id).unwrap();
+    assert!(agent.merged && agent.archived.is_some() && !worktree.exists());
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Vixen archives the task once it's idle"));
+    fixture.wait_for(&then, AgentStatus::Idle).await;
+    let told = entry_texts(&fixture.manager.transcript(&then).unwrap());
+    assert!(told.contains("was merged, so this task can start") && !told.contains("was archived"), "{told}");
+
+    fixture.manager.restore(&id).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(std::fs::read_to_string(worktree.join("later.txt")).unwrap(), "later\n", "what wasn't committed is back");
+    fixture.manager.check_pull_requests().await;
+    assert!(!fixture.manager.is_archived(&id), "restored, it stays");
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_task_merged_on_github_while_it_needs_the_user_is_archived_only_once_idle() {
+    let fixture = Fixture::new("archive-merged-busy");
+    let (root, id) = task_to_merge_on_github(&fixture, "please-write").await;
+    fixture.manager.send_from_user(&id, "please-ask first", &[]).unwrap();
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+
+    pr_in(&root, "MERGED", "abc");
+    fixture.manager.check_pull_requests().await;
+    fixture.manager.check_pull_requests().await;
+    let agent = fixture.manager.agent(&id).unwrap();
+    assert!(agent.merged && agent.archived.is_none() && agent.status == AgentStatus::NeedsYou, "its turn isn't stopped");
+
+    fixture.manager.change(&id, true, |saved| saved.agent.status = AgentStatus::Idle).unwrap();
+    // Vixen is merging or committing it: archiving waits for that too.
+    let held = fixture.manager.start_finishing(&id).unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert!(!fixture.manager.is_archived(&id));
+    drop(held);
+    fixture.manager.check_pull_requests().await;
+    assert!(fixture.manager.is_archived(&id), "idle, it goes");
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_lead_merged_on_github_is_archived_only_once_its_workers_are_idle_and_nothing_builds_on_it() {
+    let fixture = Fixture::new("archive-merged-lead");
+    fixture.manager.set_options(AgentOptions { archive_merged_on_github: true, ..AgentOptions::default() });
+    let (lead, worker) = lead_with_worker(&fixture).await;
+    let merged = |saved: &mut Saved| {
+        saved.agent.merged = true;
+        saved.agent.pull_request_watch.state = "MERGED".into();
+        saved.agent.pull_request_watch.archive = true;
+    };
+    fixture.manager.change(&lead, true, merged).unwrap();
+    let set = |status| fixture.manager.change(&worker, true, |saved| saved.agent.status = status).unwrap();
+    set(AgentStatus::Working);
+    fixture.manager.archive_merged_on_github().await;
+    assert!(!fixture.manager.is_archived(&lead) && !fixture.manager.is_archived(&worker), "the worker isn't stopped");
+    set(AgentStatus::Idle);
+
+    let above = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&above, AgentStatus::Idle).await;
+    fixture.manager.change(&above, true, |saved| saved.agent.stacked_on = Some(lead.clone())).unwrap();
+    fixture.manager.archive_merged_on_github().await;
+    assert!(!fixture.manager.is_archived(&lead), "another task builds on it");
+    fixture.manager.change(&above, true, |saved| saved.agent.stacked_on = None).unwrap();
+
+    fixture.manager.archive_merged_on_github().await;
+    assert!(fixture.manager.is_archived(&lead) && fixture.manager.is_archived(&worker));
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_message_to_a_task_merged_on_github_keeps_it_out_of_the_archive() {
+    let fixture = Fixture::new("archive-merged-message");
+    let (root, id) = task_to_merge_on_github(&fixture, "please-write").await;
+    let held = fixture.manager.start_finishing(&id).unwrap();
+    pr_in(&root, "MERGED", "abc");
+    fixture.manager.check_pull_requests().await;
+    drop(held);
+    assert!(fixture.manager.agent(&id).unwrap().pull_request_watch.archive, "it waits to be archived");
+
+    fixture.manager.send_from_user(&id, "One more thing", &[]).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.check_pull_requests().await;
+    assert!(!fixture.manager.is_archived(&id));
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_task_merged_on_github_that_cant_be_archived_stays_and_says_so_once() {
+    let fixture = Fixture::new("archive-merged-fails");
+    let (root, id) = task_to_merge_on_github(&fixture, "please-write").await;
+    let worktree = fixture.agent(&id).agent.worktree;
+    // Git can't tell what's uncommitted here, so nothing may be removed.
+    std::fs::remove_file(worktree.join(".git")).unwrap();
+    std::fs::write(worktree.join(".git"), "gitdir: /nowhere\n").unwrap();
+
+    pr_in(&root, "MERGED", "abc");
+    fixture.manager.check_pull_requests().await;
+    fixture.manager.check_pull_requests().await;
+    assert!(!fixture.manager.is_archived(&id) && worktree.join("made.txt").exists());
+    let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert_eq!(said.matches("couldn't archive this task by itself").count(), 1, "{said}");
+    fixture.manager.stop_all();
+}
+
+#[test]
+fn a_pull_request_saved_before_tasks_archived_by_themselves_doesnt_archive_its_task() {
+    let watch: pull_request::Watch = serde_json::from_str(r#"{"state": "MERGED", "seen": ["check:abc:tests"]}"#).unwrap();
+    assert!(watch.state == "MERGED" && !watch.archive);
 }
 
 #[tokio::test]
