@@ -2,6 +2,7 @@
 import type { MenuEntry } from './context-menu.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { CodeMapSaved } from './rust/CodeMapSaved.ts';
+import type { Context } from './rust/Context.ts';
 import type { Entry } from './rust/Entry.ts';
 import type { FileDiff } from './rust/FileDiff.ts';
 import type { Line } from './rust/Line.ts';
@@ -166,6 +167,30 @@ function formatTokens(count: number | null | undefined): string {
     if (value < 1000) return String(value);
     if (value < 1_000_000) return `${Math.round(value / 1000)}k`;
     return `${(value / 1_000_000).toFixed(value < 10_000_000 ? 1 : 0)}M`;
+}
+
+/** How full a chat is, as its composer shows it. */
+type ContextMeter = {
+    /** "42%", or "63k" while nothing says how much fits. */
+    label: string;
+    title: string;
+    /** 0 to 100; null while nothing says how much fits. */
+    percent: number | null;
+    /** Nearly full: it will be summarized soon. */
+    high: boolean;
+};
+
+/** From this full on, the meter stands out. */
+const CONTEXT_HIGH = 80;
+
+/** The context meter of a chat; null before its first reply. */
+function contextMeter(context: Context | null | undefined): ContextMeter | null {
+    if (!context || context.used <= 0) return null;
+    const used = formatTokens(context.used);
+    if (!context.limit) return { label: used, title: `${used} tokens in this chat`, percent: null, high: false };
+    // Rounded down, so it says 100% only once it's full.
+    const percent = Math.min(100, Math.floor((context.used / context.limit) * 100));
+    return { label: `${percent}%`, title: `${used} of ${formatTokens(context.limit)} tokens. Summarized automatically when full.`, percent, high: percent >= CONTEXT_HIGH };
 }
 
 /** What the code map saved a chat, as "12k tokens · $0.05", or "Nothing yet". */
@@ -1061,6 +1086,7 @@ export {
     formatTokens,
     tokenTotal,
     tokenBreakdown,
+    contextMeter,
     savedLabel,
     statusInfo,
     needsAttention,

@@ -49,7 +49,6 @@ use crate::providers::Endpoint;
 pub use archive::ArchivedTask;
 pub use attachments::Upload;
 pub use checkpoint::Checkpoint;
-pub(crate) use commands::COMPACTED;
 use environment::{AgentEnv, Created, Database};
 pub use fork::{ForkedFrom, SessionFork};
 pub use projects::SCRATCH_ID;
@@ -62,7 +61,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use stream::{Entry, Event, Tokens, Transcript, Usage};
+use stream::{Context, Entry, Event, Tokens, Transcript, Usage};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -265,6 +264,9 @@ pub struct Agent {
     /// Every token the agent's turns used.
     #[serde(default)]
     pub tokens: Tokens,
+    /// How full its conversation is. None until its provider said so.
+    #[serde(default)]
+    pub context: Option<Context>,
     /// What the code map saved it in all: tokens it didn't read, and about what they'd have cost.
     #[serde(default)]
     pub code_map_saved: spending::CodeMapSaved,
@@ -695,6 +697,8 @@ pub struct AgentOptions {
     pub worktree_when_needed: bool,
     /// What a new agent may spend, in US dollars; None is no limit.
     pub budget_usd: Option<f64>,
+    /// How many tokens a chat may hold before it is summarized.
+    pub compact_at: u64,
     /// Tell agents about failed checks and comments on their pull requests.
     pub watch_pull_requests: bool,
     /// A merged task goes into the archive with its conversation, rather than away for good.
@@ -739,6 +743,7 @@ impl Default for AgentOptions {
             sandbox: false,
             worktree_when_needed: false,
             budget_usd: None,
+            compact_at: DEFAULT_COMPACT_AT,
             watch_pull_requests: false,
             archive_merged: false,
             keep_awake: false,
@@ -966,6 +971,17 @@ impl AgentManager {
     /// The last seven days' spending, by project and by provider.
     pub fn spending(&self) -> spending::Spending {
         self.spending.lock().unwrap().week(&crate::clock::today())
+    }
+
+    /// Take a report of how full an agent's conversation is: one that leaves out the limit
+    /// keeps the last known one.
+    fn take_context(&self, id: &str, report: Context) {
+        let known = self.with_agent(id, |saved| saved.agent.context).ok().flatten();
+        let context = Context { used: report.used, limit: report.limit.or(known.and_then(|known| known.limit)) };
+        // Claude Code repeats it for each part of a reply.
+        if known != Some(context) && self.change(id, true, |saved| saved.agent.context = Some(context)).is_ok() {
+            self.emit_agent(id);
+        }
     }
 
     /// The spending of the last `days` days and how its tasks ended, for the usage history.
@@ -1336,6 +1352,7 @@ impl AgentManager {
             error: None,
             cost_usd: 0.0,
             tokens: Tokens::default(),
+            context: None,
             code_map_saved: spending::CodeMapSaved::default(),
             unseen: false,
             archived: None,
@@ -2913,7 +2930,8 @@ impl AgentManager {
             let writable = cli::git_folder(&worktree).into_iter().collect();
             let mcp = tools.as_ref().and_then(|tools| tools.mcp(id, &permission_mode));
             let fork = agent_now.session_fork.clone().filter(|_| session_id.is_some());
-            let setup = cli::Setup { session: session_id, cwd: worktree, model, effort, instructions, permission_mode, read_only, writable, mcp, fork };
+            let setup =
+                cli::Setup { session: session_id, cwd: worktree, model, effort, instructions, permission_mode, read_only, writable, mcp, fork, compact_at: options.compact_at };
             let lease = lease.expect("an agent in a CLI took a lease on it above");
             if runtime == Runtime::Codex { self.start_codex(id, setup, lease) } else { self.start_gemini(id, setup, lease) }?;
             return Ok(cli_updates::Started::Now);
@@ -2967,6 +2985,7 @@ impl AgentManager {
                 sandbox: options.sandbox,
                 rules: self.rules_source(id),
                 budget_left: self.budget_source(id),
+                compact_at: options.compact_at,
                 set_up: looking.then(|| self.set_up_source(id)),
             };
             self.start_engine(id, setup);
@@ -3043,6 +3062,7 @@ impl AgentManager {
             .env_clear()
             .envs(launch.env.clone())
             .env(MCP_TIMEOUT_VARIABLE, MCP_TIMEOUT_MS)
+            .env(COMPACT_VARIABLE, (options.compact_at + COMPACT_RESERVE).to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3058,19 +3078,34 @@ impl AgentManager {
         let stderr = child.stderr.take().ok_or("No stderr")?;
 
         let (input, mut queue) = mpsc::unbounded_channel::<Input>();
+        // Woken when the conversation was summarized: how full it is then, no reply may say.
+        let summarized = Arc::new(tokio::sync::Notify::new());
+        let ask_context = summarized.clone();
         tauri::async_runtime::spawn(async move {
-            while let Some(input) = queue.recv().await {
+            loop {
+                let input = tokio::select! {
+                    input = queue.recv() => match input {
+                        Some(input) => Some(input),
+                        None => break,
+                    },
+                    () = ask_context.notified() => None,
+                };
                 let line = match input {
-                    Input::User(message) => stream::user_message(&message),
-                    Input::Permission { request_id, allow, input } => stream::permission_response(&request_id, allow, &input),
-                    Input::Refuse { request_id, message } => stream::refusal_response(&request_id, &message),
+                    None => stream::context_request(&new_id()),
+                    // Asked after the message, which must never wait for it.
+                    Some(Input::User(message)) => format!("{}\n{}", stream::user_message(&message), stream::context_request(&new_id())),
+                    Some(Input::Permission { request_id, allow, input }) => stream::permission_response(&request_id, allow, &input),
+                    Some(Input::Refuse { request_id, message }) => stream::refusal_response(&request_id, &message),
                     // Also switched over the control protocol, for versions that go back to the
                     // mode from before planning when a plan is approved.
-                    Input::ApprovePlan { request_id, input, mode } => {
+                    Some(Input::ApprovePlan { request_id, input, mode }) => {
                         format!("{}\n{}", stream::plan_approval(&request_id, &input, &mode), stream::permission_mode_request(&new_id(), &mode))
                     }
-                    Input::Compact { instructions } => stream::user_message(&format!("/{} {instructions}", commands::COMPACT).into()),
-                    Input::Interrupt => stream::interrupt_request(&new_id()),
+                    // Asked after it as after a message: the chat is emptier once it's done.
+                    Some(Input::Compact { instructions }) => {
+                        format!("{}\n{}", stream::user_message(&format!("/{} {instructions}", commands::COMPACT).into()), stream::context_request(&new_id()))
+                    }
+                    Some(Input::Interrupt) => stream::interrupt_request(&new_id()),
                 };
                 if stdin.write_all(format!("{line}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
                     break;
@@ -3110,6 +3145,7 @@ impl AgentManager {
                             continue;
                         }
                         Event::TurnEnded { cost_usd, .. } => *cost_usd = turn_cost,
+                        Event::Compacted => summarized.notify_one(),
                         _ => {}
                     }
                     manager.handle_event(&id, event);
@@ -3158,6 +3194,10 @@ impl AgentManager {
         }
         // What an agent still says while it's stopped for the archive is left out.
         if self.is_archived(id) {
+            return;
+        }
+        if let Event::Context(context) = event {
+            self.take_context(id, context);
             return;
         }
         if let Event::PermissionRequest { request_id, tool_name, input } = &event {
@@ -3256,7 +3296,7 @@ impl AgentManager {
                     notification = Some((alert, saved.agent.title.clone(), body.to_string()));
                 }
                 Event::Message { id } => saved.agent.last_message = Some(id.clone()),
-                Event::Usage(_) | Event::Notice { .. } | Event::RunningTotal { .. } => {}
+                Event::Usage(_) | Event::Context(_) | Event::Compacted | Event::Notice { .. } | Event::RunningTotal { .. } => {}
                 Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
                     if saved.agent.status == AgentStatus::Idle {
                         saved.agent.status = AgentStatus::Working;
@@ -4137,6 +4177,12 @@ fn starting_point(repo: &Path, base: &str, remote: Option<&str>, pull_base: bool
 /// at most); this is as long as Codex gets (`codex::TOOL_TIMEOUT_SECONDS`).
 const MCP_TIMEOUT_MS: &str = "86400000";
 const MCP_TIMEOUT_VARIABLE: &str = "MCP_TOOL_TIMEOUT";
+/// How many tokens a chat may hold before it is summarized, unless Settings says otherwise.
+pub const DEFAULT_COMPACT_AT: u64 = 400_000;
+/// The window Claude Code summarizes a conversation in. It holds it to the model's own.
+const COMPACT_VARIABLE: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+/// Claude Code summarizes this many tokens before that window is full (as of 2.1.357).
+const COMPACT_RESERVE: u64 = 33_000;
 
 /// How long setup waits for a model to name the task, and how long the model may take at all.
 const NAMING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);

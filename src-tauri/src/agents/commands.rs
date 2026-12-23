@@ -23,8 +23,6 @@ use tokio::process::Command;
 
 /// Summarizes the conversation so far to make room in it.
 pub(super) const COMPACT: &str = "compact";
-/// What the conversation says once it was compacted.
-pub(crate) const COMPACTED: &str = "The conversation was compacted. The agent carries on from a summary of it.";
 /// What a user hears who compacts a conversation in the middle of a turn.
 pub(super) const COMPACT_WHILE_BUSY: &str = "The agent is still working. Stop it, or wait for its turn to end, then compact the conversation.";
 /// ... or in Gemini, which has no request for it.
@@ -41,8 +39,23 @@ const ABOUT_CONVERSATION: &[&str] = &[COMPACT, "clear", "reset", "new", "context
 
 /// Claude Code's commands Vixen leaves out: those for its own terminal screen, and those Vixen
 /// has its own place for, such as the model menu.
-const NOT_OFFERED: &[&str] =
-    &["agents", "auto-mode-setup", "color", "config", "effort", "fast", "focus", "heapdump", "import", "mcp", "model", "output-style", "rename", "workflow-launch-exec"];
+const NOT_OFFERED: &[&str] = &[
+    "agents",
+    "auto-mode-setup",
+    "autocompact",
+    "color",
+    "config",
+    "effort",
+    "fast",
+    "focus",
+    "heapdump",
+    "import",
+    "mcp",
+    "model",
+    "output-style",
+    "rename",
+    "workflow-launch-exec",
+];
 
 /// Whether a command comes with the runtime or is a skill of the user's or the project's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]

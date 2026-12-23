@@ -221,6 +221,8 @@ pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 pub const MAX_AGENTS: &[&str] = &["", "1", "2", "3", "4", "5", "6", "8", "10"];
 /// What one agent may spend, in US dollars, before it stops and asks. Empty is no limit.
 pub const BUDGETS: &[&str] = &["", "1", "5", "20", "50"];
+/// How many tokens a chat may hold before it is summarized; a smaller model does so sooner.
+pub const COMPACT_AT: &[&str] = &["100000", "150000", "200000", "300000", "400000", "600000", "800000"];
 /// Which model a Task subagent runs on: picked by the agent for each, or the agent's own.
 pub const SUBAGENT_MODELS: &[&str] = &["", "same"];
 /// Web search services for agents in Vixen's engine; empty is off.
@@ -339,6 +341,10 @@ pub struct Preferences {
     /// What one agent may spend before it stops: one of `BUDGETS`.
     #[serde(default)]
     pub agent_budget: String,
+    /// How many tokens a chat may hold before it is summarized: one of `COMPACT_AT`. Settings
+    /// from before it could be picked get the default.
+    #[serde(default = "default_compact_at")]
+    pub compact_at: String,
     /// Tell agents about failed checks and comments on their pull requests.
     #[serde(default = "yes")]
     pub watch_pull_requests: bool,
@@ -404,6 +410,10 @@ pub struct Preferences {
     pub update_coding_tools: bool,
 }
 
+fn default_compact_at() -> String {
+    crate::agents::DEFAULT_COMPACT_AT.to_string()
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -419,6 +429,7 @@ impl Default for Preferences {
             instructions: String::new(),
             max_agents: String::new(),
             agent_budget: String::new(),
+            compact_at: default_compact_at(),
             watch_pull_requests: true,
             archive_merged: true,
             keep_awake: true,
@@ -459,6 +470,7 @@ impl Preferences {
         check(&self.web_search, WEB_SEARCH, "web search")?;
         check(&self.max_agents, MAX_AGENTS, "number of agents")?;
         check(&self.agent_budget, BUDGETS, "spending limit")?;
+        check(&self.compact_at, COMPACT_AT, "chat length")?;
         check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
@@ -518,6 +530,7 @@ impl Preferences {
         keep_offered(&mut self.web_search, &listed(WEB_SEARCH), defaults.web_search);
         keep_offered(&mut self.max_agents, &listed(MAX_AGENTS), defaults.max_agents);
         keep_offered(&mut self.agent_budget, &listed(BUDGETS), defaults.agent_budget);
+        keep_offered(&mut self.compact_at, &listed(COMPACT_AT), defaults.compact_at);
         keep_offered(&mut self.subagent_model, &listed(SUBAGENT_MODELS), defaults.subagent_model);
         keep_offered(&mut self.editor, &listed(EDITORS), defaults.editor);
         keep_offered(&mut self.terminal, &listed(TERMINALS), defaults.terminal);
@@ -674,6 +687,7 @@ mod tests {
         assert!(preferences.sandbox, "older settings get the sandbox");
         assert!(preferences.worktree_when_needed, "and worktrees only when needed");
         assert_eq!(preferences.agent_budget, "", "and no spending limit");
+        assert_eq!(preferences.compact_at, "400000", "and long chats summarized at 400k");
         assert!(preferences.watch_pull_requests, "and pull requests watched");
         assert!(preferences.archive_merged, "and merged tasks kept in the archive");
         assert!(preferences.keep_awake, "and the Mac kept awake while tasks work");

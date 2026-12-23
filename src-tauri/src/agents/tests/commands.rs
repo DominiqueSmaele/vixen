@@ -2,6 +2,7 @@
 //! the conversation shows of it.
 
 use super::super::commands::{ChatCommand, CommandKind};
+use super::super::stream::COMPACTED;
 use super::*;
 
 /// Keep a skill in the project, committed so every worktree has it.
@@ -67,6 +68,7 @@ async fn claude_code_compacts_and_clears_and_the_conversation_says_so() {
     assert_eq!(told_claude(&fixture).last().unwrap(), "/compact keep the names");
     let entries = fixture.manager.transcript(&id).unwrap();
     assert!(entries.iter().any(|entry| matches!(entry, Entry::Notice { text, is_error: false } if text == COMPACTED)), "{entries:?}");
+    fixture.wait_until(|| fixture.agent(&id).agent.context.is_some_and(|context| context.used == 5_000)).await;
 
     assert!(fixture.manager.agent(&id).unwrap().last_message.is_some());
     fixture.manager.send_from_user(&id, "/clear", &[]).unwrap();

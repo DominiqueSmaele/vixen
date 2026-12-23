@@ -20,7 +20,7 @@
 
 use super::cli::{self, CODEX, Launching, McpAccess, Protocol, Reply, Setup};
 use super::cli_updates::Lease;
-use super::stream::{Event, Tokens, truncate};
+use super::stream::{Context, Event, Tokens, truncate};
 use super::{AgentManager, Runtime};
 use crate::engine::{Input, Message};
 use serde_json::{Map, Value, json};
@@ -137,12 +137,16 @@ impl Codex {
             "approvalPolicy": APPROVAL_POLICY,
             "sandbox": self.sandbox_mode(),
             "developerInstructions": self.setup.instructions,
+            // Codex holds it to the model's own window.
+            "config": { "model_auto_compact_token_limit": self.setup.compact_at },
         });
         if let Some(model) = &self.setup.model {
             params["model"] = json!(model);
         }
         if let Some(mcp) = &self.setup.mcp {
-            params["config"] = mcp_config(mcp);
+            for (key, value) in mcp_config(mcp) {
+                params["config"][key] = value;
+            }
         }
         match self.thread.clone() {
             Some(thread) => {
@@ -350,7 +354,7 @@ impl Codex {
             "item/completed" => Reply::events(self.item_completed(&params["item"])),
             "thread/tokenUsage/updated" => {
                 self.count(&params["tokenUsage"]);
-                Reply::default()
+                Reply::events(context(&params["tokenUsage"], self.setup.compact_at).into_iter().collect())
             }
             "error" if params["willRetry"] != true => {
                 self.told_error = true;
@@ -375,10 +379,6 @@ impl Codex {
         if item["type"] == "reasoning" {
             return vec![Event::Thinking(reasoning(item))];
         }
-        // Asked for, or because the thread grew too long for the model.
-        if item["type"] == "contextCompaction" {
-            return vec![Event::Notice { text: super::COMPACTED.into(), is_error: false }];
-        }
         if item["type"] == "agentMessage" {
             let text = item["text"].as_str().unwrap_or_default();
             if text.trim().is_empty() {
@@ -386,6 +386,9 @@ impl Codex {
             }
             self.last_text = text.to_string();
             return vec![Event::Text(text.to_string())];
+        }
+        if item["type"] == "contextCompaction" {
+            return vec![Event::Compacted];
         }
         let Some((output, is_error)) = tool_result(item) else { return Vec::new() };
         let id = item["id"].as_str().unwrap_or_default().to_string();
@@ -474,7 +477,7 @@ impl Protocol for Codex {
 /// The MCP server `vixen` for one thread, as config overrides: the user's own config.toml is
 /// left as it is. The tools in `mcp.allowed` run without asking; the others ask Vixen, which
 /// refuses those the project's rules deny, as the hub does when one is called anyway.
-fn mcp_config(mcp: &McpAccess) -> Value {
+fn mcp_config(mcp: &McpAccess) -> Map<String, Value> {
     let server = format!("mcp_servers.{}", crate::hub::SERVER_NAME);
     let mut config = Map::new();
     config.insert(format!("{server}.url"), json!(mcp.url));
@@ -484,7 +487,7 @@ fn mcp_config(mcp: &McpAccess) -> Value {
     for tool in &mcp.allowed {
         config.insert(format!("{server}.tools.{tool}.approval_mode"), json!("approve"));
     }
-    Value::Object(config)
+    config
 }
 
 /// A reasoning item's text: its summary, or its raw text when there is no summary. Empty
@@ -580,6 +583,14 @@ fn tokens(usage: &Value) -> Tokens {
     }
 }
 
+/// How full the thread is after its latest request. Codex summarizes it at `compact_at`, or as
+/// it nears the model's window when that is smaller.
+fn context(usage: &Value, compact_at: u64) -> Option<Event> {
+    let last = tokens(&usage["last"]);
+    let used = last.prompt() + last.output;
+    (used > 0).then(|| Event::Context(Context { used, limit: usage["modelContextWindow"].as_u64().filter(|window| *window > 0).map(|window| window.min(compact_at)) }))
+}
+
 fn minus(total: Tokens, before: Tokens) -> Tokens {
     Tokens {
         input: total.input.saturating_sub(before.input),
@@ -606,6 +617,7 @@ mod tests {
             writable: vec![PathBuf::from("/repo/.git")],
             mcp: Some(McpAccess { url: "http://127.0.0.1:2580/mcp".into(), token: "secret".into(), allowed: vec!["mail_list".into()] }),
             fork: None,
+            compact_at: 400_000,
         }
     }
 
@@ -651,6 +663,7 @@ mod tests {
         assert_eq!(start["params"]["model"], "gpt-6.2-sol");
         assert_eq!(start["params"]["developerInstructions"], "You are running inside Vixen.");
         let config = &start["params"]["config"];
+        assert_eq!(config["model_auto_compact_token_limit"], 400_000);
         assert_eq!(config["mcp_servers.vixen.url"], "http://127.0.0.1:2580/mcp");
         assert_eq!(config["mcp_servers.vixen.bearer_token_env_var"], TOKEN_VARIABLE);
         assert_eq!(config["mcp_servers.vixen.default_tools_approval_mode"], "prompt");
@@ -719,6 +732,7 @@ mod tests {
                 Event::ToolResult { tool_use_id: "call_1".into(), output: "1 passed\n".into(), is_error: false },
                 Event::TextDelta("All ".into()),
                 Event::Text("All tests pass.".into()),
+                Event::Context(Context { used: 1600, limit: Some(272_000) }),
                 Event::Message { id: "u1".into() },
                 Event::TurnEnded {
                     is_error: false,
@@ -729,6 +743,20 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_thread_is_full_at_the_picked_length_or_the_models_window_whichever_is_smaller() {
+        let usage = |window: u64| json!({ "last": { "inputTokens": 1000, "outputTokens": 10 }, "modelContextWindow": window });
+        assert_eq!(context(&usage(1_000_000), 400_000), Some(Event::Context(Context { used: 1010, limit: Some(400_000) })));
+        assert_eq!(context(&usage(272_000), 400_000), Some(Event::Context(Context { used: 1010, limit: Some(272_000) })));
+    }
+
+    #[test]
+    fn says_when_codex_summarized_the_thread() {
+        let mut codex = ready(setup());
+        let reply = codex.read(&line(r#"{"method":"item/completed","params":{"item":{"type":"contextCompaction","id":"c1"},"threadId":"t1","turnId":"u1"}}"#));
+        assert_eq!(reply.events, [Event::Compacted]);
     }
 
     #[test]
@@ -851,7 +879,7 @@ mod tests {
         codex.read(&line(r#"{"id":3,"result":{}}"#));
         codex.read(&line(r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}"#));
         let done = codex.read(&line(r#"{"method":"item/completed","params":{"item":{"type":"contextCompaction","id":"c1"},"threadId":"t1","turnId":"u1"}}"#));
-        assert_eq!(done.events, [Event::Notice { text: crate::agents::COMPACTED.into(), is_error: false }]);
+        assert_eq!(done.events, [Event::Compacted]);
         let next = codex.read(&line(TURN_DONE));
         assert_eq!(next.send[0]["method"], "turn/start");
         assert!(next.send[0].to_string().contains("Go on"));
