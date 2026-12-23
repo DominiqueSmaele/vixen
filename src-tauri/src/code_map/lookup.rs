@@ -28,6 +28,11 @@ const MAX_REFERENCES: usize = 80;
 const MAX_QUOTE: usize = 140;
 /// The most files `related` lists as importing a file.
 const MAX_IMPORTERS: usize = 60;
+/// How an answer to Read starts when it is the file's outline instead of its text. Read's text
+/// starts with a line number, so no file can pass for one.
+pub const OUTLINE_INSTEAD: &str = "This file is long, so here is its outline from the code map instead of its text.";
+/// Programs that print the files they're given.
+const FILE_PRINTERS: &[&str] = &["cat", "sed", "head", "tail", "awk", "nl", "bat"];
 /// The files that say what their folder is for.
 const FOLDER_ENTRIES: &[&str] = &["mod.rs", "lib.rs", "main.rs", "index.ts", "index.tsx", "index.js", "__init__.py", "doc.go"];
 
@@ -121,14 +126,56 @@ pub fn outline(snapshot: &Snapshot, path: &str) -> Result<String, String> {
         });
         return Ok(out);
     }
-    for symbol in symbols.symbols.iter().take(MAX_OUTLINE) {
-        let indent = "  ".repeat(depth(symbols, symbol));
-        out.push_str(&format!("{indent}{} {}{}\n", lines(symbol), symbol.signature, doc(symbol)));
+    let shown: Vec<&Symbol> = symbols.symbols.iter().filter(|symbol| !outer(symbols, symbol).any(is_tests)).collect();
+    for symbol in shown.iter().take(MAX_OUTLINE) {
+        let indent = "  ".repeat(outer(symbols, symbol).count());
+        let left_out = if is_tests(symbol) { symbols.symbols.iter().filter(|inner| outer(symbols, inner).any(|around| std::ptr::eq(around, *symbol))).count() } else { 0 };
+        let left_out = if left_out > 0 { format!(" ({left_out} definitions, not listed)") } else { String::new() };
+        out.push_str(&format!("{indent}{} {}{left_out}{}\n", lines(symbol), symbol.signature, doc(symbol)));
     }
-    if symbols.symbols.len() > MAX_OUTLINE {
-        out.push_str(&format!("… and {} more. Find one with code_symbols.\n", symbols.symbols.len() - MAX_OUTLINE));
+    if shown.len() > MAX_OUTLINE {
+        out.push_str(&format!("… and {} more. Find one with code_symbols.\n", shown.len() - MAX_OUTLINE));
     }
     Ok(out)
+}
+
+/// The outline of the code file at `path`; None where the map knows no definitions in it.
+pub fn outline_of_code(snapshot: &Snapshot, path: &str) -> Option<String> {
+    let path = clean(snapshot, path);
+    find(snapshot, &path).filter(|file| !file.symbols.symbols.is_empty())?;
+    outline(snapshot, &path).ok()
+}
+
+/// Whether a shell command runs a program that prints files.
+pub fn prints_files(command: &str) -> bool {
+    words(command).any(|word| FILE_PRINTERS.contains(&word))
+}
+
+/// The mapped files a shell command names, in its order. One named from inside a folder, as
+/// after `cd src`, is found by the end of its path, if only one file ends so.
+pub fn files_named<'a>(snapshot: &'a Snapshot, command: &str) -> Vec<&'a str> {
+    let mut named: Vec<&str> = Vec::new();
+    for word in words(command).filter(|word| word.contains('.')) {
+        let path = clean(snapshot, word);
+        let path = path.trim_start_matches("../");
+        if path.is_empty() {
+            continue;
+        }
+        let file = find(snapshot, path).or_else(|| {
+            let ending = format!("/{path}");
+            let mut ending_so = snapshot.files.iter().filter(|file| file.path.ends_with(&ending));
+            ending_so.next().filter(|_| ending_so.next().is_none())
+        });
+        if let Some(file) = file.filter(|file| !file.symbols.symbols.is_empty() && !named.contains(&file.path.as_str())) {
+            named.push(&file.path);
+        }
+    }
+    named
+}
+
+/// A shell command's words, near enough to spot programs and paths in it.
+fn words(command: &str) -> impl Iterator<Item = &str> {
+    command.split(|character: char| character.is_whitespace() || "'\"`;|&()<>".contains(character)).filter(|word| !word.is_empty())
 }
 
 /// Where definitions named like `query` are, best matches first. `Type::method` (or
@@ -385,15 +432,16 @@ fn nothing_at(snapshot: &Snapshot, path: &str) -> String {
     format!("The code map has nothing at {path}. It reads {} files that git tracks or doesn't ignore; call code_map without a path to see what's there.", readable.join(", "))
 }
 
-/// How deep a definition is nested.
-fn depth(symbols: &FileSymbols, symbol: &Symbol) -> usize {
-    let mut depth = 0;
-    let mut parent = symbol.parent;
-    while let Some(index) = parent {
-        depth += 1;
-        parent = symbols.symbols.get(usize::try_from(index).unwrap_or(usize::MAX)).and_then(|outer| outer.parent);
-    }
-    depth
+/// The definitions around one, from the closest out.
+fn outer<'a>(symbols: &'a FileSymbols, symbol: &Symbol) -> impl Iterator<Item = &'a Symbol> {
+    let parent = |symbol: &Symbol| symbol.parent.and_then(|index| symbols.symbols.get(usize::try_from(index).ok()?));
+    std::iter::successors(parent(symbol), move |around| parent(around))
+}
+
+/// Whether a definition is a file's module of tests, which an outline shows as one line: its
+/// tests are often half the file's definitions, and rarely what the outline was asked for.
+fn is_tests(symbol: &Symbol) -> bool {
+    symbol.kind == Kind::Module && symbol.name == "tests"
 }
 
 /// A definition's lines, as `12` or `12-40`.

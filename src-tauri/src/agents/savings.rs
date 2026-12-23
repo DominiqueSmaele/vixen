@@ -5,8 +5,12 @@
 //! as input to the agent's model when it's given, and taken back at that same price, so it
 //! shows in dollars where Vixen knows what that model charges. It's saved with the agent, so
 //! what a restart forgot can't be credited twice.
+//!
+//! A long file read whole may come back as its outline (see `crate::hub`), so such a read is
+//! counted by its result: an outline saved what Read would have shown, and text was read.
 
 use super::{AgentManager, Value};
+use crate::code_map::lookup::OUTLINE_INSTEAD;
 use crate::code_map::{Content, read_inside};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -39,6 +43,13 @@ pub struct Savings {
     /// What those tokens cost, each at the price it was credited at.
     #[serde(default)]
     pending_usd: f64,
+    /// Files being read whole, by the id of the call, until its result says what came back.
+    #[serde(skip)]
+    reading: HashMap<String, String>,
+    /// Files Read answered with an outline this turn, and what that saves once the answer is in
+    /// the agent's conversation. A subagent's never gets there, so it's never credited.
+    #[serde(skip)]
+    outlined: HashMap<String, Credit>,
 }
 
 fn signed(tokens: u64) -> i64 {
@@ -93,6 +104,41 @@ impl Savings {
         }
     }
 
+    /// The agent started to read all of `path`, with the call `call`.
+    pub fn starts_reading(&mut self, call: &str, path: &str) {
+        self.reading.insert(call.to_string(), path.to_string());
+    }
+
+    /// Read answered with an outline of `answer_chars` characters in place of `shown_chars` of
+    /// the file: its path, size in bytes and number of lines.
+    pub fn outlined(&mut self, file: (String, u64, u64), shown_chars: usize, answer_chars: usize, per_token: Option<f64>) {
+        let (path, bytes, lines) = file;
+        let tokens = u64::try_from(shown_chars.saturating_sub(answer_chars)).unwrap_or(u64::MAX) / CHARS_PER_TOKEN;
+        let per_token = per_token.filter(|price| price.is_finite()).unwrap_or(0.0);
+        self.outlined.insert(path, Credit { tokens, bytes_per_line: bytes / lines.max(1), per_token });
+    }
+
+    /// The call `call` answered `output`: if it read a file whole, an outline is credited, and
+    /// text counts as read. A read that failed showed nothing.
+    pub fn answered(&mut self, call: &str, output: &str, is_error: bool) {
+        let Some(path) = self.reading.remove(call) else { return };
+        if is_error {
+            return;
+        }
+        if !output.starts_with(OUTLINE_INSTEAD) {
+            self.read(&path, None);
+            return;
+        }
+        if let Some(credit) = self.outlined.remove(&path)
+            && !self.read.contains(&path)
+            && !self.credited.contains_key(&path)
+        {
+            self.pending += signed(credit.tokens);
+            self.pending_usd += priced(credit.tokens, credit.per_token);
+            self.credited.insert(path, credit);
+        }
+    }
+
     /// The agent ran a shell `command`. One that names a credited file may well have printed
     /// it, with cat or sed say, so to be safe that file counts as read.
     pub fn ran(&mut self, command: &str) {
@@ -115,8 +161,13 @@ impl Savings {
     }
 
     /// The tokens saved since the last time, and what they cost as input: not the turn's
-    /// average price, which includes output and costs far more.
+    /// average price, which includes output and costs far more. A file whose read never said
+    /// what came back counts as read, to be safe.
     pub fn settle(&mut self) -> (i64, f64) {
+        for (_, path) in std::mem::take(&mut self.reading) {
+            self.read(&path, None);
+        }
+        self.outlined.clear();
         (std::mem::take(&mut self.pending), std::mem::take(&mut self.pending_usd))
     }
 }
@@ -127,6 +178,11 @@ fn measure(folder: &Path, root: &Path, path: &str) -> Option<(String, u64, u64)>
     let Content::Text(bytes) = read_inside(folder, root, path) else { return None };
     let lines = u64::try_from(String::from_utf8_lossy(&bytes).lines().count()).unwrap_or(u64::MAX).max(1);
     Some((path.to_string(), u64::try_from(bytes.len()).unwrap_or(u64::MAX), lines))
+}
+
+/// The path a tool was given, relative to the `folder` the agent works in.
+fn relative_to(folder: &Path, path: &str) -> String {
+    Path::new(path).strip_prefix(folder).map_or_else(|_| path.trim_start_matches("./").to_string(), |inside| inside.to_string_lossy().into_owned())
 }
 
 impl AgentManager {
@@ -141,8 +197,26 @@ impl AgentManager {
         });
     }
 
-    /// Agent `id` used Read, or Bash: what it read of a file a lookup stood in for wasn't saved.
-    pub(super) fn note_read(&self, id: &str, tool: &str, input: &Value) {
+    /// Read answered agent `id`, or its subagent, with an outline of `answer_chars` characters
+    /// in place of `shown_chars` of the file at `path`.
+    pub fn note_outlined(&self, id: &str, path: &str, shown_chars: usize, answer_chars: usize) {
+        let Ok(folder) = self.workplace(id) else { return };
+        let Ok(root) = folder.canonicalize() else { return };
+        let Some(file) = measure(&folder, &root, &relative_to(&folder, path)) else { return };
+        let _ = self.change(id, false, |saved| {
+            let per_token = crate::engine::prices::input_per_token(&super::model_of(&saved.agent));
+            saved.savings.outlined(file, shown_chars, answer_chars, per_token);
+        });
+    }
+
+    /// Agent `id`'s call `call` answered: a file read whole counts by what came back.
+    pub(super) fn note_answer(&self, id: &str, call: &str, output: &str, is_error: bool) {
+        let _ = self.change(id, false, |saved| saved.savings.answered(call, output, is_error));
+    }
+
+    /// Agent `id` used Read, or Bash, with the call `call`: what it read of a file a lookup
+    /// stood in for wasn't saved.
+    pub(super) fn note_read(&self, id: &str, call: &str, tool: &str, input: &Value) {
         if tool == "Bash" {
             let Some(command) = input["command"].as_str() else { return };
             let _ = self.change(id, false, |saved| saved.savings.ran(command));
@@ -150,9 +224,11 @@ impl AgentManager {
         }
         let Some(path) = input["file_path"].as_str() else { return };
         let Ok(folder) = self.workplace(id) else { return };
-        let relative = Path::new(path).strip_prefix(&folder).map_or_else(|_| path.trim_start_matches("./").to_string(), |inside| inside.to_string_lossy().into_owned());
-        let limit = input["limit"].as_u64();
-        let _ = self.change(id, false, |saved| saved.savings.read(&relative, limit));
+        let relative = relative_to(&folder, path);
+        let _ = self.change(id, false, |saved| match input["limit"].as_u64() {
+            Some(lines) => saved.savings.read(&relative, Some(lines)),
+            None => saved.savings.starts_reading(call, &relative),
+        });
     }
 
     /// At a turn's end: what the code map saved agent `id` since the last, added to its own
@@ -207,6 +283,38 @@ mod tests {
         assert_eq!(savings.settle().0, -9_500, "the rest read too: nothing was saved");
         savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0, None);
         assert_eq!(savings.settle().0, 0, "an outline of a file it has read saves nothing");
+    }
+
+    #[test]
+    fn a_whole_read_answered_with_an_outline_saves_what_it_would_have_shown_until_the_text_is_read() {
+        let mut savings = Savings::default();
+        let outline = format!("{OUTLINE_INSTEAD} 1 fn a()");
+        savings.starts_reading("r1", "src/cart.rs");
+        savings.outlined(file("src/cart.rs", 400_000, 10_000), 30_000, 2_000, None);
+        assert_eq!(savings.pending, 0, "nothing until the answer is in the conversation");
+        savings.answered("r1", &outline, false);
+        assert_eq!(savings.settle().0, 7_000, "what Read shows of a huge file, less the outline");
+        savings.starts_reading("r2", "src/cart.rs");
+        savings.outlined(file("src/cart.rs", 400_000, 10_000), 30_000, 2_000, None);
+        savings.answered("r2", &outline, false);
+        assert_eq!(savings.settle().0, 0, "a file is only saved once");
+        savings.read("src/cart.rs", Some(100));
+        assert_eq!(savings.settle().0, -1_000, "a hundred lines of forty bytes read");
+        savings.starts_reading("r3", "src/cart.rs");
+        savings.answered("r3", "     1\tfn a() {}", false);
+        assert_eq!(savings.settle().0, -6_000, "its text came back after all");
+    }
+
+    #[test]
+    fn a_read_that_failed_takes_nothing_back_and_one_that_never_answered_does() {
+        let mut savings = Savings::default();
+        savings.lookup(&[file("src/cart.rs", 40_000, 1000)], 0, None);
+        savings.settle();
+        savings.starts_reading("r1", "src/cart.rs");
+        savings.answered("r1", "The worktree is being set up.", true);
+        assert_eq!(savings.settle().0, 0);
+        savings.starts_reading("r2", "src/cart.rs");
+        assert_eq!(savings.settle().0, -10_000);
     }
 
     #[test]

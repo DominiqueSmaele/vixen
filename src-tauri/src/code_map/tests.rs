@@ -384,6 +384,27 @@ async fn an_outline_nests_definitions_with_their_lines_and_docs() {
 }
 
 #[tokio::test]
+async fn an_outline_shows_a_files_module_of_tests_as_one_line() {
+    let test = project("outline-tests");
+    std::fs::write(test.repo.join("src/sum.rs"), "pub fn sum() {}\n\nmod tests {\n    fn one() {}\n    mod deeper {\n        fn two() {}\n    }\n}\n\npub fn after() {}\n")
+        .unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(lookup::outline(&snapshot, "src/sum.rs").unwrap(), "src/sum.rs (Rust, 10 lines)\n1 pub fn sum()\n3-8 mod tests (3 definitions, not listed)\n10 pub fn after()\n");
+    assert!(lookup::symbols(&snapshot, "two", None).unwrap().contains("src/sum.rs:6"), "each is still found by name");
+}
+
+#[tokio::test]
+async fn the_code_files_a_shell_command_names_are_found_from_any_folder() {
+    let test = project("files-named");
+    std::fs::create_dir_all(test.repo.join("other")).unwrap();
+    std::fs::write(test.repo.join("other/cart.rs"), "pub struct Other;\n").unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(lookup::files_named(&snapshot, "cd src; sed -n '1,20p' lib.rs; cat ./src/cart.rs | head"), ["src/lib.rs", "src/cart.rs"]);
+    assert_eq!(lookup::files_named(&snapshot, &format!("cat \"{}\"", test.repo.join("src/lib.rs").display())), ["src/lib.rs"]);
+    assert!(lookup::files_named(&snapshot, "cat cart.rs README.md . ..").is_empty(), "two files end in cart.rs, and the rest aren't code");
+}
+
+#[tokio::test]
 async fn a_lookup_stands_in_for_reading_the_file_it_describes_or_the_files_its_definitions_are_in() {
     let test = project("stands-in");
     let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();

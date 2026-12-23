@@ -7,6 +7,7 @@ mod external;
 pub mod http;
 mod mail_api;
 mod requests;
+mod steer;
 mod tasks;
 pub mod team;
 mod tools;
@@ -557,7 +558,7 @@ impl Hub {
                 };
             }
             match hub.agents().and_then(|agents| agents.vixen_tools(&caller_now.agent)) {
-                Some(vixen) => worktree::call_for_research(&vixen, &name, &arguments).await,
+                Some(vixen) => worktree::call_for_research(&hub, &caller_now.agent, &vixen, &name, &arguments).await,
                 None => fail("The agent this subagent works for has stopped."),
             }
         });
@@ -665,6 +666,10 @@ impl Extras for EngineTools {
             }
             Some(tools::call(&self.hub, &self.agent, name, input).await)
         })
+    }
+
+    fn after<'a>(&'a self, name: &'a str, input: &'a Value, outcome: Outcome) -> BoxFuture<'a, Outcome> {
+        Box::pin(steer::steer(&self.hub, &self.agent, name, input, outcome))
     }
 }
 
