@@ -250,12 +250,12 @@ test('the + menu turns on Lead and Start after as chips that turn them off again
     expect((await page.calls('create_agent'))[0]).toMatchObject({ lead: false, after: 'ready' });
 });
 
-test('an open agent’s bar holds only the model and send until its mode is changed', async () => {
+test('an open agent’s bar holds only the context, the model and send until its mode is changed', async () => {
     const page = await open({}, { width: 1000, height: 700 });
     await openTask(page, 'ready');
     await page.waitFor(`document.querySelector('#agent-composer')`);
     const controls = await page.eval<number>(`document.querySelectorAll('#agent-composer .composer-bar :is(button, .dropdown)').length`);
-    expect(controls, 'the model picker and send').toBe(3);
+    expect(controls, 'the context meter, the model picker and send').toBe(5);
     await page.click('#model-slot [data-agent-model-menu]');
     await page.click('[data-agent-permission="default"]');
     await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the mode chip');
@@ -270,17 +270,44 @@ test('the context meter fills as the chat grows, keeps what is being typed, and 
     const page = await open({ agents: [chat] }, { width: 1000, height: 700 });
     await openTask(page, 'chat');
     await page.waitFor(`document.querySelector('#agent-composer')`);
-    expect(await page.eval<boolean>(`!!document.querySelector('.context-meter')`), 'nothing before the first reply').toBe(false);
+    expect(await page.eval<boolean>(`!!document.querySelector('.context-picker')`), 'nothing before the first reply').toBe(false);
     await page.eval(`document.querySelector('#agent-input').value = 'Half a thought'`);
 
     await page.emit('agent-changed', { ...chat, context: { used: 135_000, limit: 150_000 } });
-    await page.waitFor(`document.querySelector('.context-meter.high')?.innerText.includes('90%')`, 'a nearly full meter');
-    expect(await page.eval<string>(`document.querySelector('.context-meter').title`)).toBe('135k of 150k tokens. Summarized automatically when full.');
+    await page.waitFor(`document.querySelector('.context-picker.high')?.innerText.includes('Context 90%')`, 'a nearly full meter');
     expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('Half a thought');
     expect(await page.clipped('#agent-composer')).toEqual([]);
 
     await page.emit('agent-changed', { ...chat, context: { used: 6000, limit: 150_000 } });
-    await page.waitFor(`document.querySelector('.context-meter:not(.high)')?.innerText.includes('4%')`, 'the emptied meter');
+    await page.waitFor(`document.querySelector('.context-picker:not(.high)')?.innerText.includes('4%')`, 'the emptied meter');
+});
+
+test('clicking the context meter says what it is and summarizes the chat, keeping what is being typed', async () => {
+    const chat = agent({ id: 'chat', project_id: 'shop', title: 'Long chat', status: 'idle', base_commit: 'abc123', context: { used: 272_000, limit: 400_000 } });
+    const page = await open({ agents: [chat] }, { width: 1000, height: 700 });
+    await openTask(page, 'chat');
+    await page.click('[data-context-menu]');
+    expect(await page.text('.context-menu-panel')).toContain('272k of 400k tokens');
+    expect(await page.onTop('[data-summarize]'), 'the panel isn’t cut off').toBe(true);
+    const inside = `(() => { const panel = document.querySelector('.context-menu-panel').getBoundingClientRect(); return panel.left >= document.querySelector('#task-pane').getBoundingClientRect().right && panel.right <= innerWidth; })()`;
+    expect(await page.eval<boolean>(inside), 'nor over the task list').toBe(true);
+    await page.click('.crumb-title');
+    await page.waitFor(`!document.querySelector('.context-menu-panel')`, 'a click elsewhere to close it');
+    expect(await page.calls('send_to_agent'), 'looking sends nothing').toEqual([]);
+
+    await page.click('[data-context-menu]');
+    await page.emit('agent-changed', { ...chat, status: 'working', running: true });
+    await page.waitFor(`document.querySelector('[data-summarize]')?.disabled`, 'no summarizing during a turn');
+    await page.emit('agent-changed', chat);
+    await page.waitFor(`document.querySelector('[data-summarize]')?.disabled === false`, 'the turn to end');
+    await page.eval(`document.querySelector('#agent-input').value = 'Half a thought'`);
+    await page.click('[data-summarize]');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the chat to be summarized');
+    expect((await page.calls('send_to_agent'))[0]).toEqual({ id: 'chat', text: '/compact', images: [] });
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('Half a thought');
+    expect(await page.eval<boolean>(`!!document.querySelector('.context-menu-panel')`)).toBe(false);
+    await page.click('[data-context-menu]');
+    await page.waitFor(`document.getAnimations().every((animation) => !animation.effect?.target?.matches?.('.context-menu-panel'))`, 'the panel to have faded in');
 });
 
 test('the model button shows the provider’s mark and the version an alias last ran on', async () => {
@@ -494,6 +521,7 @@ test('the usage history charts each day, lists the costliest tasks and models, s
         'Claude Code $465.00',
         'claude-opus-5-5 $464.00',
         'Claude Code default $1.00',
+        'claude-opus-5-5 3 good · 1 bad',
     ]);
     expect(await page.eval<string>(`document.querySelector('#usage-chart .usage-chart-bar:last-child span').style.height`), 'the costliest day is the tallest').toBe('100%');
     expect(await page.clipped('.dialog')).toEqual([]);
@@ -842,11 +870,11 @@ test('Vixen is added to coding agents outside it from Settings, and the row says
     expect((await page.calls('set_coding_agents_mcp')).at(-1)).toEqual({ enabled: false });
 });
 
-test('splitting big requests and pulling before a task starts are on until turned off in Settings', async () => {
+test('splitting big requests, telling agents about conflicts and pulling before a task starts are on until turned off in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
     await page.click('[data-section="agents"]');
-    for (const key of ['split_requests', 'pull_base_branch']) {
+    for (const key of ['split_requests', 'tell_conflicts', 'pull_base_branch']) {
         expect(await page.eval(`document.querySelector('[data-toggle-pref="${key}"]').getAttribute('aria-checked')`), key).toBe('true');
         await page.click(`[data-toggle-pref="${key}"]`);
         await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.${key} === false)`, `${key} to be turned off`);
@@ -873,6 +901,31 @@ test('the subagent model and clearing leftover folders can be changed in Setting
     await page.click('[data-section="storage"]');
     await page.click('[data-toggle-pref="clear_leftover_folders"]');
     await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.clear_leftover_folders === false)`, 'clearing to be turned off');
+});
+
+test('reviewers get a model of their own in Settings, and go back to the task’s', async () => {
+    const page = await open({
+        kinds: [kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true })],
+        providers: [
+            provider({
+                id: 'claude_code',
+                kind: 'claude_code',
+                name: 'Claude Code',
+                models: ['opus'],
+                available: [{ id: 'opus', name: 'Opus', custom: false }],
+            }),
+        ],
+    });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    expect(await page.text('[data-dropdown-reviewer]')).toContain('Same as the task');
+    await page.click('[data-dropdown-reviewer]');
+    await page.click('.dropdown.open [data-reviewer-choice="claude_code|opus"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.reviewer?.model === 'opus')`, 'the reviewer model to be saved');
+    await page.waitFor(`document.querySelector('[data-dropdown-reviewer]').innerText.includes('Opus')`, 'the pick to show');
+    await page.click('[data-dropdown-reviewer]');
+    await page.click('.dropdown.open [data-reviewer-choice=""]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1).args.preferences.reviewer === null`, 'the task’s model again');
 });
 
 test('a schedule is made in Settings, switched off, run at once and removed', async () => {
@@ -3310,6 +3363,64 @@ test('a screenshot in the conversation is loaded once and still shows when its g
     expect(await page.calls('attachment_data'), 'loaded once').toHaveLength(1);
 });
 
+/** A screenshot the agent kept as one side of `page`, saved at `image`. */
+function kept(id: string, side: 'before' | 'after', page: string, image: string): Entry {
+    return { kind: 'tool', id, name: 'browser_screenshot', summary: `${page}, ${side}`, input: {}, output: 'Taken', is_error: false, image, compared: { side, page } };
+}
+
+test('before and after pictures get a view where a slider moves between them', async () => {
+    const restyled = agent({ id: 'restyled', project_id: 'shop', title: 'Restyle the checkout', status: 'idle' });
+    const transcript = [{ kind: 'user', text: 'Restyle the checkout.' } satisfies Entry, kept('t1', 'before', 'Checkout', '/compare-before.jpg')];
+    const page = await open({ agents: [restyled], transcripts: { restyled: transcript } });
+    await openTask(page, 'restyled');
+    await page.waitFor(`document.querySelector('.side-panel [data-agent-view="compare"]')`, 'the row in the panel');
+    await page.click('#view-tabs [data-agent-view="compare"]');
+    expect(await page.text('.compare-head')).toContain('No after picture yet');
+
+    await page.emit('agent-entry', { agent_id: 'restyled', index: 2, entry: kept('t2', 'after', 'checkout', '/compare-after.jpg') });
+    await page.waitFor(`[...document.querySelectorAll('.compare-stage img')].filter((image) => image.naturalWidth > 0).length === 2`, 'both pictures');
+    const [before, after, stage] = [await page.box('.compare-before img'), await page.box('.compare-after img'), await page.box('.compare-stage')];
+    expect([after.x, after.y, after.width], 'the pictures lie exactly on each other').toEqual([before.x, before.y, before.width]);
+    expect(stage.height, 'as tall as the taller one').toBeGreaterThanOrEqual(after.height);
+
+    const split = async () => {
+        const line = await page.box('.compare-line');
+        return (line.x + line.width / 2 - before.x) / before.width;
+    };
+    expect(await split()).toBeCloseTo(0.5, 2);
+    // Pressing on the pictures brings the line to the pointer, and dragging takes it along.
+    const y = Math.max(before.y, 0) + 150;
+    const at = (share: number) => ({ x: before.x + before.width * share, y, button: 'left', clickCount: 1 });
+    await page.mouse('mousePressed', at(0.25));
+    expect(await split(), 'where it was pressed').toBeCloseTo(0.25, 1);
+    await page.mouse('mouseMoved', { ...at(0.8), buttons: 1 });
+    await page.mouse('mouseReleased', at(0.8));
+    expect(await split(), 'where it was dragged').toBeCloseTo(0.8, 1);
+    const dragged = await split();
+    await page.press('ArrowLeft');
+    expect(await split(), 'the arrow keys move it too').toBeLessThan(dragged);
+    const left = await split();
+
+    // A new after picture keeps the slider where it is, and so does looking elsewhere.
+    await page.emit('agent-entry', { agent_id: 'restyled', index: 3, entry: kept('t3', 'after', 'Checkout', '/compare-after-2.jpg') });
+    await page.waitFor(`document.querySelector('.compare-after img')?.dataset.attachment === '/compare-after-2.jpg'`, 'the newer after');
+    expect(await split()).toBeCloseTo(left, 3);
+    await page.click('#view-tabs [data-agent-view="chat"]');
+    await page.waitFor(`document.querySelector('.composer')`, 'the conversation');
+    await page.click('#view-tabs [data-agent-view="compare"]');
+    await page.waitFor(`document.querySelector('.compare-after img')?.naturalWidth > 0`, 'the pictures again');
+    expect(await split()).toBeCloseTo(left, 3);
+    expect(await page.visible('.compare-handle')).toBe(true);
+    expect(await page.overflowsSideways()).toBe(false);
+});
+
+test('a task without pictures to compare has no Before and after view', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    expect(await page.visible('[data-agent-view="changes"]')).toBe(true);
+    expect(await page.visible('[data-agent-view="compare"]')).toBe(false);
+});
+
 test('an image in the conversation opens large on a click, and Escape or a click closes it', async () => {
     const shared = agent({ id: 'shared', project_id: 'shop', title: 'Fix the header', status: 'idle' });
     const transcript: Entry[] = [{ kind: 'user', text: 'The header overlaps here.', images: ['/attachments/shared/header.png'] }];
@@ -3400,6 +3511,39 @@ test('each message and reply has a Copy button that copies it and shows a check 
     await page.click('.message-user [data-copy-entry="0"]');
     await page.waitFor(`window.copied === 'Add a confirmation page after signing up.'`, 'the message as typed');
     await page.waitFor(`!document.querySelector('${reply}').classList.contains('copied')`, 'the check mark to go again');
+});
+
+test('a reply gets a thumbs up or down that stays, and Redo asks before files go back', async () => {
+    const done = agent({ id: 'done', project_id: 'shop', title: 'Add a footer', base_commit: 'abc123', checkpoints: [{ entry: 0, commit: 'def456' }] });
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Add a footer.' },
+        { kind: 'assistant', text: 'Added.' },
+    ];
+    const page = await open({ agents: [done], transcripts: { done: transcript } });
+    await openTask(page, 'done');
+    const pressed = (good: boolean) => `document.querySelector('[data-rate-entry="1"][data-good="${good}"]').getAttribute('aria-pressed') === 'true'`;
+
+    await page.hover('.message-assistant[data-entry="1"]');
+    const labels = await page.eval<string[]>(`[...document.querySelectorAll('.message-assistant .message-actions button')].map((button) => button.getAttribute('aria-label'))`);
+    expect(labels).toEqual(['Good Reply', 'Bad Reply', 'Redo Reply', 'Copy Reply']);
+    await page.click('[data-rate-entry="1"][data-good="true"]');
+    await page.waitFor(pressed(true), 'the thumbs up');
+    await page.click('[data-rate-entry="1"][data-good="false"]');
+    await page.waitFor(`${pressed(false)} && !(${pressed(true)})`, 'the thumbs down in its place');
+    await page.hover('.message-user[data-entry="0"]');
+    await page.waitFor(`getComputedStyle(document.querySelector('.message-rate.rated')).opacity === '1'`, 'the rating to stay without the pointer');
+    await page.click('[data-rate-entry="1"][data-good="false"]');
+    await page.waitFor(`!document.querySelector('.message-rate.rated')`, 'the rating to be taken back');
+    expect((await page.calls('rate_reply')).map((call) => call.good)).toEqual([true, false, null]);
+
+    await page.click('[data-redo-entry="1"]');
+    expect(await page.text('#dialog-title')).toBe('Redo this reply?');
+    await page.clickText('#dialog-actions button', 'Cancel');
+    expect(await page.calls('redo_reply')).toEqual([]);
+    await page.click('[data-redo-entry="1"]');
+    await page.clickText('#dialog-actions button', 'Redo reply');
+    await page.waitFor(`window.vixenFake.callsOf('redo_reply').length === 1`, 'the redo');
+    expect(await page.calls('redo_reply')).toEqual([{ id: 'done', reply: 1 }]);
 });
 
 test('discarding a task shows it being discarded until its worktree is gone', async () => {

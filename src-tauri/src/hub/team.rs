@@ -2,6 +2,7 @@
 //! doing, wait for them, talk to them, and merge or discard their work.
 
 use super::Hub;
+use crate::agents::handoff::REPORT_FILES;
 use crate::agents::team::ChildView;
 use crate::agents::{AgentManager, AgentStatus, Role};
 use crate::engine::tools::Spec;
@@ -23,18 +24,19 @@ pub struct Def {
 pub const DEFS: &[Def] = &[
     Def {
         name: "agent_spawn",
-        description: "Start a worker agent on part of your task. It gets its own worktree on a new branch from your branch's last commit, its own app port and database, and your model. Returns its id at once; it works in the background and you're told when it finishes. With reviewer set, it instead reviews the changes in your worktree without editing anything.",
+        description: "Start a worker agent on part of your task. It gets its own worktree on a new branch from your branch's last commit, its own app port and database, and your model unless you name another. Returns its id at once; it works in the background and you're told when it finishes. With reviewer set, it instead reviews the changes in your worktree without editing anything.",
         schema: || {
             json!({"type": "object", "properties": {
                 "task": {"type": "string", "description": "The complete task: what to do, where, how to check it, and what to leave alone. It can't see your conversation."},
-                "reviewer": {"type": "boolean", "description": "Start a reviewer of your own changes instead of a worker."}
+                "reviewer": {"type": "boolean", "description": "Start a reviewer of your own changes instead of a worker."},
+                "model": {"type": "string", "description": "The model it runs on, as Provider/model. Leave it out for the usual one: your own, or for a reviewer the one the user picked for reviews. Name another when the user asks for it, or when the task clearly suits it better; it may cost the user more."}
             }, "required": ["task"]})
         },
         read_only: false,
     },
     Def {
         name: "agent_list",
-        description: "List the agents you started: their ids, status (preparing, working, needs_you, idle, failed) and the start of their last message.",
+        description: "List the agents you started: their ids, status (preparing, working, needs_you, idle, failed), the start of their last message and any conflicts.",
         schema: || json!({"type": "object", "properties": {}}),
         read_only: true,
     },
@@ -51,7 +53,7 @@ pub const DEFS: &[Def] = &[
     },
     Def {
         name: "agent_read",
-        description: "Read one of your agents' last message in full and the summary of its changes (files and lines changed). Its worktree path is included, so you can read its files too.",
+        description: "Read one of your agents' last message in full, with every file it changed, how the project's check stands on them and what they conflict with. Its worktree path is included, so you can read its files too.",
         schema: || json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
         read_only: true,
     },
@@ -85,8 +87,19 @@ pub fn offered(hub: &Hub, agent: &str) -> bool {
     hub.agents().and_then(|agents| agents.agent(agent).ok()).is_some_and(|agent| agent.role == Role::Lead)
 }
 
-pub fn specs() -> impl Iterator<Item = Spec> {
-    DEFS.iter().map(|def| Spec { name: def.name.into(), description: def.description.into(), schema: (def.schema)() })
+/// The team tools, with `models` as the ones `agent_spawn` can name; without any, it can't name one.
+pub fn specs(models: &[String]) -> impl Iterator<Item = Spec> {
+    DEFS.iter().map(move |def| {
+        let mut schema = (def.schema)();
+        if let Some(properties) = schema["properties"].as_object_mut().filter(|properties| properties.contains_key("model")) {
+            if models.is_empty() {
+                properties.remove("model");
+            } else {
+                properties["model"]["enum"] = json!(models);
+            }
+        }
+        Spec { name: def.name.into(), description: def.description.into(), schema }
+    })
 }
 
 pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Value) -> Result<String, String> {
@@ -98,7 +111,7 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
         "agent_spawn" => {
             let task = text("task").ok_or("task is required: say what the agent should do.")?;
             let reviewer = input["reviewer"].as_bool().unwrap_or(false);
-            let view = agents.spawn(lead, &task, reviewer)?;
+            let view = agents.spawn(lead, &task, reviewer, text("model").as_deref())?;
             let agent = view.agent;
             Ok(if reviewer {
                 format!("Started reviewer {} (“{}”). You'll be told when its review is ready.", agent.id, agent.title)
@@ -112,7 +125,7 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
                 return Ok("You haven't started any agents.".into());
             }
             let views: Vec<ChildView> = children.iter().filter_map(|child| own(&child.id).ok()).collect();
-            Ok(views.iter().map(|view| line(view, 200)).collect::<Vec<_>>().join("\n"))
+            Ok(views.iter().map(|view| with_facts(line(view, 200), &agents.worker_conflicts(&view.id))).collect::<Vec<_>>().join("\n"))
         }
         "agent_wait" => {
             let ids: Vec<String> = match input["ids"].as_array() {
@@ -142,7 +155,15 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
                             timeout.as_secs()
                         )
                     };
-                    out.push_str(&views.iter().map(|view| line(view, if busy(view.status, view.waits_for_limit) { 200 } else { 4_000 })).collect::<Vec<_>>().join("\n\n"));
+                    let mut lines = Vec::new();
+                    for view in &views {
+                        lines.push(if busy(view.status, view.waits_for_limit) {
+                            line(view, 200)
+                        } else {
+                            with_facts(line(view, 4_000), &agents.handoff_now(&view.id, REPORT_FILES).await)
+                        });
+                    }
+                    out.push_str(&lines.join("\n\n"));
                     if gone > 0 {
                         out.push_str(&format!("\n\n{gone} of them no longer exist (merged or discarded)."));
                     }
@@ -154,9 +175,9 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
         "agent_read" => {
             let view = own(&id()?)?;
             agents.mark_reported(std::slice::from_ref(&view.id));
-            let stat = agents.diff_stat(&view.id).await.unwrap_or_else(|error| error);
+            let facts = agents.handoff_now(&view.id, usize::MAX).await;
             let worktree = agents.worktree_of(&view.id).map(|path| path.display().to_string()).unwrap_or_default();
-            Ok(format!("{}\n\nWorktree: {worktree}\nChanges:\n{stat}", line(&view, usize::MAX)))
+            Ok(with_facts(format!("{}\n\nWorktree: {worktree}", line(&view, usize::MAX)), &facts))
         }
         "agent_send" => {
             let view = own(&id()?)?;
@@ -189,6 +210,11 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
 /// Not done yet: at work, waiting to start, or stopped at the Claude limit until it resets.
 fn busy(status: AgentStatus, waits_for_limit: bool) -> bool {
     waits_for_limit || matches!(status, AgentStatus::Queued | AgentStatus::Preparing | AgentStatus::Working)
+}
+
+/// What Vixen knows about an agent's work under what it said itself.
+fn with_facts(said: String, facts: &str) -> String {
+    if facts.is_empty() { said } else { format!("{said}\n{facts}") }
 }
 
 fn line(view: &ChildView, max: usize) -> String {

@@ -211,6 +211,11 @@ export class Page {
         await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', clickCount: 1 });
     }
 
+    /** One step of a drag: press, move or release the mouse at a place in the window. */
+    async mouse(type: 'mousePressed' | 'mouseMoved' | 'mouseReleased', at: { x: number; y: number; button: string; clickCount: number; buttons?: number }): Promise<void> {
+        await this.send('Input.dispatchMouseEvent', { type, ...at });
+    }
+
     /** Right-click the middle of `selector`, as a person would to open its menu. */
     async rightClick(selector: string): Promise<void> {
         await this.waitFor(`document.querySelector(${JSON.stringify(selector)})`, selector);

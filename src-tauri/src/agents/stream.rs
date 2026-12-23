@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Instant;
 
+use super::comparison::Compared;
+
 pub const MAX_OUTPUT_CHARS: usize = 20_000;
 /// How `browser_screenshot`'s answer starts: the saved picture's path follows, which the
 /// conversation shows.
@@ -413,6 +415,11 @@ pub enum Entry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         image: Option<std::path::PathBuf>,
+        /// What the screenshot shows, when it was taken for the user to compare before and
+        /// after. None in conversations from before there were such pictures.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        compared: Option<Compared>,
     },
     /// A call waiting for the user's say-so; for `ExitPlanMode`, the agent's plan.
     Permission {
@@ -591,14 +598,16 @@ impl Transcript {
                 output: None,
                 is_error: false,
                 image: None,
+                compared: None,
             })),
             Event::ToolResult { tool_use_id, output, is_error } => {
                 let index = self.entries.iter().rposition(|entry| matches!(entry, Entry::Tool { id, .. } if id == tool_use_id))?;
-                if let Entry::Tool { name, output: slot, is_error: error_slot, image, .. } = &mut self.entries[index] {
+                if let Entry::Tool { name, output: slot, is_error: error_slot, image, compared, .. } = &mut self.entries[index] {
                     *slot = Some(output.clone());
                     *error_slot = *is_error && !output.starts_with(SET_UP_NOTE);
                     if name == "browser_screenshot" && !*is_error {
                         *image = output.lines().next().and_then(|line| line.strip_prefix(SCREENSHOT_SAVED)).map(std::path::PathBuf::from);
+                        *compared = image.as_ref().and_then(|_| Compared::in_answer(output));
                     }
                 }
                 Some(index)
@@ -740,6 +749,8 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
         }
         "browser_select" => format!("{} in {}", field("option"), element(input)),
         "browser_press" => field("key"),
+        "browser_screenshot" if !field("before").is_empty() => format!("{}, before", field("before")),
+        "browser_screenshot" if !field("after").is_empty() => format!("{}, after", field("after")),
         "browser_screenshot" if input["full_page"].as_bool().unwrap_or(false) => "Whole page".to_string(),
         _ => ["title", "prompt", "service", "id", "to", "subject", "action", "name"].iter().map(|key| field(key)).find(|value| !value.is_empty()).unwrap_or_default(),
     };
@@ -1073,13 +1084,38 @@ mod tests {
         let saved = serde_json::to_value(&transcript.entries[0]).unwrap();
         assert_eq!(saved["image"], path);
         let older = r#"{"kind": "tool", "id": "t1", "name": "Bash", "summary": "ls", "input": {}, "output": "a", "is_error": false}"#;
-        let Entry::Tool { image, .. } = serde_json::from_str::<Entry>(older).unwrap() else { panic!() };
-        assert_eq!(image, None);
+        let Entry::Tool { image, compared, .. } = serde_json::from_str::<Entry>(older).unwrap() else { panic!() };
+        assert_eq!((image, compared), (None, None));
         assert!(
-            !serde_json::to_string(&Entry::Tool { id: "t".into(), name: "Bash".into(), summary: String::new(), input: json!({}), output: None, is_error: false, image: None })
-                .unwrap()
-                .contains("image")
+            !serde_json::to_string(&Entry::Tool {
+                id: "t".into(),
+                name: "Bash".into(),
+                summary: String::new(),
+                input: json!({}),
+                output: None,
+                is_error: false,
+                image: None,
+                compared: None
+            })
+            .unwrap()
+            .contains("image")
         );
+    }
+
+    #[test]
+    fn a_before_picture_is_kept_as_one_even_when_the_cli_leaves_out_what_was_asked() {
+        let mut transcript = Transcript::default();
+        let kept = Compared { side: crate::agents::comparison::Side::Before, page: "Checkout".into() };
+        let answer = format!("{SCREENSHOT_SAVED}/shot.jpg\n{}\nThe picture follows.", kept.note());
+        transcript.apply(&Event::ToolUse { id: "t1".into(), name: "browser_screenshot".into(), input: json!({"title": "browser_screenshot"}) }, "/w");
+        transcript.apply(&Event::ToolResult { tool_use_id: "t1".into(), output: answer.clone(), is_error: false }, "/w");
+        transcript.apply(&Event::ToolUse { id: "t2".into(), name: "Bash".into(), input: json!({"command": "cat notes"}) }, "/w");
+        transcript.apply(&Event::ToolResult { tool_use_id: "t2".into(), output: answer, is_error: false }, "/w");
+
+        let saved: Transcript = serde_json::from_str(&serde_json::to_string(&transcript).unwrap()).unwrap();
+        let compared: Vec<Option<Compared>> =
+            saved.entries.iter().filter_map(|entry| if let Entry::Tool { compared, .. } = entry { Some(compared.clone()) } else { None }).collect();
+        assert_eq!(compared, [Some(kept), None], "only a screenshot's own answer counts");
     }
 
     #[test]
@@ -1118,6 +1154,7 @@ mod tests {
         assert_eq!(tool_summary("browser_type", &json!({"ref": "e3", "text": ""}), "/w"), "Cleared e3");
         assert_eq!(tool_summary("browser_select", &json!({"ref": "e5", "option": "Pro"}), "/w"), "Pro in e5");
         assert_eq!(tool_summary("browser_screenshot", &json!({"full_page": true}), "/w"), "Whole page");
+        assert_eq!(tool_summary("browser_screenshot", &json!({"before": "Checkout", "full_page": true}), "/w"), "Checkout, before");
         assert_eq!(tool_summary("browser_snapshot", &json!({}), "/w"), "browser_snapshot");
     }
 

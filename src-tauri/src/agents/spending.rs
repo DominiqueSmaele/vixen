@@ -69,6 +69,20 @@ pub struct SavedDay {
     pub cost_usd: f64,
 }
 
+/// A reply the user rated, and the model that wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rated {
+    /// The day it was rated.
+    pub day: String,
+    pub agent_id: String,
+    /// The reply's entry in that agent's transcript.
+    pub entry: usize,
+    pub provider: String,
+    /// Empty is the provider's default model.
+    pub model: String,
+    pub good: bool,
+}
+
 /// Every day's spending Vixen still keeps, saved as `spending.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ledger {
@@ -78,6 +92,9 @@ pub struct Ledger {
     pub tasks: Vec<TaskRecord>,
     #[serde(default)]
     pub code_map: Vec<SavedDay>,
+    /// Empty in ledgers saved before replies could be rated.
+    #[serde(default)]
+    pub ratings: Vec<Rated>,
 }
 
 /// What the code map saved over some days: tokens agents didn't have to read, and about what they'd have cost.
@@ -106,6 +123,15 @@ pub struct Turn<'a> {
 pub struct Share {
     pub id: String,
     pub cost_usd: f64,
+}
+
+/// How many of a model's replies the user rated good and bad. Its id is as in `Share`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct ModelRating {
+    pub id: String,
+    pub good: u32,
+    pub bad: u32,
 }
 
 /// The last seven days' spending, most first, for the usage card.
@@ -160,6 +186,8 @@ pub struct History {
     pub merged: u32,
     pub discarded: u32,
     pub code_map: CodeMapSaved,
+    /// The replies rated in these days, by model, the most rated first.
+    pub ratings: Vec<ModelRating>,
 }
 
 fn date(day: &str) -> Option<Date> {
@@ -236,6 +264,31 @@ impl Ledger {
         self.forget_old(today);
     }
 
+    /// Rate an agent's reply, in place of an earlier rating of it; None takes that back.
+    pub fn rate(&mut self, today: &str, agent_id: &str, entry: usize, provider: &str, model: &str, good: Option<bool>) {
+        self.ratings.retain(|rated| rated.agent_id != agent_id || rated.entry != entry);
+        if let Some(good) = good {
+            self.ratings.push(Rated { day: today.into(), agent_id: agent_id.into(), entry, provider: provider.into(), model: model.into(), good });
+        }
+        self.forget_old(today);
+    }
+
+    /// The ratings given on the days `in_range` takes, by model, the most rated first.
+    fn rated(&self, in_range: impl Fn(&str) -> bool) -> Vec<ModelRating> {
+        let mut models: Vec<ModelRating> = Vec::new();
+        for rated in self.ratings.iter().filter(|rated| in_range(&rated.day)) {
+            let id = format!("{}/{}", rated.provider, rated.model);
+            let at = models.iter().position(|model| model.id == id).unwrap_or_else(|| {
+                models.push(ModelRating { id, good: 0, bad: 0 });
+                models.len() - 1
+            });
+            let count = if rated.good { &mut models[at].good } else { &mut models[at].bad };
+            *count += 1;
+        }
+        models.sort_by(|a, b| (b.good + b.bad).cmp(&(a.good + a.bad)).then_with(|| a.id.cmp(&b.id)));
+        models
+    }
+
     /// What the code map saved from `days` ago to today. A stretch where agents read more than
     /// lookups stood in for saved nothing, rather than less than nothing.
     fn saved(&self, today: &str, days: i64) -> CodeMapSaved {
@@ -274,6 +327,7 @@ impl Ledger {
             self.days.retain(|spent| date(&spent.day).is_some_and(|day| day >= oldest));
             self.tasks.retain(|task| date(&task.last_day).is_some_and(|day| day >= oldest));
             self.code_map.retain(|saved| date(&saved.day).is_some_and(|day| day >= oldest));
+            self.ratings.retain(|rated| date(&rated.day).is_some_and(|day| day >= oldest));
         }
         if self.tasks.len() > KEEP_TASKS {
             self.tasks.sort_by(|a, b| b.last_day.cmp(&a.last_day));
@@ -360,6 +414,7 @@ impl Ledger {
             merged: ended(Outcome::Merged),
             discarded: ended(Outcome::Discarded),
             code_map: self.saved(today, days),
+            ratings: self.rated(in_range),
         }
     }
 }
@@ -489,6 +544,23 @@ mod tests {
         assert_eq!(read.days[0].model, "");
         assert!(read.tasks.is_empty());
         assert_eq!(read.history("2026-12-18", 7).models, [Share { id: "claude_code/".into(), cost_usd: 0.25 }]);
+    }
+
+    #[test]
+    fn ratings_count_by_model_once_per_reply_and_can_be_taken_back() {
+        let mut ledger = Ledger::default();
+        ledger.rate("2026-12-01", "cart", 2, "claude_code", "opus", Some(true));
+        ledger.rate("2026-12-18", "cart", 6, "claude_code", "opus", Some(true));
+        ledger.rate("2026-12-18", "cart", 6, "claude_code", "opus", Some(false));
+        ledger.rate("2026-12-18", "rss", 6, "claude_code", "", Some(true));
+        ledger.rate("2026-12-18", "rss", 9, "claude_code", "", Some(true));
+        ledger.rate("2026-12-18", "rss", 9, "claude_code", "", None);
+        let rating = |id: &str, good, bad| ModelRating { id: id.into(), good, bad };
+        assert_eq!(ledger.history("2026-12-18", 30).ratings, [rating("claude_code/opus", 1, 1), rating("claude_code/", 1, 0)]);
+        assert_eq!(ledger.history("2026-12-18", 7).ratings, [rating("claude_code/", 1, 0), rating("claude_code/opus", 0, 1)], "only the days shown");
+
+        let old = r#"{"days":[{"day":"2026-12-17","project_id":"shop","provider":"claude_code","cost_usd":0.25}],"tasks":[],"code_map":[]}"#;
+        assert!(serde_json::from_str::<Ledger>(old).unwrap().ratings.is_empty(), "a ledger saved before ratings reads back with none");
     }
 
     #[test]

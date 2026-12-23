@@ -103,7 +103,7 @@ const subagentModels = [
 ];
 
 function subagentModelHelp(value: string): string {
-    return value === 'same' ? 'Subagents use the agent’s model.' : 'The agent picks a model per subagent.';
+    return value === 'same' ? 'Subagents and workers use the agent’s model.' : 'The agent picks a model per subagent or worker.';
 }
 
 function maxAgentsHelp(value: string): string {
@@ -443,6 +443,28 @@ function modelChoices(providers: Provider[] | null | undefined, kinds: Kind[], c
     return groups;
 }
 
+/** The value of the reviewer model that follows the task. */
+const SAME_AS_TASK = '';
+
+/** What reviewers can run on: the model of the task they review, or any an agent can. */
+function reviewerChoices(groups: ChoiceGroup[]): { label: string; options: ChoiceOption[] }[] {
+    return [{ label: 'Task', options: [{ value: SAME_AS_TASK, label: 'Same as the task', model: '' }] }, ...groups];
+}
+
+function reviewerValue(reviewer: ModelChoice | null | undefined): string {
+    return reviewer ? choiceValue(reviewer) : SAME_AS_TASK;
+}
+
+function parseReviewer(value: string): ModelChoice | null {
+    return value === SAME_AS_TASK ? null : parseChoice(value);
+}
+
+/** The picked reviewer model's label; one that can't run now, such as without its key, says so. */
+function reviewerLabel(reviewer: ModelChoice | null | undefined, groups: ChoiceGroup[]): string {
+    if (!reviewer) return 'Same as the task';
+    return choiceLabel(choiceValue(reviewer), groups) ?? `${reviewer.model || 'Default'} (unavailable)`;
+}
+
 /** The built-in provider whose CLI runs a conversation of each runtime but the engine's. */
 const runtimeProviders: Partial<Record<Runtime, string>> = { claude_code: CLAUDE_CODE, codex: 'codex', gemini: 'gemini_cli' };
 
@@ -662,6 +684,10 @@ export {
     modelChoices,
     choicesForRuntime,
     choiceLabel,
+    reviewerChoices,
+    reviewerValue,
+    reviewerLabel,
+    parseReviewer,
 };
 
 /** A coding CLI's row under Updates: name and version, what Vixen says about its updates, and its button. */

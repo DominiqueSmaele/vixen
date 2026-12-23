@@ -3,6 +3,8 @@
 
 import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
+import * as Comparisons from './comparisons-logic.ts';
+import { drawComparisons } from './comparisons.ts';
 import { Archive } from './archive-logic.ts';
 import { envEditorNote } from './env-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
@@ -51,7 +53,7 @@ type CommentDraft = DiffComment & { agentId: string };
 type PlanDraft = { mode: string | null; feedback: string; edit: string | null };
 
 /** The composer's menus. */
-type Menu = 'model' | 'project';
+type Menu = 'model' | 'project' | 'context';
 
 /** What the Settings page announces when the models agents can use change. */
 type ProvidersChanged = { providers: Provider[]; kinds: Kind[]; preferences: Preferences; clis: CliView[] };
@@ -72,7 +74,7 @@ type AgentState = {
     planDrafts: Record<string, PlanDraft>;
     attachments: Record<string, Upload[]>;
     imageUrls: Record<string, string>;
-    view: 'chat' | 'changes';
+    view: 'chat' | 'changes' | 'compare';
     diff: FileDiff[] | null;
     /** The files the diff shows, which merging gets back so it merges only those. */
     diffFingerprint: string | null;
@@ -241,6 +243,7 @@ const agentIcons = {
     editor: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4"/></svg>',
     terminal: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>',
     chat: '<svg viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/></svg>',
+    compare: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M12 2v20M6.5 12h2M15.5 12h2"/></svg>',
     diff: '<svg viewBox="0 0 24 24"><path d="M12 4v6M9 7h6M9 17h6"/><rect x="4" y="2" width="16" height="20" rx="3"/></svg>',
     panel: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>',
     check: '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>',
@@ -253,6 +256,10 @@ const agentIcons = {
     refresh: '<svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.6"/><path d="M20 4v4.6h-4.6"/></svg>',
     repeat: '<svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>',
     template: '<svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg>',
+    thumbsUp:
+        '<svg viewBox="0 0 24 24"><path d="M7 10v11"/><path d="M15 5.9 14 10h5.8a2 2 0 0 1 2 2.6l-2.4 7a2 2 0 0 1-1.9 1.4H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h2.8a2 2 0 0 0 1.8-1.1L12 2a3.1 3.1 0 0 1 3 3.9Z"/></svg>',
+    thumbsDown:
+        '<svg viewBox="0 0 24 24"><path d="M17 14V3"/><path d="M9 18.1 10 14H4.2a2 2 0 0 1-2-2.6l2.4-7A2 2 0 0 1 6.5 3H20a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-2.8a2 2 0 0 0-1.8 1.1L12 22a3.1 3.1 0 0 1-3-3.9Z"/></svg>',
     undo: '<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
     fork: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="12" cy="19" r="2"/><path d="M6 7v1a4 4 0 0 0 4 4h4a4 4 0 0 0 4-4V7M12 12v5"/></svg>',
     tokens: '<svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg>',
@@ -513,10 +520,7 @@ function renderAgentMain(): void {
                 ${forkedFromHtml(agent)}
             </div>
             <div class="toolbar">
-                <div class="segmented segmented-icons">
-                    <button data-agent-view="chat" class="${agentState.view === 'chat' ? 'active' : ''}" title="Conversation">${agentIcons.chat}</button>
-                    <button data-agent-view="changes" class="${agentState.view === 'changes' ? 'active' : ''}" title="Changes">${agentIcons.diff}</button>
-                </div>
+                <div class="segmented segmented-icons" id="view-tabs">${viewTabsHtml(agent)}</div>
                 <button class="icon-button ${agentState.terminalOpen ? 'active' : ''}" data-action="toggle-terminal" title="Terminal (⌘J)">${agentIcons.terminal}</button>
                 <button class="icon-button ${agentState.panelOpen ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
             </div>
@@ -538,9 +542,52 @@ function renderAgentMain(): void {
     if (agentState.view === 'chat') {
         renderTranscript(true);
         autosize($<HTMLTextAreaElement>('#agent-input'));
-    } else {
+    } else if (agentState.view === 'changes') {
         renderDiff({ place });
+    } else {
+        renderComparisons();
     }
+}
+
+/** The before and after pictures in an agent's conversation. */
+function comparisonsOf(agent: AgentView): Comparisons.Comparison[] {
+    return Comparisons.comparisons(agentState.transcripts[agent.id] ?? []);
+}
+
+/** The task's views: Before and after only once there's a picture in it. */
+function viewTabsHtml(agent: AgentView): string {
+    const tab = (view: AgentState['view'], title: string, icon: string) =>
+        `<button type="button" data-agent-view="${view}" class="${agentState.view === view ? 'active' : ''}" title="${title}">${icon}</button>`;
+    const compare = agentState.view === 'compare' || comparisonsOf(agent).length > 0;
+    return tab('chat', 'Conversation', agentIcons.chat) + tab('changes', 'Changes', agentIcons.diff) + (compare ? tab('compare', 'Before and after', agentIcons.compare) : '');
+}
+
+function renderComparisons(): void {
+    const body = $('#agent-body');
+    const agent = selectedAgent();
+    if (!body || !agent || agentState.view !== 'compare') return;
+    const list = comparisonsOf(agent);
+    if (!list.length) {
+        body.innerHTML = `
+            <div class="empty">
+                <div class="empty-icon">${agentIcons.compare}</div>
+                <div class="empty-title">Nothing to compare yet</div>
+                <div>The agent takes pictures when it changes how a page looks.</div>
+            </div>`;
+        return;
+    }
+    drawComparisons(body, agent.id, list);
+    loadImages(body);
+}
+
+/** Show a picture the agent just kept to compare: its tab, the panel's count and the view. */
+function noteCompared(entry: Entry): void {
+    const agent = selectedAgent();
+    if (!agent || entry.kind !== 'tool' || !entry.compared) return;
+    const tabs = $('#view-tabs');
+    if (tabs) tabs.innerHTML = viewTabsHtml(agent);
+    renderSidePanel();
+    renderComparisons();
 }
 
 /** An archived task: its conversation to read, and Restore or Delete. */
@@ -639,16 +686,42 @@ function composerHtml(agent: AgentView): string {
         </form>`;
 }
 
-/** How full the chat is: a ring that fills up until the chat is summarized. */
+/** How full the chat is, beside the model that reads it: opens what that means, and summarizing it now. */
 function contextMeterHtml(agent: AgentView | null): string {
     const meter = Agents.contextMeter(agent?.context);
-    if (!meter) return '';
+    if (!agent || !meter) return '';
+    const open = agentState.openMenu === 'context';
     const ring =
         meter.percent === null
             ? ''
-            : `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle class="context-fill" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray="${meter.percent} 100"/></svg>`;
-    const role = meter.percent === null ? '' : ` role="meter" aria-label="Context" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${meter.percent}"`;
-    return `<span class="context-meter ${meter.high ? 'high' : ''}"${role} title="${escapeHtml(meter.title)}">${ring}${escapeHtml(meter.label)}</span>`;
+            : `<svg class="context-ring" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle class="context-fill" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray="${meter.percent} 100"/></svg>`;
+    return `
+        <div class="dropdown context-picker ${meter.high ? 'high' : ''} ${open ? 'open' : ''}">
+            <button type="button" class="dropdown-button" data-context-menu="1" aria-haspopup="dialog" aria-expanded="${open}" title="${escapeHtml(meter.used)}">${ring}<span>Context ${escapeHtml(meter.label)}</span></button>
+            ${open ? contextMenuHtml(agent, meter) : ''}
+        </div>`;
+}
+
+function contextMenuHtml(agent: AgentView, meter: Agents.ContextMeter): string {
+    const waits = Agents.summarizeWaits(agent);
+    const bar =
+        meter.percent === null
+            ? ''
+            : `<div class="context-bar" role="meter" aria-label="Context" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${meter.percent}"><span style="width: ${meter.percent}%"></span></div>`;
+    return `
+        <div class="dropdown-menu context-menu-panel" role="dialog" aria-label="Context">
+            <div class="context-head"><strong>Context</strong><span>${escapeHtml(meter.used)}</span></div>
+            ${bar}
+            <p>What the agent remembers of this chat. Summarized automatically when full.</p>
+            ${waits === null ? '' : `<button type="button" class="button" data-summarize="1" ${waits ? 'disabled' : ''} title="${escapeHtml(waits)}">Summarize Now</button>`}
+        </div>`;
+}
+
+/** Have the agent summarize its chat now, leaving what's being typed where it is. */
+async function summarizeChat(agent: AgentView): Promise<void> {
+    agentState.openMenu = null;
+    renderPickers();
+    await once(`send:${agent.id}`, () => call('send_to_agent', { id: agent.id, text: '/compact', images: [] }));
 }
 
 function statusLineHtml(agent: AgentView): string {
@@ -740,6 +813,7 @@ function savedRowHtml(agent: AgentView): string {
 /** The branch, finishing, pull request and changes: only once the agent has a worktree. */
 function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<typeof Agents.diffTotals> | null): string {
     const changed = totals && (totals.additions || totals.deletions);
+    const compared = comparisonsOf(agent).length;
     return `
             <div class="panel-row static" title="${escapeHtml(agent.branch)}, branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
             ${belowRowHtml(agent)}
@@ -747,7 +821,8 @@ function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<
             ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(Agents.pullRequestLabel(agent))}</span></a>` : ''}
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${changed ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : totals ? 'None' : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
-            </button>`;
+            </button>
+            ${compared ? `<button type="button" class="panel-row" data-agent-view="compare">${agentIcons.compare}<span>Before and after</span><span class="panel-value">${Comparisons.pagesLabel(compared)}</span></button>` : ''}`;
 }
 
 /** For a stacked task, the task it builds on, to open; it merges into that task's branch. */
@@ -1606,6 +1681,7 @@ function renderPickers(): void {
     const slots: [string, (agent: AgentView | null) => string][] = [
         ['#project-slot', () => projectPickerHtml(newTaskProject())],
         ['#chips-slot', () => composerChipsHtml(newTaskProject())],
+        ['#context-slot', contextMeterHtml],
         ['#permission-slot', permissionChipHtml],
         ['#model-slot', modelPickerHtml],
     ];
@@ -1825,7 +1901,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
             return `
                 <div class="block message-assistant" data-entry="${index}">
                     <div class="markdown">${markdownOf(entry)}</div>
-                    <div class="message-actions">${Agents.isLiveReply(agentState.transcripts[agent.id] ?? [], index, agent.status) ? '' : copyButtonHtml(index, 'Copy Reply')}</div>
+                    <div class="message-actions">${replyActionsHtml(agentState.transcripts[agent.id] ?? [], index, agent)}</div>
                 </div>`;
         case 'thinking': {
             // A thought still going on is the status line's "Thinking…"; it shows once it ends.
@@ -1862,6 +1938,43 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
         default:
             return '';
     }
+}
+
+/** The buttons under a reply: Copy, and on one that ended a turn also thumbs up, thumbs down and Redo. */
+function replyActionsHtml(entries: Entry[], index: number, agent: AgentView): string {
+    if (Agents.isLiveReply(entries, index, agent.status)) return '';
+    const copy = copyButtonHtml(index, 'Copy Reply');
+    if (agent.archived || !Agents.endsTurn(entries, index, agent.status)) return copy;
+    const rating = Agents.ratingOf(agent, index);
+    const thumb = (good: boolean, label: string, icon: string) =>
+        `<button type="button" class="message-restore message-rate ${rating === good ? 'rated' : ''}" data-rate-entry="${index}" data-good="${good}" aria-pressed="${rating === good}" aria-label="${label}" title="${label}">${icon}</button>`;
+    const redo = Agents.redoOf(agent, entries, index)
+        ? `<button type="button" class="message-restore" data-redo-entry="${index}" aria-label="Redo Reply" title="Redo Reply">${agentIcons.refresh}</button>`
+        : '';
+    return thumb(true, 'Good Reply', agentIcons.thumbsUp) + thumb(false, 'Bad Reply', agentIcons.thumbsDown) + redo + copy;
+}
+
+/** Give a reply a thumbs up or down, or take it back when it has that one already. */
+async function rateReply(agent: AgentView, entry: number, good: boolean): Promise<void> {
+    await call('rate_reply', { id: agent.id, entry, good: Agents.ratingOf(agent, entry) === good ? null : good });
+}
+
+/** Have the agent answer again, after asking when that undoes changes to its files. */
+async function redoReply(agent: AgentView, reply: number): Promise<void> {
+    const redo = Agents.redoOf(agent, agentState.transcripts[agent.id] ?? [], reply);
+    if (!redo) return;
+    if (redo.restores) {
+        const result = await showDialog({
+            title: 'Redo this reply?',
+            body: `<p class="dialog-text">The files and the branch go back to how they were before your message, your own changes since and commits too. Then the agent gets your message again.</p>`,
+            actions: [
+                { label: 'Cancel', value: null },
+                { label: 'Redo reply', value: 'redo', className: 'button-danger' },
+            ],
+        });
+        if (!result) return;
+    }
+    await call('redo_reply', { id: agent.id, reply });
 }
 
 /** The Copy button of a message, shown when the pointer is on the message. */
@@ -3325,6 +3438,14 @@ function bindAgentEvents(): void {
             copyMessage(target);
             return;
         }
+        if (target.dataset.rateEntry !== undefined) {
+            if (agent) rateReply(agent, Number(target.dataset.rateEntry), target.dataset.good === 'true').catch(() => {});
+            return;
+        }
+        if (target.dataset.redoEntry !== undefined) {
+            if (agent) redoReply(agent, Number(target.dataset.redoEntry)).catch(() => {});
+            return;
+        }
 
         if (target.dataset.agentProjectMenu) {
             agentState.projectQuery = '';
@@ -3347,6 +3468,14 @@ function bindAgentEvents(): void {
         }
         if (target.dataset.agentEffort !== undefined) {
             pickEffort(target.dataset.agentEffort).catch(() => {});
+            return;
+        }
+        if (target.dataset.contextMenu) {
+            toggleMenu('context');
+            return;
+        }
+        if (target.dataset.summarize) {
+            if (agent) summarizeChat(agent).catch(() => {});
             return;
         }
         if (target.dataset.agentModelMenu) {
@@ -3404,7 +3533,8 @@ function bindAgentEvents(): void {
             void answer(requestId, () => call('answer_permission', { id: agent.id, requestId, allow }));
         }
         if (target.dataset.agentView && target.dataset.agentView !== agentState.view) {
-            agentState.view = target.dataset.agentView === 'changes' ? 'changes' : 'chat';
+            const { agentView } = target.dataset;
+            agentState.view = agentView === 'changes' || agentView === 'compare' ? agentView : 'chat';
             renderAgentMain();
             if (agentState.view === 'changes') void loadDiff();
         }
@@ -3615,7 +3745,7 @@ function bindAgentEvents(): void {
         if (event instanceof CustomEvent) takeModelChoices(event.detail as ProvidersChanged);
     });
     document.addEventListener('click', (event) => {
-        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker, .mode-chip, .access-button')) {
+        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker, .context-picker, .mode-chip, .access-button')) {
             agentState.openMenu = null;
             renderPickers();
         }
@@ -3707,7 +3837,7 @@ async function listenToAgents(): Promise<void> {
             renderTranscript();
             const input = $<HTMLTextAreaElement>('#agent-input');
             if (input) input.placeholder = isBusy(payload) ? 'Add to this task…' : 'Ask a follow-up…';
-        }
+        } else if (JSON.stringify(previous.ratings) !== JSON.stringify(payload.ratings)) renderTranscript();
         if (finished || (!previous?.base_commit && payload.base_commit)) void loadDiff();
         if (!previous?.base_commit && payload.base_commit) renderTerminalPanel(payload);
         markSeenIfLooking();
@@ -3726,6 +3856,7 @@ async function listenToAgents(): Promise<void> {
         if (payload.agent_id === agentState.selectedAgentId) {
             renderTranscript();
             renderStatusLine();
+            noteCompared(payload.entry);
             // Changes keeps up while the agent works, not only when its turn ends.
             if (Agents.mayChangeFiles(payload.entry) && selectedAgent()?.base_commit) {
                 clearTimeout(diffRefresh);
@@ -3907,7 +4038,18 @@ ContextMenu.register('.message-assistant pre', (pre) => [{ label: 'Copy Code', r
 
 ContextMenu.register('.message-assistant[data-entry]', (block) => {
     const entry = entryOf(block);
-    return entry?.kind === 'assistant' ? [{ label: 'Copy Reply as Markdown', run: () => copyText(entry.text) }] : [];
+    if (entry?.kind !== 'assistant') return [];
+    const agent = selectedAgent();
+    const index = Number(block.dataset.entry);
+    const entries = agent ? (agentState.transcripts[agent.id] ?? []) : [];
+    const rateable = !!agent && Agents.endsTurn(entries, index, agent.status);
+    const rating = agent ? Agents.ratingOf(agent, index) : null;
+    return [
+        { label: 'Copy Reply as Markdown', run: () => copyText(entry.text) },
+        { label: rating === true ? 'Remove Good Rating' : 'Good Reply', hidden: !rateable, run: () => agent && rateReply(agent, index, true).catch(() => {}) },
+        { label: rating === false ? 'Remove Bad Rating' : 'Bad Reply', hidden: !rateable, run: () => agent && rateReply(agent, index, false).catch(() => {}) },
+        { label: 'Redo Reply', hidden: !Agents.redoOf(agent, entries, index), run: () => agent && redoReply(agent, index).catch(() => {}) },
+    ];
 });
 
 ContextMenu.register('.message-user[data-entry]', (block) => {

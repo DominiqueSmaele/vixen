@@ -8,8 +8,8 @@
 //! discarded or archived, the next round may start.
 
 use super::{
-    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, Saved, Serialize, Stamp, Tokens, Transcript, git, json, new_id,
-    review,
+    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, Saved, Serialize, Stamp, Tokens, Transcript, cli, git, handoff,
+    json, new_id, review,
 };
 
 /// How much of a worker's final message a report quotes.
@@ -85,21 +85,6 @@ impl AgentManager {
         .flatten()
     }
 
-    /// The files an agent changed and by how much, as `git diff --stat` puts it.
-    pub async fn diff_stat(&self, id: &str) -> Result<String, String> {
-        let (worktree, base) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone()))?;
-        if base.is_empty() {
-            return Ok("Not set up yet.".into());
-        }
-        tokio::task::spawn_blocking(move || {
-            let tree = git::fingerprint(&worktree)?;
-            let stat = git::diff_trees(&worktree, &["--stat"], &base, &tree)?;
-            Ok(if stat.trim().is_empty() { "No changes.".to_string() } else { stat.trim_end().to_string() })
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-
     /// The lead has heard about these agents' latest turns.
     pub fn mark_reported(&self, ids: &[String]) {
         for id in ids {
@@ -107,8 +92,71 @@ impl AgentManager {
         }
     }
 
-    /// Start a worker, or a reviewer of `parent`'s changes, on `task`. For leads, through their tools.
-    pub fn spawn(self: &Arc<Self>, parent: &str, task: &str, reviewer: bool) -> Result<AgentView, String> {
+    /// The models a lead may start its agents on, by the names it picks them by: those switched
+    /// on in Settings, without a coding CLI that isn't installed. None when the user has
+    /// subagents run on their agent's own model.
+    pub fn offered_models(&self) -> Vec<(String, ModelChoice)> {
+        let models: Vec<(String, ModelChoice)> = {
+            let options = self.options.lock().unwrap();
+            if !options.subagents_pick_model {
+                return Vec::new();
+            }
+            // An added provider's id means nothing to a lead; its name is what the user calls it.
+            let provider =
+                |id: &str| options.endpoints.get(id).map(|endpoint| endpoint.name.as_str()).or_else(|| crate::providers::kind(id).map(|kind| kind.name)).unwrap_or(id).to_string();
+            options.models.iter().map(|choice| (format!("{}/{}", provider(&choice.provider), choice.model), choice.clone())).collect()
+        };
+        let missing: Vec<&str> = [(crate::providers::CODEX, cli::CODEX), (crate::providers::GEMINI_CLI, cli::GEMINI)]
+            .into_iter()
+            .filter(|(_, cli)| self.cli_path(cli.program).is_none())
+            .map(|(id, _)| id)
+            .collect();
+        let shared = |name: &str| models.iter().filter(|(other, _)| other == name).count() > 1;
+        models
+            .iter()
+            .filter(|(_, choice)| !missing.contains(&choice.provider.as_str()))
+            // Two providers of one name, such as two accounts: only their ids tell them apart.
+            .map(|(name, choice)| (if shared(name) { format!("{}/{}", choice.provider, choice.model) } else { name.clone() }, choice.clone()))
+            .collect()
+    }
+
+    /// The model a lead named for one of its agents.
+    fn offered_model(&self, name: &str) -> Result<ModelChoice, String> {
+        let offered = self.offered_models();
+        if offered.is_empty() {
+            return Err("The user has your agents run on your own model. Leave model out.".into());
+        }
+        let names: Vec<String> = offered.iter().map(|(name, _)| name.clone()).collect();
+        offered
+            .into_iter()
+            .find(|(offered, _)| offered == name)
+            .map(|(_, choice)| choice)
+            .ok_or_else(|| format!("There's no model “{name}” to start an agent on. Pick one of: {}.", names.join(", ")))
+    }
+
+    /// The model and effort an agent started by `parent` runs on: `picked`, else its parent's.
+    /// An effort picked for one model may not suit another, which gets the Settings default, as a
+    /// new task does. A pick that can't run is refused, never swapped for another model.
+    fn child_model(&self, parent: &Agent, picked: Option<ModelChoice>) -> Result<(Option<ModelChoice>, Option<String>), String> {
+        let options = self.options.lock().unwrap();
+        if let Some(picked) = &picked {
+            options.check(picked)?;
+        }
+        let runs_on = |choice: Option<&ModelChoice>| (options.provider_of(choice), options.resolve(choice).1);
+        Ok(match picked {
+            Some(picked) if runs_on(Some(&picked)) != runs_on(parent.choice.as_ref()) => (Some(picked), None),
+            _ => (parent.choice.clone(), parent.effort.clone()),
+        })
+    }
+
+    /// The model picked in Settings for reviewers, if one is.
+    fn reviewer_model(&self) -> Option<ModelChoice> {
+        self.options.lock().unwrap().reviewer.clone()
+    }
+
+    /// Start a worker, or a reviewer of `parent`'s changes, on `task`, on the `model` its lead
+    /// named or else the usual one. For leads, through their tools.
+    pub fn spawn(self: &Arc<Self>, parent: &str, task: &str, reviewer: bool, model: Option<&str>) -> Result<AgentView, String> {
         let lead = self.agent(parent)?;
         if matches!(lead.role, Role::Worker | Role::Reviewer) {
             return Err("Only an agent the user started can start agents of its own.".into());
@@ -116,9 +164,15 @@ impl AgentManager {
         if lead.base_commit.is_empty() {
             return Err("Your worktree isn't set up yet.".into());
         }
+        let picked = match model {
+            Some(name) => Some(self.offered_model(name)?),
+            None if reviewer => self.reviewer_model(),
+            None => None,
+        };
+        let (choice, effort) = self.child_model(&lead, picked)?;
         let picks = Picks {
-            choice: lead.choice.clone(),
-            effort: lead.effort.clone(),
+            choice,
+            effort,
             permission_mode: lead.permission_mode.clone(),
             base_branch: Some(lead.branch.clone()),
             lead: false,
@@ -169,7 +223,8 @@ impl AgentManager {
         if self.is_being_reviewed(id) {
             return Err(REVIEW_RUNNING.into());
         }
-        let picks = Picks { choice: author.choice.clone(), effort: author.effort.clone(), ..Picks::default() };
+        let (choice, effort) = self.child_model(&author, self.reviewer_model())?;
+        let picks = Picks { choice, effort, ..Picks::default() };
         let rounds = self.with_agent(id, |saved| review::rounds(&saved.transcript, &saved.agent.checkpoints))?;
         // Only needed to point a later round at what changed since the last one.
         let now = if rounds.is_empty() { None } else { self.snapshot(id) };
@@ -235,7 +290,10 @@ impl AgentManager {
             snapshot: String::new(),
             base_conflicts: None,
             conflicts: std::collections::BTreeMap::new(),
+            told_conflicts: std::collections::BTreeMap::new(),
             checkpoints: Vec::new(),
+            ratings: Vec::new(),
+            writers: Vec::new(),
             note: None,
             interrupted: false,
             limit_wait: None,
@@ -415,13 +473,22 @@ impl AgentManager {
             AgentStatus::NeedsYou => format!("{kind} “{}” (id {}) is waiting for the user to allow something.", child.title, child.id),
             _ => format!("{kind} “{}” (id {}) finished its turn.", child.title, child.id),
         };
-        let message = self.last_message(&child.id).map(|text| clip(&text, REPORT_CHARS)).unwrap_or_default();
+        let said = self.last_message(&child.id).unwrap_or_default();
+        let mut message = clip(&said, REPORT_CHARS);
+        if message.len() < said.len() {
+            message.push_str("\n\n(Cut short: agent_read gives all of it.)");
+        }
+        // From git and the check, not from what the worker says about them.
+        let handoff = self.handoff(&child.id, handoff::REPORT_FILES);
         let next = if child.role == Role::Reviewer {
             format!("{} Fix what blocks merging yourself or hand it to workers; of the follow-ups, fix what's quick and safe.", review::FIXING)
         } else {
-            "Check its changes (agent_read gives its diff summary; its files are in its worktree), then agent_merge it into your branch, send it follow-ups with agent_send, or agent_discard it.".to_string()
+            "Check its changes (agent_read gives its worktree, where its files are), then agent_merge it into your branch, send it follow-ups with agent_send, or agent_discard it."
+                .to_string()
         };
-        if message.is_empty() { format!("[Vixen] {head}\n\n{next}") } else { format!("[Vixen] {head} Its last message:\n\n{message}\n\n{next}") }
+        let mut parts = vec![if message.is_empty() { format!("[Vixen] {head}") } else { format!("[Vixen] {head} Its last message:\n\n{message}") }, handoff, next];
+        parts.retain(|part| !part.is_empty());
+        parts.join("\n\n")
     }
 
     /// What an agent should know about the team it's part of.
@@ -432,7 +499,7 @@ impl AgentManager {
             Role::Lead => format!("\n\n{LEAD_PROMPT}"),
             Role::Worker => format!(
                 "\n\nYou are a worker agent. Your lead, the agent “{}” on branch `{}`, gave you this task and merges your branch into its own when you're done. \
-                 Do the whole task in this worktree. When you finish, end with a short report for the lead: what you changed (files), how you checked it, and anything left open or worth knowing. \
+                 Do the whole task in this worktree. When you finish, end with a short report for the lead: what you did and why, how you checked it, and anything left open or worth knowing. Vixen adds the files you changed and the result of the project's check. \
                  Don't merge, rebase onto other branches or push unless your lead asks you to.",
                 parent.as_ref().map(|lead| lead.title.as_str()).unwrap_or("?"),
                 parent.as_ref().map(|lead| lead.branch.as_str()).unwrap_or(&agent.base_branch),
@@ -460,7 +527,7 @@ fn clip(text: &str, max: usize) -> String {
 
 const LEAD_PROMPT: &str = "You lead a team of agents. Split your task into pieces other agents can do side by side, and start a worker for each with agent_spawn: \
 each gets its own worktree, branched from your branch's last commit (commit first if they need your uncommitted changes), its own app port and database. \
-Give each worker a complete, self-contained task: what to change, where, how to check it, and what to leave alone. Pieces that touch different files merge without conflicts. \
+Give each worker a complete, self-contained task: what to change, where, how to check it, and what to leave alone. Pieces that touch different files merge without conflicts, and a piece that builds on another starts once that one is merged. \
 Small or tightly coupled work is quicker done yourself. \
 You're told when a worker finishes, as a message starting with [Vixen]; you can also check with agent_list and agent_wait. Read its report and check its changes, then merge it into your branch with agent_merge, \
 send it follow-ups with agent_send, or throw its work away with agent_discard. When the work is merged, run the tests, and consider a reviewer (agent_spawn with reviewer set) for a second look. \

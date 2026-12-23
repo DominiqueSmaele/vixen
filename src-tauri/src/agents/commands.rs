@@ -342,13 +342,17 @@ impl AgentManager {
         self.with_agent(id, |saved| saved.transcript.entries.iter().filter(|entry| matches!(entry, super::Entry::User { .. })).count() <= 1).unwrap_or(false)
     }
 
-    /// `text` with the note that waits for agent `id`, if any. Claude Code only runs a command
-    /// a message starts with, so the note follows it there; one about the conversation itself
-    /// leaves the note for the next message.
+    /// `text` with the note that waits for agent `id`, if any, and conflicts it hasn't heard of.
+    /// Claude Code only runs a command a message starts with, so the note follows it there; one
+    /// about the conversation itself leaves the note for the next message.
     pub(super) fn with_note_beside(&self, id: &str, text: String) -> String {
         let command = typed(&text).filter(|_| self.runs_in(id) == Ok(Runtime::ClaudeCode)).map(|typed| typed.name.to_string());
         match command {
-            None => self.with_note(id, text),
+            // Conflicts go with plain messages only: a command would take them for its arguments.
+            None => {
+                let text = self.with_note(id, text);
+                self.conflict_note(id).map_or(text.clone(), |conflicts| format!("{conflicts}\n\n{text}"))
+            }
             Some(name) if ABOUT_CONVERSATION.contains(&name.as_str()) => text,
             Some(_) => match self.update(id, |saved| saved.agent.note.take()) {
                 Ok(Some(note)) => format!("{text}\n\n{note}"),

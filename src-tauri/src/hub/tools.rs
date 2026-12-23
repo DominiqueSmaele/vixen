@@ -157,7 +157,8 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
         specs.extend(requests::specs());
     }
     if team::offered(hub, agent) {
-        specs.extend(team::specs());
+        let models: Vec<String> = hub.agents().map(|agents| agents.offered_models().into_iter().map(|(name, _)| name).collect()).unwrap_or_default();
+        specs.extend(team::specs(&models));
     }
     if tasks::offered(hub, agent) {
         specs.extend(tasks::specs());
@@ -193,11 +194,7 @@ pub fn instructions(hub: &Hub, agent: &str) -> String {
     } else {
         ""
     };
-    let browser = if browser::offered(hub) {
-        "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_type, browser_select and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait."
-    } else {
-        ""
-    };
+    let browser = if browser::offered(hub) { browser::INSTRUCTIONS } else { "" };
     let tasks = if tasks::offered(hub, agent) { tasks::INSTRUCTIONS } else { "" };
     let requests = if requests::offered(hub) { requests::INSTRUCTIONS } else { "" };
     format!(
@@ -542,7 +539,14 @@ pub(super) fn services(hub: &Hub) -> String {
 async fn dev_server(hub: &Hub, agent: &str, action: &str) -> Result<String, String> {
     let agents = hub.agents().ok_or("Vixen's agents aren't available.")?;
     match action {
-        "start" => agents.preview(agent).await.map(|url| format!("The app answers at {url}.")),
+        "start" => {
+            // The app runs in the agent's worktree, which one that only looked has none of yet: it
+            // may want a picture from before its first change. Planning sets none up.
+            if agents.may_set_up(agent) {
+                return Err(agents.set_up_now(agent).await.unwrap_or_else(|error| format!("Vixen couldn't set up this task's worktree, so the app didn't start. {error}")));
+            }
+            agents.preview(agent).await.map(|url| format!("The app answers at {url}."))
+        }
         "stop" => {
             agents.stop_dev_server(agent);
             Ok("Stopped the app.".into())

@@ -78,7 +78,7 @@ test('the context meter says how full a chat is, and stands out once it is nearl
     expect(logic.contextMeter({ used: 0, limit: 1000 })).toBeNull();
     expect(logic.contextMeter({ used: 63_000, limit: 150_000 })).toEqual({
         label: '42%',
-        title: '63k of 150k tokens. Summarized automatically when full.',
+        used: '63k of 150k tokens',
         percent: 42,
         high: false,
     });
@@ -86,7 +86,16 @@ test('the context meter says how full a chat is, and stands out once it is nearl
     expect(logic.contextMeter({ used: 120_000, limit: 150_000 })?.high).toBe(true);
     expect(logic.contextMeter({ used: 149_999, limit: 150_000 })?.label, 'not full yet').toBe('99%');
     expect(logic.contextMeter({ used: 200_000, limit: 150_000 })?.percent, 'never past full').toBe(100);
-    expect(logic.contextMeter({ used: 63_000, limit: null }), 'a model of unknown size').toEqual({ label: '63k', title: '63k tokens in this chat', percent: null, high: false });
+    expect(logic.contextMeter({ used: 63_000, limit: null }), 'a model of unknown size').toEqual({ label: '63k', used: '63k tokens in this chat', percent: null, high: false });
+});
+
+test('a chat can be summarized between turns, and never by asking Gemini', () => {
+    expect(logic.summarizeWaits(agent({ status: 'idle' }))).toBe('');
+    expect(logic.summarizeWaits(agent({ status: 'failed' }))).toBe('');
+    expect(logic.summarizeWaits(agent({ status: 'working' }))).toMatch(/turn ends/);
+    expect(logic.summarizeWaits(agent({ status: 'needs_you' }))).toMatch(/turn ends/);
+    expect(logic.summarizeWaits(agent({ status: 'idle', limit_wait: { until: 1, whole_plan: true } })), 'summarizing would end the wait').toMatch(/limit resets/);
+    expect(logic.summarizeWaits(agent({ status: 'idle', runtime: 'gemini' }))).toBeNull();
 });
 
 test('what the code map saved a chat reads as tokens, with dollars from a cent, and says so while it saved nothing', () => {
@@ -600,6 +609,42 @@ test('files can be restored to before a message with a snapshot, between turns',
     expect(logic.canRestore({ ...idle, status: 'working' }, 4), 'not while it works').toBe(false);
     expect(logic.canRestore(agent({ status: 'idle' }), 0), 'an agent saved before checkpoints has none').toBe(false);
     expect(logic.canRestore({ ...idle, archived: { at: '2026-12-20T10:00:00+01:00', work: null } }, 4), 'an archived task has no worktree').toBe(false);
+});
+
+test('only the reply that ends a turn can be rated, once the turn is over', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Fix it' },
+        { kind: 'assistant', text: 'Looking first.' },
+        { kind: 'thinking', text: '', duration_ms: 1, live: false },
+        { kind: 'assistant', text: 'Fixed.' },
+    ];
+    expect(logic.endsTurn(entries, 3, 'idle')).toBe(true);
+    expect(logic.endsTurn(entries, 3, 'working'), 'more may come').toBe(false);
+    expect(logic.endsTurn(entries, 1, 'idle'), 'words on the way').toBe(false);
+    expect(logic.endsTurn(entries, 0, 'idle')).toBe(false);
+    expect(logic.endsTurn([...entries, { kind: 'user', text: 'Next' }], 3, 'working'), 'an earlier turn stays rateable').toBe(true);
+    const rated = agent({ ratings: [{ entry: 3, good: false }] });
+    expect([logic.ratingOf(rated, 3), logic.ratingOf(rated, 1)]).toEqual([false, null]);
+});
+
+test('only the last reply to the user can be redone, between turns, with a snapshot or without files', () => {
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Fix it' },
+        { kind: 'assistant', text: 'Fixed.' },
+        { kind: 'user', text: 'Now the tests' },
+        { kind: 'user', text: 'All of them' },
+        { kind: 'assistant', text: 'Tested.' },
+    ];
+    const idle = agent({ checkpoints: [0, 2].map((entry) => ({ entry, commit: 'a' })) });
+    expect(logic.redoOf(idle, entries, 4)).toEqual({ restores: true });
+    expect(logic.redoOf(idle, entries, 1), 'an earlier reply').toBeNull();
+    expect(logic.redoOf({ ...idle, status: 'working' }, entries, 4)).toBeNull();
+    expect(logic.redoOf({ ...idle, role: 'reviewer' }, entries, 4), 'its files are the author’s').toBeNull();
+    expect(logic.redoOf({ ...idle, archived: { at: '2026-12-20T10:00:00+01:00', work: null } }, entries, 4)).toBeNull();
+    expect(logic.redoOf(agent(), entries, 4), 'no snapshot to go back to').toBeNull();
+    expect(logic.redoOf(agent({ looking: true }), entries, 4), 'it only read').toEqual({ restores: false });
+    const checked: Entry[] = [...entries.slice(0, 2), { kind: 'user', text: '[Check] npm test failed' }, { kind: 'assistant', text: 'Fixed that.' }];
+    expect(logic.redoOf(idle, checked, 3), 'Vixen asked for it').toBeNull();
 });
 
 test('a task can be forked once it has started, and from before any message with a snapshot, even while it works', () => {

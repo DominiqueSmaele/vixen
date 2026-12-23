@@ -1,8 +1,9 @@
 //! What the Settings page changes, turned into commands and files.
 
-use crate::agents::AgentOptions;
+use crate::agents::{AgentOptions, ModelChoice};
 use crate::config::{self, Alert, Preferences};
-use crate::providers::{self, Provider};
+use crate::providers::{self, Endpoint, Provider};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ pub const LOGIN_ITEM_LABEL: &str = if cfg!(debug_assertions) { "be.vulpo.vixen.d
 
 /// The agent launch settings these preferences ask for. `key_of` reads a provider's key.
 pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl Fn(&str) -> Option<String>) -> AgentOptions {
-    let endpoints = all
+    let endpoints: HashMap<String, Endpoint> = all
         .iter()
         .filter(|provider| provider.enabled)
         .filter_map(|provider| {
@@ -26,7 +27,14 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
             Some((provider.id.clone(), providers::endpoint(provider, key.as_deref())?))
         })
         .collect();
+    let models = all
+        .iter()
+        .filter(|provider| provider.enabled && (providers::is_builtin(&provider.id) || endpoints.contains_key(&provider.id)))
+        .flat_map(|provider| provider.models.iter().map(|model| ModelChoice { provider: provider.id.clone(), model: model.clone() }))
+        .collect();
     AgentOptions {
+        models,
+        reviewer: preferences.reviewer.clone(),
         model: (!preferences.model.is_empty()).then(|| preferences.model.clone()),
         provider: (!providers::is_claude_code(&preferences.provider)).then(|| preferences.provider.clone()),
         permission_mode: preferences.permission_mode.clone(),
@@ -46,6 +54,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         code_map: preferences.code_map,
         pull_base: preferences.pull_base_branch,
         split_requests: preferences.split_requests,
+        tell_conflicts: preferences.tell_conflicts,
         auto_start_dev_servers: preferences.auto_start_dev_servers,
         runtime_context: preferences.runtime_context,
         update_coding_tools: preferences.update_coding_tools,
@@ -257,6 +266,10 @@ mod tests {
         assert_eq!(ids, ["local", "oa", "or"], "not the keyless, switched-off or Claude Code ones");
         assert_eq!(options.provider.as_deref(), Some("or"));
         assert_eq!(options.model.as_deref(), Some("openai/gpt-5"));
+
+        let mut offering: Vec<&str> = options.models.iter().map(|choice| choice.provider.as_str()).collect();
+        offering.dedup();
+        assert_eq!(offering, ["or", "oa"], "models only of providers that can run an agent; Ollama has none on yet");
     }
 
     const VIXENS: &str = "/Applications/Vixen.app/Contents/Resources/sounds";

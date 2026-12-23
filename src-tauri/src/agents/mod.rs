@@ -15,18 +15,22 @@ pub mod cli_updates;
 mod codex;
 pub mod commands;
 mod commit;
+pub mod comparison;
 pub mod diff;
 pub mod disk;
 pub mod environment;
 mod fork;
 mod gemini;
 pub mod git;
+pub mod handoff;
 mod limits;
 mod mcp_file;
 mod plan;
 mod projects;
 pub mod pull_request;
 mod queue;
+mod ratings;
+mod redo;
 mod review;
 mod savings;
 mod search;
@@ -53,6 +57,7 @@ pub use checkpoint::Checkpoint;
 use environment::{AgentEnv, Created, Database};
 pub use fork::{ForkedFrom, SessionFork};
 pub use projects::SCRATCH_ID;
+pub use ratings::{RatedReply, Writer};
 pub use search::ConversationHit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -328,9 +333,20 @@ pub struct Agent {
     /// then warns about every file both changed.
     #[serde(default)]
     pub conflicts: BTreeMap<String, Vec<String>>,
+    /// The conflicts it was last told of, by the other agent's id, so it hears of each once.
+    #[serde(default)]
+    #[ts(skip)]
+    pub told_conflicts: BTreeMap<String, Vec<String>>,
     /// Snapshots of its files from before each turn, to go back to.
     #[serde(default)]
     pub checkpoints: Vec<Checkpoint>,
+    /// The replies the user gave a thumbs up or down. None in agents saved before Vixen had them.
+    #[serde(default)]
+    pub ratings: Vec<RatedReply>,
+    /// The models its turns ran on, in order. Empty in agents saved before Vixen noted them.
+    #[serde(default)]
+    #[ts(skip)]
+    pub writers: Vec<Writer>,
     /// What Vixen tells the agent with the user's next message.
     #[serde(default)]
     pub note: Option<String>,
@@ -605,6 +621,10 @@ enum Sender {
     Vixen,
     /// Vixen, having a task the Claude limit stopped go on: only while it still waits.
     AfterLimit,
+    /// The user, asking again what the reply at `reply` answered: only while it is the last.
+    Redo {
+        reply: usize,
+    },
 }
 
 pub struct AgentManager {
@@ -727,8 +747,14 @@ pub struct AgentOptions {
     pub keep_awake: bool,
     /// Tasks the Claude limit stopped go on once it resets, and waiting ones start then.
     pub continue_after_limit: bool,
-    /// An agent picks the model of each Task subagent; otherwise they run on its own.
+    /// An agent picks the model of each Task subagent, and a lead of each worker; otherwise
+    /// they run on its own.
     pub subagents_pick_model: bool,
+    /// What reviewers run on; None is the model of the agent they review.
+    pub reviewer: Option<ModelChoice>,
+    /// Every model switched on in Settings, of the providers that can run agents: what a lead
+    /// may start a worker on.
+    pub models: Vec<ModelChoice>,
     /// Delete folders no task owns, when nothing in them would be lost.
     pub clear_leftover_folders: bool,
     /// Agents get the code map's tools, and Vixen keeps a map of each project's code.
@@ -739,6 +765,8 @@ pub struct AgentOptions {
     /// Agents the user started suggest one task per feature when asked for several at once,
     /// and start those tasks once the user agrees.
     pub split_requests: bool,
+    /// Agents hear when their changes conflict with another task's, and leads when their workers' do.
+    pub tell_conflicts: bool,
     /// Start a task's app when its worktree is ready and when it's opened, unless its
     /// project says otherwise.
     pub auto_start_dev_servers: bool,
@@ -772,10 +800,13 @@ impl Default for AgentOptions {
             keep_awake: false,
             continue_after_limit: true,
             subagents_pick_model: true,
+            reviewer: None,
+            models: Vec::new(),
             clear_leftover_folders: true,
             code_map: true,
             pull_base: false,
             split_requests: false,
+            tell_conflicts: true,
             auto_start_dev_servers: false,
             linear: None,
             runtime_context: false,
@@ -1397,7 +1428,10 @@ impl AgentManager {
             snapshot: String::new(),
             base_conflicts: None,
             conflicts: BTreeMap::new(),
+            told_conflicts: BTreeMap::new(),
             checkpoints: Vec::new(),
+            ratings: Vec::new(),
+            writers: Vec::new(),
             note: None,
             interrupted: false,
             limit_wait: None,
@@ -1554,6 +1588,7 @@ impl AgentManager {
         if let Some(first) = first {
             // The conversation's first message: nothing comes before it.
             self.keep_checkpoint(id, first, self.snapshot(id), None);
+            self.note_writer(id, first);
         }
         // Set up and running: the screen still shows "Setting up" until it hears so.
         self.emit_agent(id);
@@ -1573,17 +1608,18 @@ impl AgentManager {
 
     /// Send a follow-up. A stopped agent (after a restart, or a crash) is resumed first.
     pub fn send(self: &Arc<Self>, id: &str, text: &str) -> Result<(), String> {
-        self.send_message(id, text, &[], Sender::Vixen)
+        self.send_message(id, text, &[], &[], Sender::Vixen)
     }
 
     /// Send what the user wrote, with any images. Only this gives the check its tries again:
     /// a lead, reviewer or pull request telling the agent to fix it doesn't.
     pub fn send_from_user(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload]) -> Result<(), String> {
-        self.send_message(id, text, uploads, Sender::User)
+        self.send_message(id, text, uploads, &[], Sender::User)
     }
 
-    fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], sender: Sender) -> Result<(), String> {
-        let by_user = sender == Sender::User;
+    /// Send a message with new images (`uploads`) and ones the conversation has already (`kept`).
+    fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], kept: &[PathBuf], sender: Sender) -> Result<(), String> {
+        let by_user = matches!(sender, Sender::User | Sender::Redo { .. });
         let text = match text.trim() {
             "" if uploads.is_empty() => return Ok(()),
             "" => "Look at the attached image.",
@@ -1644,7 +1680,7 @@ impl AgentManager {
         // A message that starts a turn gets a snapshot of the files from before it; one sent
         // while the agent works joins that turn.
         let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
-        let images = self.store_images(id, uploads)?;
+        let images = [kept.to_vec(), self.store_images(id, uploads)?].concat();
         let started = self.update(id, |saved| {
             // Looked at again as it's set: another message may have started a turn meanwhile.
             if compact.is_some() && matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou) {
@@ -1653,6 +1689,12 @@ impl AgentManager {
             // The same for a task that goes on after the limit: a message sent meanwhile, or
             // the user cancelling it, ended the wait.
             if sender == Sender::AfterLimit && saved.agent.limit_wait.is_none() {
+                return None;
+            }
+            // And for a reply redone: only once, and not when the task went on meanwhile.
+            if let Sender::Redo { reply } = sender
+                && !(matches!(saved.agent.status, AgentStatus::Idle | AgentStatus::Failed) && redo::is_last_reply(&saved.transcript.entries, reply))
+            {
                 return None;
             }
             saved.agent.limit_wait = None;
@@ -1665,8 +1707,16 @@ impl AgentManager {
             }
             Some((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone()))
         })?;
-        let (index, after) = started.ok_or(if sender == Sender::AfterLimit { limits::NOT_WAITING } else { commands::COMPACT_WHILE_BUSY })?;
+        let (index, after) = started.ok_or(match sender {
+            Sender::AfterLimit => limits::NOT_WAITING,
+            Sender::Redo { .. } => redo::MOVED_ON,
+            Sender::User | Sender::Vixen => commands::COMPACT_WHILE_BUSY,
+        })?;
         self.keep_checkpoint(id, index, snapshot, after);
+        // One sent while the agent works joins a turn whose model is noted already.
+        if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
+            self.note_writer(id, index);
+        }
         self.emit_entry(id, index);
         // From idle, failed or asking: later events of the turn don't change the status
         // again, so the screen hears now that it works.
@@ -2917,6 +2967,10 @@ impl AgentManager {
         })?;
 
         let options = self.options.lock().unwrap().clone();
+        // Its approval may merge the task, so it only counts from the model picked for it.
+        if role == Role::Reviewer && options.resolve(choice.as_ref()).2 {
+            return Err("The provider this reviewer was started on is gone or switched off. Check it on the Settings page, then review again.".into());
+        }
         // Before anything else, so an agent that waits for its CLI's update starts afresh after.
         let cli = cli_updates::cli_of(options.runtime(choice.as_ref()));
         let lease = match cli {
@@ -3600,6 +3654,13 @@ impl AgentManager {
             return true;
         }
         false
+    }
+
+    /// Whether an agent only looked so far and isn't planning, so running its app sets up its
+    /// worktree.
+    pub fn may_set_up(&self, id: &str) -> bool {
+        let settings_mode = self.options.lock().unwrap().permission_mode.clone();
+        self.with_agent(id, |saved| saved.agent.looking && saved.agent.permission_mode.as_deref().unwrap_or(&settings_mode) != engine::plan::PLAN).unwrap_or(false)
     }
 
     /// Set up the worktree of an agent that was only looking, and say so for the agent. It
