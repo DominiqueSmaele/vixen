@@ -1756,6 +1756,106 @@ test('a comment typed on the diff stays out of the message being written, which 
     expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('Also add a test.');
 });
 
+/** Open the task `ready` on its changes, with the box to comment on its first line open. */
+async function openCommentBox(page: Page): Promise<void> {
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.activeElement?.id === 'comment-input'`, 'the comment box');
+}
+
+/** Have the agent finish an edit, and wait until Changes is drawn again because of it. */
+async function redrawAfterEdit(page: Page): Promise<void> {
+    await page.eval(`document.querySelector('#agent-body').firstElementChild.setAttribute('data-before', '')`);
+    await page.emit('agent-entry', {
+        agent_id: 'ready',
+        index: 4,
+        entry: { kind: 'tool', id: 't9', name: 'Edit', summary: 'cart.js', input: {}, output: 'Edited', is_error: false },
+    });
+    await page.waitFor(`document.querySelector('#agent-body').firstElementChild && !document.querySelector('[data-before]')`, 'the changes to be drawn again');
+}
+
+test('a comment being written keeps its text, focus and selection while the agent’s edits redraw the changes', async () => {
+    const page = await open();
+    await openCommentBox(page);
+    await page.type('Use </textarea><b>the</b> port.');
+    await page.eval(`document.querySelector('#comment-input').setSelectionRange(0, 3)`);
+    await redrawAfterEdit(page);
+    expect(await page.eval<string>('document.activeElement.id'), 'still typing in it').toBe('comment-input');
+    await page.type('Take');
+    expect(await page.eval<string>(`document.querySelector('#comment-input').value`), 'typing replaces what was selected').toBe('Take </textarea><b>the</b> port.');
+
+    // Another view and back.
+    await page.click('[data-agent-view="chat"]');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('#comment-input')?.value === 'Take </textarea><b>the</b> port.'`, 'the text to be there again');
+    await page.click('[data-action="add-comment"]');
+    expect(await page.text('.diff-comment')).toContain('Take </textarea><b>the</b> port.');
+});
+
+test('changes drawn again behind the palette leave the focus there, and the comment’s text in its box', async () => {
+    const page = await open();
+    await openCommentBox(page);
+    await page.type('Use the port.');
+    await page.press('k', { meta: true });
+    await page.waitFor(`document.activeElement?.closest('#palette')`, 'the palette');
+    await redrawAfterEdit(page);
+    expect(await page.eval<boolean>(`!!document.activeElement.closest('#palette')`), 'still in the palette').toBe(true);
+    expect(await page.eval<string>(`document.querySelector('#comment-input').value`)).toBe('Use the port.');
+});
+
+test('removing a comment, or starting on another line, keeps the text of the one being written', async () => {
+    const page = await open();
+    await openCommentBox(page);
+    await page.type('Fine.');
+    await page.press('Enter');
+    await page.click('[data-comment-side="old"]');
+    await page.type('Why remove this?');
+    await page.click('[data-remove-comment="0"]');
+    await page.waitFor(`!document.querySelector('[data-remove-comment]')`, 'the comment to go');
+    expect(await page.eval<string>(`document.querySelector('#comment-input').value`)).toBe('Why remove this?');
+    await page.click('[data-comment-line="3"]');
+    expect(await page.eval<string>(`document.querySelector('.diff-line:has([data-comment-line="3"]) + .diff-comments #comment-input')?.value`), 'it moved along').toBe(
+        'Why remove this?',
+    );
+});
+
+test('comments whose lines are gone from the changes move to the top, to send or remove', async () => {
+    const page = await open();
+    await openCommentBox(page);
+    await page.type('Fine.');
+    await page.press('Enter');
+    await page.click('[data-comment-side="old"]');
+    await page.type('Why remove this?');
+    await page.eval('window.vixenFake.diff([])');
+    await redrawAfterEdit(page);
+    expect(await page.text('.diff-stray')).toContain('Fine.');
+    expect(await page.text('.diff-stray')).toContain('server.js, removed line 2');
+    expect(await page.eval<string>('document.activeElement.id'), 'still typing in it').toBe('comment-input');
+    expect(await page.eval<string>(`document.querySelector('#comment-input').value`)).toBe('Why remove this?');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelectorAll('.diff-stray .diff-comment').length === 2`, 'both comments at the top');
+    await page.click('[data-action="send-comments"]');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the comments to be sent');
+    expect(JSON.stringify(await page.calls('send_to_agent'))).toContain('removed line 2 (`app.listen(3000);`): Why remove this?');
+});
+
+test('a long file opened to comment on stays open as the changes are drawn again', async () => {
+    const page = await open();
+    const lines = Array.from({ length: 401 }, (_, index) => ({ kind: 'added', old_number: null, new_number: index + 1, text: `line ${index + 1}` }));
+    const long = { path: 'long.js', old_path: null, status: 'added', binary: false, additions: 401, deletions: 0, hunks: [{ header: '@@ -0,0 +1,401 @@', lines }] };
+    await page.eval(`window.vixenFake.diff(${JSON.stringify([long])})`);
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-file summary');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.activeElement?.id === 'comment-input'`, 'the comment box, not folded away');
+    await page.type('Split this file.');
+    await redrawAfterEdit(page);
+    expect(await page.eval<string>('document.activeElement.id')).toBe('comment-input');
+    expect(await page.visible('#comment-input')).toBe(true);
+});
+
 test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
     const page = await open();
     await page.eval(`(async () => {

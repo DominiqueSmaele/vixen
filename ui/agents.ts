@@ -472,6 +472,7 @@ function archivedCard(task: ArchivedTask): string {
 // ---- Main pane -------------------------------------------------------------------
 
 function renderAgentMain(): void {
+    const place = commentBoxPlace();
     const main = need('#agent-main');
     const agent = selectedAgent();
 
@@ -535,7 +536,7 @@ function renderAgentMain(): void {
         renderTranscript(true);
         autosize($<HTMLTextAreaElement>('#agent-input'));
     } else {
-        renderDiff();
+        renderDiff({ place });
     }
 }
 
@@ -2159,7 +2160,22 @@ function noteActivity(agentId: string, latest: Entry | null, redraw = true): voi
 
 const fileStatusLetters: Record<FileStatus, string> = { added: 'A', deleted: 'D', modified: 'M', renamed: 'R' };
 
-function renderDiff(): void {
+/** Where the user is in the box for a diff comment: whether they're typing in it, what is selected, and how far down the window it is. */
+type CommentBoxPlace = { typing: boolean; start: number; end: number; top: number };
+
+/** The comment box as it is on screen, to put the user back in it once it's drawn again; null while there is none. */
+function commentBoxPlace(): CommentBoxPlace | null {
+    const box = $<HTMLTextAreaElement>('#comment-input');
+    if (!box) return null;
+    return { typing: document.activeElement === box, start: box.selectionStart, end: box.selectionEnd, top: box.getBoundingClientRect().top };
+}
+
+/**
+ * Draw the changes. The comment being written keeps its text, and its caret if the user was
+ * typing in it; `focusComment` puts them in its box, as when they just opened it. Otherwise the
+ * focus stays where it is: this also runs while the agent works.
+ */
+function renderDiff({ focusComment = false, place = commentBoxPlace() }: { focusComment?: boolean; place?: CommentBoxPlace | null } = {}): void {
     const body = $('#agent-body');
     const agent = selectedAgent();
     if (!body || !agent || agentState.view !== 'changes') return;
@@ -2187,18 +2203,21 @@ function renderDiff(): void {
             body.innerHTML = '<div class="task-empty"><span class="spinner"></span> Loading changes…</div>';
             return;
         case 'empty':
-            body.innerHTML = empty('No changes yet', 'No changes yet.');
-            return;
         case 'files':
             break;
     }
     if (!files) return;
 
-    const totals = Agents.diffTotals(files);
     const comments = agentState.diffComments[agent.id] ?? [];
-    // Keep the place and the files the user folded across the redraw.
+    const stray = strayCommentsHtml(files, comments, agent);
+    if (!files.length && !stray) {
+        body.innerHTML = empty('No changes yet', 'No changes yet.');
+        return;
+    }
+    const totals = Agents.diffTotals(files);
+    // Keep the place and the files the user folded or opened across the redraw.
     const scroll = body.scrollTop;
-    const folded = new Set([...body.querySelectorAll<HTMLElement>('details.diff-file:not([open]) > summary')].map((summary) => summary.dataset.path));
+    const opened = new Map([...body.querySelectorAll<HTMLDetailsElement>('details.diff-file')].map((file) => [file.querySelector('summary')?.dataset.path, file.open]));
     body.innerHTML = `
         <div class="diff">
             <div class="diff-summary">
@@ -2208,13 +2227,58 @@ function renderDiff(): void {
                 ${comments.length ? `<button class="button button-primary diff-send" data-action="send-comments">Send ${comments.length === 1 ? 'comment' : `${comments.length} comments`}</button>` : '<span class="diff-tip">Comment on a line with the + beside it</span>'}
                 <button class="button button-ghost" data-action="refresh-diff">Refresh</button>
             </div>
+            ${stray}
             ${files.map((file) => fileDiffHtml(file, comments)).join('')}
         </div>`;
-    body.querySelectorAll<HTMLElement>('details.diff-file > summary').forEach((summary) => {
-        if (folded.has(summary.dataset.path) && summary.parentElement instanceof HTMLDetailsElement) summary.parentElement.open = false;
+    body.querySelectorAll<HTMLDetailsElement>('details.diff-file').forEach((file) => {
+        file.open = opened.get(file.querySelector('summary')?.dataset.path) ?? file.open;
     });
     body.scrollTop = scroll;
-    body.querySelector<HTMLTextAreaElement>('#comment-input')?.focus();
+
+    const box = body.querySelector<HTMLTextAreaElement>('#comment-input');
+    autosize(box);
+    if (!box || !(focusComment || place?.typing)) return;
+    if (place?.typing) {
+        // Lines that came or went above the box don't move it while it's typed in.
+        body.scrollTop += box.getBoundingClientRect().top - place.top;
+        box.focus({ preventScroll: true });
+    } else {
+        box.focus();
+    }
+    box.setSelectionRange(place?.start ?? box.value.length, place?.end ?? box.value.length);
+}
+
+function diffCommentHtml(comment: DiffComment, index: number, where = ''): string {
+    return `<div class="diff-comment"><span>${where}${escapeHtml(comment.text)}</span><button class="link-button" data-remove-comment="${index}">Remove</button></div>`;
+}
+
+/** The box a comment is written in, with its text so far. */
+function commentEditorHtml(text: string): string {
+    return `
+        <div class="diff-comment-editor">
+            <textarea class="input" id="comment-input" rows="2" placeholder="What should the agent change here?">${escapeHtml(text)}</textarea>
+            <div class="diff-comment-actions">
+                <button class="button button-ghost" data-action="cancel-comment">Cancel</button>
+                <button class="button button-primary" data-action="add-comment">Add comment</button>
+            </div>
+        </div>`;
+}
+
+/**
+ * The comments whose line is no longer in the changes, and the one being written if its line
+ * went: they stay at the top, to send, finish or remove. Empty when every line is still there.
+ */
+function strayCommentsHtml(files: FileDiff[], comments: DiffComment[], agent: AgentView): string {
+    const where = (comment: DiffComment) => `<span class="diff-stray-line mono">${escapeHtml(comment.path)}, ${escapeHtml(Agents.lineName(comment))}</span>`;
+    const stray = comments.flatMap((comment, index) => (Agents.lineInDiff(files, comment) ? [] : [diffCommentHtml(comment, index, where(comment))]));
+    const draft = agentState.commentDraft;
+    if (draft?.agentId === agent.id && draft.text.trim() && !Agents.lineInDiff(files, draft)) stray.push(where(draft) + commentEditorHtml(draft.text));
+    if (!stray.length) return '';
+    return `
+        <div class="diff-stray">
+            <div class="diff-tip">Comments on lines no longer in the changes</div>
+            ${stray.join('')}
+        </div>`;
 }
 
 /** The comments on one diff line, and the box to write one if it's open there. */
@@ -2225,18 +2289,8 @@ function lineCommentsHtml(file: FileDiff, line: Line, comments: DiffComment[]): 
     if (!here.length && !writing) return '';
     return `
         <tr class="diff-comments"><td colspan="4">
-            ${here.map(({ comment, index }) => `<div class="diff-comment"><span>${escapeHtml(comment.text)}</span><button class="link-button" data-remove-comment="${index}">Remove</button></div>`).join('')}
-            ${
-                writing
-                    ? `<div class="diff-comment-editor">
-                           <textarea class="input" id="comment-input" rows="2" placeholder="What should the agent change here?"></textarea>
-                           <div class="diff-comment-actions">
-                               <button class="button button-ghost" data-action="cancel-comment">Cancel</button>
-                               <button class="button button-primary" data-action="add-comment">Add comment</button>
-                           </div>
-                       </div>`
-                    : ''
-            }
+            ${here.map(({ comment, index }) => diffCommentHtml(comment, index)).join('')}
+            ${writing ? commentEditorHtml(agentState.commentDraft?.text ?? '') : ''}
         </td></tr>`;
 }
 
@@ -3302,13 +3356,16 @@ function bindAgentEvents(): void {
         if (target.dataset.panelMenu && agent) openPanelMenu(target, agent);
         if (target.dataset.commentLine && agent) {
             const { commentPath: path = '', commentSide: side, commentCode: code = '' } = target.dataset;
-            agentState.commentDraft = { agentId: agent.id, path, line: Number(target.dataset.commentLine), side: side === 'old' ? 'old' : 'new', code, text: '' };
-            renderDiff();
+            // Text already written for another line of this diff moves along rather than being lost.
+            const text = agentState.commentDraft?.agentId === agent.id ? agentState.commentDraft.text : '';
+            agentState.commentDraft = { agentId: agent.id, path, line: Number(target.dataset.commentLine), side: side === 'old' ? 'old' : 'new', code, text };
+            renderDiff({ focusComment: true });
             return;
         }
         if (target.dataset.removeComment !== undefined && agent) {
             agentState.diffComments[agent.id] = (agentState.diffComments[agent.id] ?? []).filter((_, index) => index !== Number(target.dataset.removeComment));
-            renderDiff();
+            // The button that had the focus is gone: back to the comment being written, if any.
+            renderDiff({ focusComment: true });
             return;
         }
         if (target.dataset.removeAttachment !== undefined) {
