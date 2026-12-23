@@ -1,9 +1,11 @@
 //! The git plumbing behind agents: one worktree and branch per agent, a diff
 //! against where it started, and commit → rebase → fast-forward → push to finish.
 
+use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Given to every git command Vixen runs. It runs them outside the sandbox, in worktrees that
 /// agents' commands change, so it never starts the file watcher a repository's settings name.
@@ -372,13 +374,25 @@ pub fn current_branch(repo: &Path) -> Result<String, String> {
     run(repo, &["symbolic-ref", "--short", "HEAD"]).map(|branch| branch.trim().to_string()).map_err(|_| "The project isn't on a branch (detached HEAD).".to_string())
 }
 
+/// The lock on `repo`'s list of worktrees. Git reads all of them when it adds or removes one or
+/// deletes a branch, and fails on one another git is still writing: Vixen changes the list one
+/// at a time per repository. Held only in this file, never while another repository's is wanted.
+fn worktrees_of(repo: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    let repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    LOCKS.lock().unwrap().entry(repo).or_default().clone()
+}
+
 /// Create `worktree` on a new `branch` from the tip of `base`, returning the commit it started from.
 pub fn create_worktree(repo: &Path, worktree: &Path, branch: &str, base: &str) -> Result<String, String> {
     if let Some(parent) = worktree.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let worktree_arg = worktree.to_string_lossy();
+    let list = worktrees_of(repo);
+    let changing = list.lock().unwrap();
     run(repo, &["worktree", "add", "-b", branch, &worktree_arg, base])?;
+    drop(changing);
     Ok(run(worktree, &["rev-parse", "HEAD"])?.trim().to_string())
 }
 
@@ -684,12 +698,16 @@ pub fn push(repo: &Path, branch: &str) -> Result<String, String> {
 /// Remove the worktree folder and its branch, ignoring parts that are already gone.
 pub fn remove_worktree(repo: &Path, worktree: &Path, branch: &str) -> Result<(), String> {
     remove_worktree_folder(repo, worktree)?;
+    let list = worktrees_of(repo);
+    let _changing = list.lock().unwrap();
     let _ = run(repo, &["branch", "-D", branch]);
     Ok(())
 }
 
 /// Remove the worktree folder but keep its branch, so a worktree can be made on it again.
 pub fn remove_worktree_folder(repo: &Path, worktree: &Path) -> Result<(), String> {
+    let list = worktrees_of(repo);
+    let _changing = list.lock().unwrap();
     if worktree.exists() {
         let worktree_arg = worktree.to_string_lossy();
         if run(repo, &["worktree", "remove", "--force", &worktree_arg]).is_err() {
@@ -706,7 +724,10 @@ pub fn add_worktree(repo: &Path, worktree: &Path, branch: &str) -> Result<String
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let worktree_arg = worktree.to_string_lossy();
+    let list = worktrees_of(repo);
+    let changing = list.lock().unwrap();
     run(repo, &["worktree", "add", &worktree_arg, branch])?;
+    drop(changing);
     Ok(run(worktree, &["rev-parse", "HEAD"])?.trim().to_string())
 }
 
@@ -746,7 +767,6 @@ pub fn slugify(text: &str) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     /// A throwaway repository with one commit on `main`.
     pub struct TestRepo {
@@ -1184,6 +1204,32 @@ pub mod tests {
         // What Vixen's setting prevents: plain git runs it.
         Command::new("git").args(["status", "--porcelain"]).current_dir(&test.repo).output().unwrap();
         assert!(ran.exists(), "git without the setting runs the watcher, so the test can tell");
+    }
+
+    #[test]
+    fn worktrees_of_one_repository_made_and_removed_at_once_all_succeed() {
+        let test = TestRepo::new("at-once");
+        let failed: Vec<String> = std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..12)
+                .map(|number| {
+                    let (repo, worktree, branch) = (&test.repo, test.worktree(&number.to_string()), format!("vixen/{number}"));
+                    scope.spawn(move || {
+                        for _ in 0..3 {
+                            create_worktree(repo, &worktree, &branch, "main")?;
+                            remove_worktree_folder(repo, &worktree)?;
+                            add_worktree(repo, &worktree, &branch)?;
+                            remove_worktree(repo, &worktree, &branch)?;
+                            if has_branch(repo, &branch) {
+                                return Err(format!("{branch} stayed behind"));
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            tasks.into_iter().filter_map(|task| task.join().unwrap().err()).collect()
+        });
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     #[test]
