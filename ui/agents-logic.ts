@@ -170,10 +170,11 @@ function formatTokens(count: number | null | undefined): string {
 }
 
 /** How full a chat is, as its composer shows it. */
-type ContextMeter = {
+export type ContextMeter = {
     /** "42%", or "63k" while nothing says how much fits. */
     label: string;
-    title: string;
+    /** "63k of 150k tokens". */
+    used: string;
     /** 0 to 100; null while nothing says how much fits. */
     percent: number | null;
     /** Nearly full: it will be summarized soon. */
@@ -187,10 +188,18 @@ const CONTEXT_HIGH = 80;
 function contextMeter(context: Context | null | undefined): ContextMeter | null {
     if (!context || context.used <= 0) return null;
     const used = formatTokens(context.used);
-    if (!context.limit) return { label: used, title: `${used} tokens in this chat`, percent: null, high: false };
+    if (!context.limit) return { label: used, used: `${used} tokens in this chat`, percent: null, high: false };
     // Rounded down, so it says 100% only once it's full.
     const percent = Math.min(100, Math.floor((context.used / context.limit) * 100));
-    return { label: `${percent}%`, title: `${used} of ${formatTokens(context.limit)} tokens. Summarized automatically when full.`, percent, high: percent >= CONTEXT_HIGH };
+    return { label: `${percent}%`, used: `${used} of ${formatTokens(context.limit)} tokens`, percent, high: percent >= CONTEXT_HIGH };
+}
+
+/** What summarizing the chat now waits for; empty when it can be done, null when it can't be asked for at all. */
+function summarizeWaits(agent: AgentView): string | null {
+    // Gemini only summarizes by itself.
+    if (agent.runtime === 'gemini') return null;
+    if (agent.limit_wait) return 'Possible once the Claude limit resets.';
+    return ['idle', 'failed'].includes(agent.status) ? '' : 'Possible once the agent’s turn ends.';
 }
 
 /** What the code map saved a chat, as "12k tokens · $0.05", or "Nothing yet". */
@@ -1163,6 +1172,7 @@ export {
     tokenTotal,
     tokenBreakdown,
     contextMeter,
+    summarizeWaits,
     savedLabel,
     statusInfo,
     needsAttention,

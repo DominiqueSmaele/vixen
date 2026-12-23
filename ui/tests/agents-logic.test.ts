@@ -78,7 +78,7 @@ test('the context meter says how full a chat is, and stands out once it is nearl
     expect(logic.contextMeter({ used: 0, limit: 1000 })).toBeNull();
     expect(logic.contextMeter({ used: 63_000, limit: 150_000 })).toEqual({
         label: '42%',
-        title: '63k of 150k tokens. Summarized automatically when full.',
+        used: '63k of 150k tokens',
         percent: 42,
         high: false,
     });
@@ -86,7 +86,16 @@ test('the context meter says how full a chat is, and stands out once it is nearl
     expect(logic.contextMeter({ used: 120_000, limit: 150_000 })?.high).toBe(true);
     expect(logic.contextMeter({ used: 149_999, limit: 150_000 })?.label, 'not full yet').toBe('99%');
     expect(logic.contextMeter({ used: 200_000, limit: 150_000 })?.percent, 'never past full').toBe(100);
-    expect(logic.contextMeter({ used: 63_000, limit: null }), 'a model of unknown size').toEqual({ label: '63k', title: '63k tokens in this chat', percent: null, high: false });
+    expect(logic.contextMeter({ used: 63_000, limit: null }), 'a model of unknown size').toEqual({ label: '63k', used: '63k tokens in this chat', percent: null, high: false });
+});
+
+test('a chat can be summarized between turns, and never by asking Gemini', () => {
+    expect(logic.summarizeWaits(agent({ status: 'idle' }))).toBe('');
+    expect(logic.summarizeWaits(agent({ status: 'failed' }))).toBe('');
+    expect(logic.summarizeWaits(agent({ status: 'working' }))).toMatch(/turn ends/);
+    expect(logic.summarizeWaits(agent({ status: 'needs_you' }))).toMatch(/turn ends/);
+    expect(logic.summarizeWaits(agent({ status: 'idle', limit_wait: { until: 1, whole_plan: true } })), 'summarizing would end the wait').toMatch(/limit resets/);
+    expect(logic.summarizeWaits(agent({ status: 'idle', runtime: 'gemini' }))).toBeNull();
 });
 
 test('what the code map saved a chat reads as tokens, with dollars from a cent, and says so while it saved nothing', () => {

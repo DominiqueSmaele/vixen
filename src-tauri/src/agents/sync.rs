@@ -31,28 +31,29 @@ impl AgentManager {
     }
 
     pub(super) async fn measure(&self, id: &str) -> Result<(), String> {
+        let this = self.this.upgrade().ok_or("Vixen is closing.")?;
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || this.measure_now(&id)).await.map_err(|e| e.to_string())?
+    }
+
+    /// `measure`, waiting for git on this thread.
+    pub(super) fn measure_now(&self, id: &str) -> Result<(), String> {
         let agent = self.agent(id)?;
         if agent.base_commit.is_empty() || agent.role == Role::Reviewer || agent.archived.is_some() {
             return Ok(());
         }
-        let (worktree, measured, base_branch) = (agent.worktree.clone(), agent.base_commit.clone(), agent.base_branch.clone());
-        let base_commit = measured.clone();
-        let (standing, files, snapshot, base_conflicts) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let standing = git::standing(&worktree, &measured, &base_branch)?;
-            let files = git::changed_files(&worktree, &standing.merge_base)?;
-            let snapshot = git::snapshot(&worktree).unwrap_or_default();
-            // Only files both changed can conflict; git can't tell without a snapshot.
-            let base_conflicts = if !standing.base_files.iter().any(|file| files.contains(file)) {
-                Some(Vec::new())
-            } else if snapshot.is_empty() {
-                None
-            } else {
-                git::conflicts(&worktree, &snapshot, &base_branch).ok()
-            };
-            Ok((standing, files, snapshot, base_conflicts))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        let (worktree, base_commit, base_branch) = (agent.worktree, agent.base_commit, agent.base_branch);
+        let standing = git::standing(&worktree, &base_commit, &base_branch)?;
+        let files = git::changed_files(&worktree, &standing.merge_base)?;
+        let snapshot = git::snapshot(&worktree).unwrap_or_default();
+        // Only files both changed can conflict; git can't tell without a snapshot.
+        let base_conflicts = if !standing.base_files.iter().any(|file| files.contains(file)) {
+            Some(Vec::new())
+        } else if snapshot.is_empty() {
+            None
+        } else {
+            git::conflicts(&worktree, &snapshot, &base_branch).ok()
+        };
 
         // Not a change the user made: saved without counting as activity.
         let changed = self.change(id, false, |saved| {
@@ -82,7 +83,7 @@ impl AgentManager {
         if changed {
             self.emit_agent(id);
         }
-        self.find_conflicts(id).await
+        self.find_conflicts(id)
     }
 
     /// Merge the agent's work in memory with that of every other agent of its project that changed
@@ -91,7 +92,7 @@ impl AgentManager {
     /// Each pair is written only while both agents' snapshots are still the ones merged, checked
     /// under one lock. Every measure saves its own snapshot before it reads the others', so of two
     /// agents measured at once, at least one merges both latest snapshots and writes the pair.
-    async fn find_conflicts(&self, id: &str) -> Result<(), String> {
+    fn find_conflicts(&self, id: &str) -> Result<(), String> {
         let (worktree, mine, others) = {
             let agents = self.agents.lock().unwrap();
             let me = &agents.get(id).ok_or_else(|| "That agent no longer exists.".to_string())?.agent;
@@ -103,20 +104,15 @@ impl AgentManager {
                 .collect();
             (me.worktree.clone(), me.snapshot.clone(), others)
         };
-        let mine_merged = mine.clone();
         // None for an agent that shares no files, or when git can't tell: the screen then goes by
         // the files both changed.
-        let found: Vec<(String, String, Option<Vec<String>>)> = tokio::task::spawn_blocking(move || {
-            others
-                .into_iter()
-                .map(|(other, theirs, overlaps)| {
-                    let conflicts = (overlaps && !mine_merged.is_empty() && !theirs.is_empty()).then(|| git::conflicts(&worktree, &mine_merged, &theirs).ok()).flatten();
-                    (other, theirs, conflicts)
-                })
-                .collect()
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let found: Vec<(String, String, Option<Vec<String>>)> = others
+            .into_iter()
+            .map(|(other, theirs, overlaps)| {
+                let conflicts = (overlaps && !mine.is_empty() && !theirs.is_empty()).then(|| git::conflicts(&worktree, &mine, &theirs).ok()).flatten();
+                (other, theirs, conflicts)
+            })
+            .collect();
 
         let mut changed = std::collections::BTreeSet::new();
         {

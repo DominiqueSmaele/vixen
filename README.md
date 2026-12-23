@@ -39,7 +39,7 @@
 - **Pick your agent:** Claude Code, or Vixen's own engine on Anthropic, OpenAI, Google Gemini, Mistral, xAI, DeepSeek, Moonshot, Groq, OpenRouter, Ollama or any compatible API.
 - **Each task gets its own worktree and branch,** set up the first time the agent changes something, so a quick question costs nothing.
 - **Each task gets its own app, too:** a database, a port with a preview, and an inbox for the mail it sends.
-- **Teams:** a lead agent splits work between workers, and a reviewer checks it before it's merged. Vixen warns you when two agents touch the same files, and tasks can wait in a queue to start after another one merges.
+- **Teams:** a lead agent splits work between workers, and a reviewer checks it before it's merged. Vixen warns you, and the agents, when their changes conflict, and tasks can wait in a queue to start after another one merges.
 - **Safe by default:** commands on Vixen's tools run in a sandbox that keeps writes inside the worktree (Codex uses its own). You set per-project allow and never rules, every turn is a checkpoint you can restore, and each agent has a spending limit.
 - **Work through the night:** a task the Claude limit stops goes on by itself once the limit resets, and queued tasks start then too.
 - **Review the change** with inline comments that go back to the agent, then commit, merge or open a pull request. Vixen tells the agent about failed checks and review comments on its pull request. It can archive the task once that's merged on GitHub.

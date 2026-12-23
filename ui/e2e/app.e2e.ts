@@ -250,12 +250,12 @@ test('the + menu turns on Lead and Start after as chips that turn them off again
     expect((await page.calls('create_agent'))[0]).toMatchObject({ lead: false, after: 'ready' });
 });
 
-test('an open agent’s bar holds only the model and send until its mode is changed', async () => {
+test('an open agent’s bar holds only the context, the model and send until its mode is changed', async () => {
     const page = await open({}, { width: 1000, height: 700 });
     await openTask(page, 'ready');
     await page.waitFor(`document.querySelector('#agent-composer')`);
     const controls = await page.eval<number>(`document.querySelectorAll('#agent-composer .composer-bar :is(button, .dropdown)').length`);
-    expect(controls, 'the model picker and send').toBe(3);
+    expect(controls, 'the context meter, the model picker and send').toBe(5);
     await page.click('#model-slot [data-agent-model-menu]');
     await page.click('[data-agent-permission="default"]');
     await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the mode chip');
@@ -270,17 +270,44 @@ test('the context meter fills as the chat grows, keeps what is being typed, and 
     const page = await open({ agents: [chat] }, { width: 1000, height: 700 });
     await openTask(page, 'chat');
     await page.waitFor(`document.querySelector('#agent-composer')`);
-    expect(await page.eval<boolean>(`!!document.querySelector('.context-meter')`), 'nothing before the first reply').toBe(false);
+    expect(await page.eval<boolean>(`!!document.querySelector('.context-picker')`), 'nothing before the first reply').toBe(false);
     await page.eval(`document.querySelector('#agent-input').value = 'Half a thought'`);
 
     await page.emit('agent-changed', { ...chat, context: { used: 135_000, limit: 150_000 } });
-    await page.waitFor(`document.querySelector('.context-meter.high')?.innerText.includes('90%')`, 'a nearly full meter');
-    expect(await page.eval<string>(`document.querySelector('.context-meter').title`)).toBe('135k of 150k tokens. Summarized automatically when full.');
+    await page.waitFor(`document.querySelector('.context-picker.high')?.innerText.includes('Context 90%')`, 'a nearly full meter');
     expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('Half a thought');
     expect(await page.clipped('#agent-composer')).toEqual([]);
 
     await page.emit('agent-changed', { ...chat, context: { used: 6000, limit: 150_000 } });
-    await page.waitFor(`document.querySelector('.context-meter:not(.high)')?.innerText.includes('4%')`, 'the emptied meter');
+    await page.waitFor(`document.querySelector('.context-picker:not(.high)')?.innerText.includes('4%')`, 'the emptied meter');
+});
+
+test('clicking the context meter says what it is and summarizes the chat, keeping what is being typed', async () => {
+    const chat = agent({ id: 'chat', project_id: 'shop', title: 'Long chat', status: 'idle', base_commit: 'abc123', context: { used: 272_000, limit: 400_000 } });
+    const page = await open({ agents: [chat] }, { width: 1000, height: 700 });
+    await openTask(page, 'chat');
+    await page.click('[data-context-menu]');
+    expect(await page.text('.context-menu-panel')).toContain('272k of 400k tokens');
+    expect(await page.onTop('[data-summarize]'), 'the panel isn’t cut off').toBe(true);
+    const inside = `(() => { const panel = document.querySelector('.context-menu-panel').getBoundingClientRect(); return panel.left >= document.querySelector('#task-pane').getBoundingClientRect().right && panel.right <= innerWidth; })()`;
+    expect(await page.eval<boolean>(inside), 'nor over the task list').toBe(true);
+    await page.click('.crumb-title');
+    await page.waitFor(`!document.querySelector('.context-menu-panel')`, 'a click elsewhere to close it');
+    expect(await page.calls('send_to_agent'), 'looking sends nothing').toEqual([]);
+
+    await page.click('[data-context-menu]');
+    await page.emit('agent-changed', { ...chat, status: 'working', running: true });
+    await page.waitFor(`document.querySelector('[data-summarize]')?.disabled`, 'no summarizing during a turn');
+    await page.emit('agent-changed', chat);
+    await page.waitFor(`document.querySelector('[data-summarize]')?.disabled === false`, 'the turn to end');
+    await page.eval(`document.querySelector('#agent-input').value = 'Half a thought'`);
+    await page.click('[data-summarize]');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the chat to be summarized');
+    expect((await page.calls('send_to_agent'))[0]).toEqual({ id: 'chat', text: '/compact', images: [] });
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('Half a thought');
+    expect(await page.eval<boolean>(`!!document.querySelector('.context-menu-panel')`)).toBe(false);
+    await page.click('[data-context-menu]');
+    await page.waitFor(`document.getAnimations().every((animation) => !animation.effect?.target?.matches?.('.context-menu-panel'))`, 'the panel to have faded in');
 });
 
 test('the model button shows the provider’s mark and the version an alias last ran on', async () => {
@@ -843,11 +870,11 @@ test('Vixen is added to coding agents outside it from Settings, and the row says
     expect((await page.calls('set_coding_agents_mcp')).at(-1)).toEqual({ enabled: false });
 });
 
-test('splitting big requests and pulling before a task starts are on until turned off in Settings', async () => {
+test('splitting big requests, telling agents about conflicts and pulling before a task starts are on until turned off in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
     await page.click('[data-section="agents"]');
-    for (const key of ['split_requests', 'pull_base_branch']) {
+    for (const key of ['split_requests', 'tell_conflicts', 'pull_base_branch']) {
         expect(await page.eval(`document.querySelector('[data-toggle-pref="${key}"]').getAttribute('aria-checked')`), key).toBe('true');
         await page.click(`[data-toggle-pref="${key}"]`);
         await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.${key} === false)`, `${key} to be turned off`);
@@ -874,6 +901,31 @@ test('the subagent model and clearing leftover folders can be changed in Setting
     await page.click('[data-section="storage"]');
     await page.click('[data-toggle-pref="clear_leftover_folders"]');
     await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.clear_leftover_folders === false)`, 'clearing to be turned off');
+});
+
+test('reviewers get a model of their own in Settings, and go back to the task’s', async () => {
+    const page = await open({
+        kinds: [kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true })],
+        providers: [
+            provider({
+                id: 'claude_code',
+                kind: 'claude_code',
+                name: 'Claude Code',
+                models: ['opus'],
+                available: [{ id: 'opus', name: 'Opus', custom: false }],
+            }),
+        ],
+    });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    expect(await page.text('[data-dropdown-reviewer]')).toContain('Same as the task');
+    await page.click('[data-dropdown-reviewer]');
+    await page.click('.dropdown.open [data-reviewer-choice="claude_code|opus"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.reviewer?.model === 'opus')`, 'the reviewer model to be saved');
+    await page.waitFor(`document.querySelector('[data-dropdown-reviewer]').innerText.includes('Opus')`, 'the pick to show');
+    await page.click('[data-dropdown-reviewer]');
+    await page.click('.dropdown.open [data-reviewer-choice=""]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1).args.preferences.reviewer === null`, 'the task’s model again');
 });
 
 test('a schedule is made in Settings, switched off, run at once and removed', async () => {

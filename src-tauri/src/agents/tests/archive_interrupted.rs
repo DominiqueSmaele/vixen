@@ -229,7 +229,7 @@ async fn a_worktree_that_wont_go_leaves_the_task_archived_and_restorable_with_it
 async fn team(fixture: &Fixture) -> (String, Agent, String) {
     let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
     fixture.wait_for(&lead, AgentStatus::Idle).await;
-    let worker = fixture.manager.spawn(&lead, "please-write a file", false).unwrap().agent.id;
+    let worker = fixture.manager.spawn(&lead, "please-write a file", false, None).unwrap().agent.id;
     fixture.wait_for(&worker, AgentStatus::Idle).await;
     fixture.wait_until(|| user_texts(&fixture.manager.transcript(&lead).unwrap()).len() == 2).await;
     fixture.wait_for(&lead, AgentStatus::Idle).await;

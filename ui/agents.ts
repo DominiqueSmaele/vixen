@@ -51,7 +51,7 @@ type CommentDraft = DiffComment & { agentId: string };
 type PlanDraft = { mode: string | null; feedback: string; edit: string | null };
 
 /** The composer's menus. */
-type Menu = 'model' | 'project';
+type Menu = 'model' | 'project' | 'context';
 
 /** What the Settings page announces when the models agents can use change. */
 type ProvidersChanged = { providers: Provider[]; kinds: Kind[]; preferences: Preferences; clis: CliView[] };
@@ -643,16 +643,42 @@ function composerHtml(agent: AgentView): string {
         </form>`;
 }
 
-/** How full the chat is: a ring that fills up until the chat is summarized. */
+/** How full the chat is, beside the model that reads it: opens what that means, and summarizing it now. */
 function contextMeterHtml(agent: AgentView | null): string {
     const meter = Agents.contextMeter(agent?.context);
-    if (!meter) return '';
+    if (!agent || !meter) return '';
+    const open = agentState.openMenu === 'context';
     const ring =
         meter.percent === null
             ? ''
-            : `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle class="context-fill" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray="${meter.percent} 100"/></svg>`;
-    const role = meter.percent === null ? '' : ` role="meter" aria-label="Context" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${meter.percent}"`;
-    return `<span class="context-meter ${meter.high ? 'high' : ''}"${role} title="${escapeHtml(meter.title)}">${ring}${escapeHtml(meter.label)}</span>`;
+            : `<svg class="context-ring" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle class="context-fill" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray="${meter.percent} 100"/></svg>`;
+    return `
+        <div class="dropdown context-picker ${meter.high ? 'high' : ''} ${open ? 'open' : ''}">
+            <button type="button" class="dropdown-button" data-context-menu="1" aria-haspopup="dialog" aria-expanded="${open}" title="${escapeHtml(meter.used)}">${ring}<span>Context ${escapeHtml(meter.label)}</span></button>
+            ${open ? contextMenuHtml(agent, meter) : ''}
+        </div>`;
+}
+
+function contextMenuHtml(agent: AgentView, meter: Agents.ContextMeter): string {
+    const waits = Agents.summarizeWaits(agent);
+    const bar =
+        meter.percent === null
+            ? ''
+            : `<div class="context-bar" role="meter" aria-label="Context" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${meter.percent}"><span style="width: ${meter.percent}%"></span></div>`;
+    return `
+        <div class="dropdown-menu context-menu-panel" role="dialog" aria-label="Context">
+            <div class="context-head"><strong>Context</strong><span>${escapeHtml(meter.used)}</span></div>
+            ${bar}
+            <p>What the agent remembers of this chat. Summarized automatically when full.</p>
+            ${waits === null ? '' : `<button type="button" class="button" data-summarize="1" ${waits ? 'disabled' : ''} title="${escapeHtml(waits)}">Summarize Now</button>`}
+        </div>`;
+}
+
+/** Have the agent summarize its chat now, leaving what's being typed where it is. */
+async function summarizeChat(agent: AgentView): Promise<void> {
+    agentState.openMenu = null;
+    renderPickers();
+    await once(`send:${agent.id}`, () => call('send_to_agent', { id: agent.id, text: '/compact', images: [] }));
 }
 
 function statusLineHtml(agent: AgentView): string {
@@ -1610,6 +1636,7 @@ function renderPickers(): void {
     const slots: [string, (agent: AgentView | null) => string][] = [
         ['#project-slot', () => projectPickerHtml(newTaskProject())],
         ['#chips-slot', () => composerChipsHtml(newTaskProject())],
+        ['#context-slot', contextMeterHtml],
         ['#permission-slot', permissionChipHtml],
         ['#model-slot', modelPickerHtml],
     ];
@@ -3398,6 +3425,14 @@ function bindAgentEvents(): void {
             pickEffort(target.dataset.agentEffort).catch(() => {});
             return;
         }
+        if (target.dataset.contextMenu) {
+            toggleMenu('context');
+            return;
+        }
+        if (target.dataset.summarize) {
+            if (agent) summarizeChat(agent).catch(() => {});
+            return;
+        }
         if (target.dataset.agentModelMenu) {
             toggleMenu('model');
             return;
@@ -3664,7 +3699,7 @@ function bindAgentEvents(): void {
         if (event instanceof CustomEvent) takeModelChoices(event.detail as ProvidersChanged);
     });
     document.addEventListener('click', (event) => {
-        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker, .mode-chip, .access-button')) {
+        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker, .context-picker, .mode-chip, .access-button')) {
             agentState.openMenu = null;
             renderPickers();
         }
