@@ -3443,3 +3443,73 @@ test('Commit on a right-clicked task never commits the task opened while it load
     await page.waitFor(`window.vixenFake.callsOf('commit_agent').length === 1`, 'the commit');
     expect(await page.calls('commit_agent')).toEqual([{ id: 'first', message: '' }]);
 });
+
+test('typing a slash offers the agent’s commands, and Enter runs the one marked', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('#agent-input');
+    await page.type('/');
+    await page.waitFor(`document.querySelector('.command-menu')?.innerText.includes('/compact')`, 'the agent’s commands');
+    expect(await page.clipped('.command-menu')).toEqual([]);
+    await page.type('com');
+    await page.waitFor(`document.querySelector('.command-option.marked .command-name')?.textContent === '/compact'`, '/compact to be marked');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the command to be sent');
+    expect(await page.calls('send_to_agent')).toEqual([{ id: 'ready', text: '/compact', images: [] }]);
+    expect(await page.visible('.command-menu')).toBe(false);
+    expect(await page.calls('chat_commands'), 'asked once, not with every letter').toHaveLength(1);
+});
+
+test('/skills lists the skills, and picking one leaves room for what it takes', async () => {
+    const page = await open();
+    await page.click('#new-agent-input');
+    await page.type('/skills');
+    await page.waitFor(`document.querySelectorAll('.command-option').length === 2`, 'only the skills');
+    await page.press('ArrowDown');
+    await page.press('ArrowUp');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#new-agent-input').value === '/fix-issue '`, 'the skill in the message');
+    expect(await page.visible('.command-menu')).toBe(false);
+    expect(await page.calls('create_agent'), 'nothing started yet').toEqual([]);
+    await page.type('12');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the task to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ prompt: '/fix-issue 12' });
+});
+
+test('/model opens the model menu, and Escape closes the commands without losing the text', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('#agent-input');
+    await page.type('/mod');
+    await page.waitFor(`document.querySelector('.command-option.marked .command-name')?.textContent === '/model'`, '/model to be marked');
+    await page.press('Escape');
+    expect(await page.visible('.command-menu')).toBe(false);
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('/mod');
+    await page.type('el');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#model-slot .model-menu')`, 'the model menu');
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('');
+    expect(await page.calls('send_to_agent')).toEqual([]);
+});
+
+test('clicking a command picks it and keeps the keyboard in the message', async () => {
+    const page = await open();
+    await page.click('#new-agent-input');
+    await page.type('/ti');
+    await page.waitFor(`document.querySelector('.command-option.marked .command-name')?.textContent === '/tidy'`, '/tidy to be marked');
+    await page.click('.command-option.marked');
+    await page.waitFor(`document.querySelector('#new-agent-input').value === '/tidy '`, 'the skill in the message');
+    expect(await page.eval<string>(`document.activeElement.id`)).toBe('new-agent-input');
+});
+
+test('clicking /model opens the model menu and leaves it open', async () => {
+    const page = await open();
+    await page.click('#new-agent-input');
+    await page.type('/mo');
+    await page.waitFor(`document.querySelector('.command-option.marked .command-name')?.textContent === '/model'`, '/model to be marked');
+    await page.click('.command-option.marked');
+    await page.waitFor(`document.querySelector('#model-slot .model-menu')`, 'the model menu');
+    await page.eval(`new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))`);
+    expect(await page.visible('#model-slot .model-menu')).toBe(true);
+});

@@ -9,6 +9,7 @@ use std::time::Duration;
 mod archive_interrupted;
 mod cli_agents;
 mod cli_updates;
+mod commands;
 mod engine_replies;
 mod outside_agents;
 mod races;
@@ -135,10 +136,21 @@ while IFS= read -r line; do
       # The error after a session crash, which doesn't say what was spent.
       echo '{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":1,"total_cost_usd":0,"result":"","session_id":"'$sid'"}'
       ;;
+    *'"subtype":"initialize"'*)
+      # Which commands it has, asked before any conversation.
+      echo "asked in $PWD" >> "$FAKE_CLAUDE_LOG.commands"
+      printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"commands","response":{"commands":[{"name":"tidy","description":"Tidy up (user)","argumentHint":"[folder]","descriptionEnding":" (user)"},{"name":"compact","description":"Free up context","argumentHint":"","builtin":true},{"name":"model","description":"Set the model","argumentHint":"","builtin":true}]}}}'
+      ;;
+    *'"/compact'*)
+      echo '{"type":"system","subtype":"compact_boundary","session_id":"'$sid'","compact_metadata":{"trigger":"manual","pre_tokens":1000}}'
+      end_turn 1
+      ;;
     *'"/clear"'*)
       # A new conversation, whose total starts over.
       sid=$sid-cleared
       total=0
+      echo '{"type":"conversation_reset","session_id":"'$sid'"}'
+      echo '{"type":"system","subtype":"init","session_id":"'$sid'"}'
       end_turn 0
       ;;
     *please-ask*)

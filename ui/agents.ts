@@ -38,6 +38,8 @@ import * as Settings from './settings-logic.ts';
 import { providerIcon } from './provider-icons.ts';
 import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
+import { closeCommandMenu, commandMenuHtml, commandMenuKey, type CommandsFor, reopenCommandMenu, updateCommandMenu } from './commands.ts';
+import { ownAction } from './commands-logic.ts';
 
 /** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
 type Upload = { media_type: string; data: string; url: string };
@@ -622,6 +624,7 @@ function composerHtml(agent: AgentView): string {
     const placeholder = isBusy(agent) ? 'Add to this task…' : 'Ask a follow-up…';
     return `
         <form class="composer" id="agent-composer">
+            ${commandMenuHtml()}
             ${attachmentsHtml(agent.id)}
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
             <div class="composer-bar">
@@ -1649,6 +1652,7 @@ function renderNewTask(main: HTMLElement): void {
         <div class="new-task">
             <h2 id="new-task-heading">${newTaskHeadingHtml(project)}</h2>
             <form class="composer composer-large" id="new-agent-composer" data-project="${escapeHtml(project?.id ?? '')}">
+                ${commandMenuHtml()}
                 ${attachmentsHtml(`new:${project?.id}`)}
                 <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a GitHub or Linear issue link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
@@ -2598,6 +2602,31 @@ async function createAgent(projectId: string, prompt: string): Promise<void> {
     await selectAgent(created.id);
 }
 
+/** Whose commands the message box offers. */
+function commandsFor(): CommandsFor {
+    const agent = selectedAgent();
+    if (agent) return { id: agent.id, projectId: agent.project_id, choice: agent.choice };
+    return { id: null, projectId: newTaskProject()?.id ?? '', choice: agentState.modelChoice ? Settings.parseChoice(agentState.modelChoice) : null };
+}
+
+/** Do what a message box asks of Vixen itself, such as /model. Whether it did. */
+function runOwnCommand(box: HTMLTextAreaElement): boolean {
+    const action = ownAction(box.value);
+    if (!action) return false;
+    if (action === 'skills') {
+        reopenCommandMenu(box, commandsFor());
+        return true;
+    }
+    closeCommandMenu();
+    box.value = '';
+    const key = box.form ? composerKey(box.form) : undefined;
+    if (key) agentState.drafts[key] = '';
+    autosize(box);
+    if (action === 'plan') pickPermission(Agents.togglePlan(permissionOf(selectedAgent()), agentState.defaultPermission)).catch(() => {});
+    else if (agentState.openMenu !== 'model') toggleMenu('model');
+    return true;
+}
+
 function sendToAgent(text: string): Promise<void> {
     const agent = selectedAgent();
     if (!agent) return Promise.resolve();
@@ -3390,6 +3419,9 @@ function bindAgentEvents(): void {
         event.preventDefault();
         const form = event.target;
         if (!(form instanceof HTMLFormElement)) return;
+        const box = form.querySelector<HTMLTextAreaElement>('#new-agent-input, #agent-input');
+        if (box && runOwnCommand(box)) return;
+        closeCommandMenu();
         if (form.id === 'new-agent-composer') {
             startAgent(form.dataset.project, $<HTMLTextAreaElement>('#new-agent-input')?.value ?? '').catch(() => {});
         }
@@ -3406,6 +3438,7 @@ function bindAgentEvents(): void {
             handleAction('cancel-comment', selectedAgent());
             return;
         }
+        if (commandMenuKey(event)) return;
         // Enter picks the first match; in the composer's form it would start the agent.
         if (target.id === 'project-search' && event.key === 'Enter') {
             event.preventDefault();
@@ -3478,7 +3511,10 @@ function bindAgentEvents(): void {
         // Only the composers hold a message: any other box keeps its text itself.
         const form = target.id === 'new-agent-input' || target.id === 'agent-input' ? closest(event, 'form.composer') : null;
         const key = form ? composerKey(form) : undefined;
-        if (key) agentState.drafts[key] = target.value;
+        if (key) {
+            agentState.drafts[key] = target.value;
+            updateCommandMenu(target, commandsFor());
+        }
     });
 
     document.addEventListener('keydown', (event) => {

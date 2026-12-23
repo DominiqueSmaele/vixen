@@ -88,6 +88,8 @@ pub(super) struct Codex {
     turn: Turn,
     /// Messages that wait for the thread, or for the turn before them to end.
     waiting: Vec<Message>,
+    /// The user asked to compact the thread, and it waits for the same.
+    compact: bool,
     /// Requests for permission waiting on Vixen or the user, by Vixen's request id.
     approvals: HashMap<String, Approval>,
     /// Tool calls by item id, as shown: the name and input their approvals are asked by.
@@ -111,6 +113,7 @@ impl Codex {
             asked: HashMap::new(),
             turn: Turn::Free,
             waiting: Vec::new(),
+            compact: false,
             approvals: HashMap::new(),
             calls: HashMap::new(),
             counted: None,
@@ -175,12 +178,19 @@ impl Codex {
         }
     }
 
-    /// Start a turn on the messages that wait, if the thread is free for one.
+    /// Start a turn on the messages that wait, if the thread is free for one. Compacting is a
+    /// turn too, and goes first.
     fn start_turn(&mut self) -> Vec<Value> {
-        if self.turn != Turn::Free || self.waiting.is_empty() || !self.opened {
+        if self.turn != Turn::Free || (self.waiting.is_empty() && !self.compact) || !self.opened {
             return Vec::new();
         }
         let Some(thread) = self.thread.clone() else { return Vec::new() };
+        if std::mem::take(&mut self.compact) {
+            self.turn = Turn::Running { id: None, stop: false };
+            self.told_error = false;
+            self.last_text.clear();
+            return vec![self.request("thread/compact/start", json!({ "threadId": thread }), Asked::Turn)];
+        }
         let input: Vec<Value> = std::mem::take(&mut self.waiting).iter().flat_map(user_input).collect();
         let mut params = json!({ "threadId": thread, "input": input, "approvalPolicy": APPROVAL_POLICY, "sandboxPolicy": self.sandbox_policy() });
         if let Some(model) = &self.setup.model {
@@ -200,6 +210,7 @@ impl Codex {
     fn give_up(&mut self, text: String) -> Vec<Event> {
         self.turn = Turn::Free;
         self.told_error = false;
+        self.compact = false;
         let dropped = std::mem::take(&mut self.waiting).len();
         self.approvals.clear();
         vec![
@@ -364,6 +375,10 @@ impl Codex {
         if item["type"] == "reasoning" {
             return vec![Event::Thinking(reasoning(item))];
         }
+        // Asked for, or because the thread grew too long for the model.
+        if item["type"] == "contextCompaction" {
+            return vec![Event::Notice { text: super::COMPACTED.into(), is_error: false }];
+        }
         if item["type"] == "agentMessage" {
             let text = item["text"].as_str().unwrap_or_default();
             if text.trim().is_empty() {
@@ -425,6 +440,11 @@ impl Protocol for Codex {
         match input {
             Input::User(message) => {
                 self.waiting.push(message);
+                self.start_turn()
+            }
+            // Codex takes no instructions for it; the user heard so before it came this far.
+            Input::Compact { .. } => {
+                self.compact = true;
                 self.start_turn()
             }
             Input::Permission { request_id, allow, .. } => self.decide(&request_id, allow),
@@ -816,6 +836,40 @@ mod tests {
         let reply = codex.read(&line(TURN_DONE));
         assert_eq!(reply.send[0]["method"], "turn/start");
         assert_eq!(reply.send[0]["params"]["input"][0]["text"], "Second");
+    }
+
+    #[test]
+    fn compacting_is_a_turn_that_messages_wait_for() {
+        let mut codex = Codex::new(setup());
+        codex.open();
+        assert!(codex.input(Input::Compact { instructions: String::new() }).is_empty(), "no thread to compact yet");
+        codex.read(&line(r#"{"id":1,"result":{}}"#));
+        let opened = codex.read(&line(r#"{"id":2,"result":{"thread":{"id":"t1"}}}"#));
+        assert_eq!((&opened.send[0]["method"], &opened.send[0]["params"]), (&json!("thread/compact/start"), &json!({ "threadId": "t1" })));
+        assert!(codex.input(Input::User("Go on".to_string().into())).is_empty(), "it waits");
+
+        codex.read(&line(r#"{"id":3,"result":{}}"#));
+        codex.read(&line(r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}"#));
+        let done = codex.read(&line(r#"{"method":"item/completed","params":{"item":{"type":"contextCompaction","id":"c1"},"threadId":"t1","turnId":"u1"}}"#));
+        assert_eq!(done.events, [Event::Notice { text: crate::agents::COMPACTED.into(), is_error: false }]);
+        let next = codex.read(&line(TURN_DONE));
+        assert_eq!(next.send[0]["method"], "turn/start");
+        assert!(next.send[0].to_string().contains("Go on"));
+    }
+
+    #[test]
+    fn a_compaction_can_be_stopped_and_a_refused_one_ends_its_turn() {
+        let mut codex = ready(setup());
+        codex.input(Input::Compact { instructions: String::new() });
+        assert!(codex.input(Input::Interrupt).is_empty(), "the turn has no id yet");
+        let started = codex.read(&line(r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}"#));
+        assert_eq!(started.send[0]["method"], "turn/interrupt");
+
+        let mut codex = ready(setup());
+        codex.input(Input::Compact { instructions: String::new() });
+        let refused = codex.read(&line(r#"{"id":3,"error":{"code":-32600,"message":"nothing to compact"}}"#));
+        assert!(matches!(refused.events.last(), Some(Event::TurnEnded { is_error: true, .. })));
+        assert_eq!(codex.input(Input::User("Go".to_string().into()))[0]["method"], "turn/start", "the thread is free again");
     }
 
     #[test]

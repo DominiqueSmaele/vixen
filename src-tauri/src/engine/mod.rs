@@ -149,7 +149,18 @@ pub enum Input {
         input: Value,
         mode: String,
     },
+    /// Summarize the conversation so far to make room, between turns.
+    Compact {
+        /// What the user wants the summary to keep; empty when they didn't say.
+        instructions: String,
+    },
     Interrupt,
+}
+
+/// What waits for the engine's turn to end.
+enum Waiting {
+    Message(Message),
+    Compact { instructions: String },
 }
 
 impl Input {
@@ -157,7 +168,7 @@ impl Input {
     fn answers(&self, request_id: &str) -> bool {
         match self {
             Self::Permission { request_id: id, .. } | Self::Refuse { request_id: id, .. } | Self::ApprovePlan { request_id: id, .. } => id == request_id,
-            Self::User(_) | Self::Interrupt => false,
+            Self::User(_) | Self::Compact { .. } | Self::Interrupt => false,
         }
     }
 }
@@ -212,15 +223,19 @@ pub async fn run(setup: Setup, mut inbox: UnboundedReceiver<Input>, emit: Emit) 
     let mut engine = Engine::new(setup, emit);
     let mut queued = VecDeque::new();
     loop {
-        let message = match queued.pop_front() {
-            Some(message) => message,
+        let next = match queued.pop_front() {
+            Some(waiting) => waiting,
             None => match inbox.recv().await {
-                Some(Input::User(message)) => message,
+                Some(Input::User(message)) => Waiting::Message(message),
+                Some(Input::Compact { instructions }) => Waiting::Compact { instructions },
                 Some(_) => continue,
                 None => return,
             },
         };
-        engine.turn(message, &mut inbox, &mut queued).await;
+        match next {
+            Waiting::Message(message) => engine.turn(message, &mut inbox, &mut queued).await,
+            Waiting::Compact { instructions } => engine.compact_turn(&instructions, &mut inbox, &mut queued).await,
+        }
     }
 }
 
@@ -529,7 +544,7 @@ impl Engine {
         Self { setup, system, history, client, toolbox, emit, next_request: 0, last_input: 0, spent: Tokens::default(), cost_usd: 0.0, text_tools: false, told_unpriced: false }
     }
 
-    async fn turn(&mut self, message: Message, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) {
+    async fn turn(&mut self, message: Message, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) {
         let started = Instant::now();
         self.spent = Tokens::default();
         self.cost_usd = 0.0;
@@ -588,7 +603,8 @@ impl Engine {
                 return self.stopped(started);
             }
             // Messages sent while it worked go in now, so the model sees them at once.
-            while let Some(message) = queued.pop_front() {
+            // Compacting waits for the turn to end, and what was sent after it waits with it.
+            while let Some(Waiting::Message(message)) = queued.pop_front_if(|waiting| matches!(waiting, Waiting::Message(_))) {
                 self.record_message(message);
             }
         }
@@ -599,9 +615,9 @@ impl Engine {
     /// Ask the model for its next step. The conversation is summarized first when it has
     /// grown large, or when the provider says it no longer fits. Comes with the text to show.
     /// None if the user stopped it.
-    async fn ask(&mut self, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<Result<(Reply, String), String>> {
+    async fn ask(&mut self, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) -> Option<Result<(Reply, String), String>> {
         if self.last_input > COMPACT_AT
-            && let Err(error) = until_interrupted(self.compact(), inbox, queued).await?
+            && let Err(error) = until_interrupted(self.make_room(), inbox, queued).await?
         {
             return Some(Err(error));
         }
@@ -658,7 +674,7 @@ impl Engine {
                 }
                 Err(Failure::Overflow) => {
                     compacted = true;
-                    if let Err(error) = until_interrupted(self.compact(), inbox, queued).await? {
+                    if let Err(error) = until_interrupted(self.make_room(), inbox, queued).await? {
                         return Some(Err(error));
                     }
                 }
@@ -702,9 +718,40 @@ impl Engine {
         })
     }
 
-    /// Replace the conversation with a summary the model writes of it, so it fits again.
-    async fn compact(&mut self) -> Result<(), String> {
-        let request = vec![Item::User { text: format!("{SUMMARY_REQUEST}\n\n<session>\n{}\n</session>", condense(&self.history)) }];
+    /// Compact the conversation because the user asked for it: a turn of its own.
+    async fn compact_turn(&mut self, instructions: &str, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) {
+        let started = Instant::now();
+        self.spent = Tokens::default();
+        self.cost_usd = 0.0;
+        if self.history.is_empty() {
+            (self.emit)(Event::Notice { text: "There's no conversation to compact yet.".into(), is_error: false });
+            return self.end(started, false);
+        }
+        match until_interrupted(self.compact(instructions), inbox, queued).await {
+            Some(Ok(())) => {
+                (self.emit)(Event::Notice { text: crate::agents::COMPACTED.into(), is_error: false });
+                self.end(started, false);
+            }
+            Some(Err(error)) => {
+                (self.emit)(Event::Notice { text: error, is_error: true });
+                self.end(started, true);
+            }
+            None => self.stopped(started),
+        }
+    }
+
+    /// Compact a conversation that no longer fits the model, and tell the user.
+    async fn make_room(&mut self) -> Result<(), String> {
+        self.compact("").await?;
+        (self.emit)(Event::Notice { text: "The conversation got long, so it was summarized to fit the model. The agent carries on from the summary.".into(), is_error: false });
+        Ok(())
+    }
+
+    /// Replace the conversation with a summary the model writes of it. Until the summary is
+    /// there nothing changes, so stopping or failing leaves the conversation whole.
+    async fn compact(&mut self, instructions: &str) -> Result<(), String> {
+        let wishes = if instructions.is_empty() { String::new() } else { format!("\n\nThe user asks of this summary: {instructions}") };
+        let request = vec![Item::User { text: format!("{SUMMARY_REQUEST}{wishes}\n\n<session>\n{}\n</session>", condense(&self.history)) }];
         let reply = self.client.send(SUMMARY_SYSTEM, &request, &[], false, None).await.map_err(|failure| match failure {
             Failure::Overflow => "The conversation is too long for this model to summarize. Start a new agent, or pick a model with a larger context window.".to_string(),
             Failure::NoTools => "The model couldn't summarize the conversation.".to_string(),
@@ -717,13 +764,12 @@ impl Engine {
         self.history.clear();
         self.record(Item::User { text: format!("{SUMMARY_HEADER}\n\n{}", reply.text.trim()) });
         self.last_input = 0;
-        (self.emit)(Event::Notice { text: "The conversation got long, so it was summarized to fit the model. The agent carries on from the summary.".into(), is_error: false });
         Ok(())
     }
 
     /// Run a reply's tool calls in order, asking the user where the permission mode says to.
     /// False if the user stopped the agent; the calls that didn't run are answered for the model.
-    async fn run_calls(&mut self, reply: &Reply, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> bool {
+    async fn run_calls(&mut self, reply: &Reply, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) -> bool {
         // Several Task calls in one reply run side by side.
         if reply.calls.len() > 1 && reply.calls.iter().all(|call| call.name == "Task") {
             return self.run_tasks(&reply.calls, inbox, queued).await;
@@ -748,7 +794,7 @@ impl Engine {
         !stopped
     }
 
-    async fn run_tasks(&mut self, calls: &[Call], inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> bool {
+    async fn run_tasks(&mut self, calls: &[Call], inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) -> bool {
         for call in calls {
             (self.emit)(Event::ToolUse { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() });
         }
@@ -834,7 +880,7 @@ impl Engine {
         (tools::fail("The subagent didn't finish."), spent, cost)
     }
 
-    async fn run_call(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<tools::Outcome> {
+    async fn run_call(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) -> Option<tools::Outcome> {
         if call.input.get("unparsed_arguments").is_some() {
             return Some(tools::Outcome {
                 output: "Vixen couldn't read this tool input as JSON, so nothing ran. Send the input again as one JSON object.".into(),
@@ -912,7 +958,7 @@ impl Engine {
 
     /// Hand the user the plan of an `ExitPlanMode` call and wait for their answer. Approved,
     /// the agent goes on in the mode they picked, from its next call on.
-    async fn hand_over_plan(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<tools::Outcome> {
+    async fn hand_over_plan(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) -> Option<tools::Outcome> {
         if !self.planning() {
             return Some(tools::fail(plan::NOT_PLANNING));
         }
@@ -1086,13 +1132,14 @@ async fn join_all<F: Future + Unpin>(mut futures: Vec<F>) -> Vec<F::Output> {
 }
 
 /// Run `work`, unless the user stops the agent first. Messages that arrive meanwhile are kept.
-async fn until_interrupted<T>(work: impl Future<Output = T>, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<T> {
+async fn until_interrupted<T>(work: impl Future<Output = T>, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) -> Option<T> {
     tokio::pin!(work);
     loop {
         tokio::select! {
             out = &mut work => return Some(out),
             input = inbox.recv() => match input {
-                Some(Input::User(text)) => queued.push_back(text),
+                Some(Input::User(message)) => queued.push_back(Waiting::Message(message)),
+                Some(Input::Compact { instructions }) => queued.push_back(Waiting::Compact { instructions }),
                 Some(Input::Permission { .. } | Input::Refuse { .. } | Input::ApprovePlan { .. }) => {}
                 Some(Input::Interrupt) | None => return None,
             },
@@ -1102,11 +1149,12 @@ async fn until_interrupted<T>(work: impl Future<Output = T>, inbox: &mut Unbound
 
 /// Wait for the user's answer to one request: the input that answers it. None if they stop
 /// the agent instead.
-async fn answer(request_id: &str, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Message>) -> Option<Input> {
+async fn answer(request_id: &str, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) -> Option<Input> {
     loop {
         match inbox.recv().await? {
             Input::Interrupt => return None,
-            Input::User(text) => queued.push_back(text),
+            Input::User(message) => queued.push_back(Waiting::Message(message)),
+            Input::Compact { instructions } => queued.push_back(Waiting::Compact { instructions }),
             answer if answer.answers(request_id) => return Some(answer),
             _ => {}
         }

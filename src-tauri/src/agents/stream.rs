@@ -14,6 +14,9 @@ pub const SCREENSHOT_SAVED: &str = "Screenshot saved as ";
 /// ran. The call is to be made again, not counted as failed.
 pub const SET_UP_NOTE: &str = "Vixen has now set up this task's own git worktree";
 
+/// What the conversation says once the user cleared it.
+const CLEARED: &str = "The conversation was cleared. The agent no longer knows what was said above.";
+
 /// One thing Claude Code reported, reduced to what Vixen shows or acts on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -156,6 +159,8 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             .as_str()
             .map(|id| vec![Event::Init { session_id: id.to_string(), model: value["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string) }])
             .unwrap_or_default(),
+        Some("system") if value["subtype"] == "compact_boundary" => vec![Event::Notice { text: super::COMPACTED.into(), is_error: false }],
+        Some("conversation_reset") => vec![Event::Notice { text: CLEARED.into(), is_error: false }],
         Some("stream_event") => partial_message(&value["event"]).into_iter().collect(),
         Some("assistant") => message_id(&value)
             .into_iter()
