@@ -171,7 +171,9 @@ fn remove_if_nothing_lost(folder: &Path) -> bool {
     let clean = git::run(folder, &["status", "--porcelain"]).is_ok_and(|status| status.trim().is_empty());
     // Commits made on a detached HEAD, as in the middle of a rebase, are on no branch: they'd go with it.
     let on_a_branch = git::run(folder, &["for-each-ref", "--count=1", "--contains", "HEAD", "refs/heads", "refs/remotes"]).is_ok_and(|refs| !refs.trim().is_empty());
-    clean && on_a_branch && git::remove_worktree_folder(&repo, folder).is_ok()
+    // Git isn't asked about changes inside submodules, so a worktree with any is kept.
+    let no_submodules = git::has_submodules(folder).is_ok_and(|any| !any);
+    clean && on_a_branch && no_submodules && git::remove_worktree_folder(&repo, folder).is_ok()
 }
 
 /// How long since the folder itself last changed.
@@ -419,6 +421,22 @@ mod tests {
         assert!(remove_if_nothing_lost(&worktree), "on a branch, nothing is lost");
         assert!(!worktree.exists());
         assert!(git::has_branch(&test.repo, "vixen/left"));
+    }
+
+    #[test]
+    fn a_leftover_worktree_with_a_submodule_checked_out_is_kept() {
+        let test = super::super::git::tests::TestRepo::new("leftover-submodule");
+        let worktree = test.worktree("left");
+        git::create_worktree(&test.repo, &worktree, "vixen/left", "main").unwrap();
+        let sub = worktree.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        git::run(&sub, &["init", "--quiet"]).unwrap();
+        git::run(&sub, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--quiet", "--allow-empty", "-m", "Start"]).unwrap();
+        git::commit_all(&worktree, "With a submodule").unwrap();
+        std::fs::write(sub.join("only-here.txt"), "work\n").unwrap();
+
+        assert!(!remove_if_nothing_lost(&worktree), "what's in the submodule is nowhere else");
+        assert!(sub.join("only-here.txt").exists());
     }
 
     #[test]

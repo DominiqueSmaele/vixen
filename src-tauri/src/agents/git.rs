@@ -9,8 +9,48 @@ use std::process::Command;
 /// agents' commands change, so it never starts the file watcher a repository's settings name.
 pub const SAFE_SETTINGS: [&str; 2] = ["-c", "core.fsmonitor=false"];
 
+/// Also given to git in a worktree of an agent's, which may hold a repository the agent made,
+/// with settings of its own: git goes into such a submodule for none of these.
+const WORKTREE_SETTINGS: [&str; 6] = ["-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false", "-c", "push.recurseSubmodules=no"];
+
+/// Where in git's `args` its subcommand is, after options such as `-c name=value`.
+fn subcommand(args: &[&str]) -> Option<usize> {
+    let mut at = 0;
+    while args.get(at)?.starts_with('-') {
+        at += if args[at] == "-c" { 2 } else { 1 };
+    }
+    Some(at)
+}
+
+/// Git with `args` in `dir`. In a linked worktree, as agents work in, it never looks inside
+/// submodules: git does that by running git there, and a submodule an agent's command made can
+/// name programs in its settings (a filter, say), which would then run outside the sandbox.
+/// Staging needs more than this: see `stage_all`.
+fn command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command.args(SAFE_SETTINGS);
+    if dir.join(".git").is_file() {
+        command.args(WORKTREE_SETTINGS);
+        // Only options win from what the agent's own .gitmodules says.
+        let looks = subcommand(args).filter(|&at| matches!(args[at], "status" | "diff"));
+        let (before, after) = args.split_at(looks.map_or(args.len(), |at| at + 1));
+        command.args(before);
+        if looks.is_some() {
+            command.arg("--ignore-submodules=dirty");
+        }
+        if looks.is_some_and(|at| args[at] == "diff") {
+            command.arg("--submodule=short");
+        }
+        command.args(after);
+    } else {
+        command.args(args);
+    }
+    command.current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
 pub fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git").args(SAFE_SETTINGS).args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").output().map_err(|e| format!("Couldn't run git: {e}"))?;
+    let output = command(dir, args).output().map_err(|e| format!("Couldn't run git: {e}"))?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -23,13 +63,48 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Like `run`, with extra environment variables.
 fn run_with(dir: &Path, args: &[&str], env: &[(&str, impl AsRef<std::ffi::OsStr>)]) -> Result<String, String> {
-    let mut command = Command::new("git");
-    command.args(SAFE_SETTINGS).args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
+    let mut command = command(dir, args);
     for (key, value) in env {
         command.env(key, value);
     }
     let output = command.output().map_err(|e| format!("Couldn't run git: {e}"))?;
     if output.status.success() { Ok(String::from_utf8_lossy(&output.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&output.stderr).trim().to_string()) }
+}
+
+/// The submodules in the index that are checked out in `worktree`, as paths in it. `env` can
+/// name another index.
+fn submodules(worktree: &Path, env: &[(&str, &Path)]) -> Result<Vec<String>, String> {
+    let entries = run_with(worktree, &["--no-optional-locks", "ls-files", "--stage", "-z"], env)?;
+    let mut paths: Vec<String> = entries
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'))
+        .filter(|(meta, path)| meta.starts_with("160000 ") && std::fs::symlink_metadata(worktree.join(path).join(".git")).is_ok())
+        .map(|(_, path)| path.to_string())
+        .collect();
+    // One in a merge conflict is listed once for each side.
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Whether the worktree has submodules checked out, whose own changes git isn't asked about.
+pub fn has_submodules(worktree: &Path) -> Result<bool, String> {
+    submodules(worktree, &[]).map(|paths| !paths.is_empty())
+}
+
+/// `git add --all`, without looking inside submodules (see `command`), which `add` has no
+/// option for: they're left out, and then only the commit each is at is staged.
+fn stage_all(worktree: &Path, env: &[(&str, &Path)]) -> Result<(), String> {
+    let submodules = submodules(worktree, env)?;
+    if submodules.is_empty() {
+        return run_with(worktree, &["add", "--all"], env).map(|_| ());
+    }
+    let left_out: Vec<String> = submodules.iter().map(|path| format!(":(exclude,literal){path}")).collect();
+    let mut args = vec!["add", "--all", "--", "."];
+    args.extend(left_out.iter().map(String::as_str));
+    run_with(worktree, &args, env)?;
+    let mut args = vec!["update-index", "--"];
+    args.extend(submodules.iter().map(String::as_str));
+    run_with(worktree, &args, env).map(|_| ())
 }
 
 /// Save how the worktree looks now, every file git doesn't ignore, as a commit on top of
@@ -43,7 +118,7 @@ pub fn checkpoint(worktree: &Path, agent: &str) -> Result<String, String> {
     let _ = std::fs::copy(index.trim(), &temp);
     let saved = (|| {
         let env = [("GIT_INDEX_FILE", temp.as_path())];
-        run_with(worktree, &["add", "-A"], &env)?;
+        stage_all(worktree, &env)?;
         let tree = run_with(worktree, &["write-tree"], &env)?;
         let head = run(worktree, &["rev-parse", "HEAD"])?;
         let commit = run(worktree, &["-c", "user.name=Vixen", "-c", "user.email=vixen@localhost", "commit-tree", tree.trim(), "-p", head.trim(), "-m", "Vixen checkpoint"])?;
@@ -64,7 +139,7 @@ pub fn fingerprint(worktree: &Path) -> Result<String, String> {
     let _ = std::fs::copy(index.trim(), &temp);
     let tree = (|| {
         let env = [("GIT_INDEX_FILE", temp.as_path())];
-        run_with(worktree, &["add", "-A"], &env)?;
+        stage_all(worktree, &env)?;
         run_with(worktree, &["write-tree"], &env)
     })();
     let _ = std::fs::remove_file(&temp);
@@ -119,7 +194,7 @@ pub fn restore(worktree: &Path, checkpoint: &str) -> Result<(), String> {
     let restored = (|| {
         let head = run(worktree, &["rev-parse", &format!("{checkpoint}^")])?;
         // Every file in the index, so the ones made since are removed with the rest.
-        run(worktree, &["add", "-A"])?;
+        stage_all(worktree, &[])?;
         run(worktree, &["read-tree", "-u", "--reset", checkpoint])?;
         // The branch back where it was; the files stay as restored, untracked ones untracked.
         run(worktree, &["reset", "-q", head.trim()])?;
@@ -465,7 +540,7 @@ pub fn park_all(worktree: &Path, message: &str) -> Result<bool, String> {
 }
 
 fn commit_everything(worktree: &Path, message: &str, options: &[&str]) -> Result<bool, String> {
-    run(worktree, &["add", "--all"])?;
+    stage_all(worktree, &[])?;
     if run(worktree, &["diff", "--cached", "--quiet"]).is_ok() {
         return Ok(false);
     }
@@ -1109,5 +1184,73 @@ pub mod tests {
         // What Vixen's setting prevents: plain git runs it.
         Command::new("git").args(["status", "--porcelain"]).current_dir(&test.repo).output().unwrap();
         assert!(ran.exists(), "git without the setting runs the watcher, so the test can tell");
+    }
+
+    #[test]
+    fn a_base_branch_named_like_a_git_command_is_only_a_name() {
+        let test = TestRepo::new("branch-named-diff");
+        run(&test.repo, &["branch", "diff"]).unwrap();
+        let worktree = test.worktree("one");
+        create_worktree(&test.repo, &worktree, "vixen/one", "diff").unwrap();
+        std::fs::write(worktree.join("new.txt"), "new\n").unwrap();
+        rebase_onto(&worktree, "vixen/one", "diff").unwrap();
+        assert!(has_uncommitted_changes(&worktree).unwrap());
+        assert_eq!(subcommand(&["-c", "status=1", "--no-optional-locks", "diff", "status"]), Some(3));
+        assert_eq!(subcommand(&["-c"]), None);
+    }
+
+    #[test]
+    fn vixens_own_git_never_runs_a_program_named_in_the_settings_of_a_submodule_an_agent_made() {
+        let test = TestRepo::new("submodule");
+        let worktree = test.worktree("one");
+        let base = create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        let ran = test.root.join("ran");
+        let sub = worktree.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        run(&sub, &["init", "--quiet"]).unwrap();
+        std::fs::write(sub.join(".gitattributes"), "*.txt filter=planted\n").unwrap();
+        std::fs::write(sub.join("a.txt"), "one\n").unwrap();
+        run(&sub, &["add", "."]).unwrap();
+        let commit = ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--quiet", "-am"];
+        run(&sub, &[&commit[..], &["One"]].concat()).unwrap();
+        run(&sub, &["config", "filter.planted.clean", &format!("touch '{}'; cat", ran.display())]).unwrap();
+        // The agent's own .gitmodules asks git to look inside, which wins from settings.
+        std::fs::write(worktree.join(".gitmodules"), "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n").unwrap();
+        // As long as before, so git has to read the file to tell it changed.
+        let change = |text: &str| {
+            std::fs::write(sub.join("a.txt"), text).unwrap();
+            let _ = std::fs::remove_file(&ran);
+        };
+
+        // Not in the index yet, then staged, then committed.
+        change("two\n");
+        fingerprint(&worktree).unwrap();
+        assert!(commit_all(&worktree, "Add a submodule").unwrap());
+        assert!(!has_uncommitted_changes(&worktree).unwrap(), "what changed inside it isn't the worktree's");
+        assert!(!commit_all(&worktree, "Nothing").unwrap());
+        std::fs::write(worktree.join("new.txt"), "new\n").unwrap();
+        let before = checkpoint(&worktree, "one").unwrap();
+        assert_eq!(changed_files(&worktree, &base).unwrap(), [".gitmodules", "new.txt", "sub"]);
+        std::fs::remove_file(worktree.join("new.txt")).unwrap();
+        restore(&worktree, &before).unwrap();
+        assert!(worktree.join("new.txt").exists());
+        std::fs::write(test.repo.join("other.txt"), "other\n").unwrap();
+        run(&test.repo, &["add", "."]).unwrap();
+        run(&test.repo, &["commit", "--quiet", "-m", "Main moved"]).unwrap();
+        rebase_onto(&worktree, "vixen/one", "main").unwrap();
+        assert!(!ran.exists(), "the planted filter ran");
+        assert!(has_submodules(&worktree).unwrap() && !has_submodules(&test.repo).unwrap());
+
+        // Without the program, a commit made inside is still picked up, as `git add` does.
+        run(&sub, &["config", "--unset", "filter.planted.clean"]).unwrap();
+        let old = fingerprint(&worktree).unwrap();
+        run(&sub, &[&commit[..], &["Two"]].concat()).unwrap();
+        assert_ne!(fingerprint(&worktree).unwrap(), old, "the submodule is at another commit");
+
+        // What Vixen prevents: plain git runs it.
+        run(&sub, &["config", "filter.planted.clean", &format!("touch '{}'; cat", ran.display())]).unwrap();
+        change("six\n");
+        Command::new("git").args(["status", "--porcelain"]).current_dir(&worktree).output().unwrap();
+        assert!(ran.exists(), "plain git runs the filter, so the test can tell");
     }
 }
