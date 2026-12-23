@@ -189,7 +189,7 @@ pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
 pub fn instructions(hub: &Hub, agent: &str) -> String {
     let team = if team::offered(hub, agent) { "\n- agent_spawn, agent_list, agent_wait, agent_read, agent_send, agent_merge and agent_discard run your team." } else { "" };
     let code = if code::offered(hub) {
-        "\n- code_map, code_outline, code_symbols, code_references and code_related look things up in Vixen's map of the project's code, kept up to date with your worktree. Reach for them first, before Read, Grep or a shell command: code_symbols to find where something is defined, code_references to see who uses it, code_outline before you read any code file. Then Read only the lines you need, with offset and limit. Read a whole code file, or print it with cat or sed, only when a lookup can't tell you what you need: a long file costs far more than its outline."
+        "\n- code_search, code_symbols, code_outline, code_references, code_related and code_map look things up in Vixen's map of the project's code, kept up to date with your worktree. Reach for them first, before Read, Grep or a shell command: code_search with a question when you don't know the names yet, code_symbols to get the code of definitions you know by name, several at once, with what uses, tests and is called by each, code_references for every use of one, code_outline to see what a file defines before you read it. For other lines, Read only those you need, with offset and limit. Read a whole code file, or print it with cat or sed, only when a lookup can't tell you what you need: a long file costs far more than its outline."
     } else {
         ""
     };

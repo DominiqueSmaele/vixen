@@ -15,7 +15,9 @@
 pub mod graph;
 mod imports;
 pub mod languages;
+mod links;
 pub mod lookup;
+pub mod search;
 
 use languages::{FileSymbols, Lang};
 use serde::{Deserialize, Serialize};

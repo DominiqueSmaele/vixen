@@ -412,6 +412,7 @@ async fn a_lookup_stands_in_for_reading_the_file_it_describes_or_the_files_its_d
     assert_eq!(lookup::stands_in_for(&snapshot, "code_related", "src/cart.rs", "", None), ["src/cart.rs"]);
     assert_eq!(lookup::stands_in_for(&snapshot, "code_symbols", "", "total", None), ["src/cart.rs"], "only the best match's file: the one it would have opened");
     assert_eq!(lookup::stands_in_for(&snapshot, "code_symbols", "", "Order", Some(Kind::Struct)), ["src/lib.rs"]);
+    assert_eq!(lookup::stands_in_for(&snapshot, "code_symbols", "", "Order, Cart, checkout", None), ["src/lib.rs"], "one file for a search of several names");
     assert!(lookup::stands_in_for(&snapshot, "code_outline", "src", "", None).is_empty(), "an outline of a folder is its map");
     assert!(lookup::stands_in_for(&snapshot, "code_map", "", "", None).is_empty());
     assert!(lookup::stands_in_for(&snapshot, "code_references", "", "Cart", None).is_empty(), "grepping costs about as much");
@@ -429,6 +430,195 @@ async fn symbols_are_found_by_name_part_of_one_their_type_or_their_kind() {
     assert!(lookup::symbols(&snapshot, "Order::total", None).unwrap().starts_with("src/lib.rs:18-20 pub fn total_with_vat"), "only Order's");
     assert_eq!(lookup::symbols(&snapshot, "order", Some(Kind::Struct)).unwrap(), "src/lib.rs:12-14 pub struct Order // An order a customer placed.\n");
     assert!(lookup::symbols(&snapshot, "refund", None).unwrap().starts_with("Nothing named like “refund” is defined"));
+}
+
+#[tokio::test]
+async fn definitions_answer_with_the_code_of_several_names_at_once() {
+    let test = project("definitions");
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    assert_eq!(
+        lookup::definitions(&snapshot, "MAX_ITEMS, Order::total_with_vat, refund", None).unwrap(),
+        "src/lib.rs:8\n     7\t/// The most items one cart holds.\n     8\tpub const MAX_ITEMS: usize = 50;\nUsed by: nothing found by its name.\n\n\
+         src/lib.rs:18-20 (in impl Order)\n    17\t    /// What it costs, VAT included.\n    18\t    pub fn total_with_vat(&self) -> u32 {\n    19\t        self.total * 121 / 100\n    20\t    }\nUsed by: nothing found by its name.\n\n\
+         Nothing named like “refund” is defined in the mapped files. Grep finds it in other files and in text.\n"
+    );
+    let order = lookup::definitions(&snapshot, "Order", None).unwrap();
+    assert!(order.contains("    11\t#[derive(Debug)]\n    12\tpub struct Order {"), "with its attributes: {order}");
+    assert!(order.contains("Named alike:\nsrc/lib.rs:16-21 impl Order\n") && !order.contains("121 / 100"), "its impl is listed, not shown: {order}");
+    assert!(lookup::definitions(&snapshot, "Order", Some(Kind::Impl)).unwrap().contains("121 / 100"), "unless asked for by kind");
+    let again = lookup::definitions(&snapshot, "checkout, checkout", None).unwrap();
+    assert_eq!(again.matches("let label").count(), 1, "code is shown once: {again}");
+    assert!(again.ends_with("src/lib.rs:23-27 is in the code above.\n"), "{again}");
+    assert!(lookup::definitions(&snapshot, " , ", None).is_err());
+}
+
+#[tokio::test]
+async fn definitions_list_what_a_vague_name_finds_and_show_a_part_of_one_only_a_single_definition_has() {
+    let test = project("definitions-vague");
+    let many: String = (0..4).map(|at| format!("pub struct S{at};\nimpl S{at} {{\n    pub fn new() -> Self {{ Self }}\n}}\n")).collect();
+    std::fs::write(test.repo.join("src/many.rs"), many).unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    let vague = lookup::definitions(&snapshot, "new", None).unwrap();
+    assert!(!vague.contains("{ Self }") && vague.ends_with("Give a whole name, or Type::name, to get its code.\n"), "{vague}");
+    assert!(lookup::definitions(&snapshot, "S2::new", None).unwrap().contains("{ Self }"));
+    assert!(lookup::definitions(&snapshot, "total", None).unwrap().contains("self.items.iter().sum()"));
+    assert!(lookup::definitions(&snapshot, "with_vat", None).unwrap().contains("121 / 100"), "the only one named so");
+}
+
+#[tokio::test]
+async fn definitions_stop_at_a_limit_and_say_where_to_read_on() {
+    let test = project("definitions-long");
+    let long = |name: &str| format!("pub fn {name}() {{\n{}}}\n", "    // One more line of what this step does.\n".repeat(400));
+    let class = format!("export class Till {{\n{}}}\n", (0..60).map(|at| format!("    pay{at}() {{\n{}    }}\n", "        this.count += 1;\n".repeat(10))).collect::<String>());
+    std::fs::write(test.repo.join("src/long.rs"), ["one", "two", "three"].map(long).concat()).unwrap();
+    std::fs::write(test.repo.join("src/till.ts"), class).unwrap();
+    std::fs::write(test.repo.join("src/wide.rs"), format!("pub const WIDE: &str = \"{}\";\n", "x".repeat(50_000))).unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+
+    let one = lookup::definitions(&snapshot, "one", None).unwrap();
+    assert!(one.chars().count() < 8_200, "{}", one.chars().count());
+    let last: usize = one.lines().rfind(|line| line.contains('\t')).unwrap().split_whitespace().next().unwrap().parse().unwrap();
+    assert!(one.contains(&format!("… {} more lines. Read on with offset {}.\n", 402 - last, last + 1)), "{one}");
+    let all = lookup::definitions(&snapshot, "one, two, three", None).unwrap();
+    assert!(all.chars().count() < 16_600, "{}", all.chars().count());
+    assert!(all.contains("src/long.rs:805-1206"), "one there's no room for still says where it is: {all}");
+
+    let till = lookup::definitions(&snapshot, "Till", None).unwrap();
+    assert!(till.contains("It's too long to show here. It has:\n") && till.contains("pay0()") && till.contains("… and 20 more."), "a long class lists its methods: {till}");
+    assert!(!till.contains("this.count"));
+    assert!(lookup::definitions(&snapshot, "WIDE", None).unwrap().chars().count() < 700, "a very long line is cut");
+}
+
+#[tokio::test]
+async fn definitions_never_show_another_definitions_lines_after_the_file_changed() {
+    let test = project("definitions-changed");
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    std::fs::write(test.repo.join("src/cart.rs"), format!("{}{CART}", "// New.\n".repeat(9))).unwrap();
+    let moved = lookup::definitions(&snapshot, "Cart::total", None).unwrap();
+    assert!(moved.contains("Look it up again") && !moved.contains('\t'), "{moved}");
+    std::fs::remove_file(test.repo.join("src/cart.rs")).unwrap();
+    assert!(lookup::definitions(&snapshot, "Cart::total", None).unwrap().contains("Look it up again"), "nor when it's gone");
+}
+
+const REFUNDS: &str = "use crate::cart::Cart;
+
+pub struct Till;
+
+impl Till {
+    /// Pays a customer back.
+    pub fn refund(&self, cart: &Cart) -> u32 {
+        let list = Vec::new();
+        list.push(1);
+        self.note(cart.total());
+        round_up(cart.total())
+    }
+
+    fn note(&self, amount: u32) {}
+}
+
+fn round_up(amount: u32) -> u32 {
+    amount
+}
+
+mod tests {
+    fn refunds_the_total() {
+        Till.refund(&cart);
+    }
+}
+";
+
+#[tokio::test]
+async fn a_definition_says_what_uses_and_tests_it_and_what_it_calls() {
+    let test = project("links");
+    std::fs::create_dir_all(test.repo.join("tests")).unwrap();
+    std::fs::write(test.repo.join("src/refunds.rs"), REFUNDS).unwrap();
+    std::fs::write(test.repo.join("tests/shop.rs"), "fn pays_back() {\n    till.refund(&cart);\n}\n").unwrap();
+    // Another language's code of the same name is no use of it.
+    std::fs::write(test.repo.join("src/till.ts"), "export function pay() {\n    refund();\n}\n").unwrap();
+    // Nor is another type's.
+    std::fs::write(test.repo.join("src/other.rs"), "pub struct Bank;\nimpl Bank {\n    pub fn push() {}\n}\nfn later() {\n    Bank::refund();\n}\n").unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+
+    let refund = lookup::definitions(&snapshot, "Till::refund", None).unwrap();
+    assert!(refund.contains("\nUsed by: only tests.\nTested by: src/refunds.rs: refunds_the_total 23; tests/shop.rs: pays_back 2\n"), "{refund}");
+    assert!(refund.contains("\nCalls: src/refunds.rs: Till::note 14, round_up 17; src/cart.rs: Cart::total 9\n"), "each once, and no list's own push: {refund}");
+    let total = lookup::definitions(&snapshot, "Cart::total", None).unwrap();
+    assert!(total.contains("\nUsed by: src/lib.rs: checkout 26; src/refunds.rs: Till::refund 10\n") && !total.contains("Calls:"), "{total}");
+    let cart = lookup::definitions(&snapshot, "Cart", Some(Kind::Struct)).unwrap();
+    assert!(cart.contains("Used by: src/cart.rs: Cart 8; src/lib.rs: checkout 23; src/refunds.rs: Till::refund 7\n"), "not where it's imported: {cart}");
+    assert!(lookup::definitions(&snapshot, "Till::note, pay", None).unwrap().contains("Used by: nothing found by its name.\n"), "pay is used nowhere");
+}
+
+#[tokio::test]
+async fn a_definition_used_in_many_places_names_a_few_and_counts_the_rest() {
+    let test = project("links-many");
+    let users: String = (0..30).map(|at| format!("fn user_{at}(cart: Cart) {{}}\n")).collect();
+    std::fs::write(test.repo.join("src/users.rs"), format!("{users}pub struct Order;\n")).unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    let cart = lookup::definitions(&snapshot, "Cart", None).unwrap();
+    assert!(cart.contains("user_5 6; and 24 more\n"), "{cart}");
+    let order = lookup::definitions(&snapshot, "Order", None).unwrap();
+    assert!(order.contains("Used by (or another of the 2 named Order): "), "a name two share says so: {order}");
+}
+
+#[tokio::test]
+async fn calls_are_found_in_every_language_and_only_when_one_definition_can_be_meant() {
+    let test = project("links-languages");
+    let write = |path: &str, text: &str| std::fs::write(test.repo.join(path), text).unwrap();
+    write("src/a.ts", "class Till {\n    pay() {\n        this.note();\n        helper();\n        twice();\n    }\n    note() {}\n}\nfunction helper() {}\n");
+    write("src/b.ts", "export function twice() {}\n");
+    write("src/c.ts", "export function twice() {}\n");
+    write(
+        "src/Till.php",
+        "<?php\nclass Till {\n    public function charge() {\n        $this->write_down();\n        Money::round_off();\n    }\n    private function write_down() {}\n}\nclass Money {\n    public static function round_off() {}\n}\n",
+    );
+    write("src/till.py", "class Till:\n    def settle(self):\n        self.note_it()\n        close_up()\n\n    def note_it(self):\n        pass\n\ndef close_up():\n    pass\n");
+    write("src/till.go", "package shop\n\nfunc Settle() {\n\tcloseUp()\n}\n\nfunc closeUp() {}\n");
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    for (name, calls) in [
+        ("pay", "Calls: src/a.ts: Till::note 7, helper 9\n"),
+        ("charge", "Calls: src/Till.php: Till::write_down 7, Money::round_off 10\n"),
+        ("Till::settle", "Calls: src/till.py: Till::note_it 6, close_up 9\n"),
+    ] {
+        let answer = lookup::definitions(&snapshot, name, None).unwrap();
+        assert!(answer.contains(calls), "{name}: {answer}");
+    }
+    assert!(lookup::definitions(&snapshot, "Settle", None).unwrap().contains("Calls: src/till.go: closeUp 7\n"));
+}
+
+#[tokio::test]
+async fn a_question_finds_the_code_it_is_about_and_lists_what_else_is_likely() {
+    let test = project("search");
+    std::fs::create_dir_all(test.repo.join("tests")).unwrap();
+    std::fs::write(test.repo.join("src/refunds.rs"), REFUNDS).unwrap();
+    std::fs::write(test.repo.join("tests/refund.rs"), "/// Pays a customer back.\nfn customer_refund() {}\n").unwrap();
+    let many: String = (0..12).map(|at| format!("/// Ships parcels.\nfn ship_{at}() {{}}\n")).collect();
+    std::fs::write(test.repo.join("src/shipping.rs"), many).unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+
+    let refund = search::search(&snapshot, "How are customers paid back in a refund?", "").unwrap();
+    assert!(refund.starts_with("src/refunds.rs:7-12 (in impl Till)\n     6\t    /// Pays a customer back.\n"), "the code before its test: {refund}");
+    assert!(refund.contains("Calls: src/refunds.rs: Till::note 14") && refund.contains("tests/refund.rs:2"), "{refund}");
+    let tests = search::search(&snapshot, "test of a customer refund", "").unwrap();
+    assert!(tests.starts_with("tests/refund.rs:2"), "unless it asks for tests: {tests}");
+    let shipping = search::search(&snapshot, "shipping parcels", "").unwrap();
+    let (code, listed) = shipping.split_once("Also likely").unwrap();
+    assert_eq!((code.matches("Ships parcels").count(), listed.matches("fn ship_").count()), (3, 9), "one file doesn't fill the answer: {shipping}");
+    assert!(!search::search(&snapshot, "customer refund", "src/cart.rs").unwrap().contains("refunds.rs"), "only in the path asked for");
+    assert!(search::search(&snapshot, "espresso machine", "").unwrap().starts_with("No definition"));
+    assert!(search::search(&snapshot, "how does it do that?", "").is_err());
+}
+
+#[tokio::test]
+async fn an_answer_to_a_question_stays_short_however_long_the_code_is() {
+    let test = project("search-long");
+    for at in 0..8 {
+        let body = "    refund(customer, amount);\n".repeat(900);
+        std::fs::write(test.repo.join(format!("src/long_{at}.rs")), format!("fn refund_{at}() {{\n{body}}}\n")).unwrap();
+    }
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    let answer = search::search(&snapshot, "refund customer amount", "").unwrap();
+    assert!(answer.chars().count() < 14_000 && answer.contains("more lines. Read on with offset"), "{}", answer.chars().count());
 }
 
 #[tokio::test]

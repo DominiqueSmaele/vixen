@@ -52,7 +52,7 @@ const SUMMARY_SOURCE: usize = 80_000;
 const TASK_STEPS: usize = 40;
 /// Tools a Task subagent may use: looking only, so several can run at once without stepping on
 /// each other. The code map's come from Vixen's hub, when the agent runs inside Vixen.
-const TASK_TOOLS: &[&str] = &["Read", "Glob", "Grep", "WebFetch", "WebSearch", "code_map", "code_outline", "code_symbols", "code_references", "code_related"];
+const TASK_TOOLS: &[&str] = &["Read", "Glob", "Grep", "WebFetch", "WebSearch", "code_map", "code_search", "code_outline", "code_symbols", "code_references", "code_related"];
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"];
 const MAX_PROJECT_INSTRUCTIONS: usize = 40_000;
 
@@ -672,6 +672,7 @@ impl Engine {
             };
             match sent {
                 Ok(mut reply) => {
+                    (self.emit)(Event::Requested);
                     self.measure(reply.usage);
                     self.charge(&reply);
                     let mut shown = reply.text.clone();

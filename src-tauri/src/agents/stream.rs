@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Instant;
 
-const MAX_OUTPUT_CHARS: usize = 20_000;
+pub const MAX_OUTPUT_CHARS: usize = 20_000;
 /// How `browser_screenshot`'s answer starts: the saved picture's path follows, which the
 /// conversation shows.
 pub const SCREENSHOT_SAVED: &str = "Screenshot saved as ";
@@ -30,6 +30,8 @@ pub enum Event {
     TextDelta(String),
     /// Drop the text being written: the request is being made again.
     TextRestart,
+    /// A request went out with the whole conversation. Codex and Gemini don't say when.
+    Requested,
     ToolUse {
         id: String,
         name: String,
@@ -207,7 +209,10 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             .map(|id| vec![Event::Init { session_id: id.to_string(), model: value["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string) }])
             .unwrap_or_default(),
         Some("conversation_reset") => vec![Event::Notice { text: CLEARED.into(), is_error: false }],
-        Some("stream_event") => partial_message(&value["event"]).into_iter().collect(),
+        Some("stream_event") => {
+            let requested = (value["event"]["type"] == "message_start").then_some(Event::Requested);
+            requested.into_iter().chain(partial_message(&value["event"])).collect()
+        }
         Some("system") if value["subtype"] == "compact_boundary" => vec![Event::Compacted],
         Some("control_response") => context_answer(&value["response"]["response"]).into_iter().collect(),
         Some("assistant") => message_id(&value)
@@ -512,13 +517,21 @@ impl Transcript {
                 | Event::LimitReached
                 | Event::Context(_)
                 | Event::TextRestart
+                | Event::Requested
                 | Event::ThinkingDelta(_)
                 | Event::Thinking(_)
         ) {
             self.settle_thinking();
         }
         match event {
-            Event::Init { .. } | Event::Usage(_) | Event::PlanLimit(_) | Event::LimitReached | Event::Context(_) | Event::RunningTotal { .. } | Event::Message { .. } => None,
+            Event::Init { .. }
+            | Event::Usage(_)
+            | Event::PlanLimit(_)
+            | Event::LimitReached
+            | Event::Context(_)
+            | Event::Requested
+            | Event::RunningTotal { .. }
+            | Event::Message { .. } => None,
             Event::ThinkingDelta(piece) => {
                 if let Some(index) = self.live_thinking() {
                     if let Entry::Thinking { text, .. } = &mut self.entries[index] {
@@ -857,7 +870,10 @@ mod tests {
             r#"{"type":"stream_event","event":{"type":"message_stop"},"session_id":"s","parent_tool_use_id":null,"uuid":"u9"}"#,
         ];
         let events: Vec<Event> = lines.iter().flat_map(|line| parse_line(line)).collect();
-        assert_eq!(events, vec![Event::TextRestart, Event::ThinkingDelta(String::new()), Event::ThinkingDelta("391 is 17".into()), Event::TextDelta("No.".into())]);
+        assert_eq!(
+            events,
+            vec![Event::Requested, Event::TextRestart, Event::ThinkingDelta(String::new()), Event::ThinkingDelta("391 is 17".into()), Event::TextDelta("No.".into())]
+        );
     }
 
     #[test]

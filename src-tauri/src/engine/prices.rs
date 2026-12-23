@@ -75,6 +75,13 @@ pub fn input_per_token(model: &str) -> Option<f64> {
     Some(price.input / 1_000_000.0)
 }
 
+/// What a model charges for a token of input it reads back from its cache, as `input_per_token`.
+pub fn cached_per_token(model: &str) -> Option<f64> {
+    let model = model.to_ascii_lowercase();
+    let price = ANTHROPIC.iter().find(|(markers, _)| markers.iter().any(|marker| model.contains(marker)))?.1;
+    Some(price.cache_read / 1_000_000.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
