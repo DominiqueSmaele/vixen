@@ -67,6 +67,22 @@ test('an archived task is drawn as an agent that runs nothing', () => {
     expect(Archive.without(tasks, 'older').map((task) => task.id)).toEqual(['newer']);
 });
 
+test('a worker is listed in the archive only while its lead is not archived', () => {
+    const lead = archivedTask({ id: 'lead' });
+    const worker = archivedTask({ id: 'worker', parent_id: 'lead' });
+    const listed = Archive.withArchived([lead], worker);
+    expect(listed.map((task) => task.id)).toEqual(['lead', 'worker']);
+    expect(Archive.withArchived(listed, { ...worker, with_its_task: true })).toEqual([lead]);
+    expect(Archive.withArchived([lead], { ...lead }).length, 'listed once').toBe(1);
+});
+
+test('a task archived again while its restore was answered is told from one that is on its way out', () => {
+    const task = archivedTask({ id: 'a' });
+    expect(Archive.archivedAgain([task], task), 'not taken out yet').toBe(false);
+    expect(Archive.archivedAgain([], task), 'restored').toBe(false);
+    expect(Archive.archivedAgain([{ ...task }], task), 'its worktree could not be made').toBe(true);
+});
+
 test('clean up finds the tasks archived more than thirty days ago', () => {
     const now = Date.parse('2026-12-18T12:00:00Z');
     const at = (iso: string) => archivedTask({ id: iso, archived: { at: iso, work: null } });

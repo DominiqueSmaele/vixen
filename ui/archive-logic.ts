@@ -73,7 +73,7 @@ function archivedNote(task: ArchivedTask): string {
 
 /** The archived task in the shape the conversation view draws: nothing runs. */
 function asAgentView(task: ArchivedTask): AgentView {
-    const { text: _text, branch_exists: _branchExists, ...agent } = task;
+    const { text: _text, branch_exists: _branchExists, with_its_task: _withItsTask, ...agent } = task;
     return { ...agent, pending_permissions: 0, running: false, dev_server: false, runtime: null };
 }
 
@@ -82,10 +82,25 @@ function without(tasks: ArchivedTask[], id: string): ArchivedTask[] {
     return tasks.filter((task) => task.id !== id);
 }
 
+/**
+ * The list once `task` was archived. A worker or reviewer that comes back with its task isn't
+ * listed, and no longer is if it was; one whose task is still open is, to be restored by itself.
+ */
+function withArchived(tasks: ArchivedTask[], task: ArchivedTask): ArchivedTask[] {
+    const others = without(tasks, task.id);
+    return task.with_its_task ? others : [...others, task];
+}
+
+/** Whether `task`, as it was listed when its restore began, was archived again since. */
+function archivedAgain(tasks: ArchivedTask[], task: ArchivedTask): boolean {
+    const listed = tasks.find((candidate) => candidate.id === task.id);
+    return !!listed && listed !== task;
+}
+
 /** The tasks archived more than `days` days before `now` (milliseconds), for the clean-up. */
 function archivedBefore(tasks: ArchivedTask[], days: number, now: number): ArchivedTask[] {
     const before = now - days * 86_400_000;
     return tasks.filter((task) => task.archived && Date.parse(task.archived.at) < before);
 }
 
-export const Archive = { archivedBefore, archivedNote, asAgentView, canRestore, matchSnippet, searchArchived, without };
+export const Archive = { archivedAgain, archivedBefore, archivedNote, asAgentView, canRestore, matchSnippet, searchArchived, withArchived, without };

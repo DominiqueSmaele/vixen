@@ -6,6 +6,7 @@ use super::*;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod archive_interrupted;
 mod cli_agents;
 mod cli_updates;
 mod engine_replies;
@@ -259,6 +260,11 @@ impl Fixture {
     }
 
     fn manager(test: &TestRepo, host: Arc<RecordingHost>) -> Arc<AgentManager> {
+        Self::manager_on(test, host, "data")
+    }
+
+    /// A manager on the data folder called `data`, such as a copy of the usual one.
+    fn manager_on(test: &TestRepo, host: Arc<RecordingHost>, data: &str) -> Arc<AgentManager> {
         let env = vec![
             ("PATH".to_string(), format!("{}:/usr/bin:/bin", test.root.join("bin").display())),
             ("FAKE_CLAUDE_LOG".to_string(), test.root.join("claude.log").display().to_string()),
@@ -268,7 +274,7 @@ impl Fixture {
             ("CLAUDE_CONFIG_DIR".to_string(), test.root.join("claude-config").display().to_string()),
         ];
         let claude = test.root.join("fake-claude");
-        AgentManager::new(host, test.root.join("data"), test.root.join("worktrees"), move || Launch { claude, env })
+        AgentManager::new(host, test.root.join(data), test.root.join("worktrees"), move || Launch { claude, env })
     }
 
     fn log(&self) -> String {
@@ -5026,6 +5032,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 code_map_saved: spending::CodeMapSaved::default(),
                 unseen: false,
                 archived: None,
+                restoring: None,
                 choice: None,
                 model: None,
                 session_runtime: None,
@@ -6325,7 +6332,7 @@ async fn a_reviewer_counts_as_running_until_it_is_idle_failed_or_archived() {
         .manager
         .update(&reviewer, |saved| {
             saved.agent.status = AgentStatus::Working;
-            saved.agent.archived = Some(archive::Archived { at: Stamp::now(), work: None });
+            saved.agent.archived = Some(archive::Archived { at: Stamp::now(), work: None, step: archive::Step::Done });
         })
         .unwrap();
     assert!(!fixture.manager.is_being_reviewed(&author.id), "an archived reviewer");

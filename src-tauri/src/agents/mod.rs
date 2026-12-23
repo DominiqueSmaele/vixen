@@ -271,6 +271,11 @@ pub struct Agent {
     /// conversation stay. None while it is in the task list.
     #[serde(default)]
     pub archived: Option<archive::Archived>,
+    /// On its way out of the archive: how it was archived, until its worktree is set up again.
+    /// None in agents saved before Vixen kept it.
+    #[serde(default)]
+    #[ts(skip)]
+    pub restoring: Option<archive::Restoring>,
     /// The model picked for this agent. None follows the Settings page.
     #[serde(default)]
     pub choice: Option<ModelChoice>,
@@ -839,6 +844,7 @@ impl AgentManager {
                 }
             };
             saved.transcript.expire_permissions();
+            archive::settle_after_closing(&mut saved);
             match saved.agent.status {
                 AgentStatus::Preparing => {
                     saved.agent.status = AgentStatus::Failed;
@@ -1325,6 +1331,7 @@ impl AgentManager {
             code_map_saved: spending::CodeMapSaved::default(),
             unseen: false,
             archived: None,
+            restoring: None,
             choice,
             model: None,
             session_runtime: None,
@@ -2512,10 +2519,11 @@ impl AgentManager {
         let settings = project.settings.clone();
         let target = worktree.clone();
         let own_branch = branch.clone();
+        let agent_id = id.to_string();
         let pull_base = self.options.lock().unwrap().pull_base;
-        let (commit, copied, notice) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, Option<Entry>), String> {
+        let (commit, copied, notice) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let (commit, notice) = match (branch_from, fork) {
-                (archive::Branch::Existing { work }, _) => (git::add_worktree(&repo, &target, &branch)?, work.map(|work| archive::put_back_work(&target, &work))),
+                (archive::Branch::Existing { work, leftover }, _) => archive::bring_back_files(&repo, &target, &branch, &agent_id, work.as_deref(), leftover)?,
                 (archive::Branch::New, Some(fork)) => {
                     fork::create_worktree(&repo, &target, &branch, &fork.snapshot)?;
                     (fork.base_commit, None)
@@ -2528,11 +2536,18 @@ impl AgentManager {
                     (git::create_worktree(&repo, &target, &branch, &start)?, note)
                 }
             };
-            let copied = setup::copy(&repo, &target, &settings)?;
-            Ok((commit, copied, notice))
+            Ok((commit, setup::copy(&repo, &target, &settings), notice))
         })
         .await
         .map_err(|e| e.to_string())??;
+        if on_its_branch {
+            // From here on its worktree holds its work, whatever happens to the rest of the setup.
+            let _ = self.update(id, |saved| {
+                if let Some(restoring) = &mut saved.agent.restoring {
+                    restoring.files_back = true;
+                }
+            });
+        }
         if let Some(notice) = notice
             && let Ok(index) = self.update(id, |saved| saved.transcript.push(notice))
         {
@@ -2541,6 +2556,7 @@ impl AgentManager {
         if self.agent(id).is_err() {
             return Err(self.undo_discarded_setup(&project.path, &worktree, &own_branch, None).await);
         }
+        let copied = copied?;
 
         // One from a setup that stopped part-way: a new one takes its place.
         self.release(id).await;
@@ -3666,6 +3682,20 @@ impl AgentManager {
         self.change(id, true, change)
     }
 
+    /// `update`, for a change that has to be on disk before anything goes on: an error when it
+    /// couldn't be saved.
+    fn update_on_disk<T>(&self, id: &str, change: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
+        let (result, pending) = {
+            let mut agents = self.agents.lock().unwrap();
+            let saved = agents.get_mut(id).ok_or_else(|| "That agent no longer exists.".to_string())?;
+            let result = change(saved);
+            saved.agent.updated_at = Stamp::now();
+            (result, Self::serialize(saved).ok_or("Vixen couldn't save the task.")?)
+        };
+        self.try_write_saved(pending)?;
+        Ok(result)
+    }
+
     fn change<T>(&self, id: &str, save: bool, change: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
         let mut agents = self.agents.lock().unwrap();
         let saved = agents.get_mut(id).ok_or_else(|| "That agent no longer exists.".to_string())?;
@@ -3700,13 +3730,22 @@ impl AgentManager {
     /// Write an agent's file, unless a newer version of it was written already, or the agent
     /// was removed meanwhile: a save that waited never brings back an older one, or a deleted agent.
     fn write_saved(&self, pending: PendingSave) {
+        if let Err(error) = self.try_write_saved(pending) {
+            eprintln!("{error}");
+        }
+    }
+
+    /// `write_saved`, saying why the file couldn't be written.
+    fn try_write_saved(&self, pending: PendingSave) -> Result<(), String> {
         let mut written = self.written.lock().unwrap();
         let last = written.entry(pending.id.clone()).or_default();
         if *last >= pending.version {
-            return;
+            return Ok(());
         }
+        write_atomically(&self.agent_file(&pending.id), &pending.json)?;
+        // Only now: a newer version that couldn't be written doesn't stand for an older one.
         *last = pending.version;
-        write_atomically_or_log(&self.agent_file(&pending.id), &pending.json);
+        Ok(())
     }
 
     /// Remove the agent's file for good: a save still on its way is dropped.

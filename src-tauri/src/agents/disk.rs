@@ -304,11 +304,10 @@ impl AgentManager {
     /// The archived tasks archived more than `days` days ago.
     fn archived_before(&self, days: u32) -> Vec<String> {
         let before = days_before(Stamp::now(), days);
-        self.agents
-            .lock()
-            .unwrap()
+        let agents = self.agents.lock().unwrap();
+        agents
             .values()
-            .filter(|saved| saved.agent.parent_id.is_none() && saved.agent.archived.as_ref().is_some_and(|archived| archived.at.millis() < before))
+            .filter(|saved| !super::archive::is_with_its_task(&agents, &saved.agent) && saved.agent.archived.as_ref().is_some_and(|archived| archived.at.millis() < before))
             .map(|saved| saved.agent.id.clone())
             .collect()
     }

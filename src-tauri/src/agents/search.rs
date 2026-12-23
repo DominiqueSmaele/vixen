@@ -36,15 +36,11 @@ impl AgentManager {
         }
         // The newest task first. Each conversation's texts are copied out under a short lock
         // and searched after it, so agents writing meanwhile aren't held up by the search.
-        let mut tasks: Vec<_> = self
-            .agents
-            .lock()
-            .unwrap()
-            .values()
-            // An archived worker or reviewer comes back with its task; it can't be opened alone.
-            .filter(|saved| !(saved.agent.archived.is_some() && saved.agent.parent_id.is_some()))
-            .map(|saved| (saved.agent.created_at, saved.agent.id.clone()))
-            .collect();
+        let mut tasks: Vec<_> = {
+            let agents = self.agents.lock().unwrap();
+            // A worker or reviewer archived with its task comes back with it; it can't be opened alone.
+            agents.values().filter(|saved| !super::archive::is_with_its_task(&agents, &saved.agent)).map(|saved| (saved.agent.created_at, saved.agent.id.clone())).collect()
+        };
         tasks.sort_by_key(|(created_at, _)| std::cmp::Reverse(*created_at));
         let mut hits = Vec::new();
         for (_, id) in tasks {

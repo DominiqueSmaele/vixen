@@ -513,6 +513,7 @@ function toArchive(view: AgentView): ArchivedTask {
         env: { port: null, database: null, redis_db: null, mail_user: null, changed: [] },
         text,
         branch_exists: true,
+        with_its_task: false,
     };
 }
 
@@ -591,7 +592,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'restore_agent': {
             const task = state.archived.find((candidate) => candidate.id === id);
             if (!task) throw "This task isn't archived.";
-            const { text: _text, branch_exists: _branchExists, ...fields } = task;
+            const { text: _text, branch_exists: _branchExists, with_its_task: _withItsTask, ...fields } = task;
             const restored = agent({ ...fields, archived: null, status: 'preparing' });
             state.archived = state.archived.filter((candidate) => candidate.id !== id);
             state.agents = [...state.agents, restored];

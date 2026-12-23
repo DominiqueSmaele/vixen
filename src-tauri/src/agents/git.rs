@@ -621,6 +621,8 @@ pub fn remove_worktree_folder(repo: &Path, worktree: &Path) -> Result<(), String
             std::fs::remove_dir_all(worktree).map_err(|e| format!("Couldn't remove the worktree {}: {e}", worktree.display()))?;
         }
     }
+    // Git killed while it made the worktree leaves it locked, and pruning skips those: its branch would stay taken.
+    let _ = run(repo, &["worktree", "unlock", &worktree.to_string_lossy()]);
     let _ = run(repo, &["worktree", "prune"]);
     Ok(())
 }

@@ -25,7 +25,12 @@ text: string,
 /**
  * Its branch is still there, so it can have a worktree again.
  */
-branch_exists: boolean, id: string, 
+branch_exists: boolean, 
+/**
+ * A worker or reviewer that comes back with the archived task it belongs to, so the archive
+ * doesn't list it. One whose task isn't archived is listed, and restored, by itself.
+ */
+with_its_task: boolean, id: string, 
 /**
  * The agent that started this one: a worker's lead, a reviewer's author.
  */
