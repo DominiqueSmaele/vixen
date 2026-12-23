@@ -188,9 +188,42 @@ function serviceLines(chosen: string, serviceId: string, servicePort: number, ap
                 ['TYPESENSE_PROTOCOL', 'http'],
                 ['TYPESENSE_API_KEY', key],
             ];
+        case 's3':
+            return storageLines(stack, url('http'), key);
         default:
             return [];
     }
+}
+
+/** The access key id, first bucket and region of Vixen's S3 storage; it takes any region. */
+const S3 = { accessKey: 'vixen', bucket: 'app', region: 'us-east-1' };
+
+/** Lines for S3 storage at `endpoint`. The host is an IP address, for which Amazon's own SDKs put the bucket in the path. */
+function storageLines(stack: string, endpoint: string, secret: string): EnvLine[] {
+    if (stack === 'spring')
+        return [
+            ['SPRING_CLOUD_AWS_CREDENTIALS_ACCESSKEY', S3.accessKey],
+            ['SPRING_CLOUD_AWS_CREDENTIALS_SECRETKEY', secret],
+            ['SPRING_CLOUD_AWS_REGION_STATIC', S3.region],
+            ['SPRING_CLOUD_AWS_S3_ENDPOINT', endpoint],
+            ['SPRING_CLOUD_AWS_S3_PATHSTYLEACCESSENABLED', 'true'],
+        ];
+    const credentials: EnvLine[] = [
+        ['AWS_ACCESS_KEY_ID', S3.accessKey],
+        ['AWS_SECRET_ACCESS_KEY', secret],
+    ];
+    if (stack === 'laravel')
+        return [
+            ['FILESYSTEM_DISK', 's3'],
+            ...credentials,
+            ['AWS_DEFAULT_REGION', S3.region],
+            ['AWS_BUCKET', S3.bucket],
+            ['AWS_ENDPOINT', endpoint],
+            ['AWS_USE_PATH_STYLE_ENDPOINT', 'true'],
+        ];
+    if (stack === 'django')
+        return [...credentials, ['AWS_STORAGE_BUCKET_NAME', S3.bucket], ['AWS_S3_REGION_NAME', S3.region], ['AWS_S3_ENDPOINT_URL', endpoint], ['AWS_S3_ADDRESSING_STYLE', 'path']];
+    return [...credentials, ['AWS_REGION', S3.region], ['AWS_ENDPOINT_URL_S3', endpoint], ['S3_BUCKET', S3.bucket]];
 }
 
 /** What the project's .env editor says above the text, if anything: a file still to create, or one changed while it was edited. */

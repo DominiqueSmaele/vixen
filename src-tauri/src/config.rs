@@ -361,6 +361,9 @@ pub struct Preferences {
     /// Keep the Mac from going to sleep while a task works.
     #[serde(default = "yes")]
     pub keep_awake: bool,
+    /// Tasks the Claude limit stopped go on by themselves once it resets.
+    #[serde(default = "yes")]
+    pub continue_after_limit: bool,
     /// Which model Task subagents run on: one of `SUBAGENT_MODELS`, empty for the agent's pick.
     #[serde(default)]
     pub subagent_model: String,
@@ -441,6 +444,7 @@ impl Default for Preferences {
             archive_merged: true,
             archive_merged_on_github: false,
             keep_awake: true,
+            continue_after_limit: true,
             subagent_model: String::new(),
             clear_leftover_folders: true,
             code_map: true,
@@ -701,6 +705,7 @@ mod tests {
         assert!(preferences.archive_merged, "and merged tasks kept in the archive");
         assert!(!preferences.archive_merged_on_github, "and tasks merged on GitHub left for the user to archive");
         assert!(preferences.keep_awake, "and the Mac kept awake while tasks work");
+        assert!(preferences.continue_after_limit, "and tasks going on after the Claude limit");
         assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
         assert!(preferences.clear_leftover_folders, "and leftover folders cleared");
         assert!(preferences.code_map, "and the code map on");

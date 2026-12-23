@@ -82,6 +82,11 @@ fn waits_to_be_archived(agent: &Agent) -> bool {
     agent.pull_request_watch.archive && agent.merged && agent.archived.is_none()
 }
 
+/// Whether archiving `agent` now would stop its work: it's busy, or goes on once the Claude limit resets.
+fn has_work_going(agent: &Agent) -> bool {
+    super::stack::busy(agent) || agent.limit_wait.is_some()
+}
+
 /// Put right a task Vixen closed during archiving or restoring it, as its file is read.
 pub(super) fn settle_after_closing(saved: &mut Saved) {
     let (text, is_error) = if let Some(Restoring { mut archived, files_back }) = saved.agent.restoring.take() {
@@ -220,6 +225,7 @@ impl AgentManager {
             saved.agent.status = AgentStatus::Idle;
             saved.agent.merged = true;
             saved.agent.merge_when_ready.on = false;
+            saved.agent.limit_wait = None;
             saved.agent.archived = Some(Archived::now(Step::Done));
             saved.agent.env = AgentEnv::default();
             saved.transcript.push(Entry::Notice { text: "Merged and archived. This conversation is kept.".into(), is_error: false })
@@ -259,7 +265,7 @@ impl AgentManager {
         // here on is said, not said again every few minutes.
         let goes = self
             .update(id, |saved| {
-                let goes = waits_to_be_archived(&saved.agent) && !super::stack::busy(&saved.agent);
+                let goes = waits_to_be_archived(&saved.agent) && !has_work_going(&saved.agent);
                 if goes {
                     saved.agent.pull_request_watch.archive = false;
                 }
@@ -286,7 +292,7 @@ impl AgentManager {
             let finishing = self.finishing.lock().unwrap();
             team.iter().any(|child| finishing.contains_key(&child.id))
         };
-        changing || std::iter::once(&agent).chain(&team).any(super::stack::busy) || !self.above(id).is_empty()
+        changing || std::iter::once(&agent).chain(&team).any(has_work_going) || !self.above(id).is_empty()
     }
 
     /// The user goes on with task `id` after its pull request was merged: it isn't archived by itself.
@@ -322,6 +328,7 @@ impl AgentManager {
             if matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou) {
                 saved.agent.status = AgentStatus::Idle;
             }
+            saved.agent.limit_wait = None;
             // A reviewer has no files of its own to save: the worktree is its author's.
             saved.agent.archived = Some(Archived::now(if saved.agent.role == Role::Reviewer { Step::Done } else { Step::Saving }));
             saved.agent.restoring = None;

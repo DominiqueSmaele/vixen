@@ -110,6 +110,30 @@ test('describes every agent status', () => {
     expect(label('failed')).toStrictEqual({ label: 'Failed', tone: 'error' });
     expect(label('idle', true)).toStrictEqual({ label: 'Ready for review', tone: 'ready' });
     expect(label('idle')).toStrictEqual({ label: 'Idle', tone: 'idle' });
+    expect(logic.statusInfo(agent({ status: 'idle', limit_wait: { until: 1, whole_plan: true } })).label).toBe('Waiting for the Claude limit');
+});
+
+test('a task the Claude limit stopped says when it goes on, with the day unless that is today', () => {
+    const now = new Date(2026, 11, 15, 10, 0);
+    const label = (at: Date) => logic.limitWaitLabel({ until: at.getTime() / 1000 }, now);
+    const time = (at: Date) => at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const today = new Date(2026, 11, 15, 15, 4);
+    expect(label(today)).toBe(`Stopped at the Claude limit. Goes on at ${time(today)}.`);
+    const friday = new Date(2026, 11, 18, 9, 0);
+    expect(label(friday)).toBe(`Stopped at the Claude limit. Goes on ${friday.toLocaleDateString([], { weekday: 'long' })} at ${time(friday)}.`);
+    expect(label(new Date(2026, 11, 15, 9, 59))).toBe('Stopped at the Claude limit. Goes on in a moment.');
+});
+
+test('the Claude limit holds queued tasks on the Claude plan until its last reset, and no others', () => {
+    const stopped = (until: number, whole_plan = true) => agent({ limit_wait: { until, whole_plan } });
+    const on = (provider: string) => agent({ status: 'queued', choice: { provider, model: 'm' } });
+    const agents = [stopped(200), stopped(300), agent()];
+    expect(logic.heldByLimitUntil(on('claude_code'), agents, '', 100)).toBe(300);
+    expect(logic.heldByLimitUntil(agent({ choice: null }), agents, 'claude_code', 100)).toBe(300);
+    expect(logic.heldByLimitUntil(agent({ choice: null }), agents, 'openai', 100)).toBeNull();
+    expect(logic.heldByLimitUntil(on('openai'), agents, '', 100)).toBeNull();
+    expect(logic.heldByLimitUntil(on('claude_code'), agents, '', 300), 'reset').toBeNull();
+    expect(logic.heldByLimitUntil(on('claude_code'), [stopped(300, false)], '', 100), 'one model’s own limit').toBeNull();
 });
 
 test('knows which agents need attention', () => {
@@ -165,6 +189,7 @@ test('a review is running while a reviewer of the agent is set up, at work, queu
         expect(logic.isBeingReviewed(author, [author, reviewer({ status })]), status).toBe(false);
     }
     expect(logic.isBeingReviewed(author, [author, reviewer({ status: 'working', archived: { at: '2026-12-20T10:00:00+01:00', work: null } })]), 'archived').toBe(false);
+    expect(logic.isBeingReviewed(author, [author, reviewer({ status: 'idle', limit_wait: { until: 1, whole_plan: true } })]), 'stopped at the limit').toBe(true);
     expect(logic.isBeingReviewed(author, [author]), 'discarded: gone from the list').toBe(false);
     expect(logic.isBeingReviewed(author, [author, reviewer({ status: 'working', parent_id: 'other' })]), 'another agent’s reviewer').toBe(false);
     expect(logic.isBeingReviewed(author, [author, agent({ role: 'worker', parent_id: 'author', status: 'working' })]), 'a worker').toBe(false);
@@ -526,6 +551,11 @@ test('queued tasks get a section of their own, oldest first, and only open tasks
     ];
     expect(logic.sectionFamilies(agents).queued.map((family) => family.agent.id)).toStrictEqual(['q1', 'q2']);
     expect(logic.followable(agents, 'p').map((open) => open.id)).toStrictEqual(['q2', 'q1', 'w']);
+    const stopped = agent({ id: 'stopped', status: 'idle', limit_wait: { until: 1, whole_plan: true }, created_at: '2026-12-15T10:00' });
+    expect(
+        logic.sectionFamilies([...agents, stopped]).queued.map((family) => family.agent.id),
+        'one the Claude limit stopped waits with them',
+    ).toStrictEqual(['stopped', 'q1', 'q2']);
 });
 
 test('the sidebar puts tasks to look at on top and working and settled ones in groups below', () => {

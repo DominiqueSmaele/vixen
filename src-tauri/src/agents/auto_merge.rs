@@ -174,7 +174,14 @@ impl AgentManager {
         }
         let Ok(agent) = self.agent(id) else { return };
         let wish = agent.merge_when_ready.clone();
-        if !wish.on || agent.status != AgentStatus::Idle || agent.archived.is_some() || agent.looking || agent.base_commit.is_empty() || agent.check.failures > 0 {
+        if !wish.on
+            || agent.status != AgentStatus::Idle
+            || agent.limit_wait.is_some()
+            || agent.archived.is_some()
+            || agent.looking
+            || agent.base_commit.is_empty()
+            || agent.check.failures > 0
+        {
             return;
         }
         // Its stack changes its branch first, which said what got in the way if it couldn't.
@@ -231,7 +238,7 @@ impl AgentManager {
         // From here on nothing starts the task, and it's looked at again: a message may have
         // started a turn while the fingerprint was taken.
         let Some(_finishing) = self.start_finishing(id) else { return };
-        let still = self.agent(id).is_ok_and(|now| now.status == AgentStatus::Idle && now.merge_when_ready.on);
+        let still = self.agent(id).is_ok_and(|now| now.status == AgentStatus::Idle && now.limit_wait.is_none() && now.merge_when_ready.on);
         let worktree = agent.worktree.clone();
         let now = tokio::task::spawn_blocking(move || git::fingerprint(&worktree).ok()).await.ok().flatten();
         if !still || now.as_ref() != Some(&files) {
@@ -338,7 +345,7 @@ impl AgentManager {
         let Some(_finishing) = self.start_finishing(id) else { return false };
         let Ok(agent) = self.agent(id) else { return false };
         let wish = agent.merge_when_ready.clone();
-        if !wish.on || agent.status != AgentStatus::Idle || wish.pushed.is_none() || view["state"] != "OPEN" {
+        if !wish.on || agent.status != AgentStatus::Idle || agent.limit_wait.is_some() || wish.pushed.is_none() || view["state"] != "OPEN" {
             return false;
         }
         // Until its branch changed as its stack asks, the pull request may still hold a

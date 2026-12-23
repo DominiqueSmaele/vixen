@@ -11,6 +11,7 @@ mod cli_agents;
 mod cli_updates;
 mod commands;
 mod engine_replies;
+mod limits;
 mod outside_agents;
 mod races;
 
@@ -102,6 +103,19 @@ while IFS= read -r line; do
       fi
       continue ;;
   esac
+  # While the test says the Claude plan is used up, every message ends at its limit: the file
+  # holds what Claude Code reports about it.
+  if [ -f "$FAKE_CLAUDE_LOG.limited" ]; then
+    case "$line" in
+      *control_re*) ;;
+      *)
+        printf '%s\n' "$line" >> "$FAKE_CLAUDE_LOG.stdin"
+        echo '{"type":"rate_limit_event","rate_limit_info":'"$(cat "$FAKE_CLAUDE_LOG.limited")"',"session_id":"'$sid'"}'
+        echo '{"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"You have hit your limit"}]},"parent_tool_use_id":null}'
+        report success true
+        continue ;;
+    esac
+  fi
   replies=$((replies + 1))
   printf '%s\n' "$line" >> "$FAKE_CLAUDE_LOG.stdin"
   case "$line" in
@@ -5351,6 +5365,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 checkpoints: Vec::new(),
                 note: None,
                 interrupted: false,
+                limit_wait: None,
                 looking: false,
                 budget_usd: None,
                 pull_request_watch: pull_request::Watch::default(),

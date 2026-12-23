@@ -1,16 +1,19 @@
-//! The queue: tasks that wait to start, for the task they follow to be merged, or for room
-//! when the user limits how many agents work at once.
+//! The queue: tasks that wait to start, for the task they follow to be merged, for room
+//! when the user limits how many agents work at once, or for the Claude limit to reset.
 
 use std::collections::HashMap;
 
-use super::{AgentManager, AgentStatus, Arc, Entry, Saved, Stamp};
+use super::{AgentManager, AgentStatus, Arc, Entry, ModelChoice, Saved, Stamp, limits};
 
 /// Whether another agent may start working, with `limit` agents at most.
-fn room(agents: &HashMap<String, Saved>, limit: Option<usize>) -> bool {
+pub(super) fn room(agents: &HashMap<String, Saved>, limit: Option<usize>) -> bool {
     let Some(limit) = limit else { return true };
     let busy = agents
         .values()
-        .filter(|saved| saved.agent.archived.is_none() && matches!(saved.agent.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou))
+        .filter(|saved| {
+            let busy = matches!(saved.agent.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou);
+            saved.agent.archived.is_none() && (busy || super::limits::is_going_on(&saved.agent))
+        })
         .count();
     busy < limit
 }
@@ -27,28 +30,32 @@ fn claim(saved: &mut Saved) -> (String, String) {
 }
 
 impl AgentManager {
-    /// Whether another agent may start working now.
-    pub(super) fn has_room(&self) -> bool {
-        let limit = self.options.lock().unwrap().max_agents;
-        room(&self.agents.lock().unwrap(), limit)
+    /// Whether another agent on `choice` may start working now: there's room, and the Claude
+    /// limit doesn't hold it.
+    pub(super) fn may_start(&self, choice: Option<&ModelChoice>) -> bool {
+        let options = self.options.lock().unwrap().clone();
+        let agents = self.agents.lock().unwrap();
+        room(&agents, options.max_agents) && !limits::holds(&agents, &options, choice)
     }
 
-    /// Start waiting tasks, oldest first, while there's room. Tasks that follow another wait for its merge.
+    /// Start waiting tasks, oldest first, while there's room. Tasks that follow another wait for its merge,
+    /// and those on the Claude plan for its limit to reset.
     ///
     /// Checking for room, picking the task and marking it as starting happen under one lock, so
     /// two agents finishing at once can't start the same task twice, nor go over the limit.
     pub(super) fn start_queued(&self) {
         let Some(this) = self.this.upgrade() else { return };
-        let limit = self.options.lock().unwrap().max_agents;
+        let options = self.options.lock().unwrap().clone();
         loop {
             let (id, project_id, prompt) = {
                 let mut agents = self.agents.lock().unwrap();
-                if !room(&agents, limit) {
+                if !room(&agents, options.max_agents) {
                     return;
                 }
                 let next = agents
                     .values()
                     .filter(|saved| saved.agent.archived.is_none() && saved.agent.status == AgentStatus::Queued && saved.agent.after.is_none())
+                    .filter(|saved| !limits::holds(&agents, &options, saved.agent.choice.as_ref()))
                     .min_by_key(|saved| saved.agent.created_at)
                     .map(|saved| saved.agent.id.clone());
                 let Some(saved) = next.and_then(|id| agents.get_mut(&id)) else { return };

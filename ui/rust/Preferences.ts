@@ -69,6 +69,10 @@ archive_merged_on_github: boolean,
  */
 keep_awake: boolean, 
 /**
+ * Tasks the Claude limit stopped go on by themselves once it resets.
+ */
+continue_after_limit: boolean, 
+/**
  * Which model Task subagents run on: one of `SUBAGENT_MODELS`, empty for the agent's pick.
  */
 subagent_model: string, 

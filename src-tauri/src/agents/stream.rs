@@ -61,6 +61,11 @@ pub enum Event {
     },
     /// How much of the Claude plan's session and weekly limits is used.
     Usage(Usage),
+    /// Whether the Claude plan still lets this agent work: the limit it's at, or None when
+    /// it's under them all.
+    PlanLimit(Option<PlanLimit>),
+    /// The turn is about to end because the Claude plan's limit was reached.
+    LimitReached,
     /// How full the conversation is now.
     Context(Context),
     /// The conversation was summarized to make room, and goes on from the summary.
@@ -152,6 +157,31 @@ pub struct Usage {
     pub weekly: Option<Window>,
 }
 
+/// A limit of the Claude plan that's used up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanLimit {
+    /// Unix seconds.
+    pub resets_at: i64,
+    /// It stops every model, rather than one model's own weekly limit.
+    pub whole_plan: bool,
+}
+
+/// What a rate limit report says about going on: a limit that's used up, or none. Nothing when
+/// it doesn't say, and when only buying credits helps, as no reset ends that.
+fn plan_limit(info: &Value) -> Option<Event> {
+    if info["status"].as_str()? != "rejected" {
+        return Some(Event::PlanLimit(None));
+    }
+    if info["errorCode"] == "credits_required" {
+        return Some(Event::PlanLimit(None));
+    }
+    let used_up = ["five_hour", "seven_day"].into_iter().filter_map(|key| window(&info["unifiedWindows"][key])).filter(|window| window.status == "rejected");
+    let windows: Vec<i64> = used_up.map(|window| window.resets_at).collect();
+    let resets_at = windows.iter().copied().chain(info["resetsAt"].as_i64()).max()?;
+    let whole_plan = !windows.is_empty() || matches!(info["rateLimitType"].as_str(), Some("five_hour" | "seven_day"));
+    Some(Event::PlanLimit(Some(PlanLimit { resets_at, whole_plan })))
+}
+
 fn window(value: &Value) -> Option<Window> {
     Some(Window {
         utilization: value["utilization"].as_f64()?.clamp(0.0, 1.0),
@@ -194,6 +224,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                 }),
                 _ => None,
             }))
+            .chain((value["error"] == "rate_limit").then_some(Event::LimitReached))
             .collect(),
         Some("user") => message_id(&value)
             .into_iter()
@@ -204,9 +235,11 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             }))
             .collect(),
         Some("rate_limit_event") => {
-            let windows = &value["rate_limit_info"]["unifiedWindows"];
+            let info = &value["rate_limit_info"];
+            let windows = &info["unifiedWindows"];
             let usage = Usage { session: window(&windows["five_hour"]), weekly: window(&windows["seven_day"]) };
-            if usage.session.is_some() || usage.weekly.is_some() { vec![Event::Usage(usage)] } else { Vec::new() }
+            let usage = (usage.session.is_some() || usage.weekly.is_some()).then_some(Event::Usage(usage));
+            usage.into_iter().chain(plan_limit(info)).collect()
         }
         Some("control_request") if value["request"]["subtype"] == "can_use_tool" => vec![Event::PermissionRequest {
             request_id: value["request_id"].as_str().unwrap_or_default().to_string(),
@@ -471,11 +504,21 @@ impl Transcript {
     }
 
     fn fold(&mut self, event: &Event, worktree: &str) -> Option<usize> {
-        if !matches!(event, Event::Init { .. } | Event::Usage(_) | Event::Context(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Thinking(_)) {
+        if !matches!(
+            event,
+            Event::Init { .. }
+                | Event::Usage(_)
+                | Event::PlanLimit(_)
+                | Event::LimitReached
+                | Event::Context(_)
+                | Event::TextRestart
+                | Event::ThinkingDelta(_)
+                | Event::Thinking(_)
+        ) {
             self.settle_thinking();
         }
         match event {
-            Event::Init { .. } | Event::Usage(_) | Event::Context(_) | Event::RunningTotal { .. } | Event::Message { .. } => None,
+            Event::Init { .. } | Event::Usage(_) | Event::PlanLimit(_) | Event::LimitReached | Event::Context(_) | Event::RunningTotal { .. } | Event::Message { .. } => None,
             Event::ThinkingDelta(piece) => {
                 if let Some(index) = self.live_thinking() {
                     if let Entry::Thinking { text, .. } = &mut self.entries[index] {
@@ -726,13 +769,45 @@ mod tests {
                               "seven_day":{"utilization":0.15,"resetsAt":1797814800,"status":"allowed_warning"}}},"session_id":"s"}"#;
         assert_eq!(
             parse_line(line),
-            vec![Event::Usage(Usage {
-                session: Some(Window { utilization: 0.27, resets_at: 1_797_339_600, status: "allowed".into() }),
-                weekly: Some(Window { utilization: 0.15, resets_at: 1_797_814_800, status: "allowed_warning".into() }),
-            })]
+            vec![
+                Event::Usage(Usage {
+                    session: Some(Window { utilization: 0.27, resets_at: 1_797_339_600, status: "allowed".into() }),
+                    weekly: Some(Window { utilization: 0.15, resets_at: 1_797_814_800, status: "allowed_warning".into() }),
+                }),
+                Event::PlanLimit(None),
+            ]
         );
-        // Older Claude Code versions without the windows give nothing.
-        assert!(parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#).is_empty());
+        // Older Claude Code versions without the windows give no usage.
+        assert_eq!(parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#), vec![Event::PlanLimit(None)]);
+    }
+
+    #[test]
+    fn a_used_up_limit_says_when_it_resets_and_whether_it_stops_every_model() {
+        let limit = |info: &str| {
+            parse_line(&format!(r#"{{"type":"rate_limit_event","rate_limit_info":{info}}}"#)).into_iter().find_map(|event| match event {
+                Event::PlanLimit(limit) => Some(limit),
+                _ => None,
+            })
+        };
+        // Both used up: only the later reset lets it go on.
+        let both = r#"{"status":"rejected","resetsAt":100,"rateLimitType":"five_hour","unifiedWindows":{
+            "five_hour":{"utilization":1.0,"resetsAt":100,"status":"rejected"},"seven_day":{"utilization":1.0,"resetsAt":900,"status":"rejected"}}}"#;
+        assert_eq!(limit(both), Some(Some(PlanLimit { resets_at: 900, whole_plan: true })));
+        // Without the windows, as older versions report it.
+        assert_eq!(limit(r#"{"status":"rejected","resetsAt":100,"rateLimitType":"five_hour"}"#), Some(Some(PlanLimit { resets_at: 100, whole_plan: true })));
+        // One model's own limit leaves the other models working.
+        assert_eq!(limit(r#"{"status":"rejected","resetsAt":100,"rateLimitType":"seven_day_opus"}"#), Some(Some(PlanLimit { resets_at: 100, whole_plan: false })));
+        // Waiting doesn't help when credits have to be bought, or when no reset is known.
+        assert_eq!(limit(r#"{"status":"rejected","resetsAt":100,"errorCode":"credits_required"}"#), Some(None));
+        assert_eq!(limit(r#"{"status":"rejected"}"#), None);
+    }
+
+    #[test]
+    fn a_reply_that_is_the_limits_error_says_the_limit_was_reached_after_its_text() {
+        let line = r#"{"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"You've hit your limit"}]},"parent_tool_use_id":null}"#;
+        assert_eq!(parse_line(line), vec![Event::Text("You've hit your limit".into()), Event::LimitReached]);
+        let other = r#"{"type":"assistant","error":"server_error","message":{"content":[{"type":"text","text":"Oops"}]},"parent_tool_use_id":null}"#;
+        assert_eq!(parse_line(other), vec![Event::Text("Oops".into())]);
     }
 
     #[test]

@@ -24,7 +24,7 @@ test("database lines use each stack's own format", () => {
 });
 
 test('every service has lines for every stack', () => {
-    for (const service of ['mysql', 'postgres', 'redis', 'meilisearch', 'memcached', 'mongodb', 'typesense']) {
+    for (const service of ['mysql', 'postgres', 'redis', 'meilisearch', 'memcached', 'mongodb', 'typesense', 's3']) {
         for (const stack of env.STACKS) {
             expect(env.serviceLines(stack.id, service, 1234).length > 0, `${service} in ${stack.id}`).toBeTruthy();
         }
@@ -42,6 +42,16 @@ test('the lines of a search service hold its own key in every stack', () => {
             ).toEqual(['abc123']);
         }
     }
+});
+
+test('the lines of S3 storage hold its address and keys in every stack, under names the stack reads', () => {
+    for (const stack of env.STACKS) {
+        const values = env.serviceLines(stack.id, 's3', 7071, 's3cret').map(([, held]) => held);
+        expect(values, stack.id).toEqual(expect.arrayContaining(['http://127.0.0.1:7071', 'vixen', 's3cret']));
+    }
+    expect(value(env.serviceLines('laravel', 's3', 7070, 'k'), 'AWS_USE_PATH_STYLE_ENDPOINT')).toBe('true');
+    expect(value(env.serviceLines('django', 's3', 7070, 'k'), 'AWS_STORAGE_BUCKET_NAME')).toBe('app');
+    expect(value(env.serviceLines('node', 's3', 7070, 'k'), 'AWS_ENDPOINT_URL_S3')).toBe('http://127.0.0.1:7070');
 });
 
 test('the .env editor warns before saving over a change made while editing, and says when it creates the file', () => {

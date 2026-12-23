@@ -405,7 +405,16 @@ function agentsSectionHtml(view: SettingsView): string {
                     'Once idle. Needs “GitHub pull requests” switched on.',
                     toggleHtml('archive_merged_on_github', preferences.archive_merged_on_github ?? false),
                 ) +
-                rowHtml('Keep the Mac awake', 'While a task works. A closed lid on battery still sleeps.', toggleHtml('keep_awake', preferences.keep_awake ?? true)),
+                rowHtml(
+                    'Keep the Mac awake',
+                    'Also while waiting for the Claude limit. A closed lid on battery still sleeps.',
+                    toggleHtml('keep_awake', preferences.keep_awake ?? true),
+                ) +
+                rowHtml(
+                    'Go on after the Claude limit',
+                    'Stopped and queued tasks continue once it resets.',
+                    toggleHtml('continue_after_limit', preferences.continue_after_limit ?? true),
+                ),
         ) +
         sectionHtml(
             'Instructions',

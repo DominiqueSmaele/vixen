@@ -4441,6 +4441,7 @@ button.panel-row:hover {
 
 .link-button {
     padding: 0;
+    white-space: nowrap;
     border: 0;
     background: none;
     color: var(--text);
