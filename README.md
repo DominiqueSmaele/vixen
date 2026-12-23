@@ -72,7 +72,7 @@ Close the window and Vixen keeps running in the menu bar, with your services and
 
 ## Install
 
-1. Download **`Vixen_0.0.1_aarch64.dmg`** from [Releases](https://github.com/DominiqueSmaele/vixen/releases) and drag Vixen to Applications.
+1. Download the `.dmg` of the newest version from [Releases](https://github.com/DominiqueSmaele/vixen/releases) and drag Vixen to Applications.
 2. Open it. Vixen isn't notarized by Apple yet, so macOS stops it the first time. Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Vixen.<br>
    Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Vixen.app`
 3. The setup page shows which agents, projects and tools Vixen found on your Mac.
