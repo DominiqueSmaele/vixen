@@ -90,9 +90,10 @@ pub fn notification(looking: bool, preferences: &Preferences, alert: Alert, titl
 
     let vixens = config::is_vixen_sound(sound);
     let sound_clause = if sound.is_empty() || vixens { String::new() } else { format!(" sound name \"{sound}\"") };
-    // Title and body go in as arguments, never into the script text. The sound comes from a fixed list.
+    // Title and body go in as arguments, never into the script text, and after `--`: a title that
+    // starts with -e, as a mail's subject may, would be run as script too. The sound comes from a fixed list.
     let script = format!("display notification (item 2 of argv) with title (item 1 of argv) subtitle \"Vixen\"{sound_clause}");
-    let banner = ("osascript", vec!["-e".into(), "on run argv".into(), "-e".into(), script, "-e".into(), "end run".into(), title.into(), body.into()]);
+    let banner = ("osascript", vec!["-e".into(), "on run argv".into(), "-e".into(), script, "-e".into(), "end run".into(), "--".into(), title.into(), body.into()]);
     Notification { banner: Some(banner), sound: if vixens { sound_files(sound, vixen_sounds) } else { Vec::new() } }
 }
 
@@ -274,9 +275,19 @@ mod tests {
         let (program, args) = sent.banner.unwrap();
         assert_eq!(program, "osascript");
         assert!(args[3].contains("sound name \"Hero\""), "{args:?}");
-        assert_eq!(&args[6..], ["Agent done", "Fix \"quotes\""], "title and body stay out of the script");
+        assert_eq!(&args[6..], ["--", "Agent done", "Fix \"quotes\""], "title and body stay out of the script");
         assert!(!args[3].contains("quotes"));
         assert!(sent.sound.is_empty(), "the banner plays the system sound itself");
+    }
+
+    #[test]
+    fn a_title_that_looks_like_an_option_is_shown_never_run() {
+        let title = "-ereturn \"ran\"";
+        let (program, mut args) = notification(false, &Preferences::default(), Alert::Finished, title, "-l", Path::new(VIXENS)).banner.unwrap();
+        // The same arguments, with a script that answers with the title and body instead of showing them.
+        args[3] = "return (item 1 of argv) & \"|\" & (item 2 of argv)".into();
+        let output = std::process::Command::new(program).args(args).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), format!("{title}|-l"), "{}", String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]
