@@ -66,6 +66,11 @@ archive_merged: boolean,
  */
 archive_merged_on_github: boolean, 
 /**
+ * Delete tasks this many days after they were archived: one of `DELETE_ARCHIVED_AFTER`.
+ * Empty, also in older settings, is never.
+ */
+delete_archived_after: string, 
+/**
  * Keep the Mac from going to sleep while a task works.
  */
 keep_awake: boolean, 

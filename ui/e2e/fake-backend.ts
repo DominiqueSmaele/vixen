@@ -40,6 +40,8 @@ export type Scenario = {
     agents?: AgentView[];
     /** Tasks in the archive. */
     archived?: ArchivedTask[];
+    /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
+    keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
     usage?: Usage | null;
     /** What Settings › Storage measures each task to take. */
@@ -377,6 +379,7 @@ const preferences: Preferences = {
     watch_pull_requests: true,
     archive_merged: true,
     archive_merged_on_github: false,
+    delete_archived_after: '',
     keep_awake: true,
     continue_after_limit: true,
     subagent_model: '',
@@ -681,6 +684,12 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'delete_leftover_folder':
             state.deletedFolders.push(String(args.path));
             return null;
+        case 'clean_up_preview': {
+            const before = Date.now() - Number(args.days) * 86_400_000;
+            const old = state.archived.filter((task) => task.archived && Date.parse(task.archived.at) < before);
+            const kept = old.flatMap((task) => (scenario.keeps?.[task.id] ? [{ id: task.id, title: task.title, why: scenario.keeps[task.id] }] : []));
+            return { deletes: old.length - kept.length, kept };
+        }
         case 'clean_up_archived': {
             const before = Date.now() - Number(args.days) * 86_400_000;
             const old = state.archived.filter((task) => task.archived && Date.parse(task.archived.at) < before);

@@ -222,6 +222,8 @@ pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default", "allow
 pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 /// How many agents may work at once; empty is no limit.
 pub const MAX_AGENTS: &[&str] = &["", "1", "2", "3", "4", "5", "6", "8", "10"];
+/// After how many days in the archive a task is deleted by itself; empty is never.
+pub const DELETE_ARCHIVED_AFTER: &[&str] = &["", "7", "14", "30", "60", "90"];
 /// What one agent may spend, in US dollars, before it stops and asks. Empty is no limit.
 pub const BUDGETS: &[&str] = &["", "1", "5", "20", "50"];
 /// How many tokens a chat may hold before it is summarized; a smaller model does so sooner.
@@ -312,6 +314,8 @@ pub enum Alert {
     /// A task's pull request was found merged on GitHub: shown without a sound, as no task
     /// just finished or needs the user.
     MergedOnGitHub,
+    /// Vixen deleted old archived tasks by itself: shown without a sound.
+    CleanedUp,
 }
 
 /// The choices on the Settings page.
@@ -361,6 +365,10 @@ pub struct Preferences {
     /// turns it on, in older settings too.
     #[serde(default)]
     pub archive_merged_on_github: bool,
+    /// Delete tasks this many days after they were archived: one of `DELETE_ARCHIVED_AFTER`.
+    /// Empty, also in older settings, is never.
+    #[serde(default)]
+    pub delete_archived_after: String,
     /// Keep the Mac from going to sleep while a task works.
     #[serde(default = "yes")]
     pub keep_awake: bool,
@@ -455,6 +463,7 @@ impl Default for Preferences {
             watch_pull_requests: true,
             archive_merged: true,
             archive_merged_on_github: false,
+            delete_archived_after: String::new(),
             keep_awake: true,
             continue_after_limit: true,
             subagent_model: String::new(),
@@ -521,6 +530,7 @@ impl Preferences {
         check(&self.effort, EFFORTS, "effort")?;
         check(&self.web_search, WEB_SEARCH, "web search")?;
         check(&self.max_agents, MAX_AGENTS, "number of agents")?;
+        check(&self.delete_archived_after, DELETE_ARCHIVED_AFTER, "age for deleting archived tasks")?;
         check(&self.agent_budget, BUDGETS, "spending limit")?;
         check(&self.compact_at, COMPACT_AT, "chat length")?;
         check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
@@ -560,6 +570,7 @@ impl Preferences {
         keep_offered(&mut self.effort, &listed(EFFORTS), defaults.effort);
         keep_offered(&mut self.web_search, &listed(WEB_SEARCH), defaults.web_search);
         keep_offered(&mut self.max_agents, &listed(MAX_AGENTS), defaults.max_agents);
+        keep_offered(&mut self.delete_archived_after, &listed(DELETE_ARCHIVED_AFTER), defaults.delete_archived_after);
         keep_offered(&mut self.agent_budget, &listed(BUDGETS), defaults.agent_budget);
         keep_offered(&mut self.compact_at, &listed(COMPACT_AT), defaults.compact_at);
         keep_offered(&mut self.subagent_model, &listed(SUBAGENT_MODELS), defaults.subagent_model);
@@ -592,7 +603,7 @@ impl Preferences {
         match alert {
             Alert::Finished => &self.sound,
             Alert::NeedsYou => &self.needs_you_sound,
-            Alert::MergedOnGitHub => "",
+            Alert::MergedOnGitHub | Alert::CleanedUp => "",
         }
     }
 }
@@ -728,6 +739,7 @@ mod tests {
         assert!(preferences.watch_pull_requests, "and pull requests watched");
         assert!(preferences.archive_merged, "and merged tasks kept in the archive");
         assert!(!preferences.archive_merged_on_github, "and tasks merged on GitHub left for the user to archive");
+        assert_eq!(preferences.delete_archived_after, "", "and nothing in the archive deleted");
         assert!(preferences.keep_awake, "and the Mac kept awake while tasks work");
         assert!(preferences.continue_after_limit, "and tasks going on after the Claude limit");
         assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
@@ -752,6 +764,25 @@ mod tests {
         assert!(saved.update_coding_tools, "its own switch, on by default");
         let saved: Preferences = serde_json::from_str(r#"{"update_coding_tools": false}"#).unwrap();
         assert!(!saved.update_coding_tools);
+    }
+
+    #[test]
+    fn settings_from_before_archived_tasks_could_delete_themselves_never_delete_any() {
+        for (name, saved) in [
+            ("before-delete-archived", r#"{"preferences": {"archive_merged": true, "archive_merged_on_github": true, "clear_leftover_folders": true}}"#),
+            ("null-delete-archived", r#"{"preferences": {"delete_archived_after": null}}"#),
+            ("number-delete-archived", r#"{"preferences": {"delete_archived_after": 7}}"#),
+            ("unknown-delete-archived", r#"{"preferences": {"delete_archived_after": "0"}}"#),
+            ("word-delete-archived", r#"{"preferences": {"delete_archived_after": "soon"}}"#),
+        ] {
+            let path = temp_path(name);
+            std::fs::write(&path, saved).unwrap();
+            assert_eq!(Config::load(&path).preferences.delete_archived_after, "", "{saved}");
+        }
+        let path = temp_path("chosen-delete-archived");
+        std::fs::write(&path, r#"{"preferences": {"delete_archived_after": "30"}}"#).unwrap();
+        assert_eq!(Config::load(&path).preferences.delete_archived_after, "30", "a choice is kept");
+        assert!(Preferences { delete_archived_after: "1".into(), ..Preferences::default() }.validate(&[]).is_err());
     }
 
     #[test]

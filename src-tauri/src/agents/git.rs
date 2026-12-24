@@ -738,6 +738,39 @@ pub fn has_branch(repo: &Path, branch: &str) -> bool {
     run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
 }
 
+/// Whether deleting the local `branch` would lose commits: some are neither in one of `bases` nor on
+/// the remote. A branch `merged` by a squash or rebase on GitHub has its work in its base as other
+/// commits: then nothing is lost while merging it once more would change nothing.
+///
+/// The remote's copy of `branch` counts only while the remote still has it, so with `ask` the
+/// remote is asked, which can take a while; without, what git heard last counts. An error when
+/// git can't tell, which must never pass for a branch that's safe to delete.
+pub fn has_unsaved_commits(repo: &Path, branch: &str, bases: &[&str], merged: bool, ask: bool) -> Result<bool, String> {
+    let name = format!("refs/heads/{branch}");
+    // Not `has_branch`: that also says no when git can't read the repository.
+    let found = run(repo, &["for-each-ref", "--format=%(refname)", &name])?;
+    if !found.lines().any(|line| line == name) {
+        return Ok(false);
+    }
+    let within = |other: &str| run(repo, &["merge-base", "--is-ancestor", &name, other]).is_ok();
+    let mut kept_in = Vec::new();
+    for base in bases.iter().filter(|base| **base != branch) {
+        kept_in.extend(has_branch(repo, base).then(|| format!("refs/heads/{base}")));
+        // Merged on GitHub and not pulled yet, only the remote's copy has it.
+        kept_in.extend(remote_of(repo, base).map(|remote| format!("refs/remotes/{remote}")));
+    }
+    if kept_in.iter().any(|base| within(base)) {
+        return Ok(false);
+    }
+    let adds_nothing =
+        |base: &String| merged_tree(repo, base, &name).is_some_and(|merged| run(repo, &["rev-parse", &format!("{base}^{{tree}}")]).is_ok_and(|tree| tree.trim() == merged));
+    if merged && kept_in.iter().any(adds_nothing) {
+        return Ok(false);
+    }
+    let pushed = remote_of(repo, branch).is_some_and(|remote| (!ask || fetch_branch(repo, &remote)) && within(&format!("refs/remotes/{remote}")));
+    Ok(!pushed)
+}
+
 /// Whether the worktree has changes that aren't committed, new files included. An error when
 /// git can't tell, which must never pass for a clean worktree.
 pub fn has_uncommitted_changes(worktree: &Path) -> Result<bool, String> {

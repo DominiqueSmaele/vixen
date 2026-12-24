@@ -1,5 +1,6 @@
 // Pure helpers for the sidebar's footer and the Settings page: no DOM, no Tauri, so they can be tested without a browser.
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
+import type { CleanUpPreview } from './rust/CleanUpPreview.ts';
 import type { ClientStatus } from './rust/ClientStatus.ts';
 import type { CliView } from './rust/CliView.ts';
 import type { CodingToolView } from './rust/CodingToolView.ts';
@@ -572,8 +573,37 @@ function isView(view: string | undefined): view is string {
  */
 type StorageRow = { key: string; title: string; detail: string; bytes: number; reveal: { id: string } | { path: string } | null; leftover: string | null };
 
-/** How old an archived task is before Clean Up deletes it. */
+/** How old an archived task is before Clean Up deletes it, while Vixen never does by itself. */
 const CLEAN_UP_DAYS = 30;
+
+/** How long after it was archived Vixen deletes a task by itself. */
+const deleteArchivedAfter = [{ value: '', label: 'Never' }, ...['7', '14', '30', '60', '90'].map((value) => ({ value, label: `After ${value} days` }))];
+
+/** How old an archived task is before Clean Up deletes it, with `after` picked in Settings. */
+function cleanUpDays(after: string): number {
+    return Number(after) || CLEAN_UP_DAYS;
+}
+
+/** Whether going from one age to another deletes tasks the first would still keep. */
+function deletesSooner(from: string, to: string): boolean {
+    return to !== '' && (from === '' || Number(to) < Number(from));
+}
+
+/** What the user is asked before Vixen deletes archived tasks by itself after `days` days. */
+function deleteArchivedQuestion(preview: CleanUpPreview, days: string): { title: string; text: string } {
+    const { deletes } = preview;
+    const kept = preview.kept.length;
+    const now = deletes
+        ? `This deletes ${deletes} archived ${deletes === 1 ? 'task' : 'tasks'} now, with ${deletes === 1 ? 'its branch and conversation' : 'their branches and conversations'}. This can't be undone.`
+        : 'This deletes no task now. Later ones go with their branches and conversations.';
+    const stays = kept ? ` ${kept} older ${kept === 1 ? 'task is' : 'tasks are'} kept, and Storage says why.` : '';
+    return { title: `Delete archived tasks after ${days} days?`, text: now + stays };
+}
+
+/** What Vixen says once it deleted old archived tasks. */
+function cleanedUpText(removed: number): string {
+    return `Deleted ${removed} archived ${removed === 1 ? 'task' : 'tasks'}.`;
+}
 
 /** The rows of Settings › Storage, largest first as Vixen measured them, and what they add up to. */
 function storageRows(sizes: TaskSize[], projects: Project[]): { rows: StorageRow[]; total: number } {
@@ -631,6 +661,11 @@ export {
     CARD_PROJECTS,
     storageRows,
     CLEAN_UP_DAYS,
+    deleteArchivedAfter,
+    cleanUpDays,
+    deletesSooner,
+    deleteArchivedQuestion,
+    cleanedUpText,
     isView,
     relayPort,
     parseRelayPort,
