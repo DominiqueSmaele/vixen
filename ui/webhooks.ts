@@ -14,6 +14,7 @@ import type { WebhookStatus } from './rust/WebhookStatus.ts';
 import type { WebhookSummary } from './rust/WebhookSummary.ts';
 import { openSettingsSection } from './settings.ts';
 import { listKeyFor } from './shortcuts-logic.ts';
+import { currentShortcuts } from './shortcuts.ts';
 import * as Logic from './webhooks-logic.ts';
 
 type WebhookState = {
@@ -483,7 +484,7 @@ function bindEvents(): void {
         const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName ?? '');
         if (typing || pageCovered() || state.view !== 'webhooks') return;
         if (event.key === 'Escape' && hooks.selectedId) void selectWebhook(null);
-        const key = listKeyFor(event);
+        const key = listKeyFor(event, currentShortcuts());
         if (key === 'next' || key === 'previous') {
             event.preventDefault();
             moveSelection(key === 'next' ? 1 : -1);

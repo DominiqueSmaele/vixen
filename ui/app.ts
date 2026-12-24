@@ -17,6 +17,7 @@ import * as MailLogic from './mail-logic.ts';
 import * as ServicesLogic from './services-logic.ts';
 import * as SettingsLogic from './settings-logic.ts';
 import { listKeyFor } from './shortcuts-logic.ts';
+import { currentShortcuts } from './shortcuts.ts';
 import { openBrowser } from './browse.ts';
 import { openDatabases } from './databases.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
@@ -1290,7 +1291,7 @@ function bindEvents() {
         if (event.key === 'Escape' && state.logServiceId) closeLogs();
         if (typing || pageCovered() || state.view !== 'mail') return;
 
-        const key = listKeyFor(event);
+        const key = listKeyFor(event, currentShortcuts());
         if (key === 'next' || key === 'previous') {
             event.preventDefault();
             moveSelection(key === 'next' ? 1 : -1);

@@ -117,6 +117,12 @@ runtime_context: boolean, editor: string, terminal: string,
  */
 terminal_position: string, 
 /**
+ * Keyboard shortcuts the user changed, by action, as macOS writes them (`⇧⌘P`); empty for one
+ * they cleared. Only what differs from the defaults, which `ui/shortcuts-logic.ts` holds with
+ * the rules for them. Older settings have none.
+ */
+shortcuts: { [key in string]: string }, 
+/**
  * Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
  */
 sound: string, 

@@ -28,7 +28,8 @@ import { Archive } from './archive-logic.ts';
 import { sizeText } from './database-logic.ts';
 import type { KindInfo } from './settings-logic.ts';
 import { openSetup } from './setup.ts';
-import { showShortcuts } from './shortcuts.ts';
+import type { SavedShortcuts } from './shortcuts-logic.ts';
+import { showShortcuts, takeShortcuts } from './shortcuts.ts';
 import {
     $,
     call,
@@ -270,7 +271,7 @@ function generalSectionHtml(view: SettingsView): string {
                     segmentedHtml('terminal_position', view.preferences.terminal_position ?? 'side', Settings.terminalPositions),
                 ) +
                 rowHtml('Open at login', 'Start Vixen in the menu bar.', toggleHtml('open_at_login', view.open_at_login)) +
-                rowHtml('Keyboard shortcuts', 'Press ⌘/ anywhere to see them.', '<button class="button" type="button" data-show-shortcuts>Show</button>') +
+                rowHtml('Keyboard shortcuts', 'See them all, and change any.', '<button class="button" type="button" data-show-shortcuts>Change</button>') +
                 rowHtml('Setup', 'See what Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),
         ) +
         sectionHtml(
@@ -1190,8 +1191,10 @@ function showSection(id: string): void {
     if (settingsState.section === 'storage') void measureTasks();
 }
 
-/** Tell the Agents view that the models it can offer may have changed. */
+/** Tell the other views that the models they can offer, or the shortcuts, may have changed. */
 function announceProviders() {
+    // First, so what the others draw shows the shortcuts as they are now.
+    takeShortcuts(loaded().preferences.shortcuts ?? {});
     window.dispatchEvent(
         new CustomEvent('vixen:providers-changed', {
             detail: { providers: loaded().providers, kinds: loaded().provider_kinds, preferences: loaded().preferences, clis: loaded().clis ?? [] },
@@ -1219,6 +1222,11 @@ async function savePreferences(preferences: Preferences): Promise<void> {
         loaded().preferences = previous;
         renderSettings();
     }
+}
+
+/** Save the shortcuts that differ from the defaults. */
+async function saveShortcuts(shortcuts: SavedShortcuts): Promise<void> {
+    await savePreferences(Settings.withPreference(loaded().preferences, 'shortcuts', shortcuts));
 }
 
 async function setOpenAtLogin(enabled: boolean): Promise<void> {
@@ -1750,4 +1758,4 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     ];
 });
 
-export { initSettings, openSettingsSection, renderSettingsMail, takeProviders };
+export { initSettings, openSettingsSection, renderSettingsMail, saveShortcuts, takeProviders };

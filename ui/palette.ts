@@ -9,7 +9,7 @@ import type { ConversationHit } from './rust/ConversationHit.ts';
 import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
 import { openSetup } from './setup.ts';
-import { showShortcuts } from './shortcuts.ts';
+import { currentShortcuts, showShortcuts } from './shortcuts.ts';
 import { openUsageHistory } from './usage.ts';
 import { closeCodeGraph, openCodeGraph } from './graph.ts';
 
@@ -49,7 +49,7 @@ function placeholder(): string {
 function computeItems(): Item[] {
     if (paletteState.mode === 'main') {
         const hits = paletteState.hitsFor === paletteState.query.trim() ? paletteState.hits : [];
-        return Palette.mainItems(agentState.projects, agentState.agents, paletteState.query, agentState.archived, hits);
+        return Palette.mainItems(currentShortcuts(), agentState.projects, agentState.agents, paletteState.query, agentState.archived, hits);
     }
     return Palette.addItems(paletteState.found ?? [], paletteState.query, paletteState.folders);
 }

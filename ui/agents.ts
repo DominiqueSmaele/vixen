@@ -12,7 +12,7 @@ import { closePalette, openPalette } from './palette.ts';
 import { scheduleFromComposer } from './schedules.ts';
 import { selectMenuHtml } from './select-menu.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
-import { showShortcuts } from './shortcuts.ts';
+import { currentShortcuts, shortcutTitle, showShortcuts } from './shortcuts.ts';
 import type { MenuEntry } from './context-menu.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { AgentEntry } from './rust/AgentEntry.ts';
@@ -524,7 +524,7 @@ function renderAgentMain(): void {
             </div>
             <div class="toolbar">
                 <div class="segmented segmented-icons" id="view-tabs">${viewTabsHtml(agent)}</div>
-                <button class="icon-button ${agentState.terminalOpen ? 'active' : ''}" data-action="toggle-terminal" title="Terminal (⌘J)">${agentIcons.terminal}</button>
+                <button class="icon-button ${agentState.terminalOpen ? 'active' : ''}" data-action="toggle-terminal" ${shortcutTitle('Terminal', 'terminal')}>${agentIcons.terminal}</button>
                 <button class="icon-button ${agentState.panelOpen ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
             </div>
         </header>
@@ -638,7 +638,7 @@ function renderTerminalPanel(agent: AgentView, { focus = false }: { focus?: bool
         <header class="terminal-head">
             ${agentIcons.terminal}<span class="terminal-title">Terminal</span>
             <span class="terminal-path mono" title="${escapeHtml(agent.worktree)}">${escapeHtml(folder)}</span>
-            <button class="icon-button" data-action="toggle-terminal" title="Hide the terminal (⌘J)">${agentIcons.cross}</button>
+            <button class="icon-button" data-action="toggle-terminal" ${shortcutTitle('Hide the terminal', 'terminal')}>${agentIcons.cross}</button>
         </header>
         ${
             state === 'ready'
@@ -1400,7 +1400,8 @@ function newTaskHeadingHtml(project: Project | null): string {
 function permissionChipHtml(agent: AgentView | null): string {
     const value = permissionOf(agent);
     if (!agent) {
-        return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu, or press ⇧Tab for Plan.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
+        const planKeys = currentShortcuts()['plan-mode'];
+        return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu${planKeys ? `, or press ${escapeHtml(planKeys)} for Plan` : ''}.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
     }
     if (value === agentState.defaultPermission) return '';
     return `<button type="button" class="composer-chip mode-chip" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
@@ -3623,8 +3624,8 @@ function bindAgentEvents(): void {
             $<HTMLElement>('#project-menu-list :is([data-choose-project], [data-agent-base])')?.click();
             return;
         }
-        // ⇧Tab in the message box switches Plan on or off.
-        if ((target.id === 'new-agent-input' || target.id === 'agent-input') && Shortcuts.togglesPlan(event)) {
+        // ⇧Tab, unless the user changed it, switches Plan on or off in the message box.
+        if ((target.id === 'new-agent-input' || target.id === 'agent-input') && Shortcuts.togglesPlan(event, currentShortcuts())) {
             event.preventDefault();
             const agent = selectedAgent();
             pickPermission(Agents.togglePlan(permissionOf(agent), agentState.defaultPermission)).catch(() => {});
@@ -3698,11 +3699,9 @@ function bindAgentEvents(): void {
     document.addEventListener('keydown', (event) => {
         // The sidebar is on every page, so these work from all of them.
         if (!need('#dialog').hidden || event.isComposing) return;
-        const pressed = Shortcuts.actionFor(event);
-        if (!pressed) return;
         // In the terminal, some keys are the terminal's own.
         const inTerminal = event.target instanceof Element && !!event.target.closest('.terminal-panel');
-        const action = inTerminal ? Shortcuts.inTerminal(pressed) : pressed;
+        const action = inTerminal ? Shortcuts.inTerminal(event, currentShortcuts()) : Shortcuts.actionFor(event, currentShortcuts());
         if (!action) return;
         if (action === 'clear-terminal') {
             const shown = selectedAgent();
@@ -3711,7 +3710,7 @@ function bindAgentEvents(): void {
             return;
         }
         // The open model menu uses ⌘1–⌘9 for its models; the palette takes the keys while it's open.
-        if (agentState.openMenu === 'model' && /^[1-9]$/.test(event.key)) return;
+        if (agentState.openMenu === 'model' && Shortcuts.digitWithCommand(event) !== null) return;
         if (!need('#palette').hidden && action !== 'palette') return;
         const agent = state.view === 'agents' ? selectedAgent() : null;
         switch (action) {
@@ -3754,7 +3753,7 @@ function bindAgentEvents(): void {
                 break;
             }
             case 'find-task':
-                // Mail and Webhooks have their own search on ⌘F.
+                // Mail and Webhooks have their own search on the same keys.
                 if (state.view !== 'agents') return;
                 need<HTMLInputElement>('#task-search').select();
                 break;
@@ -3782,8 +3781,9 @@ function bindAgentEvents(): void {
             $<HTMLTextAreaElement>('#new-agent-input, #agent-input')?.focus();
         }
         // ⌘1–⌘9 pick from the open model menu's list.
-        if (agentState.openMenu === 'model' && event.metaKey && /^[1-9]$/.test(event.key)) {
-            const value = modelAtKey(Number(event.key) - 1);
+        const digit = Shortcuts.digitWithCommand(event);
+        if (agentState.openMenu === 'model' && digit !== null) {
+            const value = modelAtKey(digit - 1);
             if (!value) return;
             event.preventDefault();
             pickModel(value).catch(() => {});

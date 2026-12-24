@@ -182,6 +182,92 @@ test('common shortcuts switch views, step through tasks, stop an agent and list 
     await page.waitFor(`document.querySelector('#dialog').hidden`, 'Escape to close it');
 });
 
+/** What the row of `action` in the list of shortcuts shows as its keys. */
+const keysShown = (action: string) => `document.querySelector('[data-shortcut-change="${action}"]')?.innerText`;
+
+test('a shortcut is changed by pressing its new keys, and every place shows and uses them', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.press('/', { meta: true });
+    await page.click('[data-shortcut-change="terminal"]');
+    await page.waitFor(`${keysShown('terminal')} === 'Press keys…'`, 'the row to wait for keys');
+    await page.press('c', { meta: true });
+    await page.waitFor(`document.querySelector('.shortcut-note')?.innerText.includes('macOS uses ⌘C')`, '⌘C to be refused');
+    await page.press('x');
+    await page.waitFor(`document.querySelector('.shortcut-note')?.innerText.includes('Hold ⌘ or ⌃')`, 'a plain letter to be refused');
+    expect(await page.calls('save_preferences')).toEqual([]);
+    await page.press('t', { meta: true, shift: true });
+    await page.waitFor(`${keysShown('terminal')} === '⇧⌘T'`, 'the new keys');
+    expect((await page.calls('save_preferences')).at(-1)).toMatchObject({ preferences: { shortcuts: { terminal: '⇧⌘T' } } });
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.press('Escape');
+
+    expect(await page.eval<string>(`document.querySelector('[data-action="toggle-terminal"]').title`)).toBe('Terminal (⇧⌘T)');
+    await page.press('j', { meta: true });
+    expect(await page.visible('.terminal-panel .terminal-screen'), 'the old keys do nothing').toBe(false);
+    await page.press('t', { meta: true, shift: true });
+    await page.waitFor(`document.activeElement?.closest('.xterm')`, 'the terminal to open');
+    expect(await page.eval<string>(`document.querySelector('.terminal-head [data-action="toggle-terminal"]').title`)).toBe('Hide the terminal (⇧⌘T)');
+});
+
+test('keys another action has are only taken once you agree, and Reset All brings the defaults back', async () => {
+    const page = await open();
+    await page.press('/', { meta: true });
+    await page.click('[data-shortcut-change="mail"]');
+    await page.press('n', { meta: true });
+    await page.waitFor(`document.querySelector('.shortcut-note')?.innerText.includes('⌘N is used by “New task”')`, 'the action that has it, by name');
+    expect(await page.calls('save_preferences'), 'nothing changes yet').toEqual([]);
+    await page.click('[data-shortcut-replace]');
+    await page.waitFor(`${keysShown('mail')} === '⌘N' && ${keysShown('new-task')} === 'None'`, 'Mail to have it, and New task nothing');
+    expect(await page.eval<string>(`document.querySelector('.task-search-row [data-action="new-task"]').title`), 'its tooltip names no keys').toBe('New agent');
+
+    await page.click('[data-shortcut-clear="stop"]');
+    await page.waitFor(`${keysShown('stop')} === 'None'`, 'Stop to be cleared');
+    expect((await page.calls('save_preferences')).at(-1)).toMatchObject({ preferences: { shortcuts: { mail: '⌘N', 'new-task': '', stop: '' } } });
+    await page.click('[data-shortcut-reset="stop"]');
+    await page.waitFor(`${keysShown('stop')} === '⌘.'`, 'Stop to be reset');
+    expect(await page.eval<boolean>(`!document.querySelector('[data-shortcut-clear="settings"]')`), 'Settings can’t be cleared').toBe(true);
+
+    await page.click('[data-shortcut-reset-all]');
+    await page.waitFor(`${keysShown('mail')} === '⌘2' && ${keysShown('new-task')} === '⌘N'`, 'the defaults');
+    expect(await page.eval<unknown>(`window.vixenFake.callsOf('save_preferences').at(-1).args.preferences.shortcuts`)).toEqual({});
+    expect(await page.eval<string>(`document.querySelector('.task-search-row [data-action="new-task"]').title`)).toBe('New agent (⌘N)');
+});
+
+test('Escape leaves a shortcut as it was, and a second closes the list', async () => {
+    const page = await open();
+    await page.press('/', { meta: true });
+    await page.click('[data-shortcut-change="mail"]');
+    await page.press('Escape');
+    await page.waitFor(`${keysShown('mail')} === '⌘2'`, 'the keys it had');
+    expect(await page.visible('#dialog'), 'the list stays open').toBe(true);
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the list to close');
+});
+
+test('shortcuts work on a Belgian keyboard, where digits and / need other keys', async () => {
+    const page = await open();
+    await page.press('é', { meta: true, code: 'Digit2' });
+    await page.waitFor(`document.querySelector('#view-mail')?.classList.contains('active')`, '⌘2 to open Mail');
+    await page.press('/', { meta: true, shift: true, code: 'Period' });
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, '⌘/ to list the shortcuts');
+    await page.press('Escape');
+    await page.press(',', { meta: true, code: 'KeyM' });
+    await page.waitFor(`document.querySelector('#view-settings')?.classList.contains('active')`, '⌘, to open Settings');
+});
+
+test('in the terminal a shortcut without ⌘ goes to the shell', async () => {
+    const page = await open({ preferences: { shortcuts: { mail: 'F5', terminal: '⌘[' } } });
+    await openTask(page, 'ready');
+    await page.press('[', { meta: true, code: 'BracketLeft' });
+    await page.waitFor(`document.activeElement?.closest('.xterm')`, 'the keyboard in the terminal');
+    await page.waitFor(`window.vixenFake.callsOf('open_terminal').length === 1`, 'the shell');
+    await sleep(100);
+    await page.press('F5', { code: 'F5' });
+    await page.waitFor(`window.vixenFake.callsOf('write_terminal').length > 0`, 'the shell to get F5');
+    expect(await page.eval<boolean>(`document.querySelector('#view-agents').classList.contains('active')`), 'Mail stays closed').toBe(true);
+});
+
 test('clicking an open menu’s button closes it and it stays closed', async () => {
     const page = await open();
     const sleep200 = () => new Promise((done) => setTimeout(done, 200));

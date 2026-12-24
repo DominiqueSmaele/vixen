@@ -1,6 +1,9 @@
 import { expect, test } from 'vitest';
 import { Palette } from '../palette-logic.ts';
 import { agent, archivedTask, project } from './fixtures.ts';
+import { shortcutsFrom } from '../shortcuts-logic.ts';
+
+const shortcuts = shortcutsFrom({});
 
 const projects = [project({ id: 'shop', name: 'shop', base_branch: 'main' }), project({ id: 'blog', name: 'blog', base_branch: 'develop' })];
 const agents = [
@@ -10,7 +13,7 @@ const agents = [
 ];
 
 test('before anything is typed ⌘K offers actions, a new task per project and the newest tasks', () => {
-    const items = Palette.mainItems(projects, agents, '');
+    const items = Palette.mainItems(shortcuts, projects, agents, '');
     expect(items.map((item) => item.label)).toEqual([
         'New task',
         'Add project…',
@@ -32,7 +35,7 @@ test('before anything is typed ⌘K offers actions, a new task per project and t
 });
 
 test('typing keeps the items with every word, best matches of each group first', () => {
-    const labels = (query: string) => Palette.mainItems(projects, agents, query).map((item) => item.label);
+    const labels = (query: string) => Palette.mainItems(shortcuts, projects, agents, query).map((item) => item.label);
     expect(labels('checkout')).toEqual(['Fix the checkout total', 'Explain how checkout works']);
     expect(labels('explain checkout')).toEqual(['Explain how checkout works']);
     expect(labels('blog')).toEqual(['New task in blog', 'Code map of blog', 'Add an RSS feed']);
@@ -42,9 +45,9 @@ test('typing keeps the items with every word, best matches of each group first',
 
 test('⌘K offers a chat without a project, named as such', () => {
     const scratch = project({ id: 'scratch', name: 'No project', scratch: true });
-    const item = Palette.mainItems([...projects, scratch], [], '').find((candidate) => candidate.target.kind === 'project' && candidate.target.id === 'scratch');
+    const item = Palette.mainItems(shortcuts, [...projects, scratch], [], '').find((candidate) => candidate.target.kind === 'project' && candidate.target.id === 'scratch');
     expect(item?.label).toBe('New chat without a project');
-    expect(Palette.mainItems([...projects, scratch], [], 'without project').map((candidate) => candidate.label)).toContain('New chat without a project');
+    expect(Palette.mainItems(shortcuts, [...projects, scratch], [], 'without project').map((candidate) => candidate.label)).toContain('New chat without a project');
 });
 
 test('a match at the start, then at a word start, scores higher than one inside a word', () => {
@@ -110,8 +113,8 @@ test('moving through the list wraps around at either end', () => {
 
 test('⌘K finds archived tasks once something is typed, after the tasks in the list', () => {
     const archived = [archivedTask({ id: 'old', project_id: 'shop', title: 'Old checkout experiment', branch: 'vixen/old-checkout' })];
-    expect(Palette.mainItems(projects, agents, '', archived).some((item) => item.group === 'Archived')).toBe(false);
-    const items = Palette.mainItems(projects, agents, 'checkout', archived);
+    expect(Palette.mainItems(shortcuts, projects, agents, '', archived).some((item) => item.group === 'Archived')).toBe(false);
+    const items = Palette.mainItems(shortcuts, projects, agents, 'checkout', archived);
     expect(items.map((item) => item.label)).toEqual(['Fix the checkout total', 'Explain how checkout works', 'Old checkout experiment']);
     expect(items.at(-1)).toMatchObject({ group: 'Archived', hint: 'shop · vixen/old-checkout', target: { kind: 'task', id: 'old' } });
 });
@@ -123,7 +126,7 @@ test('⌘K lists the places in conversations a search found last, saying who sai
         { id: 'old', entry: 0, who: 'user', snippet: 'Change the billing migration' },
         { id: 'gone', entry: 1, who: 'assistant', snippet: 'billing' },
     ];
-    const items = Palette.mainItems(projects, agents, 'billing', archived, hits);
+    const items = Palette.mainItems(shortcuts, projects, agents, 'billing', archived, hits);
     expect(items.map((item) => [item.group, item.label, item.hint])).toEqual([
         ['In conversations', agents[0]!.title, 'Edit: database/migrations/billing.sql'],
         ['In conversations', 'Old checkout experiment', 'You: Change the billing migration'],
@@ -133,8 +136,8 @@ test('⌘K lists the places in conversations a search found last, saying who sai
 });
 
 test('⌘K offers each project’s code map once something is typed', () => {
-    expect(Palette.mainItems(projects, agents, '').some((item) => item.target.kind === 'code-map')).toBe(false);
-    const items = Palette.mainItems(projects, agents, 'code map shop');
+    expect(Palette.mainItems(shortcuts, projects, agents, '').some((item) => item.target.kind === 'code-map')).toBe(false);
+    const items = Palette.mainItems(shortcuts, projects, agents, 'code map shop');
     expect(items.map((item) => item.label)).toEqual(['Code map of shop']);
     expect(items[0]?.target).toEqual({ kind: 'code-map', id: 'shop', name: 'shop' });
 });

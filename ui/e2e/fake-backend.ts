@@ -391,6 +391,7 @@ const preferences: Preferences = {
     editor: 'Visual Studio Code',
     terminal: 'Terminal',
     terminal_position: 'side',
+    shortcuts: {},
     sound: '',
     needs_you_sound: '',
     banners: true,

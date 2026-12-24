@@ -11,6 +11,8 @@ import type { AgentRemoved } from './rust/AgentRemoved.ts';
 import type { ArchivedTask } from './rust/ArchivedTask.ts';
 import type { TerminalExited } from './rust/TerminalExited.ts';
 import type { TerminalOutput } from './rust/TerminalOutput.ts';
+import { inTerminal } from './shortcuts-logic.ts';
+import { currentShortcuts } from './shortcuts.ts';
 import * as TerminalLogic from './terminal-logic.ts';
 
 type Session = {
@@ -52,6 +54,8 @@ function sessionFor(agentId: string): Session {
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    // A shortcut that works here is Vixen's alone: the shell doesn't get its keys as well.
+    term.attachCustomKeyEventHandler((event) => inTerminal(event, currentShortcuts()) === null);
     const session: Session = { term, fit, host, shell: 'idle', early: [], told: null };
     term.onData((data) => {
         if (session.shell === 'ended') {

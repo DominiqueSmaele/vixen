@@ -6,7 +6,7 @@ import type { ConversationHit } from './rust/ConversationHit.ts';
 import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
 import type { Project } from './rust/Project.ts';
-import { keysOf } from './shortcuts-logic.ts';
+import type { Shortcuts } from './shortcuts-logic.ts';
 
 /** What choosing an item does. */
 export type Target =
@@ -27,8 +27,9 @@ const RECENT_TASKS = 6;
 /** Items shown at most, so a long list stays quick to draw. */
 const MOST = 50;
 
-const actions: Item[] = [
-    { key: 'new-task', group: 'Actions', label: 'New task', hint: '', shortcut: keysOf('new-task'), target: { kind: 'action', action: 'new-task' } },
+/** The actions, each with its shortcut as it is now. */
+const actionsWith = (shortcuts: Shortcuts): Item[] => [
+    { key: 'new-task', group: 'Actions', label: 'New task', hint: '', shortcut: shortcuts['new-task'], target: { kind: 'action', action: 'new-task' } },
     {
         key: 'add-project',
         group: 'Actions',
@@ -45,17 +46,17 @@ const actions: Item[] = [
         shortcut: '',
         target: { kind: 'action', action: 'new-project' },
     },
-    { key: 'mail', group: 'Actions', label: 'Open Mail', hint: '', shortcut: keysOf('mail'), target: { kind: 'action', action: 'mail' } },
+    { key: 'mail', group: 'Actions', label: 'Open Mail', hint: '', shortcut: shortcuts.mail, target: { kind: 'action', action: 'mail' } },
     {
         key: 'webhooks',
         group: 'Actions',
         label: 'Open Webhooks',
         hint: 'Mollie, Stripe and other webhooks to your apps',
-        shortcut: keysOf('webhooks'),
+        shortcut: shortcuts.webhooks,
         target: { kind: 'action', action: 'webhooks' },
     },
-    { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: keysOf('services'), target: { kind: 'action', action: 'services' } },
-    { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: keysOf('settings'), target: { kind: 'action', action: 'settings' } },
+    { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: shortcuts.services, target: { kind: 'action', action: 'services' } },
+    { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: shortcuts.settings, target: { kind: 'action', action: 'settings' } },
     { key: 'setup', group: 'Actions', label: 'Open Setup', hint: 'Agents, projects and tools on this Mac', shortcut: '', target: { kind: 'action', action: 'setup' } },
     {
         key: 'usage-history',
@@ -65,7 +66,7 @@ const actions: Item[] = [
         shortcut: '',
         target: { kind: 'action', action: 'usage-history' },
     },
-    { key: 'shortcuts', group: 'Actions', label: 'Keyboard shortcuts', hint: '', shortcut: keysOf('shortcuts'), target: { kind: 'action', action: 'shortcuts' } },
+    { key: 'shortcuts', group: 'Actions', label: 'Keyboard shortcuts', hint: '', shortcut: shortcuts.shortcuts, target: { kind: 'action', action: 'shortcuts' } },
 ];
 
 /**
@@ -106,7 +107,8 @@ function speaker(who: string): string {
  * What ⌘K offers: actions, a new task in each project, and the tasks themselves. Archived tasks,
  * and the places in conversations that mention the query, only show for a search.
  */
-function mainItems(projects: Project[], agents: AgentView[], query: string, archived: ArchivedTask[] = [], hits: ConversationHit[] = []): Item[] {
+function mainItems(shortcuts: Shortcuts, projects: Project[], agents: AgentView[], query: string, archived: ArchivedTask[] = [], hits: ConversationHit[] = []): Item[] {
+    const actions = actionsWith(shortcuts);
     const projectName = (id: string) => projects.find((project) => project.id === id)?.name ?? '';
     const projectItems: Item[] = projects.map((project) => ({
         key: `project:${project.id}`,
