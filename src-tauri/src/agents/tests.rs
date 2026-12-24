@@ -623,6 +623,118 @@ async fn creates_an_agent_in_its_own_prepared_worktree_and_runs_the_prompt() {
     assert!(statuses.iter().any(|status| status == "working"), "{statuses:?}");
 }
 
+/// Have new tasks' branches start with `prefix`.
+fn set_prefix(fixture: &Fixture, prefix: &str) {
+    fixture.manager.set_options(AgentOptions { branch_prefix: prefix.into(), ..AgentOptions::default() });
+}
+
+#[tokio::test]
+async fn new_tasks_get_the_picked_branch_prefix_and_older_ones_keep_theirs() {
+    let fixture = Fixture::new("prefix");
+    let old = fixture.manager.create(&fixture.project.id, "Same task").unwrap().agent;
+    fixture.wait_for(&old.id, AgentStatus::Idle).await;
+    set_prefix(&fixture, "ann/");
+    let new = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent;
+    let view = fixture.wait_for(&new.id, AgentStatus::Idle).await;
+    assert_eq!((view.agent.branch.as_str(), git::current_branch(&view.agent.worktree).unwrap().as_str()), ("ann/please-write-a-file", "ann/please-write-a-file"));
+    assert_eq!(fixture.manager.agent(&old.id).unwrap().branch, "vixen/same-task");
+
+    // The same words again: not the name of the older task's folder, database and mail either.
+    let same = fixture.manager.create(&fixture.project.id, "Same task").unwrap().agent;
+    assert_eq!(same.branch, "ann/same-task-2");
+    fixture.wait_for(&same.id, AgentStatus::Idle).await;
+
+    // Tasks' branches aren't offered to start from, and the user's own of that prefix are.
+    git::run(&fixture.test.repo, &["branch", "ann/by-hand"]).unwrap();
+    let mut offered = fixture.manager.branches(&fixture.project.id).unwrap().branches;
+    offered.sort();
+    assert_eq!(offered, ["ann/by-hand", "main"]);
+
+    // Merged and discarded after the prefix changed again, each task's own branch goes, and no other.
+    set_prefix(&fixture, "");
+    fixture.manager.merge(&new.id, "Add made.txt").await.unwrap();
+    fixture.manager.discard(&old.id).await.unwrap();
+    fixture.manager.discard(&same.id).await.unwrap();
+    let left = git::local_branches(&fixture.test.repo).unwrap();
+    assert!(left.len() == 2 && left.contains(&"main".to_string()) && left.contains(&"ann/by-hand".to_string()), "{left:?}");
+}
+
+#[tokio::test]
+async fn without_a_prefix_tasks_stay_clear_of_the_users_branches_files_and_main() {
+    let fixture = Fixture::new("prefix-empty");
+    let repo = &fixture.test.repo;
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    std::fs::write(repo.join("docs/read.md"), "Read\n").unwrap();
+    git::run(repo, &["add", "docs"]).unwrap();
+    git::run(repo, &["commit", "--quiet", "-m", "Docs"]).unwrap();
+    git::run(repo, &["branch", "fix/login"]).unwrap();
+    git::run(repo, &["tag", "release"]).unwrap();
+    git::run(repo, &["update-ref", "refs/remotes/origin/theirs", "main"]).unwrap();
+    set_prefix(&fixture, "");
+    for (prompt, branch) in [("Fix", "fix-2"), ("Release", "release-2"), ("Theirs", "theirs-2"), ("Main", "main-2"), ("Master", "master-2"), ("Head", "head-2")] {
+        let agent = fixture.manager.create(&fixture.project.id, prompt).unwrap().agent;
+        assert_eq!(agent.branch, branch);
+        fixture.wait_for(&agent.id, AgentStatus::Idle).await;
+        fixture.manager.discard(&agent.id).await.unwrap();
+    }
+    // Called like a folder of the repository, which git could take it for.
+    let id = fixture.manager.create(&fixture.project.id, "Docs").unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.agent.branch, "docs");
+    std::fs::write(view.agent.worktree.join("docs/more.md"), "More\n").unwrap();
+    let above = fixture.manager.create_picked(&fixture.project.id, "On top", stacked_on(&id)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    assert!(worktree.join("docs/more.md").is_file(), "a task built on it starts from its work");
+    std::fs::write(worktree.join("top.md"), "Top\n").unwrap();
+    fixture.manager.merge(&id, "Add more docs").await.unwrap();
+    assert!(repo.join("docs/more.md").is_file() && !git::has_branch(repo, "docs"));
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.base_branch == "main" && agent.restack.is_empty())).await;
+    fixture.manager.merge(&above, "Add top.md").await.unwrap();
+    assert!(repo.join("top.md").is_file());
+    assert!(git::has_branch(repo, "fix/login"));
+}
+
+#[tokio::test]
+async fn a_task_that_never_used_its_name_leaves_the_users_branch_of_that_name_alone() {
+    let fixture = Fixture::new("prefix-users-branch");
+    let options = AgentOptions { branch_prefix: String::new(), worktree_when_needed: true, ..AgentOptions::default() };
+    fixture.manager.set_options(options);
+    let ids = ["Fix login", "Fix logout"].map(|prompt| fixture.manager.create(&fixture.project.id, prompt).unwrap().agent.id);
+    for id in &ids {
+        fixture.wait_for(id, AgentStatus::Idle).await;
+    }
+    assert!(ids.iter().all(|id| fixture.manager.agent(id).unwrap().looking), "they only looked, so their branches aren't made yet");
+
+    // The user makes branches of those names meanwhile, with work of their own.
+    let repo = &fixture.test.repo;
+    for branch in ["fix-login", "fix-logout"] {
+        git::run(repo, &["checkout", "--quiet", "-b", branch, "main"]).unwrap();
+        git::run(repo, &["commit", "--quiet", "--allow-empty", "-m", "By hand"]).unwrap();
+    }
+    git::run(repo, &["checkout", "--quiet", "main"]).unwrap();
+    assert!(fixture.manager.branches(&fixture.project.id).unwrap().branches.contains(&"fix-login".to_string()), "still offered to start from");
+
+    fixture.manager.set_up_now(&ids[1]).await.unwrap();
+    assert_eq!(fixture.manager.agent(&ids[1]).unwrap().branch, "fix-logout-2", "it takes another name once it needs one");
+    for id in &ids {
+        fixture.manager.discard(id).await.unwrap();
+    }
+    for branch in ["fix-login", "fix-logout"] {
+        assert_eq!(git::run(repo, &["log", "-1", "--format=%s", branch]).unwrap().trim(), "By hand", "{branch}");
+    }
+    assert!(!git::has_branch(repo, "fix-logout-2"), "the task's own is gone");
+}
+
+#[tokio::test]
+async fn a_prefix_a_branch_is_in_the_way_of_starts_no_task_and_says_why() {
+    let fixture = Fixture::new("prefix-in-the-way");
+    git::run(&fixture.test.repo, &["branch", "ann"]).unwrap();
+    set_prefix(&fixture, "Ann/");
+    let error = fixture.manager.create(&fixture.project.id, "Look around").unwrap_err();
+    assert!(error.contains("branch called “Ann”") && error.contains("Choose another branch prefix in Settings, under Git."), "{error}");
+    assert!(fixture.manager.views().is_empty(), "nothing half made");
+}
+
 #[tokio::test]
 async fn an_agent_can_start_from_another_branch() {
     let fixture = Fixture::new("base-branch");
@@ -2560,6 +2672,37 @@ async fn a_pull_request_needs_a_remote_and_something_to_review() {
 }
 
 #[tokio::test]
+async fn commits_and_pull_requests_follow_the_style_and_template_of_the_repository_unless_settings_say_otherwise() {
+    use super::writing::Writing;
+    let fixture = Fixture::new("writing-style");
+    with_remote_and_gh(&fixture);
+    let repo = &fixture.test.repo;
+    std::fs::create_dir_all(repo.join(".github")).unwrap();
+    std::fs::write(repo.join(".github/pull_request_template.md"), "## Waarom\n").unwrap();
+    git::run(repo, &["add", "."]).unwrap();
+    git::run(repo, &["commit", "--quiet", "-m", "chore(repo): sjabloon toevoegen"]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let asked = async |whole_branch: bool| {
+        let log = fixture.test.root.join(if whole_branch { "claude.log.pull-request" } else { "claude.log.commit" });
+        let _ = std::fs::remove_file(&log);
+        assert!(fixture.manager.write_commit_message(&id, whole_branch).await.unwrap().starts_with("Add made.txt"));
+        std::fs::read_to_string(log).unwrap()
+    };
+
+    let commit = asked(false).await;
+    assert!(commit.contains("<recent_commit_subjects>\nchore(repo): sjabloon toevoegen\n") && !commit.contains("## Waarom"), "{commit}");
+    let pull_request = asked(true).await;
+    assert!(pull_request.contains("sjabloon toevoegen") && pull_request.contains("<pull_request_template>\n## Waarom\n</pull_request_template>"), "{pull_request}");
+
+    fixture.manager.set_options(AgentOptions { writing: Writing::from_settings("own", "Start with the ticket.", false), ..AgentOptions::default() });
+    let pull_request = asked(true).await;
+    assert!(pull_request.contains("Start with the ticket.") && !pull_request.contains("sjabloon"), "{pull_request}");
+    assert!(!pull_request.contains("## Waarom") && pull_request.contains("How to test"), "the usual sections without the template: {pull_request}");
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
 async fn a_failed_merge_keeps_the_agent_and_explains_why() {
     let fixture = Fixture::new("merge-fail");
     let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
@@ -3654,6 +3797,103 @@ async fn a_task_squashed_when_merged_on_its_own_has_its_commits_taken_off_the_ta
     assert!(said.contains("was squashed into main on GitHub") && said.contains("Took the commits of"), "{said}");
     // On top of origin's main, which the pretend GitHub left as it was: its original commits are gone.
     assert!(!worktree.join("made.txt").exists() && worktree.join("more.txt").is_file());
+}
+
+/// The ways `gh` was asked to merge, in order, each with the head it was held to.
+fn merges_asked(root: &Path) -> Vec<(String, String)> {
+    let log = std::fs::read_to_string(root.join("gh.log")).unwrap_or_default();
+    let words = log.lines().filter(|line| line.starts_with("pr merge")).map(|line| line.split(' ').collect::<Vec<_>>());
+    words
+        .map(|words| {
+            assert_eq!(words[4], "--match-head-commit", "{words:?}");
+            (words[3].to_string(), words[5].to_string())
+        })
+        .collect()
+}
+
+/// A task with a green pull request that merges when ready, pushed by Vixen: the fake `gh`'s
+/// folder, the task and its head.
+async fn green_pull_request(fixture: &Fixture) -> (PathBuf, String, String) {
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
+    let root = merging_gh(fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    pr_in(&root, "OPEN", "abc");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until_pushed(&id).await;
+    let head = git::run(&remote, &["rev-parse", &fixture.manager.agent(&id).unwrap().branch]).unwrap().trim().to_string();
+    let green =
+        json!({"state": "OPEN", "headRefOid": head, "reviews": [], "comments": [], "reviewDecision": "", "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]});
+    std::fs::write(root.join("pr.json"), green.to_string()).unwrap();
+    (root, id, head)
+}
+
+#[tokio::test]
+async fn a_picked_way_to_merge_that_github_refuses_is_never_swapped_for_another() {
+    let fixture = Fixture::new("merge-picked-refused");
+    let options = AgentOptions { watch_pull_requests: true, archive_merged: true, merge_method: "merge".into(), ..AgentOptions::default() };
+    fixture.manager.set_options(options.clone());
+    let (root, id, head) = green_pull_request(&fixture).await;
+    std::fs::write(root.join("squash-only"), "").unwrap();
+
+    // Pushed to between the look and the merge: it isn't merged, and Vixen looks again.
+    std::fs::write(root.join("pushed-since"), "").unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert!(fixture.manager.agent(&id).unwrap().merge_when_ready.on, "it still merges when ready");
+    std::fs::remove_file(root.join("pushed-since")).unwrap();
+
+    fixture.manager.check_pull_requests().await;
+    assert_eq!(merges_asked(&root), vec![("--merge".to_string(), head.clone()); 2], "only the picked way, only as checked");
+    let agent = fixture.manager.agent(&id).unwrap();
+    assert!(!agent.merged && !agent.merge_when_ready.on && agent.archived.is_none(), "left to the user");
+    let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(said.contains("Merge commits are not allowed on this repository") && said.contains("picked in Settings, under Git"), "{said}");
+
+    // Picked anew as told, it merges that way.
+    fixture.manager.set_options(AgentOptions { merge_method: "squash".into(), ..options });
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.wait_until_pushed(&id).await;
+    fixture.manager.check_pull_requests().await;
+    assert_eq!(merges_asked(&root).last(), Some(&("--squash".to_string(), head)));
+    fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.archived.is_some())).await;
+}
+
+#[tokio::test]
+async fn a_projects_own_way_to_merge_goes_before_the_one_in_settings_and_counts_as_new_commits_above() {
+    let fixture = Fixture::new("merge-project-rebase");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, archive_merged: true, merge_method: "merge".into(), ..AgentOptions::default() });
+    let (root, id, head) = green_pull_request(&fixture).await;
+    // Picked while the pull request is open: what counts is the setting when it merges.
+    let settings = setup::ProjectSettings { merge_method: "rebase".into(), ..setup::ProjectSettings::default() };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&id)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+
+    // Two looks at once: the pull request is merged once.
+    tokio::join!(fixture.manager.check_pull_requests(), fixture.manager.check_pull_requests());
+    assert_eq!(merges_asked(&root), [("--rebase".to_string(), head)]);
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty() && agent.base_branch == "main")).await;
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("Took the commits of")).await;
+    assert!(!worktree.join("made.txt").exists() && worktree.join("more.txt").is_file(), "its original commits are off the task above");
+}
+
+#[tokio::test]
+async fn a_way_to_merge_this_vixen_doesnt_know_merges_nothing() {
+    let fixture = Fixture::new("merge-unknown");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let (root, id, _) = green_pull_request(&fixture).await;
+    // As a newer Vixen may have saved it.
+    fixture.manager.projects.lock().unwrap()[0].settings.merge_method = "octopus".into();
+    fixture.manager.check_pull_requests().await;
+    assert_eq!(merges_asked(&root), []);
+    assert!(!fixture.manager.agent(&id).unwrap().merge_when_ready.on);
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("doesn't know the way to merge"));
 }
 
 #[tokio::test]
@@ -5837,7 +6077,7 @@ async fn names_the_branch_after_the_follow_up_and_learns_its_port_at_once(runtim
     assert_eq!(agent.status, AgentStatus::Idle);
     assert!(!agent.looking, "{agent:?}");
     assert_ne!(agent.title, question, "named after the change, not the question");
-    assert!(agent.branch.starts_with(&format!("{BRANCH_PREFIX}{}", git::slugify(&agent.title))), "{} / {}", agent.branch, agent.title);
+    assert!(agent.branch.starts_with(&format!("{}{}", branches::DEFAULT_PREFIX, git::slugify(&agent.title))), "{} / {}", agent.branch, agent.title);
     let port = agent.env.port.expect("a port of its own").to_string();
     assert!(last_reply(&entries).contains(&port), "it knew its port {port} in the same turn: {}", last_reply(&entries));
     assert!(std::fs::read_to_string(agent.worktree.join("greet.py")).unwrap().contains("def shout"));
@@ -9082,7 +9322,7 @@ fn env_recording_dev_command(fixture: &Fixture) {
 /// The environment task `agent`'s dev server got, once it's running.
 async fn dev_server_env(fixture: &Fixture, agent: &Agent) -> Vec<(String, String)> {
     fixture.manager.preview(&agent.id).await.unwrap();
-    let slug = agent.branch.strip_prefix(BRANCH_PREFIX).unwrap_or(&agent.branch).to_string();
+    let slug = branches::slug(&agent.branch).to_string();
     let file = fixture.test.root.join(format!("env-{slug}.txt"));
     fixture.wait_until(|| file.is_file()).await;
     crate::agents::environment::parse(&std::fs::read_to_string(&file).unwrap())

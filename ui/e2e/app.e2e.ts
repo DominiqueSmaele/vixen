@@ -1198,6 +1198,78 @@ test('splitting big requests, telling agents about conflicts and pulling before 
     }
 });
 
+test('Settings picks how commit messages and pull requests are written, with instructions of your own', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="git"]');
+    expect(await page.text('[data-dropdown="writing_style"]'), 'the repository’s style unless changed').toBe('Repository’s style');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="follow_pull_request_template"]').getAttribute('aria-checked')`)).toBe('true');
+    expect(await page.eval(`!!document.querySelector('#settings-writing-instructions')`), 'no field for a style that needs none').toBe(false);
+
+    await page.click('[data-dropdown="writing_style"]');
+    await page.click('.dropdown.open [data-pref="writing_style"][data-value="own"]');
+    await page.waitFor(`!!document.querySelector('#settings-writing-instructions')`, 'the field for the instructions');
+    await page.click('#settings-writing-instructions');
+    await page.type('Start with <b>the ticket</b>.');
+    // Switched while the text is still waiting to be saved: both are kept.
+    await page.click('[data-toggle-pref="follow_pull_request_template"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.follow_pull_request_template === false`, 'the switch to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1);
+    expect(saved?.preferences).toMatchObject({ writing_style: 'own', writing_instructions: 'Start with <b>the ticket</b>.', follow_pull_request_template: false });
+    expect(await page.eval<string>(`document.querySelector('#settings-writing-instructions').value`)).toBe('Start with <b>the ticket</b>.');
+    expect(await page.eval<number>(`document.querySelector('#settings-writing-instructions').maxLength`)).toBe(2000);
+    expect(await page.clipped('#settings-git')).toEqual([]);
+});
+
+test('how pull requests merge is picked in Settings, and a project can pick its own', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="git"]');
+    expect(await page.text('[data-dropdown="merge_method"]'), 'as before unless changed').toBe('Automatic');
+    await page.click('[data-dropdown="merge_method"]');
+    await page.click('.dropdown.open [data-pref="merge_method"][data-value="squash"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.merge_method === 'squash'`, 'the way to merge to be saved');
+    expect(await page.text('#settings-git')).toContain('If GitHub refuses, Vixen stops and tells you.');
+
+    await openTask(page, 'ready');
+    await page.click('[data-action="project-settings"]');
+    await page.waitFor(`!!document.querySelector('#ps-merge')`, 'the project settings to open');
+    expect(await page.text('#ps-merge-label')).toBe('As in Settings');
+    await page.pick('ps-merge', 'rebase');
+    expect(await page.text('#ps-merge-label')).toBe('Rebase');
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the project settings to be saved');
+    expect((await page.calls('save_project_settings'))[0]?.settings).toMatchObject({ merge_method: 'rebase', check_tries: 3 });
+});
+
+test('the branch prefix is saved once git takes it, and one it refuses stays to correct', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="git"]');
+    expect(await page.eval<string>(`document.querySelector('#branch-prefix').value`)).toBe('vixen/');
+    expect(await page.text('#settings-branches')).toContain('vixen/fix-login');
+
+    const type = async (prefix: string) => {
+        await page.eval(`document.querySelector('#branch-prefix').select()`);
+        await page.type(prefix);
+        await page.press('Enter');
+    };
+    await type('my team/');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('branch prefix')`, 'the reason it was refused');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+    expect(await page.eval<string>(`document.querySelector('#branch-prefix').value`), 'to correct').toBe('my team/');
+    expect(await page.text('#settings-branches'), 'nothing changed').toContain('vixen/fix-login');
+
+    await type('ann/');
+    await page.waitFor(`document.querySelector('#settings-branches').innerText.includes('ann/fix-login')`, 'the new prefix to be saved');
+    expect((await page.calls('save_preferences')).at(-1)?.preferences).toMatchObject({ branch_prefix: 'ann/' });
+    await page.eval(`document.querySelector('#branch-prefix').value = ''`);
+    await page.click('#branch-prefix-form button');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.branch_prefix === ''`, 'no prefix to be saved');
+    expect(await page.clipped('#settings-branches')).toEqual([]);
+});
+
 test('runtime context is off until turned on in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

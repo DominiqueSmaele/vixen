@@ -389,9 +389,16 @@ impl AgentManager {
             self.give_up(id, "The pull request has commits Vixen didn't push, so it stopped merging it on its own. Look at it on GitHub, and merge it there.");
             return false;
         }
+        let (method, place) = match self.merge_method(&agent.project_id) {
+            Ok(picked) => picked,
+            Err(error) => {
+                self.give_up(id, &format!("Vixen couldn't merge the pull request: {error}"));
+                return false;
+            }
+        };
         let launch = self.launch.clone();
         let target = url.to_string();
-        let merged = tokio::task::spawn_blocking(move || pull_request::merge(launch.wait(), &target, &head)).await.map_err(|e| e.to_string()).and_then(|merged| merged);
+        let merged = tokio::task::spawn_blocking(move || pull_request::merge(launch.wait(), &target, &head, method)).await.map_err(|e| e.to_string()).and_then(|merged| merged);
         match merged {
             Ok(kept) => {
                 let _ = self.update(id, |saved| {
@@ -420,7 +427,7 @@ impl AgentManager {
             // Pushed to since it was looked at: the next look sees what changed.
             Err(error) if error.to_lowercase().contains("head branch was modified") => false,
             Err(error) => {
-                self.give_up(id, &format!("Vixen couldn't merge the pull request: {error}"));
+                self.give_up(id, &format!("Vixen couldn't merge the pull request: {}", method.explain(&error, &place)));
                 false
             }
         }

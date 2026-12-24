@@ -1149,6 +1149,16 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
                     <span class="field-help">When a task's worktree is ready, and when you open it.</span>
                 </div>
                 <div class="field">
+                    <span class="field-label">Merge pull requests</span>
+                    ${selectMenuHtml({
+                        id: 'ps-merge',
+                        name: 'Merge pull requests',
+                        value: settings.merge_method ?? '',
+                        options: Settings.projectMergeMethods,
+                    })}
+                    <span class="field-help">How Merge When Ready merges them on GitHub.</span>
+                </div>
+                <div class="field">
                     <span class="field-label">Actions</span>
                     <div class="action-list" id="ps-actions"></div>
                     <span class="field-help">Your own commands, run in a task's worktree when you pick them.</span>
@@ -1209,6 +1219,7 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
         check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',
         check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
+        merge_method: $<HTMLInputElement>('#ps-merge')?.value ?? '',
         actions: actions.typed(),
     };
     try {
@@ -1220,7 +1231,7 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
     }
     // Keys the user agreed to take from Vixen's own shortcuts.
     await giveUpKeys(actions.takenKeys());
-    toast('Saved. Rules and actions apply now, the rest to new agents.');
+    toast('Saved. Rules, merging and actions apply now, the rest to new agents.');
 }
 
 /** A project's settings were saved: use them, and show its actions as they are now. */

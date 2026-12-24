@@ -109,7 +109,7 @@ impl AgentManager {
         let claude_total = Some(if matches!(carry, CarryOver::Session { .. }) { source_total } else { super::claude_costs::SessionTotal::default() });
 
         let fork_title = format!("{title} (fork)");
-        let (branch, worktree) = self.free_branch(&project, &git::slugify(&fork_title), None);
+        let (branch, worktree) = self.free_branch(&project, &git::slugify(&fork_title), None)?;
         let fork_id = new_id();
         let now = Stamp::now();
         let start = snapshot.map(|snapshot| Start { snapshot, base_commit: source.base_commit.clone() });

@@ -8,6 +8,7 @@ mod archive;
 mod attachments;
 pub mod auto_merge;
 pub mod awake;
+pub mod branches;
 pub mod check;
 mod checkpoint;
 mod claude_costs;
@@ -47,6 +48,7 @@ pub mod team;
 pub mod terminal;
 pub mod test_runner;
 pub mod tickets;
+pub mod writing;
 
 use crate::clock::Stamp;
 use crate::config::Alert;
@@ -65,7 +67,7 @@ pub use search::ConversationHit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setup::ProjectSettings;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,7 +77,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-const BRANCH_PREFIX: &str = "vixen/";
 const STDERR_LINES: usize = 30;
 const DEV_LOG_LINES: usize = 500;
 /// How long a preview waits for the app to start listening.
@@ -786,6 +787,12 @@ pub struct AgentOptions {
     pub runtime_context: bool,
     /// Look for newer coding CLIs in the background, and install them while nothing uses them.
     pub update_coding_tools: bool,
+    /// How commit messages and pull requests are written.
+    pub writing: writing::Writing,
+    /// How pull requests merge, one of `pull_request::MERGE_METHODS`, unless their project says otherwise.
+    pub merge_method: String,
+    /// What new tasks' branches start with.
+    pub branch_prefix: String,
 }
 
 impl Default for AgentOptions {
@@ -822,6 +829,9 @@ impl Default for AgentOptions {
             linear: None,
             runtime_context: false,
             update_coding_tools: false,
+            writing: writing::Writing::default(),
+            merge_method: "automatic".into(),
+            branch_prefix: branches::DEFAULT_PREFIX.into(),
         }
     }
 }
@@ -1260,8 +1270,9 @@ impl AgentManager {
     pub fn branches(&self, project_id: &str) -> Result<Branches, String> {
         let project = self.project(project_id)?;
         git::fetch_in_background(&project.path);
-        let branches: Vec<String> = git::local_branches(&project.path)?.into_iter().filter(|branch| !branch.starts_with(BRANCH_PREFIX)).collect();
-        let remote = remote_bases(&project.path);
+        let of_tasks = self.task_branches(&project.id);
+        let branches: Vec<String> = git::local_branches(&project.path)?.into_iter().filter(|branch| !branches::is_vixens(branch, &of_tasks)).collect();
+        let remote = remote_bases(&project.path, &of_tasks);
         let current = git::current_branch(&project.path).ok();
         let default = default_start(&project.path, &branches, &remote, current.as_deref(), &project);
         Ok(Branches { default: Some(default), current, branches, remote })
@@ -1373,7 +1384,7 @@ impl AgentManager {
             return self.create_reviewer(&project, prompt, parent.ok_or("A reviewer needs an agent to review.")?, choice, effort, reports);
         }
         let local = git::local_branches(&project.path)?;
-        let remote = remote_bases(&project.path);
+        let remote = remote_bases(&project.path, &self.task_branches(&project.id));
         // A remote's branch, such as origin/main, starts from what's pushed; the agent merges
         // into the local branch of that name, made to follow the remote's if there isn't one.
         let from_remote = |branch: String| -> Result<(String, Option<String>), String> {
@@ -1397,7 +1408,7 @@ impl AgentManager {
         }
         let stacked_on = below.map(|below| below.id);
         let title = title_from(prompt);
-        let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None);
+        let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None)?;
         let starts_now = after.is_none() && self.may_start(choice.as_ref());
         let now = Stamp::now();
 
@@ -2218,7 +2229,8 @@ impl AgentManager {
         if let Some(repo) = repo {
             tokio::task::spawn_blocking(move || {
                 git::drop_checkpoints(&repo, &agent.id);
-                git::remove_worktree(&repo, &agent.worktree, &agent.branch)
+                // A name the task never got to use may be a branch of the user's own by now.
+                if branches::made_its_branch(&agent) { git::remove_worktree(&repo, &agent.worktree, &agent.branch) } else { git::remove_worktree_folder(&repo, &agent.worktree) }
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -2446,7 +2458,7 @@ impl AgentManager {
     fn script_env(&self, id: &str) -> Result<Vec<(String, String)>, String> {
         let (agent, project) = self.with_agent(id, |saved| saved.agent.clone()).and_then(|agent| Ok((agent.clone(), self.project(&agent.project_id)?)))?;
         let mut env = self.launch.wait().env.clone();
-        let slug = agent.branch.strip_prefix(BRANCH_PREFIX).unwrap_or(&agent.branch).to_string();
+        let slug = branches::slug(&agent.branch).to_string();
         let mut add = |key: &str, value: String| {
             env.retain(|(k, _)| k != key);
             env.push((key.to_string(), value));
@@ -2632,7 +2644,10 @@ impl AgentManager {
         if slug.is_empty() {
             return self.retitle(id, title.to_string());
         }
-        let (branch, worktree) = self.free_branch(project, &slug, Some(id));
+        // No branch can have the prefix: making its worktree says why.
+        let Ok((branch, worktree)) = self.free_branch(project, &slug, Some(id)) else {
+            return self.retitle(id, title.to_string());
+        };
         let renamed = self.update(id, |saved| {
             let agent = &mut saved.agent;
             if agent.status != AgentStatus::Preparing || !agent.base_commit.is_empty() {
@@ -2653,25 +2668,6 @@ impl AgentManager {
         if self.update(id, |saved| saved.agent.title = title).is_ok() {
             self.emit_agent(id);
         }
-    }
-
-    /// A branch name and folder not used by another agent or an existing branch. Those of
-    /// agent `own`, renamed before its worktree is made, are still free for it.
-    fn free_branch(&self, project: &Project, slug: &str, own: Option<&str>) -> (String, PathBuf) {
-        let (mine, taken): (Option<(String, PathBuf)>, Vec<String>) = {
-            let agents = self.agents.lock().unwrap();
-            let mine = own.and_then(|id| agents.get(id)).map(|saved| (saved.agent.branch.clone(), saved.agent.worktree.clone()));
-            (mine, agents.values().filter(|saved| Some(saved.agent.id.as_str()) != own).map(|saved| saved.agent.branch.clone()).collect())
-        };
-        let folder = self.worktree_root.join(git::slugify(&project.name));
-        (1..=u32::MAX)
-            .map(|n| if n == 1 { slug.to_string() } else { format!("{slug}-{n}") })
-            .map(|name| (format!("{BRANCH_PREFIX}{name}"), folder.join(&name)))
-            .find(|candidate| {
-                mine.as_ref() == Some(candidate)
-                    || (!taken.contains(&candidate.0) && !candidate.1.exists() && git::run(&project.path, &["rev-parse", "--verify", "--quiet", &candidate.0]).is_err())
-            })
-            .expect("an unused branch name")
     }
 
     async fn prepare(&self, id: &str, project: &Project) -> Result<(), String> {
@@ -2698,6 +2694,7 @@ impl AgentManager {
         let own_branch = branch.clone();
         let agent_id = id.to_string();
         let pull_base = self.options.lock().unwrap().pull_base;
+        let base_is_vixens = branches::is_vixens(&base, &self.task_branches(&project.id));
         let (commit, copied, notice) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let (commit, notice) = match (branch_from, fork) {
                 (archive::Branch::Existing { work, leftover }, _) => archive::bring_back_files(&repo, &target, &branch, &agent_id, work.as_deref(), leftover)?,
@@ -2706,7 +2703,7 @@ impl AgentManager {
                     (fork.base_commit, None)
                 }
                 // A lead's branch is Vixen's own: its team starts from it as it is.
-                (archive::Branch::New, None) if start_from.is_none() && base.starts_with(BRANCH_PREFIX) => (git::create_worktree(&repo, &target, &branch, &base)?, None),
+                (archive::Branch::New, None) if start_from.is_none() && base_is_vixens => (git::create_worktree(&repo, &target, &branch, &base)?, None),
                 (archive::Branch::New, None) => {
                     let (start, text) = starting_point(&repo, &base, start_from.as_deref(), pull_base);
                     let note = text.map(|text| Entry::Notice { text, is_error: false });
@@ -2796,7 +2793,7 @@ impl AgentManager {
     /// Give the agent's app a port, its own database and mail username, in the worktree's `.env`.
     /// Returns what it was given, and what went wrong on the way (the agent starts anyway).
     async fn give_environment(&self, id: &str, worktree: &Path, settings: &ProjectSettings) -> (AgentEnv, Vec<String>) {
-        let slug = self.with_agent(id, |saved| saved.agent.branch.strip_prefix(BRANCH_PREFIX).unwrap_or(&saved.agent.branch).to_string()).unwrap_or_default();
+        let slug = self.with_agent(id, |saved| branches::slug(&saved.agent.branch).to_string()).unwrap_or_default();
         // Chosen and held on the agent under one lock, before anything waits: agents set up at
         // the same time would otherwise all find the same port and Redis database free.
         let (port, redis_db) = {
@@ -3732,7 +3729,7 @@ impl AgentManager {
             // The branch takes the name the task has now.
             let slug = git::slugify(&title);
             if !slug.is_empty() {
-                let branch = self.free_branch_name(&project, &slug, id);
+                let branch = self.free_branch_name(&project, &slug, id)?;
                 self.update(id, |saved| saved.agent.branch = branch)?;
             }
             let aside = setup::clear_folder(&worktree)?;
@@ -3760,19 +3757,6 @@ impl AgentManager {
             self.emit_agent(id);
         }
         self.with_agent(id, |saved| set_up_note(&saved.agent.worktree, &saved.agent.branch, &saved.agent.base_branch, &project.path, &saved.agent.env))
-    }
-
-    /// An unused branch name for the agent `id`, which may keep its own.
-    fn free_branch_name(&self, project: &Project, slug: &str, id: &str) -> String {
-        let (own, taken): (String, Vec<String>) = {
-            let agents = self.agents.lock().unwrap();
-            let own = agents.get(id).map(|saved| saved.agent.branch.clone()).unwrap_or_default();
-            (own, agents.values().filter(|saved| saved.agent.id != id).map(|saved| saved.agent.branch.clone()).collect())
-        };
-        (1..=u32::MAX)
-            .map(|n| if n == 1 { format!("{BRANCH_PREFIX}{slug}") } else { format!("{BRANCH_PREFIX}{slug}-{n}") })
-            .find(|branch| *branch == own || (!taken.contains(branch) && git::run(&project.path, &["rev-parse", "--verify", "--quiet", branch]).is_err()))
-            .expect("an unused branch name")
     }
 
     /// Why the project's rules refuse this call by the agent; None if they don't.
@@ -4266,9 +4250,9 @@ fn a_pull_request_description_ends_with_the_line_that_closes_its_issue_once() {
     assert_eq!(pull_request_title_and_body("Fix it\n\nDone.", None), ("Fix it", "Done.".to_string()));
 }
 
-/// The remotes' branches a new agent can start from: agents' own branches are left out.
-fn remote_bases(repo: &Path) -> Vec<String> {
-    git::remote_branches(repo).unwrap_or_default().into_iter().filter(|branch| git::local_name(branch).is_some_and(|name| !name.starts_with(BRANCH_PREFIX))).collect()
+/// The remotes' branches a new agent can start from: tasks' own branches, `of_tasks`, are left out.
+fn remote_bases(repo: &Path, of_tasks: &HashSet<String>) -> Vec<String> {
+    git::remote_branches(repo).unwrap_or_default().into_iter().filter(|branch| git::local_name(branch).is_some_and(|name| !branches::is_vixens(name, of_tasks))).collect()
 }
 
 /// Where new agents start unless another branch is picked: main, or master in older

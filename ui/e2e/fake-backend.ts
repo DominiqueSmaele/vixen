@@ -422,6 +422,11 @@ const preferences: Preferences = {
     check_for_updates: true,
     coding_agents_mcp: false,
     update_coding_tools: true,
+    writing_style: 'repository',
+    writing_instructions: '',
+    follow_pull_request_template: true,
+    merge_method: 'automatic',
+    branch_prefix: 'vixen/',
 };
 
 function settingsView(): SettingsView {
@@ -619,6 +624,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
     const id = typeof args.id === 'string' ? args.id : '';
     switch (command) {
         case 'save_preferences':
+            if (/\s/.test((args.preferences as Preferences).branch_prefix)) throw 'Use only letters, digits and slashes in the branch prefix.';
             state.preferences = args.preferences as Preferences;
             return null;
         case 'list_projects':

@@ -103,6 +103,7 @@ export function project(fields: Partial<Project> = {}): Project {
             rules: { allow: [], deny: [] },
             check_command: '',
             check_tries: 3,
+            merge_method: '',
             actions: [],
         },
         ...fields,

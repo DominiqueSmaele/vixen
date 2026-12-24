@@ -229,11 +229,12 @@ struct Sorted {
     kept: Vec<KeptTask>,
 }
 
-/// Sort out the tasks `due`, keeping those `at_risk` for the reason given.
+/// Sort out the tasks `due`, keeping those `at_risk` for the reason given. One deleted since it
+/// was found due neither goes nor stays.
 fn sort_out(agents: &HashMap<String, Saved>, due: &[String], at_risk: &HashMap<String, String>) -> Sorted {
     let mut sorted = Sorted::default();
     let mut gone = HashSet::new();
-    while let Some(next) = due.iter().find(|id| !gone.contains(*id) && !at_risk.contains_key(*id) && needed_by(agents, id, &gone).is_none()) {
+    while let Some(next) = due.iter().find(|id| agents.contains_key(*id) && !gone.contains(*id) && !at_risk.contains_key(*id) && needed_by(agents, id, &gone).is_none()) {
         sorted.goes.push(next.clone());
         gone.extend(team(agents, next).into_iter().map(|member| member.id.clone()));
     }
@@ -373,6 +374,12 @@ impl AgentManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_deleted_since_it_was_found_due_is_passed_over() {
+        let sorted = sort_out(&HashMap::new(), &["deleted".into()], &HashMap::new());
+        assert!(sorted.goes.is_empty() && sorted.kept.is_empty());
+    }
 
     const HOUR: u64 = 3600;
     const DAY: u64 = 24 * HOUR;

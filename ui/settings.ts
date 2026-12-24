@@ -136,6 +136,7 @@ const settingsIcons = {
     sections: {
         general: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>',
         agents: '<svg viewBox="0 0 24 24"><path d="M12 3v3"/><rect x="4" y="7" width="16" height="13" rx="4"/><circle cx="9.5" cy="13.5" r="1.2"/><circle cx="14.5" cy="13.5" r="1.2"/></svg>',
+        git: '<svg viewBox="0 0 24 24"><circle cx="7" cy="6" r="2.2"/><circle cx="7" cy="18" r="2.2"/><circle cx="17" cy="8" r="2.2"/><path d="M7 8.2v7.6M17 10.2c0 3.8-5 3-9.2 5.8"/></svg>',
         schedules: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>',
         providers:
             '<svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9Z"/><path d="M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8Z"/></svg>',
@@ -499,6 +500,47 @@ function agentsSectionHtml(view: SettingsView): string {
                  </div>
                  <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
              </div>` + templatesHtml(view.templates ?? []),
+        )
+    );
+}
+
+/** How commits and pull requests are written, how pull requests merge, and what branches are called. */
+function gitSectionHtml({ preferences }: SettingsView): string {
+    const style = preferences.writing_style ?? 'repository';
+    const method = preferences.merge_method ?? 'automatic';
+    const prefix = preferences.branch_prefix ?? 'vixen/';
+    const instructions = `
+        <div class="settings-row settings-row-stack">
+            <div class="settings-text">
+                <div class="settings-label">Writing instructions <span class="saved-hint" id="writing-instructions-saved" hidden>Saved</span></div>
+                <div class="settings-help">Up to ${Settings.MAX_WRITING_INSTRUCTIONS.toLocaleString('en-US')} characters.</div>
+            </div>
+            <textarea class="input settings-textarea" id="settings-writing-instructions" aria-label="Writing instructions" rows="4" maxlength="${Settings.MAX_WRITING_INSTRUCTIONS}" spellcheck="false" placeholder="For example: start with the ticket number, and keep the body to one sentence.">${escapeHtml(preferences.writing_instructions ?? '')}</textarea>
+        </div>`;
+    return (
+        sectionHtml(
+            'Commits and pull requests',
+            rowHtml('Writing style', escapeHtml(Settings.writingStyleHelp(style)), dropdownHtml('writing_style', style, Settings.writingStyles)) +
+                (style === 'own' ? instructions : '') +
+                rowHtml(
+                    'Follow the pull request template',
+                    'When the repository has one.',
+                    toggleHtml('follow_pull_request_template', preferences.follow_pull_request_template ?? true),
+                ) +
+                rowHtml('Merge pull requests', escapeHtml(Settings.mergeMethodHelp(method)), dropdownHtml('merge_method', method, Settings.mergeMethods)),
+            'settings-git',
+        ) +
+        sectionHtml(
+            'Branches',
+            rowHtml(
+                'Branch prefix',
+                `New tasks get branches such as <span class="mono">${escapeHtml(Settings.exampleBranch(prefix))}</span>.`,
+                `<form class="inline-form" id="branch-prefix-form">
+                     <input type="text" class="input input-key" id="branch-prefix" name="prefix" aria-label="Branch prefix" value="${escapeHtml(prefix)}" placeholder="No prefix" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+                     <button class="button" type="submit">Save</button>
+                 </form>`,
+            ),
+            'settings-branches',
         )
     );
 }
@@ -1236,6 +1278,8 @@ function sectionContentHtml(view: SettingsView): string {
     switch (settingsState.section) {
         case 'agents':
             return agentsSectionHtml(view);
+        case 'git':
+            return gitSectionHtml(view);
         case 'schedules':
             return schedulesSectionHtml(view.schedules ?? []);
         case 'providers':
@@ -1380,18 +1424,28 @@ async function setCodingAgents(enabled: boolean): Promise<void> {
     renderSettings();
 }
 
-function saveInstructionsSoon(text: string): void {
+/** Save one of the text fields once typing pauses, then show its `hint`. */
+function saveTextSoon(key: 'instructions' | 'writing_instructions', text: string, hintId: string): void {
     // Kept at once, so a setting changed meanwhile draws and saves them as typed.
-    loaded().preferences = Settings.withPreference(loaded().preferences, 'instructions', text);
+    loaded().preferences = Settings.withPreference(loaded().preferences, key, text);
     clearTimeout(settingsState.instructionsTimer);
     settingsState.instructionsTimer = window.setTimeout(async () => {
         await call('save_preferences', { preferences: loaded().preferences }).catch(() => {});
-        const hint = $('#instructions-saved');
+        const hint = $(hintId);
         if (hint) {
             hint.hidden = false;
             setTimeout(() => (hint.hidden = true), 1400);
         }
     }, 600);
+}
+
+/** Save the prefix of new tasks' branches. When git wouldn't take it, what was typed stays, to correct. */
+async function saveBranchPrefix(typed: string): Promise<void> {
+    const prefix = typed.trim();
+    await call('save_preferences', { preferences: Settings.withPreference(loaded().preferences, 'branch_prefix', prefix) });
+    loaded().preferences = Settings.withPreference(loaded().preferences, 'branch_prefix', prefix);
+    renderSettings();
+    toast('Saved. Tasks you have keep their branches.');
 }
 
 async function applySmtpPort(): Promise<void> {
@@ -1737,6 +1791,7 @@ function bindSettingsEvents() {
         };
         const key = field('key').trim();
         if (form.id === 'smtp-port-form') applySmtpPort().catch(() => {});
+        if (form.id === 'branch-prefix-form') saveBranchPrefix(field('prefix')).catch(() => {});
         if (form.id === 'relay-form') saveRelay(form).catch(() => {});
         if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, field('key')).catch(() => {});
         if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
@@ -1748,7 +1803,8 @@ function bindSettingsEvents() {
     root.addEventListener('input', (event) => {
         const target = event.target;
         if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
-        if (target.id === 'settings-instructions') saveInstructionsSoon(target.value);
+        if (target.id === 'settings-instructions') saveTextSoon('instructions', target.value, '#instructions-saved');
+        if (target.id === 'settings-writing-instructions') saveTextSoon('writing_instructions', target.value, '#writing-instructions-saved');
         if (target.id === 'code-font') saveCodeFontSoon(target.value);
         if (target.dataset.modelSearch) {
             settingsState.modelQuery[target.dataset.modelSearch] = target.value;

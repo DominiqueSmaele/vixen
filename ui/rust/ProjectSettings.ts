@@ -53,6 +53,11 @@ check_command: string,
  */
 check_tries: number, 
 /**
+ * How its pull requests merge: one of `pull_request::MERGE_METHODS`. Empty, also in older
+ * settings, follows the Settings page.
+ */
+merge_method: string, 
+/**
  * The user's own commands, to run in a task from its side panel, ⌘K or a shortcut. Older
  * settings have none.
  */

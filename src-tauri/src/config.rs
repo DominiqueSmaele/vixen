@@ -1,4 +1,4 @@
-use crate::agents::ModelChoice;
+use crate::agents::{ModelChoice, branches, pull_request::MERGE_METHODS, writing};
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -489,6 +489,19 @@ pub struct Preferences {
     /// uses them. Settings saved before there was this switch have it on.
     #[serde(default = "yes")]
     pub update_coding_tools: bool,
+    /// The style of commit messages and pull requests: one of `writing::STYLES`. Older settings
+    /// follow the repository's.
+    pub writing_style: String,
+    /// How to write them when the style is `own`; kept when another is picked.
+    pub writing_instructions: String,
+    /// Pull requests follow the repository's template when it has one. On in older settings too.
+    pub follow_pull_request_template: bool,
+    /// How pull requests merge: one of `MERGE_METHODS`. Older settings get `automatic`, which is
+    /// how they merged. Projects with their own setting keep it.
+    pub merge_method: String,
+    /// What new tasks' branches start with, which may be nothing. Older settings get `vixen/`,
+    /// as every branch had. Branches made before a change keep their names.
+    pub branch_prefix: String,
 }
 
 fn default_compact_at() -> String {
@@ -548,6 +561,11 @@ impl Default for Preferences {
             check_for_updates: true,
             coding_agents_mcp: false,
             update_coding_tools: true,
+            writing_style: "repository".into(),
+            writing_instructions: String::new(),
+            follow_pull_request_template: true,
+            merge_method: "automatic".into(),
+            branch_prefix: branches::DEFAULT_PREFIX.into(),
         }
     }
 }
@@ -621,6 +639,12 @@ impl Preferences {
         if self.instructions.len() > MAX_INSTRUCTIONS {
             return Err("Keep the instructions under 10,000 characters.".into());
         }
+        check(&self.writing_style, writing::STYLES, "writing style")?;
+        check(&self.merge_method, MERGE_METHODS, "way to merge")?;
+        branches::check_prefix(&self.branch_prefix)?;
+        if self.writing_instructions.chars().count() > writing::MAX_INSTRUCTIONS {
+            return Err("Keep the writing instructions to 2,000 characters.".into());
+        }
         Ok(())
     }
 
@@ -655,6 +679,9 @@ impl Preferences {
         keep_offered(&mut self.phone_when, &listed(crate::phone::WHEN), defaults.phone_when);
         keep_offered(&mut self.sound, &is_sound, defaults.sound);
         keep_offered(&mut self.needs_you_sound, &is_sound, defaults.needs_you_sound);
+        keep_offered(&mut self.writing_style, &listed(writing::STYLES), defaults.writing_style);
+        keep_offered(&mut self.merge_method, &listed(MERGE_METHODS), defaults.merge_method);
+        keep_offered(&mut self.branch_prefix, &|prefix| branches::check_prefix(prefix).is_ok(), defaults.branch_prefix);
         keep_offered(&mut self.diff_layout, &listed(DIFF_LAYOUTS), defaults.diff_layout);
         keep_offered(&mut self.diff_colors, &listed(DIFF_COLORS), defaults.diff_colors);
         keep_offered(&mut self.tool_calls, &listed(TOOL_CALLS), defaults.tool_calls);
@@ -671,6 +698,10 @@ impl Preferences {
                 *size = size.clamp(*range.start(), *range.end());
                 changed = true;
             }
+        }
+        if let Some((end, _)) = self.writing_instructions.char_indices().nth(writing::MAX_INSTRUCTIONS) {
+            self.writing_instructions.truncate(end);
+            changed = true;
         }
         if self.instructions.len() > MAX_INSTRUCTIONS {
             let end = (0..=MAX_INSTRUCTIONS).rev().find(|end| self.instructions.is_char_boundary(*end)).unwrap_or(0);
@@ -1031,6 +1062,51 @@ mod tests {
     fn settings_from_before_the_terminal_could_move_keep_it_on_the_side() {
         let saved: Preferences = serde_json::from_str(r#"{"terminal": "Ghostty"}"#).unwrap();
         assert_eq!((saved.terminal.as_str(), saved.terminal_position.as_str()), ("Ghostty", "side"));
+    }
+
+    #[test]
+    fn settings_from_before_the_writing_style_follow_the_repository_and_its_template() {
+        let saved: Preferences = serde_json::from_str(r#"{"instructions": "Use tabs.", "watch_pull_requests": false}"#).unwrap();
+        assert_eq!((saved.writing_style.as_str(), saved.writing_instructions.as_str()), ("repository", ""));
+        assert!(saved.follow_pull_request_template);
+        assert_eq!(saved.validate(&[]), Ok(()));
+    }
+
+    #[test]
+    fn settings_from_before_the_branch_prefix_keep_vixens_and_one_git_refuses_goes_back_to_it() {
+        let saved: Preferences = serde_json::from_str(r#"{"pull_base_branch": false}"#).unwrap();
+        assert_eq!(saved.branch_prefix, "vixen/");
+        let mut empty: Preferences = serde_json::from_str(r#"{"branch_prefix": ""}"#).unwrap();
+        assert!(empty.validate(&[]).is_ok() && !empty.repair(&[]), "an empty one is a choice");
+        let mut refused = Preferences { branch_prefix: "--force ".into(), ..saved };
+        assert!(refused.validate(&[]).unwrap_err().contains("branch prefix"));
+        assert!(refused.repair(&[]));
+        assert_eq!(refused.branch_prefix, "vixen/");
+    }
+
+    #[test]
+    fn settings_from_before_the_way_to_merge_could_be_picked_merge_as_they_did() {
+        let saved: Preferences = serde_json::from_str(r#"{"watch_pull_requests": true, "archive_merged": false}"#).unwrap();
+        assert_eq!(saved.merge_method, "automatic");
+        let mut unknown = Preferences { merge_method: "octopus".into(), ..saved };
+        assert!(unknown.validate(&[]).unwrap_err().contains("way to merge"));
+        assert!(unknown.repair(&[]));
+        assert_eq!(unknown.merge_method, "automatic");
+    }
+
+    #[test]
+    fn a_writing_style_vixen_doesnt_know_and_too_long_instructions_are_refused_and_repaired() {
+        let mut preferences = Preferences { writing_style: "haiku".into(), ..Preferences::default() };
+        assert!(preferences.validate(&[]).unwrap_err().contains("writing style"));
+        assert!(preferences.repair(&[]));
+        assert_eq!(preferences.writing_style, "repository");
+
+        preferences.writing_instructions = "é".repeat(2_000);
+        assert_eq!(preferences.validate(&[]), Ok(()), "counted in characters");
+        preferences.writing_instructions.push('é');
+        assert!(preferences.validate(&[]).unwrap_err().contains("2,000 characters"));
+        assert!(preferences.repair(&[]));
+        assert_eq!(preferences.writing_instructions, "é".repeat(2_000));
     }
 
     #[test]

@@ -579,3 +579,20 @@ test('a coding tool being checked can’t be asked again, and one Vixen can’t 
 test('with coding tool updates switched off, no tool offers Update Now', () => {
     expect(logic.codingToolRows([codingTool(), codingTool({ standing: 'failed' })], false).map((row) => row.button)).toEqual([null, null]);
 });
+
+test('every writing style explains itself, the repository’s first', () => {
+    expect(logic.writingStyles.map((style) => style.value)).toEqual(['repository', 'conventional', 'own']);
+    const helps = logic.writingStyles.map((style) => logic.writingStyleHelp(style.value));
+    expect(new Set(helps).size, 'each its own').toBe(3);
+});
+
+test('a picked way to merge says it isn’t swapped, and a project can also follow Settings', () => {
+    expect(logic.mergeMethodHelp('automatic')).toContain('what GitHub allows');
+    for (const method of ['merge', 'squash', 'rebase']) expect(logic.mergeMethodHelp(method), method).toContain('Vixen stops');
+    expect(logic.projectMergeMethods.map((choice) => choice.value)).toEqual(['', ...logic.mergeMethods.map((method) => method.value)]);
+});
+
+test('the example branch shows the prefix, or none', () => {
+    expect(logic.exampleBranch('ann/')).toBe('ann/fix-login');
+    expect(logic.exampleBranch('')).toBe('fix-login');
+});
