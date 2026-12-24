@@ -3187,7 +3187,7 @@ svg.provider-icon.plain {
     line-height: 1.5;
 }
 
-/* Working and Settled, pinned under the list */
+/* Working, Settled, Archived and Projects, pinned under the list: a line between them, and an icon each */
 
 .task-groups {
     flex-shrink: 0;
@@ -3201,6 +3201,12 @@ svg.provider-icon.plain {
     display: none;
 }
 
+.task-group + .task-group {
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px solid var(--border-strong);
+}
+
 .task-group-head {
     display: flex;
     align-items: center;
@@ -3211,7 +3217,7 @@ svg.provider-icon.plain {
     border: 0;
     border-radius: 7px;
     background: transparent;
-    color: var(--muted);
+    color: var(--text);
     font: inherit;
     font-size: calc(12px * var(--text-scale));
     font-weight: 600;
@@ -3220,18 +3226,43 @@ svg.provider-icon.plain {
 
 .task-group-head:hover {
     background: var(--surface-3);
-    color: var(--text);
+}
+
+.task-group-head > svg {
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+}
+
+.task-group-working .task-group-head > svg {
+    color: var(--accent-text);
+}
+
+.task-group-settled .task-group-head > svg {
+    color: var(--green);
 }
 
 .task-group-count {
+    min-width: 20px;
     margin-left: auto;
-    color: var(--faint);
+    padding: 0 6px;
+    border-radius: 9px;
+    background: var(--surface-3);
+    color: var(--muted);
+    font-size: calc(11px * var(--text-scale));
     font-weight: 500;
+    line-height: 18px;
+    text-align: center;
     font-variant-numeric: tabular-nums;
+}
+
+.task-group-head:hover .task-group-count {
+    background: var(--surface);
 }
 
 .task-group-chevron svg {
     display: block;
+    color: var(--muted);
     width: 12px;
     height: 12px;
     transition: transform 0.15s var(--ease);
@@ -7241,11 +7272,6 @@ button.crumb-fork:hover span {
 }
 
 /* The archive: tasks put away with their branch and conversation */
-
-.task-group-head > svg {
-    width: 13px;
-    height: 13px;
-}
 
 .task-snippet {
     display: -webkit-box;
