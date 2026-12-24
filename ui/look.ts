@@ -1,5 +1,5 @@
-// Puts the look picked in Settings on the page: text sizes and the code font, as CSS variables
-// styles.css uses. Views that draw by hand, such as the terminal, listen for `vixen:look-changed`.
+// Puts the look picked in Settings on the page: text sizes, the code font and the colours of
+// changes, as CSS variables and an attribute styles.css uses. Views that draw by hand, such as the terminal, listen for `vixen:look-changed`.
 
 import * as Look from './look-logic.ts';
 import type { Preferences } from './rust/Preferences.ts';
@@ -20,5 +20,6 @@ export function applyLook(preferences: Partial<Preferences>): void {
     root.style.setProperty('--text-scale', String(next.textScale));
     root.style.setProperty('--code-scale', String(next.codeScale));
     root.style.setProperty('--mono', Look.monoFonts(next.codeFont));
+    root.dataset.diffColors = next.diffColors;
     window.dispatchEvent(new CustomEvent('vixen:look-changed'));
 }

@@ -134,6 +134,19 @@ terminal_size: number,
  */
 code_font: string, 
 /**
+ * How changes are drawn: one of `DIFF_LAYOUTS`. Older settings get stacked.
+ */
+diff_layout: string, 
+/**
+ * Leave whitespace changes out of the changes shown. Merging still takes them, and the view
+ * says how many it leaves out. Off in older settings.
+ */
+diff_hide_whitespace: boolean, 
+/**
+ * The colours of changes: one of `DIFF_COLORS`. Older settings get red and green.
+ */
+diff_colors: string, 
+/**
  * Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
  */
 sound: string, 

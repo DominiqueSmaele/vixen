@@ -33,6 +33,11 @@
     --amber-soft: rgba(217, 119, 6, 0.12);
     --red: #dc2626;
     --red-soft: rgba(220, 38, 38, 0.1);
+    /* Added and removed lines, in the colours picked in Settings. */
+    --added: var(--green);
+    --added-soft: var(--green-soft);
+    --removed: var(--red);
+    --removed-soft: var(--red-soft);
 
     --shadow-sm: 0 1px 2px rgba(15, 15, 30, 0.06);
     --shadow-md: 0 4px 16px rgba(15, 15, 30, 0.08), 0 1px 3px rgba(15, 15, 30, 0.06);
@@ -43,7 +48,21 @@
     --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+:root[data-diff-colors='blue_orange'] {
+    --added: #1666c5;
+    --added-soft: rgba(22, 102, 197, 0.1);
+    --removed: #b45309;
+    --removed-soft: rgba(217, 119, 6, 0.12);
+}
+
 @media (prefers-color-scheme: dark) {
+    :root[data-diff-colors='blue_orange'] {
+        --added: #6cb0ff;
+        --added-soft: rgba(56, 139, 253, 0.2);
+        --removed: #ffa657;
+        --removed-soft: rgba(240, 136, 62, 0.18);
+    }
+
     :root {
         --surface: #141417;
         --surface-2: #1a1a1e;
@@ -5352,6 +5371,10 @@ button.panel-row:hover {
     padding: 12px 24px 32px;
 }
 
+.diff-wide {
+    max-width: 1600px;
+}
+
 .diff-summary {
     display: flex;
     align-items: center;
@@ -5367,13 +5390,13 @@ button.panel-row:hover {
 }
 
 .additions {
-    color: var(--green);
+    color: var(--added);
     font-family: var(--mono);
     font-size: calc(12px * var(--text-scale));
 }
 
 .deletions {
-    color: var(--red);
+    color: var(--removed);
     font-family: var(--mono);
     font-size: calc(12px * var(--text-scale));
 }
@@ -5413,13 +5436,13 @@ button.panel-row:hover {
 }
 
 .diff-status.added {
-    background: var(--green-soft);
-    color: var(--green);
+    background: var(--added-soft);
+    color: var(--added);
 }
 
 .diff-status.deleted {
-    background: var(--red-soft);
-    color: var(--red);
+    background: var(--removed-soft);
+    color: var(--removed);
 }
 
 .diff-status.renamed,
@@ -5478,12 +5501,59 @@ button.panel-row:hover {
     word-break: break-all;
 }
 
-.diff-line.added {
-    background: var(--green-soft);
+.diff-line.added,
+.diff-line > .added {
+    background: var(--added-soft);
 }
 
-.diff-line.removed {
-    background: var(--red-soft);
+.diff-line.removed,
+.diff-line > .removed {
+    background: var(--removed-soft);
+}
+
+/* The old file on the left, the new one on the right, with the same room for each. */
+.diff-sides {
+    table-layout: fixed;
+}
+
+.diff-sides td {
+    vertical-align: top;
+}
+
+.diff-number-column {
+    width: calc(5ch + 16px);
+}
+
+.diff-sign-column {
+    width: 14px;
+}
+
+.diff-sides .diff-number:nth-child(n + 2),
+.diff-sides .diff-none:last-child,
+.diff-sides .diff-comments td + td {
+    border-left: 1px solid var(--border);
+}
+
+/* Nothing on this side. */
+.diff-none {
+    background: var(--surface-2);
+}
+
+/* How many changes aren't shown. */
+.diff-hidden {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--amber-soft);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.file-body .diff-hidden {
+    margin: 0;
+    border-radius: 0;
 }
 
 .diff-note {
@@ -6130,6 +6200,10 @@ button.crumb-fork:hover span {
     background: var(--surface-2);
     font-family: var(--font);
     white-space: normal;
+}
+
+.diff-sides .diff-comments td {
+    padding: 8px 12px;
 }
 
 .diff-comment {

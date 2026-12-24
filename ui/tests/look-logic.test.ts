@@ -4,7 +4,7 @@ import { expect, test } from 'vitest';
 import * as logic from '../look-logic.ts';
 
 test('settings without sizes or a font look as Vixen always did', () => {
-    expect(logic.lookOf({})).toEqual({ textScale: 1, codeScale: 1, terminalSize: 12.5, codeFont: '' });
+    expect(logic.lookOf({})).toEqual({ textScale: 1, codeScale: 1, terminalSize: 12.5, codeFont: '', sideBySide: false, hideWhitespace: false, diffColors: 'red_green' });
     expect(logic.lookOf({ interface_size: 13, code_size: 12, terminal_size: 12.5, code_font: '  ' })).toEqual(logic.lookOf({}));
     expect(logic.monoFonts('')).toBe('var(--mono-default)');
 });
@@ -13,6 +13,17 @@ test('each size scales its own text', () => {
     const look = logic.lookOf({ interface_size: 14.3, code_size: 18, terminal_size: 10 });
     expect(look.textScale).toBeCloseTo(1.1);
     expect([look.codeScale, look.terminalSize]).toEqual([1.5, 10]);
+});
+
+test('changes are drawn as Settings says, and as before for a choice this Vixen doesn’t know', () => {
+    expect(logic.lookOf({ diff_layout: 'side_by_side', diff_hide_whitespace: true, diff_colors: 'blue_orange' })).toMatchObject({
+        sideBySide: true,
+        hideWhitespace: true,
+        diffColors: 'blue_orange',
+    });
+    expect(logic.lookOf({ diff_layout: 'three_way', diff_colors: 'pink' })).toEqual(logic.lookOf({}));
+    expect(logic.diffLayouts.map(({ value }) => value)).toEqual(['stacked', 'side_by_side']);
+    expect(logic.diffColors.map(({ value }) => value)).toEqual(['red_green', 'blue_orange']);
 });
 
 test('a size stays within its range, and one that is no number is the default', () => {

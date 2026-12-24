@@ -5,6 +5,9 @@ import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
 import * as Comparisons from './comparisons-logic.ts';
 import { drawComparisons } from './comparisons.ts';
+import { hiddenLabel, type ShownDiff } from './diff-logic.ts';
+import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespaceAsked } from './diff.ts';
+import { look } from './look.ts';
 import { closeFile, drawFile, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
 import { Archive } from './archive-logic.ts';
 import { envEditorNote } from './env-logic.ts';
@@ -2342,6 +2345,9 @@ function noteActivity(agentId: string, latest: Entry | null, redraw = true): voi
 
 // ---- Diff ------------------------------------------------------------------------------
 
+/** The space left and right of the changes, in pixels: the padding of `.diff`. */
+const DIFF_MARGINS = 48;
+
 const fileStatusLetters: Record<FileStatus, string> = { added: 'A', deleted: 'D', modified: 'M', renamed: 'R' };
 
 /** Where the user is in the box for a diff comment: whether they're typing in it, what is selected, and how far down the window it is. */
@@ -2393,7 +2399,13 @@ function renderDiff({ focusComment = false, place = commentBoxPlace() }: { focus
     if (!files) return;
 
     const comments = agentState.diffComments[agent.id] ?? [];
-    const stray = strayCommentsHtml(files, comments, agent);
+    const { shown, hidden } = shownFiles(files, agent.id);
+    // A comment whose line is hidden goes to the top too, so none is sent unseen.
+    const stray = strayCommentsHtml(
+        shown.map(({ file }) => file),
+        comments,
+        agent,
+    );
     if (!files.length && !stray) {
         body.innerHTML = empty('No changes yet', 'No changes yet.');
         return;
@@ -2402,8 +2414,11 @@ function renderDiff({ focusComment = false, place = commentBoxPlace() }: { focus
     // Keep the place and the files the user folded or opened across the redraw.
     const scroll = body.scrollTop;
     const opened = new Map([...body.querySelectorAll<HTMLDetailsElement>('details.diff-file')].map((file) => [file.querySelector('summary')?.dataset.path, file.open]));
+    drawnSideBySide = sideBySideIn(body);
+    diffWidth.disconnect();
+    diffWidth.observe(body);
     body.innerHTML = `
-        <div class="diff">
+        <div class="diff ${drawnSideBySide ? 'diff-wide' : ''}">
             <div class="diff-summary">
                 ${totals.files} ${totals.files === 1 ? 'file' : 'files'} changed
                 <span class="additions">+${totals.additions}</span>
@@ -2411,8 +2426,9 @@ function renderDiff({ focusComment = false, place = commentBoxPlace() }: { focus
                 ${comments.length ? `<button class="button button-primary diff-send" data-action="send-comments">Send ${comments.length === 1 ? 'comment' : `${comments.length} comments`}</button>` : '<span class="diff-tip">Comment on a line with the + beside it</span>'}
                 <button class="button button-ghost" data-action="refresh-diff">Refresh</button>
             </div>
+            ${hiddenHtml(hidden, agent.id)}
             ${stray}
-            ${files.map((file) => fileDiffHtml(file, comments)).join('')}
+            ${shown.map((file) => fileDiffHtml(file, comments, drawnSideBySide)).join('')}
         </div>`;
     body.querySelectorAll<HTMLDetailsElement>('details.diff-file').forEach((file) => {
         file.open = opened.get(file.querySelector('summary')?.dataset.path) ?? file.open;
@@ -2449,7 +2465,7 @@ function commentEditorHtml(text: string): string {
 }
 
 /**
- * The comments whose line is no longer in the changes, and the one being written if its line
+ * The comments whose line isn't among the changes shown, and the one being written if its line
  * went: they stay at the top, to send, finish or remove. Empty when every line is still there.
  */
 function strayCommentsHtml(files: FileDiff[], comments: DiffComment[], agent: AgentView): string {
@@ -2460,7 +2476,7 @@ function strayCommentsHtml(files: FileDiff[], comments: DiffComment[], agent: Ag
     if (!stray.length) return '';
     return `
         <div class="diff-stray">
-            <div class="diff-tip">Comments on lines no longer in the changes</div>
+            <div class="diff-tip">Comments on lines that aren’t shown</div>
             ${stray.join('')}
         </div>`;
 }
@@ -2470,47 +2486,65 @@ function lineCommentsHtml(file: FileDiff, line: Line, comments: DiffComment[]): 
     const spot = Agents.lineSpot(line);
     const here = comments.map((comment, index) => ({ comment, index })).filter(({ comment }) => Agents.commentOn(comment, file.path, spot));
     const writing = Agents.writingCommentOn(agentState.commentDraft, selectedAgent()?.id, file.path, spot);
-    if (!here.length && !writing) return '';
-    return `
-        <tr class="diff-comments"><td colspan="4">
-            ${here.map(({ comment, index }) => diffCommentHtml(comment, index)).join('')}
-            ${writing ? commentEditorHtml(agentState.commentDraft?.text ?? '') : ''}
-        </td></tr>`;
+    return here.map(({ comment, index }) => diffCommentHtml(comment, index)).join('') + (writing ? commentEditorHtml(agentState.commentDraft?.text ?? '') : '');
 }
 
-function fileDiffHtml(file: FileDiff, comments: DiffComment[] = []): string {
-    const lineCount = file.hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0);
-    const rows = file.binary
-        ? '<tr><td colspan="4" class="diff-note">Binary file</td></tr>'
-        : file.hunks
-              .map(
-                  (hunk) =>
-                      `<tr class="diff-hunk"><td colspan="4">${escapeHtml(hunk.header)}</td></tr>` +
-                      hunk.lines
-                          .map(
-                              (line) => `
-                                <tr class="diff-line ${line.kind}">
-                                    <td class="diff-number"><button class="diff-comment-add" data-comment-path="${escapeHtml(file.path)}" data-comment-line="${Agents.lineSpot(line).number}" data-comment-side="${Agents.lineSpot(line).side}" data-comment-code="${escapeHtml(line.text)}" title="Comment on this line">+</button>${line.old_number ?? ''}</td>
-                                    <td class="diff-number">${line.new_number ?? ''}</td>
-                                    <td class="diff-sign">${line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ''}</td>
-                                    <td class="diff-text">${escapeHtml(line.text)}</td>
-                                </tr>${lineCommentsHtml(file, line, comments)}`,
-                          )
-                          .join(''),
-              )
-              .join('');
+/** The + on a diff line's number, which opens the box to comment on it. */
+function addCommentHtml(file: FileDiff, line: Line): string {
+    const spot = Agents.lineSpot(line);
+    return `<button class="diff-comment-add" data-comment-path="${escapeHtml(file.path)}" data-comment-line="${spot.number}" data-comment-side="${spot.side}" data-comment-code="${escapeHtml(line.text)}" title="Comment on this line">+</button>`;
+}
 
+function fileDiffHtml(shown: ShownDiff, comments: DiffComment[], sideBySide: boolean): string {
+    const { file, hidden } = shown;
+    const lineCount = file.hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0);
+    const table = diffTableHtml(shown, sideBySide, {
+        beside: (line) => addCommentHtml(file, line),
+        under: (line) => lineCommentsHtml(file, line, comments),
+    });
     return `
         <details class="diff-file" ${lineCount <= 400 ? 'open' : ''}>
             <summary data-path="${escapeHtml(file.path)}">
                 <span class="diff-status ${file.status}">${fileStatusLetters[file.status]}</span>
                 <span class="diff-path mono">${file.old_path ? `${escapeHtml(file.old_path)} → ` : ''}${escapeHtml(file.path)}</span>
+                ${hidden ? `<span class="diff-tip" title="${escapeHtml(hiddenLabel(hidden))}">${hidden} hidden</span>` : ''}
                 <span class="additions">+${file.additions}</span>
                 <span class="deletions">−${file.deletions}</span>
             </summary>
-            <table class="diff-table">${rows}</table>
+            ${table}
         </details>`;
 }
+
+/** The task's files as the Changes view draws them, and how many whitespace changes that leaves out. */
+function shownFiles(files: FileDiff[], id: string): { shown: ShownDiff[]; hidden: number } {
+    const shown = files.map((file) => shownDiff(file, id));
+    return { shown, hidden: shown.reduce((sum, file) => sum + file.hidden, 0) };
+}
+
+/** Says how many whitespace changes aren't shown, with a way to see them, or to hide them again. */
+function hiddenHtml(hidden: number, id: string): string {
+    const asked = whitespaceAsked(id);
+    if (!hidden && !asked) return '';
+    return `<div class="diff-hidden">${hidden ? escapeHtml(hiddenLabel(hidden)) : 'Whitespace changes shown'}<button type="button" class="link-button" data-action="toggle-whitespace">${asked ? 'Hide' : 'Show'}</button></div>`;
+}
+
+/** What the changes were last drawn for, of the look in Settings: other parts of it don't draw them again. */
+let shownDiffLook = '';
+
+/** Whether the changes were last drawn side by side, to draw them again once the room for that changes. */
+let drawnSideBySide = false;
+
+/** Whether the Changes view draws side by side in `body` now. Out of sight it has no width, and stays as it was. */
+function sideBySideIn(body: HTMLElement): boolean {
+    if (!body.clientWidth) return drawnSideBySide;
+    const style = getComputedStyle(body);
+    return drawsSideBySide(body.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - DIFF_MARGINS);
+}
+
+const diffWidth = new ResizeObserver(() => {
+    const body = $('#agent-body');
+    if (body && sideBySideIn(body) !== drawnSideBySide) renderDiff();
+});
 
 /** A diff load waiting for a burst of tool calls to settle. */
 let diffRefresh: ReturnType<typeof setTimeout> | undefined;
@@ -2991,11 +3025,13 @@ async function mergeAgentNow(): Promise<void> {
     // What the user reviewed: the files the diff shows, or else those there as they click. Taken
     // now, so changes made while the dialog is open aren't merged.
     const shown = agentState.diffFor === agent.id ? agentState.diffFingerprint : null;
+    // Everything is merged, also what the Changes view hides: say so.
+    const { hidden } = shownFiles(diffsShown() ?? [], agent.id);
     const reviewed = shown || (await call<AgentDiff>('agent_diff', { id: agent.id })).fingerprint;
     const written = writeCommitMessage(agent, false);
     const result = await showDialog({
         title: wording.title,
-        body: `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into ${escapeHtml(wording.into)} (<code>${escapeHtml(agent.base_branch)}</code>), and removes the worktree.</p>`,
+        body: `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into ${escapeHtml(wording.into)} (<code>${escapeHtml(agent.base_branch)}</code>), and removes the worktree.</p>${hidden ? `<p class="dialog-text dialog-note">Including ${escapeHtml(hiddenLabel(hidden))} in the Changes view.</p>` : ''}`,
         input: { value: '', placeholder: 'Commit message', waiting: 'Writing the commit message from the changes…', multiline: true },
         filling: written,
         actions: [
@@ -3298,6 +3334,14 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'delete-archived':
             deleteArchived(selectedArchived()).catch(() => {});
+            break;
+        case 'toggle-whitespace':
+            if (!agent) break;
+            toggleWhitespace(agent.id);
+            renderDiff();
+            drawFile(diffsShown());
+            // The button was drawn again: the keyboard stays on it.
+            $('[data-action="toggle-whitespace"]')?.focus();
             break;
         case 'refresh-diff':
             agentState.diff = null;
@@ -3797,6 +3841,12 @@ function bindAgentEvents(): void {
         // The message box is as tall as its text, which may have changed size.
         autosize($<HTMLTextAreaElement>('#agent-input'));
         autosize($<HTMLTextAreaElement>('#new-agent-input'));
+        const { sideBySide, hideWhitespace, codeScale } = look();
+        const diffLook = JSON.stringify([sideBySide, hideWhitespace, codeScale]);
+        if (diffLook === shownDiffLook) return;
+        shownDiffLook = diffLook;
+        renderDiff();
+        drawFile(diffsShown());
     });
     window.addEventListener('vixen:providers-changed', (event) => {
         if (event instanceof CustomEvent) takeModelChoices(event.detail as ProvidersChanged);

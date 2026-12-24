@@ -280,7 +280,7 @@ function codingToolsHtml(view: SettingsView): string {
         .join('');
 }
 
-/** Text sizes and the code font. */
+/** Text sizes, the code font and how changes are drawn. */
 function lookRowsHtml(preferences: Preferences): string {
     return (
         rowHtml('Interface text', '', sizeHtml('interface_size', preferences.interface_size, 'interface text')) +
@@ -290,7 +290,10 @@ function lookRowsHtml(preferences: Preferences): string {
             'Code font',
             'For code and the terminal, such as <code>Fira Code</code>.',
             `<input class="input input-key" id="code-font" type="text" maxlength="${Look.MAX_FONT_NAME}" placeholder="SF Mono" value="${escapeHtml(preferences.code_font ?? '')}" aria-label="Code font" autocomplete="off" spellcheck="false">`,
-        )
+        ) +
+        rowHtml('Changes', 'Side by side needs a wide window.', segmentedHtml('diff_layout', preferences.diff_layout ?? 'stacked', Look.diffLayouts)) +
+        rowHtml('Colours of changes', '', segmentedHtml('diff_colors', preferences.diff_colors ?? 'red_green', Look.diffColors)) +
+        rowHtml('Hide whitespace changes', 'Vixen says how many are hidden.', toggleHtml('diff_hide_whitespace', preferences.diff_hide_whitespace ?? false))
     );
 }
 

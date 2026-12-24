@@ -2,6 +2,8 @@
 // file next to the conversation with what the task changed in it. agents.ts places the panel.
 
 import { $, call, copyText, escapeHtml } from './app.ts';
+import { hiddenLabel } from './diff-logic.ts';
+import { diffTableHtml, drawsSideBySide, shownDiff } from './diff.ts';
 import * as Files from './files-logic.ts';
 import type { AgentFile } from './rust/AgentFile.ts';
 import type { FileDiff } from './rust/FileDiff.ts';
@@ -26,6 +28,13 @@ const icons = {
 let open: OpenFile | null = null;
 /** The newest read, so an older answer that comes later is dropped. */
 let reading = 0;
+
+/** What the panel was last drawn with, to draw it again when it gets wider or narrower. */
+let drawn: { diffs: FileDiff[] | null; sideBySide: boolean } = { diffs: null, sideBySide: false };
+const panelWidth = new ResizeObserver(() => {
+    const width = $('#file-panel')?.clientWidth;
+    if (width && drawsSideBySide(width) !== drawn.sideBySide) drawFile(drawn.diffs);
+});
 
 /** What each task's names turned out to be: a path, or null for no such file. */
 const known = new Map<string, Map<string, string | null>>();
@@ -87,23 +96,9 @@ export function linkFiles(root: ParentNode, id: string): void {
         .finally(() => list.forEach((name) => waiting.delete(name)));
 }
 
-function changesHtml(diff: FileDiff): string {
-    if (diff.binary) return '<div class="file-note">Binary file</div>';
-    const rows = diff.hunks.map(
-        (hunk) =>
-            `<tr class="diff-hunk"><td colspan="4">${escapeHtml(hunk.header)}</td></tr>${hunk.lines
-                .map(
-                    (line) => `
-                <tr class="diff-line ${line.kind}">
-                    <td class="diff-number">${line.old_number ?? ''}</td>
-                    <td class="diff-number">${line.new_number ?? ''}</td>
-                    <td class="diff-sign">${line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ''}</td>
-                    <td class="diff-text">${escapeHtml(line.text)}</td>
-                </tr>`,
-                )
-                .join('')}`,
-    );
-    return `<table class="diff-table">${rows.join('')}</table>`;
+function changesHtml(diff: FileDiff, id: string, sideBySide: boolean): string {
+    const shown = shownDiff(diff, id);
+    return `${shown.hidden ? `<div class="diff-hidden">${escapeHtml(hiddenLabel(shown.hidden))}</div>` : ''}${diffTableHtml(shown, sideBySide)}`;
 }
 
 function textHtml(shown: OpenFile, diff: FileDiff | null): string {
@@ -125,6 +120,10 @@ export function drawFile(diffs: FileDiff[] | null, { jump = false }: { jump?: bo
     if (!panel || !open) return;
     const diff = diffs?.find((file) => file.path === open?.path) ?? null;
     const tab = diff ? (open.tab ?? (open.line ? 'file' : 'changes')) : 'file';
+    // Out of sight it has no width: it's drawn again if it needs to once it shows.
+    drawn = { diffs, sideBySide: panel.clientWidth ? drawsSideBySide(panel.clientWidth) : drawn.sideBySide };
+    panelWidth.disconnect();
+    panelWidth.observe(panel);
     const scroll = panel.dataset.shown === `${tab}:${open.path}` ? (panel.querySelector('.file-body')?.scrollTop ?? 0) : 0;
     const cut = open.path.lastIndexOf('/') + 1;
     const tabHtml = (value: Tab, label: string) =>
@@ -139,7 +138,7 @@ export function drawFile(diffs: FileDiff[] | null, { jump = false }: { jump?: bo
             <button type="button" class="icon-button" data-file-action="close" title="Close the file">${icons.cross}</button>
         </header>
         ${diff ? `<div class="file-tabs"><div class="segmented" role="tablist">${tabHtml('changes', 'Changes')}${tabHtml('file', 'File')}</div></div>` : ''}
-        <div class="file-body">${tab === 'changes' && diff ? changesHtml(diff) : textHtml(open, diff)}</div>`;
+        <div class="file-body">${tab === 'changes' && diff ? changesHtml(diff, open.agentId, drawn.sideBySide) : textHtml(open, diff)}</div>`;
     const body = panel.querySelector('.file-body');
     if (body) body.scrollTop = scroll;
     if (jump) panel.querySelector('.file-line-named')?.scrollIntoView({ block: 'center' });

@@ -4057,3 +4057,143 @@ test('the code font is used as it’s typed, falls back when missing, and can’
     expect(await page.eval(`document.querySelector('#code-font').value`)).toBe(nasty);
     expect(await page.eval(`document.querySelectorAll('#settings img').length`)).toBe(0);
 });
+
+/** A file whose second line was only indented, and whose third changed. */
+const indented = {
+    path: 'total.js',
+    old_path: null,
+    status: 'modified',
+    binary: false,
+    additions: 2,
+    deletions: 2,
+    hunks: [
+        {
+            header: '@@ -1,3 +1,3 @@',
+            lines: [
+                { kind: 'context', old_number: 1, new_number: 1, text: 'if (cart) {' },
+                { kind: 'removed', old_number: 2, new_number: null, text: 'total();' },
+                { kind: 'removed', old_number: 3, new_number: null, text: 'pay(cart);' },
+                { kind: 'added', old_number: null, new_number: 2, text: '    total();' },
+                { kind: 'added', old_number: null, new_number: 3, text: 'await pay(cart);' },
+            ],
+        },
+    ],
+};
+
+test('changes side by side: comments go on the right side and line, and narrow windows stack', async () => {
+    const page = await open({ preferences: { diff_layout: 'side_by_side' } }, { width: 1500, height: 800 });
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-sides')`, 'the two sides');
+    const [removed, added] = [await page.box('.diff-sides .diff-text.removed'), await page.box('.diff-sides .diff-text.added')];
+    expect(removed.y, 'on one row').toBe(added.y);
+    expect(added.x).toBeGreaterThan(removed.x + removed.width);
+    expect(added.width, 'as wide as each other').toBeCloseTo(removed.width, 0);
+
+    // The same row holds removed line 2 and added line 2.
+    await page.click('[data-comment-line="2"][data-comment-side="old"]');
+    await page.type('Keep the old port.');
+    expect((await page.box('#comment-input')).x, 'on the old side').toBeLessThan(added.x - 60);
+    await page.press('Enter');
+    await page.click('[data-comment-line="2"][data-comment-side="new"]');
+    await page.type('Name the route.');
+    expect((await page.box('#comment-input')).x, 'on the new side').toBeGreaterThan(removed.x + removed.width);
+
+    // Made narrower while the comment is being written.
+    await page.resize(1000, 800);
+    await page.waitFor(`document.querySelector('.diff-table:not(.diff-sides)')`, 'the stacked layout');
+    expect(await page.eval(`document.querySelector('#comment-input').value`)).toBe('Name the route.');
+    expect(await page.eval(`document.activeElement.id`), 'still typing').toBe('comment-input');
+    await page.resize(1500, 800);
+    await page.waitFor(`document.querySelector('.diff-sides')`, 'the two sides again');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelectorAll('.diff-comment').length === 2`, 'both comments');
+    await page.click('[data-action="send-comments"]');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the comments to go');
+    const { text } = (await page.calls('send_to_agent'))[0] as { text: string };
+    expect(text).toContain('`server.js` removed line 2 (`app.listen(3000);`): Keep the old port.');
+    expect(text).toContain("`server.js` line 2 (`app.get('/confirm', confirm);`): Name the route.");
+});
+
+test('hidden whitespace changes are counted, shown on request, and still merged', async () => {
+    const lead = agent({ id: 'lead', project_id: 'shop', title: 'Lead', status: 'idle', base_commit: 'abc' });
+    const worker = agent({ id: 'worker', project_id: 'shop', title: 'Fix the cart', status: 'idle', base_commit: 'abc', role: 'worker', parent_id: 'lead' });
+    const page = await open({ agents: [lead, worker] });
+    await page.eval(`window.vixenFake.diff(${JSON.stringify([indented])})`);
+    await openTask(page, 'worker');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelectorAll('.diff-line').length === 5`, 'every change');
+    expect(await page.visible('.diff-hidden')).toBe(false);
+    await page.click('[data-comment-line="2"][data-comment-side="old"]');
+    await page.type('Why move this?');
+    await page.press('Enter');
+
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-toggle-pref="diff_hide_whitespace"]');
+    await openTask(page, 'worker');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelectorAll('.diff-line').length === 4`, 'the indented line as unchanged');
+    expect(await page.text('.diff-hidden')).toContain('1 whitespace change hidden');
+    expect(await page.text('.diff-summary'), 'the totals count everything').toContain('+2');
+    expect(await page.text('.diff-stray'), 'a comment on a hidden line isn’t sent unseen').toContain('Why move this?');
+
+    await page.click('[data-action="toggle-whitespace"]');
+    await page.waitFor(`document.querySelectorAll('.diff-line').length === 5`, 'every change again');
+    expect(await page.visible('.diff-stray')).toBe(false);
+    await page.click('[data-action="toggle-whitespace"]');
+    await page.waitFor(`document.querySelectorAll('.diff-line').length === 4`, 'them hidden again');
+
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Commit and Merge into Lead');
+    await page.waitFor(`document.querySelector('#dialog-body')?.innerText.includes('Including 1 whitespace change hidden')`, 'the dialog to say so');
+    await page.click('#dialog-actions .button-primary');
+    await page.waitFor(`window.vixenFake.callsOf('merge_agent').length === 1`, 'the merge');
+    expect((await page.calls('merge_agent'))[0], 'the fingerprint of all of them').toMatchObject({ reviewed: 'reviewed-files' });
+});
+
+test('a file with only whitespace changes stays listed, and says so', async () => {
+    const page = await open({ preferences: { diff_hide_whitespace: true } });
+    const only = { ...indented, hunks: [{ header: '@@ -2 +2 @@', lines: [indented.hunks[0].lines[1], indented.hunks[0].lines[3]] }] };
+    await page.eval(`window.vixenFake.diff(${JSON.stringify([only])})`);
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-file')?.innerText.includes('Only whitespace changed.')`, 'the file');
+    expect(await page.text('.diff-hidden')).toContain('1 whitespace change hidden');
+});
+
+test('the file beside the conversation takes the diff options too', async () => {
+    const { task, entries } = naming('named', 'Changed `total.js`.');
+    const page = await open(
+        { agents: [task], transcripts: { named: entries }, preferences: { diff_layout: 'side_by_side', diff_hide_whitespace: true } },
+        { width: 2000, height: 800 },
+    );
+    await page.eval(`window.vixenFake.diff(${JSON.stringify([indented])}); window.vixenFake.file('total.js', 'if (cart) {')`);
+    await openTask(page, 'named');
+    await page.waitFor(`document.querySelector('.file-link')`, 'the link');
+    await page.click('.file-link');
+    await page.waitFor(`document.querySelector('#file-panel .diff-sides')`, 'the two sides');
+    expect(await page.text('#file-panel .diff-hidden')).toBe('1 whitespace change hidden');
+    await page.resize(1240, 800);
+    await page.waitFor(`document.querySelector('#file-panel .diff-table:not(.diff-sides)')`, 'stacked where it’s narrow');
+});
+
+for (const scheme of ['dark', 'light'] as const) {
+    test(`changes in blue and orange can be read in ${scheme} mode, and red and green stay the default`, async () => {
+        const page = await open({}, { scheme });
+        await openTask(page, 'ready');
+        await page.click('[data-agent-view="changes"]');
+        await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
+        const colour = () => page.eval<string>(`getComputedStyle(document.querySelector('.diff-line.added')).backgroundColor`);
+        const green = await colour();
+        expect(green).toBe(scheme === 'dark' ? 'rgba(52, 211, 153, 0.14)' : 'rgba(21, 145, 63, 0.12)');
+        await page.click('.nav-item[data-view="settings"]');
+        await page.click('[data-pref="diff_colors"][data-value="blue_orange"]');
+        expect(await colour()).not.toBe(green);
+        await openTask(page, 'ready');
+        await page.click('[data-agent-view="changes"]');
+        await page.waitFor(`document.querySelector('.diff-line.removed')`, 'the changes');
+        // The view fades in as it opens.
+        await page.waitFor(`document.getAnimations().every((animation) => animation.animationName !== 'fade-in')`, 'the view to finish opening');
+        expect(await page.hardToRead('.diff-file')).toEqual([]);
+    });
+}

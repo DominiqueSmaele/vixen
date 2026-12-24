@@ -7,7 +7,7 @@ import type { Preferences } from './rust/Preferences.ts';
 type SizeKey = 'interface_size' | 'code_size' | 'terminal_size';
 
 /** The preferences a look is made from. Missing ones, as an older Vixen sends them, get today's look. */
-type LookPreferences = Partial<Pick<Preferences, SizeKey | 'code_font'>>;
+type LookPreferences = Partial<Pick<Preferences, SizeKey | 'code_font' | 'diff_layout' | 'diff_hide_whitespace' | 'diff_colors'>>;
 
 /** How Vixen looks now, with every value in range. */
 type Look = {
@@ -18,6 +18,12 @@ type Look = {
     terminalSize: number;
     /** The font for code and the terminal; empty is Vixen's own choice. */
     codeFont: string;
+    /** Changes are drawn with the old and new file beside each other, where there's room. */
+    sideBySide: boolean;
+    /** Lines whose whitespace alone changed are left out of the changes. */
+    hideWhitespace: boolean;
+    /** Which colours added and removed lines have: a value of `diffColors`. */
+    diffColors: string;
 };
 
 /** Each size's range and default, in pixels. `SIZES` in config.rs holds the same ranges. */
@@ -32,6 +38,18 @@ const SIZE_STEP = 0.5;
 
 /** The longest font name Settings takes. `MAX_FONT_NAME` in config.rs is the same. */
 const MAX_FONT_NAME = 100;
+
+/** How Settings offers to lay out changes. */
+const diffLayouts = [
+    { value: 'stacked', label: 'Stacked' },
+    { value: 'side_by_side', label: 'Side by side' },
+];
+
+/** The colours Settings offers for removed and added lines. */
+const diffColors = [
+    { value: 'red_green', label: 'Red and green' },
+    { value: 'blue_orange', label: 'Blue and orange' },
+];
 
 function isSizeKey(key: string | undefined): key is SizeKey {
     return key !== undefined && Object.hasOwn(SIZES, key);
@@ -69,8 +87,11 @@ function lookOf(preferences: LookPreferences): Look {
         codeScale: scale('code_size'),
         terminalSize: clampSize('terminal_size', preferences.terminal_size),
         codeFont: (preferences.code_font ?? '').trim(),
+        sideBySide: preferences.diff_layout === 'side_by_side',
+        hideWhitespace: preferences.diff_hide_whitespace ?? false,
+        diffColors: preferences.diff_colors === 'blue_orange' ? 'blue_orange' : 'red_green',
     };
 }
 
-export { MAX_FONT_NAME, SIZES, clampSize, cssString, isSizeKey, lookOf, monoFonts, stepSize };
+export { MAX_FONT_NAME, SIZES, clampSize, cssString, diffColors, diffLayouts, isSizeKey, lookOf, monoFonts, stepSize };
 export type { Look, SizeKey };

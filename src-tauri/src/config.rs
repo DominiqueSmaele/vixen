@@ -217,6 +217,10 @@ impl Config {
 pub const APPEARANCES: &[&str] = &["system", "light", "dark"];
 /// Where the built-in terminal opens: beside the conversation, or below it.
 pub const TERMINAL_POSITIONS: &[&str] = &["side", "bottom"];
+/// How a task's changes are drawn: old and new lines under each other, or side by side.
+const DIFF_LAYOUTS: &[&str] = &["stacked", "side_by_side"];
+/// The colours of removed and added lines.
+const DIFF_COLORS: &[&str] = &["red_green", "blue_orange"];
 /// The smallest and largest text sizes Settings offers, in pixels: for the interface, code and
 /// the built-in terminal. `SIZES` in look-logic.ts holds the same ranges.
 const INTERFACE_SIZES: RangeInclusive<f64> = 11.0..=16.0;
@@ -423,6 +427,13 @@ pub struct Preferences {
     pub terminal_size: f64,
     /// The font for code and the built-in terminal, as the user typed it; empty is Vixen's own.
     pub code_font: String,
+    /// How changes are drawn: one of `DIFF_LAYOUTS`. Older settings get stacked.
+    pub diff_layout: String,
+    /// Leave whitespace changes out of the changes shown. Merging still takes them, and the view
+    /// says how many it leaves out. Off in older settings.
+    pub diff_hide_whitespace: bool,
+    /// The colours of changes: one of `DIFF_COLORS`. Older settings get red and green.
+    pub diff_colors: String,
     /// Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
     pub sound: String,
     /// Played when a task needs you: it asks for permission, has a plan, or stopped with an
@@ -495,6 +506,9 @@ impl Default for Preferences {
             code_size: 12.0,
             terminal_size: 12.5,
             code_font: String::new(),
+            diff_layout: "stacked".into(),
+            diff_hide_whitespace: false,
+            diff_colors: "red_green".into(),
             sound: "Glass".into(),
             needs_you_sound: "ding-ding".into(),
             banners: true,
@@ -553,6 +567,8 @@ impl Preferences {
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
         check(&self.terminal_position, TERMINAL_POSITIONS, "place for the terminal")?;
+        check(&self.diff_layout, DIFF_LAYOUTS, "layout for changes")?;
+        check(&self.diff_colors, DIFF_COLORS, "colours for changes")?;
         for (size, range, what) in [(self.interface_size, INTERFACE_SIZES, "interface"), (self.code_size, CODE_SIZES, "code"), (self.terminal_size, TERMINAL_SIZES, "terminal")] {
             if !range.contains(&size) {
                 return Err(format!("Choose a size from {} to {} px for {what} text.", range.start(), range.end()));
@@ -604,6 +620,8 @@ impl Preferences {
         keep_offered(&mut self.phone_when, &listed(crate::phone::WHEN), defaults.phone_when);
         keep_offered(&mut self.sound, &is_sound, defaults.sound);
         keep_offered(&mut self.needs_you_sound, &is_sound, defaults.needs_you_sound);
+        keep_offered(&mut self.diff_layout, &listed(DIFF_LAYOUTS), defaults.diff_layout);
+        keep_offered(&mut self.diff_colors, &listed(DIFF_COLORS), defaults.diff_colors);
         keep_offered(&mut self.code_font, &is_font_name, defaults.code_font);
         for (size, range) in [(&mut self.interface_size, INTERFACE_SIZES), (&mut self.code_size, CODE_SIZES), (&mut self.terminal_size, TERMINAL_SIZES)] {
             if !range.contains(size) {
@@ -813,6 +831,8 @@ mod tests {
             ("editor", Box::new(|p| p.editor = "/bin/sh".into())),
             ("terminal", Box::new(|p| p.terminal = "Hyper".into())),
             ("place for the terminal", Box::new(|p| p.terminal_position = "top".into())),
+            ("layout for changes", Box::new(|p| p.diff_layout = "unified".into())),
+            ("colours for changes", Box::new(|p| p.diff_colors = "red".into())),
             ("interface text", Box::new(|p| p.interface_size = 40.0)),
             ("code text", Box::new(|p| p.code_size = f64::NAN)),
             ("terminal text", Box::new(|p| p.terminal_size = -1.0)),
@@ -964,6 +984,15 @@ mod tests {
         // A size without a fraction is written as a whole number by the UI.
         let whole: Preferences = serde_json::from_str(r#"{"interface_size": 14}"#).unwrap();
         assert!((whole.interface_size - 14.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn settings_from_before_changes_had_options_draw_them_as_they_did() {
+        let saved: Preferences = serde_json::from_str(r#"{"appearance": "dark", "code_size": 14}"#).unwrap();
+        assert_eq!((saved.diff_layout.as_str(), saved.diff_hide_whitespace, saved.diff_colors.as_str()), ("stacked", false, "red_green"));
+        let mut newer: Preferences = serde_json::from_str(r#"{"diff_layout": "three_way", "diff_colors": "blue_orange"}"#).unwrap();
+        assert!(newer.repair(&[]));
+        assert_eq!((newer.diff_layout.as_str(), newer.diff_colors.as_str()), ("stacked", "blue_orange"));
     }
 
     #[test]
