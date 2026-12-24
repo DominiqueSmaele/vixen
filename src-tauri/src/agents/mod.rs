@@ -20,6 +20,7 @@ pub mod comparison;
 pub mod diff;
 pub mod disk;
 pub mod environment;
+pub mod files;
 mod fork;
 mod gemini;
 pub mod git;

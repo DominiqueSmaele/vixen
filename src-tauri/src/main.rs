@@ -1085,6 +1085,25 @@ fn restore_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<AgentV
     manager.restore(&id)
 }
 
+/// The files a task's replies name that exist, by name; null for the others.
+#[tauri::command]
+async fn find_agent_files(manager: State<'_, Arc<AgentManager>>, id: String, names: Vec<String>) -> Result<Vec<Option<String>>, String> {
+    manager.find_files(&id, names).await
+}
+
+/// One of a task's files, to show beside its conversation.
+#[tauri::command]
+async fn read_agent_file(manager: State<'_, Arc<AgentManager>>, id: String, path: String) -> Result<agents::files::AgentFile, String> {
+    manager.read_file(&id, path).await
+}
+
+/// Open one of a task's files in the chosen editor.
+#[tauri::command]
+fn open_agent_file(app: AppHandle, manager: State<Arc<AgentManager>>, id: String, path: String) -> Result<(), String> {
+    let file = manager.file_on_disk(&id, &path)?;
+    open_with_system(&settings::open_arguments("editor", &file, &preferences(&app)))
+}
+
 /// Open the agent's worktree in the chosen editor, terminal or Finder.
 #[tauri::command]
 fn open_agent_in(app: AppHandle, manager: State<Arc<AgentManager>>, id: String, target: String) -> Result<(), String> {
@@ -2051,6 +2070,9 @@ fn main() {
             clean_up_archived,
             clean_up_preview,
             delete_leftover_folder,
+            find_agent_files,
+            read_agent_file,
+            open_agent_file,
             open_agent_in,
             get_settings,
             save_preferences,
