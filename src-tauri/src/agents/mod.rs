@@ -3,6 +3,7 @@
 //! in Vixen's own engine on any provider's API; all report the same events, so Vixen draws the
 //! conversation itself.
 
+pub mod actions;
 mod archive;
 mod attachments;
 pub mod auto_merge;
@@ -666,6 +667,9 @@ pub struct AgentManager {
     dev_stopped: Mutex<std::collections::HashSet<String>>,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
+    /// The user's own commands running in tasks. Taken before `agents`, `finishing`, `settling`
+    /// and `checkouts`, never while one of them is held.
+    actions: Mutex<actions::Runs>,
     /// One setup at a time per agent that is only looking, while its first changes come in.
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Checkouts tasks are merged into, by folder: the project's own, a lead's worktree, the
@@ -969,6 +973,7 @@ impl AgentManager {
             dev: Mutex::new(HashMap::new()),
             dev_stopped: Mutex::new(std::collections::HashSet::new()),
             terminals: Mutex::new(HashMap::new()),
+            actions: Mutex::default(),
             setup_gates: Mutex::new(HashMap::new()),
             checkouts: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
@@ -2096,6 +2101,7 @@ impl AgentManager {
         self.kill(id);
         self.stop_dev_server(id);
         self.close_terminal(id);
+        self.stop_actions(id).await;
 
         let repo = project.path.clone();
         let merging = agent.clone();
@@ -2207,6 +2213,7 @@ impl AgentManager {
         self.kill(id);
         self.stop_dev_server(id);
         self.close_terminal(id);
+        self.stop_actions(id).await;
         warnings.extend(self.run_teardown_scripts(id).await);
         if let Some(repo) = repo {
             tokio::task::spawn_blocking(move || {
@@ -2538,6 +2545,8 @@ impl AgentManager {
         for id in checks {
             self.stop_check(&id, true);
         }
+        // Last, as it waits for them to be gone.
+        self.stop_all_actions();
     }
 
     // ---- Internals ------------------------------------------------------------
@@ -3912,6 +3921,7 @@ impl AgentManager {
 
     fn forget(&self, id: &str) {
         self.close_terminal(id);
+        self.forget_actions(id);
         if let Some(tools) = self.tools.get() {
             tools.removed(id);
         }

@@ -774,6 +774,31 @@ fn stop_agent_dev_server(manager: State<Arc<AgentManager>>, id: String) {
     manager.stop_dev_server_for_user(&id);
 }
 
+/// Run one of the project's actions in the task's worktree, as the user picked it. Async, so it
+/// runs where the command's process can be started.
+#[tauri::command]
+async fn run_action(manager: State<'_, Arc<AgentManager>>, id: String, action_id: String) -> Result<agents::actions::ActionRun, String> {
+    manager.inner().run_action(&id, &action_id)
+}
+
+/// Stop an action that runs in the task, with everything it started.
+#[tauri::command]
+fn stop_action(manager: State<Arc<AgentManager>>, id: String, action_id: String) {
+    manager.stop_action(&id, &action_id);
+}
+
+/// The latest run of each action in the task.
+#[tauri::command]
+fn action_runs(manager: State<Arc<AgentManager>>, id: String) -> Vec<agents::actions::ActionRun> {
+    manager.action_runs(&id)
+}
+
+/// What an action's latest run in the task printed.
+#[tauri::command]
+fn action_output(manager: State<Arc<AgentManager>>, id: String, action_id: String) -> Result<agents::actions::ActionOutput, String> {
+    manager.action_output(&id, &action_id)
+}
+
 /// The user opened a task: its app starts when auto-start is on for its project. Async, so
 /// it runs where the app's process can be started.
 #[tauri::command]
@@ -2044,6 +2069,10 @@ fn main() {
             preview_agent,
             stop_agent_dev_server,
             agent_opened,
+            run_action,
+            stop_action,
+            action_runs,
+            action_output,
             open_terminal,
             write_terminal,
             resize_terminal,

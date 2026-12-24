@@ -1,7 +1,7 @@
 use crate::agents::ModelChoice;
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -255,6 +255,16 @@ pub fn search_account(service: &str) -> String {
     format!("search_{service}")
 }
 
+/// The most shortcuts kept, and the longest an action's name and its keys may be, in bytes.
+const MAX_SHORTCUTS: usize = 100;
+const MAX_SHORTCUT_ACTION: usize = 40;
+const MAX_SHORTCUT_KEYS: usize = 24;
+
+/// Whether `keys` could be a shortcut's: short, and without control characters.
+pub fn is_shortcut(keys: &str) -> bool {
+    keys.len() <= MAX_SHORTCUT_KEYS && !keys.chars().any(char::is_control)
+}
+
 /// The longest instructions for every agent, in bytes.
 const MAX_INSTRUCTIONS: usize = 10_000;
 
@@ -428,6 +438,10 @@ pub struct Preferences {
     pub terminal: String,
     /// Where the built-in terminal opens: one of `TERMINAL_POSITIONS`. Older settings get the side.
     pub terminal_position: String,
+    /// Keyboard shortcuts the user changed, by action, as macOS writes them (`⇧⌘P`); empty for one
+    /// they cleared. Only what differs from the defaults, which `ui/shortcuts-logic.ts` holds with
+    /// the rules for them. Older settings have none.
+    pub shortcuts: BTreeMap<String, String>,
     /// The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
     /// and the font could be picked get the ones Vixen always had.
     pub interface_size: f64,
@@ -515,6 +529,7 @@ impl Default for Preferences {
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             terminal_position: "side".into(),
+            shortcuts: BTreeMap::new(),
             interface_size: 13.0,
             code_size: 12.0,
             terminal_size: 12.5,
@@ -600,6 +615,9 @@ impl Preferences {
                 return Err(format!("Unknown sound: {sound}"));
             }
         }
+        if self.shortcuts.len() > MAX_SHORTCUTS || self.shortcuts.iter().any(|(action, keys)| action.len() > MAX_SHORTCUT_ACTION || !is_shortcut(keys)) {
+            return Err("Those keys can't be a shortcut. Pick others.".into());
+        }
         if self.instructions.len() > MAX_INSTRUCTIONS {
             return Err("Keep the instructions under 10,000 characters.".into());
         }
@@ -641,6 +659,13 @@ impl Preferences {
         keep_offered(&mut self.diff_colors, &listed(DIFF_COLORS), defaults.diff_colors);
         keep_offered(&mut self.tool_calls, &listed(TOOL_CALLS), defaults.tool_calls);
         keep_offered(&mut self.code_font, &is_font_name, defaults.code_font);
+        // Actions this Vixen doesn't know stay: a newer one saved them, and the screen passes them over.
+        let shortcuts = self.shortcuts.len();
+        self.shortcuts.retain(|action, keys| action.len() <= MAX_SHORTCUT_ACTION && is_shortcut(keys));
+        while self.shortcuts.len() > MAX_SHORTCUTS {
+            self.shortcuts.pop_last();
+        }
+        changed |= self.shortcuts.len() != shortcuts;
         for (size, range) in [(&mut self.interface_size, INTERFACE_SIZES), (&mut self.code_size, CODE_SIZES), (&mut self.terminal_size, TERMINAL_SIZES)] {
             if !range.contains(size) {
                 *size = size.clamp(*range.start(), *range.end());
@@ -1006,6 +1031,26 @@ mod tests {
     fn settings_from_before_the_terminal_could_move_keep_it_on_the_side() {
         let saved: Preferences = serde_json::from_str(r#"{"terminal": "Ghostty"}"#).unwrap();
         assert_eq!((saved.terminal.as_str(), saved.terminal_position.as_str()), ("Ghostty", "side"));
+    }
+
+    #[test]
+    fn settings_from_before_shortcuts_could_be_changed_keep_the_defaults() {
+        let saved: Preferences = serde_json::from_str(r#"{"sound": "Hero", "terminal_position": "bottom"}"#).unwrap();
+        assert!(saved.shortcuts.is_empty());
+        assert_eq!((saved.sound.as_str(), saved.terminal_position.as_str()), ("Hero", "bottom"));
+    }
+
+    #[test]
+    fn changed_shortcuts_are_kept_and_ones_that_cant_be_are_dropped_without_losing_the_rest() {
+        let json =
+            r#"{"sound": "Hero", "shortcuts": {"mail": "⇧⌘M", "terminal": "", "from-a-newer-vixen": "⌘E", "stop": "⌘\u0007", "agents": "a whole sentence instead of keys"}}"#;
+        let mut saved: Preferences = serde_json::from_str(json).unwrap();
+        assert!(saved.validate(&[]).is_err());
+        assert!(saved.repair(&[]));
+        assert!(saved.validate(&[]).is_ok());
+        let kept: Vec<(&str, &str)> = saved.shortcuts.iter().map(|(action, keys)| (action.as_str(), keys.as_str())).collect();
+        assert_eq!(kept, [("from-a-newer-vixen", "⌘E"), ("mail", "⇧⌘M"), ("terminal", "")]);
+        assert_eq!(saved.sound, "Hero");
     }
 
     #[test]

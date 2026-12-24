@@ -16,7 +16,8 @@ import { closePalette, openPalette } from './palette.ts';
 import { scheduleFromComposer } from './schedules.ts';
 import { selectMenuHtml } from './select-menu.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
-import { showShortcuts } from './shortcuts.ts';
+import { actionMenuEntries, actionPressed, actionsSectionHtml, editActions, listedFor, loadRuns, runAction } from './actions.ts';
+import { currentShortcuts, giveUpKeys, shortcutTitle, showShortcuts } from './shortcuts.ts';
 import type { MenuEntry } from './context-menu.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { AgentEntry } from './rust/AgentEntry.ts';
@@ -36,6 +37,7 @@ import type { Line } from './rust/Line.ts';
 import type { Preferences } from './rust/Preferences.ts';
 import type { Project } from './rust/Project.ts';
 import type { ProjectEnv } from './rust/ProjectEnv.ts';
+import type { ProjectSettings } from './rust/ProjectSettings.ts';
 import type { ProjectSettingsView } from './rust/ProjectSettingsView.ts';
 import type { Provider } from './rust/Provider.ts';
 import type { Template } from './rust/Template.ts';
@@ -534,7 +536,7 @@ function renderAgentMain(): void {
             </div>
             <div class="toolbar">
                 <div class="segmented segmented-icons" id="view-tabs">${viewTabsHtml(agent)}</div>
-                <button class="icon-button ${terminal ? 'active' : ''}" data-action="toggle-terminal" title="Terminal (⌘J)">${agentIcons.terminal}</button>
+                <button class="icon-button ${terminal ? 'active' : ''}" data-action="toggle-terminal" ${shortcutTitle('Terminal', 'terminal')}>${agentIcons.terminal}</button>
                 <button class="icon-button ${panel ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
             </div>
         </header>
@@ -666,7 +668,7 @@ function renderTerminalPanel(agent: AgentView, { focus = false }: { focus?: bool
         <header class="terminal-head">
             ${agentIcons.terminal}<span class="terminal-title">Terminal</span>
             <span class="terminal-path mono" title="${escapeHtml(agent.worktree)}">${escapeHtml(folder)}</span>
-            <button class="icon-button" data-action="toggle-terminal" title="Hide the terminal (⌘J)">${agentIcons.cross}</button>
+            <button class="icon-button" data-action="toggle-terminal" ${shortcutTitle('Hide the terminal', 'terminal')}>${agentIcons.cross}</button>
         </header>
         ${
             state === 'ready'
@@ -824,6 +826,7 @@ function sidePanelHtml(agent: AgentView): string {
             ${looking ? `<div class="panel-row static" title="Gets its own worktree once it changes something">${agentIcons.branch}<span>No worktree yet</span></div>` : ''}
         </div>
         ${appSectionHtml(agent, ready)}
+        ${actionsSectionHtml(agent)}
         ${standingHtml(agent)}
         <div class="panel-section">
             ${looking ? '' : worktreeRowsHtml(agent, finish, totals)}
@@ -910,6 +913,8 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                 { label: 'Show Logs', disabled: !agent.base_commit, run: run('dev-logs') },
                 { label: 'Stop App', hidden: !agent.dev_server, run: run('dev-stop') },
             ];
+        case 'actions':
+            return actionMenuEntries(agent);
         case 'update':
             return [
                 { label: `Update from ${agent.base_branch}`, disabled: !finish, run: run('update-from-base') },
@@ -1072,11 +1077,20 @@ async function openDevLogs(agent: AgentView): Promise<void> {
     });
 }
 
-/** How a project's worktrees are set up and its app is run. */
-async function editProjectSettings(projectId: string | undefined): Promise<void> {
+/**
+ * How a project's worktrees are set up, its app is run, and the user's own actions in it. When
+ * a save fails, the dialog opens again with what was typed, as `retry`.
+ */
+async function editProjectSettings(projectId: string | undefined, retry?: ProjectSettings): Promise<void> {
     const project = agentState.projects.find((candidate) => candidate.id === projectId);
     if (!project) return;
-    const { settings, repo_script: repoScript, repo_teardown: repoTeardown, suggested_check: suggestedCheck } = await call<ProjectSettingsView>('project_settings', { projectId });
+    const {
+        settings: known,
+        repo_script: repoScript,
+        repo_teardown: repoTeardown,
+        suggested_check: suggestedCheck,
+    } = await call<ProjectSettingsView>('project_settings', { projectId });
+    const settings = retry ?? known;
     const offer = Agents.checkOffer(settings.check_command ?? '', suggestedCheck);
     const lines = (list: string[]) => escapeHtml(list.join('\n'));
     const dialog = showDialog({
@@ -1134,6 +1148,11 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                     })}
                     <span class="field-help">When a task's worktree is ready, and when you open it.</span>
                 </div>
+                <div class="field">
+                    <span class="field-label">Actions</span>
+                    <div class="action-list" id="ps-actions"></div>
+                    <span class="field-help">Your own commands, run in a task's worktree when you pick them.</span>
+                </div>
                 <label class="field">
                     <span class="field-label">Always allow</span>
                     <textarea class="input mono" id="ps-allow" rows="2" spellcheck="false" placeholder="Bash(npm test:*)&#10;WebFetch(domain:docs.rs)">${lines(settings.rules?.allow ?? [])}</textarea>
@@ -1161,6 +1180,7 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
         ],
     });
     // The dialog's body is in place as soon as it opens.
+    const actions = editActions(need('#ps-actions'), settings.actions ?? []);
     const use = $<HTMLButtonElement>('#ps-check-use');
     if (use && offer)
         use.onclick = () => {
@@ -1170,30 +1190,43 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             field?.focus();
         };
     const result = await dialog;
+    actions.close();
     if (!result) return;
     const list = (id: string) =>
         ($<HTMLTextAreaElement>(id)?.value ?? '')
             .split('\n')
             .map((line) => line.trim())
             .filter(Boolean);
-    const saved = await call<Project>('save_project_settings', {
-        projectId,
-        settings: {
-            copy_files: list('#ps-files'),
-            copy_folders: list('#ps-folders'),
-            setup_script: $<HTMLTextAreaElement>('#ps-script')?.value ?? '',
-            teardown_script: $<HTMLTextAreaElement>('#ps-teardown')?.value ?? '',
-            dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
-            auto_start_dev_server: Agents.autoStartSetting($<HTMLInputElement>('#ps-auto-start')?.value ?? ''),
-            own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
-            clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
-            rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
-            check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',
-            check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
-        },
-    });
-    agentState.projects = Agents.upsertById(agentState.projects, saved);
-    toast('Saved. Rules apply now, the rest to new agents.');
+    const typed: ProjectSettings = {
+        copy_files: list('#ps-files'),
+        copy_folders: list('#ps-folders'),
+        setup_script: $<HTMLTextAreaElement>('#ps-script')?.value ?? '',
+        teardown_script: $<HTMLTextAreaElement>('#ps-teardown')?.value ?? '',
+        dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
+        auto_start_dev_server: Agents.autoStartSetting($<HTMLInputElement>('#ps-auto-start')?.value ?? ''),
+        own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
+        clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
+        rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
+        check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',
+        check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
+        actions: actions.typed(),
+    };
+    try {
+        takeSavedProject(await call<Project>('save_project_settings', { projectId, settings: typed }));
+    } catch {
+        // The toast says why; what was typed isn't lost.
+        await editProjectSettings(projectId, typed);
+        return;
+    }
+    // Keys the user agreed to take from Vixen's own shortcuts.
+    await giveUpKeys(actions.takenKeys());
+    toast('Saved. Rules and actions apply now, the rest to new agents.');
+}
+
+/** A project's settings were saved: use them, and show its actions as they are now. */
+function takeSavedProject(project: Project): void {
+    agentState.projects = Agents.upsertById(agentState.projects, project);
+    renderSidePanel();
 }
 
 /**
@@ -1431,7 +1464,8 @@ function newTaskHeadingHtml(project: Project | null): string {
 function permissionChipHtml(agent: AgentView | null): string {
     const value = permissionOf(agent);
     if (!agent) {
-        return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu, or press ⇧Tab for Plan.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
+        const planKeys = currentShortcuts()['plan-mode'];
+        return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu${planKeys ? `, or press ${escapeHtml(planKeys)} for Plan` : ''}.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
     }
     if (value === agentState.defaultPermission) return '';
     return `<button type="button" class="composer-chip mode-chip" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
@@ -2653,7 +2687,10 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
         agentState.diffError = null;
     }
     renderTaskList();
-    if (switching) void call('agent_opened', { id });
+    if (switching) {
+        void call('agent_opened', { id });
+        void loadRuns(id);
+    }
     // Show the task at once, with what is known of its conversation, so nothing typed or sent
     // while it loads goes to the task shown before.
     if (switching) renderAgentMain();
@@ -3654,6 +3691,8 @@ function bindAgentEvents(): void {
             if (agentState.view === 'changes') void loadDiff();
         }
         if (target.dataset.panelMenu && agent) openPanelMenu(target, agent);
+        const action = agent && target.dataset.runAction && listedFor(agent).find((candidate) => candidate.id === target.dataset.runAction);
+        if (action) runAction(agent, action);
         if (target.dataset.commentLine && agent) {
             const { commentPath: path = '', commentSide: side, commentCode: code = '' } = target.dataset;
             // Text already written for another line of this diff moves along rather than being lost.
@@ -3713,8 +3752,8 @@ function bindAgentEvents(): void {
             $<HTMLElement>('#project-menu-list :is([data-choose-project], [data-agent-base])')?.click();
             return;
         }
-        // ⇧Tab in the message box switches Plan on or off.
-        if ((target.id === 'new-agent-input' || target.id === 'agent-input') && Shortcuts.togglesPlan(event)) {
+        // ⇧Tab, unless the user changed it, switches Plan on or off in the message box.
+        if ((target.id === 'new-agent-input' || target.id === 'agent-input') && Shortcuts.togglesPlan(event, currentShortcuts())) {
             event.preventDefault();
             const agent = selectedAgent();
             pickPermission(Agents.togglePlan(permissionOf(agent), agentState.defaultPermission)).catch(() => {});
@@ -3788,11 +3827,18 @@ function bindAgentEvents(): void {
     document.addEventListener('keydown', (event) => {
         // The sidebar is on every page, so these work from all of them.
         if (!need('#dialog').hidden || event.isComposing) return;
-        const pressed = Shortcuts.actionFor(event);
-        if (!pressed) return;
         // In the terminal, some keys are the terminal's own.
         const inTerminal = event.target instanceof Element && !!event.target.closest('.terminal-panel');
-        const action = inTerminal ? Shortcuts.inTerminal(pressed) : pressed;
+        // The project's own come first: only a default a later Vixen added can have the same keys.
+        const own = need('#palette').hidden ? actionPressed(event, inTerminal) : null;
+        const opened = selectedAgent();
+        if (own && opened && !(agentState.openMenu === 'model' && Shortcuts.digitWithCommand(event) !== null)) {
+            event.preventDefault();
+            // Held down, it runs once.
+            if (!event.repeat) runAction(opened, own);
+            return;
+        }
+        const action = inTerminal ? Shortcuts.inTerminal(event, currentShortcuts()) : Shortcuts.actionFor(event, currentShortcuts());
         if (!action) return;
         if (action === 'clear-terminal') {
             const shown = selectedAgent();
@@ -3801,7 +3847,7 @@ function bindAgentEvents(): void {
             return;
         }
         // The open model menu uses ⌘1–⌘9 for its models; the palette takes the keys while it's open.
-        if (agentState.openMenu === 'model' && /^[1-9]$/.test(event.key)) return;
+        if (agentState.openMenu === 'model' && Shortcuts.digitWithCommand(event) !== null) return;
         if (!need('#palette').hidden && action !== 'palette') return;
         const agent = state.view === 'agents' ? selectedAgent() : null;
         switch (action) {
@@ -3844,7 +3890,7 @@ function bindAgentEvents(): void {
                 break;
             }
             case 'find-task':
-                // Mail and Webhooks have their own search on ⌘F.
+                // Mail and Webhooks have their own search on the same keys.
                 if (state.view !== 'agents') return;
                 need<HTMLInputElement>('#task-search').select();
                 break;
@@ -3888,8 +3934,9 @@ function bindAgentEvents(): void {
             $<HTMLTextAreaElement>('#new-agent-input, #agent-input')?.focus();
         }
         // ⌘1–⌘9 pick from the open model menu's list.
-        if (agentState.openMenu === 'model' && event.metaKey && /^[1-9]$/.test(event.key)) {
-            const value = modelAtKey(Number(event.key) - 1);
+        const digit = Shortcuts.digitWithCommand(event);
+        if (agentState.openMenu === 'model' && digit !== null) {
+            const value = modelAtKey(digit - 1);
             if (!value) return;
             event.preventDefault();
             pickModel(value).catch(() => {});
@@ -4234,4 +4281,17 @@ ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
         : [];
 });
 
-export { addProjectAt, createProjectAt, newProject, agentState, initAgents, selectAgent, showEntry, showNewTask, takeProject };
+export {
+    addProjectAt,
+    createProjectAt,
+    newProject,
+    agentState,
+    initAgents,
+    renderSidePanel,
+    selectAgent,
+    selectedAgent as openAgent,
+    showEntry,
+    showNewTask,
+    takeProject,
+    takeSavedProject,
+};

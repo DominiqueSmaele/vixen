@@ -1,5 +1,6 @@
 // The UI's entry point: every view's module is loaded before any of them starts, so the
 // views can use each other's functions.
+import { initActions } from './actions.ts';
 import { init } from './app.ts';
 import { initAgents } from './agents.ts';
 import { initBrowser } from './browse.ts';
@@ -28,6 +29,7 @@ void initSettings();
 void initSetup();
 initPalette();
 void initTerminals();
+void initActions();
 void initUpdates();
 void initWebhooks();
 initDatabases();

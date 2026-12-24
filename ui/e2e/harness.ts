@@ -248,7 +248,7 @@ export class Page {
     }
 
     /** Press a key, such as Enter or Escape, or ⌘J as `press('j', { meta: true })`. */
-    async press(key: string, { meta = false, alt = false, shift = false } = {}): Promise<void> {
+    async press(key: string, { meta = false, alt = false, shift = false, control = false, code = '' } = {}): Promise<void> {
         const special: Record<string, { code: string; keyCode: number; text?: string }> = {
             Enter: { code: 'Enter', keyCode: 13, text: '\r' },
             Escape: { code: 'Escape', keyCode: 27 },
@@ -267,11 +267,11 @@ export class Page {
         const known = special[key] ?? {
             code: /^\d$/.test(key) ? `Digit${key}` : `Key${key.toUpperCase()}`,
             keyCode: key.toUpperCase().charCodeAt(0),
-            text: meta ? undefined : key,
+            text: meta || control ? undefined : key,
         };
         // As Chrome counts them: Alt 1, Control 2, Meta 4, Shift 8.
-        const modifiers = (alt ? 1 : 0) | (meta ? 4 : 0) | (shift ? 8 : 0);
-        const event = { key, code: known.code, windowsVirtualKeyCode: known.keyCode, modifiers };
+        const modifiers = (alt ? 1 : 0) | (control ? 2 : 0) | (meta ? 4 : 0) | (shift ? 8 : 0);
+        const event = { key, code: code || known.code, windowsVirtualKeyCode: known.keyCode, modifiers };
         await this.send('Input.dispatchKeyEvent', { type: known.text ? 'keyDown' : 'rawKeyDown', ...event, text: known.text });
         await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
     }

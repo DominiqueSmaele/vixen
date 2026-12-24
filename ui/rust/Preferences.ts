@@ -122,6 +122,12 @@ runtime_context: boolean, editor: string, terminal: string,
  */
 terminal_position: string, 
 /**
+ * Keyboard shortcuts the user changed, by action, as macOS writes them (`⇧⌘P`); empty for one
+ * they cleared. Only what differs from the defaults, which `ui/shortcuts-logic.ts` holds with
+ * the rules for them. Older settings have none.
+ */
+shortcuts: { [key in string]: string }, 
+/**
  * The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
  * and the font could be picked get the ones Vixen always had.
  */
