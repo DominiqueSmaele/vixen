@@ -1,7 +1,7 @@
-use crate::agents::ModelChoice;
+use crate::agents::{ModelChoice, branches, pull_request::MERGE_METHODS, writing};
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -255,6 +255,16 @@ pub fn search_account(service: &str) -> String {
     format!("search_{service}")
 }
 
+/// The most shortcuts kept, and the longest an action's name and its keys may be, in bytes.
+const MAX_SHORTCUTS: usize = 100;
+const MAX_SHORTCUT_ACTION: usize = 40;
+const MAX_SHORTCUT_KEYS: usize = 24;
+
+/// Whether `keys` could be a shortcut's: short, and without control characters.
+pub fn is_shortcut(keys: &str) -> bool {
+    keys.len() <= MAX_SHORTCUT_KEYS && !keys.chars().any(char::is_control)
+}
+
 /// The longest instructions for every agent, in bytes.
 const MAX_INSTRUCTIONS: usize = 10_000;
 
@@ -428,6 +438,10 @@ pub struct Preferences {
     pub terminal: String,
     /// Where the built-in terminal opens: one of `TERMINAL_POSITIONS`. Older settings get the side.
     pub terminal_position: String,
+    /// Keyboard shortcuts the user changed, by action, as macOS writes them (`⇧⌘P`); empty for one
+    /// they cleared. Only what differs from the defaults, which `ui/shortcuts-logic.ts` holds with
+    /// the rules for them. Older settings have none.
+    pub shortcuts: BTreeMap<String, String>,
     /// The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
     /// and the font could be picked get the ones Vixen always had.
     pub interface_size: f64,
@@ -475,6 +489,19 @@ pub struct Preferences {
     /// uses them. Settings saved before there was this switch have it on.
     #[serde(default = "yes")]
     pub update_coding_tools: bool,
+    /// The style of commit messages and pull requests: one of `writing::STYLES`. Older settings
+    /// follow the repository's.
+    pub writing_style: String,
+    /// How to write them when the style is `own`; kept when another is picked.
+    pub writing_instructions: String,
+    /// Pull requests follow the repository's template when it has one. On in older settings too.
+    pub follow_pull_request_template: bool,
+    /// How pull requests merge: one of `MERGE_METHODS`. Older settings get `automatic`, which is
+    /// how they merged. Projects with their own setting keep it.
+    pub merge_method: String,
+    /// What new tasks' branches start with, which may be nothing. Older settings get `vixen/`,
+    /// as every branch had. Branches made before a change keep their names.
+    pub branch_prefix: String,
 }
 
 fn default_compact_at() -> String {
@@ -515,6 +542,7 @@ impl Default for Preferences {
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             terminal_position: "side".into(),
+            shortcuts: BTreeMap::new(),
             interface_size: 13.0,
             code_size: 12.0,
             terminal_size: 12.5,
@@ -533,6 +561,11 @@ impl Default for Preferences {
             check_for_updates: true,
             coding_agents_mcp: false,
             update_coding_tools: true,
+            writing_style: "repository".into(),
+            writing_instructions: String::new(),
+            follow_pull_request_template: true,
+            merge_method: "automatic".into(),
+            branch_prefix: branches::DEFAULT_PREFIX.into(),
         }
     }
 }
@@ -600,8 +633,17 @@ impl Preferences {
                 return Err(format!("Unknown sound: {sound}"));
             }
         }
+        if self.shortcuts.len() > MAX_SHORTCUTS || self.shortcuts.iter().any(|(action, keys)| action.len() > MAX_SHORTCUT_ACTION || !is_shortcut(keys)) {
+            return Err("Those keys can't be a shortcut. Pick others.".into());
+        }
         if self.instructions.len() > MAX_INSTRUCTIONS {
             return Err("Keep the instructions under 10,000 characters.".into());
+        }
+        check(&self.writing_style, writing::STYLES, "writing style")?;
+        check(&self.merge_method, MERGE_METHODS, "way to merge")?;
+        branches::check_prefix(&self.branch_prefix)?;
+        if self.writing_instructions.chars().count() > writing::MAX_INSTRUCTIONS {
+            return Err("Keep the writing instructions to 2,000 characters.".into());
         }
         Ok(())
     }
@@ -637,15 +679,29 @@ impl Preferences {
         keep_offered(&mut self.phone_when, &listed(crate::phone::WHEN), defaults.phone_when);
         keep_offered(&mut self.sound, &is_sound, defaults.sound);
         keep_offered(&mut self.needs_you_sound, &is_sound, defaults.needs_you_sound);
+        keep_offered(&mut self.writing_style, &listed(writing::STYLES), defaults.writing_style);
+        keep_offered(&mut self.merge_method, &listed(MERGE_METHODS), defaults.merge_method);
+        keep_offered(&mut self.branch_prefix, &|prefix| branches::check_prefix(prefix).is_ok(), defaults.branch_prefix);
         keep_offered(&mut self.diff_layout, &listed(DIFF_LAYOUTS), defaults.diff_layout);
         keep_offered(&mut self.diff_colors, &listed(DIFF_COLORS), defaults.diff_colors);
         keep_offered(&mut self.tool_calls, &listed(TOOL_CALLS), defaults.tool_calls);
         keep_offered(&mut self.code_font, &is_font_name, defaults.code_font);
+        // Actions this Vixen doesn't know stay: a newer one saved them, and the screen passes them over.
+        let shortcuts = self.shortcuts.len();
+        self.shortcuts.retain(|action, keys| action.len() <= MAX_SHORTCUT_ACTION && is_shortcut(keys));
+        while self.shortcuts.len() > MAX_SHORTCUTS {
+            self.shortcuts.pop_last();
+        }
+        changed |= self.shortcuts.len() != shortcuts;
         for (size, range) in [(&mut self.interface_size, INTERFACE_SIZES), (&mut self.code_size, CODE_SIZES), (&mut self.terminal_size, TERMINAL_SIZES)] {
             if !range.contains(size) {
                 *size = size.clamp(*range.start(), *range.end());
                 changed = true;
             }
+        }
+        if let Some((end, _)) = self.writing_instructions.char_indices().nth(writing::MAX_INSTRUCTIONS) {
+            self.writing_instructions.truncate(end);
+            changed = true;
         }
         if self.instructions.len() > MAX_INSTRUCTIONS {
             let end = (0..=MAX_INSTRUCTIONS).rev().find(|end| self.instructions.is_char_boundary(*end)).unwrap_or(0);
@@ -1006,6 +1062,71 @@ mod tests {
     fn settings_from_before_the_terminal_could_move_keep_it_on_the_side() {
         let saved: Preferences = serde_json::from_str(r#"{"terminal": "Ghostty"}"#).unwrap();
         assert_eq!((saved.terminal.as_str(), saved.terminal_position.as_str()), ("Ghostty", "side"));
+    }
+
+    #[test]
+    fn settings_from_before_the_writing_style_follow_the_repository_and_its_template() {
+        let saved: Preferences = serde_json::from_str(r#"{"instructions": "Use tabs.", "watch_pull_requests": false}"#).unwrap();
+        assert_eq!((saved.writing_style.as_str(), saved.writing_instructions.as_str()), ("repository", ""));
+        assert!(saved.follow_pull_request_template);
+        assert_eq!(saved.validate(&[]), Ok(()));
+    }
+
+    #[test]
+    fn settings_from_before_the_branch_prefix_keep_vixens_and_one_git_refuses_goes_back_to_it() {
+        let saved: Preferences = serde_json::from_str(r#"{"pull_base_branch": false}"#).unwrap();
+        assert_eq!(saved.branch_prefix, "vixen/");
+        let mut empty: Preferences = serde_json::from_str(r#"{"branch_prefix": ""}"#).unwrap();
+        assert!(empty.validate(&[]).is_ok() && !empty.repair(&[]), "an empty one is a choice");
+        let mut refused = Preferences { branch_prefix: "--force ".into(), ..saved };
+        assert!(refused.validate(&[]).unwrap_err().contains("branch prefix"));
+        assert!(refused.repair(&[]));
+        assert_eq!(refused.branch_prefix, "vixen/");
+    }
+
+    #[test]
+    fn settings_from_before_the_way_to_merge_could_be_picked_merge_as_they_did() {
+        let saved: Preferences = serde_json::from_str(r#"{"watch_pull_requests": true, "archive_merged": false}"#).unwrap();
+        assert_eq!(saved.merge_method, "automatic");
+        let mut unknown = Preferences { merge_method: "octopus".into(), ..saved };
+        assert!(unknown.validate(&[]).unwrap_err().contains("way to merge"));
+        assert!(unknown.repair(&[]));
+        assert_eq!(unknown.merge_method, "automatic");
+    }
+
+    #[test]
+    fn a_writing_style_vixen_doesnt_know_and_too_long_instructions_are_refused_and_repaired() {
+        let mut preferences = Preferences { writing_style: "haiku".into(), ..Preferences::default() };
+        assert!(preferences.validate(&[]).unwrap_err().contains("writing style"));
+        assert!(preferences.repair(&[]));
+        assert_eq!(preferences.writing_style, "repository");
+
+        preferences.writing_instructions = "é".repeat(2_000);
+        assert_eq!(preferences.validate(&[]), Ok(()), "counted in characters");
+        preferences.writing_instructions.push('é');
+        assert!(preferences.validate(&[]).unwrap_err().contains("2,000 characters"));
+        assert!(preferences.repair(&[]));
+        assert_eq!(preferences.writing_instructions, "é".repeat(2_000));
+    }
+
+    #[test]
+    fn settings_from_before_shortcuts_could_be_changed_keep_the_defaults() {
+        let saved: Preferences = serde_json::from_str(r#"{"sound": "Hero", "terminal_position": "bottom"}"#).unwrap();
+        assert!(saved.shortcuts.is_empty());
+        assert_eq!((saved.sound.as_str(), saved.terminal_position.as_str()), ("Hero", "bottom"));
+    }
+
+    #[test]
+    fn changed_shortcuts_are_kept_and_ones_that_cant_be_are_dropped_without_losing_the_rest() {
+        let json =
+            r#"{"sound": "Hero", "shortcuts": {"mail": "⇧⌘M", "terminal": "", "from-a-newer-vixen": "⌘E", "stop": "⌘\u0007", "agents": "a whole sentence instead of keys"}}"#;
+        let mut saved: Preferences = serde_json::from_str(json).unwrap();
+        assert!(saved.validate(&[]).is_err());
+        assert!(saved.repair(&[]));
+        assert!(saved.validate(&[]).is_ok());
+        let kept: Vec<(&str, &str)> = saved.shortcuts.iter().map(|(action, keys)| (action.as_str(), keys.as_str())).collect();
+        assert_eq!(kept, [("from-a-newer-vixen", "⌘E"), ("mail", "⇧⌘M"), ("terminal", "")]);
+        assert_eq!(saved.sound, "Hero");
     }
 
     #[test]

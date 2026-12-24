@@ -5,8 +5,10 @@ import type { ArchivedTask } from './rust/ArchivedTask.ts';
 import type { ConversationHit } from './rust/ConversationHit.ts';
 import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
+import type { ProjectAction } from './rust/ProjectAction.ts';
 import type { Project } from './rust/Project.ts';
-import { keysOf } from './shortcuts-logic.ts';
+import { keysOfAction } from './actions-logic.ts';
+import type { Shortcuts } from './shortcuts-logic.ts';
 
 /** What choosing an item does. */
 export type Target =
@@ -14,6 +16,7 @@ export type Target =
     | { kind: 'project'; id: string }
     | { kind: 'task'; id: string }
     | { kind: 'entry'; id: string; entry: number }
+    | { kind: 'run-action'; id: string }
     | { kind: 'code-map'; id: string; name: string }
     | { kind: 'found'; path: string }
     | { kind: 'folder'; path: string; repository: boolean }
@@ -27,8 +30,9 @@ const RECENT_TASKS = 6;
 /** Items shown at most, so a long list stays quick to draw. */
 const MOST = 50;
 
-const actions: Item[] = [
-    { key: 'new-task', group: 'Actions', label: 'New task', hint: '', shortcut: keysOf('new-task'), target: { kind: 'action', action: 'new-task' } },
+/** The actions, each with its shortcut as it is now. */
+const actionsWith = (shortcuts: Shortcuts): Item[] => [
+    { key: 'new-task', group: 'Actions', label: 'New task', hint: '', shortcut: shortcuts['new-task'], target: { kind: 'action', action: 'new-task' } },
     {
         key: 'add-project',
         group: 'Actions',
@@ -45,17 +49,17 @@ const actions: Item[] = [
         shortcut: '',
         target: { kind: 'action', action: 'new-project' },
     },
-    { key: 'mail', group: 'Actions', label: 'Open Mail', hint: '', shortcut: keysOf('mail'), target: { kind: 'action', action: 'mail' } },
+    { key: 'mail', group: 'Actions', label: 'Open Mail', hint: '', shortcut: shortcuts.mail, target: { kind: 'action', action: 'mail' } },
     {
         key: 'webhooks',
         group: 'Actions',
         label: 'Open Webhooks',
         hint: 'Mollie, Stripe and other webhooks to your apps',
-        shortcut: keysOf('webhooks'),
+        shortcut: shortcuts.webhooks,
         target: { kind: 'action', action: 'webhooks' },
     },
-    { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: keysOf('services'), target: { kind: 'action', action: 'services' } },
-    { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: keysOf('settings'), target: { kind: 'action', action: 'settings' } },
+    { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: shortcuts.services, target: { kind: 'action', action: 'services' } },
+    { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: shortcuts.settings, target: { kind: 'action', action: 'settings' } },
     { key: 'setup', group: 'Actions', label: 'Open Setup', hint: 'Agents, projects and tools on this Mac', shortcut: '', target: { kind: 'action', action: 'setup' } },
     {
         key: 'usage-history',
@@ -65,7 +69,7 @@ const actions: Item[] = [
         shortcut: '',
         target: { kind: 'action', action: 'usage-history' },
     },
-    { key: 'shortcuts', group: 'Actions', label: 'Keyboard shortcuts', hint: '', shortcut: keysOf('shortcuts'), target: { kind: 'action', action: 'shortcuts' } },
+    { key: 'shortcuts', group: 'Actions', label: 'Keyboard shortcuts', hint: '', shortcut: shortcuts.shortcuts, target: { kind: 'action', action: 'shortcuts' } },
 ];
 
 /**
@@ -103,10 +107,28 @@ function speaker(who: string): string {
 }
 
 /**
- * What ⌘K offers: actions, a new task in each project, and the tasks themselves. Archived tasks,
- * and the places in conversations that mention the query, only show for a search.
+ * What ⌘K offers: the project's actions for the open task, Vixen's own, a new task in each
+ * project, and the tasks themselves. Archived tasks, and the places in conversations that
+ * mention the query, only show for a search.
  */
-function mainItems(projects: Project[], agents: AgentView[], query: string, archived: ArchivedTask[] = [], hits: ConversationHit[] = []): Item[] {
+function mainItems(
+    shortcuts: Shortcuts,
+    projects: Project[],
+    agents: AgentView[],
+    query: string,
+    archived: ArchivedTask[] = [],
+    hits: ConversationHit[] = [],
+    ownActions: ProjectAction[] = [],
+): Item[] {
+    const actions = actionsWith(shortcuts);
+    const ownItems = ownActions.map((action): Item => ({
+        key: `run:${action.id}`,
+        group: 'Run in this task',
+        label: action.name,
+        hint: action.command,
+        shortcut: keysOfAction(action),
+        target: { kind: 'run-action', id: action.id },
+    }));
     const projectName = (id: string) => projects.find((project) => project.id === id)?.name ?? '';
     const projectItems: Item[] = projects.map((project) => ({
         key: `project:${project.id}`,
@@ -125,7 +147,7 @@ function mainItems(projects: Project[], agents: AgentView[], query: string, arch
         shortcut: '',
         target: { kind: 'task', id: agent.id },
     }));
-    if (!query.trim()) return [...actions, ...projectItems, ...taskItems.slice(0, RECENT_TASKS)];
+    if (!query.trim()) return [...ownItems, ...actions, ...projectItems, ...taskItems.slice(0, RECENT_TASKS)];
     const codeMapItems: Item[] = projects.map((project) => ({
         key: `code-map:${project.id}`,
         group: 'Projects',
@@ -159,10 +181,14 @@ function mainItems(projects: Project[], agents: AgentView[], query: string, arch
     });
     // Grouped as they are, each group narrowed and ordered by how well it matches. The places in
     // conversations were found by every word already, so they keep their order: newest task first.
-    return [...narrow(actions, query), ...narrow([...projectItems, ...codeMapItems], query), ...narrow(taskItems, query), ...narrow(archivedItems, query), ...hitItems].slice(
-        0,
-        MOST,
-    );
+    return [
+        ...narrow(ownItems, query),
+        ...narrow(actions, query),
+        ...narrow([...projectItems, ...codeMapItems], query),
+        ...narrow(taskItems, query),
+        ...narrow(archivedItems, query),
+        ...hitItems,
+    ].slice(0, MOST);
 }
 
 /** A typed path rather than a name: it starts at the top or at home. */

@@ -122,6 +122,12 @@ runtime_context: boolean, editor: string, terminal: string,
  */
 terminal_position: string, 
 /**
+ * Keyboard shortcuts the user changed, by action, as macOS writes them (`⇧⌘P`); empty for one
+ * they cleared. Only what differs from the defaults, which `ui/shortcuts-logic.ts` holds with
+ * the rules for them. Older settings have none.
+ */
+shortcuts: { [key in string]: string }, 
+/**
  * The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
  * and the font could be picked get the ones Vixen always had.
  */
@@ -197,4 +203,27 @@ coding_agents_mcp: boolean,
  * Keep Claude Code, Codex and Gemini up to date, the way each was installed, while no agent
  * uses them. Settings saved before there was this switch have it on.
  */
-update_coding_tools: boolean, };
+update_coding_tools: boolean, 
+/**
+ * The style of commit messages and pull requests: one of `writing::STYLES`. Older settings
+ * follow the repository's.
+ */
+writing_style: string, 
+/**
+ * How to write them when the style is `own`; kept when another is picked.
+ */
+writing_instructions: string, 
+/**
+ * Pull requests follow the repository's template when it has one. On in older settings too.
+ */
+follow_pull_request_template: boolean, 
+/**
+ * How pull requests merge: one of `MERGE_METHODS`. Older settings get `automatic`, which is
+ * how they merged. Projects with their own setting keep it.
+ */
+merge_method: string, 
+/**
+ * What new tasks' branches start with, which may be nothing. Older settings get `vixen/`,
+ * as every branch had. Branches made before a change keep their names.
+ */
+branch_prefix: string, };

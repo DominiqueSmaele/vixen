@@ -54,6 +54,45 @@ const terminalPositions = [
     { value: 'bottom', label: 'Bottom' },
 ];
 
+/** How commit messages and pull requests are written. */
+const writingStyles = [
+    { value: 'repository', label: 'Repository’s style' },
+    { value: 'conventional', label: 'Conventional Commits' },
+    { value: 'own', label: 'Your instructions' },
+];
+
+/** The longest writing instructions Rust keeps, in characters. */
+const MAX_WRITING_INSTRUCTIONS = 2000;
+
+/** What the picked writing style does. */
+function writingStyleHelp(style: string): string {
+    if (style === 'conventional') return 'Titles such as “fix(cart): round totals”.';
+    if (style === 'own') return 'As you describe below.';
+    return 'Like the latest commits on the base branch.';
+}
+
+/** How pull requests merge on GitHub: what GitHub allows, or always the same way. */
+const mergeMethods = [
+    { value: 'automatic', label: 'Automatic' },
+    { value: 'merge', label: 'Merge commit' },
+    { value: 'squash', label: 'Squash' },
+    { value: 'rebase', label: 'Rebase' },
+];
+
+/** The same for one project, which follows Settings unless it picks its own. */
+const projectMergeMethods = [{ value: '', label: 'As in Settings' }, ...mergeMethods];
+
+/** What the picked way to merge does. */
+function mergeMethodHelp(method: string): string {
+    if (method === 'automatic') return 'A merge commit, or else what GitHub allows.';
+    return 'If GitHub refuses, Vixen stops and tells you.';
+}
+
+/** What a new task's branch is called with this prefix. */
+function exampleBranch(prefix: string): string {
+    return `${prefix}fix-login`;
+}
+
 /** The built-in provider: agents run with however Claude Code is signed in. */
 const CLAUDE_CODE = 'claude_code';
 
@@ -290,6 +329,7 @@ function parsePort(value: string | null | undefined): number | null {
 const sections = [
     { id: 'general', label: 'General' },
     { id: 'agents', label: 'Agents' },
+    { id: 'git', label: 'Git' },
     { id: 'schedules', label: 'Schedules' },
     { id: 'providers', label: 'AI providers' },
     { id: 'tools', label: 'Tools' },
@@ -680,6 +720,13 @@ export {
     relayHelp,
     appearances,
     terminalPositions,
+    writingStyles,
+    writingStyleHelp,
+    MAX_WRITING_INSTRUCTIONS,
+    mergeMethods,
+    projectMergeMethods,
+    mergeMethodHelp,
+    exampleBranch,
     efforts,
     webSearchOptions,
     webSearchHelp,

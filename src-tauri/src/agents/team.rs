@@ -372,6 +372,7 @@ impl AgentManager {
         self.kill(id);
         self.stop_dev_server(id);
         self.close_terminal(id);
+        self.stop_actions(id).await;
         let message = message.to_string();
         let (repo, from, into, branch, lead_branch) = (project.path.clone(), worker.worktree.clone(), lead.worktree.clone(), worker.branch.clone(), lead.branch.clone());
         let worktree = from.clone();

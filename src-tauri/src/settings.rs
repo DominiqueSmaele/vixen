@@ -1,5 +1,6 @@
 //! What the Settings page changes, turned into commands and files.
 
+use crate::agents::writing::Writing;
 use crate::agents::{AgentOptions, ModelChoice};
 use crate::config::{self, Alert, Preferences};
 use crate::providers::{self, Endpoint, Provider};
@@ -59,6 +60,9 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         auto_start_dev_servers: preferences.auto_start_dev_servers,
         runtime_context: preferences.runtime_context,
         update_coding_tools: preferences.update_coding_tools,
+        writing: Writing::from_settings(&preferences.writing_style, &preferences.writing_instructions, preferences.follow_pull_request_template),
+        merge_method: preferences.merge_method.clone(),
+        branch_prefix: preferences.branch_prefix.clone(),
         linear: key_of(config::LINEAR_ACCOUNT).map(|key| crate::agents::tickets::Linear { key, url: crate::agents::tickets::LINEAR_API.into() }),
         budget_usd: preferences.agent_budget.parse().ok().filter(|limit: &f64| *limit > 0.0),
         compact_at: preferences.compact_at.parse().unwrap_or(crate::agents::DEFAULT_COMPACT_AT),
@@ -237,6 +241,33 @@ mod tests {
         assert_eq!(options.model.as_deref(), Some("sonnet"));
         assert_eq!(options.permission_mode, "default");
         assert_eq!(options.instructions, "Use Pest.");
+    }
+
+    #[test]
+    fn the_branch_prefix_reaches_the_agents_an_empty_one_too() {
+        let mut preferences = Preferences::default();
+        assert_eq!(agent_options(&preferences, &[], |_| None).branch_prefix, "vixen/");
+        preferences.branch_prefix = String::new();
+        assert_eq!(agent_options(&preferences, &[], |_| None).branch_prefix, "");
+    }
+
+    #[test]
+    fn how_pull_requests_merge_reaches_the_agents() {
+        let mut preferences = Preferences::default();
+        assert_eq!(agent_options(&preferences, &[], |_| None).merge_method, "automatic");
+        preferences.merge_method = "squash".into();
+        assert_eq!(agent_options(&preferences, &[], |_| None).merge_method, "squash");
+    }
+
+    #[test]
+    fn the_writing_style_reaches_the_agents() {
+        use crate::agents::writing::Style;
+        let mut preferences = Preferences::default();
+        assert_eq!(agent_options(&preferences, &[], |_| None).writing, Writing { style: Style::Repository, follow_template: true });
+        preferences.writing_style = "own".into();
+        preferences.writing_instructions = "Start with the ticket.".into();
+        preferences.follow_pull_request_template = false;
+        assert_eq!(agent_options(&preferences, &[], |_| None).writing, Writing { style: Style::Own("Start with the ticket.".into()), follow_template: false });
     }
 
     #[test]

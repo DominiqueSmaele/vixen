@@ -363,6 +363,21 @@ mod tests {
     }
 
     #[test]
+    fn a_leftover_worktree_goes_and_its_branch_stays_whatever_its_prefix() {
+        let test = super::super::git::tests::TestRepo::new("leftover-prefix");
+        for branch in ["vixen/left", "ann/left", "left"] {
+            let worktree = test.worktree("left");
+            git::create_worktree(&test.repo, &worktree, branch, "main").unwrap();
+            std::fs::write(worktree.join("work.txt"), "work\n").unwrap();
+            assert!(!remove_if_nothing_lost(&worktree), "{branch}: its work isn't committed");
+            git::commit_all(&worktree, "Work").unwrap();
+            assert!(remove_if_nothing_lost(&worktree) && !worktree.exists(), "{branch}");
+            assert!(git::has_branch(&test.repo, branch), "{branch}: its commits stay");
+            git::run(&test.repo, &["branch", "--quiet", "-D", branch]).unwrap();
+        }
+    }
+
+    #[test]
     fn a_leftover_worktree_with_commits_on_no_branch_is_kept() {
         let test = super::super::git::tests::TestRepo::new("leftover-detached");
         let worktree = test.worktree("left");

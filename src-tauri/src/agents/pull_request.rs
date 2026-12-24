@@ -121,14 +121,70 @@ pub fn gh(launch: &Launch) -> Result<PathBuf, String> {
         .ok_or_else(|| "Pull requests need GitHub's gh tool. Install it with `brew install gh`, then sign in with `gh auth login`.".to_string())
 }
 
-/// Merge the pull request at `url` on GitHub: as a merge commit, or squashed or rebased where the
-/// repository only allows those. Its branch stays: deleting it would touch the worktree's checkout.
-/// Only while its head is still `head`, the commit its checks ran on. True when its commits
-/// went in as they are, false when they were squashed or rebased.
-pub fn merge(launch: &Launch, url: &str, head: &str) -> Result<bool, String> {
+/// The ways to merge a pull request Settings offers.
+pub const MERGE_METHODS: &[&str] = &["automatic", "merge", "squash", "rebase"];
+
+/// How a pull request is merged on GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMethod {
+    /// A merge commit, or squashed or rebased where the repository only allows those.
+    Automatic,
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    /// One of `MERGE_METHODS`; None for anything else, which is never taken for another.
+    fn from_setting(setting: &str) -> Option<Self> {
+        match setting {
+            "automatic" => Some(Self::Automatic),
+            "merge" => Some(Self::Merge),
+            "squash" => Some(Self::Squash),
+            "rebase" => Some(Self::Rebase),
+            _ => None,
+        }
+    }
+
+    /// The ways `gh` may try, in order: a picked one only ever by itself.
+    fn flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Automatic => &["--merge", "--squash", "--rebase"],
+            Self::Merge => &["--merge"],
+            Self::Squash => &["--squash"],
+            Self::Rebase => &["--rebase"],
+        }
+    }
+
+    /// Why GitHub didn't merge, from what it said when it `refused`. When it was the method
+    /// picked in `place`, this says what to do about it, as Vixen doesn't try another.
+    pub(super) fn explain(self, refused: &str, place: &str) -> String {
+        let how = match self {
+            Self::Automatic => return refused.to_string(),
+            Self::Merge => "with a merge commit",
+            Self::Squash => "by squashing",
+            Self::Rebase => "by rebasing",
+        };
+        let said = refused.to_lowercase();
+        let method_refused = ["not allowed", "can't be rebased", "cannot be rebased", "not be rebased"].iter().any(|words| said.contains(words));
+        if !method_refused {
+            return refused.to_string();
+        }
+        format!(
+            "GitHub doesn't let it merge {how}, the way picked in {place}. It says: “{refused}” Pick another way there or allow this one in the \
+             repository's settings on GitHub, then turn on Merge When Ready again."
+        )
+    }
+}
+
+/// Merge the pull request at `url` on GitHub the way `method` says. Its branch stays: deleting
+/// it would touch the worktree's checkout. Only while its head is still `head`, the commit its
+/// checks ran on. True when its commits went in as they are, false when they were squashed or
+/// rebased.
+pub fn merge(launch: &Launch, url: &str, head: &str, method: MergeMethod) -> Result<bool, String> {
     let gh = gh(launch)?;
     let mut refused = String::new();
-    for method in ["--merge", "--squash", "--rebase"] {
+    for method in method.flags() {
         // Only the head whose checks passed: GitHub refuses if anything was pushed since.
         let output = std::process::Command::new(&gh)
             .args(["pr", "merge", url, method, "--match-head-commit", head])
@@ -138,7 +194,7 @@ pub fn merge(launch: &Launch, url: &str, head: &str) -> Result<bool, String> {
             .output()
             .map_err(|e| format!("Couldn't run gh: {e}"))?;
         if output.status.success() {
-            return Ok(method == "--merge");
+            return Ok(*method == "--merge");
         }
         refused = String::from_utf8_lossy(&output.stderr).trim().to_string();
         // Only a method the repository doesn't allow is worth another try.
@@ -188,6 +244,18 @@ fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
 }
 
 impl AgentManager {
+    /// How pull requests of project `id` merge now, and where that was picked: in the project's
+    /// settings, or else on the Settings page.
+    pub(super) fn merge_method(&self, id: &str) -> Result<(MergeMethod, String), String> {
+        let project = self.project(id)?;
+        let (setting, place) = match project.settings.merge_method.as_str() {
+            "" => (self.options.lock().unwrap().merge_method.clone(), "Settings, under Git".to_string()),
+            own => (own.to_string(), format!("the settings of {}", project.name)),
+        };
+        let method = MergeMethod::from_setting(&setting).ok_or_else(|| format!("This Vixen doesn't know the way to merge picked in {place}. Pick one there."))?;
+        Ok((method, place))
+    }
+
     /// Look at every pull request of an agent that isn't merged once, and tell agents what's new on the open ones.
     /// Then archive the tasks whose pull request was merged, if the user chose that.
     pub async fn check_pull_requests(self: &std::sync::Arc<Self>) {
@@ -376,6 +444,27 @@ mod tests {
         }
         assert!(!message.contains("lint") && !message.contains("bob reviewed"), "passing checks and bare approvals aren't news");
         assert_eq!(tell("u", news, &mut watch), None, "nothing new the second time");
+    }
+
+    #[test]
+    fn a_picked_way_to_merge_is_tried_alone_and_only_automatic_falls_back() {
+        let methods: Vec<MergeMethod> = MERGE_METHODS.iter().filter_map(|setting| MergeMethod::from_setting(setting)).collect();
+        let flags: Vec<&[&str]> = methods.iter().map(|method| method.flags()).collect();
+        assert_eq!(flags, [&["--merge", "--squash", "--rebase"][..], &["--merge"], &["--squash"], &["--rebase"]]);
+        assert_eq!(MergeMethod::from_setting("octopus"), None);
+    }
+
+    #[test]
+    fn a_refused_way_to_merge_says_why_and_what_to_do_and_other_refusals_stay_as_they_are() {
+        let refused = "GraphQL: Squash merges are not allowed on this repository. (mergePullRequest)";
+        let why = MergeMethod::Squash.explain(refused, "Settings, under Git");
+        for said in [refused, "by squashing", "picked in Settings, under Git", "Pick another way", "turn on Merge When Ready again."] {
+            assert!(why.contains(said), "{said}: {why}");
+        }
+        assert!(MergeMethod::Rebase.explain("This branch can't be rebased", "Settings").contains("by rebasing"));
+        let network = "error connecting to api.github.com";
+        assert_eq!(MergeMethod::Squash.explain(network, "Settings"), network, "not about the method");
+        assert_eq!(MergeMethod::Automatic.explain(refused, "Settings"), refused, "as before there was a choice");
     }
 
     #[test]

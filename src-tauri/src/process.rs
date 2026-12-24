@@ -3,6 +3,12 @@
 //! would reach processes that aren't the one meant.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// How long to wait for killed processes to be gone, which takes the system a moment.
+const KILL_PATIENCE: Duration = Duration::from_secs(1);
+/// How often `end_groups` looks whether the processes are gone.
+const GROUP_POLL: Duration = Duration::from_millis(20);
 
 fn pid_t(pid: u32) -> Option<libc::pid_t> {
     libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0)
@@ -22,6 +28,24 @@ pub fn signal(pid: u32, signal: i32) {
     if let Some(pid) = pid_t(pid) {
         unsafe {
             libc::kill(pid, signal);
+        }
+    }
+}
+
+/// Whether anything still runs in the process group `pid` leads.
+pub fn group_alive(pid: u32) -> bool {
+    pid_t(pid).is_some_and(|pid| unsafe { libc::killpg(pid, 0) } == 0)
+}
+
+/// End the process groups `pids` lead and wait until they're gone: asked to stop first, and
+/// killed once `grace` has passed.
+pub fn end_groups(pids: &[u32], grace: Duration) {
+    for (signal, patience) in [(libc::SIGTERM, grace), (libc::SIGKILL, KILL_PATIENCE)] {
+        let left = || pids.iter().copied().filter(|pid| group_alive(*pid));
+        left().for_each(|pid| signal_group(pid, signal));
+        let deadline = Instant::now() + patience;
+        while left().next().is_some() && Instant::now() < deadline {
+            std::thread::sleep(GROUP_POLL);
         }
     }
 }
@@ -100,6 +124,27 @@ mod tests {
         assert!(alive(std::process::id()));
         assert!(!alive(0));
         assert!(program(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn ending_a_group_takes_all_of_it_and_kills_what_wont_stop() {
+        use std::os::unix::process::CommandExt;
+        let start = |script: &str| {
+            let child = std::process::Command::new("/bin/sh").args(["-c", script]).process_group(0).spawn().unwrap();
+            let pid = child.id();
+            reap_when_done(child);
+            pid
+        };
+        let willing = start("sleep 600 & sleep 600");
+        // Ignored signals stay ignored in what it starts.
+        let stubborn = start("trap '' TERM; while :; do sleep 1; done");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(group_alive(willing) && group_alive(stubborn));
+        end_groups(&[willing], Duration::from_secs(10));
+        assert!(!group_alive(willing));
+        end_groups(&[stubborn], Duration::from_millis(200));
+        assert!(!group_alive(stubborn));
+        assert!(!group_alive(0), "Vixen's own group is never meant");
     }
 
     #[test]

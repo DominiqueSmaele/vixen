@@ -183,7 +183,7 @@ fn https_urls(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// `text` without terminal colour codes.
-fn strip_ansi(text: &str) -> String {
+pub fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {

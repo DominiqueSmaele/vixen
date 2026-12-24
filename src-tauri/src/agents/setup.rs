@@ -2,6 +2,8 @@
 //! dependencies of the main checkout are copied in, so the agent can run tests, and the
 //! project's own setup steps run.
 
+use super::actions::{self, ProjectAction};
+use super::pull_request::MERGE_METHODS;
 use crate::engine::rules::Rules;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -67,6 +69,12 @@ pub struct ProjectSettings {
     pub check_command: String,
     /// How many times in a row the check may fail before Vixen stops sending it back. One of `CHECK_TRIES`.
     pub check_tries: u32,
+    /// How its pull requests merge: one of `pull_request::MERGE_METHODS`. Empty, also in older
+    /// settings, follows the Settings page.
+    pub merge_method: String,
+    /// The user's own commands, to run in a task from its side panel, ⌘K or a shortcut. Older
+    /// settings have none.
+    pub actions: Vec<ProjectAction>,
 }
 
 impl Default for ProjectSettings {
@@ -83,6 +91,8 @@ impl Default for ProjectSettings {
             rules: Rules::default(),
             check_command: String::new(),
             check_tries: 3,
+            merge_method: String::new(),
+            actions: Vec::new(),
         }
     }
 }
@@ -105,6 +115,10 @@ impl ProjectSettings {
         if !CHECK_TRIES.contains(&self.check_tries) {
             return Err("Pick how many tries the check gets from the list.".into());
         }
+        if !self.merge_method.is_empty() && !MERGE_METHODS.contains(&self.merge_method.as_str()) {
+            return Err("Pick how pull requests merge from the list.".into());
+        }
+        actions::validate(&self.actions)?;
         self.rules.validate()
     }
 }
@@ -357,6 +371,17 @@ mod tests {
         assert_eq!(old.check_tries, 3);
         assert!(old.validate().is_ok());
         assert!(ProjectSettings { check_tries: 4, ..ProjectSettings::default() }.validate().is_err(), "tries come from the list");
+    }
+
+    #[test]
+    fn a_project_saved_before_it_could_pick_how_to_merge_follows_the_settings_page() {
+        let old = r#"{"id":"p1","name":"shop","path":"/code/shop","base_branch":"main","settings":{"copy_files":[".env"],"check_command":"npm test","check_tries":5}}"#;
+        let old: super::super::Project = serde_json::from_str(old).unwrap();
+        assert_eq!((old.settings.merge_method.as_str(), old.settings.check_tries), ("", 5));
+        assert!(old.settings.validate().is_ok());
+        let picks = |method: &str| ProjectSettings { merge_method: method.into(), ..ProjectSettings::default() }.validate();
+        assert!(MERGE_METHODS.iter().all(|method| picks(method).is_ok()));
+        assert!(picks("--admin").unwrap_err().contains("from the list"));
     }
 
     #[test]
