@@ -1,13 +1,14 @@
 // How Vixen looks: the sizes and the font from Settings, made safe for CSS. No DOM, no Tauri,
 // so it can be tested without a browser.
 
+import type { ToolCalls } from './agents-logic.ts';
 import type { Preferences } from './rust/Preferences.ts';
 
 /** The text sizes in Settings, by the preference that holds each. */
 type SizeKey = 'interface_size' | 'code_size' | 'terminal_size';
 
 /** The preferences a look is made from. Missing ones, as an older Vixen sends them, get today's look. */
-type LookPreferences = Partial<Pick<Preferences, SizeKey | 'code_font' | 'diff_layout' | 'diff_hide_whitespace' | 'diff_colors'>>;
+type LookPreferences = Partial<Pick<Preferences, SizeKey | 'code_font' | 'diff_layout' | 'diff_hide_whitespace' | 'diff_colors' | 'tool_calls'>>;
 
 /** How Vixen looks now, with every value in range. */
 type Look = {
@@ -24,6 +25,8 @@ type Look = {
     hideWhitespace: boolean;
     /** Which colours added and removed lines have: a value of `diffColors`. */
     diffColors: string;
+    /** Which tool calls conversations show. */
+    toolCalls: ToolCalls;
 };
 
 /** Each size's range and default, in pixels. `SIZES` in config.rs holds the same ranges. */
@@ -49,6 +52,13 @@ const diffLayouts = [
 const diffColors = [
     { value: 'red_green', label: 'Red and green' },
     { value: 'blue_orange', label: 'Blue and orange' },
+];
+
+/** Which tool calls Settings offers to show in conversations. */
+const toolCalls: { value: ToolCalls; label: string }[] = [
+    { value: 'all', label: 'Show all' },
+    { value: 'hide_successful', label: 'Hide successful' },
+    { value: 'hide_all', label: 'Hide all' },
 ];
 
 function isSizeKey(key: string | undefined): key is SizeKey {
@@ -90,8 +100,10 @@ function lookOf(preferences: LookPreferences): Look {
         sideBySide: preferences.diff_layout === 'side_by_side',
         hideWhitespace: preferences.diff_hide_whitespace ?? false,
         diffColors: preferences.diff_colors === 'blue_orange' ? 'blue_orange' : 'red_green',
+        // A choice this Vixen doesn't know hides nothing.
+        toolCalls: toolCalls.find(({ value }) => value === preferences.tool_calls)?.value ?? 'all',
     };
 }
 
-export { MAX_FONT_NAME, SIZES, clampSize, cssString, diffColors, diffLayouts, isSizeKey, lookOf, monoFonts, stepSize };
+export { MAX_FONT_NAME, SIZES, clampSize, cssString, diffColors, diffLayouts, isSizeKey, lookOf, monoFonts, stepSize, toolCalls };
 export type { Look, SizeKey };

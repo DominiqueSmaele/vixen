@@ -405,6 +405,7 @@ const preferences: Preferences = {
     diff_layout: 'stacked',
     diff_hide_whitespace: false,
     diff_colors: 'red_green',
+    tool_calls: 'all',
     sound: '',
     needs_you_sound: '',
     banners: true,

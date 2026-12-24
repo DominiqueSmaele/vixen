@@ -4197,3 +4197,86 @@ for (const scheme of ['dark', 'light'] as const) {
         expect(await page.hardToRead('.diff-file')).toEqual([]);
     });
 }
+
+/** A tool call that ended, well or not. */
+function ended(id: string, name: string, summary: string, failed = false): Entry {
+    return { kind: 'tool', id, name, summary, input: { summary }, output: failed ? 'It broke' : 'Fine', is_error: failed };
+}
+
+test('Settings hides successful tool calls or all of them, never what the user has to see', async () => {
+    const task = agent({ id: 'calls', project_id: 'shop', title: 'Fix the tests', status: 'needs_you', base_commit: 'abc' });
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Fix the tests.' },
+        ended('a', 'Read', 'cart.js'),
+        ended('b', 'Bash', 'npm test', true),
+        kept('c', 'before', 'Cart', '/attachments/calls/before.png'),
+        { kind: 'assistant', text: 'Looking further.' },
+        ended('d', 'Read', 'server.js'),
+        { kind: 'assistant', text: 'Found it.' },
+        { kind: 'permission', request_id: 'r1', tool_name: 'Bash', summary: 'rm old.js', input: { command: 'rm old.js' }, decision: null },
+        { kind: 'permission', request_id: 'r2', tool_name: 'ExitPlanMode', summary: 'plan', input: { plan: 'Mend the cart.' }, decision: null },
+    ];
+    const page = await open({ agents: [task], transcripts: { calls: transcript } });
+    const pick = async (value: string) => {
+        await page.click('.nav-item[data-view="settings"]');
+        await page.click(`[data-pref="tool_calls"][data-value="${value}"]`);
+        await page.click('.task-card[data-agent="calls"]');
+        await page.waitFor(`document.querySelector('.permission')?.offsetParent`, 'the conversation');
+    };
+    const groups = () => page.eval<string[]>(`[...document.querySelectorAll('.tool-group-row')].map((row) => row.innerText.replace(/\\s+/g, ' ').trim())`);
+    const alwaysThere = async () => {
+        expect(await page.eval<number>(`document.querySelector('.transcript').children.length`), 'one element for each block').toBe(7);
+        expect(await page.visible('.permission [data-allow="true"]'), 'the permission request').toBe(true);
+        expect(await page.text('.transcript'), 'the plan').toContain('Mend the cart.');
+        expect(await page.text('.tool-shot'), 'the picture to compare').toContain('Before · Cart');
+        expect(await page.text('.transcript')).toContain('Found it.');
+    };
+    await page.click('.task-card[data-agent="calls"]');
+    await page.waitFor(`document.querySelector('.permission')`, 'the conversation');
+    expect(await groups()).toEqual(['Used 3 tools Read, Bash, Screenshot 1 failed', 'Used a tool Read']);
+    await alwaysThere();
+
+    await pick('hide_successful');
+    expect(await groups()).toEqual(['A tool failed Bash']);
+    await alwaysThere();
+    await page.click('.tool-group-row');
+    await page.waitFor(`document.querySelectorAll('.tool-list .tool').length === 1`, 'only the failed call in the group');
+    expect(await page.text('.tool-list')).toContain('npm test');
+
+    await pick('hide_all');
+    expect(await groups()).toEqual([]);
+    await alwaysThere();
+
+    await pick('all');
+    expect(await groups()).toHaveLength(2);
+});
+
+test('with calls hidden, a conversation updates in place as the agent works, and a call that fails shows', async () => {
+    const working = agent({ id: 'busy', project_id: 'shop', title: 'Speed up the cart', status: 'working', running: true, base_commit: 'abc' });
+    const page = await open({ agents: [working], transcripts: { busy: [{ kind: 'user', text: 'Speed it up.' }] }, preferences: { tool_calls: 'hide_successful' } });
+    await openTask(page, 'busy');
+    const say = (index: number, entry: Entry) => page.emit('agent-entry', { agent_id: 'busy', index, entry });
+    await say(1, { kind: 'tool', id: 't1', name: 'Bash', summary: 'npm test', input: {}, output: null, is_error: false });
+    await say(2, { kind: 'assistant', text: 'Then this.' });
+    await page.waitFor(`document.querySelector('.message-assistant')`, 'the reply');
+    expect(await page.visible('.tool-group'), 'a call still running').toBe(false);
+    await say(1, ended('t1', 'Bash', 'npm test', true));
+    await page.waitFor(`document.querySelector('.tool-group')?.innerText.includes('A tool failed')`, 'the failed call');
+    expect(await page.eval(`[...document.querySelector('.transcript').children].map((block) => block.classList[1])`), 'in its own place').toEqual([
+        'message-user',
+        'tool-group',
+        'message-assistant',
+    ]);
+});
+
+test('⌘K still shows a tool call it found in a conversation that hides them', async () => {
+    const page = await open({ preferences: { tool_calls: 'hide_all' } });
+    await openTask(page, 'ready');
+    expect(await page.visible('.tool-group')).toBe(false);
+    await page.press('k', { meta: true });
+    await page.waitFor(`document.activeElement?.id === 'palette-input'`, 'the palette');
+    await page.type('server.js');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Edit: server.js')`, 'the call');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.transcript > .found.tool-group.open .tool')?.offsetParent`, 'the call, lit up');
+});

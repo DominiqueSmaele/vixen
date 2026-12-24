@@ -87,6 +87,8 @@ type AgentState = {
     /** Why the last diff didn't load, for the agent in `diffFor`. */
     diffError: string | null;
     expanded: Set<string>;
+    /** Groups of tool calls shown whole though Settings hides calls, by the key `expanded` has: ⌘K went to one in it. */
+    revealed: Set<string>;
     drafts: Record<string, string>;
     search: string;
     panelOpen: boolean;
@@ -150,6 +152,7 @@ const agentState: AgentState = {
     diffLoading: false,
     diffError: null,
     expanded: new Set(),
+    revealed: new Set(),
     drafts: {},
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
@@ -196,6 +199,8 @@ const agentState: AgentState = {
 
 /** What the conversation shows block by block, so an update replaces only the blocks that changed. */
 const shownTranscript: { list: Element | null; blocks: string[] } = { list: null, blocks: [] };
+/** Which tool calls the conversation was last drawn with, to draw it again when Settings changes that. */
+let shownToolCalls = look().toolCalls;
 /** The status line as last drawn, so the spinner keeps turning when nothing in it changed. */
 let shownStatusLine = '';
 /** Counts the seconds of the current step while a working agent is on screen. */
@@ -1889,29 +1894,38 @@ function shotHtml(path: string, label: ReturnType<typeof Comparisons.shotLabel>)
 /**
  * A run of tool calls as one quiet row that opens to them. It stays still while the agent
  * works: what it does right now is the status line's, so a quick call doesn't flash a row in
- * and out of the conversation, and no second spinner turns.
+ * and out of the conversation, and no second spinner turns. Settings may hide calls: a group
+ * with nothing left to show is empty.
  */
 function toolGroupHtml(entries: Entry[], indices: number[], agent: AgentView): string {
     const key = `${agent.id}:g${indices[0]}`;
     const open = agentState.expanded.has(key);
-    const tools = indices.flatMap((index) => {
+    const show = agentState.revealed.has(key) ? 'all' : look().toolCalls;
+    const shown = Agents.shownCalls(entries, indices, show);
+    const tools = shown.flatMap((index) => {
         const entry = entries[index];
         return entry?.kind === 'tool' ? [entry] : [];
     });
     const errors = tools.filter((entry) => entry.is_error).length;
     const count = tools.length;
     // Screenshots show without opening the group: they're what the agent saw.
-    const images = Agents.toolImages(entries, indices);
-    const shots = images.length ? `<div class="tool-images">${images.map((path) => shotHtml(path, Comparisons.shotLabel(tools, path))).join('')}</div>` : '';
+    const images = Agents.toolImages(entries, indices, show);
+    const shots = images.length ? `<div class="tool-images">${images.map((path) => shotHtml(path, Comparisons.shotLabel(entries, path))).join('')}</div>` : '';
+    if (!count) return shots && `<div class="block tool-group">${shots}</div>`;
+    // With only failed calls left, saying how many failed says it all.
+    const label =
+        show === 'hide_successful'
+            ? `<span class="tool-group-errors">${count === 1 ? 'A tool' : `${count} tools`} failed</span>`
+            : `<span>Used ${count === 1 ? 'a tool' : `${count} tools`}</span>`;
     return `
         <div class="block tool-group ${open ? 'open' : ''}">
             <button class="tool-group-row" data-toggle="${key}">
                 <span class="tool-group-chevron">${agentIcons.chevron}</span>
-                <span>Used ${count === 1 ? 'a tool' : `${count} tools`}</span>
-                <span class="tool-group-names">${escapeHtml(Agents.toolNames(entries, indices))}</span>
-                ${errors ? `<span class="tool-group-errors">${errors} failed</span>` : ''}
+                ${label}
+                <span class="tool-group-names">${escapeHtml(Agents.toolNames(entries, shown))}</span>
+                ${errors && show === 'all' ? `<span class="tool-group-errors">${errors} failed</span>` : ''}
             </button>
-            ${open ? `<div class="tool-list">${indices.map((index) => groupRowHtml(entries, index, agent)).join('')}</div>` : ''}
+            ${open ? `<div class="tool-list">${shown.map((index) => groupRowHtml(entries, index, agent)).join('')}</div>` : ''}
             ${shots}
         </div>`;
 }
@@ -2657,6 +2671,8 @@ async function showEntry(id: string, entry: number): Promise<void> {
     if (!found) return;
     if (found.group !== null) {
         agentState.expanded.add(`${id}:g${found.group}`);
+        // Also when Settings hides it: the user asked for this one.
+        agentState.revealed.add(`${id}:g${found.group}`);
         renderTranscript();
     }
     const block = $('#agent-body .transcript')?.children[found.position];
@@ -3841,7 +3857,12 @@ function bindAgentEvents(): void {
         // The message box is as tall as its text, which may have changed size.
         autosize($<HTMLTextAreaElement>('#agent-input'));
         autosize($<HTMLTextAreaElement>('#new-agent-input'));
-        const { sideBySide, hideWhitespace, codeScale } = look();
+        const { sideBySide, hideWhitespace, codeScale, toolCalls } = look();
+        if (toolCalls !== shownToolCalls) {
+            shownToolCalls = toolCalls;
+            agentState.revealed.clear();
+            renderTranscript();
+        }
         const diffLook = JSON.stringify([sideBySide, hideWhitespace, codeScale]);
         if (diffLook === shownDiffLook) return;
         shownDiffLook = diffLook;

@@ -4,7 +4,16 @@ import { expect, test } from 'vitest';
 import * as logic from '../look-logic.ts';
 
 test('settings without sizes or a font look as Vixen always did', () => {
-    expect(logic.lookOf({})).toEqual({ textScale: 1, codeScale: 1, terminalSize: 12.5, codeFont: '', sideBySide: false, hideWhitespace: false, diffColors: 'red_green' });
+    expect(logic.lookOf({})).toEqual({
+        textScale: 1,
+        codeScale: 1,
+        terminalSize: 12.5,
+        codeFont: '',
+        sideBySide: false,
+        hideWhitespace: false,
+        diffColors: 'red_green',
+        toolCalls: 'all',
+    });
     expect(logic.lookOf({ interface_size: 13, code_size: 12, terminal_size: 12.5, code_font: '  ' })).toEqual(logic.lookOf({}));
     expect(logic.monoFonts('')).toBe('var(--mono-default)');
 });
@@ -21,9 +30,11 @@ test('changes are drawn as Settings says, and as before for a choice this Vixen 
         hideWhitespace: true,
         diffColors: 'blue_orange',
     });
-    expect(logic.lookOf({ diff_layout: 'three_way', diff_colors: 'pink' })).toEqual(logic.lookOf({}));
+    expect(logic.lookOf({ tool_calls: 'hide_all' }).toolCalls).toBe('hide_all');
+    expect(logic.lookOf({ diff_layout: 'three_way', diff_colors: 'pink', tool_calls: 'only_edits' })).toEqual(logic.lookOf({}));
     expect(logic.diffLayouts.map(({ value }) => value)).toEqual(['stacked', 'side_by_side']);
     expect(logic.diffColors.map(({ value }) => value)).toEqual(['red_green', 'blue_orange']);
+    expect(logic.toolCalls.map(({ value }) => value)).toEqual(['all', 'hide_successful', 'hide_all']);
 });
 
 test('a size stays within its range, and one that is no number is the default', () => {

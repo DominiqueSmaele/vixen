@@ -221,6 +221,8 @@ pub const TERMINAL_POSITIONS: &[&str] = &["side", "bottom"];
 const DIFF_LAYOUTS: &[&str] = &["stacked", "side_by_side"];
 /// The colours of removed and added lines.
 const DIFF_COLORS: &[&str] = &["red_green", "blue_orange"];
+/// Which of an agent's tool calls its conversation shows.
+const TOOL_CALLS: &[&str] = &["all", "hide_successful", "hide_all"];
 /// The smallest and largest text sizes Settings offers, in pixels: for the interface, code and
 /// the built-in terminal. `SIZES` in look-logic.ts holds the same ranges.
 const INTERFACE_SIZES: RangeInclusive<f64> = 11.0..=16.0;
@@ -434,6 +436,8 @@ pub struct Preferences {
     pub diff_hide_whitespace: bool,
     /// The colours of changes: one of `DIFF_COLORS`. Older settings get red and green.
     pub diff_colors: String,
+    /// Which tool calls conversations show: one of `TOOL_CALLS`. Older settings show them all.
+    pub tool_calls: String,
     /// Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
     pub sound: String,
     /// Played when a task needs you: it asks for permission, has a plan, or stopped with an
@@ -509,6 +513,7 @@ impl Default for Preferences {
             diff_layout: "stacked".into(),
             diff_hide_whitespace: false,
             diff_colors: "red_green".into(),
+            tool_calls: "all".into(),
             sound: "Glass".into(),
             needs_you_sound: "ding-ding".into(),
             banners: true,
@@ -569,6 +574,7 @@ impl Preferences {
         check(&self.terminal_position, TERMINAL_POSITIONS, "place for the terminal")?;
         check(&self.diff_layout, DIFF_LAYOUTS, "layout for changes")?;
         check(&self.diff_colors, DIFF_COLORS, "colours for changes")?;
+        check(&self.tool_calls, TOOL_CALLS, "choice of tool calls to show")?;
         for (size, range, what) in [(self.interface_size, INTERFACE_SIZES, "interface"), (self.code_size, CODE_SIZES, "code"), (self.terminal_size, TERMINAL_SIZES, "terminal")] {
             if !range.contains(&size) {
                 return Err(format!("Choose a size from {} to {} px for {what} text.", range.start(), range.end()));
@@ -622,6 +628,7 @@ impl Preferences {
         keep_offered(&mut self.needs_you_sound, &is_sound, defaults.needs_you_sound);
         keep_offered(&mut self.diff_layout, &listed(DIFF_LAYOUTS), defaults.diff_layout);
         keep_offered(&mut self.diff_colors, &listed(DIFF_COLORS), defaults.diff_colors);
+        keep_offered(&mut self.tool_calls, &listed(TOOL_CALLS), defaults.tool_calls);
         keep_offered(&mut self.code_font, &is_font_name, defaults.code_font);
         for (size, range) in [(&mut self.interface_size, INTERFACE_SIZES), (&mut self.code_size, CODE_SIZES), (&mut self.terminal_size, TERMINAL_SIZES)] {
             if !range.contains(size) {
@@ -833,6 +840,7 @@ mod tests {
             ("place for the terminal", Box::new(|p| p.terminal_position = "top".into())),
             ("layout for changes", Box::new(|p| p.diff_layout = "unified".into())),
             ("colours for changes", Box::new(|p| p.diff_colors = "red".into())),
+            ("choice of tool calls", Box::new(|p| p.tool_calls = "some".into())),
             ("interface text", Box::new(|p| p.interface_size = 40.0)),
             ("code text", Box::new(|p| p.code_size = f64::NAN)),
             ("terminal text", Box::new(|p| p.terminal_size = -1.0)),
@@ -993,6 +1001,15 @@ mod tests {
         let mut newer: Preferences = serde_json::from_str(r#"{"diff_layout": "three_way", "diff_colors": "blue_orange"}"#).unwrap();
         assert!(newer.repair(&[]));
         assert_eq!((newer.diff_layout.as_str(), newer.diff_colors.as_str()), ("stacked", "blue_orange"));
+    }
+
+    #[test]
+    fn settings_from_before_tool_calls_could_be_hidden_show_them_all() {
+        let saved: Preferences = serde_json::from_str(r#"{"appearance": "dark", "diff_layout": "side_by_side"}"#).unwrap();
+        assert_eq!((saved.tool_calls.as_str(), saved.diff_layout.as_str()), ("all", "side_by_side"));
+        let mut newer: Preferences = serde_json::from_str(r#"{"tool_calls": "only_edits"}"#).unwrap();
+        assert!(newer.repair(&[]));
+        assert_eq!(newer.tool_calls, "all", "a choice this Vixen doesn't know hides nothing");
     }
 
     #[test]

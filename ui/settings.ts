@@ -280,7 +280,7 @@ function codingToolsHtml(view: SettingsView): string {
         .join('');
 }
 
-/** Text sizes, the code font and how changes are drawn. */
+/** Text sizes, the code font, how changes are drawn and which tool calls show. */
 function lookRowsHtml(preferences: Preferences): string {
     return (
         rowHtml('Interface text', '', sizeHtml('interface_size', preferences.interface_size, 'interface text')) +
@@ -293,7 +293,8 @@ function lookRowsHtml(preferences: Preferences): string {
         ) +
         rowHtml('Changes', 'Side by side needs a wide window.', segmentedHtml('diff_layout', preferences.diff_layout ?? 'stacked', Look.diffLayouts)) +
         rowHtml('Colours of changes', '', segmentedHtml('diff_colors', preferences.diff_colors ?? 'red_green', Look.diffColors)) +
-        rowHtml('Hide whitespace changes', 'Vixen says how many are hidden.', toggleHtml('diff_hide_whitespace', preferences.diff_hide_whitespace ?? false))
+        rowHtml('Hide whitespace changes', 'Vixen says how many are hidden.', toggleHtml('diff_hide_whitespace', preferences.diff_hide_whitespace ?? false)) +
+        rowHtml('Tool calls', 'Questions and plans in conversations always show.', segmentedHtml('tool_calls', preferences.tool_calls ?? 'all', Look.toolCalls))
     );
 }
 

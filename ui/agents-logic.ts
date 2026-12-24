@@ -796,11 +796,27 @@ function imagePaths(entries: Entry[]): string[] {
     });
 }
 
-/** The screenshots tools took in a group, in order. */
-function toolImages(entries: Entry[], indices: number[]): string[] {
+/** Which tool calls a conversation shows, as Settings offers it. */
+export type ToolCalls = 'all' | 'hide_successful' | 'hide_all';
+
+/**
+ * The entries of a group of tool calls that show: all of them, only the calls that failed, or
+ * none. One still running hasn't failed; the status line says what it does.
+ */
+function shownCalls(entries: Entry[], indices: number[], show: ToolCalls): number[] {
+    if (show === 'all') return indices;
+    return indices.filter((index) => {
+        const entry = entries[index];
+        return show === 'hide_successful' && entry?.kind === 'tool' && entry.is_error;
+    });
+}
+
+/** The screenshots tools took in a group, in order: those of calls that show, and always the ones kept to compare. */
+function toolImages(entries: Entry[], indices: number[], show: ToolCalls = 'all'): string[] {
+    const shown = new Set(shownCalls(entries, indices, show));
     return indices.flatMap((index) => {
         const entry = entries[index];
-        return entry?.kind === 'tool' && entry.image ? [entry.image] : [];
+        return entry?.kind === 'tool' && entry.image && (shown.has(index) || entry.compared) ? [entry.image] : [];
     });
 }
 
@@ -1206,6 +1222,7 @@ export {
     toolNames,
     toolLabel,
     toolImages,
+    shownCalls,
     imagePaths,
     sectionAgents,
     sectionFamilies,

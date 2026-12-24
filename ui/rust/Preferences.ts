@@ -147,6 +147,10 @@ diff_hide_whitespace: boolean,
  */
 diff_colors: string, 
 /**
+ * Which tool calls conversations show: one of `TOOL_CALLS`. Older settings show them all.
+ */
+tool_calls: string, 
+/**
  * Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
  */
 sound: string, 
