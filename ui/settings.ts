@@ -123,6 +123,7 @@ const settingsIcons = {
     sections: {
         general: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>',
         agents: '<svg viewBox="0 0 24 24"><path d="M12 3v3"/><rect x="4" y="7" width="16" height="13" rx="4"/><circle cx="9.5" cy="13.5" r="1.2"/><circle cx="14.5" cy="13.5" r="1.2"/></svg>',
+        git: '<svg viewBox="0 0 24 24"><circle cx="7" cy="6" r="2.2"/><circle cx="7" cy="18" r="2.2"/><circle cx="17" cy="8" r="2.2"/><path d="M7 8.2v7.6M17 10.2c0 3.8-5 3-9.2 5.8"/></svg>',
         schedules: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>',
         providers:
             '<svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9Z"/><path d="M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8Z"/></svg>',
@@ -451,6 +452,30 @@ function agentsSectionHtml(view: SettingsView): string {
                  <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
              </div>` + templatesHtml(view.templates ?? []),
         )
+    );
+}
+
+/** How commits and pull requests are written. */
+function gitSectionHtml({ preferences }: SettingsView): string {
+    const style = preferences.writing_style ?? 'repository';
+    const instructions = `
+        <div class="settings-row settings-row-stack">
+            <div class="settings-text">
+                <div class="settings-label">Writing instructions <span class="saved-hint" id="writing-instructions-saved" hidden>Saved</span></div>
+                <div class="settings-help">Up to ${Settings.MAX_WRITING_INSTRUCTIONS.toLocaleString('en-US')} characters.</div>
+            </div>
+            <textarea class="input settings-textarea" id="settings-writing-instructions" aria-label="Writing instructions" rows="4" maxlength="${Settings.MAX_WRITING_INSTRUCTIONS}" spellcheck="false" placeholder="For example: start with the ticket number, and keep the body to one sentence.">${escapeHtml(preferences.writing_instructions ?? '')}</textarea>
+        </div>`;
+    return sectionHtml(
+        'Commits and pull requests',
+        rowHtml('Writing style', escapeHtml(Settings.writingStyleHelp(style)), dropdownHtml('writing_style', style, Settings.writingStyles)) +
+            (style === 'own' ? instructions : '') +
+            rowHtml(
+                'Follow the pull request template',
+                'When the repository has one.',
+                toggleHtml('follow_pull_request_template', preferences.follow_pull_request_template ?? true),
+            ),
+        'settings-git',
     );
 }
 
@@ -1128,6 +1153,8 @@ function sectionContentHtml(view: SettingsView): string {
     switch (settingsState.section) {
         case 'agents':
             return agentsSectionHtml(view);
+        case 'git':
+            return gitSectionHtml(view);
         case 'schedules':
             return schedulesSectionHtml(view.schedules ?? []);
         case 'providers':
@@ -1246,13 +1273,14 @@ async function setCodingAgents(enabled: boolean): Promise<void> {
     renderSettings();
 }
 
-function saveInstructionsSoon(text: string): void {
+/** Save one of the text fields once typing pauses, then show its `hint`. */
+function saveTextSoon(key: 'instructions' | 'writing_instructions', text: string, hintId: string): void {
     // Kept at once, so a setting changed meanwhile draws and saves them as typed.
-    loaded().preferences = Settings.withPreference(loaded().preferences, 'instructions', text);
+    loaded().preferences = Settings.withPreference(loaded().preferences, key, text);
     clearTimeout(settingsState.instructionsTimer);
     settingsState.instructionsTimer = window.setTimeout(async () => {
         await call('save_preferences', { preferences: loaded().preferences }).catch(() => {});
-        const hint = $('#instructions-saved');
+        const hint = $(hintId);
         if (hint) {
             hint.hidden = false;
             setTimeout(() => (hint.hidden = true), 1400);
@@ -1605,7 +1633,8 @@ function bindSettingsEvents() {
     root.addEventListener('input', (event) => {
         const target = event.target;
         if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
-        if (target.id === 'settings-instructions') saveInstructionsSoon(target.value);
+        if (target.id === 'settings-instructions') saveTextSoon('instructions', target.value, '#instructions-saved');
+        if (target.id === 'settings-writing-instructions') saveTextSoon('writing_instructions', target.value, '#writing-instructions-saved');
         if (target.dataset.modelSearch) {
             settingsState.modelQuery[target.dataset.modelSearch] = target.value;
             renderModelList(target.dataset.modelSearch);

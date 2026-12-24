@@ -911,6 +911,29 @@ test('splitting big requests, telling agents about conflicts and pulling before 
     }
 });
 
+test('Settings picks how commit messages and pull requests are written, with instructions of your own', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="git"]');
+    expect(await page.text('[data-dropdown="writing_style"]'), 'the repository’s style unless changed').toBe('Repository’s style');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="follow_pull_request_template"]').getAttribute('aria-checked')`)).toBe('true');
+    expect(await page.eval(`!!document.querySelector('#settings-writing-instructions')`), 'no field for a style that needs none').toBe(false);
+
+    await page.click('[data-dropdown="writing_style"]');
+    await page.click('.dropdown.open [data-pref="writing_style"][data-value="own"]');
+    await page.waitFor(`!!document.querySelector('#settings-writing-instructions')`, 'the field for the instructions');
+    await page.click('#settings-writing-instructions');
+    await page.type('Start with <b>the ticket</b>.');
+    // Switched while the text is still waiting to be saved: both are kept.
+    await page.click('[data-toggle-pref="follow_pull_request_template"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.follow_pull_request_template === false`, 'the switch to be saved');
+    const saved = (await page.calls('save_preferences')).at(-1);
+    expect(saved?.preferences).toMatchObject({ writing_style: 'own', writing_instructions: 'Start with <b>the ticket</b>.', follow_pull_request_template: false });
+    expect(await page.eval<string>(`document.querySelector('#settings-writing-instructions').value`)).toBe('Start with <b>the ticket</b>.');
+    expect(await page.eval<number>(`document.querySelector('#settings-writing-instructions').maxLength`)).toBe(2000);
+    expect(await page.clipped('#settings-git')).toEqual([]);
+});
+
 test('runtime context is off until turned on in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

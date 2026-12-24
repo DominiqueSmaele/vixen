@@ -401,6 +401,9 @@ const preferences: Preferences = {
     check_for_updates: true,
     coding_agents_mcp: false,
     update_coding_tools: true,
+    writing_style: 'repository',
+    writing_instructions: '',
+    follow_pull_request_template: true,
 };
 
 function settingsView(): SettingsView {

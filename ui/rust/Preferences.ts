@@ -158,4 +158,17 @@ coding_agents_mcp: boolean,
  * Keep Claude Code, Codex and Gemini up to date, the way each was installed, while no agent
  * uses them. Settings saved before there was this switch have it on.
  */
-update_coding_tools: boolean, };
+update_coding_tools: boolean, 
+/**
+ * The style of commit messages and pull requests: one of `writing::STYLES`. Older settings
+ * follow the repository's.
+ */
+writing_style: string, 
+/**
+ * How to write them when the style is `own`; kept when another is picked.
+ */
+writing_instructions: string, 
+/**
+ * Pull requests follow the repository's template when it has one. On in older settings too.
+ */
+follow_pull_request_template: boolean, };

@@ -44,6 +44,7 @@ pub mod team;
 pub mod terminal;
 pub mod test_runner;
 pub mod tickets;
+pub mod writing;
 
 use crate::clock::Stamp;
 use crate::config::Alert;
@@ -776,6 +777,8 @@ pub struct AgentOptions {
     pub runtime_context: bool,
     /// Look for newer coding CLIs in the background, and install them while nothing uses them.
     pub update_coding_tools: bool,
+    /// How commit messages and pull requests are written.
+    pub writing: writing::Writing,
 }
 
 impl Default for AgentOptions {
@@ -811,6 +814,7 @@ impl Default for AgentOptions {
             linear: None,
             runtime_context: false,
             update_coding_tools: false,
+            writing: writing::Writing::default(),
         }
     }
 }

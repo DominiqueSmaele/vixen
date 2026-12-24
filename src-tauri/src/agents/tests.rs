@@ -2558,6 +2558,37 @@ async fn a_pull_request_needs_a_remote_and_something_to_review() {
 }
 
 #[tokio::test]
+async fn commits_and_pull_requests_follow_the_style_and_template_of_the_repository_unless_settings_say_otherwise() {
+    use super::writing::Writing;
+    let fixture = Fixture::new("writing-style");
+    with_remote_and_gh(&fixture);
+    let repo = &fixture.test.repo;
+    std::fs::create_dir_all(repo.join(".github")).unwrap();
+    std::fs::write(repo.join(".github/pull_request_template.md"), "## Waarom\n").unwrap();
+    git::run(repo, &["add", "."]).unwrap();
+    git::run(repo, &["commit", "--quiet", "-m", "chore(repo): sjabloon toevoegen"]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let asked = async |whole_branch: bool| {
+        let log = fixture.test.root.join(if whole_branch { "claude.log.pull-request" } else { "claude.log.commit" });
+        let _ = std::fs::remove_file(&log);
+        assert!(fixture.manager.write_commit_message(&id, whole_branch).await.unwrap().starts_with("Add made.txt"));
+        std::fs::read_to_string(log).unwrap()
+    };
+
+    let commit = asked(false).await;
+    assert!(commit.contains("<recent_commit_subjects>\nchore(repo): sjabloon toevoegen\n") && !commit.contains("## Waarom"), "{commit}");
+    let pull_request = asked(true).await;
+    assert!(pull_request.contains("sjabloon toevoegen") && pull_request.contains("<pull_request_template>\n## Waarom\n</pull_request_template>"), "{pull_request}");
+
+    fixture.manager.set_options(AgentOptions { writing: Writing::from_settings("own", "Start with the ticket.", false), ..AgentOptions::default() });
+    let pull_request = asked(true).await;
+    assert!(pull_request.contains("Start with the ticket.") && !pull_request.contains("sjabloon"), "{pull_request}");
+    assert!(!pull_request.contains("## Waarom") && pull_request.contains("How to test"), "the usual sections without the template: {pull_request}");
+    fixture.manager.stop_all();
+}
+
+#[tokio::test]
 async fn a_failed_merge_keeps_the_agent_and_explains_why() {
     let fixture = Fixture::new("merge-fail");
     let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;

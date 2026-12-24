@@ -53,6 +53,23 @@ const terminalPositions = [
     { value: 'bottom', label: 'Bottom' },
 ];
 
+/** How commit messages and pull requests are written. */
+const writingStyles = [
+    { value: 'repository', label: 'Repository’s style' },
+    { value: 'conventional', label: 'Conventional Commits' },
+    { value: 'own', label: 'Your instructions' },
+];
+
+/** The longest writing instructions Rust keeps, in characters. */
+const MAX_WRITING_INSTRUCTIONS = 2000;
+
+/** What the picked writing style does. */
+function writingStyleHelp(style: string): string {
+    if (style === 'conventional') return 'Titles such as “fix(cart): round totals”.';
+    if (style === 'own') return 'As you describe below.';
+    return 'Like the latest commits on the base branch.';
+}
+
 /** The built-in provider: agents run with however Claude Code is signed in. */
 const CLAUDE_CODE = 'claude_code';
 
@@ -289,6 +306,7 @@ function parsePort(value: string | null | undefined): number | null {
 const sections = [
     { id: 'general', label: 'General' },
     { id: 'agents', label: 'Agents' },
+    { id: 'git', label: 'Git' },
     { id: 'schedules', label: 'Schedules' },
     { id: 'providers', label: 'AI providers' },
     { id: 'tools', label: 'Tools' },
@@ -637,6 +655,9 @@ export {
     relayHelp,
     appearances,
     terminalPositions,
+    writingStyles,
+    writingStyleHelp,
+    MAX_WRITING_INSTRUCTIONS,
     efforts,
     webSearchOptions,
     webSearchHelp,

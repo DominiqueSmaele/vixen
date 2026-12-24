@@ -545,3 +545,9 @@ test('a coding tool being checked can’t be asked again, and one Vixen can’t 
 test('with coding tool updates switched off, no tool offers Update Now', () => {
     expect(logic.codingToolRows([codingTool(), codingTool({ standing: 'failed' })], false).map((row) => row.button)).toEqual([null, null]);
 });
+
+test('every writing style explains itself, the repository’s first', () => {
+    expect(logic.writingStyles.map((style) => style.value)).toEqual(['repository', 'conventional', 'own']);
+    const helps = logic.writingStyles.map((style) => logic.writingStyleHelp(style.value));
+    expect(new Set(helps).size, 'each its own').toBe(3);
+});
