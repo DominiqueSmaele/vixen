@@ -2548,6 +2548,37 @@ svg.provider-icon.plain {
     font-size: 12px;
 }
 
+.shortcut-heading {
+    margin: 16px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.action-list {
+    display: grid;
+    justify-items: start;
+    gap: 10px;
+}
+
+.action-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    width: 100%;
+}
+
+.action-row [data-action-field='name'] {
+    flex: 1;
+    min-width: 0;
+}
+
+.action-row [data-action-field='command'],
+.action-row .field-help {
+    flex-basis: 100%;
+}
+
 .shortcut-reset-all {
     margin-top: 10px;
 }

@@ -6,6 +6,7 @@ import type { ViteDevServer } from 'vite-plus';
 import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import type { Scenario } from './fake-backend.ts';
 import type { Entry } from '../rust/Entry.ts';
+import type { ProjectAction } from '../rust/ProjectAction.ts';
 import { agent, archivedTask, kind, model, project, provider } from '../tests/fixtures.ts';
 import { Chrome, type Page, startUi, type Viewport } from './harness.ts';
 
@@ -266,6 +267,159 @@ test('in the terminal a shortcut without ⌘ goes to the shell', async () => {
     await page.press('F5', { code: 'F5' });
     await page.waitFor(`window.vixenFake.callsOf('write_terminal').length > 0`, 'the shell to get F5');
     expect(await page.eval<boolean>(`document.querySelector('#view-agents').classList.contains('active')`), 'Mail stays closed').toBe(true);
+});
+
+/** The shop with these actions of the user's own; the scenario's tasks are in it. */
+const withActions = (...actions: ProjectAction[]) => ({ noProjects: true, projects: [project({ id: 'shop', name: 'shop', settings: { ...project().settings, actions } })] });
+const migrate: ProjectAction = { id: 'migrate', name: 'Run migrations', command: 'make migrate', shortcut: '⇧⌘M' };
+const seed: ProjectAction = { id: 'seed', name: 'Seed the database', command: 'make seed', shortcut: '' };
+
+test('an action is added in the project’s settings with a shortcut, and keys Vixen uses are only taken once you agree', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    expect(await page.visible('[data-run-action]'), 'none yet').toBe(false);
+    await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-action-add]');
+    await page.type('Run migrations');
+    await page.click('[data-action-field="command"]');
+    await page.type('make migrate');
+    await page.click('[data-action-keys]');
+    await page.press('w', { meta: true });
+    await page.waitFor(`document.querySelector('#ps-actions').innerText.includes('macOS uses ⌘W')`, '⌘W to be refused');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.querySelector('#ps-actions').innerText.includes('⌘J is used by “Show or hide the terminal”')`, 'the shortcut that has it, by name');
+    await page.click('[data-action-replace]');
+    await page.waitFor(`document.querySelector('[data-action-keys]').innerText === '⌘J'`, 'the action to have it');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('[data-action-field]')].map((field) => field.value)`), 'what was typed stays').toEqual([
+        'Run migrations',
+        'make migrate',
+    ]);
+    expect(await page.calls('save_preferences'), 'nothing is saved before Save').toEqual([]);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog-actions button', 'Save');
+
+    await page.waitFor(`document.querySelector('[data-run-action]')?.innerText.includes('Run migrations')`, 'it in the side panel');
+    expect((await page.calls('save_project_settings')).at(-1)).toMatchObject({ settings: { actions: [{ name: 'Run migrations', command: 'make migrate', shortcut: '⌘J' }] } });
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length === 1`, 'the terminal to give up its keys');
+    expect((await page.calls('save_preferences'))[0]).toMatchObject({ preferences: { shortcuts: { terminal: '' } } });
+    await page.press('j', { meta: true });
+    await page.waitFor(`window.vixenFake.callsOf('run_action').length === 1`, '⌘J to run it');
+    expect(await page.visible('.terminal-panel .terminal-screen')).toBe(false);
+});
+
+test('settings that can’t be saved open again with the action as typed', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await openTask(page, 'ready');
+    await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-action-add]');
+    await page.type('Seed');
+    await page.eval(`window.vixenFake.refuse('save_project_settings', '“Seed” needs a command to run.', 1)`);
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it couldn’t be saved');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    await page.waitFor(`document.querySelectorAll('[data-action-row]').length === 2`, 'the settings to open again');
+    expect(await page.eval<string>(`document.querySelectorAll('[data-action-field="name"]')[1].value`)).toBe('Seed');
+});
+
+test('an action runs from the side panel, shows its output as it comes and how it ended, and can be stopped', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await openTask(page, 'ready');
+    await page.click('[data-run-action="migrate"]');
+    await page.waitFor(`document.querySelector('#log-output').innerText.includes('running make migrate')`, 'its output');
+    expect(await page.calls('run_action'), 'by its id alone').toEqual([{ id: 'ready', actionId: 'migrate' }]);
+    expect(await page.text('#log-subtitle')).toBe('Running… · $ make migrate');
+    await page.eval(`window.vixenFake.actionPrints('ready', 'migrate', 'created the orders table')`);
+    await page.waitFor(`document.querySelector('#log-output').innerText.includes('created the orders table')`, 'what it prints next');
+    await page.waitFor(`document.querySelector('#log-drawer').getAnimations().length === 0`, 'the drawer to finish sliding');
+    await page.click('#log-stop');
+    await page.waitFor(`document.querySelector('#log-subtitle').innerText.startsWith('Stopped')`, 'it to stop');
+    expect((await page.text('#log-output')).match(/running make migrate/g), 'each line once').toHaveLength(1);
+    expect(await page.visible('#log-stop'), 'nothing left to stop').toBe(false);
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('[data-run-action]').innerText.includes('Stopped')`, 'the panel to say so');
+
+    // Out of sight, a notice says how it ended.
+    await page.press('m', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('#log-subtitle').innerText.startsWith('Running')`, 'the shortcut to run it again');
+    await page.press('Escape');
+    await page.eval(`window.vixenFake.actionPrints('ready', 'migrate', '✕ Failed with exit code 2.', { state: 'failed', exit_code: 2 })`);
+    await page.waitFor(`document.querySelector('.toast')?.innerText.includes('“Run migrations” failed with exit code 2.')`, 'the notice');
+    expect(await page.text('[data-run-action]')).toContain('Failed');
+});
+
+test('several actions are a menu in the side panel, and ⌘K runs them too', async () => {
+    const page = await open({ ...withActions(migrate, seed) });
+    await openTask(page, 'ready');
+    await page.click('[data-panel-menu="actions"]');
+    await page.waitFor(`document.querySelector('.context-menu')?.innerText.includes('⇧⌘M')`, 'the menu, with the shortcut');
+    await page.clickText('.context-item', 'Seed the database');
+    await page.waitFor(`document.querySelector('#log-output').innerText.includes('running make seed')`, 'the output');
+    await page.press('Escape');
+    await page.click('[data-panel-menu="actions"]');
+    await page.waitFor(`document.querySelector('.context-menu')?.innerText.includes('Stop “Seed the database”')`, 'a way to stop it');
+    await page.press('Escape');
+
+    await page.press('k', { meta: true });
+    await page.type('migr');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Run migrations')`, 'the action in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('run_action').at(-1)?.args.actionId === 'migrate'`, 'it to run');
+    await page.press('Escape');
+    // Running already: its output shows, and it isn't started twice.
+    await page.press('m', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('#log-output').innerText.includes('running make migrate')`, 'the output');
+    expect(await page.calls('run_action')).toHaveLength(2);
+});
+
+test('an action removed from the settings while it runs can still be stopped', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await openTask(page, 'ready');
+    await page.click('[data-run-action="migrate"]');
+    await page.waitFor(`document.querySelector('#log-output').innerText.includes('running make migrate')`, 'it to run');
+    await page.press('Escape');
+    await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-action-remove]');
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1 && document.querySelector('#dialog').hidden`, 'it to be removed');
+    await page.click('[data-panel-menu="actions"]');
+    await page.clickText('.context-item', 'Stop “Run migrations”');
+    await page.waitFor(`!document.querySelector('[data-run-action]')`, 'it to stop and leave the panel');
+    expect(await page.calls('stop_action')).toEqual([{ id: 'ready', actionId: 'migrate' }]);
+});
+
+test('a task without a worktree says so instead of running an action', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await openTask(page, 'looking');
+    await page.click('[data-run-action="migrate"]');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('no worktree yet')`, 'the reason');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    expect(await page.eval<boolean>(`document.querySelector('#log-drawer').classList.contains('open')`)).toBe(false);
+});
+
+test('in the terminal an action’s shortcut runs it, and a new task’s page runs none', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await page.press('m', { meta: true, shift: true });
+    await openTask(page, 'ready');
+    expect(await page.calls('run_action'), 'no task was open').toEqual([]);
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.activeElement?.closest('.xterm')`, 'the keyboard in the terminal');
+    await page.press('m', { meta: true, shift: true });
+    await page.waitFor(`window.vixenFake.callsOf('run_action').length === 1`, 'it to run');
+    expect(await page.calls('write_terminal'), 'the shell gets nothing').toEqual([]);
+});
+
+test('a shortcut a project’s action has is offered to be replaced, and the list shows the action', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await openTask(page, 'ready');
+    await page.press('/', { meta: true });
+    expect(await page.text('#dialog-body')).toContain('Run migrations');
+    await page.click('[data-shortcut-change="mail"]');
+    await page.press('m', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('.shortcut-note')?.innerText.includes('⇧⌘M is used by “Run migrations” in shop')`, 'the action, by name');
+    await page.click('[data-shortcut-replace]');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the action to give it up');
+    expect((await page.calls('save_project_settings'))[0]).toMatchObject({ settings: { actions: [{ ...migrate, shortcut: '' }] } });
+    expect((await page.calls('save_preferences')).at(-1)).toMatchObject({ preferences: { shortcuts: { mail: '⇧⌘M' } } });
 });
 
 test('clicking an open menu’s button closes it and it stays closed', async () => {

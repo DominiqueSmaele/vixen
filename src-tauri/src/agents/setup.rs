@@ -2,6 +2,7 @@
 //! dependencies of the main checkout are copied in, so the agent can run tests, and the
 //! project's own setup steps run.
 
+use super::actions::{self, ProjectAction};
 use crate::engine::rules::Rules;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -67,6 +68,9 @@ pub struct ProjectSettings {
     pub check_command: String,
     /// How many times in a row the check may fail before Vixen stops sending it back. One of `CHECK_TRIES`.
     pub check_tries: u32,
+    /// The user's own commands, to run in a task from its side panel, ⌘K or a shortcut. Older
+    /// settings have none.
+    pub actions: Vec<ProjectAction>,
 }
 
 impl Default for ProjectSettings {
@@ -83,6 +87,7 @@ impl Default for ProjectSettings {
             rules: Rules::default(),
             check_command: String::new(),
             check_tries: 3,
+            actions: Vec::new(),
         }
     }
 }
@@ -105,6 +110,7 @@ impl ProjectSettings {
         if !CHECK_TRIES.contains(&self.check_tries) {
             return Err("Pick how many tries the check gets from the list.".into());
         }
+        actions::validate(&self.actions)?;
         self.rules.validate()
     }
 }

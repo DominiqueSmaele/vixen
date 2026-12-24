@@ -1097,11 +1097,14 @@ async function openLogs(id: string): Promise<void> {
     openLogDrawer({ key: id, title: `${service.name} log`, subtitle: service.data_dir, lines, empty: 'Nothing logged yet.' });
 }
 
+/** What the log drawer's Stop button does, for output that can be stopped from it. */
+let stopLogged: (() => void) | null = null;
+
 /** Show lines in the log drawer; `appendLog` adds to it while `key` is what it shows. */
 function openLogDrawer({ key, title, subtitle, lines, empty }: { key: string; title: string; subtitle: string; lines: string[]; empty: string }): void {
     state.logServiceId = key;
     need('#log-title').textContent = title;
-    need('#log-subtitle').textContent = subtitle;
+    showLogState(key, subtitle, null);
     need('#log-output').innerHTML = lines.length ? lines.map(logLineHtml).join('') : `<span class="log-empty">${escapeHtml(empty)}</span>`;
 
     need('#drawer-backdrop').hidden = false;
@@ -1111,6 +1114,19 @@ function openLogDrawer({ key, title, subtitle, lines, empty }: { key: string; ti
         const output = need('#log-output');
         output.scrollTop = output.scrollHeight;
     });
+}
+
+/** Say under the drawer's title how what `key` shows stands, with a Stop button while it can be stopped. */
+function showLogState(key: string, subtitle: string, stop: (() => void) | null): void {
+    if (state.logServiceId !== key) return;
+    need('#log-subtitle').textContent = subtitle;
+    stopLogged = stop;
+    need('#log-stop').hidden = !stop;
+}
+
+/** The key of what the log drawer shows, or null while it's closed. */
+function shownLog(): string | null {
+    return state.logServiceId;
 }
 
 function closeLogs() {
@@ -1273,9 +1289,10 @@ function bindEvents() {
 
     need('#log-close').addEventListener('click', closeLogs);
     need('#drawer-backdrop').addEventListener('click', closeLogs);
+    need('#log-stop').addEventListener('click', () => stopLogged?.());
     need('#log-clear').addEventListener('click', async () => {
-        // An agent's app keeps its output; only the drawer clears.
-        if (!state.logServiceId?.startsWith('agent:')) await call('clear_service_logs', { id: state.logServiceId });
+        // An agent's app and a project's action keep their output; only the drawer clears.
+        if (!/^(agent|action):/.test(state.logServiceId ?? '')) await call('clear_service_logs', { id: state.logServiceId });
         need('#log-output').innerHTML = '';
     });
 
@@ -1551,6 +1568,8 @@ export {
     renderSmtp,
     setView,
     showDialog,
+    showLogState,
+    shownLog,
     spendingNames,
     stackEnvHtml,
     state,

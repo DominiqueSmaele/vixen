@@ -141,3 +141,20 @@ test('⌘K offers each project’s code map once something is typed', () => {
     expect(items.map((item) => item.label)).toEqual(['Code map of shop']);
     expect(items[0]?.target).toEqual({ kind: 'code-map', id: 'shop', name: 'shop' });
 });
+
+test('⌘K offers the open task’s own actions first, with their keys', () => {
+    const own = [{ id: 'migrate', name: 'Run migrations', command: 'make migrate', shortcut: '⇧⌘M' }];
+    const [first] = Palette.mainItems(shortcuts, [], [], '', [], [], own);
+    expect(first).toMatchObject({ group: 'Run in this task', label: 'Run migrations', hint: 'make migrate', shortcut: '⇧⌘M', target: { kind: 'run-action', id: 'migrate' } });
+    expect(Palette.mainItems(shortcuts, [], [], 'migr', [], [], own).map((item) => item.label)).toEqual(['Run migrations']);
+    expect(
+        Palette.mainItems(shortcuts, [], [], '').some((item) => item.target.kind === 'run-action'),
+        'without an open task',
+    ).toBe(false);
+});
+
+test('⌘K shows the shortcuts as the user changed them', () => {
+    const changed = shortcutsFrom({ mail: '⇧⌘E', services: '' });
+    const shown = Object.fromEntries(Palette.mainItems(changed, [], [], '').map((item) => [item.key, item.shortcut]));
+    expect([shown.mail, shown.services, shown.webhooks]).toEqual(['⇧⌘E', '', '⌘4']);
+});

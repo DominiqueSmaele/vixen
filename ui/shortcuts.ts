@@ -1,14 +1,18 @@
 // The keyboard shortcuts as the user set them: what the rest of the UI shows and matches, and
 // the list ⌘/ opens, where each can be changed by pressing its new keys.
-// Uses app.ts's escapeHtml, need and showDialog; settings.ts saves the changes.
+// Uses app.ts's escapeHtml, need and showDialog; settings.ts saves the changes, and actions.ts
+// says which projects' actions have keys of their own.
 
+import { clearActionKeys, openTaskActions } from './actions.ts';
+import { holdersOf, keysOfAction } from './actions-logic.ts';
+import { agentState } from './agents.ts';
 import { escapeHtml, need, showDialog } from './app.ts';
 import { saveShortcuts } from './settings.ts';
 import * as Logic from './shortcuts-logic.ts';
 import type { Action, SavedShortcuts, Shortcuts } from './shortcuts-logic.ts';
 
 /** `editing` is the row that waits for keys or has something to say about the ones pressed. */
-type Editing = { action: Action; waiting: boolean; note: string; offer: { keys: string; replaced: Action } | null };
+type Editing = { action: Action; waiting: boolean; note: string; offer: { keys: string; replaced: Action | null } | null };
 
 const shortcutState: { saved: SavedShortcuts; current: Shortcuts; showing: boolean; editing: Editing | null } = {
     saved: {},
@@ -86,8 +90,15 @@ function renderShortcuts(focus?: Action): void {
     const list = document.querySelector('#shortcut-editor');
     if (!list) return;
     const changed = Logic.SHORTCUTS.some(({ action, keys }) => shortcutState.current[action] !== keys);
+    // The open task's own actions are changed in their project's settings.
+    const own = openTaskActions().filter((action) => keysOfAction(action));
+    const ownRows = own.map(
+        (action) =>
+            `<li class="shortcut-row"><span class="shortcut-label">${escapeHtml(action.name)}</span><kbd class="shortcut-keys">${escapeHtml(keysOfAction(action))}</kbd></li>`,
+    );
     list.innerHTML = `
         <ul class="shortcut-list">${Logic.SHORTCUTS.map(rowHtml).join('')}</ul>
+        ${ownRows.length ? `<h3 class="shortcut-heading">Project actions</h3><ul class="shortcut-list">${ownRows.join('')}</ul>` : ''}
         ${changed ? '<button type="button" class="link-button shortcut-reset-all" data-shortcut-reset-all>Reset All</button>' : ''}`;
     if (!focus) return;
     const offered = list.querySelector<HTMLElement>('[data-shortcut-replace]');
@@ -119,8 +130,10 @@ async function pick(action: Action, keys: string): Promise<void> {
     }
     stopRecording();
     const holder = Logic.holderOf(shortcutState.current, keys, action);
-    if (holder) {
-        shortcutState.editing = { action, waiting: false, note: `${keys} is used by “${Logic.labelOf(holder)}”.`, offer: { keys, replaced: holder } };
+    const own = holdersOf(agentState.projects, keys).map((held) => `“${held.action.name}” in ${held.project.name}`);
+    if (holder || own.length) {
+        const holders = holder ? `“${Logic.labelOf(holder)}”` : own.join(' and ');
+        shortcutState.editing = { action, waiting: false, note: `${keys} is used by ${holders}.`, offer: { keys, replaced: holder } };
         renderShortcuts(action);
         return;
     }
@@ -135,6 +148,23 @@ async function save(saved: SavedShortcuts, focus?: Action): Promise<void> {
     renderShortcuts(focus);
 }
 
+/** Give `action` these keys and take them from whatever has them, a project's actions too. */
+async function replace(action: Action, keys: string, replaced: Action | null): Promise<void> {
+    await save(Logic.withShortcut(shortcutState.saved, action, keys, replaced), action);
+    // Only once it has them: when it couldn't be saved, everything stays as it was.
+    if (shortcutState.current[action] === keys) await clearActionKeys(keys);
+}
+
+/** Clear Vixen's shortcuts that have one of `keys`, which the user gave to a project's action. */
+async function giveUpKeys(keys: string[]): Promise<void> {
+    let saved = shortcutState.saved;
+    for (const taken of keys) {
+        const holder = Logic.holderOf(shortcutState.current, taken, null);
+        if (holder) saved = Logic.withShortcut(saved, holder, '');
+    }
+    if (saved !== shortcutState.saved) await saveShortcuts(saved);
+}
+
 function onListClick(event: Event): void {
     const button = event.target instanceof Element ? event.target.closest<HTMLElement>('button') : null;
     if (!button) return;
@@ -145,9 +175,10 @@ function onListClick(event: Event): void {
         else change(shortcutChange as Action);
     } else if (shortcutReset) void pick(shortcutReset as Action, Logic.defaultKeys(shortcutReset as Action));
     else if (shortcutClear) void save(Logic.withShortcut(shortcutState.saved, shortcutClear as Action, ''), shortcutClear as Action);
-    else if (button.dataset.shortcutResetAll !== undefined) void save({});
+    else if (button.dataset.shortcutResetAll !== undefined)
+        void save(Logic.resetShortcuts(agentState.projects.flatMap((project) => (project.settings.actions ?? []).map((own) => own.shortcut))));
     else if (button.dataset.shortcutReplace !== undefined && editing?.offer) {
-        void save(Logic.withShortcut(shortcutState.saved, editing.action, editing.offer.keys, editing.offer.replaced), editing.action);
+        void replace(editing.action, editing.offer.keys, editing.offer.replaced).catch(() => {});
     }
 }
 
@@ -169,4 +200,4 @@ function showShortcuts(): void {
     renderShortcuts();
 }
 
-export { currentShortcuts, recordKeys, shortcutTitle, showShortcuts, stopRecording, takeShortcuts };
+export { currentShortcuts, giveUpKeys, recordKeys, shortcutTitle, showShortcuts, stopRecording, takeShortcuts };

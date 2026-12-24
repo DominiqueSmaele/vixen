@@ -6,6 +6,7 @@ use super::*;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod actions;
 mod archive_interrupted;
 mod cli_agents;
 mod cli_updates;

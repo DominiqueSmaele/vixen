@@ -7,6 +7,7 @@ import {
     keysFromPress,
     listKeyFor as listKeyWith,
     problemWith,
+    resetShortcuts,
     SHORTCUTS,
     shortcutsFrom,
     stepTask,
@@ -219,4 +220,9 @@ test('⌘⇧[ and ⌘⇧] stop moving between tasks once those have other keys',
 test('a tooltip names the shortcut only when there is one', () => {
     expect(withKeys('Terminal', '⌘J')).toBe('Terminal (⌘J)');
     expect(withKeys('Terminal', '')).toBe('Terminal');
+});
+
+test('resetting all leaves a default cleared while a project’s action has its keys', () => {
+    expect(resetShortcuts([])).toEqual({});
+    expect(resetShortcuts(['⌘J', '⇧⌘M', ''])).toEqual({ terminal: '' });
 });

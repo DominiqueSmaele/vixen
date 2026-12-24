@@ -12,7 +12,8 @@ import { closePalette, openPalette } from './palette.ts';
 import { scheduleFromComposer } from './schedules.ts';
 import { selectMenuHtml } from './select-menu.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
-import { currentShortcuts, shortcutTitle, showShortcuts } from './shortcuts.ts';
+import { actionMenuEntries, actionPressed, actionsSectionHtml, editActions, listedFor, loadRuns, runAction } from './actions.ts';
+import { currentShortcuts, giveUpKeys, shortcutTitle, showShortcuts } from './shortcuts.ts';
 import type { MenuEntry } from './context-menu.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { AgentEntry } from './rust/AgentEntry.ts';
@@ -32,6 +33,7 @@ import type { Line } from './rust/Line.ts';
 import type { Preferences } from './rust/Preferences.ts';
 import type { Project } from './rust/Project.ts';
 import type { ProjectEnv } from './rust/ProjectEnv.ts';
+import type { ProjectSettings } from './rust/ProjectSettings.ts';
 import type { ProjectSettingsView } from './rust/ProjectSettingsView.ts';
 import type { Provider } from './rust/Provider.ts';
 import type { Template } from './rust/Template.ts';
@@ -796,6 +798,7 @@ function sidePanelHtml(agent: AgentView): string {
             ${looking ? `<div class="panel-row static" title="Gets its own worktree once it changes something">${agentIcons.branch}<span>No worktree yet</span></div>` : ''}
         </div>
         ${appSectionHtml(agent, ready)}
+        ${actionsSectionHtml(agent)}
         ${standingHtml(agent)}
         <div class="panel-section">
             ${looking ? '' : worktreeRowsHtml(agent, finish, totals)}
@@ -882,6 +885,8 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
                 { label: 'Show Logs', disabled: !agent.base_commit, run: run('dev-logs') },
                 { label: 'Stop App', hidden: !agent.dev_server, run: run('dev-stop') },
             ];
+        case 'actions':
+            return actionMenuEntries(agent);
         case 'update':
             return [
                 { label: `Update from ${agent.base_branch}`, disabled: !finish, run: run('update-from-base') },
@@ -1044,11 +1049,20 @@ async function openDevLogs(agent: AgentView): Promise<void> {
     });
 }
 
-/** How a project's worktrees are set up and its app is run. */
-async function editProjectSettings(projectId: string | undefined): Promise<void> {
+/**
+ * How a project's worktrees are set up, its app is run, and the user's own actions in it. When
+ * a save fails, the dialog opens again with what was typed, as `retry`.
+ */
+async function editProjectSettings(projectId: string | undefined, retry?: ProjectSettings): Promise<void> {
     const project = agentState.projects.find((candidate) => candidate.id === projectId);
     if (!project) return;
-    const { settings, repo_script: repoScript, repo_teardown: repoTeardown, suggested_check: suggestedCheck } = await call<ProjectSettingsView>('project_settings', { projectId });
+    const {
+        settings: known,
+        repo_script: repoScript,
+        repo_teardown: repoTeardown,
+        suggested_check: suggestedCheck,
+    } = await call<ProjectSettingsView>('project_settings', { projectId });
+    const settings = retry ?? known;
     const offer = Agents.checkOffer(settings.check_command ?? '', suggestedCheck);
     const lines = (list: string[]) => escapeHtml(list.join('\n'));
     const dialog = showDialog({
@@ -1106,6 +1120,11 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                     })}
                     <span class="field-help">When a task's worktree is ready, and when you open it.</span>
                 </div>
+                <div class="field">
+                    <span class="field-label">Actions</span>
+                    <div class="action-list" id="ps-actions"></div>
+                    <span class="field-help">Your own commands, run in a task's worktree when you pick them.</span>
+                </div>
                 <label class="field">
                     <span class="field-label">Always allow</span>
                     <textarea class="input mono" id="ps-allow" rows="2" spellcheck="false" placeholder="Bash(npm test:*)&#10;WebFetch(domain:docs.rs)">${lines(settings.rules?.allow ?? [])}</textarea>
@@ -1133,6 +1152,7 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
         ],
     });
     // The dialog's body is in place as soon as it opens.
+    const actions = editActions(need('#ps-actions'), settings.actions ?? []);
     const use = $<HTMLButtonElement>('#ps-check-use');
     if (use && offer)
         use.onclick = () => {
@@ -1142,30 +1162,43 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             field?.focus();
         };
     const result = await dialog;
+    actions.close();
     if (!result) return;
     const list = (id: string) =>
         ($<HTMLTextAreaElement>(id)?.value ?? '')
             .split('\n')
             .map((line) => line.trim())
             .filter(Boolean);
-    const saved = await call<Project>('save_project_settings', {
-        projectId,
-        settings: {
-            copy_files: list('#ps-files'),
-            copy_folders: list('#ps-folders'),
-            setup_script: $<HTMLTextAreaElement>('#ps-script')?.value ?? '',
-            teardown_script: $<HTMLTextAreaElement>('#ps-teardown')?.value ?? '',
-            dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
-            auto_start_dev_server: Agents.autoStartSetting($<HTMLInputElement>('#ps-auto-start')?.value ?? ''),
-            own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
-            clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
-            rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
-            check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',
-            check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
-        },
-    });
-    agentState.projects = Agents.upsertById(agentState.projects, saved);
-    toast('Saved. Rules apply now, the rest to new agents.');
+    const typed: ProjectSettings = {
+        copy_files: list('#ps-files'),
+        copy_folders: list('#ps-folders'),
+        setup_script: $<HTMLTextAreaElement>('#ps-script')?.value ?? '',
+        teardown_script: $<HTMLTextAreaElement>('#ps-teardown')?.value ?? '',
+        dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
+        auto_start_dev_server: Agents.autoStartSetting($<HTMLInputElement>('#ps-auto-start')?.value ?? ''),
+        own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
+        clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
+        rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
+        check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',
+        check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
+        actions: actions.typed(),
+    };
+    try {
+        takeSavedProject(await call<Project>('save_project_settings', { projectId, settings: typed }));
+    } catch {
+        // The toast says why; what was typed isn't lost.
+        await editProjectSettings(projectId, typed);
+        return;
+    }
+    // Keys the user agreed to take from Vixen's own shortcuts.
+    await giveUpKeys(actions.takenKeys());
+    toast('Saved. Rules and actions apply now, the rest to new agents.');
+}
+
+/** A project's settings were saved: use them, and show its actions as they are now. */
+function takeSavedProject(project: Project): void {
+    agentState.projects = Agents.upsertById(agentState.projects, project);
+    renderSidePanel();
 }
 
 /**
@@ -2579,7 +2612,10 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
         agentState.diffError = null;
     }
     renderTaskList();
-    if (switching) void call('agent_opened', { id });
+    if (switching) {
+        void call('agent_opened', { id });
+        void loadRuns(id);
+    }
     // Show the task at once, with what is known of its conversation, so nothing typed or sent
     // while it loads goes to the task shown before.
     if (switching) renderAgentMain();
@@ -3565,6 +3601,8 @@ function bindAgentEvents(): void {
             if (agentState.view === 'changes') void loadDiff();
         }
         if (target.dataset.panelMenu && agent) openPanelMenu(target, agent);
+        const action = agent && target.dataset.runAction && listedFor(agent).find((candidate) => candidate.id === target.dataset.runAction);
+        if (action) runAction(agent, action);
         if (target.dataset.commentLine && agent) {
             const { commentPath: path = '', commentSide: side, commentCode: code = '' } = target.dataset;
             // Text already written for another line of this diff moves along rather than being lost.
@@ -3701,6 +3739,15 @@ function bindAgentEvents(): void {
         if (!need('#dialog').hidden || event.isComposing) return;
         // In the terminal, some keys are the terminal's own.
         const inTerminal = event.target instanceof Element && !!event.target.closest('.terminal-panel');
+        // The project's own come first: only a default a later Vixen added can have the same keys.
+        const own = need('#palette').hidden ? actionPressed(event, inTerminal) : null;
+        const opened = selectedAgent();
+        if (own && opened && !(agentState.openMenu === 'model' && Shortcuts.digitWithCommand(event) !== null)) {
+            event.preventDefault();
+            // Held down, it runs once.
+            if (!event.repeat) runAction(opened, own);
+            return;
+        }
         const action = inTerminal ? Shortcuts.inTerminal(event, currentShortcuts()) : Shortcuts.actionFor(event, currentShortcuts());
         if (!action) return;
         if (action === 'clear-terminal') {
@@ -4126,4 +4173,17 @@ ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
         : [];
 });
 
-export { addProjectAt, createProjectAt, newProject, agentState, initAgents, selectAgent, showEntry, showNewTask, takeProject };
+export {
+    addProjectAt,
+    createProjectAt,
+    newProject,
+    agentState,
+    initAgents,
+    renderSidePanel,
+    selectAgent,
+    selectedAgent as openAgent,
+    showEntry,
+    showNewTask,
+    takeProject,
+    takeSavedProject,
+};

@@ -339,6 +339,7 @@ impl AgentManager {
         self.kill(id);
         self.stop_dev_server(id);
         self.close_terminal(id);
+        self.stop_actions(id).await;
         if agent.role == Role::Reviewer {
             self.emit_archived(id, with_its_task);
             return Ok(None);

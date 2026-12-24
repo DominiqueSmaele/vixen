@@ -196,6 +196,11 @@ export function withShortcut(saved: SavedShortcuts, action: Action, keys: string
     return next;
 }
 
+/** What to save to bring the defaults back, except ones a project's action has: those stay cleared. */
+export function resetShortcuts(taken: string[]): SavedShortcuts {
+    return Object.fromEntries(SHORTCUTS.filter(({ action, keys }) => action !== 'settings' && taken.includes(keys)).map(({ action }) => [action, '']));
+}
+
 /** What an action is called, and its keys unless the user changes them. */
 export function labelOf(action: Action): string {
     return SHORTCUTS.find((shortcut) => shortcut.action === action)?.label ?? '';
