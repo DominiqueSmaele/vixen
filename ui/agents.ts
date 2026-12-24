@@ -415,19 +415,19 @@ function renderTaskList(): void {
 
     const layout = Agents.sidebarLayout(Agents.sectionFamilies(visible), !!agentState.search.trim(), agentState.selectedAgentId, agentState.groupsOpen);
     list.innerHTML = layout.top.length ? layout.top.map(familyHtml).join('') : '<div class="task-quiet">Nothing needs you right now.</div>';
-    const group = (key: 'working' | 'settled', label: string, families: Family[]) => {
+    const group = (key: 'working' | 'settled', label: string, icon: string, families: Family[]) => {
         if (families.length === 0) return '';
         const open = agentState.groupsOpen[key];
         return `
-            <div class="task-group ${open ? 'open' : ''}">
+            <div class="task-group task-group-${key} ${open ? 'open' : ''}">
                 <button class="task-group-head" data-toggle-group="${key}" aria-expanded="${open}">
-                    <span>${label}</span><span class="task-group-count">${families.length}</span>
+                    ${icon}<span>${label}</span><span class="task-group-count">${families.length}</span>
                     <span class="task-group-chevron">${agentIcons.chevron}</span>
                 </button>
                 ${open ? `<div class="task-group-list">${families.map(familyHtml).join('')}</div>` : ''}
             </div>`;
     };
-    groups.innerHTML = group('working', 'Working', layout.working) + group('settled', 'Settled', layout.settled) + lastGroups;
+    groups.innerHTML = group('working', 'Working', agentIcons.bot, layout.working) + group('settled', 'Settled', agentIcons.checkCircle, layout.settled) + lastGroups;
 }
 
 /** The Archived group: closed unless opened, and open on its own for a search it has hits for. */
