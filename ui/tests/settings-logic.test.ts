@@ -54,6 +54,7 @@ test('ports must be whole numbers between 1024 and 65535', () => {
 
 test('the option lists match what the backend accepts', () => {
     expect(logic.appearances.map((o) => o.value)).toStrictEqual(['system', 'light', 'dark']);
+    expect(logic.terminalPositions.map((o) => o.value)).toStrictEqual(['side', 'bottom']);
     expect(logic.permissionModes.map((o) => o.value)).toStrictEqual(['plan', 'auto', 'acceptEdits', 'default', 'allowAll']);
     expect(logic.claudeCodeTools.map((o) => o.value)).toStrictEqual(['own', 'vixen']);
 });

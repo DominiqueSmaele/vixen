@@ -1238,6 +1238,25 @@ export function copyableText(entry: Entry | undefined): string | null {
     return entry.text.trim() ? entry.text : null;
 }
 
+export interface FinishStep {
+    /** What `handleAction` runs. */
+    action: 'commit' | 'pull-request' | 'merge';
+    label: string;
+}
+
+/**
+ * What clicking the row that finishes a task does: the usual next step for where its work goes.
+ * The row's menu has the others. `scratch` is a task without a project, which has nowhere to push to.
+ */
+export function finishStep(agent: Pick<AgentView, 'role' | 'pull_request'> & { pull_request_watch?: AgentView['pull_request_watch'] }, scratch: boolean): FinishStep {
+    if (agent.role === 'worker') return { action: 'merge', label: 'Commit & merge' };
+    if (scratch) return { action: 'commit', label: 'Commit' };
+    if (!agent.pull_request) return { action: 'pull-request', label: 'Commit, push & PR' };
+    // Vixen doesn't push to a pull request that was merged or closed.
+    if (['MERGED', 'CLOSED'].includes(agent.pull_request_watch?.state ?? '')) return { action: 'commit', label: 'Commit' };
+    return { action: 'pull-request', label: 'Commit & push' };
+}
+
 /** Whether the task merges on its own once ready, the given way: after a review or without one. */
 export function mergesWhenReady(agent: Pick<AgentView, 'merge_when_ready'>, review: boolean): boolean {
     const wish = agent.merge_when_ready;

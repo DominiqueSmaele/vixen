@@ -113,6 +113,10 @@ auto_start_dev_servers: boolean,
  */
 runtime_context: boolean, editor: string, terminal: string, 
 /**
+ * Where the built-in terminal opens: one of `TERMINAL_POSITIONS`. Older settings get the side.
+ */
+terminal_position: string, 
+/**
  * Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
  */
 sound: string, 

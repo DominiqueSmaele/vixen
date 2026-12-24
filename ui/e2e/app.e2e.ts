@@ -688,6 +688,36 @@ test('the terminal opens with ⌘J, runs what is typed, and starts again after i
     expect((await page.calls('open_terminal')).length).toBe(2);
 });
 
+test('Settings moves the terminal below the conversation and back, with the same shell', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.querySelector('#terminal-panel .xterm')`, 'the terminal');
+    const side = await page.box('#terminal-panel');
+    expect(side.x, 'beside the conversation by default').toBeGreaterThanOrEqual((await page.box('.agent-column')).x + (await page.box('.agent-column')).width - 1);
+
+    const pick = async (position: string) => {
+        await page.click('.nav-item[data-view="settings"]');
+        await page.click(`[data-pref="terminal_position"][data-value="${position}"]`);
+        await page.waitFor(`document.querySelector('[data-pref="terminal_position"][data-value="${position}"]').getAttribute('aria-checked') === 'true'`, 'the choice to show');
+        await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.terminal_position === '${position}'`, 'the choice to be saved');
+        await openTask(page, 'ready');
+        await page.waitFor(`document.querySelector('#terminal-panel .xterm')`, 'the terminal again');
+        // The view slides in a few pixels as it opens.
+        await page.waitFor(`document.getAnimations().every((animation) => animation.animationName !== 'fade-in')`, 'the view to finish opening');
+    };
+    await pick('bottom');
+    const [column, below] = [await page.box('.agent-column'), await page.box('#terminal-panel')];
+    expect(below.y, 'under the conversation').toBeGreaterThanOrEqual(column.y + column.height - 1);
+    expect(below.width, 'as wide as the conversation').toBeCloseTo(column.width, 0);
+    expect(below.y + below.height, 'inside the window').toBeLessThanOrEqual(801);
+    expect(await page.visible('#agent-input')).toBe(true);
+
+    await pick('side');
+    expect((await page.box('#terminal-panel')).x).toBeCloseTo(side.x, 0);
+    expect((await page.calls('open_terminal')).length, 'one shell all along').toBe(1);
+});
+
 test('in the terminal ⌘K clears it rather than opening the palette, and ⌘. doesn’t stop the agent', async () => {
     const working = agent({ id: 'busy', project_id: 'shop', title: 'Speed up the cart', status: 'working', running: true, base_commit: 'abc' });
     const page = await open({ agents: [working] });
@@ -3368,7 +3398,7 @@ function kept(id: string, side: 'before' | 'after', page: string, image: string)
     return { kind: 'tool', id, name: 'browser_screenshot', summary: `${page}, ${side}`, input: {}, output: 'Taken', is_error: false, image, compared: { side, page } };
 }
 
-test('before and after pictures get a view where a slider moves between them', async () => {
+test('before and after pictures show side by side, each labelled, with what changed outlined, or under a slider', async () => {
     const restyled = agent({ id: 'restyled', project_id: 'shop', title: 'Restyle the checkout', status: 'idle' });
     const transcript = [{ kind: 'user', text: 'Restyle the checkout.' } satisfies Entry, kept('t1', 'before', 'Checkout', '/compare-before.jpg')];
     const page = await open({ agents: [restyled], transcripts: { restyled: transcript } });
@@ -3378,7 +3408,22 @@ test('before and after pictures get a view where a slider moves between them', a
     expect(await page.text('.compare-head')).toContain('No after picture yet');
 
     await page.emit('agent-entry', { agent_id: 'restyled', index: 2, entry: kept('t2', 'after', 'checkout', '/compare-after.jpg') });
+    await page.waitFor(`document.querySelectorAll('.compare-pair .compare-after .compare-mark').length > 0`, 'what changed to be outlined');
+    expect(await page.text('.compare-note')).toMatch(/changes? outlined/);
+    for (const side of ['before', 'after']) {
+        const [tag, picture] = [await page.box(`.compare-tag.${side}`), await page.box(`.compare-${side} img`)];
+        expect((await page.text(`.compare-tag.${side}`)).toLowerCase()).toBe(side);
+        expect(tag.y + tag.height, `${side} is named right above its picture`).toBeLessThanOrEqual(picture.y);
+    }
+    const [one, other] = [await page.box('.compare-before'), await page.box('.compare-after')];
+    expect(other.x >= one.x + one.width || other.y >= one.y + one.height, 'neither picture covers the other').toBe(true);
+    await page.click('.compare-before img');
+    await page.waitFor(`document.querySelector('.image-preview')`, 'the picture to open large');
+    await page.press('Escape');
+
+    await page.click('[data-compare-mode="slider"]');
     await page.waitFor(`[...document.querySelectorAll('.compare-stage img')].filter((image) => image.naturalWidth > 0).length === 2`, 'both pictures');
+    expect(await page.text('.compare-stage'), 'named on the pictures here').toMatch(/Before\s+After/);
     const [before, after, stage] = [await page.box('.compare-before img'), await page.box('.compare-after img'), await page.box('.compare-stage')];
     expect([after.x, after.y, after.width], 'the pictures lie exactly on each other').toEqual([before.x, before.y, before.width]);
     expect(stage.height, 'as tall as the taller one').toBeGreaterThanOrEqual(after.height);
@@ -3407,6 +3452,7 @@ test('before and after pictures get a view where a slider moves between them', a
     expect(await split()).toBeCloseTo(left, 3);
     await page.click('#view-tabs [data-agent-view="chat"]');
     await page.waitFor(`document.querySelector('.composer')`, 'the conversation');
+    expect(await page.text('#agent-body'), 'the conversation names them too').toMatch(/Before · Checkout/);
     await page.click('#view-tabs [data-agent-view="compare"]');
     await page.waitFor(`document.querySelector('.compare-after img')?.naturalWidth > 0`, 'the pictures again');
     expect(await split()).toBeCloseTo(left, 3);
@@ -3761,4 +3807,44 @@ test('going on after the Claude limit is on until turned off in Settings', async
     await page.waitFor(`window.vixenFake.callsOf('save_preferences').length > 0`, 'the setting to be saved');
     const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { continue_after_limit: boolean } };
     expect(saved.preferences.continue_after_limit).toBe(false);
+});
+
+test('the finish row opens a pull request in one click, once at a time, then pushes to it', async () => {
+    const page = await open({}, { width: 1240, height: 800 });
+    await openTask(page, 'ready');
+    const main = '.panel-split > [data-action]';
+    expect(await page.text(main)).toBe('Commit, push & PR');
+    expect(await page.clipped('#side-panel .panel-split')).toEqual([]);
+    await page.eval(`window.vixenFake.hold('open_pull_request')`);
+    await page.click(main);
+    await page.waitFor(`document.querySelector('#dialog-body textarea')?.value.startsWith('Add a confirmation page')`, 'the written title');
+    expect(await page.calls('open_pull_request'), 'nothing is pushed before the user confirms').toEqual([]);
+    await page.clickText('#dialog-actions button', 'Open pull request');
+    await page.waitFor(`window.vixenFake.callsOf('open_pull_request').length === 1`, 'the pull request');
+    expect(await page.eval(`!!document.querySelector('.panel-split')`), 'nothing to click meanwhile').toBe(false);
+    expect(await page.eval(`document.querySelector('[data-panel-menu="finish"]').disabled`)).toBe(true);
+    await page.eval(`window.vixenFake.release('open_pull_request')`);
+    await page.waitFor(`document.querySelector('${main}')`, 'the row to be offered again');
+
+    const ready = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_agents')`)).find((task) => task.id === 'ready');
+    const opened = { ...ready, status: 'idle', pull_request: 'https://github.com/acme/shop/pull/7' };
+    await page.emit('agent-changed', opened);
+    await page.waitFor(`document.querySelector('${main}')?.innerText.trim() === 'Commit & push'`, 'the row to push to the pull request');
+    await page.emit('agent-changed', { ...opened, status: 'working', running: true });
+    await page.waitFor(`document.querySelector('${main}')?.disabled`, 'the row to wait for the agent');
+    expect(await page.eval(`document.querySelector('[data-panel-menu="finish"]').disabled`), 'its menu still opens').toBe(false);
+});
+
+test('the finish row is offered again after its action fails', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.eval(`window.vixenFake.refuse('open_pull_request', 'This project has no remote to push to.', 1)`);
+    const main = '.panel-split > [data-action="pull-request"]';
+    await page.click(main);
+    await page.waitFor(`document.querySelector('#dialog-body textarea')?.value.startsWith('Add a confirmation page')`, 'the written title');
+    await page.clickText('#dialog-actions button', 'Open pull request');
+    await page.waitFor(`document.querySelector('#toasts')?.innerText.includes('no remote to push to')`, 'why it failed');
+    await page.waitFor(`document.querySelector('${main}')?.disabled === false`, 'the row to be offered again');
+    // Seen: an error still on the page fails the test.
+    await page.eval(`document.querySelector('.toast.error').remove()`);
 });

@@ -47,6 +47,12 @@ const appearances = [
     { value: 'dark', label: 'Dark' },
 ];
 
+/** Where the built-in terminal opens in a task. */
+const terminalPositions = [
+    { value: 'side', label: 'Side' },
+    { value: 'bottom', label: 'Bottom' },
+];
+
 /** The built-in provider: agents run with however Claude Code is signed in. */
 const CLAUDE_CODE = 'claude_code';
 
@@ -630,6 +636,7 @@ export {
     parseRelayPort,
     relayHelp,
     appearances,
+    terminalPositions,
     efforts,
     webSearchOptions,
     webSearchHelp,

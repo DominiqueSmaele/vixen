@@ -3471,7 +3471,7 @@ svg.provider-icon.plain {
     pointer-events: none;
 }
 
-/* The conversation, and the terminal beside it. */
+/* The conversation, and the terminal beside it or below it. */
 .agent-split {
     flex: 1;
     min-height: 0;
@@ -3493,6 +3493,21 @@ svg.provider-icon.plain {
     min-height: 0;
     border-left: 1px solid var(--border);
     background: var(--surface);
+}
+
+.agent-split.terminal-below {
+    flex-direction: column;
+}
+
+.terminal-below > .agent-column {
+    min-height: 0;
+}
+
+.terminal-below > .terminal-panel {
+    width: auto;
+    height: clamp(160px, 36%, 420px);
+    border-top: 1px solid var(--border);
+    border-left: 0;
 }
 
 .terminal-head {
@@ -3648,6 +3663,7 @@ svg.provider-icon.plain {
 /* Images in the conversation open large on a click: see ui/image-preview.ts. */
 .message-image,
 .tool-image,
+.compare-pair img,
 .composer-image img {
     cursor: zoom-in;
 }
@@ -4373,6 +4389,20 @@ button.panel-row:hover {
     transform: rotate(90deg);
 }
 
+/* A row that does one thing when clicked, with a chevron beside it for the others. */
+.panel-split {
+    display: flex;
+    gap: 1px;
+}
+
+.panel-split > .panel-row:first-child {
+    flex: 1;
+}
+
+.panel-split > .panel-split-more {
+    flex-shrink: 0;
+}
+
 .panel-row:disabled .panel-value .spinner {
     opacity: 1;
 }
@@ -4979,7 +5009,7 @@ button.panel-row:hover {
     margin: 0;
 }
 
-/* Before and after: a page's two pictures on top of each other, with a slider between them. */
+/* Before and after: a page's two pictures next to each other, or on top of each other with a slider. */
 
 .comparisons {
     display: flex;
@@ -4990,25 +5020,23 @@ button.panel-row:hover {
     padding: 12px 24px 32px;
 }
 
+.compare-modes {
+    align-self: flex-end;
+}
+
+.compare-modes + .compare {
+    margin-top: -12px;
+}
+
 .compare-head {
-    display: grid;
-    grid-template-columns: 1fr minmax(0, auto) 1fr;
+    display: flex;
     align-items: baseline;
-    gap: 12px;
+    gap: 8px;
     margin-bottom: 8px;
 }
 
-.compare-side {
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: 600;
-}
-
-.compare-side:last-child {
-    text-align: right;
-}
-
 .compare-page {
+    min-width: 0;
     margin: 0;
     overflow: hidden;
     font-size: 13px;
@@ -5017,11 +5045,87 @@ button.panel-row:hover {
     white-space: nowrap;
 }
 
-.compare-missing {
-    margin-left: 8px;
+.compare-note {
+    flex-shrink: 0;
     color: var(--muted);
     font-size: 12px;
-    font-weight: 400;
+}
+
+.compare figure,
+.tool-shot {
+    min-width: 0;
+    margin: 0;
+}
+
+/* Which picture is which: grey for before, the accent for after. */
+.compare-tag {
+    display: block;
+    width: fit-content;
+    max-width: 100%;
+    margin-bottom: 6px;
+    padding: 2px 9px;
+    overflow: hidden;
+    border-radius: 6px;
+    background: #55555f;
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.compare-tag.after {
+    background: #5b47e0;
+}
+
+.tool-shot {
+    max-width: 360px;
+}
+
+/* Under each other where two wouldn't be wide enough to read. */
+.compare-pair {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
+    align-items: start;
+    gap: 16px;
+}
+
+.compare-picture {
+    position: relative;
+}
+
+.compare-picture img {
+    display: block;
+    width: 100%;
+}
+
+.compare-pair .compare-picture {
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+}
+
+/* What changed, framed just outside it. Clicks go through to the picture. */
+.compare-mark {
+    position: absolute;
+    border-radius: 2px;
+    outline: 2px solid #f59e0b;
+    outline-offset: 2px;
+    pointer-events: none;
+}
+
+.compare-stage .compare-tag {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    z-index: 1;
+    margin: 0;
+    box-shadow: var(--shadow-md);
+}
+
+.compare-stage .compare-tag.after {
+    right: 10px;
+    left: auto;
 }
 
 /* Clipped rather than hidden: the handle sticks to the window that scrolls, not to this. */
@@ -5037,20 +5141,18 @@ button.panel-row:hover {
 }
 
 .compare-stage img {
-    display: block;
-    width: 100%;
     -webkit-user-select: none;
     user-select: none;
 }
 
 /* Both start at the top left, at the same width: a page that grew longer still lines up. */
-.compare-before,
-.compare-after {
+.compare-stage > figure {
+    position: relative;
     grid-area: 1 / 1;
 }
 
 /* As tall as the taller picture, so a shorter after doesn't show the before under it. */
-.compare-after {
+.compare-stage > .compare-after {
     background: var(--surface-2);
     clip-path: inset(0 0 0 var(--split));
 }
