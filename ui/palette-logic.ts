@@ -8,6 +8,7 @@ import type { FoundProject } from './rust/FoundProject.ts';
 import type { ProjectAction } from './rust/ProjectAction.ts';
 import type { Project } from './rust/Project.ts';
 import { keysOfAction } from './actions-logic.ts';
+import type { SettingRow } from './settings-search-logic.ts';
 import type { Shortcuts } from './shortcuts-logic.ts';
 
 /** What choosing an item does. */
@@ -18,6 +19,7 @@ export type Target =
     | { kind: 'entry'; id: string; entry: number }
     | { kind: 'run-action'; id: string }
     | { kind: 'code-map'; id: string; name: string }
+    | { kind: 'setting'; row: SettingRow }
     | { kind: 'found'; path: string }
     | { kind: 'folder'; path: string; repository: boolean }
     | { kind: 'create'; path: string }
@@ -109,7 +111,8 @@ function speaker(who: string): string {
 /**
  * What ⌘K offers: the project's actions for the open task, Vixen's own, a new task in each
  * project, and the tasks themselves. Archived tasks, and the places in conversations that
- * mention the query, only show for a search.
+ * mention the query, only show for a search. So do `settings`, the few that match it: they come
+ * last, and always fit.
  */
 function mainItems(
     shortcuts: Shortcuts,
@@ -119,6 +122,7 @@ function mainItems(
     archived: ArchivedTask[] = [],
     hits: ConversationHit[] = [],
     ownActions: ProjectAction[] = [],
+    settings: Item[] = [],
 ): Item[] {
     const actions = actionsWith(shortcuts);
     const ownItems = ownActions.map((action): Item => ({
@@ -188,7 +192,9 @@ function mainItems(
         ...narrow(taskItems, query),
         ...narrow(archivedItems, query),
         ...hitItems,
-    ].slice(0, MOST);
+    ]
+        .slice(0, MOST - settings.length)
+        .concat(settings);
 }
 
 /** A typed path rather than a name: it starts at the top or at home. */

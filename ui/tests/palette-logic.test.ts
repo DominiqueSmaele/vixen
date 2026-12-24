@@ -158,3 +158,15 @@ test('⌘K shows the shortcuts as the user changed them', () => {
     const shown = Object.fromEntries(Palette.mainItems(changed, [], [], '').map((item) => [item.key, item.shortcut]));
     expect([shown.mail, shown.services, shown.webhooks]).toEqual(['⇧⌘E', '', '⌘4']);
 });
+
+test('settings come last in ⌘K, and never push a task out of a list that fits', () => {
+    const row = { id: 'x', section: 'git', sectionLabel: 'Git', provider: '', group: 'Git', label: 'Merge checkout', help: '', choices: [], words: '' };
+    const setting = { key: 'setting:x', group: 'Settings', label: row.label, hint: 'Git', shortcut: '', target: { kind: 'setting' as const, row } };
+    const labels = Palette.mainItems(shortcuts, projects, agents, 'checkout', [], [], [], [setting]).map((item) => item.label);
+    expect(labels).toEqual(['Fix the checkout total', 'Explain how checkout works', 'Merge checkout']);
+
+    const many = Array.from({ length: 80 }, (_, index) => agent({ id: `t${index}`, project_id: 'shop', title: `Checkout ${index}` }));
+    const items = Palette.mainItems(shortcuts, projects, many, 'checkout', [], [], [], [setting]);
+    expect(items).toHaveLength(50);
+    expect(items.at(-1)?.label, 'still there under a long list').toBe('Merge checkout');
+});

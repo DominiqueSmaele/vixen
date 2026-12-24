@@ -16,10 +16,10 @@ export function schedulesHtml(schedules: ScheduleView[], projects: Project[]): s
     const projectName = (id: string) => projects.find((project) => project.id === id)?.name ?? null;
     const rows = schedules.map(
         (schedule) => `
-            <div class="settings-row" data-schedule="${escapeHtml(schedule.id)}">
+            <div class="settings-row" data-schedule="${escapeHtml(schedule.id)}" data-row="schedule:${escapeHtml(schedule.id)}">
                 <div class="settings-text">
                     <div class="settings-label">${escapeHtml(schedule.name)}</div>
-                    <div class="settings-help ${schedule.last_error ? 'error-text' : ''}">${escapeHtml(scheduleSummary(schedule, projectName(schedule.project_id), now))}</div>
+                    <div class="settings-help ${schedule.last_error ? 'error-text' : ''}" data-unsearched>${escapeHtml(scheduleSummary(schedule, projectName(schedule.project_id), now))}</div>
                 </div>
                 <div class="settings-control schedule-actions">
                     <button class="button" type="button" data-schedule-run="${escapeHtml(schedule.id)}">Run Now</button>
@@ -29,7 +29,7 @@ export function schedulesHtml(schedules: ScheduleView[], projects: Project[]): s
             </div>`,
     );
     const add = `
-        <div class="settings-row">
+        <div class="settings-row" data-row="new-schedule" data-words="cron recurring repeat automatic">
             <div class="settings-text">
                 <div class="settings-label">${schedules.length ? 'Another schedule' : 'Schedules'}</div>
                 <div class="settings-help">${projects.length ? 'Start a task from a prompt every hour, day or week.' : 'Add a project first, to schedule tasks in it.'}</div>

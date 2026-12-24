@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import type { Scenario } from './fake-backend.ts';
 import type { Entry } from '../rust/Entry.ts';
 import type { ProjectAction } from '../rust/ProjectAction.ts';
-import { agent, archivedTask, kind, model, project, provider } from '../tests/fixtures.ts';
+import { agent, archivedTask, kind, model, project, provider, searchService } from '../tests/fixtures.ts';
 import { Chrome, type Page, startUi, type Viewport } from './harness.ts';
 
 let server: ViteDevServer;
@@ -4807,4 +4807,407 @@ test('⌘K still shows a tool call it found in a conversation that hides them', 
     await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Edit: server.js')`, 'the call');
     await page.press('Enter');
     await page.waitFor(`document.querySelector('.transcript > .found.tool-group.open .tool')?.offsetParent`, 'the call, lit up');
+});
+
+// ---- Searching Settings ---------------------------------------------------------------
+
+/** Open Settings and type `query` in its search field. */
+async function searchSettings(page: Page, query: string): Promise<void> {
+    if (!(await page.visible('#settings-search'))) await page.click('.nav-item[data-view="settings"]');
+    await page.click('#settings-search');
+    await page.type(query);
+}
+
+/** The labels of the settings found, in order. */
+const settingsFound = (page: Page) => page.eval<string[]>(`[...document.querySelectorAll('.settings-result-label')].map((label) => label.innerText)`);
+const litRow = `document.querySelector('#settings-content .lit .settings-label')?.innerText`;
+
+/** Settings with every row it can have: each provider, service and list set up. Everything the user would keep private has "zqx" in it. */
+const fullSettings = (phone: 'ntfy' | 'pushover', update: Scenario['update'] = {}): Scenario => ({
+    preferences: {
+        phone,
+        writing_style: 'own',
+        web_search: 'brave',
+        delete_archived_after: '30',
+        instructions: 'zqx instructions',
+        writing_instructions: 'zqx writing',
+        branch_prefix: 'zqx/',
+        code_font: 'zqx Mono',
+    },
+    keeps: { old: 'Its work isn’t merged.' },
+    update,
+    archived: [archivedTask({ id: 'old', project_id: 'shop', title: 'zqx spike', archived: { at: '2020-01-01T10:00:00+01:00', work: null } })],
+    kinds: [
+        kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true }),
+        kind({ id: 'openrouter', name: 'OpenRouter', auth: 'bearer', api: 'open_ai', key_url: 'https://openrouter.ai/keys', default_base_url: 'https://openrouter.ai/api' }),
+        kind({ id: 'mistral', name: 'Mistral', auth: 'bearer', api: 'open_ai' }),
+    ],
+    providers: [
+        provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '', models: ['opus'], available: [model('opus', 'Opus')] }),
+        provider({ id: 'router', key_hint: 'zqxk', base_url: 'https://zqx.example.com', models: ['kimi'], available: [model('kimi', 'Kimi K2')] }),
+        provider({ id: 'mistral', kind: 'mistral', name: 'Mistral', key_hint: '' }),
+    ],
+    clis: [{ provider: 'codex', name: 'Codex', path: '/opt/zqx/codex', help: 'Signed in with ChatGPT.' }],
+    schedules: [
+        {
+            id: 'nightly',
+            name: 'Nightly tidy',
+            project_id: 'shop',
+            prompt: 'zqx prompt',
+            repeat: 'daily',
+            time: '09:00',
+            weekday: 1,
+            on: true,
+            overlap: false,
+            created_at: '2026-12-18T10:00:00+01:00',
+            next_run: '2026-12-19T09:00:00+01:00',
+            last_run: null,
+            last_error: 'zqx went wrong',
+            last_agent: null,
+            last_skipped: null,
+        },
+    ],
+    settings: {
+        search_services: [searchService('brave', 'Brave', 'zqxb'), searchService('tavily', 'Tavily')],
+        linear_key_hint: 'zqxl',
+        phone: { ntfy: { hint: 'ntfy.sh/…zqx', error: '' }, pushover: { hint: '…zqx', error: 'zqx was refused.' } },
+        relay: { host: 'smtp.zqx.com', port: 587, security: 'tls', username: 'zqx-user', from: 'zqx@example.com', last_to: 'zqx@example.com' },
+        relay_password: true,
+        templates: [
+            { name: 'Review', text: 'zqx template' },
+            { name: 'Release', text: 'zqx template' },
+        ],
+        worktree_root: '/Users/zqx/worktrees',
+        data_dir: '/Users/zqx/data',
+        claude_path: '/opt/zqx/claude',
+        mail_api: 'http://127.0.0.1:2580/zqx/api/mails',
+    },
+});
+
+/** ngrok as the tunnel, which has fields of its own. */
+async function useNgrok(page: Page): Promise<void> {
+    await page.eval(
+        `window.__TAURI__.core.invoke('save_webhook_settings', { settings: { provider: 'ngrok', ngrok_domain: 'zqx.ngrok.app', expose_subdomain: 'zqx', expose_domain: '' }, ngrokKey: 'zqx' })`,
+    );
+    await page.emit('webhooks-changed', await page.eval(`window.__TAURI__.core.invoke('webhook_status')`));
+}
+
+test('a setting in another section is found by a choice it has, and picking it opens, scrolls to and lights up its row', async () => {
+    const page = await open({}, { width: 1240, height: 560 });
+    await searchSettings(page, 'SQUASH');
+    expect(await settingsFound(page)).toEqual(['Merge pull requests']);
+    expect(await page.text('#settings-results h2')).toBe('Git');
+    expect(await page.eval(`[...document.querySelectorAll('#settings-results mark')].map((mark) => mark.innerText)`)).toEqual(['Squash']);
+    await page.click('.settings-result');
+    await page.waitFor(`${litRow} === 'Merge pull requests'`, 'the row to light up');
+    expect(await page.text('.settings-nav-item.active')).toBe('Git');
+    expect(await page.eval(`document.querySelector('#settings-search').value`), 'the search is over').toBe('');
+
+    await searchSettings(page, 'crash');
+    await page.press('Enter');
+    await page.waitFor(`${litRow} === 'Error reports'`, 'a row at the end of a long section');
+    expect(await page.onTop('#settings-content .lit .toggle'), 'scrolled into view').toBe(true);
+    await page.waitFor(`!document.querySelector('.lit')`, 'the light to go out');
+    expect(await page.calls('save_preferences'), 'searching saves nothing').toEqual([]);
+});
+
+test('settings are found by words people use for them', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    const first: Record<string, string> = {
+        'dark mode': 'Appearance',
+        keybinding: 'Keyboard shortcuts',
+        'font size': 'Interface text',
+        'force résumé': '',
+        topic: 'Phone',
+        iphone: 'Phone',
+        telemetry: 'Error reports',
+        'subdomain tunnel': 'Tunnel',
+        cron: 'Schedules',
+    };
+    for (const [query, label] of Object.entries(first)) {
+        await searchSettings(page, query);
+        expect((await settingsFound(page))[0] ?? '', query).toBe(label);
+        if (query === 'font size') expect(await settingsFound(page)).toEqual(['Interface text', 'Code text', 'Terminal text']);
+        await page.press('Escape');
+    }
+});
+
+test('the search works with the keyboard alone, and Enter changes nothing in the row it opens', async () => {
+    const page = await open({ preferences: { shortcuts: { 'find-task': '⌘E' } } });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.press('f', { meta: true });
+    expect(await page.eval(`document.activeElement?.id`), '⌘F no longer searches').not.toBe('settings-search');
+    await page.press('e', { meta: true });
+    await page.waitFor(`document.activeElement?.id === 'settings-search'`, 'the changed shortcut to focus the field');
+    expect(await page.eval(`document.activeElement.title`)).toBe('Search settings (⌘E)');
+
+    await page.type('terminal');
+    const found = await settingsFound(page);
+    expect(found.length).toBeGreaterThan(3);
+    const active = `document.getElementById(document.querySelector('#settings-search').getAttribute('aria-activedescendant'))`;
+    const activeLabel = `${active}.querySelector('.settings-result-label').innerText`;
+    expect(await page.eval(activeLabel)).toBe(found[0]);
+    expect(await page.eval(`document.querySelector('#settings-search').getAttribute('aria-expanded')`)).toBe('true');
+    await page.press('ArrowDown');
+    expect(await page.eval(activeLabel)).toBe(found[1]);
+    expect(await page.eval(`${active}.getAttribute('aria-selected')`)).toBe('true');
+    await page.press('ArrowUp');
+    await page.press('ArrowUp');
+    expect(await page.eval(activeLabel), 'around to the last').toBe(found.at(-1));
+    await page.press('Escape');
+
+    // A row whose first control is a switch.
+    await page.type('sandbox commands');
+    await page.press('Enter');
+    await page.waitFor(`${litRow} === 'Sandbox commands'`, 'the row');
+    expect(await page.eval(`document.activeElement.querySelector('.settings-label')?.innerText`), 'the row has the keyboard').toBe('Sandbox commands');
+    await page.press('Tab');
+    expect(await page.eval(`document.activeElement.dataset.togglePref`), 'and Tab goes on to its switch').toBe('sandbox');
+    expect(await page.calls('save_preferences')).toEqual([]);
+});
+
+test('Escape clears the settings search first, back where the section was, and only then closes a menu', async () => {
+    const page = await open({}, { width: 1240, height: 600 });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.eval(`document.querySelector('[data-dropdown="editor"]').click()`);
+    const scrolled = `document.querySelector('#view-settings .page-body').scrollTop`;
+    const before = await page.eval<number>(scrolled);
+    expect(before).toBeGreaterThan(0);
+    await page.press('f', { meta: true });
+    await page.type('mail');
+    expect(await page.visible('#settings-content')).toBe(false);
+    await page.press('Escape');
+    expect(await page.eval(`document.querySelector('#settings-search').value`)).toBe('');
+    expect(await page.eval(`document.activeElement.id`), 'ready to type again').toBe('settings-search');
+    expect(await page.visible('.dropdown.open'), 'the menu is still open').toBe(true);
+    expect(await page.eval<number>(scrolled)).toBe(before);
+    await page.press('Escape');
+    expect(await page.visible('.dropdown.open')).toBe(false);
+});
+
+for (const scheme of ['light', 'dark'] as const) {
+    test(`settings found fit a narrow window and read well in ${scheme}, and a search without results says so`, async () => {
+        for (const width of [940, 800]) {
+            await page?.close();
+            const narrow = await open({ preferences: { interface_size: 16, appearance: scheme } }, { width, height: 560, scheme });
+            await searchSettings(narrow, 'tasks');
+            expect((await settingsFound(narrow)).length).toBeGreaterThan(5);
+            const cut = `[...document.querySelectorAll('.settings-result *, #settings-results h2, #settings-search')].filter((part) => part.scrollWidth > part.clientWidth + 1 && getComputedStyle(part).display !== 'inline').map((part) => part.innerText)`;
+            expect(await narrow.eval(cut)).toEqual([]);
+            expect(await narrow.overflowsSideways()).toBe(false);
+            expect(await narrow.hardToRead('#settings')).toEqual([]);
+            await narrow.press('Escape');
+            await narrow.type(`<b>${'nothing'.repeat(20)}`);
+            expect(await narrow.text('#settings-search-status')).toBe(`No settings match “<b>${'nothing'.repeat(20)}”.`);
+            expect(await narrow.eval(`document.querySelector('#settings-search-status').scrollWidth <= document.querySelector('.settings-main').clientWidth`)).toBe(true);
+            await narrow.press('Enter');
+            expect(await narrow.visible('#settings-search-status'), 'Enter without results does nothing').toBe(true);
+        }
+    });
+}
+
+/**
+ * Search for each row of each section by its label and pick it. Gives what is wrong: a row that
+ * isn't found or that a result doesn't lead to, two with the same id, and a control outside every row,
+ * which the search can't know of.
+ */
+const walkSettings = `(() => {
+    const wrong = [];
+    let walked = 0;
+    const rows = '.settings-row:not(.storage-row), .provider-head, .settings-section-head';
+    const field = document.querySelector('#settings-search');
+    const search = (query) => { field.value = query; field.dispatchEvent(new Event('input', { bubbles: true })); };
+    const labelOf = (row) => {
+        const label = row.querySelector('.settings-label')?.cloneNode(true);
+        label?.querySelectorAll('[data-unsearched]').forEach((part) => part.remove());
+        return row.dataset.label ?? label?.textContent.replace(/\\s+/g, ' ').trim() ?? '';
+    };
+    const cards = () => [...document.querySelectorAll('#settings-content .provider-card')].map((card) => card.dataset.provider);
+    const walk = (section, open) => {
+        const show = () => {
+            document.querySelector('[data-section="' + section + '"]').click();
+            if (open && !document.querySelector('.provider-card.open[data-provider="' + open + '"]')) document.querySelector('[data-provider-open="' + open + '"]').click();
+        };
+        show();
+        const loose = [...document.querySelectorAll('#settings-content :is(button, input:not([type="hidden"]), textarea)')].filter((control) => !control.closest(rows + ', .storage-row, .model-list, .provider-footer'));
+        wrong.push(...loose.map((control) => 'outside every row in ' + section + ': ' + control.outerHTML.slice(0, 120)));
+        const count = document.querySelectorAll('#settings-content :is(' + rows + ')').length;
+        if (!count) wrong.push('no rows in ' + section);
+        for (let at = 0; at < count; at++) {
+            show();
+            const row = document.querySelectorAll('#settings-content :is(' + rows + ')')[at];
+            const label = labelOf(row);
+            const inCard = row.closest('.provider-body') ? open : '';
+            walked++;
+            search(label);
+            // Every result with this label, picked in turn: one has to lead to this very row.
+            const results = [...document.querySelectorAll('.settings-result')].map((result, index) => [result.querySelector('.settings-result-label').textContent, index]).filter(([text]) => text === label);
+            const led = results.some(([, index]) => {
+                search(label);
+                document.querySelectorAll('.settings-result')[index].click();
+                const lit = document.querySelectorAll('#settings-content .lit');
+                if (lit.length !== 1) wrong.push('leads nowhere: ' + section + ' › ' + label);
+                const now = document.querySelectorAll('#settings-content :is(' + rows + ')');
+                const same = document.querySelector('.settings-nav-item.active').dataset.section === section && lit[0] && labelOf(lit[0]) === label;
+                return same && (!inCard || lit[0].closest('.provider-card').dataset.provider === inCard) && (section === 'providers' || now[at] === lit[0]);
+            });
+            if (!led) wrong.push('not found: ' + section + ' › ' + (label || row.outerHTML.slice(0, 120)));
+        }
+    };
+    for (const section of [...document.querySelectorAll('[data-section]')].map((item) => item.dataset.section)) {
+        if (section !== 'providers') { walk(section, ''); continue; }
+        document.querySelector('[data-section="providers"]').click();
+        for (const card of ['', ...cards()]) walk('providers', card);
+    }
+    return { wrong, walked };
+})()`;
+
+const states: [string, Scenario][] = [
+    ['nothing set up', {}],
+    ['everything set up and ntfy as the phone’s app', fullSettings('ntfy')],
+    ['Pushover, in a development build', fullSettings('pushover', { supported: false })],
+];
+for (const [name, scenario] of states) {
+    test(`every setting drawn can be found and leads to its row, with ${name}`, async () => {
+        const page = await open(scenario);
+        await page.click('.nav-item[data-view="settings"]');
+        if (scenario.settings) await useNgrok(page);
+        const { wrong, walked } = await page.eval<{ wrong: string[]; walked: number }>(walkSettings);
+        expect(wrong, 'give a new setting a .settings-row with a label, as rowHtml does, and a key if its label isn’t the only one').toEqual([]);
+        expect(walked).toBeGreaterThan(60);
+        expect(await page.calls('save_preferences')).toEqual([]);
+    });
+}
+
+for (const phone of ['ntfy', 'pushover'] as const) {
+    test(`keys, addresses, prompts and paths are never found or shown by the settings search, with ${phone}`, async () => {
+        const page = await open(fullSettings(phone));
+        await page.click('.nav-item[data-view="settings"]');
+        await useNgrok(page);
+        await page.click('[data-section="tools"]');
+        await page.click('[data-linear-key-form] input');
+        await page.type('zqxTyped');
+        await searchSettings(page, 'zqx');
+        expect(await settingsFound(page)).toEqual([]);
+        await page.press('Escape');
+        // The rows that hold them are found, without them.
+        for (const query of ['e', 'a', 'key', 'phone', 'server', 'review', 'worktrees']) {
+            await page.type(query);
+            expect((await settingsFound(page)).length, query).toBeGreaterThan(0);
+            expect(await page.eval<string>(`document.querySelector('#settings-results').outerHTML`), query).not.toContain('zqx');
+            await page.press('Escape');
+        }
+        await page.press('k', { meta: true });
+        await page.type('phone');
+        await page.waitFor(`document.querySelector('#palette-list').innerText.includes('Settings')`, 'settings in ⌘K');
+        expect(await page.text('#palette-list')).not.toContain('zqx');
+    });
+}
+
+test('what is half typed in a settings field is still there after a search, also one that opened another section', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="mail"]');
+    await page.click('[data-relay-security="tls"]');
+    await page.click('#relay-form input[name="host"]');
+    await page.type('smtp.exam');
+    await page.click('#relay-form input[name="password"]');
+    await page.type('hunter');
+    const typed = `['host', 'port', 'password', 'security'].map((name) => document.querySelector('#relay-form [name="' + name + '"]').value)`;
+
+    await searchSettings(page, 'mail');
+    await page.emit('mail-server-changed', { port: 2525, running: true, error: null });
+    expect(await page.visible('#settings-results'), 'drawing the section again leaves the results').toBe(true);
+    await page.press('Escape');
+    expect(await page.eval(typed)).toEqual(['smtp.exam', '465', 'hunter', 'tls']);
+
+    // To a row in the same section, and to one in another and back.
+    await searchSettings(page, 'smtp port');
+    await page.press('Enter');
+    await page.waitFor(`${litRow} === 'SMTP port'`, 'the port');
+    expect(await page.eval(typed)).toEqual(['smtp.exam', '465', 'hunter', 'tls']);
+    // The row has the keyboard now, not a field: opening Settings again reads and draws it anew.
+    const reads = (await page.calls('get_settings')).length;
+    await page.click('.nav-item[data-view="settings"]');
+    await page.waitFor(`window.vixenFake.callsOf('get_settings').length > ${reads}`, 'the settings to be read again');
+    expect(await page.eval(typed)).toEqual(['smtp.exam', '465', 'hunter', 'tls']);
+    await searchSettings(page, 'squash');
+    await page.press('Enter');
+    await page.waitFor(`${litRow} === 'Merge pull requests'`, 'the row');
+    await page.click('[data-section="mail"]');
+    expect(await page.eval(typed)).toEqual(['smtp.exam', '465', 'hunter', 'tls']);
+    expect(await page.text('[data-relay-security].active')).toBe('TLS');
+    expect(await page.calls('save_relay')).toEqual([]);
+});
+
+test('a key that was saved doesn’t come back in its field', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="mail"]');
+    await page.click('#relay-form input[name="host"]');
+    await page.type('smtp.example.com');
+    await page.click('#relay-form input[name="password"]');
+    await page.type('hunter2');
+    await page.press('Enter');
+    await searchSettings(page, 'squash');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('save_relay').length === 1`, 'the save');
+    await page.click('[data-section="mail"]');
+    expect(await page.eval(`document.querySelector('#relay-form input[name="password"]').value`)).toBe('');
+});
+
+test('results follow Settings as it’s drawn again, and keep the field, its caret and the highlighted one', async () => {
+    const page = await open({ updateFound: '0.0.3' });
+    await searchSettings(page, 'claude');
+    await page.press('ArrowDown');
+    await page.press('ArrowDown');
+    const active = `document.querySelector('.settings-result.active .settings-result-label')?.innerText`;
+    const picked = await page.eval<string>(active);
+    await page.press('ArrowLeft');
+    await page.emit('coding-tools-changed', [
+        { program: 'claude', name: 'Claude Code', version: '9.9.9', status: 'Up to date.', standing: 'current' },
+        { program: 'gemini', name: 'Gemini for claude', version: '1.0', status: '', standing: 'current' },
+    ]);
+    await page.waitFor(`document.querySelector('#settings-results').innerText.includes('Claude Code 9.9.9')`, 'the new version');
+    expect(await settingsFound(page)).toContain('Gemini for claude 1.0');
+    expect(await page.eval(active)).toBe(picked);
+    expect(await page.eval(`[document.activeElement.id, document.activeElement.selectionStart]`)).toEqual(['settings-search', 5]);
+
+    // Gone while its result shows: the results no longer have it.
+    await page.emit('coding-tools-changed', []);
+    await page.waitFor(`!document.querySelector('#settings-results').innerText.includes('9.9.9')`, 'the tools to go');
+});
+
+test('a row found in Storage stays in view and lit while the tasks above it are measured', async () => {
+    const sizes = Array.from({ length: 40 }, (_, index) => ({
+        id: null,
+        title: `left-${index}`,
+        project_id: null,
+        path: `/Users/me/.vixen/worktrees/shop/left-${index}`,
+        archived: false,
+        bytes: 1_000_000,
+        kept_by: null,
+    }));
+    const page = await open({ sizes }, { width: 1240, height: 600 });
+    await searchSettings(page, 'delete archived');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelectorAll('#storage-sizes .storage-row').length === 40`, 'the tasks to be measured');
+    expect(await page.eval(litRow)).toBe('Delete archived tasks');
+    expect(await page.onTop('#settings-content .lit .dropdown-button')).toBe(true);
+});
+
+test('⌘K finds settings too, after the tasks, and opens the one picked', async () => {
+    const page = await open();
+    await page.press('k', { meta: true });
+    await page.type('checkout');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('checkout')`, 'the task');
+    await page.press('Escape');
+    await page.press('k', { meta: true });
+    await page.type('dark mode');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Appearance')`, 'the setting');
+    await page.press('Enter');
+    await page.waitFor(`${litRow} === 'Appearance'`, 'the row');
+    expect(await page.visible('#view-settings')).toBe(true);
+    expect(await page.visible('#palette')).toBe(false);
 });
