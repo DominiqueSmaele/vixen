@@ -877,7 +877,8 @@ function sectionFamilies(agents: AgentView[]): Sections {
  * and not yet seen, waiting to start), and the working and settled ones in groups
  * pinned below. A search lists every match on top. The selected agent's family stays
  * in sight: in a closed group it shows on top instead, so a task doesn't vanish into
- * Settled the moment it's looked at.
+ * Settled the moment it's looked at. Pinned tasks come before everything, the newest
+ * first, and keep their place whatever happens in them.
  */
 function sidebarLayout(
     sections: Sections,
@@ -887,11 +888,17 @@ function sidebarLayout(
 ): { top: Family[]; working: Family[]; settled: Family[] } {
     if (searching) return { top: [...sections.attention, ...sections.working, ...sections.queued, ...sections.ready, ...sections.settled], working: [], settled: [] };
     const isSelected = (family: Family) => family.agent.id === selectedId || family.children.some((child) => child.id === selectedId);
-    const hidden = [...(open.working ? [] : sections.working), ...(open.settled ? [] : sections.settled)].filter(isSelected);
+    const pinned = Object.values(sections)
+        .flat()
+        .filter((family) => family.agent.pinned)
+        .sort((a, b) => b.agent.created_at.localeCompare(a.agent.created_at));
+    const loose = (families: Family[]) => families.filter((family) => !family.agent.pinned);
+    const [working, settled] = [loose(sections.working), loose(sections.settled)];
+    const hidden = [...(open.working ? [] : working), ...(open.settled ? [] : settled)].filter(isSelected);
     return {
-        top: [...sections.attention, ...sections.ready, ...sections.queued, ...hidden],
-        working: sections.working.filter((family) => !hidden.includes(family)),
-        settled: sections.settled.filter((family) => !hidden.includes(family)),
+        top: [...pinned, ...loose([...sections.attention, ...sections.ready, ...sections.queued]), ...hidden],
+        working: working.filter((family) => !hidden.includes(family)),
+        settled: settled.filter((family) => !hidden.includes(family)),
     };
 }
 

@@ -665,6 +665,21 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             emit('agent-archived', task);
             return null;
         }
+        case 'rename_agent':
+        case 'regenerate_agent_title':
+        case 'pin_agent':
+        case 'mark_agent_unseen': {
+            const task = state.agents.find((candidate) => candidate.id === id);
+            if (!task) throw 'That agent no longer exists.';
+            const changed = { ...task };
+            if (command === 'rename_agent') changed.title = String(args.title);
+            else if (command === 'regenerate_agent_title') changed.title = 'A title the model wrote';
+            else if (command === 'pin_agent') changed.pinned = args.pinned === true;
+            else changed.unseen = true;
+            state.agents = state.agents.map((candidate) => (candidate.id === id ? changed : candidate));
+            emit('agent-changed', changed);
+            return null;
+        }
         case 'rate_reply': {
             const task = state.agents.find((candidate) => candidate.id === id);
             if (!task) throw 'That agent no longer exists.';

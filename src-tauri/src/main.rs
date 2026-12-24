@@ -1016,6 +1016,30 @@ fn mark_agent_seen(manager: State<Arc<AgentManager>>, id: String) -> Result<(), 
     manager.mark_seen(&id)
 }
 
+/// Have a finished task ask to be looked at again.
+#[tauri::command]
+fn mark_agent_unseen(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.mark_unseen(&id)
+}
+
+/// Give a task the name the user typed. Its branch keeps its own.
+#[tauri::command]
+fn rename_agent(manager: State<Arc<AgentManager>>, id: String, title: String) -> Result<(), String> {
+    manager.rename(&id, &title)
+}
+
+/// Have a model name a task again, after what was asked in it.
+#[tauri::command]
+async fn regenerate_agent_title(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.regenerate_title(&id).await
+}
+
+/// Keep a task on top of the sidebar, or let it go back to its place.
+#[tauri::command]
+fn pin_agent(manager: State<Arc<AgentManager>>, id: String, pinned: bool) -> Result<(), String> {
+    manager.set_pinned(&id, pinned)
+}
+
 /// The agent's changes, and the fingerprint of those files that merging takes back.
 #[tauri::command]
 async fn agent_diff(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<agents::diff::AgentDiff, String> {
@@ -2051,6 +2075,10 @@ fn main() {
             run_schedule_now,
             stop_agent,
             mark_agent_seen,
+            mark_agent_unseen,
+            rename_agent,
+            regenerate_agent_title,
+            pin_agent,
             claude_usage,
             spending,
             usage_history,

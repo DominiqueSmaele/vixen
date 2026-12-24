@@ -17,6 +17,7 @@ mod limits;
 mod outside_agents;
 mod races;
 mod redo;
+mod title;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
 /// such as the engine's pause before it asks again, and a busy machine runs them slower.
@@ -5643,6 +5644,8 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 id: id.into(),
                 project_id: "p".into(),
                 title: id.into(),
+                named_by_user: false,
+                pinned: false,
                 branch: format!("vixen/{id}"),
                 worktree: test.root.join(id),
                 base_branch: "main".into(),

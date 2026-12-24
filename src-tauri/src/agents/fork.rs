@@ -151,6 +151,10 @@ impl AgentManager {
             after: None,
             project_id: source.project_id.clone(),
             title: fork_title,
+            // Its title is made from the source's: when the user picked that one, it stays.
+            named_by_user: source.named_by_user,
+            // The source was pinned, not this one.
+            pinned: false,
             branch,
             worktree,
             base_branch: source.base_branch.clone(),

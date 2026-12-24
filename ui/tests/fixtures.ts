@@ -40,6 +40,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         context: null,
         code_map_saved: { tokens: 0, cost_usd: 0 },
         unseen: false,
+        pinned: false,
         archived: null,
         choice: null,
         model: null,

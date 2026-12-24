@@ -3613,6 +3613,39 @@ svg.provider-icon.plain {
     white-space: nowrap;
 }
 
+/* The open task's title: a click opens its menu. */
+.crumb-menu {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    margin: 0 -6px;
+    padding: 3px 6px;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: inherit;
+    font: inherit;
+}
+
+.crumb-menu:hover,
+.crumb-menu:focus-visible {
+    outline: none;
+    background: var(--surface-3);
+}
+
+.crumb-menu svg {
+    flex-shrink: 0;
+    width: 12px;
+    height: 12px;
+    fill: none;
+    stroke: var(--faint);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transform: rotate(90deg);
+}
+
 .segmented-icons button {
     width: 30px;
     padding: 0;
@@ -3834,6 +3867,51 @@ svg.provider-icon.plain {
     justify-content: flex-end;
     gap: 6px;
     margin-top: 6px;
+}
+
+/* Find in the conversation: a bar over its top, and the matches marked in it. */
+.find-bar {
+    position: absolute;
+    top: 8px;
+    left: 50%;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    width: min(380px, calc(100% - 24px));
+    padding: 5px;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: var(--surface-2);
+    box-shadow: var(--shadow-md);
+    transform: translateX(-50%);
+}
+
+.agent-stage.with-panel .find-bar {
+    left: calc((100% - 280px) / 2);
+    width: min(380px, calc(100% - 304px));
+}
+
+.find-bar .input {
+    flex: 1;
+    min-width: 0;
+}
+
+.find-count {
+    flex-shrink: 0;
+    padding: 0 6px;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+    font-variant-numeric: tabular-nums;
+}
+
+::highlight(find) {
+    background-color: rgba(250, 204, 21, 0.35);
+}
+
+::highlight(find-current) {
+    background-color: #facc15;
+    color: #1a1a1a;
 }
 
 /* A place ⌘K found in the conversation, lit up for a moment. */
@@ -6259,6 +6337,21 @@ button.crumb-fork:hover span {
 .overlap-hint {
     display: inline-flex;
     color: var(--amber);
+}
+
+.pin-hint {
+    display: inline-flex;
+    color: var(--faint);
+}
+
+.pin-hint svg {
+    width: 12px;
+    height: 12px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
 }
 
 .overlap-hint svg {

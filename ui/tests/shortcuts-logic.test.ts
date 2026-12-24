@@ -65,6 +65,12 @@ test('tasks are stepped through with ⌥⌘ and the arrows, or ⌘⇧ and the br
     expect(actionFor(press('{', { shiftKey: true, code: 'BracketLeft' }))).toBe('previous-task');
 });
 
+test('⇧⌘F finds in the conversation and ⇧⌘P pins the task, apart from ⌘F', () => {
+    expect(actionFor(press('F', { shiftKey: true }))).toBe('find-in-task');
+    expect(actionFor(press('P', { shiftKey: true }))).toBe('pin-task');
+    expect(actionFor(press('f'))).toBe('find-task');
+});
+
 test('keys without ⌘, or with Control, or with other modifiers are left alone', () => {
     expect(actionFor(press('n', { metaKey: false }))).toBe(null);
     expect(actionFor(press('n', { ctrlKey: true }))).toBe(null);
