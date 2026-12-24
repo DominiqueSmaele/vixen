@@ -459,6 +459,31 @@ test('storage names each task by its project, says what a folder no task here ow
     expect(logic.CLEAN_UP_DAYS).toBe(30);
 });
 
+test('archived tasks are never deleted by themselves unless an age is picked', () => {
+    expect(logic.deleteArchivedAfter[0]).toEqual({ value: '', label: 'Never' });
+    expect(logic.deleteArchivedAfter.map((option) => option.value)).toEqual(['', '7', '14', '30', '60', '90']);
+    expect(['', '7', '90'].map(logic.cleanUpDays), 'the button uses thirty days while it’s Never').toEqual([30, 7, 90]);
+});
+
+test('only turning deletion on or picking a shorter age asks first', () => {
+    expect(logic.deletesSooner('', '90')).toBe(true);
+    expect(logic.deletesSooner('30', '7')).toBe(true);
+    expect(logic.deletesSooner('7', '14'), 'compared as numbers').toBe(false);
+    expect(logic.deletesSooner('30', '30')).toBe(false);
+    expect(logic.deletesSooner('30', '')).toBe(false);
+});
+
+test('the question says how many tasks go now, and how many are kept', () => {
+    const kept = { id: 'a', title: 'A', why: 'Its commits aren’t in main or on the remote.' };
+    expect(logic.deleteArchivedQuestion({ deletes: 2, kept: [kept] }, '14')).toEqual({
+        title: 'Delete archived tasks after 14 days?',
+        text: "This deletes 2 archived tasks now, with their branches and conversations. This can't be undone. 1 older task is kept, and Storage says why.",
+    });
+    expect(logic.deleteArchivedQuestion({ deletes: 1, kept: [] }, '7').text).toBe("This deletes 1 archived task now, with its branch and conversation. This can't be undone.");
+    expect(logic.deleteArchivedQuestion({ deletes: 0, kept: [] }, '7').text).toContain('deletes no task now');
+    expect([logic.cleanedUpText(1), logic.cleanedUpText(3)]).toEqual(['Deleted 1 archived task.', 'Deleted 3 archived tasks.']);
+});
+
 test('the week’s spending lists the costliest projects, by the names the user knows', () => {
     const spending = {
         since: '2026-12-12',

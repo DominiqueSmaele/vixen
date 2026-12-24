@@ -24,6 +24,7 @@ import { draftSchedule } from './schedules-logic.ts';
 import { bindScheduleDialog, editSchedule, inputOf, schedulesHtml } from './schedules.ts';
 import type { TaskSize } from './rust/TaskSize.ts';
 import type { CleanUp } from './rust/CleanUp.ts';
+import type { CleanUpPreview } from './rust/CleanUpPreview.ts';
 import { Archive } from './archive-logic.ts';
 import { sizeText } from './database-logic.ts';
 import type { KindInfo } from './settings-logic.ts';
@@ -70,6 +71,8 @@ type SettingsState = {
     sizes: TaskSize[] | null;
     measuring: boolean;
     cleaningUp: boolean;
+    askingAge: boolean;
+    cleanUpPreview: CleanUpPreview | null;
 };
 
 /** A choice in a dropdown or segmented control. */
@@ -99,6 +102,10 @@ const settingsState: SettingsState = {
     sizes: null,
     measuring: false,
     cleaningUp: false,
+    /** Counting what a newly picked age deletes, or asking whether to. */
+    askingAge: false,
+    /** What Vixen deletes by itself, and which old tasks it keeps; null while it never does. */
+    cleanUpPreview: null,
 };
 
 const MAX_MODEL_GROUPS = 150;
@@ -781,7 +788,7 @@ function storageSectionHtml(view: SettingsView): string {
             ) +
             rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`),
     );
-    return folders + taskSizesHtml() + cleanUpHtml();
+    return folders + taskSizesHtml() + cleanUpHtml(view);
 }
 
 /** What each task takes on disk, largest first, measured when Storage opens. */
@@ -811,20 +818,78 @@ function taskSizesHtml(): string {
     );
 }
 
-/** Delete the tasks archived long ago, with their branches, in one go. */
-function cleanUpHtml(): string {
-    const old = Archive.archivedBefore(agentState.archived, Settings.CLEAN_UP_DAYS, Date.now()).length;
+/** Delete the tasks archived long ago with their branches: by themselves, or in one go now. */
+function cleanUpHtml(view: SettingsView): string {
+    const after = view.preferences.delete_archived_after ?? '';
+    const days = Settings.cleanUpDays(after);
+    const old = Archive.archivedBefore(agentState.archived, days, Date.now()).length;
     const help = old
-        ? `${old} archived ${old === 1 ? 'task is' : 'tasks are'} older than ${Settings.CLEAN_UP_DAYS} days. Cleaning up deletes ${old === 1 ? 'its branch' : 'their branches'} and conversations.`
-        : `No archived task is older than ${Settings.CLEAN_UP_DAYS} days.`;
+        ? `${old} archived ${old === 1 ? 'task is' : 'tasks are'} older than ${days} days. Cleaning up deletes ${old === 1 ? 'its branch' : 'their branches'} and conversations.`
+        : `No archived task is older than ${days} days.`;
+    const kept = (after && settingsState.cleanUpPreview?.kept) || [];
     return sectionHtml(
         'Clean up',
         rowHtml(
-            `Archived tasks older than ${Settings.CLEAN_UP_DAYS} days`,
-            escapeHtml(help),
-            `<button class="button" type="button" data-clean-up ${old && !settingsState.cleaningUp ? '' : 'disabled'}>${settingsState.cleaningUp ? 'Cleaning Up…' : 'Clean Up…'}</button>`,
-        ),
+            'Delete archived tasks',
+            settingsState.askingAge ? 'Looking through the archive…' : 'Work that isn’t merged or pushed is kept.',
+            dropdownHtml('delete_archived_after', after, Settings.deleteArchivedAfter),
+        ) +
+            kept.map((task) => rowHtml(escapeHtml(task.title), escapeHtml(`Kept. ${task.why}`), '', 'storage-row clean-up-kept')).join('') +
+            rowHtml(
+                `Archived tasks older than ${days} days`,
+                escapeHtml(help),
+                `<button class="button" type="button" data-clean-up ${old && !settingsState.cleaningUp ? '' : 'disabled'}>${settingsState.cleaningUp ? 'Cleaning Up…' : 'Clean Up…'}</button>`,
+            ),
     );
+}
+
+/** Save how long after they were archived tasks are deleted, first asking when that deletes any sooner. */
+async function pickDeleteArchivedAfter(after: string): Promise<void> {
+    const current = loaded().preferences.delete_archived_after ?? '';
+    if (settingsState.askingAge) return;
+    if (Settings.deletesSooner(current, after) && !(await agreesToDelete(after))) return;
+    await savePreference('delete_archived_after', after);
+    void lookThroughArchive();
+}
+
+/** Say what deleting archived tasks after `after` days deletes now, and ask whether to. */
+async function agreesToDelete(after: string): Promise<boolean> {
+    settingsState.askingAge = true;
+    renderSettings();
+    try {
+        const { title, text } = Settings.deleteArchivedQuestion(await call<CleanUpPreview>('clean_up_preview', { days: Number(after) }), after);
+        const result = await showDialog({
+            title,
+            body: `<p class="dialog-text">${escapeHtml(text)}</p>`,
+            actions: [
+                { label: 'Cancel', value: null },
+                { label: 'Delete Automatically', value: 'delete', className: 'button-danger' },
+            ],
+        });
+        return !!result;
+    } catch {
+        // `call` said what went wrong, and without a count nothing changes.
+        return false;
+    } finally {
+        settingsState.askingAge = false;
+        renderSettings();
+    }
+}
+
+/** Look which old tasks Vixen keeps, and why, while it deletes the others by itself. */
+async function lookThroughArchive(): Promise<void> {
+    const after = settingsState.view?.preferences.delete_archived_after ?? '';
+    const preview = after ? await call<CleanUpPreview>('clean_up_preview', { days: Number(after) }).catch(() => null) : null;
+    // Another age was picked meanwhile: its own look shows.
+    if (after !== (settingsState.view?.preferences.delete_archived_after ?? '')) return;
+    settingsState.cleanUpPreview = preview;
+    if (settingsState.section === 'storage') renderSettings();
+}
+
+/** What Storage shows changes while agents work, so it's looked up each time it opens. */
+function refreshStorage(): void {
+    void measureTasks();
+    void lookThroughArchive();
 }
 
 /** Measure what each task takes, and redraw Storage when it's on screen. */
@@ -861,11 +926,12 @@ async function deleteLeftover(path: string): Promise<void> {
 }
 
 async function cleanUpArchived(): Promise<void> {
-    const old = Archive.archivedBefore(agentState.archived, Settings.CLEAN_UP_DAYS, Date.now()).length;
+    const days = Settings.cleanUpDays(loaded().preferences.delete_archived_after ?? '');
+    const old = Archive.archivedBefore(agentState.archived, days, Date.now()).length;
     if (!old) return;
     const result = await showDialog({
         title: `Delete ${old} archived ${old === 1 ? 'task' : 'tasks'}?`,
-        body: `<p class="dialog-text">Every task archived more than ${Settings.CLEAN_UP_DAYS} days ago is deleted with its branch, conversation and screenshots. This can't be undone.</p>`,
+        body: `<p class="dialog-text">Every task archived more than ${days} days ago is deleted with its branch, conversation and screenshots, also work that was never merged. This can't be undone.</p>`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Delete', value: 'delete', className: 'button-danger' },
@@ -875,12 +941,12 @@ async function cleanUpArchived(): Promise<void> {
     settingsState.cleaningUp = true;
     renderSettings();
     try {
-        const done = await call<CleanUp>('clean_up_archived', { days: Settings.CLEAN_UP_DAYS });
-        toast(done.warning ?? `Deleted ${done.removed} archived ${done.removed === 1 ? 'task' : 'tasks'}.`, done.warning ? 'error' : 'success');
+        const done = await call<CleanUp>('clean_up_archived', { days });
+        toast(done.warning ?? Settings.cleanedUpText(done.removed), done.warning ? 'error' : 'success');
     } finally {
         settingsState.cleaningUp = false;
         renderSettings();
-        void measureTasks();
+        refreshStorage();
     }
 }
 
@@ -1186,8 +1252,7 @@ function showSection(id: string): void {
     settingsState.entering.section = true;
     renderSettings();
     $('#view-settings .page-body')?.scrollTo({ top: 0 });
-    // Measured each time Storage opens: worktrees grow while agents work.
-    if (settingsState.section === 'storage') void measureTasks();
+    if (settingsState.section === 'storage') refreshStorage();
 }
 
 /** Tell the Agents view that the models it can offer may have changed. */
@@ -1457,6 +1522,8 @@ function bindSettingsEvents() {
         if (menu) {
             settingsState.openMenu = settingsState.openMenu === menu ? null : menu;
             renderSettings();
+            // One at the bottom of the page would open out of sight.
+            root.querySelector('.dropdown.open .dropdown-menu')?.scrollIntoView({ block: 'nearest' });
             root.querySelector('.dropdown.open .dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
             return;
         }
@@ -1487,7 +1554,8 @@ function bindSettingsEvents() {
         if (data.addProvider) return addProvider(data.addProvider).catch(() => {});
         if (data.pref) {
             settingsState.openMenu = null;
-            void savePreference(data.pref, data.value ?? '');
+            if (data.pref === 'delete_archived_after') void pickDeleteArchivedAfter(data.value ?? '');
+            else void savePreference(data.pref, data.value ?? '');
             return;
         }
         if (data.scheduleNew !== undefined || data.scheduleEdit) {
@@ -1655,7 +1723,7 @@ function bindSettingsEvents() {
             if (document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea')) return;
             settingsState.view = await invoke<SettingsView>('get_settings');
             renderSettings();
-            if (settingsState.section === 'storage') void measureTasks();
+            if (settingsState.section === 'storage') refreshStorage();
         }),
     );
 }
@@ -1717,6 +1785,11 @@ async function initSettings(): Promise<void> {
         if (settingsState.section === 'general') renderSettings();
     });
     await listen<BrowserStatus>('browser-changed', ({ payload }) => showBrowserStatus(payload));
+    await listen<CleanUp>('archive-cleaned-up', ({ payload }) => {
+        // A banner said so already when Vixen isn't in front.
+        if (document.hasFocus()) toast(Settings.cleanedUpText(payload.removed));
+        if (settingsState.section === 'storage') refreshStorage();
+    });
     await listen('schedules-changed', () => void refreshSchedules().catch(() => {}));
     await listen<CodingToolView[]>('coding-tools-changed', ({ payload }) => takeCodingTools(payload));
     bindScheduleDialog();

@@ -564,7 +564,8 @@ impl agents::Host for TauriHost {
     }
 
     fn notify(&self, alert: config::Alert, title: &str, body: &str) {
-        notify(&self.app, alert, title, body, phone::About::Task);
+        let about = if alert == config::Alert::CleanedUp { phone::About::Upkeep } else { phone::About::Task };
+        notify(&self.app, alert, title, body, about);
     }
 
     fn attention_changed(&self) {
@@ -1069,8 +1070,14 @@ async fn delete_leftover_folder(manager: State<'_, Arc<AgentManager>>, path: Str
 
 /// Delete the tasks archived more than `days` days ago.
 #[tauri::command]
-async fn clean_up_archived(manager: State<'_, Arc<AgentManager>>, days: u32) -> Result<agents::disk::CleanUp, String> {
+async fn clean_up_archived(manager: State<'_, Arc<AgentManager>>, days: u32) -> Result<agents::clean_up::CleanUp, String> {
     Ok(manager.clean_up_archived(days).await)
+}
+
+/// What Vixen would delete by itself now, with tasks deleted `days` days after they were archived.
+#[tauri::command]
+async fn clean_up_preview(manager: State<'_, Arc<AgentManager>>, days: u32) -> Result<agents::clean_up::CleanUpPreview, String> {
+    Ok(manager.clean_up_preview(days).await)
 }
 
 #[tauri::command]
@@ -1820,6 +1827,8 @@ fn main() {
                 let claude = agents::shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback);
                 Launch { claude, env }
             });
+            // Before anything below puts a new date on a task: those tell it whether the clock can be right.
+            agents.clean_up_by_itself();
             // Copy first: apply_preferences locks the config itself.
             let preferences = config.lock().unwrap().preferences.clone();
             apply_preferences(app.handle(), &agents, &preferences);
@@ -2040,6 +2049,7 @@ fn main() {
             restore_agent,
             task_sizes,
             clean_up_archived,
+            clean_up_preview,
             delete_leftover_folder,
             open_agent_in,
             get_settings,

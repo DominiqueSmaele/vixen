@@ -2177,6 +2177,87 @@ test('storage shows what each task takes, and cleans up only tasks archived over
     expect(await page.clipped('#settings')).toEqual([]);
 });
 
+/** Storage open, with tasks archived 40, 20 and 10 days ago, the oldest with work Vixen keeps. */
+async function openArchiveCleanUp(scenario: Parameters<typeof open>[0] = {}) {
+    const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    const archived = [40, 20, 10].map((days) =>
+        archivedTask({ id: `old-${days}`, project_id: 'shop', title: `Archived ${days} days ago`, archived: { at: daysAgo(days), work: null } }),
+    );
+    const page = await open({ archived, keeps: { 'old-40': 'Its commits aren’t in main or on the remote.' }, ...scenario });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="storage"]');
+    await page.waitFor(`document.querySelector('#storage-sizes')?.innerText.includes('1.5 GB')`, 'the sizes to be measured');
+    return page;
+}
+
+const ageShown = `document.querySelector('[data-dropdown="delete_archived_after"]').innerText.trim()`;
+
+test('turning on deleting archived tasks says how many go now, and saves only once confirmed', async () => {
+    const page = await openArchiveCleanUp();
+    const pick = async (days: string) => {
+        await page.click('[data-dropdown="delete_archived_after"]');
+        await page.click(`[data-pref="delete_archived_after"][data-value="${days}"]`);
+    };
+    expect(await page.eval(ageShown), 'off by default').toBe('Never');
+    expect(await page.calls('clean_up_preview'), 'nothing to look through while it’s off').toHaveLength(0);
+    await page.click('[data-dropdown="delete_archived_after"]');
+    expect(await page.onTop('[data-pref="delete_archived_after"][data-value="90"]'), 'the last age isn’t cut off').toBe(true);
+    await page.click('[data-pref="delete_archived_after"][data-value="7"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'to be asked first');
+    expect((await page.calls('clean_up_preview'))[0]).toEqual({ days: 7 });
+    expect(await page.text('#dialog')).toContain('This deletes 2 archived tasks now');
+    expect(await page.text('#dialog')).toContain('1 older task is kept');
+    await page.clickText('#dialog button', 'Cancel');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the question to close');
+    expect(await page.eval(ageShown), 'cancelled, it stays as it was').toBe('Never');
+    expect(await page.calls('save_preferences')).toHaveLength(0);
+
+    await pick('14');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'to be asked again');
+    expect(await page.text('#dialog')).toContain('This deletes 1 archived task now');
+    await page.clickText('#dialog button', 'Delete Automatically');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.delete_archived_after === '14'`, 'the age to be saved');
+    await page.waitFor(`document.querySelector('.clean-up-kept')`, 'the task it keeps');
+    expect(await page.text('.clean-up-kept')).toContain('Kept. Its commits aren’t in main or on the remote.');
+    expect(await page.text('#settings'), 'the button follows the age').toContain('Archived tasks older than 14 days');
+    expect(await page.calls('clean_up_archived'), 'the window deletes nothing itself').toHaveLength(0);
+    expect(await page.clipped('#settings')).toEqual([]);
+
+    // Longer, or off again, deletes nothing sooner.
+    for (const days of ['60', '']) {
+        await pick(days);
+        await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.delete_archived_after === '${days}'`, 'the age to be saved');
+        expect(await page.eval<boolean>(`document.querySelector('#dialog').hidden`), 'without asking').toBe(true);
+    }
+    await page.waitFor(`!document.querySelector('.clean-up-kept')`, 'nothing to be kept from');
+
+    await page.emit('archive-cleaned-up', { removed: 2, warning: null });
+    await page.waitFor(`document.querySelector('#toasts').innerText.includes('Deleted 2 archived tasks.')`, 'to hear how many went');
+});
+
+test('a shorter age asks again, and an archive that can’t be counted changes nothing', async () => {
+    const page = await openArchiveCleanUp({ preferences: { delete_archived_after: '30' } });
+    await page.waitFor(`document.querySelector('.clean-up-kept')`, 'the look through the archive');
+    await page.eval(`window.vixenFake.refuse('clean_up_preview', 'Vixen couldn’t look through the archive. Try again.', 1)`);
+    expect(await page.eval(ageShown)).toBe('After 30 days');
+    await page.click('[data-dropdown="delete_archived_after"]');
+    await page.click('[data-pref="delete_archived_after"][data-value="7"]');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('couldn’t look through the archive')`, 'the count to fail');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    await page.waitFor(`!document.querySelector('#settings').innerText.includes('Looking through the archive')`, 'the row to be itself again');
+    expect(await page.eval(ageShown)).toBe('After 30 days');
+    expect(await page.eval<boolean>(`document.querySelector('#dialog').hidden`)).toBe(true);
+    expect(await page.calls('save_preferences')).toHaveLength(0);
+
+    await page.click('[data-dropdown="delete_archived_after"]');
+    await page.click('[data-pref="delete_archived_after"][data-value="7"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'to be asked, as seven days is shorter');
+    await page.clickText('#dialog button', 'Cancel');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the question to close');
+    expect(await page.eval(ageShown)).toBe('After 30 days');
+    expect(await page.calls('save_preferences')).toHaveLength(0);
+});
+
 test('two snapshots taken at once each show on their own database until done', async () => {
     const page = await open({ databases: true });
     await page.click('.nav-item[data-view="services"]');

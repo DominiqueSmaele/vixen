@@ -35,6 +35,8 @@ pub enum About {
     /// Mail the user's app sent. It often holds reset links, codes or customers' addresses, so
     /// it stays on the Mac.
     Mail,
+    /// Tidying up Vixen did by itself: nothing to hurry back for, so it stays on the Mac.
+    Upkeep,
 }
 
 /// Whether a notification goes to the phone as well, with `service` picked in Settings.
@@ -286,6 +288,7 @@ mod tests {
         assert!(wanted("ntfy", About::Task));
         assert!(!wanted("ntfy", About::Mail), "mail can hold reset links and codes");
         assert!(!wanted("pushover", About::Mail));
+        assert!(!wanted("ntfy", About::Upkeep), "old tasks deleted by themselves can wait");
         assert!(!wanted("", About::Task), "no service picked");
     }
 
