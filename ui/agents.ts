@@ -45,6 +45,7 @@ import type { Provider } from './rust/Provider.ts';
 import type { Template } from './rust/Template.ts';
 import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
+import { focusSettingsSearch } from './settings-search.ts';
 import { providerIcon } from './provider-icons.ts';
 import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
@@ -3983,6 +3984,10 @@ function bindAgentEvents(): void {
                 break;
             }
             case 'find-task':
+                if (state.view === 'settings') {
+                    focusSettingsSearch();
+                    break;
+                }
                 // Mail and Webhooks have their own search on the same keys.
                 if (state.view !== 'agents') return;
                 need<HTMLInputElement>('#task-search').select();

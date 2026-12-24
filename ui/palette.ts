@@ -8,6 +8,7 @@ import { type Item, Palette, type Target } from './palette-logic.ts';
 import type { ConversationHit } from './rust/ConversationHit.ts';
 import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
+import { openSetting, paletteSettings } from './settings-search.ts';
 import { openSetup } from './setup.ts';
 import { openTaskActions, runInOpenTask } from './actions.ts';
 import { currentShortcuts, showShortcuts } from './shortcuts.ts';
@@ -44,13 +45,22 @@ function input(): HTMLInputElement {
 }
 
 function placeholder(): string {
-    return paletteState.mode === 'add' ? 'Pick a project, or type a path such as ~/code/shop' : 'Search tasks and conversations, or go somewhere…';
+    return paletteState.mode === 'add' ? 'Pick a project, or type a path such as ~/code/shop' : 'Search tasks, conversations and settings…';
 }
 
 function computeItems(): Item[] {
     if (paletteState.mode === 'main') {
         const hits = paletteState.hitsFor === paletteState.query.trim() ? paletteState.hits : [];
-        return Palette.mainItems(currentShortcuts(), agentState.projects, agentState.agents, paletteState.query, agentState.archived, hits, openTaskActions());
+        return Palette.mainItems(
+            currentShortcuts(),
+            agentState.projects,
+            agentState.agents,
+            paletteState.query,
+            agentState.archived,
+            hits,
+            openTaskActions(),
+            paletteSettings(paletteState.query),
+        );
     }
     return Palette.addItems(paletteState.found ?? [], paletteState.query, paletteState.folders);
 }
@@ -220,6 +230,11 @@ async function choose(target: Target): Promise<void> {
         case 'code-map':
             closePalette();
             await openCodeGraph(target.id, projectTitle(target.name));
+            return;
+        case 'setting':
+            leave();
+            setView('settings');
+            openSetting(target.row);
             return;
         case 'entry':
             leave();

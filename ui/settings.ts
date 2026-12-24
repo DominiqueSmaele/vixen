@@ -28,6 +28,7 @@ import type { CleanUpPreview } from './rust/CleanUpPreview.ts';
 import { Archive } from './archive-logic.ts';
 import { sizeText } from './database-logic.ts';
 import type { KindInfo } from './settings-logic.ts';
+import { bindSettingsSearch, closeSettingsSearch, searchFieldHtml, settingsRedrawn } from './settings-search.ts';
 import { openSetup } from './setup.ts';
 import type { SavedShortcuts } from './shortcuts-logic.ts';
 import { showShortcuts, takeShortcuts } from './shortcuts.ts';
@@ -115,6 +116,12 @@ const settingsState: SettingsState = {
 };
 
 const MAX_MODEL_GROUPS = 150;
+
+/** Whether a section is being drawn whole for the search to read: every menu and provider card open. */
+let drawingWhole = false;
+
+/** Whether the menu `key` is drawn open. */
+const menuOpen = (key: string) => drawingWhole || settingsState.openMenu === key;
 
 /** The settings, for code that runs once they're loaded: event handlers and saves. */
 function loaded(): SettingsView {
@@ -205,7 +212,7 @@ function toggleHtml(key: string, checked: boolean, extra = ''): string {
 
 function dropdownHtml(key: string, value: string, options: Option[]): string {
     const current = options.find((option) => option.value === value) ?? { label: value };
-    const open = settingsState.openMenu === key;
+    const open = menuOpen(key);
     return `
         <div class="dropdown ${open ? 'open' : ''}">
             <button class="dropdown-button" data-dropdown="${key}" aria-haspopup="listbox" aria-expanded="${open}">
@@ -228,9 +235,19 @@ function dropdownHtml(key: string, value: string, options: Option[]): string {
         </div>`;
 }
 
-function rowHtml(label: string, help: string, control: string, className = ''): string {
+/** What a row can have besides its text and control. */
+type RowExtra = {
+    className?: string;
+    /** Other words people search for it with, such as "dark mode" for Appearance. */
+    words?: string;
+    /** What it's known by when its label changes, such as with a version. */
+    key?: string;
+};
+
+/** A setting. The search finds it by its label, its help, its choices and its extra words. */
+function rowHtml(label: string, help: string, control: string, { className = '', words = '', key = '' }: RowExtra = {}): string {
     return `
-        <div class="settings-row ${className}">
+        <div class="settings-row ${className}" ${key ? `data-row="${escapeHtml(key)}"` : ''} ${words ? `data-words="${escapeHtml(words)}"` : ''}>
             <div class="settings-text">
                 <div class="settings-label">${label}</div>
                 ${help ? `<div class="settings-help">${help}</div>` : ''}
@@ -238,6 +255,9 @@ function rowHtml(label: string, help: string, control: string, className = ''): 
             <div class="settings-control">${control}</div>
         </div>`;
 }
+
+/** Help that shows something of the user's own, such as an address or a prompt: the search leaves it out. */
+const ownHelpHtml = (help: string) => `<span data-unsearched>${escapeHtml(help)}</span>`;
 
 function sectionHtml(title: string, rows: string, id = '', intro = ''): string {
     return `
@@ -253,23 +273,26 @@ function sectionHtml(title: string, rows: string, id = '', intro = ''): string {
 /** The running version, with Check Now, the download of a newer one, or Restart to Update once it has downloaded. */
 function versionRowHtml(view: SettingsView): string {
     const label = `Vixen ${escapeHtml(view.version)}`;
+    const extra = { key: 'version', words: 'version update upgrade' };
     const status = updateState.status;
-    if (status && !status.supported) return rowHtml(label, 'This development build doesn’t update itself.', '');
+    if (status && !status.supported) return rowHtml(label, 'This development build doesn’t update itself.', '', extra);
     if (status?.ready) {
         return rowHtml(
             label,
             `Vixen ${escapeHtml(status.ready.version)} is ready.`,
             `<button class="button button-primary" type="button" data-settings-restart ${updateState.restarting ? 'disabled' : ''}>Restart to Update</button>`,
+            extra,
         );
     }
     if (status?.downloading) {
-        return rowHtml(label, `Downloading Vixen ${escapeHtml(status.downloading)}…`, '<button class="button" type="button" disabled>Downloading…</button>');
+        return rowHtml(label, `Downloading Vixen ${escapeHtml(status.downloading)}…`, '<button class="button" type="button" disabled>Downloading…</button>', extra);
     }
     const { checking, result } = settingsState.updateCheck;
     return rowHtml(
         label,
         escapeHtml(result),
         `<button class="button" type="button" data-check-updates ${checking ? 'disabled' : ''}>${checking ? 'Checking…' : 'Check Now'}</button>`,
+        extra,
     );
 }
 
@@ -283,7 +306,7 @@ function codingToolsHtml(view: SettingsView): string {
                 row.button
                     ? `<button class="button" type="button" data-update-tool="${escapeHtml(row.program)}" ${row.button.disabled ? 'disabled' : ''}>${escapeHtml(row.button.label)}</button>`
                     : '',
-                row.failed ? 'settings-row-failed' : '',
+                { className: row.failed ? 'settings-row-failed' : '', key: `tool:${row.program}` },
             ),
         )
         .join('');
@@ -292,18 +315,27 @@ function codingToolsHtml(view: SettingsView): string {
 /** Text sizes, the code font, how changes are drawn and which tool calls show. */
 function lookRowsHtml(preferences: Preferences): string {
     return (
-        rowHtml('Interface text', '', sizeHtml('interface_size', preferences.interface_size, 'interface text')) +
-        rowHtml('Code text', 'Changes, code blocks and files.', sizeHtml('code_size', preferences.code_size, 'code text')) +
-        rowHtml('Terminal text', '', sizeHtml('terminal_size', preferences.terminal_size, 'terminal text')) +
+        rowHtml('Interface text', '', sizeHtml('interface_size', preferences.interface_size, 'interface text'), { words: 'font size zoom bigger smaller' }) +
+        rowHtml('Code text', 'Changes, code blocks and files.', sizeHtml('code_size', preferences.code_size, 'code text'), { words: 'font size zoom bigger smaller' }) +
+        rowHtml('Terminal text', '', sizeHtml('terminal_size', preferences.terminal_size, 'terminal text'), { words: 'font size zoom bigger smaller' }) +
         rowHtml(
             'Code font',
             'For code and the terminal, such as <code>Fira Code</code>.',
             `<input class="input input-key" id="code-font" type="text" maxlength="${Look.MAX_FONT_NAME}" placeholder="SF Mono" value="${escapeHtml(preferences.code_font ?? '')}" aria-label="Code font" autocomplete="off" spellcheck="false">`,
+            { words: 'monospace typeface family' },
         ) +
-        rowHtml('Changes', 'Side by side needs a wide window.', segmentedHtml('diff_layout', preferences.diff_layout ?? 'stacked', Look.diffLayouts)) +
-        rowHtml('Colours of changes', '', segmentedHtml('diff_colors', preferences.diff_colors ?? 'red_green', Look.diffColors)) +
-        rowHtml('Hide whitespace changes', 'Vixen says how many are hidden.', toggleHtml('diff_hide_whitespace', preferences.diff_hide_whitespace ?? false)) +
-        rowHtml('Tool calls', 'Questions and plans in conversations always show.', segmentedHtml('tool_calls', preferences.tool_calls ?? 'all', Look.toolCalls))
+        rowHtml('Changes', 'Side by side needs a wide window.', segmentedHtml('diff_layout', preferences.diff_layout ?? 'stacked', Look.diffLayouts), {
+            words: 'diff layout split unified',
+        }) +
+        rowHtml('Colours of changes', '', segmentedHtml('diff_colors', preferences.diff_colors ?? 'red_green', Look.diffColors), {
+            words: 'diff colors color blind colour-blind',
+        }) +
+        rowHtml('Hide whitespace changes', 'Vixen says how many are hidden.', toggleHtml('diff_hide_whitespace', preferences.diff_hide_whitespace ?? false), {
+            words: 'diff spaces indentation',
+        }) +
+        rowHtml('Tool calls', 'Questions and plans in conversations always show.', segmentedHtml('tool_calls', preferences.tool_calls ?? 'all', Look.toolCalls), {
+            words: 'transcript commands output',
+        })
     );
 }
 
@@ -312,34 +344,47 @@ function generalSectionHtml(view: SettingsView): string {
     return (
         sectionHtml(
             'General',
-            rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances)) +
+            rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances), { words: 'dark mode light mode night theme' }) +
                 rowHtml(
                     'Terminal position',
                     'Where the built-in terminal opens in a task.',
                     segmentedHtml('terminal_position', view.preferences.terminal_position ?? 'side', Settings.terminalPositions),
+                    { words: 'shell console panel' },
                 ) +
-                rowHtml('Open at login', 'Start Vixen in the menu bar.', toggleHtml('open_at_login', view.open_at_login)) +
-                rowHtml('Keyboard shortcuts', 'See them all, and change any.', '<button class="button" type="button" data-show-shortcuts>Change</button>') +
-                rowHtml('Setup', 'See what Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),
+                rowHtml('Open at login', 'Start Vixen in the menu bar.', toggleHtml('open_at_login', view.open_at_login), { words: 'startup launch boot autostart' }) +
+                rowHtml('Keyboard shortcuts', 'See them all, and change any.', '<button class="button" type="button" data-show-shortcuts>Change</button>', {
+                    words: 'keybinding keybindings key bindings hotkey hotkeys',
+                }) +
+                rowHtml('Setup', 'See what Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>', {
+                    words: 'onboarding welcome wizard install',
+                }),
         ) +
         sectionHtml('Look', lookRowsHtml(view.preferences)) +
         sectionHtml(
             'Apps',
-            rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', view.preferences.editor, options(view.editors))) +
-                rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', view.preferences.terminal, options(view.terminals))),
+            rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', view.preferences.editor, options(view.editors)), { words: 'ide code editor' }) +
+                rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', view.preferences.terminal, options(view.terminals)), { words: 'shell console' }),
         ) +
         sectionHtml(
             'Updates',
-            rowHtml('Check automatically', 'Download new versions in the background.', toggleHtml('check_for_updates', view.preferences.check_for_updates ?? true)) +
+            rowHtml('Check automatically', 'Download new versions in the background.', toggleHtml('check_for_updates', view.preferences.check_for_updates ?? true), {
+                words: 'auto update upgrade',
+            }) +
                 versionRowHtml(view) +
                 rowHtml(
                     'Keep coding tools up to date',
                     'Claude Code, Codex and Gemini, while no agent uses them.',
                     toggleHtml('update_coding_tools', view.preferences.update_coding_tools ?? true),
+                    { words: 'auto update upgrade cli' },
                 ) +
                 codingToolsHtml(view),
         ) +
-        sectionHtml('Privacy', rowHtml('Error reports', 'Without code, prompts or keys.', toggleHtml('error_reports', view.preferences.error_reports ?? true)))
+        sectionHtml(
+            'Privacy',
+            rowHtml('Error reports', 'Without code, prompts or keys.', toggleHtml('error_reports', view.preferences.error_reports ?? true), {
+                words: 'crash telemetry sentry analytics',
+            }),
+        )
     );
 }
 
@@ -352,7 +397,7 @@ function defaultModelHtml(view: SettingsView): string {
         value,
         label: Settings.choiceLabel(value, groups) ?? 'Claude Code default',
         groups,
-        open: settingsState.openMenu === 'model',
+        open: menuOpen('model'),
         className: 'dropdown-wide',
     });
 }
@@ -366,20 +411,21 @@ function reviewerModelHtml(view: SettingsView): string {
         value: Settings.reviewerValue(reviewer),
         label: Settings.reviewerLabel(reviewer, groups),
         groups: Settings.reviewerChoices(groups),
-        open: settingsState.openMenu === 'reviewer',
+        open: menuOpen('reviewer'),
         className: 'dropdown-wide',
     });
 }
 
 /** Saved prompts, to remove ones no longer wanted. They're saved from the composer. */
 function templatesHtml(templates: Template[]): string {
-    if (!templates.length) return rowHtml('Templates', 'Save one from the composer’s Templates menu.', '');
+    if (!templates.length) return rowHtml('Templates', 'Save one from the composer’s Templates menu.', '', { words: 'saved prompts snippets' });
     return templates
         .map((template, index) =>
             rowHtml(
                 index === 0 ? `Templates · ${escapeHtml(template.name)}` : escapeHtml(template.name),
-                escapeHtml(Settings.templatePreview(template.text)),
+                ownHelpHtml(Settings.templatePreview(template.text)),
                 `<button class="button" data-delete-template="${escapeHtml(template.name)}">Remove</button>`,
+                { words: 'saved prompts snippets templates', key: `template:${template.name}` },
             ),
         )
         .join('');
@@ -392,6 +438,7 @@ function takeSchedules(schedules: ScheduleView[]): void {
     // Only its own section: a schedule that ran on its own mustn't take the caret from a field.
     const section = $('#settings-schedules');
     if (section) section.outerHTML = schedulesSectionHtml(schedules);
+    settingsRedrawn();
 }
 
 /** Schedules ran on their own: show when they ran and when they next start. */
@@ -411,14 +458,17 @@ function agentsSectionHtml(view: SettingsView): string {
                     ? 'New agents start on this model.'
                     : `New agents start on this model. <button class="link-button" data-section-link="providers">Add a provider</button> for more.`,
                 defaultModelHtml(view),
+                { words: 'llm ai' },
             ) +
-                rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts)) +
+                rowHtml('Effort', escapeHtml(Settings.effortHelp(preferences.effort)), dropdownHtml('effort', preferences.effort, Settings.efforts), {
+                    words: 'thinking reasoning',
+                }) +
                 rowHtml(
                     'Subagent model',
                     escapeHtml(Settings.subagentModelHelp(preferences.subagent_model ?? '')),
                     dropdownHtml('subagent_model', preferences.subagent_model ?? '', Settings.subagentModels),
                 ) +
-                rowHtml('Reviewer model', 'Another model may catch what the task’s own misses.', reviewerModelHtml(view)),
+                rowHtml('Reviewer model', 'Another model may catch what the task’s own misses.', reviewerModelHtml(view), { words: 'code review' }),
         ) +
         sectionHtml(
             'Permissions',
@@ -426,8 +476,11 @@ function agentsSectionHtml(view: SettingsView): string {
                 'Mode',
                 escapeHtml(Settings.permissionHelp(preferences.permission_mode)),
                 segmentedHtml('permission_mode', preferences.permission_mode, Settings.permissionModes),
+                { words: 'permission approve approval yolo' },
             ) +
-                rowHtml('Sandbox commands', 'On Vixen’s tools, commands can only write inside the worktree.', toggleHtml('sandbox', preferences.sandbox ?? true)) +
+                rowHtml('Sandbox commands', 'On Vixen’s tools, commands can only write inside the worktree.', toggleHtml('sandbox', preferences.sandbox ?? true), {
+                    words: 'security isolation',
+                }) +
                 rowHtml(
                     'Claude Code’s tools',
                     escapeHtml(Settings.claudeCodeToolsHelp(preferences.claude_code_tools)),
@@ -441,14 +494,17 @@ function agentsSectionHtml(view: SettingsView): string {
                 'Set up a worktree only once an agent changes something.',
                 toggleHtml('worktree_when_needed', preferences.worktree_when_needed ?? true),
             ) +
-                rowHtml('Code map', 'Agents look up your code instead of reading whole files.', toggleHtml('code_map', preferences.code_map ?? true)) +
+                rowHtml('Code map', 'Agents look up your code instead of reading whole files.', toggleHtml('code_map', preferences.code_map ?? true), { words: 'index codebase' }) +
                 rowHtml(
                     'Auto-start dev servers',
                     'When a task’s worktree is ready, and when you open it.',
                     toggleHtml('auto_start_dev_servers', preferences.auto_start_dev_servers ?? false),
+                    { words: 'preview run app automatically' },
                 ) +
                 rowHtml('Split big requests', 'Agents suggest one task per feature you ask for.', toggleHtml('split_requests', preferences.split_requests ?? true)) +
-                rowHtml('Tell agents about conflicts', 'When another task changes the same lines.', toggleHtml('tell_conflicts', preferences.tell_conflicts ?? true)) +
+                rowHtml('Tell agents about conflicts', 'When another task changes the same lines.', toggleHtml('tell_conflicts', preferences.tell_conflicts ?? true), {
+                    words: 'merge conflict overlap',
+                }) +
                 rowHtml('Runtime context', 'Agents see each request’s queries, logs, jobs and HTTP calls.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
                 rowHtml(
                     'Pull before starting',
@@ -459,16 +515,19 @@ function agentsSectionHtml(view: SettingsView): string {
                     'Agents at once',
                     escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)),
                     dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents),
+                    { words: 'parallel concurrent maximum queue limit' },
                 ) +
                 rowHtml(
                     'Spending limit',
                     escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
                     dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
+                    { words: 'budget cost money price' },
                 ) +
                 rowHtml(
                     'Summarize long chats at',
                     'Smaller models do so sooner. Gemini decides itself.',
                     dropdownHtml('compact_at', preferences.compact_at ?? '400000', Settings.compactAt),
+                    { words: 'compact context window summary' },
                 ) +
                 rowHtml(
                     'Keep tasks merged in Vixen',
@@ -484,18 +543,20 @@ function agentsSectionHtml(view: SettingsView): string {
                     'Keep the Mac awake',
                     'Also while waiting for the Claude limit. A closed lid on battery still sleeps.',
                     toggleHtml('keep_awake', preferences.keep_awake ?? true),
+                    { words: 'sleep caffeinate' },
                 ) +
                 rowHtml(
                     'Go on after the Claude limit',
                     'Stopped and queued tasks continue once it resets.',
                     toggleHtml('continue_after_limit', preferences.continue_after_limit ?? true),
+                    { words: 'resume rate usage' },
                 ),
         ) +
         sectionHtml(
             'Instructions',
-            `<div class="settings-row settings-row-stack">
+            `<div class="settings-row settings-row-stack" data-words="prompt rules custom claude.md agents.md">
                  <div class="settings-text">
-                     <div class="settings-label">Your instructions <span class="saved-hint" id="instructions-saved" hidden>Saved</span></div>
+                     <div class="settings-label">Your instructions <span class="saved-hint" data-unsearched id="instructions-saved" hidden>Saved</span></div>
                      <div class="settings-help">Added to every agent’s instructions.</div>
                  </div>
                  <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
@@ -512,7 +573,7 @@ function gitSectionHtml({ preferences }: SettingsView): string {
     const instructions = `
         <div class="settings-row settings-row-stack">
             <div class="settings-text">
-                <div class="settings-label">Writing instructions <span class="saved-hint" id="writing-instructions-saved" hidden>Saved</span></div>
+                <div class="settings-label">Writing instructions <span class="saved-hint" data-unsearched id="writing-instructions-saved" hidden>Saved</span></div>
                 <div class="settings-help">Up to ${Settings.MAX_WRITING_INSTRUCTIONS.toLocaleString('en-US')} characters.</div>
             </div>
             <textarea class="input settings-textarea" id="settings-writing-instructions" aria-label="Writing instructions" rows="4" maxlength="${Settings.MAX_WRITING_INSTRUCTIONS}" spellcheck="false" placeholder="For example: start with the ticket number, and keep the body to one sentence.">${escapeHtml(preferences.writing_instructions ?? '')}</textarea>
@@ -520,14 +581,19 @@ function gitSectionHtml({ preferences }: SettingsView): string {
     return (
         sectionHtml(
             'Commits and pull requests',
-            rowHtml('Writing style', escapeHtml(Settings.writingStyleHelp(style)), dropdownHtml('writing_style', style, Settings.writingStyles)) +
+            rowHtml('Writing style', escapeHtml(Settings.writingStyleHelp(style)), dropdownHtml('writing_style', style, Settings.writingStyles), {
+                words: 'commit message pull request title description pr',
+            }) +
                 (style === 'own' ? instructions : '') +
                 rowHtml(
                     'Follow the pull request template',
                     'When the repository has one.',
                     toggleHtml('follow_pull_request_template', preferences.follow_pull_request_template ?? true),
+                    { words: 'pr' },
                 ) +
-                rowHtml('Merge pull requests', escapeHtml(Settings.mergeMethodHelp(method)), dropdownHtml('merge_method', method, Settings.mergeMethods)),
+                rowHtml('Merge pull requests', escapeHtml(Settings.mergeMethodHelp(method)), dropdownHtml('merge_method', method, Settings.mergeMethods), {
+                    words: 'pr merge method',
+                }),
             'settings-git',
         ) +
         sectionHtml(
@@ -539,6 +605,7 @@ function gitSectionHtml({ preferences }: SettingsView): string {
                      <input type="text" class="input input-key" id="branch-prefix" name="prefix" aria-label="Branch prefix" value="${escapeHtml(prefix)}" placeholder="No prefix" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
                      <button class="button" type="submit">Save</button>
                  </form>`,
+                { words: 'branch name' },
             ),
             'settings-branches',
         )
@@ -560,6 +627,7 @@ function toolsSectionHtml(view: SettingsView): string {
                 'Claude Code',
                 'Found through your login shell.',
                 `<span class="mono settings-path" id="claude-path" title="${escapeHtml(view.claude_path ?? '')}">${escapeHtml(view.claude_path ?? 'Looking…')}</span>`,
+                { words: 'path installed' },
             ) + (view.clis ?? []).map(cliRowHtml).join(''),
         ) +
         sectionHtml(
@@ -568,11 +636,13 @@ function toolsSectionHtml(view: SettingsView): string {
                 'Use Vixen in your coding agents (MCP)',
                 escapeHtml(Settings.codingAgentsHelp(view.preferences.coding_agents_mcp, view.coding_agents)),
                 toggleHtml('coding_agents_mcp', view.preferences.coding_agents_mcp),
+                { words: 'server integration claude code codex cursor' },
             ) +
                 rowHtml(
                     'GitHub pull requests',
                     'Tell agents about failed checks and review comments.',
                     toggleHtml('watch_pull_requests', view.preferences.watch_pull_requests ?? true),
+                    { words: 'pr ci watch' },
                 ) +
                 rowHtml(
                     'Linear',
@@ -582,6 +652,7 @@ function toolsSectionHtml(view: SettingsView): string {
                      <button class="button" type="submit">Save</button>
                      ${view.linear_key_hint ? '<button class="button button-ghost" type="button" data-remove-linear-key>Remove</button>' : ''}
                  </form>`,
+                    { words: 'api key issues tickets' },
                 ),
         )
     );
@@ -602,7 +673,9 @@ function webSearchRowsHtml(view: SettingsView): string {
     const services: SearchService[] = view.search_services ?? [];
     const chosen = view.preferences.web_search;
     const service = services.find((candidate) => candidate.id === chosen);
-    const row = rowHtml('Web search', escapeHtml(Settings.webSearchHelp(chosen, services)), dropdownHtml('web_search', chosen, Settings.webSearchOptions(services)));
+    const row = rowHtml('Web search', escapeHtml(Settings.webSearchHelp(chosen, services)), dropdownHtml('web_search', chosen, Settings.webSearchOptions(services)), {
+        words: 'internet google api key',
+    });
     if (!service) return row;
     return (
         row +
@@ -616,6 +689,7 @@ function webSearchRowsHtml(view: SettingsView): string {
                  <button class="button" type="submit">Save</button>
                  ${service.key_hint ? `<button class="button button-ghost" type="button" data-remove-search-key="${escapeHtml(service.id)}">Remove</button>` : ''}
              </form>`,
+            { words: 'api web search' },
         )
     );
 }
@@ -626,7 +700,10 @@ function browserRowHtml(status: BrowserStatus): string {
         ? `<button class="button ${action.action === 'remove' ? 'button-ghost' : ''}" type="button" data-browser="${action.action}">${action.label}</button>`
         : '';
     // The row itself carries the id, so it keeps the line between it and its neighbours.
-    return rowHtml('Browser', escapeHtml(Settings.browserHelp(status)), button).replace('<div class="settings-row ', '<div id="browser-row" class="settings-row ');
+    return rowHtml('Browser', escapeHtml(Settings.browserHelp(status)), button, { words: 'chromium web' }).replace(
+        '<div class="settings-row ',
+        '<div id="browser-row" class="settings-row ',
+    );
 }
 
 /** Redraw only the browser row, so a download's progress doesn't disturb typing elsewhere. */
@@ -635,6 +712,7 @@ function showBrowserStatus(status: BrowserStatus): void {
     settingsState.view.browser = status;
     const row = $('#browser-row');
     if (row) row.outerHTML = browserRowHtml(status);
+    settingsRedrawn();
 }
 
 async function saveLinearKey(key: string): Promise<void> {
@@ -667,7 +745,7 @@ function soundControlHtml(view: SettingsView, key: SoundPreference): string {
         value,
         label: current?.label ?? Settings.soundLabel(value),
         groups,
-        open: settingsState.openMenu === name,
+        open: menuOpen(name),
     });
     return `<div class="control-group">
                 <button class="icon-button" data-preview-sound="${key}" title="Play" ${value ? '' : 'disabled'}>${settingsIcons.play}</button>
@@ -679,9 +757,9 @@ function notificationsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
     return sectionHtml(
         'Notifications',
-        rowHtml('Banners', 'Notify when an agent needs you or finishes.', toggleHtml('banners', preferences.banners)) +
-            rowHtml('Sound when done', 'A task finished, or a mail was caught.', soundControlHtml(view, 'sound')) +
-            rowHtml('Sound when it needs you', 'A task asks for permission, has a plan, or failed.', soundControlHtml(view, 'needs_you_sound')) +
+        rowHtml('Banners', 'Notify when an agent needs you or finishes.', toggleHtml('banners', preferences.banners), { words: 'alerts' }) +
+            rowHtml('Sound when done', 'A task finished, or a mail was caught.', soundControlHtml(view, 'sound'), { words: 'audio chime alert' }) +
+            rowHtml('Sound when it needs you', 'A task asks for permission, has a plan, or failed.', soundControlHtml(view, 'needs_you_sound'), { words: 'audio chime alert' }) +
             rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)) +
             phoneRowsHtml(view),
     );
@@ -697,7 +775,11 @@ const startingSchedules = new Set<string>();
 function phoneRowsHtml(view: SettingsView): string {
     const service = view.preferences.phone;
     const phone = Settings.phoneServiceOf(view.phone, service);
-    const row = rowHtml('Phone', escapeHtml(Settings.phoneHelp(service, phone)), dropdownHtml('phone', service, Settings.phoneServices));
+    // Once set up it says where it sends, which is nobody else's to see.
+    const help = Settings.phoneHelp(service, phone);
+    const row = rowHtml('Phone', phone.hint || phone.error ? ownHelpHtml(help) : escapeHtml(help), dropdownHtml('phone', service, Settings.phoneServices), {
+        words: 'mobile iphone android push topic away test',
+    });
     if (!service) return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ');
     const saved = !!phone.hint;
     const fields =
@@ -756,6 +838,7 @@ function mailSectionHtml(): string {
             'Status',
             status.detail ? escapeHtml(status.detail) : 'Mail sent to this port is caught, never delivered.',
             `<span class="status-text ${status.tone}"><span class="dot"></span>${escapeHtml(status.label)}</span>`,
+            { words: 'smtp running' },
         ) +
             rowHtml(
                 'SMTP port',
@@ -764,6 +847,7 @@ function mailSectionHtml(): string {
                      <input type="text" inputmode="numeric" class="input input-port" id="smtp-port" value="${escapeHtml(state.smtp?.port ?? '')}" spellcheck="false">
                      <button class="button" type="submit">Apply</button>
                  </form>`,
+                { words: 'mailbox email server' },
             ) +
             rowHtml(
                 'Test API',
@@ -772,11 +856,12 @@ function mailSectionHtml(): string {
                     ? `<span class="mono settings-path" title="${escapeHtml(settingsState.view.mail_api)}">${escapeHtml(settingsState.view.mail_api)}</span>
                        <button class="button button-ghost" type="button" data-copy="${escapeHtml(settingsState.view.mail_api)}">Copy</button>`
                     : '<span class="settings-help">Starting…</span>',
+                { words: 'latest wait automated' },
             ),
     );
     const env = sectionHtml(
         'Your app',
-        `<div class="settings-row settings-row-stack">
+        `<div class="settings-row settings-row-stack" data-words="smtp environment config">
              <div class="settings-text">
                  <div class="settings-label">Mail settings for your app's <code>.env</code></div>
                  <div class="settings-help">Copy the mail settings for your stack.</div>
@@ -795,10 +880,10 @@ function relayRowHtml(): string {
     const security = relay.security || 'starttls';
     const segment = (value: string, label: string) => `<button type="button" data-relay-security="${value}" class="${security === value ? 'active' : ''}">${label}</button>`;
     return `
-        <div class="settings-row settings-row-stack">
+        <div class="settings-row settings-row-stack" data-words="relay forward smtp email release">
             <div class="settings-text">
                 <div class="settings-label">Outgoing server</div>
-                <div class="settings-help" id="relay-help">${escapeHtml(Settings.relayHelp(relay, view.relay_password))}</div>
+                <div class="settings-help" id="relay-help" ${relay.host ? 'data-unsearched' : ''}>${escapeHtml(Settings.relayHelp(relay, view.relay_password))}</div>
             </div>
             <form class="relay-form" id="relay-form">
                 <label>Server<input class="input" name="host" value="${escapeHtml(relay.host)}" placeholder="smtp.example.com" spellcheck="false" autocomplete="off"></label>
@@ -864,13 +949,17 @@ function storageSectionHtml(view: SettingsView): string {
             'Worktrees',
             `<span class="mono">${escapeHtml(view.worktree_root)}</span>`,
             `<button class="button" data-reveal="worktrees">${settingsIcons.folder} Show</button>`,
+            { words: 'folder location path finder' },
         ) +
             rowHtml(
                 'Delete leftover folders',
                 'Remove folders no task owns, unless they hold uncommitted work.',
                 toggleHtml('clear_leftover_folders', view.preferences.clear_leftover_folders ?? true),
+                { words: 'clean up orphaned' },
             ) +
-            rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`),
+            rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`, {
+                words: 'folder location path finder database',
+            }),
     );
     return folders + taskSizesHtml() + cleanUpHtml(view);
 }
@@ -878,9 +967,14 @@ function storageSectionHtml(view: SettingsView): string {
 /** What each task takes on disk, largest first, measured when Storage opens. */
 function taskSizesHtml(): string {
     const measure = `<button class="button" type="button" data-measure ${settingsState.measuring ? 'disabled' : ''}>${settingsState.measuring ? 'Measuring…' : 'Measure Again'}</button>`;
+    const sizesRow = { key: 'sizes', words: 'disk space usage size measure' };
     const sizes = settingsState.sizes;
     if (!sizes) {
-        return sectionHtml('Space per task', rowHtml(settingsState.measuring ? 'Measuring…' : 'Not measured yet', 'Large worktrees can take a moment.', measure), 'storage-sizes');
+        return sectionHtml(
+            'Space per task',
+            rowHtml(settingsState.measuring ? 'Measuring…' : 'Not measured yet', 'Large worktrees can take a moment.', measure, sizesRow),
+            'storage-sizes',
+        );
     }
     const { rows, total } = Settings.storageRows(sizes, agentState.projects);
     const list = rows
@@ -891,12 +985,14 @@ function taskSizesHtml(): string {
             const remove = row.leftover
                 ? `<button class="icon-button danger" type="button" title="Delete" aria-label="Delete ${escapeHtml(row.title)}" data-delete-leftover="${escapeHtml(row.leftover)}">${settingsIcons.trash}</button>`
                 : '';
-            return rowHtml(escapeHtml(row.title), escapeHtml(row.detail), `<span class="storage-size">${escapeHtml(sizeText(row.bytes))}</span>${reveal}${remove}`, 'storage-row');
+            return rowHtml(escapeHtml(row.title), escapeHtml(row.detail), `<span class="storage-size">${escapeHtml(sizeText(row.bytes))}</span>${reveal}${remove}`, {
+                className: 'storage-row',
+            });
         })
         .join('');
     return sectionHtml(
         'Space per task',
-        rowHtml(`All tasks: ${escapeHtml(sizeText(total))}`, 'Cloned folders count only what changed.', measure) +
+        rowHtml(`All tasks: ${escapeHtml(sizeText(total))}`, 'Cloned folders count only what changed.', measure, sizesRow) +
             (list || rowHtml('No task takes space', 'Tasks only take space while they have a worktree.', '')),
         'storage-sizes',
     );
@@ -917,12 +1013,14 @@ function cleanUpHtml(view: SettingsView): string {
             'Delete archived tasks',
             settingsState.askingAge ? 'Looking through the archive…' : 'Work that isn’t merged or pushed is kept.',
             dropdownHtml('delete_archived_after', after, Settings.deleteArchivedAfter),
+            { words: 'automatic clean up old purge days' },
         ) +
-            kept.map((task) => rowHtml(escapeHtml(task.title), escapeHtml(`Kept. ${task.why}`), '', 'storage-row clean-up-kept')).join('') +
+            kept.map((task) => rowHtml(escapeHtml(task.title), escapeHtml(`Kept. ${task.why}`), '', { className: 'storage-row clean-up-kept' })).join('') +
             rowHtml(
                 `Archived tasks older than ${days} days`,
                 escapeHtml(help),
                 `<button class="button" type="button" data-clean-up ${old && !settingsState.cleaningUp ? '' : 'disabled'}>${settingsState.cleaningUp ? 'Cleaning Up…' : 'Clean Up…'}</button>`,
+                { key: 'clean-up-now', words: 'free disk space purge' },
             ),
     );
 }
@@ -1059,7 +1157,7 @@ function addProviderMenuHtml(kinds: Kind[]): string {
         value: null,
         label: 'Add provider',
         groups,
-        open: settingsState.openMenu === 'add-provider',
+        open: menuOpen('add-provider'),
         className: 'dropdown-add',
     });
 }
@@ -1069,7 +1167,7 @@ function providersSectionHtml(view: SettingsView): string {
     const cards = view.providers.map((provider) => providerCardHtml(provider, Settings.kindOf(provider, kinds))).join('');
     return `
         <section class="settings-section" id="settings-providers">
-            <div class="settings-section-head">
+            <div class="settings-section-head" data-label="Add provider" data-words="api key new custom local">
                 <h2>AI providers</h2>
                 ${addProviderMenuHtml(kinds)}
             </div>
@@ -1088,12 +1186,12 @@ function providersSectionHtml(view: SettingsView): string {
 }
 
 function providerCardHtml(provider: Provider, kind: KindInfo): string {
-    const open = settingsState.openProvider === provider.id;
+    const open = drawingWhole || settingsState.openProvider === provider.id;
     const status = Settings.providerStatus(provider, kind);
     const agents = Settings.agentsCanUse(kind);
     return `
         <div class="provider-card ${open ? 'open' : ''} ${provider.enabled ? '' : 'disabled'}" data-provider="${escapeHtml(provider.id)}">
-            <div class="provider-head" data-provider-open="${escapeHtml(provider.id)}">
+            <div class="provider-head" data-provider-open="${escapeHtml(provider.id)}" data-row="card:${escapeHtml(provider.id)}">
                 ${providerBadgeHtml(kind)}
                 <div class="provider-title">
                     <div class="settings-label">${escapeHtml(provider.name)}</div>
@@ -1143,9 +1241,9 @@ function providerBodyHtml(provider: Provider, kind: KindInfo): string {
                       )
             }
             ${rowHtml('Agents', escapeHtml(agentsHelp), Settings.agentsCanUse(kind) ? `<span class="status-text ok"><span class="dot"></span>Supported</span>` : `<span class="status-text off"><span class="dot"></span>Not supported</span>`)}
-            <div class="settings-row settings-row-stack">
+            <div class="settings-row settings-row-stack" data-row="models">
                 ${modelsHeaderHtml(provider, kind)}
-                <div class="model-list" id="models-${id}">${modelListHtml(provider)}</div>
+                <div class="model-list" id="models-${id}">${drawingWhole ? '' : modelListHtml(provider)}</div>
                 <form class="inline-form model-add" data-model-form="${id}">
                     <input type="text" class="input input-wide mono" name="model" placeholder="Add a model id the list doesn't have" spellcheck="false" autocomplete="off">
                     <button class="button" type="submit">${settingsIcons.plus} Add</button>
@@ -1177,7 +1275,7 @@ function modelsHeaderHtml(provider: Provider, kind: KindInfo): string {
     return `
         <div class="models-head">
             <div class="settings-text">
-                <div class="settings-label">Models <span class="models-count">${provider.models.length} of ${provider.available.length} on</span></div>
+                <div class="settings-label">Models <span class="models-count" data-unsearched>${provider.models.length} of ${provider.available.length} on</span></div>
                 <div class="settings-help">${source} Agents can pick the models you switch on.</div>
             </div>
             ${kind.builtin ? '' : `<button class="button" data-refresh-models="${id}" ${refreshing ? 'disabled' : ''}>${refreshing ? '<span class="spinner"></span> Refreshing' : `${settingsIcons.refresh} Refresh`}</button>`}
@@ -1260,22 +1358,20 @@ function renderModelList(providerId: string): void {
 function settingsNavHtml(view: SettingsView): string {
     const sectionIcons: Record<string, string> = settingsIcons.sections;
     return `
-        <nav class="settings-nav" aria-label="Settings sections">
-            ${Settings.sections
-                .map(
-                    (section) => `
-                        <button class="settings-nav-item ${section.id === settingsState.section ? 'active' : ''}" data-section="${section.id}" aria-current="${section.id === settingsState.section ? 'page' : 'false'}">
-                            ${sectionIcons[section.id] ?? ''}<span>${escapeHtml(section.label)}</span>
-                            ${section.id === 'providers' && view.providers.length ? `<span class="settings-nav-count">${view.providers.length}</span>` : ''}
-                        </button>`,
-                )
-                .join('')}
-            <p class="settings-footnote">Vixen ${escapeHtml(view.version)}</p>
-        </nav>`;
+        ${Settings.sections
+            .map(
+                (section) => `
+                    <button class="settings-nav-item ${section.id === settingsState.section ? 'active' : ''}" data-section="${section.id}" aria-current="${section.id === settingsState.section ? 'page' : 'false'}">
+                        ${sectionIcons[section.id] ?? ''}<span>${escapeHtml(section.label)}</span>
+                        ${section.id === 'providers' && view.providers.length ? `<span class="settings-nav-count">${view.providers.length}</span>` : ''}
+                    </button>`,
+            )
+            .join('')}
+        <p class="settings-footnote">Vixen ${escapeHtml(view.version)}</p>`;
 }
 
-function sectionContentHtml(view: SettingsView): string {
-    switch (settingsState.section) {
+function sectionContentHtml(view: SettingsView, section: string): string {
+    switch (section) {
         case 'agents':
             return agentsSectionHtml(view);
         case 'git':
@@ -1299,6 +1395,56 @@ function sectionContentHtml(view: SettingsView): string {
     }
 }
 
+/** A section with every menu and provider card open, for the search to read; empty until the settings are loaded. */
+function wholeSectionHtml(section: string): string {
+    if (!settingsState.view) return '';
+    drawingWhole = true;
+    try {
+        return sectionContentHtml(settingsState.view, section);
+    } finally {
+        drawingWhole = false;
+    }
+}
+
+// ---- What is typed but not saved --------------------------------------------------
+
+type Field = HTMLInputElement | HTMLTextAreaElement;
+
+/** What was typed and not saved in the sections left since, by section and field, until they're opened again. */
+const typedIn: Record<string, Map<string, string>> = {};
+/** Forms sent as they are now: what's in them was typed, but isn't unsaved. */
+const sentForms = new WeakSet<HTMLFormElement>();
+
+const fieldsIn = (root: Element) => [...root.querySelectorAll<Field>('input, textarea')];
+const fieldKey = (field: Field) => field.id || JSON.stringify([field.form?.id, field.form?.dataset, field.name, field.dataset]);
+
+/** Remember what is typed in the open section, before it's drawn anew for another reason than saving it. */
+function keepTyped(): void {
+    const content = $('#settings-content');
+    if (!content) return;
+    const kept = (typedIn[settingsState.section] ??= new Map());
+    for (const field of fieldsIn(content)) {
+        if (field.form && sentForms.has(field.form)) continue;
+        // The outgoing server's security is picked, and kept in a hidden field, which has no default to differ from.
+        const drawn = field.type === 'hidden' && field.name === 'security' ? loaded().relay.security || 'starttls' : field.defaultValue;
+        if (field.value !== drawn) kept.set(fieldKey(field), field.value);
+    }
+}
+
+/** Put back what was typed in the section, in the fields that show again. */
+function restoreTyped(content: Element): void {
+    const kept = typedIn[settingsState.section];
+    if (!kept?.size) return;
+    for (const field of fieldsIn(content)) {
+        const key = fieldKey(field);
+        const typed = kept.get(key);
+        if (typed === undefined) continue;
+        kept.delete(key);
+        if (field.type === 'hidden') pickRelaySecurity(typed);
+        else field.value = typed;
+    }
+}
+
 function renderSettings() {
     const view = settingsState.view;
     const root = need('#settings');
@@ -1316,7 +1462,24 @@ function renderSettings() {
             : null;
     const caret = focused instanceof HTMLInputElement ? focused.selectionStart : null;
 
-    root.innerHTML = `${settingsNavHtml(view)}<div class="settings-content ${settingsState.entering.section ? 'entering' : ''}" id="settings-content">${sectionContentHtml(view)}</div>`;
+    // The search field stays as it is, with its caret; only what's around it is drawn again.
+    if (!$('#settings-search')) {
+        root.innerHTML = `
+            <div class="settings-side">
+                ${searchFieldHtml()}
+                <nav class="settings-nav" id="settings-nav" aria-label="Settings sections"></nav>
+            </div>
+            <div class="settings-main">
+                <p class="settings-search-status only-heard" id="settings-search-status" role="status"></p>
+                <div class="settings-results" id="settings-results" role="listbox" aria-label="Settings found" hidden></div>
+                <div id="settings-content"></div>
+            </div>`;
+    }
+    need('#settings-nav').innerHTML = settingsNavHtml(view);
+    const hidden = need('#settings-content').hidden;
+    need('#settings-content').outerHTML =
+        `<div class="settings-content ${settingsState.entering.section ? 'entering' : ''}" id="settings-content" ${hidden ? 'hidden' : ''}>${sectionContentHtml(view, settingsState.section)}</div>`;
+    restoreTyped(need('#settings-content'));
     settingsState.entering = { section: false, provider: null };
     markMixedCheckboxes(root);
 
@@ -1325,12 +1488,20 @@ function renderSettings() {
         field?.focus();
         if (field instanceof HTMLInputElement) field.setSelectionRange(caret, caret);
     }
+    settingsRedrawn();
 }
 
 /** The SMTP status changed: refresh only the mail section, so nothing else loses focus. */
 function renderSettingsMail() {
     const section = $('#settings-mail');
-    if (section) redrawKeepingTyped(section, mailSectionHtml());
+    if (section) {
+        const security = () => $<HTMLInputElement>('#relay-form [name="security"]')?.value ?? '';
+        const picked = security();
+        redrawKeepingTyped(section, mailSectionHtml());
+        // Picked but not saved, like what is typed beside it.
+        if (picked !== security()) pickRelaySecurity(picked);
+    }
+    settingsRedrawn();
 }
 
 /** Open Settings on one section, from another view. */
@@ -1339,7 +1510,18 @@ function openSettingsSection(id: string): void {
     showSection(id);
 }
 
-function showSection(id: string): void {
+/** Open the section a found setting is in, and the provider's card it's on, unless they're open already. */
+function showRowOf(section: string, provider: string): void {
+    const closed = provider !== '' && provider !== settingsState.openProvider;
+    if (section === settingsState.section && !closed) return;
+    showSection(section, provider);
+}
+
+/** Open a section, with the card of `provider` open if one is given. What's typed in the one left is kept for when it opens again. */
+function showSection(id: string, provider = ''): void {
+    closeSettingsSearch();
+    keepTyped();
+    if (provider) settingsState.openProvider = provider;
     settingsState.section = Settings.sectionOrDefault(id);
     settingsState.openMenu = null;
     localStorage.setItem('vixen.settings.section', settingsState.section);
@@ -1591,6 +1773,7 @@ function closeMenu(): boolean {
 
 function bindSettingsEvents() {
     const root = need('#settings');
+    bindSettingsSearch();
 
     root.addEventListener('click', (event) => {
         const button = closest<HTMLButtonElement>(event, 'button');
@@ -1785,6 +1968,7 @@ function bindSettingsEvents() {
         event.preventDefault();
         const form = event.target;
         if (!(form instanceof HTMLFormElement)) return;
+        sentForms.add(form);
         const field = (name: string) => {
             const input = form.elements.namedItem(name);
             return input instanceof HTMLInputElement ? input.value : '';
@@ -1803,6 +1987,7 @@ function bindSettingsEvents() {
     root.addEventListener('input', (event) => {
         const target = event.target;
         if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
+        if (target.form) sentForms.delete(target.form);
         if (target.id === 'settings-instructions') saveTextSoon('instructions', target.value, '#instructions-saved');
         if (target.id === 'settings-writing-instructions') saveTextSoon('writing_instructions', target.value, '#writing-instructions-saved');
         if (target.id === 'code-font') saveCodeFontSoon(target.value);
@@ -1854,6 +2039,7 @@ function bindSettingsEvents() {
         item.addEventListener('click', async () => {
             if (document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea')) return;
             settingsState.view = await invoke<SettingsView>('get_settings');
+            keepTyped();
             renderSettings();
             if (settingsState.section === 'storage') refreshStorage();
         }),
@@ -1874,7 +2060,10 @@ async function waitForClaudePath(attempt = 0): Promise<void> {
     const path = $('#claude-path');
     if (path) path.textContent = claude_path;
     const typing = document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea');
-    if (clis.length && !typing) renderSettings();
+    if (clis.length && !typing) {
+        keepTyped();
+        renderSettings();
+    } else settingsRedrawn();
     announceProviders();
 }
 
@@ -1898,6 +2087,7 @@ function takeCodingTools(tools: CodingToolView[]): void {
     if (!settingsState.view) return;
     settingsState.view.coding_tools = tools;
     if (settingsState.section === 'general') renderSettings();
+    else settingsRedrawn();
 }
 
 /** Update Now beside a coding CLI: how it went shows in its row. A failure to ask shows its own toast. */
@@ -1915,6 +2105,7 @@ async function initSettings(): Promise<void> {
     bindSettingsEvents();
     window.addEventListener('vixen:update-changed', () => {
         if (settingsState.section === 'general') renderSettings();
+        else settingsRedrawn();
     });
     await listen<BrowserStatus>('browser-changed', ({ payload }) => showBrowserStatus(payload));
     await listen<CleanUp>('archive-cleaned-up', ({ payload }) => {
@@ -1956,4 +2147,4 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     ];
 });
 
-export { initSettings, openSettingsSection, renderSettingsMail, saveShortcuts, takeProviders };
+export { initSettings, openSettingsSection, renderSettingsMail, saveShortcuts, showRowOf, takeProviders, wholeSectionHtml };

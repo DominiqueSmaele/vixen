@@ -62,6 +62,8 @@ export type Scenario = {
     /** Redis is installed and running, and so is MongoDB, both with data to browse. */
     browsable?: boolean;
     preferences?: Partial<Preferences>;
+    /** What Settings holds besides the preferences, such as saved keys’ hints. */
+    settings?: Partial<SettingsView>;
     /** What the phone's service answers a test with: null is that it arrived. */
     phoneRefuses?: string | null;
     /** Projects besides the shop, which the scenario's tasks are in. */
@@ -454,6 +456,7 @@ function settingsView(): SettingsView {
         relay: { host: '', port: 587, security: 'starttls', username: '', from: '', last_to: '' },
         relay_password: false,
         coding_agents: state.codingAgents,
+        ...scenario.settings,
     };
 }
 

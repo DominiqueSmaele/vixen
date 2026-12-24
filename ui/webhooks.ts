@@ -12,6 +12,7 @@ import type { TunnelSettings } from './rust/TunnelSettings.ts';
 import type { WebhookDetail } from './rust/WebhookDetail.ts';
 import type { WebhookStatus } from './rust/WebhookStatus.ts';
 import type { WebhookSummary } from './rust/WebhookSummary.ts';
+import { settingsRedrawn } from './settings-search.ts';
 import { openSettingsSection } from './settings.ts';
 import { listKeyFor } from './shortcuts-logic.ts';
 import { currentShortcuts } from './shortcuts.ts';
@@ -356,21 +357,21 @@ function webhooksSectionHtml(mailApi?: string): string {
             <h2>Webhooks</h2>
             <p class="settings-intro">A tunnel gives Vixen a public address, so services such as Mollie and Stripe can send webhooks to apps on this Mac. Switch it on in the Webhooks view.</p>
             <div class="settings-card">
-                <div class="settings-row">
+                <div class="settings-row" data-words="public address provider domain subdomain authtoken token">
                     <div class="settings-text">
                         <div class="settings-label">Tunnel</div>
                         <div class="settings-help">${running ? 'Changes apply the next time you switch it on.' : 'Which service carries webhooks to Vixen.'}</div>
                     </div>
                     <div class="settings-control"><div class="segmented" role="radiogroup">${choices}</div></div>
                 </div>
-                <div class="settings-row">
+                <div class="settings-row" data-words="tunnel path install">
                     <div class="settings-text"><div class="settings-label">Program</div></div>
                     <div class="settings-control">${program}</div>
                 </div>
-                <div class="settings-row settings-row-stack">
+                <div class="settings-row settings-row-stack" data-row="tunnel-form" data-label="${escapeHtml(provider?.name ?? 'Tunnel')} settings">
                     <form class="relay-form tunnel-form" id="tunnel-form">${fields}${saveButtons}</form>
                 </div>
-                <div class="settings-row">
+                <div class="settings-row" data-words="latest wait automated">
                     <div class="settings-text">
                         <div class="settings-label">Test API</div>
                         <div class="settings-help">Your tests read caught webhooks here: add <span class="mono">/latest?path=…</span> or <span class="mono">/wait?path=…</span>.</div>
@@ -388,9 +389,9 @@ function webhooksSectionHtml(mailApi?: string): string {
 /** Draw the Webhooks section of Settings again; with `keepTyped`, as the tunnel's status changes, without losing what is being typed in its form. */
 function renderSettingsWebhooks(keepTyped = false): void {
     const section = $('#settings-webhooks');
-    if (!section) return;
-    if (keepTyped) redrawKeepingTyped(section, webhooksSectionHtml());
-    else section.outerHTML = webhooksSectionHtml();
+    if (section && keepTyped) redrawKeepingTyped(section, webhooksSectionHtml());
+    else if (section) section.outerHTML = webhooksSectionHtml();
+    settingsRedrawn();
 }
 
 function settingsFromForm(form: HTMLFormElement | null, provider: TunnelProvider): TunnelSettings {
