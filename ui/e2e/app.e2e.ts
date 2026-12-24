@@ -3949,3 +3949,111 @@ test('an open file and a terminal on the side take turns, and share the window w
     expect(terminal.y).toBeGreaterThanOrEqual(file.y + file.height - 1);
     expect((await page.calls('open_terminal')).length, 'one shell all along').toBe(1);
 });
+
+/** Press + or − of a text size in Settings `times` times. */
+async function resizeText(page: Page, size: 'interface_size' | 'code_size' | 'terminal_size', step: 1 | -1, times: number): Promise<void> {
+    for (let press = 0; press < times; press++) await page.click(`[data-size="${size}"][data-step="${step}"]`);
+}
+
+test('text sizes from Settings apply at once, each to its own text, and are saved', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
+    const size = (selector: string) => page.eval<number>(`parseFloat(getComputedStyle(document.querySelector('${selector}')).fontSize)`);
+    expect([await size('.diff-table'), await size('.crumbs'), await size('.settings-label')], 'as it always was').toEqual([11.5, 13, 13]);
+
+    await page.click('.nav-item[data-view="settings"]');
+    await resizeText(page, 'interface_size', 1, 2);
+    expect(await size('.settings-label')).toBeCloseTo(14);
+    expect(await size('.diff-table'), 'code keeps its own size').toBe(11.5);
+    expect(await page.eval(`document.activeElement.dataset.size`), 'the keyboard stays on the button').toBe('interface_size');
+    await resizeText(page, 'code_size', 1, 6);
+    expect(await size('.diff-table')).toBeCloseTo(11.5 * 1.25);
+    expect(await size('.crumbs')).toBeCloseTo(14);
+    const saved = (await page.calls('save_preferences')).at(-1)?.preferences;
+    expect(saved).toMatchObject({ interface_size: 14, code_size: 15, terminal_size: 12.5 });
+
+    await page.click('[data-size="interface_size"][data-step="0"]');
+    expect(await size('.settings-label')).toBe(13);
+    expect(await page.visible('[data-size="interface_size"][data-step="0"]'), 'nothing left to reset').toBe(false);
+});
+
+test('a size that can’t be saved goes back to what it was', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.eval(`window.vixenFake.refuse('save_preferences', 'The disk is full.', 1)`);
+    await resizeText(page, 'interface_size', 1, 1);
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it failed');
+    expect(await page.eval(`getComputedStyle(document.querySelector('.settings-label')).fontSize`)).toBe('13px');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+});
+
+for (const interfaceSize of [11, 16]) {
+    test(`nothing is cut off with interface text of ${interfaceSize} px`, async () => {
+        const page = await open({ preferences: { interface_size: interfaceSize, code_size: 20 } }, { width: 1000, height: 700 });
+        await page.waitFor(`getComputedStyle(document.body).fontSize === '${interfaceSize}px'`, 'the size to apply');
+        expect(await page.clipped('#agent-main'), 'the composer').toEqual([]);
+        await openTask(page, 'ready');
+        expect(await page.clipped('#agent-main'), 'a task').toEqual([]);
+        await page.click('[data-agent-view="changes"]');
+        await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
+        expect(await page.clipped('#agent-main'), 'the changes').toEqual([]);
+        await page.click('.nav-item[data-view="settings"]');
+        for (const section of await page.eval<string[]>(`[...document.querySelectorAll('[data-section]')].map((item) => item.dataset.section)`)) {
+            await page.click(`[data-section="${section}"]`);
+            expect(await page.clipped('#settings'), section).toEqual([]);
+            // A control taller than its own box would spill over what's under it.
+            const spilled = `[...document.querySelectorAll('#settings button, #settings input')].filter((control) => control.scrollHeight > control.clientHeight + 2).map((control) => control.outerHTML.slice(0, 80))`;
+            expect(await page.eval(spilled), section).toEqual([]);
+        }
+        expect(await page.overflowsSideways()).toBe(false);
+    });
+}
+
+test('an open terminal takes its new size and font at once, and tells its shell', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.querySelector('#terminal-panel .xterm-rows')?.innerText.includes('$')`, 'the shell');
+    const [opened] = await page.calls('open_terminal');
+    const rowStyle = (property: string) => page.eval<string>(`getComputedStyle(document.querySelector('#terminal-panel .xterm-rows')).${property}`);
+    expect(await rowStyle('fontSize')).toBe('12.5px');
+
+    // Changed while its task is behind Settings: it fits as soon as it shows again.
+    await page.click('.nav-item[data-view="settings"]');
+    await resizeText(page, 'terminal_size', 1, 11);
+    await openTask(page, 'ready');
+    await page.waitFor(`window.vixenFake.callsOf('resize_terminal').length > 0`, 'the shell to hear its new size');
+    expect(await rowStyle('fontSize')).toBe('18px');
+    const told = (await page.calls('resize_terminal')).at(-1) ?? {};
+    expect(Number(told.cols)).toBeLessThan(Number(opened.cols));
+    expect(Number(told.rows)).toBeLessThan(Number(opened.rows));
+    expect((await page.calls('open_terminal')).length, 'the same shell').toBe(1);
+
+    // And while it's on screen.
+    const heard = (await page.calls('resize_terminal')).length;
+    await page.eval(`import('/look.ts').then(({ applyLook }) => applyLook({ terminal_size: 10, code_font: 'Courier New' }))`);
+    await page.waitFor(`window.vixenFake.callsOf('resize_terminal').length > ${heard}`, 'the shell to hear it again');
+    expect(await rowStyle('fontSize')).toBe('10px');
+    expect(await rowStyle('fontFamily')).toMatch(/^"Courier New", "SF Mono"/);
+});
+
+test('the code font is used as it’s typed, falls back when missing, and can’t break the page', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('#code-font');
+    const nasty = `x"; } body { display: none } <img src=x onerror=alert(1)>`;
+    await page.type(nasty);
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.code_font === ${JSON.stringify(nasty)}`, 'the font to be saved');
+    expect(await page.eval(`getComputedStyle(document.body).display`)).toBe('block');
+    const family = await page.eval<string>(`getComputedStyle(document.querySelector('.diff-table')).fontFamily`);
+    expect(family).toContain('"SF Mono", ui-monospace');
+    // Drawn again, as when another setting changes: the name is still the field's text, and nothing else.
+    await page.click('[data-size="code_size"][data-step="1"]');
+    expect(await page.eval(`document.querySelector('#code-font').value`)).toBe(nasty);
+    expect(await page.eval(`document.querySelectorAll('#settings img').length`)).toBe(0);
+});

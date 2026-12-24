@@ -117,6 +117,23 @@ runtime_context: boolean, editor: string, terminal: string,
  */
 terminal_position: string, 
 /**
+ * The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
+ * and the font could be picked get the ones Vixen always had.
+ */
+interface_size: number, 
+/**
+ * The text size of changes, code blocks and files, within `CODE_SIZES`.
+ */
+code_size: number, 
+/**
+ * The built-in terminal's text size, within `TERMINAL_SIZES`.
+ */
+terminal_size: number, 
+/**
+ * The font for code and the built-in terminal, as the user typed it; empty is Vixen's own.
+ */
+code_font: string, 
+/**
  * Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
  */
 sound: string, 

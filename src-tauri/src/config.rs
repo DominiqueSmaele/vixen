@@ -2,6 +2,7 @@ use crate::agents::ModelChoice;
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SMTP_PORT: u16 = 2525;
@@ -216,6 +217,13 @@ impl Config {
 pub const APPEARANCES: &[&str] = &["system", "light", "dark"];
 /// Where the built-in terminal opens: beside the conversation, or below it.
 pub const TERMINAL_POSITIONS: &[&str] = &["side", "bottom"];
+/// The smallest and largest text sizes Settings offers, in pixels: for the interface, code and
+/// the built-in terminal. `SIZES` in look-logic.ts holds the same ranges.
+const INTERFACE_SIZES: RangeInclusive<f64> = 11.0..=16.0;
+const CODE_SIZES: RangeInclusive<f64> = 9.0..=20.0;
+const TERMINAL_SIZES: RangeInclusive<f64> = 9.0..=24.0;
+/// The longest font name taken, in characters.
+const MAX_FONT_NAME: usize = 100;
 /// What agents may do without asking. Plan: they only plan until the user approves the plan.
 pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default", "allowAll", crate::engine::plan::PLAN];
 /// Whose tools Claude Code agents use: their own, or Vixen's (served over MCP, as engine agents use them).
@@ -300,6 +308,11 @@ pub const SOUNDS: &[(&str, &str)] = &[
 /// A sound Settings offers: macOS's, Vixen's, or silence.
 pub fn is_sound(name: &str) -> bool {
     SOUNDS.iter().any(|(id, _)| *id == name) || is_vixen_sound(name)
+}
+
+/// Whether `name` can be a font's name. The UI writes it as a CSS string, whatever is in it.
+fn is_font_name(name: &str) -> bool {
+    name.chars().count() <= MAX_FONT_NAME && !name.chars().any(char::is_control)
 }
 
 /// What a notification is for, which picks its sound.
@@ -401,6 +414,15 @@ pub struct Preferences {
     pub terminal: String,
     /// Where the built-in terminal opens: one of `TERMINAL_POSITIONS`. Older settings get the side.
     pub terminal_position: String,
+    /// The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
+    /// and the font could be picked get the ones Vixen always had.
+    pub interface_size: f64,
+    /// The text size of changes, code blocks and files, within `CODE_SIZES`.
+    pub code_size: f64,
+    /// The built-in terminal's text size, within `TERMINAL_SIZES`.
+    pub terminal_size: f64,
+    /// The font for code and the built-in terminal, as the user typed it; empty is Vixen's own.
+    pub code_font: String,
     /// Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
     pub sound: String,
     /// Played when a task needs you: it asks for permission, has a plan, or stopped with an
@@ -469,6 +491,10 @@ impl Default for Preferences {
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             terminal_position: "side".into(),
+            interface_size: 13.0,
+            code_size: 12.0,
+            terminal_size: 12.5,
+            code_font: String::new(),
             sound: "Glass".into(),
             needs_you_sound: "ding-ding".into(),
             banners: true,
@@ -527,6 +553,14 @@ impl Preferences {
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
         check(&self.terminal_position, TERMINAL_POSITIONS, "place for the terminal")?;
+        for (size, range, what) in [(self.interface_size, INTERFACE_SIZES, "interface"), (self.code_size, CODE_SIZES, "code"), (self.terminal_size, TERMINAL_SIZES, "terminal")] {
+            if !range.contains(&size) {
+                return Err(format!("Choose a size from {} to {} px for {what} text.", range.start(), range.end()));
+            }
+        }
+        if !is_font_name(&self.code_font) {
+            return Err("Choose a font name under 100 characters.".into());
+        }
         check(&self.phone, crate::phone::SERVICES, "phone notification service")?;
         check(&self.phone_when, crate::phone::WHEN, "time to notify the phone")?;
         for sound in [&self.sound, &self.needs_you_sound] {
@@ -570,6 +604,13 @@ impl Preferences {
         keep_offered(&mut self.phone_when, &listed(crate::phone::WHEN), defaults.phone_when);
         keep_offered(&mut self.sound, &is_sound, defaults.sound);
         keep_offered(&mut self.needs_you_sound, &is_sound, defaults.needs_you_sound);
+        keep_offered(&mut self.code_font, &is_font_name, defaults.code_font);
+        for (size, range) in [(&mut self.interface_size, INTERFACE_SIZES), (&mut self.code_size, CODE_SIZES), (&mut self.terminal_size, TERMINAL_SIZES)] {
+            if !range.contains(size) {
+                *size = size.clamp(*range.start(), *range.end());
+                changed = true;
+            }
+        }
         if self.instructions.len() > MAX_INSTRUCTIONS {
             let end = (0..=MAX_INSTRUCTIONS).rev().find(|end| self.instructions.is_char_boundary(*end)).unwrap_or(0);
             self.instructions.truncate(end);
@@ -772,6 +813,10 @@ mod tests {
             ("editor", Box::new(|p| p.editor = "/bin/sh".into())),
             ("terminal", Box::new(|p| p.terminal = "Hyper".into())),
             ("place for the terminal", Box::new(|p| p.terminal_position = "top".into())),
+            ("interface text", Box::new(|p| p.interface_size = 40.0)),
+            ("code text", Box::new(|p| p.code_size = f64::NAN)),
+            ("terminal text", Box::new(|p| p.terminal_size = -1.0)),
+            ("font name", Box::new(|p| p.code_font = "Menlo\n".into())),
             ("sound", Box::new(|p| p.sound = "../../etc/passwd".into())),
             ("sound", Box::new(|p| p.needs_you_sound = "../../etc/passwd".into())),
         ];
@@ -909,6 +954,27 @@ mod tests {
         let mut preferences = Preferences { terminal_position: "top".into(), terminal: "Ghostty".into(), ..Preferences::default() };
         assert!(preferences.repair(&[]));
         assert_eq!((preferences.terminal_position.as_str(), preferences.terminal.as_str()), ("side", "Ghostty"));
+    }
+
+    #[test]
+    fn settings_from_before_sizes_could_be_picked_look_as_they_did() {
+        let saved: Preferences = serde_json::from_str(r#"{"appearance": "dark", "terminal_position": "bottom", "sound": "Hero"}"#).unwrap();
+        assert_eq!((saved.interface_size, saved.code_size, saved.terminal_size, saved.code_font.as_str()), (13.0, 12.0, 12.5, ""));
+        assert_eq!((saved.appearance.as_str(), saved.terminal_position.as_str()), ("dark", "bottom"));
+        // A size without a fraction is written as a whole number by the UI.
+        let whole: Preferences = serde_json::from_str(r#"{"interface_size": 14}"#).unwrap();
+        assert!((whole.interface_size - 14.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_text_size_out_of_range_goes_to_the_nearest_one_offered() {
+        let mut preferences = Preferences { interface_size: 90.0, terminal_size: 1.0, code_font: "x".repeat(101), ..Preferences::default() };
+        assert!(preferences.validate(&[]).unwrap_err().contains("from 11 to 16 px"));
+        assert!(preferences.repair(&[]));
+        assert_eq!((preferences.interface_size, preferences.code_size, preferences.terminal_size), (16.0, 12.0, 9.0));
+        assert_eq!(preferences.code_font, "");
+        assert_eq!(preferences.validate(&[]), Ok(()));
+        assert!(!preferences.repair(&[]));
     }
 
     #[test]

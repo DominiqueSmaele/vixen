@@ -5,6 +5,7 @@
 
 import { copyText, escapeHtml, invoke, need } from './app.ts';
 import { type Camera, type Graph, GraphLogic, type Shown } from './graph-logic.ts';
+import { look } from './look.ts';
 import type { CodeGraph } from './rust/CodeGraph.ts';
 
 const graphState = {
@@ -225,7 +226,7 @@ function draw(): void {
     }
     // Names: the selected file and what it's linked to, and the one under the pointer.
     context.globalAlpha = 1;
-    context.font = '11px -apple-system, BlinkMacSystemFont, sans-serif';
+    context.font = `${11 * look().textScale}px -apple-system, BlinkMacSystemFont, sans-serif`;
     context.fillStyle = 'rgba(235, 235, 245, 0.92)';
     // A file with many links names only its biggest neighbours, so the names stay readable.
     const linked = [...(near ?? [])].sort((a, b) => (graph.nodes[b]?.radius ?? 0) - (graph.nodes[a]?.radius ?? 0)).slice(0, MOST_NAMES);

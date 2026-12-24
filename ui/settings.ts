@@ -49,6 +49,8 @@ import {
     toast,
 } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
+import * as Look from './look-logic.ts';
+import { applyLook } from './look.ts';
 import * as Settings from './settings-logic.ts';
 import { checkResult } from './updates-logic.ts';
 import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
@@ -59,6 +61,8 @@ type SettingsState = {
     section: string;
     openMenu: string | null;
     instructionsTimer: number | undefined;
+    /** Saves the code font once the typing pauses. */
+    fontTimer: number | undefined;
     openProvider: string | null;
     modelQuery: Record<string, string>;
     modelFilter: Record<string, string>;
@@ -80,6 +84,7 @@ const settingsState: SettingsState = {
     section: Settings.sectionOrDefault(localStorage.getItem('vixen.settings.section')),
     openMenu: null,
     instructionsTimer: undefined,
+    fontTimer: undefined,
     /** The provider card that is open. */
     openProvider: null,
     /** Per provider: the model search text and the All/On filter. */
@@ -165,6 +170,23 @@ function segmentedHtml(key: string, value: string, options: Option[]): string {
                         `<button role="radio" aria-checked="${option.value === value}" class="${option.value === value ? 'active' : ''}" data-pref="${key}" data-value="${escapeHtml(option.value)}">${escapeHtml(option.label)}</button>`,
                 )
                 .join('')}
+        </div>`;
+}
+
+/** A text size with − and + beside it, and a way back once it isn't the default. */
+function sizeHtml(key: Look.SizeKey, saved: number | undefined, label: string): string {
+    const size = Look.clampSize(key, saved);
+    const { min, max, standard } = Look.SIZES[key];
+    const step = (direction: number, sign: string, name: string, end: boolean) =>
+        `<button type="button" data-size="${key}" data-step="${direction}" aria-label="${name} ${escapeHtml(label)}" title="${name}" ${end ? 'disabled' : ''}>${sign}</button>`;
+    return `
+        <div class="control-group">
+            ${size === standard ? '' : `<button type="button" class="link-button" data-size="${key}" data-step="0">Reset</button>`}
+            <div class="stepper">
+                ${step(-1, '−', 'Smaller', size <= min)}
+                <span class="stepper-value" aria-live="polite">${size} px</span>
+                ${step(1, '+', 'Larger', size >= max)}
+            </div>
         </div>`;
 }
 
@@ -258,6 +280,20 @@ function codingToolsHtml(view: SettingsView): string {
         .join('');
 }
 
+/** Text sizes and the code font. */
+function lookRowsHtml(preferences: Preferences): string {
+    return (
+        rowHtml('Interface text', '', sizeHtml('interface_size', preferences.interface_size, 'interface text')) +
+        rowHtml('Code text', 'Changes, code blocks and files.', sizeHtml('code_size', preferences.code_size, 'code text')) +
+        rowHtml('Terminal text', '', sizeHtml('terminal_size', preferences.terminal_size, 'terminal text')) +
+        rowHtml(
+            'Code font',
+            'For code and the terminal, such as <code>Fira Code</code>.',
+            `<input class="input input-key" id="code-font" type="text" maxlength="${Look.MAX_FONT_NAME}" placeholder="SF Mono" value="${escapeHtml(preferences.code_font ?? '')}" aria-label="Code font" autocomplete="off" spellcheck="false">`,
+        )
+    );
+}
+
 function generalSectionHtml(view: SettingsView): string {
     const options = (values: string[]): Option[] => values.map((value) => ({ value, label: value }));
     return (
@@ -273,6 +309,7 @@ function generalSectionHtml(view: SettingsView): string {
                 rowHtml('Keyboard shortcuts', 'Press ⌘/ anywhere to see them.', '<button class="button" type="button" data-show-shortcuts>Show</button>') +
                 rowHtml('Setup', 'See what Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),
         ) +
+        sectionHtml('Look', lookRowsHtml(view.preferences)) +
         sectionHtml(
             'Apps',
             rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', view.preferences.editor, options(view.editors))) +
@@ -1154,16 +1191,24 @@ function renderSettings() {
     // Keep the caret in a field that survives the redraw (such as the model search).
     const focused = document.activeElement instanceof HTMLElement && root.contains(document.activeElement) ? document.activeElement : null;
     const search = focused?.dataset.modelSearch;
-    const focusKey = search ? `[data-model-search="${CSS.escape(search)}"]` : null;
+    const { size, step } = focused?.dataset ?? {};
+    const focusKey = search
+        ? `[data-model-search="${CSS.escape(search)}"]`
+        : focused?.id === 'code-font'
+          ? '#code-font'
+          : size && step
+            ? `[data-size="${CSS.escape(size)}"][data-step="${CSS.escape(step)}"]`
+            : null;
+    const caret = focused instanceof HTMLInputElement ? focused.selectionStart : null;
 
     root.innerHTML = `${settingsNavHtml(view)}<div class="settings-content ${settingsState.entering.section ? 'entering' : ''}" id="settings-content">${sectionContentHtml(view)}</div>`;
     settingsState.entering = { section: false, provider: null };
     markMixedCheckboxes(root);
 
     if (focusKey) {
-        const field = root.querySelector<HTMLInputElement>(focusKey);
+        const field = root.querySelector<HTMLElement>(focusKey);
         field?.focus();
-        field?.setSelectionRange(field.value.length, field.value.length);
+        if (field instanceof HTMLInputElement) field.setSelectionRange(caret, caret);
     }
 }
 
@@ -1201,7 +1246,7 @@ function announceProviders() {
 
 // ---- Saving -----------------------------------------------------------------------
 
-async function savePreference(key: string, value: string | boolean): Promise<void> {
+async function savePreference(key: string, value: string | boolean | number): Promise<void> {
     const previous = loaded().preferences;
     const values: Record<string, unknown> = previous;
     if (values[key] === value) return;
@@ -1211,14 +1256,26 @@ async function savePreference(key: string, value: string | boolean): Promise<voi
 async function savePreferences(preferences: Preferences): Promise<void> {
     const previous = loaded().preferences;
     loaded().preferences = preferences;
+    applyLook(preferences);
     renderSettings();
     try {
         await call('save_preferences', { preferences });
         announceProviders();
     } catch {
         loaded().preferences = previous;
+        applyLook(previous);
         renderSettings();
     }
+}
+
+/** Show code in `font` as it's typed, and save it once the typing pauses. */
+function saveCodeFontSoon(font: string): void {
+    loaded().preferences = Settings.withPreference(loaded().preferences, 'code_font', font);
+    applyLook(loaded().preferences);
+    clearTimeout(settingsState.fontTimer);
+    settingsState.fontTimer = window.setTimeout(() => {
+        call('save_preferences', { preferences: loaded().preferences }).catch(() => {});
+    }, 400);
 }
 
 async function setOpenAtLogin(enabled: boolean): Promise<void> {
@@ -1490,6 +1547,12 @@ function bindSettingsEvents() {
             void savePreference(data.pref, data.value ?? '');
             return;
         }
+        if (Look.isSizeKey(data.size)) {
+            const key = data.size;
+            const now = loaded().preferences[key];
+            void savePreference(key, data.step === '0' ? Look.SIZES[key].standard : Look.stepSize(key, now, data.step === '1' ? 1 : -1));
+            return;
+        }
         if (data.scheduleNew !== undefined || data.scheduleEdit) {
             const shown = loaded().schedules.find((schedule) => schedule.id === data.scheduleEdit);
             const input = shown ? inputOf(shown) : draftSchedule(agentState.projects[0]?.id ?? '', '');
@@ -1606,6 +1669,7 @@ function bindSettingsEvents() {
         const target = event.target;
         if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
         if (target.id === 'settings-instructions') saveInstructionsSoon(target.value);
+        if (target.id === 'code-font') saveCodeFontSoon(target.value);
         if (target.dataset.modelSearch) {
             settingsState.modelQuery[target.dataset.modelSearch] = target.value;
             renderModelList(target.dataset.modelSearch);
@@ -1721,6 +1785,7 @@ async function initSettings(): Promise<void> {
     await listen<CodingToolView[]>('coding-tools-changed', ({ payload }) => takeCodingTools(payload));
     bindScheduleDialog();
     settingsState.view = await invoke<SettingsView>('get_settings');
+    applyLook(loaded().preferences);
     renderSettings();
     announceProviders();
     void waitForClaudePath();

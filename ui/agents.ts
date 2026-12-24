@@ -3793,6 +3793,11 @@ function bindAgentEvents(): void {
     });
 
     // The Settings page announces which models agents can use.
+    window.addEventListener('vixen:look-changed', () => {
+        // The message box is as tall as its text, which may have changed size.
+        autosize($<HTMLTextAreaElement>('#agent-input'));
+        autosize($<HTMLTextAreaElement>('#new-agent-input'));
+    });
     window.addEventListener('vixen:providers-changed', (event) => {
         if (event instanceof CustomEvent) takeModelChoices(event.detail as ProvidersChanged);
     });
