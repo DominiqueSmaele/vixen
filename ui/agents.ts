@@ -5,6 +5,7 @@ import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
 import * as Comparisons from './comparisons-logic.ts';
 import { drawComparisons } from './comparisons.ts';
+import { closeFile, drawFile, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
 import { Archive } from './archive-logic.ts';
 import { envEditorNote } from './env-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
@@ -512,6 +513,7 @@ function renderAgentMain(): void {
     }
 
     const project = projectOf(agent);
+    const { panel, terminal, file } = besideShown(agent);
     main.innerHTML = `
         <header class="topbar" data-tauri-drag-region>
             <div class="crumbs" data-tauri-drag-region>
@@ -524,21 +526,25 @@ function renderAgentMain(): void {
             </div>
             <div class="toolbar">
                 <div class="segmented segmented-icons" id="view-tabs">${viewTabsHtml(agent)}</div>
-                <button class="icon-button ${agentState.terminalOpen ? 'active' : ''}" data-action="toggle-terminal" title="Terminal (⌘J)">${agentIcons.terminal}</button>
-                <button class="icon-button ${agentState.panelOpen ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
+                <button class="icon-button ${terminal ? 'active' : ''}" data-action="toggle-terminal" title="Terminal (⌘J)">${agentIcons.terminal}</button>
+                <button class="icon-button ${panel ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
             </div>
         </header>
         <div class="agent-split ${agentState.terminalBelow ? 'terminal-below' : ''}">
+            <div class="agent-row">
             <div class="agent-column">
-                <div class="agent-stage ${agentState.panelOpen ? 'with-panel' : ''}">
-                    <div class="agent-body" id="agent-body"></div>
-                    ${agentState.panelOpen ? `<aside class="side-panel" id="side-panel">${sidePanelHtml(agent)}</aside>` : ''}
+                <div class="agent-stage ${panel ? 'with-panel' : ''}">
+                    <div class="agent-body" id="agent-body" data-files-of="${escapeHtml(agent.id)}"></div>
+                    ${panel ? `<aside class="side-panel" id="side-panel">${sidePanelHtml(agent)}</aside>` : ''}
                 </div>
                 ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line"></div>${composerHtml(agent)}</div>` : ''}
             </div>
-            ${agentState.terminalOpen ? `<aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
+            ${file ? '<aside class="file-panel" id="file-panel"></aside>' : ''}
+            </div>
+            ${terminal ? `<aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
         </div>`;
     renderTerminalPanel(agent);
+    drawFile(diffsShown());
     shownStatusLine = '';
     renderStatusLine();
 
@@ -550,6 +556,20 @@ function renderAgentMain(): void {
     } else {
         renderComparisons();
     }
+}
+
+/**
+ * What shows around a task's conversation. An open file takes the place of the worktree panel, and
+ * of a terminal on the side: three columns leave none enough room. Both come back once it's closed.
+ */
+function besideShown(agent: AgentView): { panel: boolean; terminal: boolean; file: boolean } {
+    const file = fileIsOpen(agent.id);
+    return { file, panel: agentState.panelOpen && !file, terminal: agentState.terminalOpen && (agentState.terminalBelow || !file) };
+}
+
+/** The selected task's changes, once they're loaded. */
+function diffsShown(): FileDiff[] | null {
+    return agentState.diffFor === agentState.selectedAgentId ? agentState.diff : null;
 }
 
 /** The before and after pictures in an agent's conversation. */
@@ -2190,6 +2210,8 @@ function renderTranscript(jumpToBottom = false): void {
     body.scrollTop = stick ? body.scrollHeight : previousScroll;
     following.top = body.scrollTop;
     loadImages(body);
+    // An archived task's worktree is gone, and its files with it.
+    if (!archived) linkFiles(body, agent.id);
     if (planBox) {
         const again = body.querySelector<HTMLTextAreaElement>(planBox);
         autosize(again);
@@ -2529,6 +2551,8 @@ async function loadDiff(): Promise<void> {
             agentState.diffLoading = false;
             renderSidePanel();
             renderDiff();
+            drawFile(diffsShown());
+            void readFile(diffsShown);
         }
     }
 }
@@ -3360,14 +3384,16 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'toggle-terminal':
             if (!agent) break;
-            agentState.terminalOpen = !agentState.terminalOpen;
+            agentState.terminalOpen = !besideShown(agent).terminal;
+            if (agentState.terminalOpen && !agentState.terminalBelow) closeFile();
             localStorage.setItem('vixen.terminal', agentState.terminalOpen ? 'open' : 'closed');
             renderAgentMain();
             if (agentState.terminalOpen) focusTerminal(agent.id);
             else $<HTMLTextAreaElement>('#agent-input')?.focus();
             break;
         case 'toggle-panel':
-            agentState.panelOpen = !agentState.panelOpen;
+            agentState.panelOpen = !agent || !besideShown(agent).panel;
+            if (agentState.panelOpen) closeFile();
             localStorage.setItem('vixen.panel', agentState.panelOpen ? 'open' : 'closed');
             renderAgentMain();
             break;
@@ -3429,6 +3455,7 @@ function bindAgentEvents(): void {
         { passive: true },
     );
 
+    installFiles(main, { agentId: () => selectedAgent()?.id ?? null, diffs: diffsShown, redraw: renderAgentMain });
     main.addEventListener('click', (event) => {
         const parent = closest(event, '.crumb-link[data-agent], [data-open-agent]');
         if (parent) {
@@ -3859,6 +3886,8 @@ async function listenToAgents(): Promise<void> {
         ) {
             renderStatusLine();
             renderSidePanel();
+            // It may have made the files it names by now.
+            if (finished || previous?.base_commit !== payload.base_commit) forgetMissingFiles(payload.id);
             renderTranscript();
             const input = $<HTMLTextAreaElement>('#agent-input');
             if (input) input.placeholder = isBusy(payload) ? 'Add to this task…' : 'Ask a follow-up…';

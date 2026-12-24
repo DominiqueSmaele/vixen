@@ -3848,3 +3848,104 @@ test('the finish row is offered again after its action fails', async () => {
     // Seen: an error still on the page fails the test.
     await page.eval(`document.querySelector('.toast.error').remove()`);
 });
+
+/** A finished task whose reply names files. */
+function naming(id: string, text: string) {
+    return {
+        task: agent({ id, project_id: 'shop', title: `Task ${id}`, status: 'idle', base_commit: 'abc' }),
+        entries: [
+            { kind: 'user', text: 'Go.' },
+            { kind: 'assistant', text },
+        ] satisfies Entry[],
+    };
+}
+
+test('a file named in a reply opens beside the conversation with its changes, and closes again', async () => {
+    const { task, entries } = naming('named', 'Changed `server.js` and [the cart](src/cart.js:150). Not `missing.js`, nor `npm test`.');
+    const page = await open({ agents: [task], transcripts: { named: entries } }, { width: 1240, height: 800 });
+    await openTask(page, 'named');
+    await page.waitFor(`document.querySelectorAll('.file-link').length === 2`, 'the files that exist to be links');
+    expect(await page.eval(`[...document.querySelectorAll('.file-link')].map((link) => link.innerText)`)).toEqual(['server.js', 'the cart']);
+
+    await page.click('[data-open-file="server.js"]');
+    await page.waitFor(`document.querySelector('#file-panel .diff-line.removed')?.innerText.includes('app.listen(3000)')`, 'what changed in it');
+    expect(await page.visible('#side-panel'), 'it takes the worktree panel’s place').toBe(false);
+    const [column, panel] = [await page.box('.agent-column'), await page.box('#file-panel')];
+    expect(panel.x, 'beside the conversation').toBeGreaterThanOrEqual(column.x + column.width - 1);
+    expect(await page.overflowsSideways()).toBe(false);
+    expect(await page.clipped('#file-panel')).toEqual([]);
+    await page.click('[data-file-tab="file"]');
+    await page.waitFor(`document.querySelectorAll('#file-panel .diff-line').length === 3`, 'the whole file');
+    expect(await page.eval(`document.querySelectorAll('#file-panel .diff-line.added').length`), 'the added lines marked').toBe(2);
+    await page.click('[data-file-action="editor"]');
+    await page.waitFor(`window.vixenFake.callsOf('open_agent_file').length === 1`, 'the editor');
+    expect(await page.calls('open_agent_file')).toEqual([{ id: 'named', path: 'server.js' }]);
+
+    // The keyboard opens one too, at the line the reply names.
+    await page.eval(`document.querySelector('[data-open-file="src/cart.js"]').focus()`);
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.file-line-named')?.innerText.includes('line 150')`, 'the line named');
+    const [line, body] = [await page.box('.file-line-named'), await page.box('.file-body')];
+    expect(line.y > body.y && line.y < body.y + body.height, 'scrolled to').toBe(true);
+
+    await page.click('[data-file-action="close"]');
+    await page.waitFor(`!document.querySelector('#file-panel') && document.querySelector('#side-panel')`, 'the worktree panel back');
+});
+
+test('the open file follows the agent’s edits, and a name becomes a link once its file is made', async () => {
+    const { task, entries } = naming('busy', 'Look at `src/cart.js`, then I make `new.js`.');
+    const page = await open({ agents: [task], transcripts: { busy: entries } }, { width: 1240, height: 800 });
+    await openTask(page, 'busy');
+    await page.waitFor(`document.querySelector('.file-link')`, 'the link');
+    await page.click('.file-link');
+    await page.waitFor(`document.querySelector('#file-panel')?.innerText.includes('line 200')`, 'the file');
+    await page.emit('agent-changed', { ...task, status: 'working', running: true });
+    await page.eval(`window.vixenFake.file('src/cart.js', 'const cart = [];'); window.vixenFake.file('new.js', 'made');`);
+    await page.emit('agent-changed', task);
+    await page.waitFor(`document.querySelector('#file-panel')?.innerText.includes('const cart = [];')`, 'the file as it is now');
+    await page.waitFor(`document.querySelectorAll('.file-link').length === 2`, 'the new file to be a link');
+    await page.eval(`window.vixenFake.file('src/cart.js', null)`);
+    await page.emit('agent-changed', { ...task, status: 'working', running: true });
+    await page.emit('agent-changed', task);
+    await page.waitFor(`document.querySelector('.file-note')?.innerText.includes('isn\\'t in this task')`, 'a deleted file to say so');
+});
+
+test('a slow file never shows in place of the one opened after it, nor in another task', async () => {
+    const one = naming('one', '`server.js` and `src/cart.js`');
+    const two = naming('two', 'Nothing here.');
+    const page = await open({ agents: [one.task, two.task], transcripts: { one: one.entries, two: two.entries } }, { width: 1240, height: 800 });
+    await page.eval(`window.vixenFake.diff([])`);
+    await openTask(page, 'one');
+    await page.waitFor(`document.querySelectorAll('.file-link').length === 2`, 'the links');
+    await page.eval(`window.vixenFake.hold('read_agent_file')`);
+    await page.click('[data-open-file="server.js"]');
+    await page.click('[data-open-file="src/cart.js"]');
+    await page.waitFor(`window.vixenFake.callsOf('read_agent_file').length === 2`, 'both to be read');
+    await page.eval(`window.vixenFake.release('read_agent_file', true)`);
+    await page.waitFor(`document.querySelector('#file-panel')?.innerText.includes('line 1')`, 'the second file');
+    expect(await page.text('#file-panel')).not.toContain('express');
+    await openTask(page, 'two');
+    expect(await page.visible('#file-panel'), 'it stays with its own task').toBe(false);
+});
+
+test('an open file and a terminal on the side take turns, and share the window with one at the bottom', async () => {
+    const { task, entries } = naming('both', '`server.js`');
+    const page = await open({ agents: [task], transcripts: { both: entries } }, { width: 1240, height: 800 });
+    await openTask(page, 'both');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.querySelector('#terminal-panel .xterm') && document.querySelector('.file-link')`, 'the terminal');
+    await page.click('.file-link');
+    await page.waitFor(`document.querySelector('#file-panel') && !document.querySelector('#terminal-panel')`, 'the file in its place');
+    await page.press('j', { meta: true });
+    await page.waitFor(`!document.querySelector('#file-panel') && document.querySelector('#terminal-panel .xterm')`, 'the terminal back');
+
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-pref="terminal_position"][data-value="bottom"]');
+    await openTask(page, 'both');
+    await page.waitFor(`document.querySelector('.file-link')`, 'the link');
+    await page.click('.file-link');
+    await page.waitFor(`document.querySelector('#file-panel') && document.querySelector('#terminal-panel')`, 'both');
+    const [file, terminal] = [await page.box('#file-panel'), await page.box('#terminal-panel')];
+    expect(terminal.y).toBeGreaterThanOrEqual(file.y + file.height - 1);
+    expect((await page.calls('open_terminal')).length, 'one shell all along').toBe(1);
+});

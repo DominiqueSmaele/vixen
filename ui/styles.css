@@ -3471,7 +3471,7 @@ svg.provider-icon.plain {
     pointer-events: none;
 }
 
-/* The conversation, and the terminal beside it or below it. */
+/* The conversation with what's beside it, and the terminal next to that or below it. */
 .agent-split {
     flex: 1;
     min-height: 0;
@@ -3499,8 +3499,88 @@ svg.provider-icon.plain {
     flex-direction: column;
 }
 
-.terminal-below > .agent-column {
+/* The conversation, and the file open beside it. */
+.agent-row {
+    flex: 1;
+    min-width: 0;
     min-height: 0;
+    display: flex;
+}
+
+.file-panel {
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    width: clamp(340px, 46%, 860px);
+    min-height: 0;
+    border-left: 1px solid var(--border);
+    background: var(--surface);
+}
+
+.file-head {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 6px;
+    height: 38px;
+    padding: 0 6px 0 14px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+}
+
+/* A long path has its folder cut short; the file's own name stays. */
+.file-path {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+}
+
+.file-folder {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--muted);
+    text-overflow: ellipsis;
+}
+
+.file-name {
+    flex-shrink: 0;
+    max-width: 100%;
+    overflow: hidden;
+    font-weight: 600;
+    text-overflow: ellipsis;
+}
+
+.file-tabs {
+    flex-shrink: 0;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border);
+}
+
+.file-body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+}
+
+.file-note {
+    padding: 16px;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.file-line-named .diff-number {
+    box-shadow: inset 3px 0 0 var(--accent);
+    color: var(--text);
+}
+
+.markdown .file-link {
+    color: var(--accent-text);
+    cursor: pointer;
+}
+
+.markdown .file-link:hover {
+    text-decoration: underline;
 }
 
 .terminal-below > .terminal-panel {

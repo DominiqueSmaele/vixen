@@ -1,4 +1,5 @@
 // Pure helpers for the Agents view: no DOM, no Tauri, so they can be tested without a browser.
+import { mention } from './files-logic.ts';
 import type { MenuEntry } from './context-menu.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { CodeMapSaved } from './rust/CodeMapSaved.ts';
@@ -44,7 +45,9 @@ function inline(escaped: string): string {
     });
     text = text
         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label: string, url: string) => `<a href="#" data-href="${url}">${label}</a>`);
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label: string, url: string) => `<a href="#" data-href="${url}">${label}</a>`)
+        // A link to a file of the project: files.ts opens it once it's known to exist.
+        .replace(/\[([^\]]+)\]\(([^\s)]+)\)/g, (whole, label: string, target: string) => (mention(target) ? `<span data-file="${target}">${label}</span>` : whole));
     // oxlint-disable-next-line no-control-regex -- NUL marks the code spans set aside above
     return text.replace(/\u0000(\d+)\u0000/g, (_, index: string) => `<code>${codes[Number(index)]}</code>`);
 }
