@@ -262,6 +262,8 @@ impl AgentManager {
             after: None,
             project_id: project.id.clone(),
             title: format!("Review: {}", author.title),
+            named_by_user: false,
+            pinned: false,
             branch: author.branch.clone(),
             worktree: author.worktree.clone(),
             base_branch: author.base_branch.clone(),

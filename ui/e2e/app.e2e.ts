@@ -3129,6 +3129,94 @@ test('the sidebar lists every project, to start an agent in or open its settings
     expect(await page.eval<string[]>(rows), 'a search opens it on what it finds').toEqual(['blog']);
 });
 
+/** The labels of the open menu's items. */
+const menuLabels = (page: Page) => page.eval<string[]>(`[...document.querySelectorAll('.context-item span:first-child')].map((label) => label.textContent)`);
+
+test('the title of a task opens a menu to rename it, name it again, pin it and copy from it', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('.crumb-menu');
+    expect(await menuLabels(page)).toEqual([
+        'Find in Conversation…',
+        'New Agent on main',
+        'Pin',
+        'Mark Unread',
+        'Rename…',
+        'Regenerate Title',
+        'Copy Branch Name',
+        'Copy Worktree Path',
+        'Copy Conversation as Markdown',
+        'Project Settings…',
+        'Archive…',
+        'Discard…',
+    ]);
+    expect(await page.clipped('.context-menu')).toEqual([]);
+    await page.click('.crumb-menu');
+    expect(await page.visible('.context-menu'), 'a second click closes it').toBe(false);
+
+    await page.click('.crumb-menu');
+    await page.clickText('.context-item', 'Rename…');
+    await page.waitFor(`document.activeElement === document.querySelector('#dialog-body input')`, 'the name to be ready to type over');
+    await page.type('Confirm sign-ups');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.crumb-title').innerText === 'Confirm sign-ups'`, 'the new name on top');
+    expect(await page.text('.task-card[data-agent="ready"]')).toContain('Confirm sign-ups');
+
+    await page.click('.crumb-menu');
+    await page.clickText('.context-item', 'Regenerate Title');
+    await page.waitFor(`document.querySelector('.crumb-title').innerText === 'A title the model wrote'`, 'the title the model wrote');
+
+    await page.press('p', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('#task-list .task-card')?.dataset.agent === 'ready' && document.querySelector('#task-list .pin-hint')`, 'the task on top, pinned');
+    await page.click('.crumb-menu');
+    await page.clickText('.context-item', 'Unpin');
+    await page.waitFor(`!document.querySelector('.pin-hint')`, 'the pin to go');
+
+    await page.click('.crumb-menu');
+    await page.clickText('.context-item', 'New Agent on main');
+    await page.waitFor(`document.querySelector('#new-task-heading')`, 'a new task');
+});
+
+test('a task marked unread stays so while it is open, until it is opened again', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('.crumb-menu');
+    await page.clickText('.context-item', 'Mark Unread');
+    await page.waitFor(`document.querySelector('.task-card[data-agent="ready"] .card-status.ready')`, 'the task to ask to be looked at');
+    await page.eval(`window.dispatchEvent(new Event('focus'))`);
+    expect(await page.visible('.task-card[data-agent="ready"] .card-status.ready'), 'coming back to the window isn’t opening it').toBe(true);
+    expect(await page.calls('mark_agent_seen')).toEqual([]);
+
+    await page.click('.task-card[data-agent="ready"]');
+    await page.waitFor(`window.vixenFake.callsOf('mark_agent_seen').length === 1`, 'opening it to mark it read');
+});
+
+test('finding in a conversation marks the matches, steps through them and keeps up with new messages', async () => {
+    const chat = agent({ id: 'chat', project_id: 'shop', title: 'Long chat', base_commit: 'abc' });
+    const filler = Array.from({ length: 30 }, (_, index): Entry => ({ kind: 'assistant', text: `Paragraph ${index}` }));
+    const entries: Entry[] = [{ kind: 'user', text: 'Add a health route', images: [] }, ...filler, { kind: 'assistant', text: 'The **health** route works.' }];
+    const page = await open({ agents: [chat], transcripts: { chat: entries } });
+    await openTask(page, 'chat');
+    await page.press('f', { meta: true, shift: true });
+    await page.waitFor(`document.activeElement === document.querySelector('.find-bar input')`, 'the find bar');
+    await page.type('HEALTH route');
+    await page.waitFor(`document.querySelector('.find-count').innerText === '1 of 2'`, 'both matches, one through a bold word');
+    expect(await page.eval<number>(`CSS.highlights.get('find').size`)).toBe(2);
+    expect(await page.eval<number>(`document.querySelector('#agent-body').scrollTop`), 'scrolled up to the first').toBeLessThan(50);
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.find-count').innerText === '2 of 2' && document.querySelector('#agent-body').scrollTop > 300`, 'the second');
+
+    await page.emit('agent-entry', { agent_id: 'chat', index: entries.length, entry: { kind: 'assistant', text: 'One more health route.' } });
+    await page.waitFor(`document.querySelector('.find-count').innerText === '2 of 3'`, 'the new message to count');
+    await page.click('[data-action="toggle-panel"]');
+    expect(await page.text('.find-count'), 'it stays when the page is drawn again').toBe('2 of 3');
+
+    await page.click('.find-bar input');
+    await page.press('Escape');
+    expect(await page.visible('.find-bar')).toBe(false);
+    expect(await page.eval<number>(`CSS.highlights.get('find').size`), 'nothing stays marked').toBe(0);
+});
+
 test('a project is renamed from its right-click menu in the sidebar', async () => {
     const page = await open();
     await page.rightClick('[data-sidebar-project="shop"]');

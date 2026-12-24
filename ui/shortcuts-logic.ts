@@ -14,6 +14,8 @@ export type Action =
     | 'stop'
     | 'focus-message'
     | 'find-task'
+    | 'find-in-task'
+    | 'pin-task'
     | 'plan-mode'
     | 'shortcuts';
 
@@ -26,6 +28,8 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'palette', keys: '⌘K', label: 'Start, open or find anything' },
     { action: 'focus-message', keys: '⌘L', label: 'Write a message' },
     { action: 'find-task', keys: '⌘F', label: 'Search tasks (in Mail and Webhooks: search them)' },
+    { action: 'find-in-task', keys: '⇧⌘F', label: 'Find in the conversation' },
+    { action: 'pin-task', keys: '⇧⌘P', label: 'Pin or unpin the task' },
     { action: 'previous-task', keys: '⌥⌘↑', label: 'Previous task' },
     { action: 'next-task', keys: '⌥⌘↓', label: 'Next task' },
     { action: 'stop', keys: '⌘.', label: 'Stop the agent' },
@@ -71,6 +75,8 @@ export function actionFor(press: Press): Action | null {
     if (press.shiftKey) {
         if (press.code === 'BracketLeft') return 'previous-task';
         if (press.code === 'BracketRight') return 'next-task';
+        if (key === 'f') return 'find-in-task';
+        if (key === 'p') return 'pin-task';
         return null;
     }
     const plain: Record<string, Action> = {

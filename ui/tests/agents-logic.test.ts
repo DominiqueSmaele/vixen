@@ -595,6 +595,22 @@ test('the sidebar puts tasks to look at on top and working and settled ones in g
     expect(searched.working.length + searched.settled.length).toBe(0);
 });
 
+test('pinned tasks come first and are listed once, whatever they are doing', () => {
+    const family = (id: string, pinned = false, created_at = '2026-12-15T09:00'): Family => ({ agent: agent({ id, pinned, created_at }), children: [] });
+    const sections: Sections = {
+        attention: [family('asks')],
+        working: [family('busy'), family('pinned-busy', true, '2026-12-15T10:00')],
+        queued: [],
+        ready: [],
+        settled: [family('pinned-old', true, '2026-12-15T08:00'), family('old')],
+    };
+    const ids = (list: Family[]) => list.map((item) => item.agent.id);
+    const layout = logic.sidebarLayout(sections, false, 'pinned-old');
+    expect(ids(layout.top)).toStrictEqual(['pinned-busy', 'pinned-old', 'asks']);
+    expect(ids(layout.working)).toStrictEqual(['busy']);
+    expect(ids(layout.settled)).toStrictEqual(['old']);
+});
+
 test('the selected task stays in sight instead of hiding in a closed group', () => {
     const family = (id: string, children: string[] = []): Family => ({ agent: agent({ id }), children: children.map((child) => agent({ id: child })) });
     const sections: Sections = { attention: [], working: [family('busy')], queued: [], ready: [], settled: [family('lead', ['worker']), family('old')] };

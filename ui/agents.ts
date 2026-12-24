@@ -10,6 +10,8 @@ import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespace
 import { look } from './look.ts';
 import { closeFile, drawFile, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
 import { Archive } from './archive-logic.ts';
+import { closeFind, openFind, refreshFind } from './find.ts';
+import * as Title from './title-logic.ts';
 import { envEditorNote } from './env-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
@@ -286,6 +288,7 @@ const agentIcons = {
     logs: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13"/></svg>',
     team: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.4"/><path d="M3.5 19c.6-3 2.8-5 5.5-5s4.9 2 5.5 5M15 14.2c2.6-.4 4.8 1.3 5.5 4.3"/></svg>',
     review: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5M8.5 11l1.8 1.8 3.4-3.6"/></svg>',
+    pin: '<svg viewBox="0 0 24 24"><path d="M9 3h6l-1 7 4 4H6l4-4ZM12 14v7"/></svg>',
     corner: '<svg viewBox="0 0 24 24"><path d="M7 4v8a4 4 0 0 0 4 4h7m-3-3 3 3-3 3"/></svg>',
     clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     coin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M14.5 9.5c-.5-1-1.4-1.5-2.5-1.5-1.5 0-2.5.8-2.5 2s1 1.6 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1.1 0-2-.5-2.5-1.5M12 6.5V8M12 16v1.5"/></svg>',
@@ -353,6 +356,7 @@ function taskCard(agent: AgentView): string {
                 ${project ? projectBadgeHtml(project) : badgeHtml('?')}
                 <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
                 ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
+                ${agent.pinned ? `<span class="pin-hint" title="Pinned">${agentIcons.pin}</span>` : ''}
                 ${overlapHint(agent)}
                 ${cardStatus(agent)}
             </span>
@@ -529,7 +533,7 @@ function renderAgentMain(): void {
                 <span class="crumb-muted">${escapeHtml(project?.name ?? '')}</span>
                 <span class="crumb-separator">/</span>
                 ${parentCrumbHtml(agent)}
-                <span class="crumb-title" title="${escapeHtml(agent.title)}">${escapeHtml(agent.title)}</span>
+                ${titleButtonHtml(agent.title)}
                 ${forkedFromHtml(agent)}
             </div>
             <div class="toolbar">
@@ -630,7 +634,7 @@ function renderArchivedMain(main: HTMLElement, task: ArchivedTask): void {
                 ${project ? projectBadgeHtml(project) : badgeHtml('?')}
                 <span class="crumb-muted">${escapeHtml(project?.name ?? '')}</span>
                 <span class="crumb-separator">/</span>
-                <span class="crumb-title" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>
+                ${titleButtonHtml(task.title)}
                 <span class="role-tag role-archived">Archived</span>
             </div>
         </header>
@@ -681,6 +685,11 @@ function renderTerminalPanel(agent: AgentView, { focus = false }: { focus?: bool
 
 function parentOf(agent: AgentView | null): AgentView | null {
     return agent?.parent_id ? (agentState.agents.find((candidate) => candidate.id === agent.parent_id) ?? null) : null;
+}
+
+/** The open task's title: a click opens the menu of what can be done with the task. */
+function titleButtonHtml(title: string): string {
+    return `<button type="button" class="crumb-menu" data-action="title-menu" aria-haspopup="menu"><span class="crumb-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>${agentIcons.chevron}</button>`;
 }
 
 function parentCrumbHtml(agent: AgentView): string {
@@ -2238,6 +2247,7 @@ function renderTranscript(jumpToBottom = false): void {
         again?.focus();
         again?.setSelectionRange(caret[0], caret[1]);
     }
+    refreshFind(agent.id);
 }
 
 /**
@@ -2643,6 +2653,8 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
     if (!id) return;
     setView('agents');
     const switching = agentState.selectedAgentId !== id;
+    if (switching) closeFind();
+    keptUnread = null;
     agentState.selectedAgentId = id;
     agentState.view = 'chat';
     if (agentState.commentDraft?.agentId !== id) agentState.commentDraft = null;
@@ -2701,9 +2713,12 @@ function showNewTask(projectId?: string | null): void {
     $<HTMLTextAreaElement>('#new-agent-input')?.focus();
 }
 
+/** The open task the user marked unread: it stays so until it's opened again or does something. */
+let keptUnread: string | null = null;
+
 function markSeenIfLooking(): void {
     const agent = selectedAgent();
-    if (agent?.unseen && state.view === 'agents' && document.hasFocus()) {
+    if (agent?.unseen && agent.id !== keptUnread && state.view === 'agents' && document.hasFocus()) {
         agent.unseen = false;
         renderTaskList();
         call('mark_agent_seen', { id: agent.id }).catch(() => {});
@@ -2773,6 +2788,70 @@ async function renameProject(id: string | undefined): Promise<void> {
     const renamed = await call<Project>('rename_project', { id: project.id, name });
     agentState.projects = Agents.upsertById(agentState.projects, renamed);
     renderAgentsAll();
+}
+
+async function renameAgent(agent: AgentView): Promise<void> {
+    const result = await showDialog({
+        title: 'Rename this task',
+        body: 'Its branch keeps its own name.',
+        input: { value: agent.title, placeholder: 'Task name', maxLength: 120 },
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Rename', value: 'rename', className: 'button-primary' },
+        ],
+    });
+    const title = result?.value?.trim();
+    if (!title || title === agent.title) return;
+    await call('rename_agent', { id: agent.id, title });
+}
+
+/** Have a model name the task again: the new title shows once it comes. */
+function regenerateTitle(agent: AgentView): Promise<void> {
+    return once(retitleKey(agent.id), async () => {
+        toast('Thinking of a title…');
+        await call('regenerate_agent_title', { id: agent.id });
+    });
+}
+
+/** What naming a task again runs under, in `once`. */
+function retitleKey(id: string): string {
+    return `retitle:${id}`;
+}
+
+async function markUnread(agent: AgentView): Promise<void> {
+    // Before the call: the screen hears of the change before the call returns.
+    if (agent.id === agentState.selectedAgentId) keptUnread = agent.id;
+    try {
+        await call('mark_agent_unseen', { id: agent.id });
+    } catch (error) {
+        if (keptUnread === agent.id) keptUnread = null;
+        throw error;
+    }
+}
+
+function togglePin(agent: AgentView): void {
+    // A worker or reviewer is listed under the task it belongs to.
+    if (agent.parent_id) return;
+    call('pin_agent', { id: agent.id, pinned: !agent.pinned }).catch(() => {});
+}
+
+/** Search the open task's conversation, going back to it from its changes first. */
+function findInConversation(): void {
+    const id = agentState.selectedAgentId;
+    if (!id) return;
+    if (agentState.view !== 'chat') {
+        agentState.view = 'chat';
+        renderAgentMain();
+    }
+    openFind(id, () => (following.on = false));
+}
+
+/** A new task that starts from the branch this one started from. */
+function newTaskOnBase(agent: AgentView): void {
+    showNewTask(agent.project_id);
+    agentState.stackChoice = null;
+    agentState.baseChoice = agent.base_branch;
+    renderPickers();
 }
 
 async function removeProject(id: string | undefined): Promise<void> {
@@ -3445,6 +3524,9 @@ function handleAction(action: string, agent: AgentView | null): void {
                     .then(() => selectAgent(agent.parent_id))
                     .catch(() => {});
             break;
+        case 'title-menu':
+            openTitleMenu(document.querySelector('[data-action="title-menu"]'));
+            break;
         case 'toggle-terminal':
             if (!agent) break;
             agentState.terminalOpen = !besideShown(agent).terminal;
@@ -3848,6 +3930,14 @@ function bindAgentEvents(): void {
                 if (state.view !== 'agents') return;
                 need<HTMLInputElement>('#task-search').select();
                 break;
+            case 'find-in-task':
+                if (state.view !== 'agents' || !agentState.selectedAgentId) return;
+                findInConversation();
+                break;
+            case 'pin-task':
+                if (!agent) return;
+                togglePin(agent);
+                break;
             case 'shortcuts':
                 showShortcuts();
                 break;
@@ -3922,7 +4012,10 @@ async function listenToAgents(): Promise<void> {
     await listen<AgentView>('agent-changed', ({ payload }) => {
         const previous = agentState.agents.find((agent) => agent.id === payload.id);
         agentState.agents = Agents.upsertById(agentState.agents, payload);
-        if (previous?.status !== payload.status) noteActivity(payload.id, null, false);
+        if (previous?.status !== payload.status) {
+            noteActivity(payload.id, null, false);
+            if (keptUnread === payload.id) keptUnread = null;
+        }
         // Restored: it's back in the task list.
         if (agentState.archived.some((task) => task.id === payload.id)) {
             agentState.archived = Archive.without(agentState.archived, payload.id);
@@ -4073,6 +4166,57 @@ async function withAgent(id: string, action: () => unknown): Promise<unknown> {
     return action();
 }
 
+/** How a task is listed: the same items on its card in the sidebar and on its title. */
+function listingItems(agent: AgentView): MenuEntry[] {
+    return [
+        {
+            label: agent.pinned ? 'Unpin' : 'Pin',
+            shortcut: agent.id === agentState.selectedAgentId ? Shortcuts.keysOf('pin-task') : undefined,
+            hidden: !!agent.parent_id,
+            run: () => togglePin(agent),
+        },
+        { label: 'Mark Unread', hidden: agent.unseen, disabled: agent.status !== 'idle' && agent.status !== 'failed', run: () => markUnread(agent) },
+        { label: 'Rename…', run: () => renameAgent(agent) },
+        { label: 'Regenerate Title', disabled: once.has(retitleKey(agent.id)), run: () => regenerateTitle(agent) },
+    ];
+}
+
+/** What the title of the open task offers, on a click and a right-click alike. */
+function titleMenuEntries(): MenuEntry[] {
+    const agent = selectedAgent();
+    const archived = selectedArchived();
+    const task = agent ?? archived;
+    if (!task) return [];
+    const project = projectOf(task);
+    const scratch = Agents.isScratch(project);
+    const entries = agentState.transcripts[task.id];
+    const start: MenuEntry[] = [{ label: 'Find in Conversation…', shortcut: Shortcuts.keysOf('find-in-task'), run: findInConversation }];
+    const copy: MenuEntry[] = [
+        { label: 'Copy Branch Name', run: () => copyText(task.branch) },
+        { label: 'Copy Worktree Path', hidden: !agent, disabled: !agent?.base_commit, run: () => copyText(task.worktree) },
+        { label: 'Copy Conversation as Markdown', disabled: !entries?.length, run: () => copyText(Title.conversationMarkdown(task.title, entries ?? [])) },
+    ];
+    if (!agent) return ContextMenu.join([start, copy, archived && archivedItems(archived)]);
+    return ContextMenu.join([
+        [...start, { label: `New Agent on ${agent.base_branch}`, hidden: scratch || !!agent.parent_id, run: () => newTaskOnBase(agent) }],
+        listingItems(agent),
+        copy,
+        [{ label: 'Project Settings…', hidden: scratch || !project, run: () => editProjectSettings(agent.project_id) }],
+        [
+            { label: 'Archive…', hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: () => withAgent(agent.id, archiveAgent) },
+            { label: 'Discard…', danger: true, disabled: agentState.removing.has(agent.id), run: () => withAgent(agent.id, discardAgent) },
+        ],
+    ]);
+}
+
+function openTitleMenu(button: HTMLElement | null): void {
+    if (!button) return;
+    const box = button.getBoundingClientRect();
+    ContextMenu.open(box.left, box.bottom + 4, titleMenuEntries());
+}
+
+ContextMenu.register('.crumb-menu', titleMenuEntries);
+
 ContextMenu.register('.task-card[data-agent]', (card) => {
     const agent = agentState.agents.find((candidate) => candidate.id === card.dataset.agent);
     if (!agent) return [];
@@ -4081,6 +4225,8 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
     const scratch = Agents.isScratch(projectOf(agent));
     return [
         { label: 'Open', hidden: agent.id === agentState.selectedAgentId, run: () => selectAgent(agent.id) },
+        ContextMenu.SEPARATOR,
+        ...listingItems(agent),
         ContextMenu.SEPARATOR,
         ...openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit),
         { label: 'Open Pull Request', hidden: !agent.pull_request, run: () => call('open_url', { url: agent.pull_request }) },
@@ -4124,13 +4270,19 @@ ContextMenu.register('.archived-card[data-archived]', (card) => {
     if (!task) return [];
     return [
         { label: 'Open', hidden: task.id === agentState.selectedAgentId, run: () => selectAgent(task.id) },
-        { label: 'Restore', disabled: !Archive.canRestore(task), run: () => restoreArchived(task) },
-        ContextMenu.SEPARATOR,
         { label: 'Copy Branch Name', run: () => copyText(task.branch) },
         ContextMenu.SEPARATOR,
-        { label: 'Delete…', danger: true, run: () => deleteArchived(task) },
+        ...archivedItems(task),
     ];
 });
+
+/** What brings an archived task back, or takes it away for good. */
+function archivedItems(task: ArchivedTask): MenuEntry[] {
+    return [
+        { label: 'Restore', disabled: !Archive.canRestore(task), run: () => restoreArchived(task) },
+        { label: 'Delete…', danger: true, run: () => deleteArchived(task) },
+    ];
+}
 
 /** What right-clicking a project offers, in the project menu and the sidebar alike. */
 function projectMenuEntries(id: string | undefined): MenuEntry[] {

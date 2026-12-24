@@ -74,6 +74,10 @@ code_map_saved: CodeMapSaved,
  */
 unseen: boolean, 
 /**
+ * Kept on top of the sidebar. False in agents saved before tasks could be pinned.
+ */
+pinned: boolean, 
+/**
  * Put away in the archive: its worktree, app and database are gone, its branch and
  * conversation stay. None while it is in the task list.
  */

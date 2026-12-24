@@ -46,6 +46,7 @@ pub mod team;
 pub mod terminal;
 pub mod test_runner;
 pub mod tickets;
+mod title;
 
 use crate::clock::Stamp;
 use crate::config::Alert;
@@ -224,7 +225,7 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
-#[expect(clippy::struct_excessive_bools, reason = "independent saved flags (reports, unreported, unseen, interrupted), not states of one thing")]
+#[expect(clippy::struct_excessive_bools, reason = "independent saved flags (reports, unreported, unseen, pinned, interrupted), not states of one thing")]
 pub struct Agent {
     pub id: String,
     /// The agent that started this one: a worker's lead, a reviewer's author.
@@ -256,6 +257,11 @@ pub struct Agent {
     pub after: Option<String>,
     pub project_id: String,
     pub title: String,
+    /// The user picked its title, so a model naming it in the background leaves it alone. False
+    /// in agents saved before tasks could be renamed.
+    #[serde(default)]
+    #[ts(skip)]
+    pub named_by_user: bool,
     pub branch: String,
     pub worktree: PathBuf,
     pub base_branch: String,
@@ -281,6 +287,9 @@ pub struct Agent {
     pub code_map_saved: spending::CodeMapSaved,
     /// Finished or asking for something since the user last looked.
     pub unseen: bool,
+    /// Kept on top of the sidebar. False in agents saved before tasks could be pinned.
+    #[serde(default)]
+    pub pinned: bool,
     /// Put away in the archive: its worktree, app and database are gone, its branch and
     /// conversation stay. None while it is in the task list.
     #[serde(default)]
@@ -1421,6 +1430,8 @@ impl AgentManager {
             context: None,
             code_map_saved: spending::CodeMapSaved::default(),
             unseen: false,
+            named_by_user: false,
+            pinned: false,
             archived: None,
             restoring: None,
             choice,
@@ -2626,7 +2637,7 @@ impl AgentManager {
         let (branch, worktree) = self.free_branch(project, &slug, Some(id));
         let renamed = self.update(id, |saved| {
             let agent = &mut saved.agent;
-            if agent.status != AgentStatus::Preparing || !agent.base_commit.is_empty() {
+            if agent.status != AgentStatus::Preparing || !agent.base_commit.is_empty() || agent.named_by_user {
                 return false;
             }
             agent.title = title.to_string();
@@ -2639,9 +2650,14 @@ impl AgentManager {
         }
     }
 
-    /// Change only what the task is called; its branch stays.
+    /// Change only what the task is called, unless the user named it; its branch stays.
     fn retitle(&self, id: &str, title: String) {
-        if self.update(id, |saved| saved.agent.title = title).is_ok() {
+        let retitled = self.update(id, |saved| {
+            if !saved.agent.named_by_user {
+                saved.agent.title = title;
+            }
+        });
+        if retitled.is_ok() {
             self.emit_agent(id);
         }
     }
@@ -3699,8 +3715,8 @@ impl AgentManager {
         // Calls that change things can come at once; the first sets up, the others wait for it.
         let gate = self.setup_gates.lock().unwrap().entry(id.to_string()).or_default().clone();
         let _turn = gate.lock().await;
-        let (looking, project_id, title, branch, worktree) = self
-            .with_agent(id, |saved| (saved.agent.looking, saved.agent.project_id.clone(), saved.agent.title.clone(), saved.agent.branch.clone(), saved.agent.worktree.clone()))?;
+        let (looking, project_id, named_by_user, branch, worktree) = self
+            .with_agent(id, |saved| (saved.agent.looking, saved.agent.project_id.clone(), saved.agent.named_by_user, saved.agent.branch.clone(), saved.agent.worktree.clone()))?;
         let project = self.project(&project_id)?;
         if looking {
             // A try that Vixen closed during left a worktree half made: it goes.
@@ -3709,19 +3725,18 @@ impl AgentManager {
                 std::fs::create_dir_all(&worktree).map_err(|e| e.to_string())?;
             }
             // A follow-up asked for the change, not the first message: the task, and so its
-            // branch, are named after what it is changing.
-            let mut title = title;
+            // branch, are named after what it is changing, unless the user named it.
             let asked: Vec<String> = self.with_agent(id, |saved| {
                 saved.transcript.entries.iter().filter_map(|entry| if let Entry::User { text, .. } = entry { Some(text.clone()) } else { None }).collect()
             })?;
-            if let [_, .., latest] = asked.as_slice()
+            if !named_by_user
+                && let [_, .., latest] = asked.as_slice()
                 && let Ok(Some(named)) = tokio::time::timeout(NAMING_LIMIT, self.name_task(id, latest)).await
             {
-                self.retitle(id, named.clone());
-                title = named;
+                self.retitle(id, named);
             }
             // The branch takes the name the task has now.
-            let slug = git::slugify(&title);
+            let slug = git::slugify(&self.with_agent(id, |saved| saved.agent.title.clone())?);
             if !slug.is_empty() {
                 let branch = self.free_branch_name(&project, &slug, id);
                 self.update(id, |saved| saved.agent.branch = branch)?;
