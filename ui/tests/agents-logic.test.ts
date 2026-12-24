@@ -298,6 +298,19 @@ test('collapses consecutive tool calls into one block', () => {
     expect(logic.toolNames(entries, [1, 2, 3])).toBe('Read, Edit');
 });
 
+test('hiding tool calls keeps the failed ones when asked, and every picture kept to compare', () => {
+    const failed: Entry = { kind: 'tool', id: 'b', name: 'Bash', summary: 'npm test', input: {}, output: 'Failed', is_error: true };
+    const before: Entry = { ...failed, id: 's', name: 'browser_screenshot', is_error: false, image: '/before.png', compared: { side: 'before', page: 'Cart' } };
+    const entries: Entry[] = [tool('Read'), thought('Hm.'), failed, tool('browser_screenshot', '/look.png'), before];
+    const all = [0, 1, 2, 3, 4];
+    expect(logic.shownCalls(entries, all, 'all')).toEqual(all);
+    expect(logic.shownCalls(entries, all, 'hide_successful'), 'a call still running hasn’t failed').toEqual([2]);
+    expect(logic.shownCalls(entries, all, 'hide_all')).toEqual([]);
+    expect(logic.toolImages(entries, all)).toEqual(['/look.png', '/before.png']);
+    expect(logic.toolImages(entries, all, 'hide_successful')).toEqual(['/before.png']);
+    expect(logic.toolImages(entries, all, 'hide_all')).toEqual(['/before.png']);
+});
+
 test('an entry is found in its own block, or in its group of tool calls', () => {
     const entries: Entry[] = [{ kind: 'user', text: 'Look around' }, tool('Read'), tool('Edit'), { kind: 'assistant', text: 'Done' }];
     expect(logic.blockOf(entries, 0)).toStrictEqual({ position: 0, group: null });

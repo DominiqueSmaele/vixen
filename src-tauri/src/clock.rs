@@ -3,6 +3,7 @@
 //! so the format stays the one saved files already use.
 
 use std::fmt;
+use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -50,6 +51,15 @@ impl<'de> Deserialize<'de> for Stamp {
     }
 }
 
+/// How long the Mac has been on, asleep too. Setting the clock doesn't change it, so it tells a
+/// clock that jumped from a Mac that slept.
+pub fn since_boot() -> Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // `time` is a whole `timespec`, alive through the call. Unlike `Instant`, this clock goes on while the Mac sleeps.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &raw mut time) };
+    Duration::new(u64::try_from(time.tv_sec).unwrap_or(0), u32::try_from(time.tv_nsec).unwrap_or(0))
+}
+
 /// Today's date where Vixen runs, as `2026-12-15`.
 pub fn today() -> String {
     TimeZone::system().to_datetime(Timestamp::now()).date().to_string()
@@ -69,6 +79,12 @@ mod tests {
         assert_eq!(old.millis(), 1_797_325_445_123);
         let utc: Stamp = serde_json::from_str(r#""2026-12-15T09:04:05.123456Z""#).unwrap();
         assert_eq!(utc, old);
+    }
+
+    #[test]
+    fn the_time_since_boot_only_goes_on() {
+        let before = since_boot();
+        assert!(before > Duration::ZERO && since_boot() >= before);
     }
 
     #[test]

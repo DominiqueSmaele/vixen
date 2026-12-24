@@ -66,6 +66,11 @@ archive_merged: boolean,
  */
 archive_merged_on_github: boolean, 
 /**
+ * Delete tasks this many days after they were archived: one of `DELETE_ARCHIVED_AFTER`.
+ * Empty, also in older settings, is never.
+ */
+delete_archived_after: string, 
+/**
  * Keep the Mac from going to sleep while a task works.
  */
 keep_awake: boolean, 
@@ -122,6 +127,40 @@ terminal_position: string,
  * the rules for them. Older settings have none.
  */
 shortcuts: { [key in string]: string }, 
+/**
+ * The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
+ * and the font could be picked get the ones Vixen always had.
+ */
+interface_size: number, 
+/**
+ * The text size of changes, code blocks and files, within `CODE_SIZES`.
+ */
+code_size: number, 
+/**
+ * The built-in terminal's text size, within `TERMINAL_SIZES`.
+ */
+terminal_size: number, 
+/**
+ * The font for code and the built-in terminal, as the user typed it; empty is Vixen's own.
+ */
+code_font: string, 
+/**
+ * How changes are drawn: one of `DIFF_LAYOUTS`. Older settings get stacked.
+ */
+diff_layout: string, 
+/**
+ * Leave whitespace changes out of the changes shown. Merging still takes them, and the view
+ * says how many it leaves out. Off in older settings.
+ */
+diff_hide_whitespace: boolean, 
+/**
+ * The colours of changes: one of `DIFF_COLORS`. Older settings get red and green.
+ */
+diff_colors: string, 
+/**
+ * Which tool calls conversations show: one of `TOOL_CALLS`. Older settings show them all.
+ */
+tool_calls: string, 
 /**
  * Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
  */

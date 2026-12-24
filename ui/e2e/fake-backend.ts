@@ -2,6 +2,7 @@
 // command from a scenario of agents, mail and services, and recording every call. The
 // tests drive it from outside through `window.vixenFake`. Loaded before main.ts.
 
+import type { AgentFile } from '../rust/AgentFile.ts';
 import type { AgentView } from '../rust/AgentView.ts';
 import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
@@ -42,6 +43,8 @@ export type Scenario = {
     agents?: AgentView[];
     /** Tasks in the archive. */
     archived?: ArchivedTask[];
+    /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
+    keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
     usage?: Usage | null;
     /** What Settings › Storage measures each task to take. */
@@ -166,6 +169,12 @@ const diff: FileDiff[] = [
         ],
     }),
 ];
+
+/** The worktrees' files, by path. */
+const files: Record<string, string> = {
+    'server.js': "const express = require('express');\napp.get('/confirm', confirm);\napp.listen(process.env.PORT);\n",
+    'src/cart.js': Array.from({ length: 200 }, (_, index) => `// line ${index + 1}`).join('\n'),
+};
 
 const mails: MailSummary[] = [
     {
@@ -379,6 +388,7 @@ const preferences: Preferences = {
     watch_pull_requests: true,
     archive_merged: true,
     archive_merged_on_github: false,
+    delete_archived_after: '',
     keep_awake: true,
     continue_after_limit: true,
     subagent_model: '',
@@ -394,6 +404,14 @@ const preferences: Preferences = {
     terminal: 'Terminal',
     terminal_position: 'side',
     shortcuts: {},
+    interface_size: 13,
+    code_size: 12,
+    terminal_size: 12.5,
+    code_font: '',
+    diff_layout: 'stacked',
+    diff_hide_whitespace: false,
+    diff_colors: 'red_green',
+    tool_calls: 'all',
     sound: '',
     needs_you_sound: '',
     banners: true,
@@ -453,6 +471,7 @@ const state = {
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
     transcripts: scenario.transcripts ?? transcripts,
+    files: { ...files },
     /** The changes of every task's worktree. */
     diff,
     usage:
@@ -585,6 +604,7 @@ const quiet = new Set([
     'install_update',
     'reveal_folder',
     'open_agent_in',
+    'open_agent_file',
     'set_merge_when_ready',
 ]);
 
@@ -698,6 +718,12 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'delete_leftover_folder':
             state.deletedFolders.push(String(args.path));
             return null;
+        case 'clean_up_preview': {
+            const before = Date.now() - Number(args.days) * 86_400_000;
+            const old = state.archived.filter((task) => task.archived && Date.parse(task.archived.at) < before);
+            const kept = old.flatMap((task) => (scenario.keeps?.[task.id] ? [{ id: task.id, title: task.title, why: scenario.keeps[task.id] }] : []));
+            return { deletes: old.length - kept.length, kept };
+        }
         case 'clean_up_archived': {
             const before = Date.now() - Number(args.days) * 86_400_000;
             const old = state.archived.filter((task) => task.archived && Date.parse(task.archived.at) < before);
@@ -970,6 +996,13 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         }
         case 'agent_transcript':
             return state.transcripts[id] ?? [];
+        case 'find_agent_files':
+            return (args.names as string[]).map((name) => Object.keys(state.files).find((path) => path === name || path.endsWith(`/${name}`)) ?? null);
+        case 'read_agent_file': {
+            const path = String(args.path);
+            const text = state.files[path] ?? null;
+            return { path, text, problem: text === null ? `“${path}” isn't in this task's files any more.` : null } satisfies AgentFile;
+        }
         case 'agent_diff':
             return { files: state.diff, fingerprint: 'reviewed-files' } satisfies AgentDiff;
         case 'agent_dev_server':
@@ -1149,6 +1182,11 @@ if (!page.__TAURI__) {
         /** Change what the worktrees hold, as an agent's edits do. */
         diff: (files: FileDiff[]) => {
             state.diff = files;
+        },
+        /** Write a file in the worktrees, as an agent does; null deletes it. */
+        file: (path: string, text: string | null) => {
+            if (text === null) delete state.files[path];
+            else state.files[path] = text;
         },
         /** What a project's own .env holds now, or change it as another editor would. */
         env: (projectId: string, text?: string | null) => {

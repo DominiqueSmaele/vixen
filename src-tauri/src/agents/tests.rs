@@ -8,6 +8,7 @@ use std::time::Duration;
 
 mod actions;
 mod archive_interrupted;
+mod clean_up;
 mod cli_agents;
 mod cli_updates;
 mod commands;
@@ -4908,11 +4909,17 @@ async fn storage_shows_what_each_task_takes_and_clean_up_deletes_only_tasks_arch
 
     // Archived 31 days ago, and an hour ago.
     let month_ago = Stamp::from_millis(Stamp::now().millis() - 31 * 86_400_000).unwrap();
-    fixture.manager.update(&old, |saved| saved.agent.archived.as_mut().unwrap().at = month_ago).unwrap();
+    fixture
+        .manager
+        .update(&old, |saved| {
+            saved.agent.created_at = month_ago;
+            saved.agent.archived.as_mut().unwrap().at = month_ago;
+        })
+        .unwrap();
 
     let cleaned = fixture.manager.clean_up_archived(30).await;
 
-    assert_eq!(cleaned, super::disk::CleanUp { removed: 1, warning: None });
+    assert_eq!(cleaned, super::clean_up::CleanUp { removed: 1, warning: None });
     assert!(fixture.manager.agent(&old).is_err() && !git::has_branch(&fixture.test.repo, &branch), "the old one is gone with its branch");
     assert_eq!(fixture.manager.archived().iter().map(|task| task.agent.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&recent), "the recent one stays");
     assert!(fixture.agent(&live).agent.worktree.exists(), "tasks that aren't archived stay");
