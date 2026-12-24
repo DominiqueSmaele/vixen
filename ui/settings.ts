@@ -24,11 +24,13 @@ import { draftSchedule } from './schedules-logic.ts';
 import { bindScheduleDialog, editSchedule, inputOf, schedulesHtml } from './schedules.ts';
 import type { TaskSize } from './rust/TaskSize.ts';
 import type { CleanUp } from './rust/CleanUp.ts';
+import type { CleanUpPreview } from './rust/CleanUpPreview.ts';
 import { Archive } from './archive-logic.ts';
 import { sizeText } from './database-logic.ts';
 import type { KindInfo } from './settings-logic.ts';
 import { openSetup } from './setup.ts';
-import { showShortcuts } from './shortcuts.ts';
+import type { SavedShortcuts } from './shortcuts-logic.ts';
+import { showShortcuts, takeShortcuts } from './shortcuts.ts';
 import {
     $,
     call,
@@ -49,6 +51,8 @@ import {
     toast,
 } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
+import * as Look from './look-logic.ts';
+import { applyLook } from './look.ts';
 import * as Settings from './settings-logic.ts';
 import { checkResult } from './updates-logic.ts';
 import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
@@ -59,6 +63,8 @@ type SettingsState = {
     section: string;
     openMenu: string | null;
     instructionsTimer: number | undefined;
+    /** Saves the code font once the typing pauses. */
+    fontTimer: number | undefined;
     openProvider: string | null;
     modelQuery: Record<string, string>;
     modelFilter: Record<string, string>;
@@ -70,6 +76,8 @@ type SettingsState = {
     sizes: TaskSize[] | null;
     measuring: boolean;
     cleaningUp: boolean;
+    askingAge: boolean;
+    cleanUpPreview: CleanUpPreview | null;
 };
 
 /** A choice in a dropdown or segmented control. */
@@ -80,6 +88,7 @@ const settingsState: SettingsState = {
     section: Settings.sectionOrDefault(localStorage.getItem('vixen.settings.section')),
     openMenu: null,
     instructionsTimer: undefined,
+    fontTimer: undefined,
     /** The provider card that is open. */
     openProvider: null,
     /** Per provider: the model search text and the All/On filter. */
@@ -99,6 +108,10 @@ const settingsState: SettingsState = {
     sizes: null,
     measuring: false,
     cleaningUp: false,
+    /** Counting what a newly picked age deletes, or asking whether to. */
+    askingAge: false,
+    /** What Vixen deletes by itself, and which old tasks it keeps; null while it never does. */
+    cleanUpPreview: null,
 };
 
 const MAX_MODEL_GROUPS = 150;
@@ -166,6 +179,23 @@ function segmentedHtml(key: string, value: string, options: Option[]): string {
                         `<button role="radio" aria-checked="${option.value === value}" class="${option.value === value ? 'active' : ''}" data-pref="${key}" data-value="${escapeHtml(option.value)}">${escapeHtml(option.label)}</button>`,
                 )
                 .join('')}
+        </div>`;
+}
+
+/** A text size with − and + beside it, and a way back once it isn't the default. */
+function sizeHtml(key: Look.SizeKey, saved: number | undefined, label: string): string {
+    const size = Look.clampSize(key, saved);
+    const { min, max, standard } = Look.SIZES[key];
+    const step = (direction: number, sign: string, name: string, end: boolean) =>
+        `<button type="button" data-size="${key}" data-step="${direction}" aria-label="${name} ${escapeHtml(label)}" title="${name}" ${end ? 'disabled' : ''}>${sign}</button>`;
+    return `
+        <div class="control-group">
+            ${size === standard ? '' : `<button type="button" class="link-button" data-size="${key}" data-step="0">Reset</button>`}
+            <div class="stepper">
+                ${step(-1, '−', 'Smaller', size <= min)}
+                <span class="stepper-value" aria-live="polite">${size} px</span>
+                ${step(1, '+', 'Larger', size >= max)}
+            </div>
         </div>`;
 }
 
@@ -259,6 +289,24 @@ function codingToolsHtml(view: SettingsView): string {
         .join('');
 }
 
+/** Text sizes, the code font, how changes are drawn and which tool calls show. */
+function lookRowsHtml(preferences: Preferences): string {
+    return (
+        rowHtml('Interface text', '', sizeHtml('interface_size', preferences.interface_size, 'interface text')) +
+        rowHtml('Code text', 'Changes, code blocks and files.', sizeHtml('code_size', preferences.code_size, 'code text')) +
+        rowHtml('Terminal text', '', sizeHtml('terminal_size', preferences.terminal_size, 'terminal text')) +
+        rowHtml(
+            'Code font',
+            'For code and the terminal, such as <code>Fira Code</code>.',
+            `<input class="input input-key" id="code-font" type="text" maxlength="${Look.MAX_FONT_NAME}" placeholder="SF Mono" value="${escapeHtml(preferences.code_font ?? '')}" aria-label="Code font" autocomplete="off" spellcheck="false">`,
+        ) +
+        rowHtml('Changes', 'Side by side needs a wide window.', segmentedHtml('diff_layout', preferences.diff_layout ?? 'stacked', Look.diffLayouts)) +
+        rowHtml('Colours of changes', '', segmentedHtml('diff_colors', preferences.diff_colors ?? 'red_green', Look.diffColors)) +
+        rowHtml('Hide whitespace changes', 'Vixen says how many are hidden.', toggleHtml('diff_hide_whitespace', preferences.diff_hide_whitespace ?? false)) +
+        rowHtml('Tool calls', 'Questions and plans in conversations always show.', segmentedHtml('tool_calls', preferences.tool_calls ?? 'all', Look.toolCalls))
+    );
+}
+
 function generalSectionHtml(view: SettingsView): string {
     const options = (values: string[]): Option[] => values.map((value) => ({ value, label: value }));
     return (
@@ -271,9 +319,10 @@ function generalSectionHtml(view: SettingsView): string {
                     segmentedHtml('terminal_position', view.preferences.terminal_position ?? 'side', Settings.terminalPositions),
                 ) +
                 rowHtml('Open at login', 'Start Vixen in the menu bar.', toggleHtml('open_at_login', view.open_at_login)) +
-                rowHtml('Keyboard shortcuts', 'Press ⌘/ anywhere to see them.', '<button class="button" type="button" data-show-shortcuts>Show</button>') +
+                rowHtml('Keyboard shortcuts', 'See them all, and change any.', '<button class="button" type="button" data-show-shortcuts>Change</button>') +
                 rowHtml('Setup', 'See what Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>'),
         ) +
+        sectionHtml('Look', lookRowsHtml(view.preferences)) +
         sectionHtml(
             'Apps',
             rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', view.preferences.editor, options(view.editors))) +
@@ -823,7 +872,7 @@ function storageSectionHtml(view: SettingsView): string {
             ) +
             rowHtml('App data', `<span class="mono">${escapeHtml(view.data_dir)}</span>`, `<button class="button" data-reveal="data">${settingsIcons.folder} Show</button>`),
     );
-    return folders + taskSizesHtml() + cleanUpHtml();
+    return folders + taskSizesHtml() + cleanUpHtml(view);
 }
 
 /** What each task takes on disk, largest first, measured when Storage opens. */
@@ -853,20 +902,78 @@ function taskSizesHtml(): string {
     );
 }
 
-/** Delete the tasks archived long ago, with their branches, in one go. */
-function cleanUpHtml(): string {
-    const old = Archive.archivedBefore(agentState.archived, Settings.CLEAN_UP_DAYS, Date.now()).length;
+/** Delete the tasks archived long ago with their branches: by themselves, or in one go now. */
+function cleanUpHtml(view: SettingsView): string {
+    const after = view.preferences.delete_archived_after ?? '';
+    const days = Settings.cleanUpDays(after);
+    const old = Archive.archivedBefore(agentState.archived, days, Date.now()).length;
     const help = old
-        ? `${old} archived ${old === 1 ? 'task is' : 'tasks are'} older than ${Settings.CLEAN_UP_DAYS} days. Cleaning up deletes ${old === 1 ? 'its branch' : 'their branches'} and conversations.`
-        : `No archived task is older than ${Settings.CLEAN_UP_DAYS} days.`;
+        ? `${old} archived ${old === 1 ? 'task is' : 'tasks are'} older than ${days} days. Cleaning up deletes ${old === 1 ? 'its branch' : 'their branches'} and conversations.`
+        : `No archived task is older than ${days} days.`;
+    const kept = (after && settingsState.cleanUpPreview?.kept) || [];
     return sectionHtml(
         'Clean up',
         rowHtml(
-            `Archived tasks older than ${Settings.CLEAN_UP_DAYS} days`,
-            escapeHtml(help),
-            `<button class="button" type="button" data-clean-up ${old && !settingsState.cleaningUp ? '' : 'disabled'}>${settingsState.cleaningUp ? 'Cleaning Up…' : 'Clean Up…'}</button>`,
-        ),
+            'Delete archived tasks',
+            settingsState.askingAge ? 'Looking through the archive…' : 'Work that isn’t merged or pushed is kept.',
+            dropdownHtml('delete_archived_after', after, Settings.deleteArchivedAfter),
+        ) +
+            kept.map((task) => rowHtml(escapeHtml(task.title), escapeHtml(`Kept. ${task.why}`), '', 'storage-row clean-up-kept')).join('') +
+            rowHtml(
+                `Archived tasks older than ${days} days`,
+                escapeHtml(help),
+                `<button class="button" type="button" data-clean-up ${old && !settingsState.cleaningUp ? '' : 'disabled'}>${settingsState.cleaningUp ? 'Cleaning Up…' : 'Clean Up…'}</button>`,
+            ),
     );
+}
+
+/** Save how long after they were archived tasks are deleted, first asking when that deletes any sooner. */
+async function pickDeleteArchivedAfter(after: string): Promise<void> {
+    const current = loaded().preferences.delete_archived_after ?? '';
+    if (settingsState.askingAge) return;
+    if (Settings.deletesSooner(current, after) && !(await agreesToDelete(after))) return;
+    await savePreference('delete_archived_after', after);
+    void lookThroughArchive();
+}
+
+/** Say what deleting archived tasks after `after` days deletes now, and ask whether to. */
+async function agreesToDelete(after: string): Promise<boolean> {
+    settingsState.askingAge = true;
+    renderSettings();
+    try {
+        const { title, text } = Settings.deleteArchivedQuestion(await call<CleanUpPreview>('clean_up_preview', { days: Number(after) }), after);
+        const result = await showDialog({
+            title,
+            body: `<p class="dialog-text">${escapeHtml(text)}</p>`,
+            actions: [
+                { label: 'Cancel', value: null },
+                { label: 'Delete Automatically', value: 'delete', className: 'button-danger' },
+            ],
+        });
+        return !!result;
+    } catch {
+        // `call` said what went wrong, and without a count nothing changes.
+        return false;
+    } finally {
+        settingsState.askingAge = false;
+        renderSettings();
+    }
+}
+
+/** Look which old tasks Vixen keeps, and why, while it deletes the others by itself. */
+async function lookThroughArchive(): Promise<void> {
+    const after = settingsState.view?.preferences.delete_archived_after ?? '';
+    const preview = after ? await call<CleanUpPreview>('clean_up_preview', { days: Number(after) }).catch(() => null) : null;
+    // Another age was picked meanwhile: its own look shows.
+    if (after !== (settingsState.view?.preferences.delete_archived_after ?? '')) return;
+    settingsState.cleanUpPreview = preview;
+    if (settingsState.section === 'storage') renderSettings();
+}
+
+/** What Storage shows changes while agents work, so it's looked up each time it opens. */
+function refreshStorage(): void {
+    void measureTasks();
+    void lookThroughArchive();
 }
 
 /** Measure what each task takes, and redraw Storage when it's on screen. */
@@ -903,11 +1010,12 @@ async function deleteLeftover(path: string): Promise<void> {
 }
 
 async function cleanUpArchived(): Promise<void> {
-    const old = Archive.archivedBefore(agentState.archived, Settings.CLEAN_UP_DAYS, Date.now()).length;
+    const days = Settings.cleanUpDays(loaded().preferences.delete_archived_after ?? '');
+    const old = Archive.archivedBefore(agentState.archived, days, Date.now()).length;
     if (!old) return;
     const result = await showDialog({
         title: `Delete ${old} archived ${old === 1 ? 'task' : 'tasks'}?`,
-        body: `<p class="dialog-text">Every task archived more than ${Settings.CLEAN_UP_DAYS} days ago is deleted with its branch, conversation and screenshots. This can't be undone.</p>`,
+        body: `<p class="dialog-text">Every task archived more than ${days} days ago is deleted with its branch, conversation and screenshots, also work that was never merged. This can't be undone.</p>`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Delete', value: 'delete', className: 'button-danger' },
@@ -917,12 +1025,12 @@ async function cleanUpArchived(): Promise<void> {
     settingsState.cleaningUp = true;
     renderSettings();
     try {
-        const done = await call<CleanUp>('clean_up_archived', { days: Settings.CLEAN_UP_DAYS });
-        toast(done.warning ?? `Deleted ${done.removed} archived ${done.removed === 1 ? 'task' : 'tasks'}.`, done.warning ? 'error' : 'success');
+        const done = await call<CleanUp>('clean_up_archived', { days });
+        toast(done.warning ?? Settings.cleanedUpText(done.removed), done.warning ? 'error' : 'success');
     } finally {
         settingsState.cleaningUp = false;
         renderSettings();
-        void measureTasks();
+        refreshStorage();
     }
 }
 
@@ -1198,16 +1306,24 @@ function renderSettings() {
     // Keep the caret in a field that survives the redraw (such as the model search).
     const focused = document.activeElement instanceof HTMLElement && root.contains(document.activeElement) ? document.activeElement : null;
     const search = focused?.dataset.modelSearch;
-    const focusKey = search ? `[data-model-search="${CSS.escape(search)}"]` : null;
+    const { size, step } = focused?.dataset ?? {};
+    const focusKey = search
+        ? `[data-model-search="${CSS.escape(search)}"]`
+        : focused?.id === 'code-font'
+          ? '#code-font'
+          : size && step
+            ? `[data-size="${CSS.escape(size)}"][data-step="${CSS.escape(step)}"]`
+            : null;
+    const caret = focused instanceof HTMLInputElement ? focused.selectionStart : null;
 
     root.innerHTML = `${settingsNavHtml(view)}<div class="settings-content ${settingsState.entering.section ? 'entering' : ''}" id="settings-content">${sectionContentHtml(view)}</div>`;
     settingsState.entering = { section: false, provider: null };
     markMixedCheckboxes(root);
 
     if (focusKey) {
-        const field = root.querySelector<HTMLInputElement>(focusKey);
+        const field = root.querySelector<HTMLElement>(focusKey);
         field?.focus();
-        field?.setSelectionRange(field.value.length, field.value.length);
+        if (field instanceof HTMLInputElement) field.setSelectionRange(caret, caret);
     }
 }
 
@@ -1230,12 +1346,13 @@ function showSection(id: string): void {
     settingsState.entering.section = true;
     renderSettings();
     $('#view-settings .page-body')?.scrollTo({ top: 0 });
-    // Measured each time Storage opens: worktrees grow while agents work.
-    if (settingsState.section === 'storage') void measureTasks();
+    if (settingsState.section === 'storage') refreshStorage();
 }
 
-/** Tell the Agents view that the models it can offer may have changed. */
+/** Tell the other views that the models they can offer, or the shortcuts, may have changed. */
 function announceProviders() {
+    // First, so what the others draw shows the shortcuts as they are now.
+    takeShortcuts(loaded().preferences.shortcuts ?? {});
     window.dispatchEvent(
         new CustomEvent('vixen:providers-changed', {
             detail: { providers: loaded().providers, kinds: loaded().provider_kinds, preferences: loaded().preferences, clis: loaded().clis ?? [] },
@@ -1245,7 +1362,7 @@ function announceProviders() {
 
 // ---- Saving -----------------------------------------------------------------------
 
-async function savePreference(key: string, value: string | boolean): Promise<void> {
+async function savePreference(key: string, value: string | boolean | number): Promise<void> {
     const previous = loaded().preferences;
     const values: Record<string, unknown> = previous;
     if (values[key] === value) return;
@@ -1255,14 +1372,31 @@ async function savePreference(key: string, value: string | boolean): Promise<voi
 async function savePreferences(preferences: Preferences): Promise<void> {
     const previous = loaded().preferences;
     loaded().preferences = preferences;
+    applyLook(preferences);
     renderSettings();
     try {
         await call('save_preferences', { preferences });
         announceProviders();
     } catch {
         loaded().preferences = previous;
+        applyLook(previous);
         renderSettings();
     }
+}
+
+/** Save the shortcuts that differ from the defaults. */
+async function saveShortcuts(shortcuts: SavedShortcuts): Promise<void> {
+    await savePreferences(Settings.withPreference(loaded().preferences, 'shortcuts', shortcuts));
+}
+
+/** Show code in `font` as it's typed, and save it once the typing pauses. */
+function saveCodeFontSoon(font: string): void {
+    loaded().preferences = Settings.withPreference(loaded().preferences, 'code_font', font);
+    applyLook(loaded().preferences);
+    clearTimeout(settingsState.fontTimer);
+    settingsState.fontTimer = window.setTimeout(() => {
+        call('save_preferences', { preferences: loaded().preferences }).catch(() => {});
+    }, 400);
 }
 
 async function setOpenAtLogin(enabled: boolean): Promise<void> {
@@ -1511,6 +1645,8 @@ function bindSettingsEvents() {
         if (menu) {
             settingsState.openMenu = settingsState.openMenu === menu ? null : menu;
             renderSettings();
+            // One at the bottom of the page would open out of sight.
+            root.querySelector('.dropdown.open .dropdown-menu')?.scrollIntoView({ block: 'nearest' });
             root.querySelector('.dropdown.open .dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
             return;
         }
@@ -1541,7 +1677,14 @@ function bindSettingsEvents() {
         if (data.addProvider) return addProvider(data.addProvider).catch(() => {});
         if (data.pref) {
             settingsState.openMenu = null;
-            void savePreference(data.pref, data.value ?? '');
+            if (data.pref === 'delete_archived_after') void pickDeleteArchivedAfter(data.value ?? '');
+            else void savePreference(data.pref, data.value ?? '');
+            return;
+        }
+        if (Look.isSizeKey(data.size)) {
+            const key = data.size;
+            const now = loaded().preferences[key];
+            void savePreference(key, data.step === '0' ? Look.SIZES[key].standard : Look.stepSize(key, now, data.step === '1' ? 1 : -1));
             return;
         }
         if (data.scheduleNew !== undefined || data.scheduleEdit) {
@@ -1662,6 +1805,7 @@ function bindSettingsEvents() {
         if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
         if (target.id === 'settings-instructions') saveTextSoon('instructions', target.value, '#instructions-saved');
         if (target.id === 'settings-writing-instructions') saveTextSoon('writing_instructions', target.value, '#writing-instructions-saved');
+        if (target.id === 'code-font') saveCodeFontSoon(target.value);
         if (target.dataset.modelSearch) {
             settingsState.modelQuery[target.dataset.modelSearch] = target.value;
             renderModelList(target.dataset.modelSearch);
@@ -1711,7 +1855,7 @@ function bindSettingsEvents() {
             if (document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea')) return;
             settingsState.view = await invoke<SettingsView>('get_settings');
             renderSettings();
-            if (settingsState.section === 'storage') void measureTasks();
+            if (settingsState.section === 'storage') refreshStorage();
         }),
     );
 }
@@ -1773,10 +1917,16 @@ async function initSettings(): Promise<void> {
         if (settingsState.section === 'general') renderSettings();
     });
     await listen<BrowserStatus>('browser-changed', ({ payload }) => showBrowserStatus(payload));
+    await listen<CleanUp>('archive-cleaned-up', ({ payload }) => {
+        // A banner said so already when Vixen isn't in front.
+        if (document.hasFocus()) toast(Settings.cleanedUpText(payload.removed));
+        if (settingsState.section === 'storage') refreshStorage();
+    });
     await listen('schedules-changed', () => void refreshSchedules().catch(() => {}));
     await listen<CodingToolView[]>('coding-tools-changed', ({ payload }) => takeCodingTools(payload));
     bindScheduleDialog();
     settingsState.view = await invoke<SettingsView>('get_settings');
+    applyLook(loaded().preferences);
     renderSettings();
     announceProviders();
     void waitForClaudePath();
@@ -1806,4 +1956,4 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     ];
 });
 
-export { initSettings, openSettingsSection, renderSettingsMail, takeProviders };
+export { initSettings, openSettingsSection, renderSettingsMail, saveShortcuts, takeProviders };

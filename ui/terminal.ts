@@ -7,10 +7,14 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import { call, copyText, invoke, listen } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
+import { look } from './look.ts';
 import type { AgentRemoved } from './rust/AgentRemoved.ts';
 import type { ArchivedTask } from './rust/ArchivedTask.ts';
 import type { TerminalExited } from './rust/TerminalExited.ts';
 import type { TerminalOutput } from './rust/TerminalOutput.ts';
+import { actionPressed } from './actions.ts';
+import { inTerminal } from './shortcuts-logic.ts';
+import { currentShortcuts } from './shortcuts.ts';
 import * as TerminalLogic from './terminal-logic.ts';
 
 type Session = {
@@ -35,6 +39,14 @@ function theme() {
     return TerminalLogic.terminalTheme(dark.matches, (name) => style.getPropertyValue(name).trim());
 }
 
+/** The font Settings gives the terminal. */
+function font(): { fontFamily: string; fontSize: number } {
+    return {
+        fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--mono').trim() || 'Menlo, monospace',
+        fontSize: look().terminalSize,
+    };
+}
+
 function sessionFor(agentId: string): Session {
     const existing = sessions.get(agentId);
     if (existing) return existing;
@@ -42,8 +54,7 @@ function sessionFor(agentId: string): Session {
     host.className = 'terminal-screen';
     host.dataset.terminal = agentId;
     const term = new Terminal({
-        fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--mono').trim() || 'Menlo, monospace',
-        fontSize: 12.5,
+        ...font(),
         lineHeight: 1.2,
         cursorBlink: true,
         scrollback: 5000,
@@ -52,6 +63,8 @@ function sessionFor(agentId: string): Session {
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    // A shortcut that works here is Vixen's alone: the shell doesn't get its keys as well.
+    term.attachCustomKeyEventHandler((event) => inTerminal(event, currentShortcuts()) === null && !actionPressed(event, true));
     const session: Session = { term, fit, host, shell: 'idle', early: [], told: null };
     term.onData((data) => {
         if (session.shell === 'ended') {
@@ -95,9 +108,16 @@ function tellSize(agentId: string, session: Session): void {
     invoke('resize_terminal', { id: agentId, cols, rows }).catch(() => {});
 }
 
+/** Give the screen the font from Settings and the size of its place, which the shell then hears. */
 function fitNow(session: Session): void {
-    // A hidden or detached screen has no size to fit to.
-    if (session.host.isConnected && session.host.clientWidth > 0) session.fit.fit();
+    // A hidden or detached screen has no size to fit to; it's fitted once it shows again.
+    if (!session.host.isConnected || session.host.clientWidth === 0) return;
+    const { fontFamily, fontSize } = font();
+    const { options } = session.term;
+    // Setting an option measures the letters again, so only when it changed.
+    if (options.fontFamily !== fontFamily) options.fontFamily = fontFamily;
+    if (options.fontSize !== fontSize) options.fontSize = fontSize;
+    session.fit.fit();
 }
 
 const resizes = new ResizeObserver((entries) => {
@@ -148,6 +168,7 @@ async function initTerminals(): Promise<void> {
     dark.addEventListener('change', () => {
         for (const session of sessions.values()) session.term.options.theme = theme();
     });
+    window.addEventListener('vixen:look-changed', () => sessions.forEach(fitNow));
 
     ContextMenu.register('.terminal-screen', (screen) => {
         const agentId = screen.dataset.terminal ?? '';

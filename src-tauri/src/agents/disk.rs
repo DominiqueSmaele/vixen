@@ -1,6 +1,5 @@
-//! How much disk tasks take, and clearing out tasks archived long ago. A task's worktree
-//! holds its own copy of the project with the dependency folders copied in, so it grows
-//! quietly; folders under the worktree root that no task owns any more are counted too, and
+//! How much disk tasks take. A task's worktree holds its own copy of the project with the
+//! dependency folders copied in, so it grows quietly; folders under the worktree root that no task owns any more are counted too, and
 //! removed by themselves when nothing in them would be lost.
 //!
 //! The installed Vixen and its debug build keep their worktrees under the same root, and
@@ -8,7 +7,7 @@
 //! owns it. A Vixen started on another data folder has a worktree root of its own (see
 //! `config::worktree_root`), so it never mistakes their tasks for leftovers.
 
-use super::{AgentManager, Role, Stamp, git};
+use super::{AgentManager, Role, git};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
@@ -36,15 +35,6 @@ pub struct TaskSize {
     /// For a folder no task here owns: the other build of Vixen with a task in it, whose title
     /// `title` then is. None for a folder left over.
     pub kept_by: Option<String>,
-}
-
-/// What clearing out old archived tasks did.
-#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
-#[ts(export)]
-pub struct CleanUp {
-    pub removed: usize,
-    /// A sentence to show when a task's teardown or removal went wrong.
-    pub warning: Option<String>,
 }
 
 /// The space a folder takes on disk: allocated blocks, each hard-linked file once, links not
@@ -181,11 +171,6 @@ fn left_alone_for(folder: &Path) -> Duration {
     std::fs::metadata(folder).and_then(|meta| meta.modified()).ok().and_then(|modified| modified.elapsed().ok()).unwrap_or_default()
 }
 
-/// The milliseconds `days` days before `now`.
-fn days_before(now: Stamp, days: u32) -> i64 {
-    now.millis() - i64::from(days) * 86_400_000
-}
-
 impl AgentManager {
     /// Every task's worktree, canonical, whether it has one now or not.
     fn task_worktrees(&self) -> HashSet<PathBuf> {
@@ -301,34 +286,6 @@ impl AgentManager {
         })
         .await
         .map_err(|e| e.to_string())
-    }
-
-    /// The archived tasks archived more than `days` days ago.
-    fn archived_before(&self, days: u32) -> Vec<String> {
-        let before = days_before(Stamp::now(), days);
-        let agents = self.agents.lock().unwrap();
-        agents
-            .values()
-            .filter(|saved| !super::archive::is_with_its_task(&agents, &saved.agent) && saved.agent.archived.as_ref().is_some_and(|archived| archived.at.millis() < before))
-            .map(|saved| saved.agent.id.clone())
-            .collect()
-    }
-
-    /// Delete the tasks archived more than `days` days ago, as Delete does one: their
-    /// branches, conversations and images go. One that fails doesn't stop the others.
-    pub async fn clean_up_archived(&self, days: u32) -> CleanUp {
-        let mut removed = 0;
-        let mut warnings = Vec::new();
-        for id in self.archived_before(days) {
-            match self.discard(&id).await {
-                Ok(warning) => {
-                    removed += 1;
-                    warnings.extend(warning);
-                }
-                Err(error) => warnings.push(error),
-            }
-        }
-        CleanUp { removed, warning: (!warnings.is_empty()).then(|| warnings.join(" ")) }
     }
 }
 
@@ -465,11 +422,5 @@ mod tests {
 
         assert!(!remove_if_nothing_lost(&worktree), "what's in the submodule is nowhere else");
         assert!(sub.join("only-here.txt").exists());
-    }
-
-    #[test]
-    fn thirty_days_before_is_counted_in_whole_days() {
-        let now = Stamp::from_millis(100 * 86_400_000).unwrap();
-        assert_eq!(days_before(now, 30), 70 * 86_400_000);
     }
 }

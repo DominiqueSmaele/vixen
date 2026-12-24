@@ -140,8 +140,29 @@ pub const KINDS: &[Kind] = &[
         chat_path: "",
         needs_base_url: false,
         builtin: true,
-        // Claude Code's own aliases; full model ids can be added on the Settings page.
-        seeds: seeds!["fable" => "Fable", "opus" => "Opus", "sonnet" => "Sonnet", "haiku" => "Haiku"],
+        // Claude Code's own aliases, which follow the newest version, then each version Anthropic
+        // hasn't deprecated, newest first. Other model ids can be added on the Settings page.
+        seeds: seeds![
+            "fable" => "Fable",
+            "opus" => "Opus",
+            "sonnet" => "Sonnet",
+            "haiku" => "Haiku",
+            "claude-opus-5-6" => "Opus 5.6",
+            "claude-sonnet-5-6" => "Sonnet 5.6",
+            "claude-opus-5-5" => "Opus 5.5",
+            "claude-sonnet-5-5" => "Sonnet 5.5",
+            "claude-fable-5-2" => "Fable 5.2",
+            "claude-haiku-5-5" => "Haiku 5.5",
+            "claude-fable-5-1" => "Fable 5.1",
+            "claude-fable-5" => "Fable 5",
+            "claude-opus-5" => "Opus 5",
+            "claude-sonnet-5" => "Sonnet 5",
+            "claude-opus-4-8" => "Opus 4.8",
+            "claude-opus-4-7" => "Opus 4.7",
+            "claude-opus-4-6" => "Opus 4.6",
+            "claude-sonnet-4-6" => "Sonnet 4.6",
+            "claude-haiku-4-5" => "Haiku 4.5",
+        ],
     },
     Kind {
         id: CODEX,
@@ -192,6 +213,8 @@ pub const KINDS: &[Kind] = &[
         builtin: false,
         seeds: seeds![
             "claude-fable-5-2" => "Claude Fable 5.2",
+            "claude-opus-5-6" => "Claude Opus 5.6",
+            "claude-sonnet-5-6" => "Claude Sonnet 5.6",
             "claude-opus-5-5" => "Claude Opus 5.5",
             "claude-sonnet-5-5" => "Claude Sonnet 5.5",
             "claude-haiku-5-5" => "Claude Haiku 5.5",
@@ -857,7 +880,7 @@ mod tests {
     fn claude_code_is_built_in_and_always_on() {
         let claude = Provider::claude_code();
         assert_eq!((claude.id.as_str(), claude.name.as_str()), (CLAUDE_CODE, "Claude Code"));
-        assert_eq!(claude.models, ["fable", "opus", "sonnet", "haiku"]);
+        assert_eq!(claude.models[..5], ["fable", "opus", "sonnet", "haiku", "claude-opus-5-6"], "the aliases, then the versions");
         assert!(endpoint(&claude, None).is_none());
         assert!(is_claude_code("") && is_claude_code(CLAUDE_CODE) && !is_claude_code("p1"));
 
@@ -869,9 +892,26 @@ mod tests {
         assert!(proxied.validate(&claude).is_err());
 
         let mut custom = claude.clone();
-        custom.available.push(Model { id: "claude-opus-5-5".into(), name: String::new(), custom: true, context_window: None });
-        custom.models.push("claude-opus-5-5".into());
+        custom.available.push(Model { id: "claude-opus-9".into(), name: String::new(), custom: true, context_window: None });
+        custom.models.push("claude-opus-9".into());
         assert!(custom.validate(&claude).is_ok());
+    }
+
+    #[test]
+    fn new_versions_join_saved_models_once_and_stay_off_when_switched_off() {
+        let saved = |id: &str, custom: bool| Model { id: id.into(), name: String::new(), custom, context_window: None };
+        let mut claude = Provider::claude_code();
+        claude.available = vec![saved("fable", false), saved("opus", false), saved("sonnet", false), saved("haiku", false), saved("claude-opus-5-5", true)];
+        claude.models = vec!["opus".into(), "claude-opus-5-5".into()];
+        assert!(claude.add_missing_seeds());
+        assert!(claude.models.contains(&"claude-opus-5-6".to_string()));
+        assert!(!claude.models.contains(&"haiku".to_string()), "what was off stays off");
+        assert_eq!(claude.models.iter().filter(|id| *id == "claude-opus-5-5").count(), 1, "a version the user had added isn't doubled");
+        assert_eq!(claude.available.iter().filter(|model| model.id == "claude-opus-5-5").count(), 1);
+
+        claude.models.retain(|id| id != "claude-opus-5-6");
+        assert!(!claude.add_missing_seeds());
+        assert!(!claude.models.contains(&"claude-opus-5-6".to_string()), "nor does a version come back on the next start");
     }
 
     #[test]

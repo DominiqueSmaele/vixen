@@ -2,6 +2,7 @@
 // command from a scenario of agents, mail and services, and recording every call. The
 // tests drive it from outside through `window.vixenFake`. Loaded before main.ts.
 
+import type { AgentFile } from '../rust/AgentFile.ts';
 import type { AgentView } from '../rust/AgentView.ts';
 import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
@@ -27,6 +28,8 @@ import type { UpdateStatus } from '../rust/UpdateStatus.ts';
 import type { Usage } from '../rust/Usage.ts';
 import type { TaskSize } from '../rust/TaskSize.ts';
 import type { Spending } from '../rust/Spending.ts';
+import type { ActionOutput } from '../rust/ActionOutput.ts';
+import type { ActionRun } from '../rust/ActionRun.ts';
 import type { WebhookDetail } from '../rust/WebhookDetail.ts';
 import type { WebhookStatus } from '../rust/WebhookStatus.ts';
 import type { WebhookSummary } from '../rust/WebhookSummary.ts';
@@ -40,6 +43,8 @@ export type Scenario = {
     agents?: AgentView[];
     /** Tasks in the archive. */
     archived?: ArchivedTask[];
+    /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
+    keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
     usage?: Usage | null;
     /** What Settings › Storage measures each task to take. */
@@ -164,6 +169,12 @@ const diff: FileDiff[] = [
         ],
     }),
 ];
+
+/** The worktrees' files, by path. */
+const files: Record<string, string> = {
+    'server.js': "const express = require('express');\napp.get('/confirm', confirm);\napp.listen(process.env.PORT);\n",
+    'src/cart.js': Array.from({ length: 200 }, (_, index) => `// line ${index + 1}`).join('\n'),
+};
 
 const mails: MailSummary[] = [
     {
@@ -377,6 +388,7 @@ const preferences: Preferences = {
     watch_pull_requests: true,
     archive_merged: true,
     archive_merged_on_github: false,
+    delete_archived_after: '',
     keep_awake: true,
     continue_after_limit: true,
     subagent_model: '',
@@ -391,6 +403,15 @@ const preferences: Preferences = {
     editor: 'Visual Studio Code',
     terminal: 'Terminal',
     terminal_position: 'side',
+    shortcuts: {},
+    interface_size: 13,
+    code_size: 12,
+    terminal_size: 12.5,
+    code_font: '',
+    diff_layout: 'stacked',
+    diff_hide_whitespace: false,
+    diff_colors: 'red_green',
+    tool_calls: 'all',
     sound: '',
     needs_you_sound: '',
     banners: true,
@@ -455,6 +476,7 @@ const state = {
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
     transcripts: scenario.transcripts ?? transcripts,
+    files: { ...files },
     /** The changes of every task's worktree. */
     diff,
     usage:
@@ -482,6 +504,8 @@ const state = {
     ] as ClientStatus[],
     /** What each project's own .env holds; null when it has none. */
     envs: { shop: 'APP_ENV=local\nAPP_KEY=base64:abc\n' } as Record<string, string | null>,
+    /** Each task's action runs, by task and action. */
+    runs: {} as Record<string, Record<string, ActionOutput>>,
     /** The update Check Now started downloading, as Rust does. */
     updateDownloading: null as string | null,
     /** The coding CLIs, as Update Now leaves them. */
@@ -526,6 +550,18 @@ function typeInShell(id: string, data: string): void {
             emit('terminal-output', { agent_id: id, data: char });
         }
     }
+}
+
+/** Print a line of an action's run, or end it, as its command does in Rust. */
+function actionPrints(id: string, actionId: string, line: string, ended?: { state: ActionRun['state']; exit_code: number | null }): void {
+    const output = state.runs[id]?.[actionId];
+    if (!output) return;
+    emit('action-printed', { agent_id: id, action_id: actionId, from: output.printed, lines: [line] });
+    output.lines = [...output.lines, line];
+    output.printed += 1;
+    if (!ended) return;
+    output.run = { ...output.run, ...ended };
+    emit('action-changed', { agent_id: id, run: output.run });
 }
 
 /** An agent as the archive lists it: what was said in its conversation, and its branch kept. */
@@ -573,6 +609,7 @@ const quiet = new Set([
     'install_update',
     'reveal_folder',
     'open_agent_in',
+    'open_agent_file',
     'set_merge_when_ready',
 ]);
 
@@ -687,6 +724,12 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'delete_leftover_folder':
             state.deletedFolders.push(String(args.path));
             return null;
+        case 'clean_up_preview': {
+            const before = Date.now() - Number(args.days) * 86_400_000;
+            const old = state.archived.filter((task) => task.archived && Date.parse(task.archived.at) < before);
+            const kept = old.flatMap((task) => (scenario.keeps?.[task.id] ? [{ id: task.id, title: task.title, why: scenario.keeps[task.id] }] : []));
+            return { deletes: old.length - kept.length, kept };
+        }
         case 'clean_up_archived': {
             const before = Date.now() - Number(args.days) * 86_400_000;
             const old = state.archived.filter((task) => task.archived && Date.parse(task.archived.at) < before);
@@ -959,10 +1002,35 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         }
         case 'agent_transcript':
             return state.transcripts[id] ?? [];
+        case 'find_agent_files':
+            return (args.names as string[]).map((name) => Object.keys(state.files).find((path) => path === name || path.endsWith(`/${name}`)) ?? null);
+        case 'read_agent_file': {
+            const path = String(args.path);
+            const text = state.files[path] ?? null;
+            return { path, text, problem: text === null ? `“${path}” isn't in this task's files any more.` : null } satisfies AgentFile;
+        }
         case 'agent_diff':
             return { files: state.diff, fingerprint: 'reviewed-files' } satisfies AgentDiff;
         case 'agent_dev_server':
             return { running: false, url: null, command: null, logs: [] };
+        case 'action_runs':
+            return Object.values(state.runs[id] ?? {}).map((output) => output.run);
+        case 'action_output':
+            return { ...state.runs[id]?.[String(args.actionId)] };
+        case 'run_action': {
+            const view = state.agents.find((candidate) => candidate.id === id);
+            if (!view?.base_commit) throw "This task has no worktree yet, so there's nowhere to run this. It gets one once its agent changes something.";
+            const action = state.projects.find((candidate) => candidate.id === view.project_id)?.settings.actions.find((candidate) => candidate.id === args.actionId);
+            if (!action) throw "That action is no longer in the project's settings.";
+            const run: ActionRun = { action_id: action.id, name: action.name, command: action.command, state: 'running', exit_code: null };
+            state.runs[id] = { ...state.runs[id], [action.id]: { run, lines: [], printed: 0 } };
+            emit('action-changed', { agent_id: id, run });
+            actionPrints(id, action.id, `running ${action.command}`);
+            return run;
+        }
+        case 'stop_action':
+            actionPrints(id, String(args.actionId), '■ Stopped.', { state: 'stopped', exit_code: null });
+            return null;
         case 'project_branches':
             return { default: 'origin/main', current: 'main', branches: ['main', 'develop'], remote: ['origin/release-2', 'origin/main', 'upstream/main'] } satisfies Branches;
         case 'open_terminal':
@@ -1115,9 +1183,16 @@ if (!page.__TAURI__) {
         calls,
         unhandled,
         emit,
+        /** Print a line of an action's run, or end it. */
+        actionPrints,
         /** Change what the worktrees hold, as an agent's edits do. */
         diff: (files: FileDiff[]) => {
             state.diff = files;
+        },
+        /** Write a file in the worktrees, as an agent does; null deletes it. */
+        file: (path: string, text: string | null) => {
+            if (text === null) delete state.files[path];
+            else state.files[path] = text;
         },
         /** What a project's own .env holds now, or change it as another editor would. */
         env: (projectId: string, text?: string | null) => {

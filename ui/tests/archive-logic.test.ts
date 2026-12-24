@@ -90,3 +90,10 @@ test('clean up finds the tasks archived more than thirty days ago', () => {
     const found = Archive.archivedBefore([old, at('2026-11-19T12:00:00Z'), archivedTask({ id: 'never', archived: null })], 30, now);
     expect(found.map((task) => task.id)).toEqual([old.id]);
 });
+
+test('clean up keeps tasks whose archive date can’t be right', () => {
+    const now = Date.parse('2026-12-18T12:00:00Z');
+    const at = (iso: string) => archivedTask({ id: iso, created_at: '2026-10-01T12:00:00Z', archived: { at: iso, work: null } });
+    const found = Archive.archivedBefore([at('2001-01-01T00:00:00Z'), at('2030-01-01T00:00:00Z'), at('last spring'), at('2026-10-02T12:00:00Z')], 30, now);
+    expect(found.map((task) => task.id)).toEqual(['2026-10-02T12:00:00Z']);
+});

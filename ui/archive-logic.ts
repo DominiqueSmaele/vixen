@@ -97,10 +97,16 @@ function archivedAgain(tasks: ArchivedTask[], task: ArchivedTask): boolean {
     return !!listed && listed !== task;
 }
 
-/** The tasks archived more than `days` days before `now` (milliseconds), for the clean-up. */
+/**
+ * The tasks archived more than `days` days before `now` (milliseconds), for the clean-up. One
+ * archived before it was made was dated by a wrong clock, so Vixen keeps it.
+ */
 function archivedBefore(tasks: ArchivedTask[], days: number, now: number): ArchivedTask[] {
     const before = now - days * 86_400_000;
-    return tasks.filter((task) => task.archived && Date.parse(task.archived.at) < before);
+    return tasks.filter((task) => {
+        const at = Date.parse(task.archived?.at ?? '');
+        return at < before && at >= Date.parse(task.created_at);
+    });
 }
 
 export const Archive = { archivedAgain, archivedBefore, archivedNote, asAgentView, canRestore, matchSnippet, searchArchived, withArchived, without };

@@ -3,6 +3,7 @@
 //! in Vixen's own engine on any provider's API; all report the same events, so Vixen draws the
 //! conversation itself.
 
+pub mod actions;
 mod archive;
 mod attachments;
 pub mod auto_merge;
@@ -11,6 +12,7 @@ pub mod branches;
 pub mod check;
 mod checkpoint;
 mod claude_costs;
+pub mod clean_up;
 pub mod cli;
 pub mod cli_updates;
 mod codex;
@@ -20,6 +22,7 @@ pub mod comparison;
 pub mod diff;
 pub mod disk;
 pub mod environment;
+pub mod files;
 mod fork;
 mod gemini;
 pub mod git;
@@ -665,6 +668,9 @@ pub struct AgentManager {
     dev_stopped: Mutex<std::collections::HashSet<String>>,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
+    /// The user's own commands running in tasks. Taken before `agents`, `finishing`, `settling`
+    /// and `checkouts`, never while one of them is held.
+    actions: Mutex<actions::Runs>,
     /// One setup at a time per agent that is only looking, while its first changes come in.
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Checkouts tasks are merged into, by folder: the project's own, a lead's worktree, the
@@ -692,6 +698,8 @@ pub struct AgentManager {
     code_maps: crate::code_map::CodeMaps,
     /// The coding CLIs' updates, and the gates that keep them apart from agents using them.
     coding_tools: cli_updates::CodingTools,
+    /// Why Vixen couldn't delete each old archived task the last time it tried by itself, by id.
+    clean_up_failures: Mutex<HashMap<String, String>>,
     /// Itself, for work it starts from places that only borrow it.
     this: Weak<AgentManager>,
 }
@@ -744,6 +752,8 @@ pub struct AgentOptions {
     pub archive_merged: bool,
     /// A task whose pull request was merged on GitHub goes into the archive once it's idle.
     pub archive_merged_on_github: bool,
+    /// Tasks archived more than this many days ago are deleted by themselves; None is never.
+    pub delete_archived_after: Option<u32>,
     /// Keep the Mac from going to sleep while a task works.
     pub keep_awake: bool,
     /// Tasks the Claude limit stopped go on once it resets, and waiting ones start then.
@@ -804,6 +814,7 @@ impl Default for AgentOptions {
             watch_pull_requests: false,
             archive_merged: false,
             archive_merged_on_github: false,
+            delete_archived_after: None,
             keep_awake: false,
             continue_after_limit: true,
             subagents_pick_model: true,
@@ -972,6 +983,7 @@ impl AgentManager {
             dev: Mutex::new(HashMap::new()),
             dev_stopped: Mutex::new(std::collections::HashSet::new()),
             terminals: Mutex::new(HashMap::new()),
+            actions: Mutex::default(),
             setup_gates: Mutex::new(HashMap::new()),
             checkouts: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
@@ -982,6 +994,7 @@ impl AgentManager {
             tools: OnceLock::new(),
             code_maps,
             coding_tools: cli_updates::CodingTools::default(),
+            clean_up_failures: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2099,6 +2112,7 @@ impl AgentManager {
         self.kill(id);
         self.stop_dev_server(id);
         self.close_terminal(id);
+        self.stop_actions(id).await;
 
         let repo = project.path.clone();
         let merging = agent.clone();
@@ -2178,6 +2192,11 @@ impl AgentManager {
     /// when its teardown script failed; the rest is cleaned up all the same.
     pub async fn discard(&self, id: &str) -> Result<Option<String>, String> {
         let _discarding = self.start_git_work(id, DISCARDING).await?;
+        self.discard_held(id).await
+    }
+
+    /// `discard`, for a caller that marked the task as being discarded already.
+    async fn discard_held(&self, id: &str) -> Result<Option<String>, String> {
         let lead = self.with_agent(id, |saved| saved.agent.parent_id.clone().filter(|_| saved.agent.role == Role::Worker))?;
         let warning = self.discard_with_children(id).await?;
         if let Some(lead) = lead {
@@ -2205,6 +2224,7 @@ impl AgentManager {
         self.kill(id);
         self.stop_dev_server(id);
         self.close_terminal(id);
+        self.stop_actions(id).await;
         warnings.extend(self.run_teardown_scripts(id).await);
         if let Some(repo) = repo {
             tokio::task::spawn_blocking(move || {
@@ -2537,6 +2557,8 @@ impl AgentManager {
         for id in checks {
             self.stop_check(&id, true);
         }
+        // Last, as it waits for them to be gone.
+        self.stop_all_actions();
     }
 
     // ---- Internals ------------------------------------------------------------
@@ -3883,6 +3905,7 @@ impl AgentManager {
 
     fn forget(&self, id: &str) {
         self.close_terminal(id);
+        self.forget_actions(id);
         if let Some(tools) = self.tools.get() {
             tools.removed(id);
         }

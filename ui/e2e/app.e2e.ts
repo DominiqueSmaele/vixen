@@ -6,6 +6,7 @@ import type { ViteDevServer } from 'vite-plus';
 import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import type { Scenario } from './fake-backend.ts';
 import type { Entry } from '../rust/Entry.ts';
+import type { ProjectAction } from '../rust/ProjectAction.ts';
 import { agent, archivedTask, kind, model, project, provider } from '../tests/fixtures.ts';
 import { Chrome, type Page, startUi, type Viewport } from './harness.ts';
 
@@ -182,6 +183,245 @@ test('common shortcuts switch views, step through tasks, stop an agent and list 
     await page.waitFor(`document.querySelector('#dialog').hidden`, 'Escape to close it');
 });
 
+/** What the row of `action` in the list of shortcuts shows as its keys. */
+const keysShown = (action: string) => `document.querySelector('[data-shortcut-change="${action}"]')?.innerText`;
+
+test('a shortcut is changed by pressing its new keys, and every place shows and uses them', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.press('/', { meta: true });
+    await page.click('[data-shortcut-change="terminal"]');
+    await page.waitFor(`${keysShown('terminal')} === 'Press keys…'`, 'the row to wait for keys');
+    await page.press('c', { meta: true });
+    await page.waitFor(`document.querySelector('.shortcut-note')?.innerText.includes('macOS uses ⌘C')`, '⌘C to be refused');
+    await page.press('x');
+    await page.waitFor(`document.querySelector('.shortcut-note')?.innerText.includes('Hold ⌘ or ⌃')`, 'a plain letter to be refused');
+    expect(await page.calls('save_preferences')).toEqual([]);
+    await page.press('t', { meta: true, shift: true });
+    await page.waitFor(`${keysShown('terminal')} === '⇧⌘T'`, 'the new keys');
+    expect((await page.calls('save_preferences')).at(-1)).toMatchObject({ preferences: { shortcuts: { terminal: '⇧⌘T' } } });
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.press('Escape');
+
+    expect(await page.eval<string>(`document.querySelector('[data-action="toggle-terminal"]').title`)).toBe('Terminal (⇧⌘T)');
+    await page.press('j', { meta: true });
+    expect(await page.visible('.terminal-panel .terminal-screen'), 'the old keys do nothing').toBe(false);
+    await page.press('t', { meta: true, shift: true });
+    await page.waitFor(`document.activeElement?.closest('.xterm')`, 'the terminal to open');
+    expect(await page.eval<string>(`document.querySelector('.terminal-head [data-action="toggle-terminal"]').title`)).toBe('Hide the terminal (⇧⌘T)');
+});
+
+test('keys another action has are only taken once you agree, and Reset All brings the defaults back', async () => {
+    const page = await open();
+    await page.press('/', { meta: true });
+    await page.click('[data-shortcut-change="mail"]');
+    await page.press('n', { meta: true });
+    await page.waitFor(`document.querySelector('.shortcut-note')?.innerText.includes('⌘N is used by “New task”')`, 'the action that has it, by name');
+    expect(await page.calls('save_preferences'), 'nothing changes yet').toEqual([]);
+    await page.click('[data-shortcut-replace]');
+    await page.waitFor(`${keysShown('mail')} === '⌘N' && ${keysShown('new-task')} === 'None'`, 'Mail to have it, and New task nothing');
+    expect(await page.eval<string>(`document.querySelector('.task-search-row [data-action="new-task"]').title`), 'its tooltip names no keys').toBe('New agent');
+
+    await page.click('[data-shortcut-clear="stop"]');
+    await page.waitFor(`${keysShown('stop')} === 'None'`, 'Stop to be cleared');
+    expect((await page.calls('save_preferences')).at(-1)).toMatchObject({ preferences: { shortcuts: { mail: '⌘N', 'new-task': '', stop: '' } } });
+    await page.click('[data-shortcut-reset="stop"]');
+    await page.waitFor(`${keysShown('stop')} === '⌘.'`, 'Stop to be reset');
+    expect(await page.eval<boolean>(`!document.querySelector('[data-shortcut-clear="settings"]')`), 'Settings can’t be cleared').toBe(true);
+
+    await page.click('[data-shortcut-reset-all]');
+    await page.waitFor(`${keysShown('mail')} === '⌘2' && ${keysShown('new-task')} === '⌘N'`, 'the defaults');
+    expect(await page.eval<unknown>(`window.vixenFake.callsOf('save_preferences').at(-1).args.preferences.shortcuts`)).toEqual({});
+    expect(await page.eval<string>(`document.querySelector('.task-search-row [data-action="new-task"]').title`)).toBe('New agent (⌘N)');
+});
+
+test('Escape leaves a shortcut as it was, and a second closes the list', async () => {
+    const page = await open();
+    await page.press('/', { meta: true });
+    await page.click('[data-shortcut-change="mail"]');
+    await page.press('Escape');
+    await page.waitFor(`${keysShown('mail')} === '⌘2'`, 'the keys it had');
+    expect(await page.visible('#dialog'), 'the list stays open').toBe(true);
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the list to close');
+});
+
+test('shortcuts work on a Belgian keyboard, where digits and / need other keys', async () => {
+    const page = await open();
+    await page.press('é', { meta: true, code: 'Digit2' });
+    await page.waitFor(`document.querySelector('#view-mail')?.classList.contains('active')`, '⌘2 to open Mail');
+    await page.press('/', { meta: true, shift: true, code: 'Period' });
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, '⌘/ to list the shortcuts');
+    await page.press('Escape');
+    await page.press(',', { meta: true, code: 'KeyM' });
+    await page.waitFor(`document.querySelector('#view-settings')?.classList.contains('active')`, '⌘, to open Settings');
+});
+
+test('in the terminal a shortcut without ⌘ goes to the shell', async () => {
+    const page = await open({ preferences: { shortcuts: { mail: 'F5', terminal: '⌘[' } } });
+    await openTask(page, 'ready');
+    await page.press('[', { meta: true, code: 'BracketLeft' });
+    await page.waitFor(`document.activeElement?.closest('.xterm')`, 'the keyboard in the terminal');
+    await page.waitFor(`window.vixenFake.callsOf('open_terminal').length === 1`, 'the shell');
+    await sleep(100);
+    await page.press('F5', { code: 'F5' });
+    await page.waitFor(`window.vixenFake.callsOf('write_terminal').length > 0`, 'the shell to get F5');
+    expect(await page.eval<boolean>(`document.querySelector('#view-agents').classList.contains('active')`), 'Mail stays closed').toBe(true);
+});
+
+/** The shop with these actions of the user's own; the scenario's tasks are in it. */
+const withActions = (...actions: ProjectAction[]) => ({ noProjects: true, projects: [project({ id: 'shop', name: 'shop', settings: { ...project().settings, actions } })] });
+const migrate: ProjectAction = { id: 'migrate', name: 'Run migrations', command: 'make migrate', shortcut: '⇧⌘M' };
+const seed: ProjectAction = { id: 'seed', name: 'Seed the database', command: 'make seed', shortcut: '' };
+
+test('an action is added in the project’s settings with a shortcut, and keys Vixen uses are only taken once you agree', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    expect(await page.visible('[data-run-action]'), 'none yet').toBe(false);
+    await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-action-add]');
+    await page.type('Run migrations');
+    await page.click('[data-action-field="command"]');
+    await page.type('make migrate');
+    await page.click('[data-action-keys]');
+    await page.press('w', { meta: true });
+    await page.waitFor(`document.querySelector('#ps-actions').innerText.includes('macOS uses ⌘W')`, '⌘W to be refused');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.querySelector('#ps-actions').innerText.includes('⌘J is used by “Show or hide the terminal”')`, 'the shortcut that has it, by name');
+    await page.click('[data-action-replace]');
+    await page.waitFor(`document.querySelector('[data-action-keys]').innerText === '⌘J'`, 'the action to have it');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('[data-action-field]')].map((field) => field.value)`), 'what was typed stays').toEqual([
+        'Run migrations',
+        'make migrate',
+    ]);
+    expect(await page.calls('save_preferences'), 'nothing is saved before Save').toEqual([]);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog-actions button', 'Save');
+
+    await page.waitFor(`document.querySelector('[data-run-action]')?.innerText.includes('Run migrations')`, 'it in the side panel');
+    expect((await page.calls('save_project_settings')).at(-1)).toMatchObject({ settings: { actions: [{ name: 'Run migrations', command: 'make migrate', shortcut: '⌘J' }] } });
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').length === 1`, 'the terminal to give up its keys');
+    expect((await page.calls('save_preferences'))[0]).toMatchObject({ preferences: { shortcuts: { terminal: '' } } });
+    await page.press('j', { meta: true });
+    await page.waitFor(`window.vixenFake.callsOf('run_action').length === 1`, '⌘J to run it');
+    expect(await page.visible('.terminal-panel .terminal-screen')).toBe(false);
+});
+
+test('settings that can’t be saved open again with the action as typed', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await openTask(page, 'ready');
+    await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-action-add]');
+    await page.type('Seed');
+    await page.eval(`window.vixenFake.refuse('save_project_settings', '“Seed” needs a command to run.', 1)`);
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it couldn’t be saved');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    await page.waitFor(`document.querySelectorAll('[data-action-row]').length === 2`, 'the settings to open again');
+    expect(await page.eval<string>(`document.querySelectorAll('[data-action-field="name"]')[1].value`)).toBe('Seed');
+});
+
+test('an action runs from the side panel, shows its output as it comes and how it ended, and can be stopped', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await openTask(page, 'ready');
+    await page.click('[data-run-action="migrate"]');
+    await page.waitFor(`document.querySelector('#log-output').innerText.includes('running make migrate')`, 'its output');
+    expect(await page.calls('run_action'), 'by its id alone').toEqual([{ id: 'ready', actionId: 'migrate' }]);
+    expect(await page.text('#log-subtitle')).toBe('Running… · $ make migrate');
+    await page.eval(`window.vixenFake.actionPrints('ready', 'migrate', 'created the orders table')`);
+    await page.waitFor(`document.querySelector('#log-output').innerText.includes('created the orders table')`, 'what it prints next');
+    await page.waitFor(`document.querySelector('#log-drawer').getAnimations().length === 0`, 'the drawer to finish sliding');
+    await page.click('#log-stop');
+    await page.waitFor(`document.querySelector('#log-subtitle').innerText.startsWith('Stopped')`, 'it to stop');
+    expect((await page.text('#log-output')).match(/running make migrate/g), 'each line once').toHaveLength(1);
+    expect(await page.visible('#log-stop'), 'nothing left to stop').toBe(false);
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('[data-run-action]').innerText.includes('Stopped')`, 'the panel to say so');
+
+    // Out of sight, a notice says how it ended.
+    await page.press('m', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('#log-subtitle').innerText.startsWith('Running')`, 'the shortcut to run it again');
+    await page.press('Escape');
+    await page.eval(`window.vixenFake.actionPrints('ready', 'migrate', '✕ Failed with exit code 2.', { state: 'failed', exit_code: 2 })`);
+    await page.waitFor(`document.querySelector('.toast')?.innerText.includes('“Run migrations” failed with exit code 2.')`, 'the notice');
+    expect(await page.text('[data-run-action]')).toContain('Failed');
+});
+
+test('several actions are a menu in the side panel, and ⌘K runs them too', async () => {
+    const page = await open({ ...withActions(migrate, seed) });
+    await openTask(page, 'ready');
+    await page.click('[data-panel-menu="actions"]');
+    await page.waitFor(`document.querySelector('.context-menu')?.innerText.includes('⇧⌘M')`, 'the menu, with the shortcut');
+    await page.clickText('.context-item', 'Seed the database');
+    await page.waitFor(`document.querySelector('#log-output').innerText.includes('running make seed')`, 'the output');
+    await page.press('Escape');
+    await page.click('[data-panel-menu="actions"]');
+    await page.waitFor(`document.querySelector('.context-menu')?.innerText.includes('Stop “Seed the database”')`, 'a way to stop it');
+    await page.press('Escape');
+
+    await page.press('k', { meta: true });
+    await page.type('migr');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Run migrations')`, 'the action in ⌘K');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('run_action').at(-1)?.args.actionId === 'migrate'`, 'it to run');
+    await page.press('Escape');
+    // Running already: its output shows, and it isn't started twice.
+    await page.press('m', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('#log-output').innerText.includes('running make migrate')`, 'the output');
+    expect(await page.calls('run_action')).toHaveLength(2);
+});
+
+test('an action removed from the settings while it runs can still be stopped', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await openTask(page, 'ready');
+    await page.click('[data-run-action="migrate"]');
+    await page.waitFor(`document.querySelector('#log-output').innerText.includes('running make migrate')`, 'it to run');
+    await page.press('Escape');
+    await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-action-remove]');
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1 && document.querySelector('#dialog').hidden`, 'it to be removed');
+    await page.click('[data-panel-menu="actions"]');
+    await page.clickText('.context-item', 'Stop “Run migrations”');
+    await page.waitFor(`!document.querySelector('[data-run-action]')`, 'it to stop and leave the panel');
+    expect(await page.calls('stop_action')).toEqual([{ id: 'ready', actionId: 'migrate' }]);
+});
+
+test('a task without a worktree says so instead of running an action', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await openTask(page, 'looking');
+    await page.click('[data-run-action="migrate"]');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('no worktree yet')`, 'the reason');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    expect(await page.eval<boolean>(`document.querySelector('#log-drawer').classList.contains('open')`)).toBe(false);
+});
+
+test('in the terminal an action’s shortcut runs it, and a new task’s page runs none', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await page.press('m', { meta: true, shift: true });
+    await openTask(page, 'ready');
+    expect(await page.calls('run_action'), 'no task was open').toEqual([]);
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.activeElement?.closest('.xterm')`, 'the keyboard in the terminal');
+    await page.press('m', { meta: true, shift: true });
+    await page.waitFor(`window.vixenFake.callsOf('run_action').length === 1`, 'it to run');
+    expect(await page.calls('write_terminal'), 'the shell gets nothing').toEqual([]);
+});
+
+test('a shortcut a project’s action has is offered to be replaced, and the list shows the action', async () => {
+    const page = await open({ ...withActions(migrate) });
+    await openTask(page, 'ready');
+    await page.press('/', { meta: true });
+    expect(await page.text('#dialog-body')).toContain('Run migrations');
+    await page.click('[data-shortcut-change="mail"]');
+    await page.press('m', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('.shortcut-note')?.innerText.includes('⇧⌘M is used by “Run migrations” in shop')`, 'the action, by name');
+    await page.click('[data-shortcut-replace]');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the action to give it up');
+    expect((await page.calls('save_project_settings'))[0]).toMatchObject({ settings: { actions: [{ ...migrate, shortcut: '' }] } });
+    expect((await page.calls('save_preferences')).at(-1)).toMatchObject({ preferences: { shortcuts: { mail: '⇧⌘M' } } });
+});
+
 test('clicking an open menu’s button closes it and it stays closed', async () => {
     const page = await open();
     const sleep200 = () => new Promise((done) => setTimeout(done, 200));
@@ -336,7 +576,8 @@ test('the model button shows the provider’s mark and the version an alias last
     expect(await page.visible('#model-slot .dropdown-button svg.provider-icon')).toBe(true);
 
     await page.click('#model-slot [data-agent-model-menu]');
-    expect(await page.text('[data-agent-model="claude_code|opus"]')).toContain('Opus 5.5');
+    expect(await page.text('[data-agent-model="claude_code|opus"] .dropdown-option-label'), 'in the menu the alias keeps its own name').toBe('Opus');
+    expect(await page.text('[data-agent-model="claude_code|opus"] .model-latest')).toBe('Latest');
     expect(await page.eval<number>(`document.querySelectorAll('#model-slot .model-rail-item svg.provider-icon').length`), 'each provider has its mark down the side').toBe(2);
     await page.waitFor(
         `!document.getAnimations().some((animation) => animation.playState === 'running' && animation.effect?.getTiming().iterations !== Infinity)`,
@@ -350,6 +591,52 @@ test('the model button shows the provider’s mark and the version an alias last
     await page.click('[data-agent-model="g|gemini-flash-latest"]');
     await page.waitFor(`document.querySelector('#model-slot .dropdown-button-label')?.innerText === 'Gemini Flash Latest'`, 'the other provider');
     expect(await page.clipped('#new-agent-composer')).toEqual([]);
+});
+
+test('a specific Claude version can be picked, and the menu opens again with it in view', async () => {
+    const versions = ['5-6', '5-5', '5', '4-8', '4-7', '4-6'].flatMap((version) => [`claude-opus-${version}`, `claude-sonnet-${version}`]);
+    const page = await open({
+        kinds: [kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true })],
+        providers: [
+            provider({
+                id: 'claude_code',
+                kind: 'claude_code',
+                name: 'Claude Code',
+                key_hint: '',
+                models: ['opus', ...versions],
+                available: [model('opus', 'Opus'), ...versions.map((id) => model(id))],
+            }),
+        ],
+        preferences: { provider: 'claude_code', model: 'opus' },
+    });
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.waitFor(`document.activeElement?.id === 'model-search'`, 'the search to take the keyboard');
+    await page.type('opus 4-6');
+    await page.waitFor(`document.querySelectorAll('.model-menu-list [data-agent-model]').length === 1`, 'the one match');
+    expect(await page.text('.model-menu-list .dropdown-option-label')).toBe('Opus 4.6');
+    expect(await page.eval<number>(`document.querySelectorAll('.model-menu-list .model-latest').length`), 'a version isn’t marked Latest').toBe(0);
+    await page.press('1', { meta: true });
+    await page.waitFor(`document.querySelector('#model-slot .dropdown-button-label')?.innerText === 'Opus 4.6'`, 'the version on the button');
+
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.waitFor(
+        `(() => {
+            const row = document.querySelector('[data-agent-model="claude_code|claude-opus-4-6"].selected')?.getBoundingClientRect();
+            const list = document.querySelector('.model-menu-list')?.getBoundingClientRect();
+            return row && list && row.top >= list.top - 1 && row.bottom <= list.bottom + 1;
+        })()`,
+        'the picked version to be in view',
+    );
+    const lefts = await page.eval<number[]>(
+        `[...document.querySelectorAll('.model-menu-list .dropdown-option-label')].map((label) => Math.round(label.getBoundingClientRect().left))`,
+    );
+    expect(new Set(lefts).size, 'names line up, also past the nine with a shortcut').toBe(1);
+    await page.press('Escape');
+    await page.click('#new-agent-input');
+    await page.type('Speed up search');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ choice: { provider: 'claude_code', model: 'claude-opus-4-6' } });
 });
 
 test('the model menu offers Codex and Gemini once the login shell finds them, and Settings says where they are', async () => {
@@ -2202,6 +2489,87 @@ test('storage shows what each task takes, and cleans up only tasks archived over
     expect(await page.clipped('#settings')).toEqual([]);
 });
 
+/** Storage open, with tasks archived 40, 20 and 10 days ago, the oldest with work Vixen keeps. */
+async function openArchiveCleanUp(scenario: Parameters<typeof open>[0] = {}) {
+    const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    const archived = [40, 20, 10].map((days) =>
+        archivedTask({ id: `old-${days}`, project_id: 'shop', title: `Archived ${days} days ago`, archived: { at: daysAgo(days), work: null } }),
+    );
+    const page = await open({ archived, keeps: { 'old-40': 'Its commits aren’t in main or on the remote.' }, ...scenario });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="storage"]');
+    await page.waitFor(`document.querySelector('#storage-sizes')?.innerText.includes('1.5 GB')`, 'the sizes to be measured');
+    return page;
+}
+
+const ageShown = `document.querySelector('[data-dropdown="delete_archived_after"]').innerText.trim()`;
+
+test('turning on deleting archived tasks says how many go now, and saves only once confirmed', async () => {
+    const page = await openArchiveCleanUp();
+    const pick = async (days: string) => {
+        await page.click('[data-dropdown="delete_archived_after"]');
+        await page.click(`[data-pref="delete_archived_after"][data-value="${days}"]`);
+    };
+    expect(await page.eval(ageShown), 'off by default').toBe('Never');
+    expect(await page.calls('clean_up_preview'), 'nothing to look through while it’s off').toHaveLength(0);
+    await page.click('[data-dropdown="delete_archived_after"]');
+    expect(await page.onTop('[data-pref="delete_archived_after"][data-value="90"]'), 'the last age isn’t cut off').toBe(true);
+    await page.click('[data-pref="delete_archived_after"][data-value="7"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'to be asked first');
+    expect((await page.calls('clean_up_preview'))[0]).toEqual({ days: 7 });
+    expect(await page.text('#dialog')).toContain('This deletes 2 archived tasks now');
+    expect(await page.text('#dialog')).toContain('1 older task is kept');
+    await page.clickText('#dialog button', 'Cancel');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the question to close');
+    expect(await page.eval(ageShown), 'cancelled, it stays as it was').toBe('Never');
+    expect(await page.calls('save_preferences')).toHaveLength(0);
+
+    await pick('14');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'to be asked again');
+    expect(await page.text('#dialog')).toContain('This deletes 1 archived task now');
+    await page.clickText('#dialog button', 'Delete Automatically');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.delete_archived_after === '14'`, 'the age to be saved');
+    await page.waitFor(`document.querySelector('.clean-up-kept')`, 'the task it keeps');
+    expect(await page.text('.clean-up-kept')).toContain('Kept. Its commits aren’t in main or on the remote.');
+    expect(await page.text('#settings'), 'the button follows the age').toContain('Archived tasks older than 14 days');
+    expect(await page.calls('clean_up_archived'), 'the window deletes nothing itself').toHaveLength(0);
+    expect(await page.clipped('#settings')).toEqual([]);
+
+    // Longer, or off again, deletes nothing sooner.
+    for (const days of ['60', '']) {
+        await pick(days);
+        await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.delete_archived_after === '${days}'`, 'the age to be saved');
+        expect(await page.eval<boolean>(`document.querySelector('#dialog').hidden`), 'without asking').toBe(true);
+    }
+    await page.waitFor(`!document.querySelector('.clean-up-kept')`, 'nothing to be kept from');
+
+    await page.emit('archive-cleaned-up', { removed: 2, warning: null });
+    await page.waitFor(`document.querySelector('#toasts').innerText.includes('Deleted 2 archived tasks.')`, 'to hear how many went');
+});
+
+test('a shorter age asks again, and an archive that can’t be counted changes nothing', async () => {
+    const page = await openArchiveCleanUp({ preferences: { delete_archived_after: '30' } });
+    await page.waitFor(`document.querySelector('.clean-up-kept')`, 'the look through the archive');
+    await page.eval(`window.vixenFake.refuse('clean_up_preview', 'Vixen couldn’t look through the archive. Try again.', 1)`);
+    expect(await page.eval(ageShown)).toBe('After 30 days');
+    await page.click('[data-dropdown="delete_archived_after"]');
+    await page.click('[data-pref="delete_archived_after"][data-value="7"]');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('couldn’t look through the archive')`, 'the count to fail');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    await page.waitFor(`!document.querySelector('#settings').innerText.includes('Looking through the archive')`, 'the row to be itself again');
+    expect(await page.eval(ageShown)).toBe('After 30 days');
+    expect(await page.eval<boolean>(`document.querySelector('#dialog').hidden`)).toBe(true);
+    expect(await page.calls('save_preferences')).toHaveLength(0);
+
+    await page.click('[data-dropdown="delete_archived_after"]');
+    await page.click('[data-pref="delete_archived_after"][data-value="7"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'to be asked, as seven days is shorter');
+    await page.clickText('#dialog button', 'Cancel');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the question to close');
+    expect(await page.eval(ageShown)).toBe('After 30 days');
+    expect(await page.calls('save_preferences')).toHaveLength(0);
+});
+
 test('two snapshots taken at once each show on their own database until done', async () => {
     const page = await open({ databases: true });
     await page.click('.nav-item[data-view="services"]');
@@ -3919,4 +4287,436 @@ test('the finish row is offered again after its action fails', async () => {
     await page.waitFor(`document.querySelector('${main}')?.disabled === false`, 'the row to be offered again');
     // Seen: an error still on the page fails the test.
     await page.eval(`document.querySelector('.toast.error').remove()`);
+});
+
+/** A finished task whose reply names files. */
+function naming(id: string, text: string) {
+    return {
+        task: agent({ id, project_id: 'shop', title: `Task ${id}`, status: 'idle', base_commit: 'abc' }),
+        entries: [
+            { kind: 'user', text: 'Go.' },
+            { kind: 'assistant', text },
+        ] satisfies Entry[],
+    };
+}
+
+test('a file named in a reply opens beside the conversation with its changes, and closes again', async () => {
+    const { task, entries } = naming('named', 'Changed `server.js` and [the cart](src/cart.js:150). Not `missing.js`, nor `npm test`.');
+    const page = await open({ agents: [task], transcripts: { named: entries } }, { width: 1240, height: 800 });
+    await openTask(page, 'named');
+    await page.waitFor(`document.querySelectorAll('.file-link').length === 2`, 'the files that exist to be links');
+    expect(await page.eval(`[...document.querySelectorAll('.file-link')].map((link) => link.innerText)`)).toEqual(['server.js', 'the cart']);
+
+    await page.click('[data-open-file="server.js"]');
+    await page.waitFor(`document.querySelector('#file-panel .diff-line.removed')?.innerText.includes('app.listen(3000)')`, 'what changed in it');
+    expect(await page.visible('#side-panel'), 'it takes the worktree panel’s place').toBe(false);
+    const [column, panel] = [await page.box('.agent-column'), await page.box('#file-panel')];
+    expect(panel.x, 'beside the conversation').toBeGreaterThanOrEqual(column.x + column.width - 1);
+    expect(await page.overflowsSideways()).toBe(false);
+    expect(await page.clipped('#file-panel')).toEqual([]);
+    await page.click('[data-file-tab="file"]');
+    await page.waitFor(`document.querySelectorAll('#file-panel .diff-line').length === 3`, 'the whole file');
+    expect(await page.eval(`document.querySelectorAll('#file-panel .diff-line.added').length`), 'the added lines marked').toBe(2);
+    await page.click('[data-file-action="editor"]');
+    await page.waitFor(`window.vixenFake.callsOf('open_agent_file').length === 1`, 'the editor');
+    expect(await page.calls('open_agent_file')).toEqual([{ id: 'named', path: 'server.js' }]);
+
+    // The keyboard opens one too, at the line the reply names.
+    await page.eval(`document.querySelector('[data-open-file="src/cart.js"]').focus()`);
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.file-line-named')?.innerText.includes('line 150')`, 'the line named');
+    const [line, body] = [await page.box('.file-line-named'), await page.box('.file-body')];
+    expect(line.y > body.y && line.y < body.y + body.height, 'scrolled to').toBe(true);
+
+    await page.click('[data-file-action="close"]');
+    await page.waitFor(`!document.querySelector('#file-panel') && document.querySelector('#side-panel')`, 'the worktree panel back');
+});
+
+test('the open file follows the agent’s edits, and a name becomes a link once its file is made', async () => {
+    const { task, entries } = naming('busy', 'Look at `src/cart.js`, then I make `new.js`.');
+    const page = await open({ agents: [task], transcripts: { busy: entries } }, { width: 1240, height: 800 });
+    await openTask(page, 'busy');
+    await page.waitFor(`document.querySelector('.file-link')`, 'the link');
+    await page.click('.file-link');
+    await page.waitFor(`document.querySelector('#file-panel')?.innerText.includes('line 200')`, 'the file');
+    await page.emit('agent-changed', { ...task, status: 'working', running: true });
+    await page.eval(`window.vixenFake.file('src/cart.js', 'const cart = [];'); window.vixenFake.file('new.js', 'made');`);
+    await page.emit('agent-changed', task);
+    await page.waitFor(`document.querySelector('#file-panel')?.innerText.includes('const cart = [];')`, 'the file as it is now');
+    await page.waitFor(`document.querySelectorAll('.file-link').length === 2`, 'the new file to be a link');
+    await page.eval(`window.vixenFake.file('src/cart.js', null)`);
+    await page.emit('agent-changed', { ...task, status: 'working', running: true });
+    await page.emit('agent-changed', task);
+    await page.waitFor(`document.querySelector('.file-note')?.innerText.includes('isn\\'t in this task')`, 'a deleted file to say so');
+});
+
+test('a slow file never shows in place of the one opened after it, nor in another task', async () => {
+    const one = naming('one', '`server.js` and `src/cart.js`');
+    const two = naming('two', 'Nothing here.');
+    const page = await open({ agents: [one.task, two.task], transcripts: { one: one.entries, two: two.entries } }, { width: 1240, height: 800 });
+    await page.eval(`window.vixenFake.diff([])`);
+    await openTask(page, 'one');
+    await page.waitFor(`document.querySelectorAll('.file-link').length === 2`, 'the links');
+    await page.eval(`window.vixenFake.hold('read_agent_file')`);
+    await page.click('[data-open-file="server.js"]');
+    await page.click('[data-open-file="src/cart.js"]');
+    await page.waitFor(`window.vixenFake.callsOf('read_agent_file').length === 2`, 'both to be read');
+    await page.eval(`window.vixenFake.release('read_agent_file', true)`);
+    await page.waitFor(`document.querySelector('#file-panel')?.innerText.includes('line 1')`, 'the second file');
+    expect(await page.text('#file-panel')).not.toContain('express');
+    await openTask(page, 'two');
+    expect(await page.visible('#file-panel'), 'it stays with its own task').toBe(false);
+});
+
+test('an open file and a terminal on the side take turns, and share the window with one at the bottom', async () => {
+    const { task, entries } = naming('both', '`server.js`');
+    const page = await open({ agents: [task], transcripts: { both: entries } }, { width: 1240, height: 800 });
+    await openTask(page, 'both');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.querySelector('#terminal-panel .xterm') && document.querySelector('.file-link')`, 'the terminal');
+    await page.click('.file-link');
+    await page.waitFor(`document.querySelector('#file-panel') && !document.querySelector('#terminal-panel')`, 'the file in its place');
+    await page.press('j', { meta: true });
+    await page.waitFor(`!document.querySelector('#file-panel') && document.querySelector('#terminal-panel .xterm')`, 'the terminal back');
+
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-pref="terminal_position"][data-value="bottom"]');
+    await openTask(page, 'both');
+    await page.waitFor(`document.querySelector('.file-link')`, 'the link');
+    await page.click('.file-link');
+    await page.waitFor(`document.querySelector('#file-panel') && document.querySelector('#terminal-panel')`, 'both');
+    const [file, terminal] = [await page.box('#file-panel'), await page.box('#terminal-panel')];
+    expect(terminal.y).toBeGreaterThanOrEqual(file.y + file.height - 1);
+    expect((await page.calls('open_terminal')).length, 'one shell all along').toBe(1);
+});
+
+/** Press + or − of a text size in Settings `times` times. */
+async function resizeText(page: Page, size: 'interface_size' | 'code_size' | 'terminal_size', step: 1 | -1, times: number): Promise<void> {
+    for (let press = 0; press < times; press++) await page.click(`[data-size="${size}"][data-step="${step}"]`);
+}
+
+test('text sizes from Settings apply at once, each to its own text, and are saved', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
+    const size = (selector: string) => page.eval<number>(`parseFloat(getComputedStyle(document.querySelector('${selector}')).fontSize)`);
+    expect([await size('.diff-table'), await size('.crumbs'), await size('.settings-label')], 'as it always was').toEqual([11.5, 13, 13]);
+
+    await page.click('.nav-item[data-view="settings"]');
+    await resizeText(page, 'interface_size', 1, 2);
+    expect(await size('.settings-label')).toBeCloseTo(14);
+    expect(await size('.diff-table'), 'code keeps its own size').toBe(11.5);
+    expect(await page.eval(`document.activeElement.dataset.size`), 'the keyboard stays on the button').toBe('interface_size');
+    await resizeText(page, 'code_size', 1, 6);
+    expect(await size('.diff-table')).toBeCloseTo(11.5 * 1.25);
+    expect(await size('.crumbs')).toBeCloseTo(14);
+    const saved = (await page.calls('save_preferences')).at(-1)?.preferences;
+    expect(saved).toMatchObject({ interface_size: 14, code_size: 15, terminal_size: 12.5 });
+
+    await page.click('[data-size="interface_size"][data-step="0"]');
+    expect(await size('.settings-label')).toBe(13);
+    expect(await page.visible('[data-size="interface_size"][data-step="0"]'), 'nothing left to reset').toBe(false);
+});
+
+test('a size that can’t be saved goes back to what it was', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.eval(`window.vixenFake.refuse('save_preferences', 'The disk is full.', 1)`);
+    await resizeText(page, 'interface_size', 1, 1);
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it failed');
+    expect(await page.eval(`getComputedStyle(document.querySelector('.settings-label')).fontSize`)).toBe('13px');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+});
+
+for (const interfaceSize of [11, 16]) {
+    test(`nothing is cut off with interface text of ${interfaceSize} px`, async () => {
+        const page = await open({ preferences: { interface_size: interfaceSize, code_size: 20 } }, { width: 1000, height: 700 });
+        await page.waitFor(`getComputedStyle(document.body).fontSize === '${interfaceSize}px'`, 'the size to apply');
+        expect(await page.clipped('#agent-main'), 'the composer').toEqual([]);
+        await openTask(page, 'ready');
+        expect(await page.clipped('#agent-main'), 'a task').toEqual([]);
+        await page.click('[data-agent-view="changes"]');
+        await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
+        expect(await page.clipped('#agent-main'), 'the changes').toEqual([]);
+        await page.click('.nav-item[data-view="settings"]');
+        for (const section of await page.eval<string[]>(`[...document.querySelectorAll('[data-section]')].map((item) => item.dataset.section)`)) {
+            await page.click(`[data-section="${section}"]`);
+            expect(await page.clipped('#settings'), section).toEqual([]);
+            // A control taller than its own box would spill over what's under it.
+            const spilled = `[...document.querySelectorAll('#settings button, #settings input')].filter((control) => control.scrollHeight > control.clientHeight + 2).map((control) => control.outerHTML.slice(0, 80))`;
+            expect(await page.eval(spilled), section).toEqual([]);
+        }
+        expect(await page.overflowsSideways()).toBe(false);
+    });
+}
+
+test('an open terminal takes its new size and font at once, and tells its shell', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.querySelector('#terminal-panel .xterm-rows')?.innerText.includes('$')`, 'the shell');
+    const [opened] = await page.calls('open_terminal');
+    const rowStyle = (property: string) => page.eval<string>(`getComputedStyle(document.querySelector('#terminal-panel .xterm-rows')).${property}`);
+    expect(await rowStyle('fontSize')).toBe('12.5px');
+
+    // Changed while its task is behind Settings: it fits as soon as it shows again.
+    await page.click('.nav-item[data-view="settings"]');
+    await resizeText(page, 'terminal_size', 1, 11);
+    await openTask(page, 'ready');
+    await page.waitFor(`window.vixenFake.callsOf('resize_terminal').length > 0`, 'the shell to hear its new size');
+    expect(await rowStyle('fontSize')).toBe('18px');
+    const told = (await page.calls('resize_terminal')).at(-1) ?? {};
+    expect(Number(told.cols)).toBeLessThan(Number(opened.cols));
+    expect(Number(told.rows)).toBeLessThan(Number(opened.rows));
+    expect((await page.calls('open_terminal')).length, 'the same shell').toBe(1);
+
+    // And while it's on screen.
+    const heard = (await page.calls('resize_terminal')).length;
+    await page.eval(`import('/look.ts').then(({ applyLook }) => applyLook({ terminal_size: 10, code_font: 'Courier New' }))`);
+    await page.waitFor(`window.vixenFake.callsOf('resize_terminal').length > ${heard}`, 'the shell to hear it again');
+    expect(await rowStyle('fontSize')).toBe('10px');
+    expect(await rowStyle('fontFamily')).toMatch(/^"Courier New", "SF Mono"/);
+});
+
+test('the code font is used as it’s typed, falls back when missing, and can’t break the page', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('#code-font');
+    const nasty = `x"; } body { display: none } <img src=x onerror=alert(1)>`;
+    await page.type(nasty);
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.code_font === ${JSON.stringify(nasty)}`, 'the font to be saved');
+    expect(await page.eval(`getComputedStyle(document.body).display`)).toBe('block');
+    const family = await page.eval<string>(`getComputedStyle(document.querySelector('.diff-table')).fontFamily`);
+    expect(family).toContain('"SF Mono", ui-monospace');
+    // Drawn again, as when another setting changes: the name is still the field's text, and nothing else.
+    await page.click('[data-size="code_size"][data-step="1"]');
+    expect(await page.eval(`document.querySelector('#code-font').value`)).toBe(nasty);
+    expect(await page.eval(`document.querySelectorAll('#settings img').length`)).toBe(0);
+});
+
+/** A file whose second line was only indented, and whose third changed. */
+const indented = {
+    path: 'total.js',
+    old_path: null,
+    status: 'modified',
+    binary: false,
+    additions: 2,
+    deletions: 2,
+    hunks: [
+        {
+            header: '@@ -1,3 +1,3 @@',
+            lines: [
+                { kind: 'context', old_number: 1, new_number: 1, text: 'if (cart) {' },
+                { kind: 'removed', old_number: 2, new_number: null, text: 'total();' },
+                { kind: 'removed', old_number: 3, new_number: null, text: 'pay(cart);' },
+                { kind: 'added', old_number: null, new_number: 2, text: '    total();' },
+                { kind: 'added', old_number: null, new_number: 3, text: 'await pay(cart);' },
+            ],
+        },
+    ],
+};
+
+test('changes side by side: comments go on the right side and line, and narrow windows stack', async () => {
+    const page = await open({ preferences: { diff_layout: 'side_by_side' } }, { width: 1500, height: 800 });
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-sides')`, 'the two sides');
+    const [removed, added] = [await page.box('.diff-sides .diff-text.removed'), await page.box('.diff-sides .diff-text.added')];
+    expect(removed.y, 'on one row').toBe(added.y);
+    expect(added.x).toBeGreaterThan(removed.x + removed.width);
+    expect(added.width, 'as wide as each other').toBeCloseTo(removed.width, 0);
+
+    // The same row holds removed line 2 and added line 2.
+    await page.click('[data-comment-line="2"][data-comment-side="old"]');
+    await page.type('Keep the old port.');
+    expect((await page.box('#comment-input')).x, 'on the old side').toBeLessThan(added.x - 60);
+    await page.press('Enter');
+    await page.click('[data-comment-line="2"][data-comment-side="new"]');
+    await page.type('Name the route.');
+    expect((await page.box('#comment-input')).x, 'on the new side').toBeGreaterThan(removed.x + removed.width);
+
+    // Made narrower while the comment is being written.
+    await page.resize(1000, 800);
+    await page.waitFor(`document.querySelector('.diff-table:not(.diff-sides)')`, 'the stacked layout');
+    expect(await page.eval(`document.querySelector('#comment-input').value`)).toBe('Name the route.');
+    expect(await page.eval(`document.activeElement.id`), 'still typing').toBe('comment-input');
+    await page.resize(1500, 800);
+    await page.waitFor(`document.querySelector('.diff-sides')`, 'the two sides again');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelectorAll('.diff-comment').length === 2`, 'both comments');
+    await page.click('[data-action="send-comments"]');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the comments to go');
+    const { text } = (await page.calls('send_to_agent'))[0] as { text: string };
+    expect(text).toContain('`server.js` removed line 2 (`app.listen(3000);`): Keep the old port.');
+    expect(text).toContain("`server.js` line 2 (`app.get('/confirm', confirm);`): Name the route.");
+});
+
+test('hidden whitespace changes are counted, shown on request, and still merged', async () => {
+    const lead = agent({ id: 'lead', project_id: 'shop', title: 'Lead', status: 'idle', base_commit: 'abc' });
+    const worker = agent({ id: 'worker', project_id: 'shop', title: 'Fix the cart', status: 'idle', base_commit: 'abc', role: 'worker', parent_id: 'lead' });
+    const page = await open({ agents: [lead, worker] });
+    await page.eval(`window.vixenFake.diff(${JSON.stringify([indented])})`);
+    await openTask(page, 'worker');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelectorAll('.diff-line').length === 5`, 'every change');
+    expect(await page.visible('.diff-hidden')).toBe(false);
+    await page.click('[data-comment-line="2"][data-comment-side="old"]');
+    await page.type('Why move this?');
+    await page.press('Enter');
+
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-toggle-pref="diff_hide_whitespace"]');
+    await openTask(page, 'worker');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelectorAll('.diff-line').length === 4`, 'the indented line as unchanged');
+    expect(await page.text('.diff-hidden')).toContain('1 whitespace change hidden');
+    expect(await page.text('.diff-summary'), 'the totals count everything').toContain('+2');
+    expect(await page.text('.diff-stray'), 'a comment on a hidden line isn’t sent unseen').toContain('Why move this?');
+
+    await page.click('[data-action="toggle-whitespace"]');
+    await page.waitFor(`document.querySelectorAll('.diff-line').length === 5`, 'every change again');
+    expect(await page.visible('.diff-stray')).toBe(false);
+    await page.click('[data-action="toggle-whitespace"]');
+    await page.waitFor(`document.querySelectorAll('.diff-line').length === 4`, 'them hidden again');
+
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Commit and Merge into Lead');
+    await page.waitFor(`document.querySelector('#dialog-body')?.innerText.includes('Including 1 whitespace change hidden')`, 'the dialog to say so');
+    await page.click('#dialog-actions .button-primary');
+    await page.waitFor(`window.vixenFake.callsOf('merge_agent').length === 1`, 'the merge');
+    expect((await page.calls('merge_agent'))[0], 'the fingerprint of all of them').toMatchObject({ reviewed: 'reviewed-files' });
+});
+
+test('a file with only whitespace changes stays listed, and says so', async () => {
+    const page = await open({ preferences: { diff_hide_whitespace: true } });
+    const only = { ...indented, hunks: [{ header: '@@ -2 +2 @@', lines: [indented.hunks[0].lines[1], indented.hunks[0].lines[3]] }] };
+    await page.eval(`window.vixenFake.diff(${JSON.stringify([only])})`);
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-file')?.innerText.includes('Only whitespace changed.')`, 'the file');
+    expect(await page.text('.diff-hidden')).toContain('1 whitespace change hidden');
+});
+
+test('the file beside the conversation takes the diff options too', async () => {
+    const { task, entries } = naming('named', 'Changed `total.js`.');
+    const page = await open(
+        { agents: [task], transcripts: { named: entries }, preferences: { diff_layout: 'side_by_side', diff_hide_whitespace: true } },
+        { width: 2000, height: 800 },
+    );
+    await page.eval(`window.vixenFake.diff(${JSON.stringify([indented])}); window.vixenFake.file('total.js', 'if (cart) {')`);
+    await openTask(page, 'named');
+    await page.waitFor(`document.querySelector('.file-link')`, 'the link');
+    await page.click('.file-link');
+    await page.waitFor(`document.querySelector('#file-panel .diff-sides')`, 'the two sides');
+    expect(await page.text('#file-panel .diff-hidden')).toBe('1 whitespace change hidden');
+    await page.resize(1240, 800);
+    await page.waitFor(`document.querySelector('#file-panel .diff-table:not(.diff-sides)')`, 'stacked where it’s narrow');
+});
+
+for (const scheme of ['dark', 'light'] as const) {
+    test(`changes in blue and orange can be read in ${scheme} mode, and red and green stay the default`, async () => {
+        const page = await open({}, { scheme });
+        await openTask(page, 'ready');
+        await page.click('[data-agent-view="changes"]');
+        await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
+        const colour = () => page.eval<string>(`getComputedStyle(document.querySelector('.diff-line.added')).backgroundColor`);
+        const green = await colour();
+        expect(green).toBe(scheme === 'dark' ? 'rgba(52, 211, 153, 0.14)' : 'rgba(21, 145, 63, 0.12)');
+        await page.click('.nav-item[data-view="settings"]');
+        await page.click('[data-pref="diff_colors"][data-value="blue_orange"]');
+        expect(await colour()).not.toBe(green);
+        await openTask(page, 'ready');
+        await page.click('[data-agent-view="changes"]');
+        await page.waitFor(`document.querySelector('.diff-line.removed')`, 'the changes');
+        // The view fades in as it opens.
+        await page.waitFor(`document.getAnimations().every((animation) => animation.animationName !== 'fade-in')`, 'the view to finish opening');
+        expect(await page.hardToRead('.diff-file')).toEqual([]);
+    });
+}
+
+/** A tool call that ended, well or not. */
+function ended(id: string, name: string, summary: string, failed = false): Entry {
+    return { kind: 'tool', id, name, summary, input: { summary }, output: failed ? 'It broke' : 'Fine', is_error: failed };
+}
+
+test('Settings hides successful tool calls or all of them, never what the user has to see', async () => {
+    const task = agent({ id: 'calls', project_id: 'shop', title: 'Fix the tests', status: 'needs_you', base_commit: 'abc' });
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Fix the tests.' },
+        ended('a', 'Read', 'cart.js'),
+        ended('b', 'Bash', 'npm test', true),
+        kept('c', 'before', 'Cart', '/attachments/calls/before.png'),
+        { kind: 'assistant', text: 'Looking further.' },
+        ended('d', 'Read', 'server.js'),
+        { kind: 'assistant', text: 'Found it.' },
+        { kind: 'permission', request_id: 'r1', tool_name: 'Bash', summary: 'rm old.js', input: { command: 'rm old.js' }, decision: null },
+        { kind: 'permission', request_id: 'r2', tool_name: 'ExitPlanMode', summary: 'plan', input: { plan: 'Mend the cart.' }, decision: null },
+    ];
+    const page = await open({ agents: [task], transcripts: { calls: transcript } });
+    const pick = async (value: string) => {
+        await page.click('.nav-item[data-view="settings"]');
+        await page.click(`[data-pref="tool_calls"][data-value="${value}"]`);
+        await page.click('.task-card[data-agent="calls"]');
+        await page.waitFor(`document.querySelector('.permission')?.offsetParent`, 'the conversation');
+    };
+    const groups = () => page.eval<string[]>(`[...document.querySelectorAll('.tool-group-row')].map((row) => row.innerText.replace(/\\s+/g, ' ').trim())`);
+    const alwaysThere = async () => {
+        expect(await page.eval<number>(`document.querySelector('.transcript').children.length`), 'one element for each block').toBe(7);
+        expect(await page.visible('.permission [data-allow="true"]'), 'the permission request').toBe(true);
+        expect(await page.text('.transcript'), 'the plan').toContain('Mend the cart.');
+        expect(await page.text('.tool-shot'), 'the picture to compare').toContain('Before · Cart');
+        expect(await page.text('.transcript')).toContain('Found it.');
+    };
+    await page.click('.task-card[data-agent="calls"]');
+    await page.waitFor(`document.querySelector('.permission')`, 'the conversation');
+    expect(await groups()).toEqual(['Used 3 tools Read, Bash, Screenshot 1 failed', 'Used a tool Read']);
+    await alwaysThere();
+
+    await pick('hide_successful');
+    expect(await groups()).toEqual(['A tool failed Bash']);
+    await alwaysThere();
+    await page.click('.tool-group-row');
+    await page.waitFor(`document.querySelectorAll('.tool-list .tool').length === 1`, 'only the failed call in the group');
+    expect(await page.text('.tool-list')).toContain('npm test');
+
+    await pick('hide_all');
+    expect(await groups()).toEqual([]);
+    await alwaysThere();
+
+    await pick('all');
+    expect(await groups()).toHaveLength(2);
+});
+
+test('with calls hidden, a conversation updates in place as the agent works, and a call that fails shows', async () => {
+    const working = agent({ id: 'busy', project_id: 'shop', title: 'Speed up the cart', status: 'working', running: true, base_commit: 'abc' });
+    const page = await open({ agents: [working], transcripts: { busy: [{ kind: 'user', text: 'Speed it up.' }] }, preferences: { tool_calls: 'hide_successful' } });
+    await openTask(page, 'busy');
+    const say = (index: number, entry: Entry) => page.emit('agent-entry', { agent_id: 'busy', index, entry });
+    await say(1, { kind: 'tool', id: 't1', name: 'Bash', summary: 'npm test', input: {}, output: null, is_error: false });
+    await say(2, { kind: 'assistant', text: 'Then this.' });
+    await page.waitFor(`document.querySelector('.message-assistant')`, 'the reply');
+    expect(await page.visible('.tool-group'), 'a call still running').toBe(false);
+    await say(1, ended('t1', 'Bash', 'npm test', true));
+    await page.waitFor(`document.querySelector('.tool-group')?.innerText.includes('A tool failed')`, 'the failed call');
+    expect(await page.eval(`[...document.querySelector('.transcript').children].map((block) => block.classList[1])`), 'in its own place').toEqual([
+        'message-user',
+        'tool-group',
+        'message-assistant',
+    ]);
+});
+
+test('⌘K still shows a tool call it found in a conversation that hides them', async () => {
+    const page = await open({ preferences: { tool_calls: 'hide_all' } });
+    await openTask(page, 'ready');
+    expect(await page.visible('.tool-group')).toBe(false);
+    await page.press('k', { meta: true });
+    await page.waitFor(`document.activeElement?.id === 'palette-input'`, 'the palette');
+    await page.type('server.js');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Edit: server.js')`, 'the call');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.transcript > .found.tool-group.open .tool')?.offsetParent`, 'the call, lit up');
 });

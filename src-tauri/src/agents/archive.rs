@@ -6,6 +6,9 @@
 //! What a task hadn't committed is kept as a snapshot in git, and only the task's file says which
 //! one. So that file always holds it from before the worktree goes until its files are back, and
 //! says how far Vixen got (`Step`, `Restoring`) in case it closes in between.
+//!
+//! A task whose restore failed counts as archived from then on: the user wanted it back, so
+//! clean-up (`clean_up.rs`) mustn't delete it for having been archived long ago.
 
 use super::{Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, HashMap, Project, Role, Saved, Stamp, git, json, worktree_left};
 use serde::{Deserialize, Serialize};
@@ -97,6 +100,7 @@ pub(super) fn settle_after_closing(saved: &mut Saved) {
             if needs_worktree(&saved.agent) {
                 archived.step = Step::Clearing;
             }
+            archived.at = Stamp::now();
             saved.agent.archived = Some(archived);
             ("Vixen was closed before this task was restored, so it's still in the archive with all its work. Restore it again.", true)
         }
@@ -339,6 +343,7 @@ impl AgentManager {
         self.kill(id);
         self.stop_dev_server(id);
         self.close_terminal(id);
+        self.stop_actions(id).await;
         if agent.role == Role::Reviewer {
             self.emit_archived(id, with_its_task);
             return Ok(None);
@@ -546,7 +551,7 @@ impl AgentManager {
         Ok(())
     }
 
-    /// Its worktree couldn't be made: the agent is archived again as it was, with the snapshot of
+    /// Its worktree couldn't be made: the agent is archived again, from now, with the snapshot of
     /// its work.
     fn back_to_archive(&self, id: &str, error: &str) {
         let Ok(folder_there) = self.with_agent(id, |saved| saved.agent.worktree.clone()).map(|worktree| worktree.exists()) else { return };
@@ -556,6 +561,7 @@ impl AgentManager {
             if !folder_there {
                 archived.step = Step::Done;
             }
+            archived.at = Stamp::now();
             saved.agent.archived = Some(archived);
             saved.agent.status = AgentStatus::Idle;
             let text = format!("Couldn't restore the task, so it's still in the archive with all its work. {error}");

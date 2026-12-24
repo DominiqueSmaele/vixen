@@ -1,4 +1,5 @@
 // Pure helpers for the Agents view: no DOM, no Tauri, so they can be tested without a browser.
+import { mention } from './files-logic.ts';
 import type { MenuEntry } from './context-menu.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { CodeMapSaved } from './rust/CodeMapSaved.ts';
@@ -44,7 +45,9 @@ function inline(escaped: string): string {
     });
     text = text
         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label: string, url: string) => `<a href="#" data-href="${url}">${label}</a>`);
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label: string, url: string) => `<a href="#" data-href="${url}">${label}</a>`)
+        // A link to a file of the project: files.ts opens it once it's known to exist.
+        .replace(/\[([^\]]+)\]\(([^\s)]+)\)/g, (whole, label: string, target: string) => (mention(target) ? `<span data-file="${target}">${label}</span>` : whole));
     // oxlint-disable-next-line no-control-regex -- NUL marks the code spans set aside above
     return text.replace(/\u0000(\d+)\u0000/g, (_, index: string) => `<code>${codes[Number(index)]}</code>`);
 }
@@ -793,11 +796,27 @@ function imagePaths(entries: Entry[]): string[] {
     });
 }
 
-/** The screenshots tools took in a group, in order. */
-function toolImages(entries: Entry[], indices: number[]): string[] {
+/** Which tool calls a conversation shows, as Settings offers it. */
+export type ToolCalls = 'all' | 'hide_successful' | 'hide_all';
+
+/**
+ * The entries of a group of tool calls that show: all of them, only the calls that failed, or
+ * none. One still running hasn't failed; the status line says what it does.
+ */
+function shownCalls(entries: Entry[], indices: number[], show: ToolCalls): number[] {
+    if (show === 'all') return indices;
+    return indices.filter((index) => {
+        const entry = entries[index];
+        return show === 'hide_successful' && entry?.kind === 'tool' && entry.is_error;
+    });
+}
+
+/** The screenshots tools took in a group, in order: those of calls that show, and always the ones kept to compare. */
+function toolImages(entries: Entry[], indices: number[], show: ToolCalls = 'all'): string[] {
+    const shown = new Set(shownCalls(entries, indices, show));
     return indices.flatMap((index) => {
         const entry = entries[index];
-        return entry?.kind === 'tool' && entry.image ? [entry.image] : [];
+        return entry?.kind === 'tool' && entry.image && (shown.has(index) || entry.compared) ? [entry.image] : [];
     });
 }
 
@@ -1203,6 +1222,7 @@ export {
     toolNames,
     toolLabel,
     toolImages,
+    shownCalls,
     imagePaths,
     sectionAgents,
     sectionFamilies,

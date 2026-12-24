@@ -1,7 +1,8 @@
 use crate::agents::{ModelChoice, branches, pull_request::MERGE_METHODS, writing};
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SMTP_PORT: u16 = 2525;
@@ -216,12 +217,27 @@ impl Config {
 pub const APPEARANCES: &[&str] = &["system", "light", "dark"];
 /// Where the built-in terminal opens: beside the conversation, or below it.
 pub const TERMINAL_POSITIONS: &[&str] = &["side", "bottom"];
+/// How a task's changes are drawn: old and new lines under each other, or side by side.
+const DIFF_LAYOUTS: &[&str] = &["stacked", "side_by_side"];
+/// The colours of removed and added lines.
+const DIFF_COLORS: &[&str] = &["red_green", "blue_orange"];
+/// Which of an agent's tool calls its conversation shows.
+const TOOL_CALLS: &[&str] = &["all", "hide_successful", "hide_all"];
+/// The smallest and largest text sizes Settings offers, in pixels: for the interface, code and
+/// the built-in terminal. `SIZES` in look-logic.ts holds the same ranges.
+const INTERFACE_SIZES: RangeInclusive<f64> = 11.0..=16.0;
+const CODE_SIZES: RangeInclusive<f64> = 9.0..=20.0;
+const TERMINAL_SIZES: RangeInclusive<f64> = 9.0..=24.0;
+/// The longest font name taken, in characters.
+const MAX_FONT_NAME: usize = 100;
 /// What agents may do without asking. Plan: they only plan until the user approves the plan.
 pub const PERMISSION_MODES: &[&str] = &["auto", "acceptEdits", "default", "allowAll", crate::engine::plan::PLAN];
 /// Whose tools Claude Code agents use: their own, or Vixen's (served over MCP, as engine agents use them).
 pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 /// How many agents may work at once; empty is no limit.
 pub const MAX_AGENTS: &[&str] = &["", "1", "2", "3", "4", "5", "6", "8", "10"];
+/// After how many days in the archive a task is deleted by itself; empty is never.
+pub const DELETE_ARCHIVED_AFTER: &[&str] = &["", "7", "14", "30", "60", "90"];
 /// What one agent may spend, in US dollars, before it stops and asks. Empty is no limit.
 pub const BUDGETS: &[&str] = &["", "1", "5", "20", "50"];
 /// How many tokens a chat may hold before it is summarized; a smaller model does so sooner.
@@ -237,6 +253,16 @@ pub const LINEAR_ACCOUNT: &str = "linear";
 /// The Keychain account of a web search service's key.
 pub fn search_account(service: &str) -> String {
     format!("search_{service}")
+}
+
+/// The most shortcuts kept, and the longest an action's name and its keys may be, in bytes.
+const MAX_SHORTCUTS: usize = 100;
+const MAX_SHORTCUT_ACTION: usize = 40;
+const MAX_SHORTCUT_KEYS: usize = 24;
+
+/// Whether `keys` could be a shortcut's: short, and without control characters.
+pub fn is_shortcut(keys: &str) -> bool {
+    keys.len() <= MAX_SHORTCUT_KEYS && !keys.chars().any(char::is_control)
 }
 
 /// The longest instructions for every agent, in bytes.
@@ -302,6 +328,11 @@ pub fn is_sound(name: &str) -> bool {
     SOUNDS.iter().any(|(id, _)| *id == name) || is_vixen_sound(name)
 }
 
+/// Whether `name` can be a font's name. The UI writes it as a CSS string, whatever is in it.
+fn is_font_name(name: &str) -> bool {
+    name.chars().count() <= MAX_FONT_NAME && !name.chars().any(char::is_control)
+}
+
 /// What a notification is for, which picks its sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alert {
@@ -312,6 +343,8 @@ pub enum Alert {
     /// A task's pull request was found merged on GitHub: shown without a sound, as no task
     /// just finished or needs the user.
     MergedOnGitHub,
+    /// Vixen deleted old archived tasks by itself: shown without a sound.
+    CleanedUp,
 }
 
 /// The choices on the Settings page.
@@ -361,6 +394,10 @@ pub struct Preferences {
     /// turns it on, in older settings too.
     #[serde(default)]
     pub archive_merged_on_github: bool,
+    /// Delete tasks this many days after they were archived: one of `DELETE_ARCHIVED_AFTER`.
+    /// Empty, also in older settings, is never.
+    #[serde(default)]
+    pub delete_archived_after: String,
     /// Keep the Mac from going to sleep while a task works.
     #[serde(default = "yes")]
     pub keep_awake: bool,
@@ -401,6 +438,28 @@ pub struct Preferences {
     pub terminal: String,
     /// Where the built-in terminal opens: one of `TERMINAL_POSITIONS`. Older settings get the side.
     pub terminal_position: String,
+    /// Keyboard shortcuts the user changed, by action, as macOS writes them (`⇧⌘P`); empty for one
+    /// they cleared. Only what differs from the defaults, which `ui/shortcuts-logic.ts` holds with
+    /// the rules for them. Older settings have none.
+    pub shortcuts: BTreeMap<String, String>,
+    /// The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
+    /// and the font could be picked get the ones Vixen always had.
+    pub interface_size: f64,
+    /// The text size of changes, code blocks and files, within `CODE_SIZES`.
+    pub code_size: f64,
+    /// The built-in terminal's text size, within `TERMINAL_SIZES`.
+    pub terminal_size: f64,
+    /// The font for code and the built-in terminal, as the user typed it; empty is Vixen's own.
+    pub code_font: String,
+    /// How changes are drawn: one of `DIFF_LAYOUTS`. Older settings get stacked.
+    pub diff_layout: String,
+    /// Leave whitespace changes out of the changes shown. Merging still takes them, and the view
+    /// says how many it leaves out. Off in older settings.
+    pub diff_hide_whitespace: bool,
+    /// The colours of changes: one of `DIFF_COLORS`. Older settings get red and green.
+    pub diff_colors: String,
+    /// Which tool calls conversations show: one of `TOOL_CALLS`. Older settings show them all.
+    pub tool_calls: String,
     /// Played when a task finishes, and for caught mail. It's one of `SOUNDS` or `VIXEN_SOUNDS`.
     pub sound: String,
     /// Played when a task needs you: it asks for permission, has a plan, or stopped with an
@@ -468,6 +527,7 @@ impl Default for Preferences {
             watch_pull_requests: true,
             archive_merged: true,
             archive_merged_on_github: false,
+            delete_archived_after: String::new(),
             keep_awake: true,
             continue_after_limit: true,
             subagent_model: String::new(),
@@ -482,6 +542,15 @@ impl Default for Preferences {
             editor: "Visual Studio Code".into(),
             terminal: "Terminal".into(),
             terminal_position: "side".into(),
+            shortcuts: BTreeMap::new(),
+            interface_size: 13.0,
+            code_size: 12.0,
+            terminal_size: 12.5,
+            code_font: String::new(),
+            diff_layout: "stacked".into(),
+            diff_hide_whitespace: false,
+            diff_colors: "red_green".into(),
+            tool_calls: "all".into(),
             sound: "Glass".into(),
             needs_you_sound: "ding-ding".into(),
             banners: true,
@@ -539,18 +608,33 @@ impl Preferences {
         check(&self.effort, EFFORTS, "effort")?;
         check(&self.web_search, WEB_SEARCH, "web search")?;
         check(&self.max_agents, MAX_AGENTS, "number of agents")?;
+        check(&self.delete_archived_after, DELETE_ARCHIVED_AFTER, "age for deleting archived tasks")?;
         check(&self.agent_budget, BUDGETS, "spending limit")?;
         check(&self.compact_at, COMPACT_AT, "chat length")?;
         check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
         check(&self.editor, EDITORS, "editor")?;
         check(&self.terminal, TERMINALS, "terminal")?;
         check(&self.terminal_position, TERMINAL_POSITIONS, "place for the terminal")?;
+        check(&self.diff_layout, DIFF_LAYOUTS, "layout for changes")?;
+        check(&self.diff_colors, DIFF_COLORS, "colours for changes")?;
+        check(&self.tool_calls, TOOL_CALLS, "choice of tool calls to show")?;
+        for (size, range, what) in [(self.interface_size, INTERFACE_SIZES, "interface"), (self.code_size, CODE_SIZES, "code"), (self.terminal_size, TERMINAL_SIZES, "terminal")] {
+            if !range.contains(&size) {
+                return Err(format!("Choose a size from {} to {} px for {what} text.", range.start(), range.end()));
+            }
+        }
+        if !is_font_name(&self.code_font) {
+            return Err("Choose a font name under 100 characters.".into());
+        }
         check(&self.phone, crate::phone::SERVICES, "phone notification service")?;
         check(&self.phone_when, crate::phone::WHEN, "time to notify the phone")?;
         for sound in [&self.sound, &self.needs_you_sound] {
             if !is_sound(sound) {
                 return Err(format!("Unknown sound: {sound}"));
             }
+        }
+        if self.shortcuts.len() > MAX_SHORTCUTS || self.shortcuts.iter().any(|(action, keys)| action.len() > MAX_SHORTCUT_ACTION || !is_shortcut(keys)) {
+            return Err("Those keys can't be a shortcut. Pick others.".into());
         }
         if self.instructions.len() > MAX_INSTRUCTIONS {
             return Err("Keep the instructions under 10,000 characters.".into());
@@ -584,6 +668,7 @@ impl Preferences {
         keep_offered(&mut self.effort, &listed(EFFORTS), defaults.effort);
         keep_offered(&mut self.web_search, &listed(WEB_SEARCH), defaults.web_search);
         keep_offered(&mut self.max_agents, &listed(MAX_AGENTS), defaults.max_agents);
+        keep_offered(&mut self.delete_archived_after, &listed(DELETE_ARCHIVED_AFTER), defaults.delete_archived_after);
         keep_offered(&mut self.agent_budget, &listed(BUDGETS), defaults.agent_budget);
         keep_offered(&mut self.compact_at, &listed(COMPACT_AT), defaults.compact_at);
         keep_offered(&mut self.subagent_model, &listed(SUBAGENT_MODELS), defaults.subagent_model);
@@ -597,6 +682,23 @@ impl Preferences {
         keep_offered(&mut self.writing_style, &listed(writing::STYLES), defaults.writing_style);
         keep_offered(&mut self.merge_method, &listed(MERGE_METHODS), defaults.merge_method);
         keep_offered(&mut self.branch_prefix, &|prefix| branches::check_prefix(prefix).is_ok(), defaults.branch_prefix);
+        keep_offered(&mut self.diff_layout, &listed(DIFF_LAYOUTS), defaults.diff_layout);
+        keep_offered(&mut self.diff_colors, &listed(DIFF_COLORS), defaults.diff_colors);
+        keep_offered(&mut self.tool_calls, &listed(TOOL_CALLS), defaults.tool_calls);
+        keep_offered(&mut self.code_font, &is_font_name, defaults.code_font);
+        // Actions this Vixen doesn't know stay: a newer one saved them, and the screen passes them over.
+        let shortcuts = self.shortcuts.len();
+        self.shortcuts.retain(|action, keys| action.len() <= MAX_SHORTCUT_ACTION && is_shortcut(keys));
+        while self.shortcuts.len() > MAX_SHORTCUTS {
+            self.shortcuts.pop_last();
+        }
+        changed |= self.shortcuts.len() != shortcuts;
+        for (size, range) in [(&mut self.interface_size, INTERFACE_SIZES), (&mut self.code_size, CODE_SIZES), (&mut self.terminal_size, TERMINAL_SIZES)] {
+            if !range.contains(size) {
+                *size = size.clamp(*range.start(), *range.end());
+                changed = true;
+            }
+        }
         if let Some((end, _)) = self.writing_instructions.char_indices().nth(writing::MAX_INSTRUCTIONS) {
             self.writing_instructions.truncate(end);
             changed = true;
@@ -623,7 +725,7 @@ impl Preferences {
         match alert {
             Alert::Finished => &self.sound,
             Alert::NeedsYou => &self.needs_you_sound,
-            Alert::MergedOnGitHub => "",
+            Alert::MergedOnGitHub | Alert::CleanedUp => "",
         }
     }
 }
@@ -759,6 +861,7 @@ mod tests {
         assert!(preferences.watch_pull_requests, "and pull requests watched");
         assert!(preferences.archive_merged, "and merged tasks kept in the archive");
         assert!(!preferences.archive_merged_on_github, "and tasks merged on GitHub left for the user to archive");
+        assert_eq!(preferences.delete_archived_after, "", "and nothing in the archive deleted");
         assert!(preferences.keep_awake, "and the Mac kept awake while tasks work");
         assert!(preferences.continue_after_limit, "and tasks going on after the Claude limit");
         assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
@@ -786,6 +889,25 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_before_archived_tasks_could_delete_themselves_never_delete_any() {
+        for (name, saved) in [
+            ("before-delete-archived", r#"{"preferences": {"archive_merged": true, "archive_merged_on_github": true, "clear_leftover_folders": true}}"#),
+            ("null-delete-archived", r#"{"preferences": {"delete_archived_after": null}}"#),
+            ("number-delete-archived", r#"{"preferences": {"delete_archived_after": 7}}"#),
+            ("unknown-delete-archived", r#"{"preferences": {"delete_archived_after": "0"}}"#),
+            ("word-delete-archived", r#"{"preferences": {"delete_archived_after": "soon"}}"#),
+        ] {
+            let path = temp_path(name);
+            std::fs::write(&path, saved).unwrap();
+            assert_eq!(Config::load(&path).preferences.delete_archived_after, "", "{saved}");
+        }
+        let path = temp_path("chosen-delete-archived");
+        std::fs::write(&path, r#"{"preferences": {"delete_archived_after": "30"}}"#).unwrap();
+        assert_eq!(Config::load(&path).preferences.delete_archived_after, "30", "a choice is kept");
+        assert!(Preferences { delete_archived_after: "1".into(), ..Preferences::default() }.validate(&[]).is_err());
+    }
+
+    #[test]
     fn the_defaults_are_valid() {
         assert!(Preferences::default().validate(&[]).is_ok());
     }
@@ -803,6 +925,13 @@ mod tests {
             ("editor", Box::new(|p| p.editor = "/bin/sh".into())),
             ("terminal", Box::new(|p| p.terminal = "Hyper".into())),
             ("place for the terminal", Box::new(|p| p.terminal_position = "top".into())),
+            ("layout for changes", Box::new(|p| p.diff_layout = "unified".into())),
+            ("colours for changes", Box::new(|p| p.diff_colors = "red".into())),
+            ("choice of tool calls", Box::new(|p| p.tool_calls = "some".into())),
+            ("interface text", Box::new(|p| p.interface_size = 40.0)),
+            ("code text", Box::new(|p| p.code_size = f64::NAN)),
+            ("terminal text", Box::new(|p| p.terminal_size = -1.0)),
+            ("font name", Box::new(|p| p.code_font = "Menlo\n".into())),
             ("sound", Box::new(|p| p.sound = "../../etc/passwd".into())),
             ("sound", Box::new(|p| p.needs_you_sound = "../../etc/passwd".into())),
         ];
@@ -899,7 +1028,7 @@ mod tests {
         let config = Config::load(&path);
         let ids: Vec<&str> = config.providers.iter().map(|provider| provider.id.as_str()).collect();
         assert_eq!(ids, [providers::CLAUDE_CODE, providers::CODEX, providers::GEMINI_CLI, "or"], "the other CLIs arrive after Claude Code, before the user's own");
-        assert_eq!(config.providers[0].models, ["fable", "opus", "sonnet", "haiku"], "new aliases arrive switched on");
+        assert_eq!(config.providers[0].models, Provider::claude_code().models, "new aliases and versions arrive switched on, in order");
         assert_eq!((config.preferences.provider.as_str(), config.preferences.model.as_str()), (providers::CLAUDE_CODE, "opus"));
     }
 
@@ -981,10 +1110,69 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_before_shortcuts_could_be_changed_keep_the_defaults() {
+        let saved: Preferences = serde_json::from_str(r#"{"sound": "Hero", "terminal_position": "bottom"}"#).unwrap();
+        assert!(saved.shortcuts.is_empty());
+        assert_eq!((saved.sound.as_str(), saved.terminal_position.as_str()), ("Hero", "bottom"));
+    }
+
+    #[test]
+    fn changed_shortcuts_are_kept_and_ones_that_cant_be_are_dropped_without_losing_the_rest() {
+        let json =
+            r#"{"sound": "Hero", "shortcuts": {"mail": "⇧⌘M", "terminal": "", "from-a-newer-vixen": "⌘E", "stop": "⌘\u0007", "agents": "a whole sentence instead of keys"}}"#;
+        let mut saved: Preferences = serde_json::from_str(json).unwrap();
+        assert!(saved.validate(&[]).is_err());
+        assert!(saved.repair(&[]));
+        assert!(saved.validate(&[]).is_ok());
+        let kept: Vec<(&str, &str)> = saved.shortcuts.iter().map(|(action, keys)| (action.as_str(), keys.as_str())).collect();
+        assert_eq!(kept, [("from-a-newer-vixen", "⌘E"), ("mail", "⇧⌘M"), ("terminal", "")]);
+        assert_eq!(saved.sound, "Hero");
+    }
+
+    #[test]
     fn a_terminal_position_vixen_doesnt_know_goes_back_to_the_side() {
         let mut preferences = Preferences { terminal_position: "top".into(), terminal: "Ghostty".into(), ..Preferences::default() };
         assert!(preferences.repair(&[]));
         assert_eq!((preferences.terminal_position.as_str(), preferences.terminal.as_str()), ("side", "Ghostty"));
+    }
+
+    #[test]
+    fn settings_from_before_sizes_could_be_picked_look_as_they_did() {
+        let saved: Preferences = serde_json::from_str(r#"{"appearance": "dark", "terminal_position": "bottom", "sound": "Hero"}"#).unwrap();
+        assert_eq!((saved.interface_size, saved.code_size, saved.terminal_size, saved.code_font.as_str()), (13.0, 12.0, 12.5, ""));
+        assert_eq!((saved.appearance.as_str(), saved.terminal_position.as_str()), ("dark", "bottom"));
+        // A size without a fraction is written as a whole number by the UI.
+        let whole: Preferences = serde_json::from_str(r#"{"interface_size": 14}"#).unwrap();
+        assert!((whole.interface_size - 14.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn settings_from_before_changes_had_options_draw_them_as_they_did() {
+        let saved: Preferences = serde_json::from_str(r#"{"appearance": "dark", "code_size": 14}"#).unwrap();
+        assert_eq!((saved.diff_layout.as_str(), saved.diff_hide_whitespace, saved.diff_colors.as_str()), ("stacked", false, "red_green"));
+        let mut newer: Preferences = serde_json::from_str(r#"{"diff_layout": "three_way", "diff_colors": "blue_orange"}"#).unwrap();
+        assert!(newer.repair(&[]));
+        assert_eq!((newer.diff_layout.as_str(), newer.diff_colors.as_str()), ("stacked", "blue_orange"));
+    }
+
+    #[test]
+    fn settings_from_before_tool_calls_could_be_hidden_show_them_all() {
+        let saved: Preferences = serde_json::from_str(r#"{"appearance": "dark", "diff_layout": "side_by_side"}"#).unwrap();
+        assert_eq!((saved.tool_calls.as_str(), saved.diff_layout.as_str()), ("all", "side_by_side"));
+        let mut newer: Preferences = serde_json::from_str(r#"{"tool_calls": "only_edits"}"#).unwrap();
+        assert!(newer.repair(&[]));
+        assert_eq!(newer.tool_calls, "all", "a choice this Vixen doesn't know hides nothing");
+    }
+
+    #[test]
+    fn a_text_size_out_of_range_goes_to_the_nearest_one_offered() {
+        let mut preferences = Preferences { interface_size: 90.0, terminal_size: 1.0, code_font: "x".repeat(101), ..Preferences::default() };
+        assert!(preferences.validate(&[]).unwrap_err().contains("from 11 to 16 px"));
+        assert!(preferences.repair(&[]));
+        assert_eq!((preferences.interface_size, preferences.code_size, preferences.terminal_size), (16.0, 12.0, 9.0));
+        assert_eq!(preferences.code_font, "");
+        assert_eq!(preferences.validate(&[]), Ok(()));
+        assert!(!preferences.repair(&[]));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! dependencies of the main checkout are copied in, so the agent can run tests, and the
 //! project's own setup steps run.
 
+use super::actions::{self, ProjectAction};
 use super::pull_request::MERGE_METHODS;
 use crate::engine::rules::Rules;
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,9 @@ pub struct ProjectSettings {
     /// How its pull requests merge: one of `pull_request::MERGE_METHODS`. Empty, also in older
     /// settings, follows the Settings page.
     pub merge_method: String,
+    /// The user's own commands, to run in a task from its side panel, ⌘K or a shortcut. Older
+    /// settings have none.
+    pub actions: Vec<ProjectAction>,
 }
 
 impl Default for ProjectSettings {
@@ -88,6 +92,7 @@ impl Default for ProjectSettings {
             check_command: String::new(),
             check_tries: 3,
             merge_method: String::new(),
+            actions: Vec::new(),
         }
     }
 }
@@ -113,6 +118,7 @@ impl ProjectSettings {
         if !self.merge_method.is_empty() && !MERGE_METHODS.contains(&self.merge_method.as_str()) {
             return Err("Pick how pull requests merge from the list.".into());
         }
+        actions::validate(&self.actions)?;
         self.rules.validate()
     }
 }

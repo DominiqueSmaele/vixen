@@ -48,6 +48,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         watch_pull_requests: preferences.watch_pull_requests,
         archive_merged: preferences.archive_merged,
         archive_merged_on_github: preferences.archive_merged_on_github,
+        delete_archived_after: preferences.delete_archived_after.parse().ok().filter(|days| *days > 0),
         keep_awake: preferences.keep_awake,
         continue_after_limit: preferences.continue_after_limit,
         subagents_pick_model: preferences.subagent_model.is_empty(),
