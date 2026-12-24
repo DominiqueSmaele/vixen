@@ -6827,6 +6827,7 @@ button.crumb-fork:hover span {
 }
 
 .model-menu-list .dropdown-option {
+    justify-content: flex-start;
     gap: 8px;
 }
 
@@ -6840,6 +6841,12 @@ button.crumb-fork:hover span {
     flex: none;
     width: 13px;
     height: 13px;
+}
+
+.model-latest {
+    flex: none;
+    color: var(--muted);
+    font-size: 11px;
 }
 
 .model-key {

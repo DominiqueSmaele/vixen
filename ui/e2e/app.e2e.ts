@@ -336,7 +336,8 @@ test('the model button shows the provider’s mark and the version an alias last
     expect(await page.visible('#model-slot .dropdown-button svg.provider-icon')).toBe(true);
 
     await page.click('#model-slot [data-agent-model-menu]');
-    expect(await page.text('[data-agent-model="claude_code|opus"]')).toContain('Opus 5.5');
+    expect(await page.text('[data-agent-model="claude_code|opus"] .dropdown-option-label'), 'in the menu the alias keeps its own name').toBe('Opus');
+    expect(await page.text('[data-agent-model="claude_code|opus"] .model-latest')).toBe('Latest');
     expect(await page.eval<number>(`document.querySelectorAll('#model-slot .model-rail-item svg.provider-icon').length`), 'each provider has its mark down the side').toBe(2);
     await page.waitFor(
         `!document.getAnimations().some((animation) => animation.playState === 'running' && animation.effect?.getTiming().iterations !== Infinity)`,
@@ -350,6 +351,52 @@ test('the model button shows the provider’s mark and the version an alias last
     await page.click('[data-agent-model="g|gemini-flash-latest"]');
     await page.waitFor(`document.querySelector('#model-slot .dropdown-button-label')?.innerText === 'Gemini Flash Latest'`, 'the other provider');
     expect(await page.clipped('#new-agent-composer')).toEqual([]);
+});
+
+test('a specific Claude version can be picked, and the menu opens again with it in view', async () => {
+    const versions = ['5-6', '5-5', '5', '4-8', '4-7', '4-6'].flatMap((version) => [`claude-opus-${version}`, `claude-sonnet-${version}`]);
+    const page = await open({
+        kinds: [kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true })],
+        providers: [
+            provider({
+                id: 'claude_code',
+                kind: 'claude_code',
+                name: 'Claude Code',
+                key_hint: '',
+                models: ['opus', ...versions],
+                available: [model('opus', 'Opus'), ...versions.map((id) => model(id))],
+            }),
+        ],
+        preferences: { provider: 'claude_code', model: 'opus' },
+    });
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.waitFor(`document.activeElement?.id === 'model-search'`, 'the search to take the keyboard');
+    await page.type('opus 4-6');
+    await page.waitFor(`document.querySelectorAll('.model-menu-list [data-agent-model]').length === 1`, 'the one match');
+    expect(await page.text('.model-menu-list .dropdown-option-label')).toBe('Opus 4.6');
+    expect(await page.eval<number>(`document.querySelectorAll('.model-menu-list .model-latest').length`), 'a version isn’t marked Latest').toBe(0);
+    await page.press('1', { meta: true });
+    await page.waitFor(`document.querySelector('#model-slot .dropdown-button-label')?.innerText === 'Opus 4.6'`, 'the version on the button');
+
+    await page.click('#model-slot [data-agent-model-menu]');
+    await page.waitFor(
+        `(() => {
+            const row = document.querySelector('[data-agent-model="claude_code|claude-opus-4-6"].selected')?.getBoundingClientRect();
+            const list = document.querySelector('.model-menu-list')?.getBoundingClientRect();
+            return row && list && row.top >= list.top - 1 && row.bottom <= list.bottom + 1;
+        })()`,
+        'the picked version to be in view',
+    );
+    const lefts = await page.eval<number[]>(
+        `[...document.querySelectorAll('.model-menu-list .dropdown-option-label')].map((label) => Math.round(label.getBoundingClientRect().left))`,
+    );
+    expect(new Set(lefts).size, 'names line up, also past the nine with a shortcut').toBe(1);
+    await page.press('Escape');
+    await page.click('#new-agent-input');
+    await page.type('Speed up search');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ choice: { provider: 'claude_code', model: 'claude-opus-4-6' } });
 });
 
 test('the model menu offers Codex and Gemini once the login shell finds them, and Settings says where they are', async () => {
