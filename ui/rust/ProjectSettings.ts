@@ -50,4 +50,9 @@ check_command: string,
 /**
  * How many times in a row the check may fail before Vixen stops sending it back. One of `CHECK_TRIES`.
  */
-check_tries: number, };
+check_tries: number, 
+/**
+ * How its pull requests merge: one of `pull_request::MERGE_METHODS`. Empty, also in older
+ * settings, follows the Settings page.
+ */
+merge_method: string, };

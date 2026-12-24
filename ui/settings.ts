@@ -455,9 +455,10 @@ function agentsSectionHtml(view: SettingsView): string {
     );
 }
 
-/** How commits and pull requests are written. */
+/** How commits and pull requests are written, and how pull requests merge. */
 function gitSectionHtml({ preferences }: SettingsView): string {
     const style = preferences.writing_style ?? 'repository';
+    const method = preferences.merge_method ?? 'automatic';
     const instructions = `
         <div class="settings-row settings-row-stack">
             <div class="settings-text">
@@ -474,7 +475,8 @@ function gitSectionHtml({ preferences }: SettingsView): string {
                 'Follow the pull request template',
                 'When the repository has one.',
                 toggleHtml('follow_pull_request_template', preferences.follow_pull_request_template ?? true),
-            ),
+            ) +
+            rowHtml('Merge pull requests', escapeHtml(Settings.mergeMethodHelp(method)), dropdownHtml('merge_method', method, Settings.mergeMethods)),
         'settings-git',
     );
 }

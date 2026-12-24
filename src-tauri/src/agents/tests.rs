@@ -3685,6 +3685,103 @@ async fn a_task_squashed_when_merged_on_its_own_has_its_commits_taken_off_the_ta
     assert!(!worktree.join("made.txt").exists() && worktree.join("more.txt").is_file());
 }
 
+/// The ways `gh` was asked to merge, in order, each with the head it was held to.
+fn merges_asked(root: &Path) -> Vec<(String, String)> {
+    let log = std::fs::read_to_string(root.join("gh.log")).unwrap_or_default();
+    let words = log.lines().filter(|line| line.starts_with("pr merge")).map(|line| line.split(' ').collect::<Vec<_>>());
+    words
+        .map(|words| {
+            assert_eq!(words[4], "--match-head-commit", "{words:?}");
+            (words[3].to_string(), words[5].to_string())
+        })
+        .collect()
+}
+
+/// A task with a green pull request that merges when ready, pushed by Vixen: the fake `gh`'s
+/// folder, the task and its head.
+async fn green_pull_request(fixture: &Fixture) -> (PathBuf, String, String) {
+    let remote = fixture.test.root.join("remote.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
+    let root = merging_gh(fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    pr_in(&root, "OPEN", "abc");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.manager.send(&id, "please-write").unwrap();
+    fixture.wait_until_pushed(&id).await;
+    let head = git::run(&remote, &["rev-parse", &fixture.manager.agent(&id).unwrap().branch]).unwrap().trim().to_string();
+    let green =
+        json!({"state": "OPEN", "headRefOid": head, "reviews": [], "comments": [], "reviewDecision": "", "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]});
+    std::fs::write(root.join("pr.json"), green.to_string()).unwrap();
+    (root, id, head)
+}
+
+#[tokio::test]
+async fn a_picked_way_to_merge_that_github_refuses_is_never_swapped_for_another() {
+    let fixture = Fixture::new("merge-picked-refused");
+    let options = AgentOptions { watch_pull_requests: true, archive_merged: true, merge_method: "merge".into(), ..AgentOptions::default() };
+    fixture.manager.set_options(options.clone());
+    let (root, id, head) = green_pull_request(&fixture).await;
+    std::fs::write(root.join("squash-only"), "").unwrap();
+
+    // Pushed to between the look and the merge: it isn't merged, and Vixen looks again.
+    std::fs::write(root.join("pushed-since"), "").unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert!(fixture.manager.agent(&id).unwrap().merge_when_ready.on, "it still merges when ready");
+    std::fs::remove_file(root.join("pushed-since")).unwrap();
+
+    fixture.manager.check_pull_requests().await;
+    assert_eq!(merges_asked(&root), vec![("--merge".to_string(), head.clone()); 2], "only the picked way, only as checked");
+    let agent = fixture.manager.agent(&id).unwrap();
+    assert!(!agent.merged && !agent.merge_when_ready.on && agent.archived.is_none(), "left to the user");
+    let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(said.contains("Merge commits are not allowed on this repository") && said.contains("picked in Settings, under Git"), "{said}");
+
+    // Picked anew as told, it merges that way.
+    fixture.manager.set_options(AgentOptions { merge_method: "squash".into(), ..options });
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.wait_until_pushed(&id).await;
+    fixture.manager.check_pull_requests().await;
+    assert_eq!(merges_asked(&root).last(), Some(&("--squash".to_string(), head)));
+    fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.archived.is_some())).await;
+}
+
+#[tokio::test]
+async fn a_projects_own_way_to_merge_goes_before_the_one_in_settings_and_counts_as_new_commits_above() {
+    let fixture = Fixture::new("merge-project-rebase");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, archive_merged: true, merge_method: "merge".into(), ..AgentOptions::default() });
+    let (root, id, head) = green_pull_request(&fixture).await;
+    // Picked while the pull request is open: what counts is the setting when it merges.
+    let settings = setup::ProjectSettings { merge_method: "rebase".into(), ..setup::ProjectSettings::default() };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&id)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+
+    // Two looks at once: the pull request is merged once.
+    tokio::join!(fixture.manager.check_pull_requests(), fixture.manager.check_pull_requests());
+    assert_eq!(merges_asked(&root), [("--rebase".to_string(), head)]);
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty() && agent.base_branch == "main")).await;
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&above).unwrap()).contains("Took the commits of")).await;
+    assert!(!worktree.join("made.txt").exists() && worktree.join("more.txt").is_file(), "its original commits are off the task above");
+}
+
+#[tokio::test]
+async fn a_way_to_merge_this_vixen_doesnt_know_merges_nothing() {
+    let fixture = Fixture::new("merge-unknown");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let (root, id, _) = green_pull_request(&fixture).await;
+    // As a newer Vixen may have saved it.
+    fixture.manager.projects.lock().unwrap()[0].settings.merge_method = "octopus".into();
+    fixture.manager.check_pull_requests().await;
+    assert_eq!(merges_asked(&root), []);
+    assert!(!fixture.manager.agent(&id).unwrap().merge_when_ready.on);
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("doesn't know the way to merge"));
+}
+
 #[tokio::test]
 async fn a_task_squashed_by_hand_on_github_has_its_commits_taken_off_the_tasks_built_on_it() {
     let fixture = Fixture::new("stack-squashed-by-hand");

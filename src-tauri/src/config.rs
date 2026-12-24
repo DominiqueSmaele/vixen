@@ -1,4 +1,4 @@
-use crate::agents::{ModelChoice, writing};
+use crate::agents::{ModelChoice, pull_request::MERGE_METHODS, writing};
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -437,6 +437,9 @@ pub struct Preferences {
     pub writing_instructions: String,
     /// Pull requests follow the repository's template when it has one. On in older settings too.
     pub follow_pull_request_template: bool,
+    /// How pull requests merge: one of `MERGE_METHODS`. Older settings get `automatic`, which is
+    /// how they merged. Projects with their own setting keep it.
+    pub merge_method: String,
 }
 
 fn default_compact_at() -> String {
@@ -489,6 +492,7 @@ impl Default for Preferences {
             writing_style: "repository".into(),
             writing_instructions: String::new(),
             follow_pull_request_template: true,
+            merge_method: "automatic".into(),
         }
     }
 }
@@ -548,6 +552,7 @@ impl Preferences {
             return Err("Keep the instructions under 10,000 characters.".into());
         }
         check(&self.writing_style, writing::STYLES, "writing style")?;
+        check(&self.merge_method, MERGE_METHODS, "way to merge")?;
         if self.writing_instructions.chars().count() > writing::MAX_INSTRUCTIONS {
             return Err("Keep the writing instructions to 2,000 characters.".into());
         }
@@ -585,6 +590,7 @@ impl Preferences {
         keep_offered(&mut self.sound, &is_sound, defaults.sound);
         keep_offered(&mut self.needs_you_sound, &is_sound, defaults.needs_you_sound);
         keep_offered(&mut self.writing_style, &listed(writing::STYLES), defaults.writing_style);
+        keep_offered(&mut self.merge_method, &listed(MERGE_METHODS), defaults.merge_method);
         if let Some((end, _)) = self.writing_instructions.char_indices().nth(writing::MAX_INSTRUCTIONS) {
             self.writing_instructions.truncate(end);
             changed = true;
@@ -929,6 +935,16 @@ mod tests {
         assert_eq!((saved.writing_style.as_str(), saved.writing_instructions.as_str()), ("repository", ""));
         assert!(saved.follow_pull_request_template);
         assert_eq!(saved.validate(&[]), Ok(()));
+    }
+
+    #[test]
+    fn settings_from_before_the_way_to_merge_could_be_picked_merge_as_they_did() {
+        let saved: Preferences = serde_json::from_str(r#"{"watch_pull_requests": true, "archive_merged": false}"#).unwrap();
+        assert_eq!(saved.merge_method, "automatic");
+        let mut unknown = Preferences { merge_method: "octopus".into(), ..saved };
+        assert!(unknown.validate(&[]).unwrap_err().contains("way to merge"));
+        assert!(unknown.repair(&[]));
+        assert_eq!(unknown.merge_method, "automatic");
     }
 
     #[test]

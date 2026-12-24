@@ -551,3 +551,9 @@ test('every writing style explains itself, the repository’s first', () => {
     const helps = logic.writingStyles.map((style) => logic.writingStyleHelp(style.value));
     expect(new Set(helps).size, 'each its own').toBe(3);
 });
+
+test('a picked way to merge says it isn’t swapped, and a project can also follow Settings', () => {
+    expect(logic.mergeMethodHelp('automatic')).toContain('what GitHub allows');
+    for (const method of ['merge', 'squash', 'rebase']) expect(logic.mergeMethodHelp(method), method).toContain('Vixen stops');
+    expect(logic.projectMergeMethods.map((choice) => choice.value)).toEqual(['', ...logic.mergeMethods.map((method) => method.value)]);
+});

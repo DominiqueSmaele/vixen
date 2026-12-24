@@ -171,4 +171,9 @@ writing_instructions: string,
 /**
  * Pull requests follow the repository's template when it has one. On in older settings too.
  */
-follow_pull_request_template: boolean, };
+follow_pull_request_template: boolean, 
+/**
+ * How pull requests merge: one of `MERGE_METHODS`. Older settings get `automatic`, which is
+ * how they merged. Projects with their own setting keep it.
+ */
+merge_method: string, };

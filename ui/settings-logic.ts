@@ -70,6 +70,23 @@ function writingStyleHelp(style: string): string {
     return 'Like the latest commits on the base branch.';
 }
 
+/** How pull requests merge on GitHub: what GitHub allows, or always the same way. */
+const mergeMethods = [
+    { value: 'automatic', label: 'Automatic' },
+    { value: 'merge', label: 'Merge commit' },
+    { value: 'squash', label: 'Squash' },
+    { value: 'rebase', label: 'Rebase' },
+];
+
+/** The same for one project, which follows Settings unless it picks its own. */
+const projectMergeMethods = [{ value: '', label: 'As in Settings' }, ...mergeMethods];
+
+/** What the picked way to merge does. */
+function mergeMethodHelp(method: string): string {
+    if (method === 'automatic') return 'A merge commit, or else what GitHub allows.';
+    return 'If GitHub refuses, Vixen stops and tells you.';
+}
+
 /** The built-in provider: agents run with however Claude Code is signed in. */
 const CLAUDE_CODE = 'claude_code';
 
@@ -658,6 +675,9 @@ export {
     writingStyles,
     writingStyleHelp,
     MAX_WRITING_INSTRUCTIONS,
+    mergeMethods,
+    projectMergeMethods,
+    mergeMethodHelp,
     efforts,
     webSearchOptions,
     webSearchHelp,

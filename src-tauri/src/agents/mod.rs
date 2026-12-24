@@ -779,6 +779,8 @@ pub struct AgentOptions {
     pub update_coding_tools: bool,
     /// How commit messages and pull requests are written.
     pub writing: writing::Writing,
+    /// How pull requests merge, one of `pull_request::MERGE_METHODS`, unless their project says otherwise.
+    pub merge_method: String,
 }
 
 impl Default for AgentOptions {
@@ -815,6 +817,7 @@ impl Default for AgentOptions {
             runtime_context: false,
             update_coding_tools: false,
             writing: writing::Writing::default(),
+            merge_method: "automatic".into(),
         }
     }
 }

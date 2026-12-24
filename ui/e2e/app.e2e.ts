@@ -934,6 +934,28 @@ test('Settings picks how commit messages and pull requests are written, with ins
     expect(await page.clipped('#settings-git')).toEqual([]);
 });
 
+test('how pull requests merge is picked in Settings, and a project can pick its own', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="git"]');
+    expect(await page.text('[data-dropdown="merge_method"]'), 'as before unless changed').toBe('Automatic');
+    await page.click('[data-dropdown="merge_method"]');
+    await page.click('.dropdown.open [data-pref="merge_method"][data-value="squash"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.merge_method === 'squash'`, 'the way to merge to be saved');
+    expect(await page.text('#settings-git')).toContain('If GitHub refuses, Vixen stops and tells you.');
+
+    await openTask(page, 'ready');
+    await page.click('[data-action="project-settings"]');
+    await page.waitFor(`!!document.querySelector('#ps-merge')`, 'the project settings to open');
+    expect(await page.text('#ps-merge-label')).toBe('As in Settings');
+    await page.pick('ps-merge', 'rebase');
+    expect(await page.text('#ps-merge-label')).toBe('Rebase');
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the project settings to be saved');
+    expect((await page.calls('save_project_settings'))[0]?.settings).toMatchObject({ merge_method: 'rebase', check_tries: 3 });
+});
+
 test('runtime context is off until turned on in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

@@ -60,6 +60,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         runtime_context: preferences.runtime_context,
         update_coding_tools: preferences.update_coding_tools,
         writing: Writing::from_settings(&preferences.writing_style, &preferences.writing_instructions, preferences.follow_pull_request_template),
+        merge_method: preferences.merge_method.clone(),
         linear: key_of(config::LINEAR_ACCOUNT).map(|key| crate::agents::tickets::Linear { key, url: crate::agents::tickets::LINEAR_API.into() }),
         budget_usd: preferences.agent_budget.parse().ok().filter(|limit: &f64| *limit > 0.0),
         compact_at: preferences.compact_at.parse().unwrap_or(crate::agents::DEFAULT_COMPACT_AT),
@@ -238,6 +239,14 @@ mod tests {
         assert_eq!(options.model.as_deref(), Some("sonnet"));
         assert_eq!(options.permission_mode, "default");
         assert_eq!(options.instructions, "Use Pest.");
+    }
+
+    #[test]
+    fn how_pull_requests_merge_reaches_the_agents() {
+        let mut preferences = Preferences::default();
+        assert_eq!(agent_options(&preferences, &[], |_| None).merge_method, "automatic");
+        preferences.merge_method = "squash".into();
+        assert_eq!(agent_options(&preferences, &[], |_| None).merge_method, "squash");
     }
 
     #[test]

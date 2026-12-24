@@ -1106,6 +1106,16 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
                     })}
                     <span class="field-help">When a task's worktree is ready, and when you open it.</span>
                 </div>
+                <div class="field">
+                    <span class="field-label">Merge pull requests</span>
+                    ${selectMenuHtml({
+                        id: 'ps-merge',
+                        name: 'Merge pull requests',
+                        value: settings.merge_method ?? '',
+                        options: Settings.projectMergeMethods,
+                    })}
+                    <span class="field-help">How Merge When Ready merges them on GitHub.</span>
+                </div>
                 <label class="field">
                     <span class="field-label">Always allow</span>
                     <textarea class="input mono" id="ps-allow" rows="2" spellcheck="false" placeholder="Bash(npm test:*)&#10;WebFetch(domain:docs.rs)">${lines(settings.rules?.allow ?? [])}</textarea>
@@ -1162,10 +1172,11 @@ async function editProjectSettings(projectId: string | undefined): Promise<void>
             rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
             check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',
             check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
+            merge_method: $<HTMLInputElement>('#ps-merge')?.value ?? '',
         },
     });
     agentState.projects = Agents.upsertById(agentState.projects, saved);
-    toast('Saved. Rules apply now, the rest to new agents.');
+    toast('Saved. Rules and merging apply now, the rest to new agents.');
 }
 
 /**

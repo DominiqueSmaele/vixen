@@ -404,6 +404,7 @@ const preferences: Preferences = {
     writing_style: 'repository',
     writing_instructions: '',
     follow_pull_request_template: true,
+    merge_method: 'automatic',
 };
 
 function settingsView(): SettingsView {
