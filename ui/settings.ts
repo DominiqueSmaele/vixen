@@ -455,10 +455,11 @@ function agentsSectionHtml(view: SettingsView): string {
     );
 }
 
-/** How commits and pull requests are written, and how pull requests merge. */
+/** How commits and pull requests are written, how pull requests merge, and what branches are called. */
 function gitSectionHtml({ preferences }: SettingsView): string {
     const style = preferences.writing_style ?? 'repository';
     const method = preferences.merge_method ?? 'automatic';
+    const prefix = preferences.branch_prefix ?? 'vixen/';
     const instructions = `
         <div class="settings-row settings-row-stack">
             <div class="settings-text">
@@ -467,17 +468,31 @@ function gitSectionHtml({ preferences }: SettingsView): string {
             </div>
             <textarea class="input settings-textarea" id="settings-writing-instructions" aria-label="Writing instructions" rows="4" maxlength="${Settings.MAX_WRITING_INSTRUCTIONS}" spellcheck="false" placeholder="For example: start with the ticket number, and keep the body to one sentence.">${escapeHtml(preferences.writing_instructions ?? '')}</textarea>
         </div>`;
-    return sectionHtml(
-        'Commits and pull requests',
-        rowHtml('Writing style', escapeHtml(Settings.writingStyleHelp(style)), dropdownHtml('writing_style', style, Settings.writingStyles)) +
-            (style === 'own' ? instructions : '') +
+    return (
+        sectionHtml(
+            'Commits and pull requests',
+            rowHtml('Writing style', escapeHtml(Settings.writingStyleHelp(style)), dropdownHtml('writing_style', style, Settings.writingStyles)) +
+                (style === 'own' ? instructions : '') +
+                rowHtml(
+                    'Follow the pull request template',
+                    'When the repository has one.',
+                    toggleHtml('follow_pull_request_template', preferences.follow_pull_request_template ?? true),
+                ) +
+                rowHtml('Merge pull requests', escapeHtml(Settings.mergeMethodHelp(method)), dropdownHtml('merge_method', method, Settings.mergeMethods)),
+            'settings-git',
+        ) +
+        sectionHtml(
+            'Branches',
             rowHtml(
-                'Follow the pull request template',
-                'When the repository has one.',
-                toggleHtml('follow_pull_request_template', preferences.follow_pull_request_template ?? true),
-            ) +
-            rowHtml('Merge pull requests', escapeHtml(Settings.mergeMethodHelp(method)), dropdownHtml('merge_method', method, Settings.mergeMethods)),
-        'settings-git',
+                'Branch prefix',
+                `New tasks get branches such as <span class="mono">${escapeHtml(Settings.exampleBranch(prefix))}</span>.`,
+                `<form class="inline-form" id="branch-prefix-form">
+                     <input type="text" class="input input-key" id="branch-prefix" name="prefix" aria-label="Branch prefix" value="${escapeHtml(prefix)}" placeholder="No prefix" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+                     <button class="button" type="submit">Save</button>
+                 </form>`,
+            ),
+            'settings-branches',
+        )
     );
 }
 
@@ -1290,6 +1305,15 @@ function saveTextSoon(key: 'instructions' | 'writing_instructions', text: string
     }, 600);
 }
 
+/** Save the prefix of new tasks' branches. When git wouldn't take it, what was typed stays, to correct. */
+async function saveBranchPrefix(typed: string): Promise<void> {
+    const prefix = typed.trim();
+    await call('save_preferences', { preferences: Settings.withPreference(loaded().preferences, 'branch_prefix', prefix) });
+    loaded().preferences = Settings.withPreference(loaded().preferences, 'branch_prefix', prefix);
+    renderSettings();
+    toast('Saved. Tasks you have keep their branches.');
+}
+
 async function applySmtpPort(): Promise<void> {
     const port = Settings.parsePort($<HTMLInputElement>('#smtp-port')?.value);
     if (port == null) {
@@ -1624,6 +1648,7 @@ function bindSettingsEvents() {
         };
         const key = field('key').trim();
         if (form.id === 'smtp-port-form') applySmtpPort().catch(() => {});
+        if (form.id === 'branch-prefix-form') saveBranchPrefix(field('prefix')).catch(() => {});
         if (form.id === 'relay-form') saveRelay(form).catch(() => {});
         if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, field('key')).catch(() => {});
         if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});

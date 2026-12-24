@@ -87,6 +87,11 @@ function mergeMethodHelp(method: string): string {
     return 'If GitHub refuses, Vixen stops and tells you.';
 }
 
+/** What a new task's branch is called with this prefix. */
+function exampleBranch(prefix: string): string {
+    return `${prefix}fix-login`;
+}
+
 /** The built-in provider: agents run with however Claude Code is signed in. */
 const CLAUDE_CODE = 'claude_code';
 
@@ -678,6 +683,7 @@ export {
     mergeMethods,
     projectMergeMethods,
     mergeMethodHelp,
+    exampleBranch,
     efforts,
     webSearchOptions,
     webSearchHelp,

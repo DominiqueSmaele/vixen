@@ -1,4 +1,4 @@
-use crate::agents::{ModelChoice, pull_request::MERGE_METHODS, writing};
+use crate::agents::{ModelChoice, branches, pull_request::MERGE_METHODS, writing};
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -440,6 +440,9 @@ pub struct Preferences {
     /// How pull requests merge: one of `MERGE_METHODS`. Older settings get `automatic`, which is
     /// how they merged. Projects with their own setting keep it.
     pub merge_method: String,
+    /// What new tasks' branches start with, which may be nothing. Older settings get `vixen/`,
+    /// as every branch had. Branches made before a change keep their names.
+    pub branch_prefix: String,
 }
 
 fn default_compact_at() -> String {
@@ -493,6 +496,7 @@ impl Default for Preferences {
             writing_instructions: String::new(),
             follow_pull_request_template: true,
             merge_method: "automatic".into(),
+            branch_prefix: branches::DEFAULT_PREFIX.into(),
         }
     }
 }
@@ -553,6 +557,7 @@ impl Preferences {
         }
         check(&self.writing_style, writing::STYLES, "writing style")?;
         check(&self.merge_method, MERGE_METHODS, "way to merge")?;
+        branches::check_prefix(&self.branch_prefix)?;
         if self.writing_instructions.chars().count() > writing::MAX_INSTRUCTIONS {
             return Err("Keep the writing instructions to 2,000 characters.".into());
         }
@@ -591,6 +596,7 @@ impl Preferences {
         keep_offered(&mut self.needs_you_sound, &is_sound, defaults.needs_you_sound);
         keep_offered(&mut self.writing_style, &listed(writing::STYLES), defaults.writing_style);
         keep_offered(&mut self.merge_method, &listed(MERGE_METHODS), defaults.merge_method);
+        keep_offered(&mut self.branch_prefix, &|prefix| branches::check_prefix(prefix).is_ok(), defaults.branch_prefix);
         if let Some((end, _)) = self.writing_instructions.char_indices().nth(writing::MAX_INSTRUCTIONS) {
             self.writing_instructions.truncate(end);
             changed = true;
@@ -935,6 +941,18 @@ mod tests {
         assert_eq!((saved.writing_style.as_str(), saved.writing_instructions.as_str()), ("repository", ""));
         assert!(saved.follow_pull_request_template);
         assert_eq!(saved.validate(&[]), Ok(()));
+    }
+
+    #[test]
+    fn settings_from_before_the_branch_prefix_keep_vixens_and_one_git_refuses_goes_back_to_it() {
+        let saved: Preferences = serde_json::from_str(r#"{"pull_base_branch": false}"#).unwrap();
+        assert_eq!(saved.branch_prefix, "vixen/");
+        let mut empty: Preferences = serde_json::from_str(r#"{"branch_prefix": ""}"#).unwrap();
+        assert!(empty.validate(&[]).is_ok() && !empty.repair(&[]), "an empty one is a choice");
+        let mut refused = Preferences { branch_prefix: "--force ".into(), ..saved };
+        assert!(refused.validate(&[]).unwrap_err().contains("branch prefix"));
+        assert!(refused.repair(&[]));
+        assert_eq!(refused.branch_prefix, "vixen/");
     }
 
     #[test]

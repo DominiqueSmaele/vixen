@@ -557,3 +557,8 @@ test('a picked way to merge says it isn’t swapped, and a project can also foll
     for (const method of ['merge', 'squash', 'rebase']) expect(logic.mergeMethodHelp(method), method).toContain('Vixen stops');
     expect(logic.projectMergeMethods.map((choice) => choice.value)).toEqual(['', ...logic.mergeMethods.map((method) => method.value)]);
 });
+
+test('the example branch shows the prefix, or none', () => {
+    expect(logic.exampleBranch('ann/')).toBe('ann/fix-login');
+    expect(logic.exampleBranch('')).toBe('fix-login');
+});

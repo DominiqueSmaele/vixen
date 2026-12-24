@@ -176,4 +176,9 @@ follow_pull_request_template: boolean,
  * How pull requests merge: one of `MERGE_METHODS`. Older settings get `automatic`, which is
  * how they merged. Projects with their own setting keep it.
  */
-merge_method: string, };
+merge_method: string, 
+/**
+ * What new tasks' branches start with, which may be nothing. Older settings get `vixen/`,
+ * as every branch had. Branches made before a change keep their names.
+ */
+branch_prefix: string, };

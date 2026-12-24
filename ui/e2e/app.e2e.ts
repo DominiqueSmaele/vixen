@@ -956,6 +956,33 @@ test('how pull requests merge is picked in Settings, and a project can pick its 
     expect((await page.calls('save_project_settings'))[0]?.settings).toMatchObject({ merge_method: 'rebase', check_tries: 3 });
 });
 
+test('the branch prefix is saved once git takes it, and one it refuses stays to correct', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="git"]');
+    expect(await page.eval<string>(`document.querySelector('#branch-prefix').value`)).toBe('vixen/');
+    expect(await page.text('#settings-branches')).toContain('vixen/fix-login');
+
+    const type = async (prefix: string) => {
+        await page.eval(`document.querySelector('#branch-prefix').select()`);
+        await page.type(prefix);
+        await page.press('Enter');
+    };
+    await type('my team/');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('branch prefix')`, 'the reason it was refused');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+    expect(await page.eval<string>(`document.querySelector('#branch-prefix').value`), 'to correct').toBe('my team/');
+    expect(await page.text('#settings-branches'), 'nothing changed').toContain('vixen/fix-login');
+
+    await type('ann/');
+    await page.waitFor(`document.querySelector('#settings-branches').innerText.includes('ann/fix-login')`, 'the new prefix to be saved');
+    expect((await page.calls('save_preferences')).at(-1)?.preferences).toMatchObject({ branch_prefix: 'ann/' });
+    await page.eval(`document.querySelector('#branch-prefix').value = ''`);
+    await page.click('#branch-prefix-form button');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.branch_prefix === ''`, 'no prefix to be saved');
+    expect(await page.clipped('#settings-branches')).toEqual([]);
+});
+
 test('runtime context is off until turned on in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
