@@ -16,11 +16,12 @@ struct Price {
 /// contains, so a more specific marker comes before a shorter one ("opus-5-5" before "opus-5").
 const ANTHROPIC: &[(&[&str], Price)] = &[
     (&["fable-5-2", "mythos-5-2"], Price { input: 8.0, output: 40.0, cache_read: 0.20 }),
+    (&["fable-5-1", "mythos-5-1"], Price { input: 10.0, output: 50.0, cache_read: 0.25 }),
     (&["fable-5", "mythos-5"], Price { input: 10.0, output: 50.0, cache_read: 1.0 }),
-    (&["opus-5-5"], Price { input: 4.0, output: 20.0, cache_read: 0.20 }),
+    (&["opus-5-6", "opus-5-5"], Price { input: 4.0, output: 20.0, cache_read: 0.20 }),
     (&["opus-5", "opus-4-8", "opus-4-7", "opus-4-6", "opus-4-5"], Price { input: 5.0, output: 25.0, cache_read: 0.50 }),
     (&["opus-4", "claude-3-opus"], Price { input: 15.0, output: 75.0, cache_read: 1.50 }),
-    (&["sonnet-5-5"], Price { input: 2.0, output: 10.0, cache_read: 0.10 }),
+    (&["sonnet-5-6", "sonnet-5-5"], Price { input: 2.0, output: 10.0, cache_read: 0.10 }),
     (&["sonnet-5"], Price { input: 2.0, output: 10.0, cache_read: 0.20 }),
     (&["sonnet-4", "3-7-sonnet", "3-5-sonnet"], Price { input: 3.0, output: 15.0, cache_read: 0.30 }),
     (&["haiku-5-5"], Price { input: 0.10, output: 0.50, cache_read: 0.01 }),
@@ -100,7 +101,11 @@ mod tests {
     fn the_more_specific_model_wins() {
         let million_out = tokens(0, 0, 0, 1_000_000);
         assert_eq!(cost("anthropic", "claude-opus-5-5", &million_out), Some(20.0));
+        assert_eq!(cost("anthropic", "claude-opus-5-6", &million_out), Some(20.0));
         assert_eq!(cost("anthropic", "claude-opus-5", &million_out), Some(25.0));
+        let million_cached = tokens(0, 1_000_000, 0, 0);
+        assert_eq!(cost("anthropic", "claude-sonnet-5-6", &million_cached), Some(0.10));
+        assert_eq!(cost("anthropic", "claude-fable-5-1", &million_cached), Some(0.25));
         assert_eq!(cost("anthropic", "claude-opus-4-1-20250805", &million_out), Some(75.0));
         assert_eq!(cost("anthropic", "claude-opus-4-5-20251101", &million_out), Some(25.0));
         assert_eq!(cost("anthropic", "claude-sonnet-4-20250514", &million_out), Some(15.0));

@@ -1267,7 +1267,7 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
                   )
                   .join('')}</div>`
             : '';
-    const list = modelListHtml(models, groups, value, query);
+    const list = modelListHtml(models, value, query);
     const permission = permissionOf(agent);
     const modes = Settings.permissionModes
         .map(
@@ -1292,20 +1292,23 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
         </div>`;
 }
 
-/** The models the menu lists, each with ⌘ and its place for the first nine. */
-function modelListHtml(models: Agents.MenuModel[], groups: Settings.ChoiceGroup[], value: string, query: string): string {
+/**
+ * The models the menu lists, each with ⌘ and its place for the first nine. An alias goes by its
+ * own name, marked Latest: named by the version it last ran on, it would look like that version.
+ */
+function modelListHtml(models: Agents.MenuModel[], value: string, query: string): string {
     if (!models.length) {
         return `<div class="model-none">${query.trim() ? `No model matches “${escapeHtml(query)}”.` : 'Add a provider in Settings for more models.'}</div>`;
     }
-    const runs = modelRuns();
     const check = '<svg class="option-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
     return models
         .map(({ group, option }, index) => {
-            const name = Settings.choiceName(option.value, groups, runs) ?? option.label;
+            const name = Settings.shortModelName(option.label);
+            const latest = Settings.followsNewest(group, option) ? '<span class="model-latest">Latest</span>' : '';
             const picked = option.value === value;
             return `
                 <button type="button" role="option" aria-selected="${picked}" class="dropdown-option ${picked ? 'selected' : ''}" data-agent-model="${escapeHtml(option.value)}" title="${escapeHtml(option.model || name)}">
-                    ${providerIcon(group.kind)}<span class="dropdown-option-label">${escapeHtml(name)}</span>${picked ? check : ''}${index < 9 ? `<kbd class="model-key">⌘${index + 1}</kbd>` : ''}
+                    ${providerIcon(group.kind)}<span class="dropdown-option-label">${escapeHtml(name)}</span>${latest}${picked ? check : ''}${index < 9 ? `<kbd class="model-key">⌘${index + 1}</kbd>` : ''}
                 </button>`;
         })
         .join('');
@@ -1330,7 +1333,7 @@ function refreshModelMenu(): void {
     }
     const list = menu.querySelector('.model-menu-list');
     if (list) {
-        list.innerHTML = modelListHtml(Agents.modelMenuModels(groups, provider, query), groups, value, query);
+        list.innerHTML = modelListHtml(Agents.modelMenuModels(groups, provider, query), value, query);
         list.scrollTop = 0;
     }
 }

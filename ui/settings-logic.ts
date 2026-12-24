@@ -524,6 +524,14 @@ function choiceName(value: string, groups: ChoiceGroup[], runs: { value: string;
     return null;
 }
 
+/**
+ * Whether a choice is one of Claude Code's aliases, such as opus: it runs on the newest version,
+ * where claude-opus-5-5 stays on that one.
+ */
+function followsNewest(group: ChoiceGroup, option: ChoiceOption): boolean {
+    return group.provider === CLAUDE_CODE && option.model !== '' && !/\d/.test(option.model);
+}
+
 /** The provider kind behind a choice, for its mark. */
 function choiceKind(value: string, groups: ChoiceGroup[]): string | null {
     return groups.find((group) => group.options.some((option) => option.value === value))?.kind ?? null;
@@ -669,6 +677,7 @@ export {
     permissionHelp,
     shortModelName,
     choiceName,
+    followsNewest,
     choiceKind,
     withPreference,
     parsePort,

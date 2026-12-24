@@ -868,7 +868,7 @@ mod tests {
         let config = Config::load(&path);
         let ids: Vec<&str> = config.providers.iter().map(|provider| provider.id.as_str()).collect();
         assert_eq!(ids, [providers::CLAUDE_CODE, providers::CODEX, providers::GEMINI_CLI, "or"], "the other CLIs arrive after Claude Code, before the user's own");
-        assert_eq!(config.providers[0].models, ["fable", "opus", "sonnet", "haiku"], "new aliases arrive switched on");
+        assert_eq!(config.providers[0].models, Provider::claude_code().models, "new aliases and versions arrive switched on, in order");
         assert_eq!((config.preferences.provider.as_str(), config.preferences.model.as_str()), (providers::CLAUDE_CODE, "opus"));
     }
 

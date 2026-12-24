@@ -277,6 +277,15 @@ test('the model picker shortens Claude names and says which version an alias las
     expect(logic.choiceKind('g|gemini-flash-latest', groups)).toBe('google');
 });
 
+test('Claude Code’s aliases follow the newest version, and its versions and other providers’ models don’t', () => {
+    const group = (provider: string): ChoiceGroup => ({ provider, kind: provider, label: provider, builtin: true, options: [] });
+    const follows = (provider: string, id: string) => logic.followsNewest(group(provider), { value: `${provider}|${id}`, label: id, model: id });
+    expect(follows('claude_code', 'opus')).toBe(true);
+    expect(follows('claude_code', 'claude-opus-5-5')).toBe(false);
+    expect(follows('claude_code', ''), 'Claude Code’s own default').toBe(false);
+    expect(follows('mistral', 'codestral')).toBe(false);
+});
+
 test('an agent only offers the models that can continue its conversation', () => {
     const groups: ChoiceGroup[] = [
         { provider: 'claude_code', kind: 'claude_code', label: 'Claude Code', builtin: true, options: [] },
