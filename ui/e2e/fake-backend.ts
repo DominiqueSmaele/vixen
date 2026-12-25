@@ -700,6 +700,8 @@ const quiet = new Set([
     'step_browser_pane',
     'close_browser_pane',
     'set_merge_when_ready',
+    'refresh_pull_request',
+    'fix_pull_request',
 ]);
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {

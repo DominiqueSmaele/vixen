@@ -889,7 +889,20 @@ fn action_output(manager: State<Arc<AgentManager>>, id: String, action_id: Strin
 #[tauri::command]
 async fn agent_opened(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.inner().auto_start_dev_server(&id);
+    manager.pull_request_opened(&id);
     Ok(())
+}
+
+/// Read a task's pull request on GitHub again. The task's "agent-changed" event brings what it says.
+#[tauri::command]
+async fn refresh_pull_request(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.refresh_pull_request(&id).await
+}
+
+/// Have the agent resolve its pull request's conflicts, or fix its failed checks, and push that.
+#[tauri::command]
+async fn fix_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, problem: agents::pull_request_status::Problem) -> Result<(), String> {
+    manager.inner().fix_pull_request(&id, problem)
 }
 
 #[tauri::command]
@@ -1257,7 +1270,7 @@ async fn merge_agent(manager: State<'_, Arc<AgentManager>>, id: String, message:
 
 #[tauri::command]
 async fn open_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
-    manager.open_pull_request(&id, &message).await
+    manager.open_pull_request(&id, &message).await.inspect(|_| manager.pull_request_pushed(&id))
 }
 
 /// Commit the agent's work on its branch; an empty message is written from the changes.
@@ -1269,7 +1282,7 @@ async fn commit_agent(manager: State<'_, Arc<AgentManager>>, id: String, message
 /// Commit the agent's work and push its branch; an empty message is written from the changes.
 #[tauri::command]
 async fn push_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
-    manager.push(&id, &message).await
+    manager.push(&id, &message).await.inspect(|_| manager.pull_request_pushed(&id))
 }
 
 /// A commit message a model writes for the agent's work, to show before it's used.
@@ -2378,6 +2391,8 @@ fn main() {
             resize_terminal,
             close_terminal,
             open_pull_request,
+            refresh_pull_request,
+            fix_pull_request,
             open_project_in,
             read_clipboard,
             set_agent_permission_mode,

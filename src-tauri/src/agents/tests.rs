@@ -20,6 +20,7 @@ mod hold;
 mod limits;
 mod on_existing_branch;
 mod outside_agents;
+mod pull_request_status;
 mod races;
 mod redo;
 mod side;

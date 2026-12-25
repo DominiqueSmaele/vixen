@@ -25,6 +25,8 @@ import { selectMenuHtml } from './select-menu.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
 import { actionMenuEntries, actionPressed, actionsSectionHtml, editActions, listedFor, loadRuns, runAction } from './actions.ts';
 import { currentShortcuts, giveUpKeys, shortcutTitle, showShortcuts } from './shortcuts.ts';
+import { pullRequestHtml, pullRequestSign } from './pull-request.ts';
+import * as PullRequest from './pull-request-logic.ts';
 import type { MenuEntry } from './context-menu.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { AgentEntry } from './rust/AgentEntry.ts';
@@ -400,6 +402,7 @@ function taskCard(agent: AgentView): string {
                 ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
                 ${agent.pinned ? `<span class="pin-hint" title="Pinned">${agentIcons.pin}</span>` : ''}
                 ${overlapHint(agent)}
+                ${pullRequestSign(agent)}
                 ${sideHint(agent)}
                 ${cardStatus(agent)}
             </span>
@@ -961,6 +964,7 @@ function sidePanelHtml(agent: AgentView): string {
         ${appSectionHtml(agent, ready)}
         ${actionsSectionHtml(agent)}
         ${standingHtml(agent)}
+        ${looking ? '' : pullRequestHtml(agent, canFinishNow(agent))}
         <div class="panel-section">
             ${looking ? '' : worktreeRowsHtml(agent, finish, totals)}
             <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
@@ -986,7 +990,7 @@ function savedRowHtml(agent: AgentView): string {
     return `<div class="panel-row static" id="panel-code-map-saved" title="Code the chat left out, counted with every request like Tokens.">${agentIcons.codeMap}<span>Saved</span><span class="panel-value">${escapeHtml(saved)}</span></div>`;
 }
 
-/** The branch, finishing, pull request and changes: only once the agent has a worktree. */
+/** The branch, finishing and changes: only once the agent has a worktree. */
 function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<typeof Agents.diffTotals> | null): string {
     const changed = totals && (totals.additions || totals.deletions);
     const compared = comparisonsOf(agent).length;
@@ -994,7 +998,6 @@ function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<
             <div class="panel-row static" title="${escapeHtml(agent.branch)}, branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
             ${belowRowHtml(agent)}
             ${finishRowHtml(agent, finish)}
-            ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(Agents.pullRequestLabel(agent))}</span></a>` : ''}
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${changed ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : totals ? 'None' : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
             </button>
@@ -4468,6 +4471,7 @@ async function listenToAgents(): Promise<void> {
         const standingMoved =
             String(previous?.changed_files) !== String(payload.changed_files) ||
             previous?.behind !== payload.behind ||
+            PullRequest.changed(previous, payload) ||
             Agents.mergeWhenReadyLabel(previous ?? payload) !== Agents.mergeWhenReadyLabel(payload);
         // Also for another task than the one shown: a worker is on hold with its lead, and says so.
         if (previous?.on_hold?.at !== payload.on_hold?.at || previous?.on_hold?.until !== payload.on_hold?.until) renderStatusLine();

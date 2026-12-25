@@ -9,7 +9,9 @@ import type { Kind } from '../rust/Kind.ts';
 import type { Model } from '../rust/Model.ts';
 import type { Project } from '../rust/Project.ts';
 import type { Provider } from '../rust/Provider.ts';
+import type { PullRequestStatus } from '../rust/PullRequestStatus.ts';
 import type { SearchService } from '../rust/SearchService.ts';
+import type { Watch } from '../rust/Watch.ts';
 
 export function agent(fields: Partial<AgentView> = {}): AgentView {
     return {
@@ -65,7 +67,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         limit_wait: null,
         claude_account: null,
         budget_usd: null,
-        pull_request_watch: { state: '', seen: [] },
+        pull_request_watch: { state: '', seen: [], status: null, error: null, fix_sent: false, missed: [] },
         merged: false,
         closes: null,
         check: { failures: 0 },
@@ -126,6 +128,18 @@ export function fileDiff(fields: Partial<FileDiff> = {}): FileDiff {
 
 export function tool(name: string, image?: string): Entry {
     return { kind: 'tool', id: name, name, summary: name, input: null, output: null, is_error: false, ...(image ? { image } : {}) };
+}
+
+/** A task with the open pull request #7, as `status` says GitHub described it a moment ago. */
+export function withPullRequest(fields: Partial<AgentView> = {}, status: Partial<PullRequestStatus> = {}, watch: Partial<Watch> = {}): AgentView {
+    const url = 'https://github.com/acme/shop/pull/7';
+    const read = { url, head: 'abc', base: 'main', draft: false, checks: [], review: null, conflicts: null, read_at: new Date().toISOString(), ...status };
+    return agent({
+        base_commit: 'abc',
+        pull_request: url,
+        pull_request_watch: { state: 'OPEN', seen: [], status: read, error: null, fix_sent: false, missed: [], ...watch },
+        ...fields,
+    });
 }
 
 /** A tool call with what the conversation shows of it; `output` null while it runs. */

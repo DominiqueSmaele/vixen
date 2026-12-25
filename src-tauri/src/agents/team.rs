@@ -469,6 +469,7 @@ impl AgentManager {
     /// After an agent's turn: tell its lead if the lead is free to hear it, and tell the agent
     /// itself what its own agents finished while it was busy.
     pub(super) fn report_after_turn(&self, id: &str) {
+        self.fix_over(id);
         let Ok(agent) = self.agent(id) else { return };
         if let Some(parent) = agent.parent_id.as_deref().filter(|_| agent.unreported) {
             self.report_to(parent);
