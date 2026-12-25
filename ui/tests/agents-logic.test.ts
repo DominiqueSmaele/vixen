@@ -85,6 +85,8 @@ test('the context meter says how full a chat is, and stands out once it is nearl
     expect(logic.contextMeter({ used: 119_999, limit: 150_000 })?.high).toBe(false);
     expect(logic.contextMeter({ used: 120_000, limit: 150_000 })?.high).toBe(true);
     expect(logic.contextMeter({ used: 149_999, limit: 150_000 })?.label, 'not full yet').toBe('99%');
+    expect(logic.contextMeter({ used: 399_900, limit: 400_000 }), 'nor do its tokens say it is').toMatchObject({ label: '99%', used: '399k of 400k tokens' });
+    expect(logic.contextMeter({ used: 400_000, limit: 400_000 })).toMatchObject({ label: '100%', used: '400k of 400k tokens' });
     expect(logic.contextMeter({ used: 200_000, limit: 150_000 })?.percent, 'never past full').toBe(100);
     expect(logic.contextMeter({ used: 63_000, limit: null }), 'a model of unknown size').toEqual({ label: '63k', used: '63k tokens in this chat', percent: null, high: false });
 });
@@ -350,6 +352,13 @@ test('a working agent is thinking before its first word and after each tool resu
     expect(logic.activity([...asked, thought('', { live: true })], 'working')?.key).toBe('thinking:1');
     expect(logic.activity([...asked, thought('Hmm', { duration_ms: 4000 })], 'working')?.kind).toBe('thinking');
     expect(logic.activityText(logic.activity([...asked, call('Bash', 'ls', 'a.txt')], 'working')!)).toBe('Thinking…');
+});
+
+test('a working agent says when its chat is being summarized', () => {
+    const entries: Entry[] = [{ kind: 'user', text: 'Go' }, call('Bash', 'ls', 'a.txt')];
+    expect(logic.activityText(logic.activity(entries, 'working', true)!)).toBe('Summarizing the chat to make room…');
+    expect(logic.activity(entries, 'needs_you', true)?.kind, 'a question for the user comes first').toBe('waiting');
+    expect(logic.activity(entries, 'idle', true)).toBeNull();
 });
 
 test('a working agent is writing while its reply grows', () => {

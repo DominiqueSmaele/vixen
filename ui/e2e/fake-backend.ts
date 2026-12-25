@@ -599,7 +599,7 @@ function actionPrints(id: string, actionId: string, line: string, ended?: { stat
 
 /** An agent as the archive lists it: what was said in its conversation, and its branch kept. */
 function toArchive(view: AgentView): ArchivedTask {
-    const { pending_permissions: _permissions, running: _running, dev_server: _devServer, runtime: _runtime, ...task } = view;
+    const { pending_permissions: _permissions, running: _running, summarizing: _summarizing, dev_server: _devServer, runtime: _runtime, ...task } = view;
     const text = (state.transcripts[view.id] ?? []).map((entry) => (entry.kind === 'user' || entry.kind === 'assistant' ? entry.text : '')).join('\n');
     return {
         ...task,

@@ -565,6 +565,21 @@ test('the context meter fills as the chat grows, keeps what is being typed, and 
     await page.waitFor(`document.querySelector('.context-picker:not(.high)')?.innerText.includes('4%')`, 'the emptied meter');
 });
 
+test('a chat being summarized says so in its status line, its card and its context meter', async () => {
+    const chat = agent({ id: 'chat', project_id: 'shop', title: 'Long chat', status: 'working', running: true, base_commit: 'abc123', context: { used: 399_900, limit: 400_000 } });
+    const page = await open({ agents: [chat] }, { width: 1000, height: 700 });
+    await openTask(page, 'chat');
+    await page.click('[data-context-menu]');
+    expect(await page.text('.context-menu-panel')).toContain('399k of 400k tokens');
+    await page.emit('agent-changed', { ...chat, summarizing: true });
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Summarizing the chat to make room…'`, 'the status line to say so');
+    await page.waitFor(`document.querySelector('.task-card[data-agent="chat"] .task-activity')?.innerText === 'Summarizing the chat to make room…'`, 'its card to say so');
+    expect(await page.text('.context-menu-panel')).toContain('Being summarized now');
+    await page.emit('agent-changed', { ...chat, context: { used: 5000, limit: 400_000 } });
+    await page.waitFor(`document.querySelector('.status-activity')?.innerText === 'Thinking…'`, 'the agent to go on');
+    expect(await page.text('.context-menu-panel')).toContain('5k of 400k tokens');
+});
+
 test('clicking the context meter says what it is and summarizes the chat, keeping what is being typed', async () => {
     const chat = agent({ id: 'chat', project_id: 'shop', title: 'Long chat', status: 'idle', base_commit: 'abc123', context: { used: 272_000, limit: 400_000 } });
     const page = await open({ agents: [chat] }, { width: 1000, height: 700 });

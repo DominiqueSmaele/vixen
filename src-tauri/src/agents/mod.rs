@@ -444,11 +444,14 @@ pub struct Agent {
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(export)]
+#[expect(clippy::struct_excessive_bools, reason = "each is a separate fact the screen shows, and any mix of them can be true")]
 pub struct AgentView {
     #[serde(flatten)]
     pub agent: Agent,
     pub pending_permissions: usize,
     pub running: bool,
+    /// Its conversation is being summarized right now, which it goes on after.
+    pub summarizing: bool,
     /// Its app is running for a preview.
     pub dev_server: bool,
     /// Interrupted when Vixen closed, and continued with the others: it goes on once there's room.
@@ -683,6 +686,21 @@ struct Running {
     /// Started for a side conversation, with the folder it reads: it changes nothing until it
     /// ends. None for every other agent.
     side: Option<PathBuf>,
+    /// It's summarizing the conversation. Kept here so it ends with the process, however that ends.
+    summarizing: bool,
+}
+
+/// What an agent's view says of its process.
+#[derive(Debug, Default, Clone, Copy)]
+struct RunState {
+    running: bool,
+    summarizing: bool,
+}
+
+impl RunState {
+    fn of(process: Option<&Running>) -> Self {
+        Self { running: process.is_some(), summarizing: process.is_some_and(|process| process.summarizing) }
+    }
 }
 
 /// Who a message to an agent comes from.
@@ -1377,7 +1395,7 @@ impl AgentManager {
         let agents = self.agents.lock().unwrap();
         let running = self.running.lock().unwrap();
         let mut views: Vec<AgentView> =
-            agents.values().filter(|saved| saved.agent.archived.is_none()).map(|saved| self.view(saved, running.contains_key(&saved.agent.id))).collect();
+            agents.values().filter(|saved| saved.agent.archived.is_none()).map(|saved| self.view(saved, RunState::of(running.get(&saved.agent.id)))).collect();
         views.sort_by_key(|a| a.agent.created_at);
         views
     }
@@ -1578,7 +1596,7 @@ impl AgentManager {
         transcript.push(Entry::User { text: prompt.to_string(), images, typed_by_user: Some(parent.is_none()) });
         let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None, background: None, viewed: BTreeMap::new() };
         self.persist(&saved);
-        let created = self.view(&saved, false);
+        let created = self.view(&saved, RunState::default());
         agents.insert(id.clone(), saved);
         drop(agents);
         self.host.emit("agent-changed", json!(created));
@@ -3456,7 +3474,7 @@ impl AgentManager {
         });
 
         let token = new_token();
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen, mode_by_vixen, planning, side });
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen, mode_by_vixen, planning, side, summarizing: false });
 
         let manager = self.clone();
         let id = id.to_string();
@@ -3511,7 +3529,10 @@ impl AgentManager {
         let task = tauri::async_runtime::spawn(engine::run(setup, inbox, emit));
         let abort = Some(task.inner().abort_handle());
         let planning = plan::Planner::for_engine(&mode);
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None, mode_by_vixen: None, planning, side });
+        self.running
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None, mode_by_vixen: None, planning, side, summarizing: false });
 
         // Watch the task, so a crash marks the agent failed instead of leaving it "working".
         let manager = self.clone();
@@ -3537,6 +3558,10 @@ impl AgentManager {
         }
         if let Event::Context(context) = event {
             self.take_context(id, context);
+            return;
+        }
+        self.note_summarizing(id, &event);
+        if matches!(event, Event::Compacting(_)) {
             return;
         }
         if self.settle_move(id, &event) {
@@ -3575,6 +3600,20 @@ impl AgentManager {
             }
         }
         self.record_event(id, event);
+    }
+
+    /// Keep up whether the agent is summarizing its conversation. Going on with its work or ending
+    /// the turn ends that too, should its program not say so.
+    fn note_summarizing(&self, id: &str, event: &Event) {
+        let summarizing = match event {
+            Event::Compacting(summarizing) => *summarizing,
+            Event::Compacted | Event::Text(_) | Event::ToolUse { .. } | Event::TurnEnded { .. } => false,
+            _ => return,
+        };
+        let changed = self.running.lock().unwrap().get_mut(id).is_some_and(|process| std::mem::replace(&mut process.summarizing, summarizing) != summarizing);
+        if changed {
+            self.emit_agent(id);
+        }
     }
 
     /// Show what happened in the agent's conversation and status, without answering it: a
@@ -3680,6 +3719,7 @@ impl AgentManager {
                 | Event::PlanLimit(_)
                 | Event::LimitReached
                 | Event::Context(_)
+                | Event::Compacting(_)
                 | Event::Requested
                 | Event::Notice { .. }
                 | Event::RunningTotal { .. } => {}
@@ -4139,11 +4179,12 @@ impl AgentManager {
         }
     }
 
-    fn view(&self, saved: &Saved, running: bool) -> AgentView {
+    fn view(&self, saved: &Saved, live: RunState) -> AgentView {
         AgentView {
             agent: saved.agent.clone(),
             pending_permissions: saved.transcript.pending_permissions(),
-            running,
+            running: live.running,
+            summarizing: live.summarizing,
             dev_server: self.dev.lock().unwrap().contains_key(&saved.agent.id),
             waits_to_continue: continue_all::waits_to_continue(&saved.agent),
             runtime: self.runtime(&saved.agent),
@@ -4299,8 +4340,8 @@ impl AgentManager {
 
     /// Tell the screen how the agent is now. Archived agents are only in the archive list.
     fn emit_agent(&self, id: &str) {
-        let running = self.running.lock().unwrap().contains_key(id);
-        if let Ok(Some(view)) = self.with_agent(id, |saved| saved.agent.archived.is_none().then(|| self.view(saved, running))) {
+        let live = RunState::of(self.running.lock().unwrap().get(id));
+        if let Ok(Some(view)) = self.with_agent(id, |saved| saved.agent.archived.is_none().then(|| self.view(saved, live))) {
             self.host.emit("agent-changed", json!(view));
         }
     }

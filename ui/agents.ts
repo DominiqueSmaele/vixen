@@ -866,7 +866,7 @@ function contextMenuHtml(agent: AgentView, meter: Agents.ContextMeter): string {
         <div class="dropdown-menu context-menu-panel" role="dialog" aria-label="Context">
             <div class="context-head"><strong>Context</strong><span>${escapeHtml(meter.used)}</span></div>
             ${bar}
-            <p>What the agent remembers of this chat. Summarized automatically when full.</p>
+            <p>${agent.summarizing ? 'Being summarized now, to make room. The agent goes on after it.' : 'What the agent remembers of this chat. Once full, it’s summarized before the agent’s next step.'}</p>
             ${waits === null ? '' : `<button type="button" class="button" data-summarize="1" ${waits ? 'disabled' : ''} title="${escapeHtml(waits)}">Summarize Now</button>`}
         </div>`;
 }
@@ -2491,7 +2491,7 @@ const activityChecks = new Map<string, ReturnType<typeof setTimeout>>();
  * lasted a moment, so quick tool calls don't flash by.
  */
 function shownActivity(agent: AgentView, entries: Entry[]): Agents.Activity | null {
-    const doing = Agents.activity(entries, agent.status);
+    const doing = Agents.activity(entries, agent.status, agent.summarizing);
     if (!doing) {
         delete agentState.shown[agent.id];
         return null;
@@ -4459,6 +4459,9 @@ async function listenToAgents(): Promise<void> {
         if (previous?.status !== payload.status) {
             noteActivity(payload.id, null, false);
             if (keptUnread === payload.id) keptUnread = null;
+        } else if (previous.summarizing !== payload.summarizing) {
+            noteActivity(payload.id, null, false);
+            if (payload.id === agentState.selectedAgentId) renderStatusLine();
         }
         // Restored: it's back in the task list.
         if (agentState.archived.some((task) => task.id === payload.id)) {

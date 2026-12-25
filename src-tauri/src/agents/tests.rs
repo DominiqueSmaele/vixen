@@ -275,6 +275,16 @@ while IFS= read -r line; do
       ;;
     *please-compact*)
       context=5000
+      # While the test holds it, it's busy summarizing, or dies at it.
+      echo '{"type":"system","subtype":"status","status":"compacting","session_id":"'$sid'"}'
+      while [ -f "$FAKE_CLAUDE_LOG.compacting" ]; do sleep 0.05; done
+      if [ -f "$FAKE_CLAUDE_LOG.compact-dies" ]; then exit 1; fi
+      if [ -f "$FAKE_CLAUDE_LOG.compact-fails" ]; then
+        echo '{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"No.","session_id":"'$sid'"}'
+        while [ -f "$FAKE_CLAUDE_LOG.compact-fails" ]; do sleep 0.05; done
+        end_turn 1
+        continue
+      fi
       echo '{"type":"system","subtype":"compact_boundary","session_id":"'$sid'","compact_metadata":{"trigger":"auto","pre_tokens":168000}}'
       end_turn 1
       ;;
@@ -1825,6 +1835,48 @@ async fn claude_code_is_asked_how_full_the_conversation_is_without_starting_a_tu
     fixture.wait_until(|| on_disk()["agent"]["context"]["used"] == 5_000).await;
     let again = Fixture::manager_on(&fixture.test, Arc::new(RecordingHost::default()), "data");
     assert_eq!(again.agent(&id).unwrap().context, Some(Context { used: 5_000, limit: Some(167_000) }), "kept over a restart");
+}
+
+#[tokio::test]
+async fn a_chat_says_while_it_is_summarized_and_stops_saying_so_however_that_ends() {
+    let fixture = Fixture::new("claude-summarizing");
+    let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let flag = |name: &str| fixture.test.root.join(format!("claude.log.{name}"));
+    let summarizing = || fixture.agent(&id).summarizing;
+
+    // It works out.
+    std::fs::write(flag("compacting"), "").unwrap();
+    fixture.manager.send(&id, "please-compact").unwrap();
+    fixture.wait_until(summarizing).await;
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::Working);
+    // Neither a report of how full it is nor the summary's own request ends it.
+    fixture.manager.handle_event(&id, Event::Context(Context { used: 900, limit: Some(1000) }));
+    fixture.manager.handle_event(&id, Event::Requested);
+    assert!(summarizing());
+    std::fs::remove_file(flag("compacting")).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(!summarizing());
+
+    // It fails, and the turn goes on.
+    std::fs::write(flag("compacting"), "").unwrap();
+    std::fs::write(flag("compact-fails"), "").unwrap();
+    fixture.manager.send(&id, "please-compact").unwrap();
+    fixture.wait_until(summarizing).await;
+    std::fs::remove_file(flag("compacting")).unwrap();
+    fixture.wait_until(|| !summarizing()).await;
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::Working, "only the summary is over");
+    std::fs::remove_file(flag("compact-fails")).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    // Its process dies halfway.
+    std::fs::write(flag("compacting"), "").unwrap();
+    std::fs::write(flag("compact-dies"), "").unwrap();
+    fixture.manager.send(&id, "please-compact").unwrap();
+    fixture.wait_until(summarizing).await;
+    std::fs::remove_file(flag("compacting")).unwrap();
+    fixture.wait_for(&id, AgentStatus::Failed).await;
+    assert!(!summarizing());
 }
 
 #[tokio::test]

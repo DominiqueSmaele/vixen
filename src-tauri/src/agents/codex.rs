@@ -380,6 +380,9 @@ impl Codex {
             // A thought begins, though its text may stay hidden.
             return vec![Event::ThinkingDelta(String::new())];
         }
+        if item["type"] == "contextCompaction" {
+            return vec![Event::Compacting(true)];
+        }
         let (Some(id), Some((name, input))) = (item["id"].as_str(), tool_call(item)) else { return Vec::new() };
         self.calls.insert(id.to_string(), (name.clone(), input.clone()));
         vec![Event::ToolUse { id: id.to_string(), name, input }]
@@ -806,6 +809,8 @@ mod tests {
     #[test]
     fn says_when_codex_summarized_the_thread() {
         let mut codex = ready(setup());
+        let begun = codex.read(&line(r#"{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"c1"},"threadId":"t1","turnId":"u1"}}"#));
+        assert_eq!(begun.events, [Event::Compacting(true)]);
         let reply = codex.read(&line(r#"{"method":"item/completed","params":{"item":{"type":"contextCompaction","id":"c1"},"threadId":"t1","turnId":"u1"}}"#));
         assert_eq!(reply.events, [Event::Compacted]);
     }

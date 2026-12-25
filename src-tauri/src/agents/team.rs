@@ -8,8 +8,8 @@
 //! discarded or archived, the next round may start.
 
 use super::{
-    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, Saved, Sender, Serialize, Stamp, Tokens, Transcript, cli, git,
-    handoff, hold, json, new_id, review,
+    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, RunState, Saved, Sender, Serialize, Stamp, Tokens, Transcript,
+    cli, git, handoff, hold, json, new_id, review,
 };
 
 /// How much of a worker's final message a report quotes.
@@ -336,7 +336,7 @@ impl AgentManager {
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new(), typed_by_user: Some(false) });
         let saved = Saved { agent, transcript, savings: super::savings::Savings::default(), claude_total: None, background: None, viewed: std::collections::BTreeMap::new() };
-        let created = self.view(&saved, false);
+        let created = self.view(&saved, RunState::default());
         {
             // Checked and added under one lock, so two quick requests can't both start a reviewer.
             let mut agents = self.agents.lock().unwrap();

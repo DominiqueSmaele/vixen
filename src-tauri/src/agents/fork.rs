@@ -229,7 +229,7 @@ impl AgentManager {
 
         let saved = Saved { agent, transcript, savings, claude_total, background: None, viewed: std::collections::BTreeMap::new() };
         self.persist(&saved);
-        let created = self.view(&saved, false);
+        let created = self.view(&saved, super::RunState::default());
         self.agents.lock().unwrap().insert(fork_id.clone(), saved);
         self.host.emit("agent-changed", json!(created));
 
