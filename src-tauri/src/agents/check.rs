@@ -224,7 +224,7 @@ impl AgentManager {
                 // Back to the agent, as a message of its own that starts its next turn.
                 let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
                 if let Some(this) = self.this.upgrade()
-                    && let Err(error) = this.send(id, &failure_message(command, &output, failures, tries))
+                    && let Err(error) = this.send_or_hold_back(id, &failure_message(command, &output, failures, tries))
                 {
                     self.finish_turn(id, Some((error, true)), "The check failed.");
                 }

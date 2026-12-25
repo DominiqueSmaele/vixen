@@ -972,6 +972,52 @@ test('the plan limits in the menu bar are found in Settings and switch off', asy
     expect(saved.preferences.usage_in_menu_bar).toBe(false);
 });
 
+test('a limit for all agents is found in Settings, takes an amount of your own, and refuses what isn’t one', async () => {
+    const page = await open();
+    await searchSettings(page, 'daily spending');
+    expect(await settingsFound(page)).toContain('Daily limit');
+    await page.eval(`document.querySelector('#settings-search').value = ''`);
+    await searchSettings(page, 'weekly budget');
+    expect(await settingsFound(page)).toEqual(['Weekly limit']);
+    await page.eval(`document.querySelector('#settings-search').value = ''`);
+    await searchSettings(page, 'daily limit');
+    await page.click('.settings-result');
+    await page.click('[data-dropdown="daily_limit"]');
+    await page.click('[data-pref="daily_limit"][data-value="custom"]');
+    await page.waitFor(`document.activeElement?.id === 'custom-limit'`, 'the field to type in');
+    await page.type('0');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Use an amount')`, 'what to type instead');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    expect(await page.calls('save_preferences'), 'not an amount').toEqual([]);
+    await page.eval(`document.querySelector('#custom-limit').select()`);
+    await page.type('$7,5');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('[data-dropdown="daily_limit"]')?.innerText.trim() === '$7.50'`, 'the amount to show');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { daily_limit: string; weekly_limit: string } };
+    expect(saved.preferences).toMatchObject({ daily_limit: '7.50', weekly_limit: '' });
+    expect(await page.clipped('#view-settings')).toEqual([]);
+});
+
+test('tasks held by the limit for all agents say why, with a way to go on or change it', async () => {
+    const spending = { since: '2026-12-12', total_usd: 20, projects: [], providers: [], code_map: { tokens: 0, cost_usd: 0 }, reached: { period: 'day' as const, limit_usd: 20 } };
+    const stopped = agent({ id: 'stopped', project_id: 'shop', title: 'Work all night', limit_wait: { until: 0, whole_plan: false, spending: true } });
+    const next = agent({ id: 'next', project_id: 'shop', title: 'Next task', status: 'queued' });
+    const page = await open({ agents: [stopped, next], transcripts: { stopped: [], next: [] }, spending }, { width: 1000, height: 700 });
+    for (const id of ['stopped', 'next']) {
+        await page.click(`.task-card[data-agent="${id}"]`);
+        await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('The daily limit of $20 is reached.')`, `why ${id} waits`);
+        expect(await page.clipped('#agent-main')).toEqual([]);
+    }
+    await page.click('[data-action="go-on-over-limit"]');
+    expect(await page.calls('go_on_over_limit')).toHaveLength(1);
+    await page.emit('spending-changed', { ...spending, reached: undefined });
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Starts when another agent finishes')`, 'the limit to be out of the way');
+    await page.emit('spending-changed', spending);
+    await page.click('[data-action="change-limit"]');
+    await page.waitFor(`document.querySelector('#view-settings.active [data-dropdown="daily_limit"]')`, 'the setting');
+});
+
 test('each button in the sidebar footer shows its view', async () => {
     const page = await open();
     for (const view of ['mail', 'webhooks', 'services', 'settings']) {

@@ -206,6 +206,7 @@ function contextMeter(context: Context | null | undefined): ContextMeter | null 
 function summarizeWaits(agent: AgentView): string | null {
     // Gemini only summarizes by itself.
     if (agent.runtime === 'gemini') return null;
+    if (agent.limit_wait?.spending) return 'Possible once the spending limit lets it go on.';
     if (agent.limit_wait) return 'Possible once the Claude limit resets.';
     return ['idle', 'failed'].includes(agent.status) ? '' : 'Possible once the agent’s turn ends.';
 }
@@ -239,6 +240,7 @@ function statusInfo(agent: AgentView): StatusInfo {
         case 'failed':
             return { label: 'Failed', tone: 'error' };
         default:
+            if (agent.limit_wait?.spending) return { label: 'Waiting for the spending limit', tone: 'idle' };
             if (agent.limit_wait) return { label: 'Waiting for the Claude limit', tone: 'idle' };
             if (agent.waits_to_continue) return { label: 'Waiting to continue', tone: 'idle' };
             return agent.unseen ? { label: 'Ready for review', tone: 'ready' } : { label: 'Idle', tone: 'idle' };

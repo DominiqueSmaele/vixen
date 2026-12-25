@@ -38,10 +38,10 @@ const LONGEST: i64 = 8 * 24 * 60 * 60;
 const AWAKE_FOR: i64 = 6 * 60 * 60;
 
 /// What a task that no longer waits for the limit says.
-pub(super) const NOT_WAITING: &str = "This task no longer waits for the Claude limit.";
+pub(super) const NOT_WAITING: &str = "This task no longer waits for a limit.";
 const GO_ON: &str = "Your Claude limit stopped your last turn part-way. It has reset: carry on where you left off.";
 
-/// A task the Claude limit stopped part-way, until it goes on.
+/// A task the Claude limit, or the spending limit, stopped part-way, until it goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct LimitWait {
     /// When it goes on, in Unix seconds: just after the limit resets.
@@ -49,6 +49,10 @@ pub struct LimitWait {
     /// The limit stops every model of the plan, so waiting tasks on it don't start either.
     #[serde(default)]
     pub whole_plan: bool,
+    /// It's the daily or weekly spending limit that holds it (`total_limit.rs`), not Claude's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub spending: bool,
     /// Vixen is having it go on now: it takes up room already.
     #[serde(skip)]
     #[ts(skip)]
@@ -73,7 +77,7 @@ pub(super) fn now() -> i64 {
 /// long past: then waiting won't help.
 fn wait_for(limit: PlanLimit, now: i64) -> Option<LimitWait> {
     let from_now = limit.resets_at.checked_sub(now)?;
-    (-SHORTEST..LONGEST).contains(&from_now).then(|| LimitWait { until: now + (from_now + GRACE).max(SHORTEST), whole_plan: limit.whole_plan, going_on: false })
+    (-SHORTEST..LONGEST).contains(&from_now).then(|| LimitWait { until: now + (from_now + GRACE).max(SHORTEST), whole_plan: limit.whole_plan, spending: false, going_on: false })
 }
 
 /// The used-up limit in the plan's last known usage, for a Claude Code that didn't say which.
@@ -177,7 +181,7 @@ impl AgentManager {
             return;
         }
         let now = now();
-        let due = |agent: &Agent| agent.archived.is_none() && agent.limit_wait.is_some_and(|wait| wait.until <= now && !wait.going_on);
+        let due = |agent: &Agent| agent.archived.is_none() && agent.limit_wait.is_some_and(|wait| wait.until <= now && !wait.going_on && !wait.spending);
         let mut ids: Vec<(i64, Stamp, String)> = {
             let agents = self.agents.lock().unwrap();
             agents
@@ -209,11 +213,12 @@ impl AgentManager {
         self.start_queued();
     }
 
-    /// Don't have a task go on after the limit: its turn counts as ended with an error.
+    /// Don't have a task go on after the Claude limit or the spending limit: its turn counts as ended with an error.
     pub fn cancel_limit_wait(&self, id: &str) -> Result<(), String> {
         self.update(id, |saved| {
             let waited = saved.agent.limit_wait.take().is_some();
             if waited {
+                saved.held_back.let_go();
                 saved.agent.unreported = saved.agent.reports;
             }
             waited
@@ -229,7 +234,8 @@ impl AgentManager {
 
     /// The setting was turned off: no task goes on by itself any more.
     pub(super) fn cancel_limit_waits(&self) {
-        let waiting: Vec<String> = self.agents.lock().unwrap().values().filter(|saved| saved.agent.limit_wait.is_some()).map(|saved| saved.agent.id.clone()).collect();
+        let waiting: Vec<String> =
+            self.agents.lock().unwrap().values().filter(|saved| saved.agent.limit_wait.is_some_and(|wait| !wait.spending)).map(|saved| saved.agent.id.clone()).collect();
         for id in waiting {
             let _ = self.cancel_limit_wait(&id);
         }
@@ -241,7 +247,11 @@ impl AgentManager {
         tauri::async_runtime::spawn(async move {
             while let Some(manager) = manager.upgrade() {
                 // Starting an agent takes a snapshot with git, which waits.
-                let _ = tokio::task::spawn_blocking(move || manager.go_on_after_resets()).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    manager.look_at_limits();
+                    manager.go_on_after_resets();
+                })
+                .await;
                 tokio::time::sleep(INTERVAL).await;
             }
         });
@@ -284,6 +294,6 @@ mod tests {
     #[test]
     fn a_wait_saved_with_only_its_time_still_loads() {
         let wait: LimitWait = serde_json::from_str(r#"{"until": 1797339600}"#).unwrap();
-        assert_eq!(wait, LimitWait { until: 1_797_339_600, whole_plan: false, going_on: false });
+        assert_eq!(wait, LimitWait { until: 1_797_339_600, whole_plan: false, spending: false, going_on: false });
     }
 }

@@ -1,5 +1,6 @@
 //! The queue: tasks that wait to start, for the task they follow to be merged, for room
-//! when the user limits how many agents work at once, or for the Claude limit to reset.
+//! when the user limits how many agents work at once, or for the Claude limit to reset or the
+//! daily or weekly spending limit to let them (`total_limit.rs`).
 //! Interrupted tasks the user had continued wait here for room too, ahead of those.
 
 use std::collections::HashMap;
@@ -34,8 +35,11 @@ fn claim(saved: &mut Saved) -> (String, String) {
 
 impl AgentManager {
     /// Whether another agent on `choice` and the Claude account `account` may start working now:
-    /// there's room, and that account's limit doesn't hold it.
+    /// there's room, and neither that account's limit nor the spending limit holds it.
     pub(super) fn may_start(&self, choice: Option<&ModelChoice>, account: Option<&str>) -> bool {
+        if self.total_reached().is_some() {
+            return false;
+        }
         let options = self.options.lock().unwrap().clone();
         let agents = self.agents.lock().unwrap();
         room(&agents, options.max_agents) && !limits::holds(&agents, &options, choice, account, &self.accounts)
@@ -48,9 +52,13 @@ impl AgentManager {
     /// two agents finishing at once can't start the same task twice, nor go over the limit.
     pub(super) fn start_queued(&self) {
         let Some(this) = self.this.upgrade() else { return };
+        this.go_on_within_limits();
         this.continue_in_turn();
         let options = self.options.lock().unwrap().clone();
         loop {
+            if self.total_reached().is_some() {
+                return;
+            }
             let (id, project_id, prompt) = {
                 let mut agents = self.agents.lock().unwrap();
                 if !room(&agents, options.max_agents) {
@@ -84,6 +92,7 @@ impl AgentManager {
         if agent.status != AgentStatus::Queued {
             return Err("It has started already.".into());
         }
+        self.within_total()?;
         self.begin(id)
     }
 

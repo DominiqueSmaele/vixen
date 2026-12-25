@@ -7,6 +7,7 @@
 import * as Agents from './agents-logic.ts';
 import { agentIcons, agentState, answerOnce, autosize, elementFrom, loadTranscript, markdownOf, openAgent, selectAgent } from './agents.ts';
 import { $, call, closest, escapeHtml, need, pageCovered, showDialog, state, toast } from './app.ts';
+import { limitLine } from './spending-limit-logic.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { Entry } from './rust/Entry.ts';
 import * as Side from './side-logic.ts';
@@ -353,9 +354,10 @@ function permissionHtml(entry: Extract<Entry, { kind: 'permission' }>): string {
 function drawStatus(task: AgentView, side: AgentView | null): void {
     const line = $('#side-status');
     const limitReached = Agents.budgetState(withSideSpending(task))?.reached ?? false;
+    const limit = limitLine(side ?? task, state.spending?.reached);
     const stop = side ? '<button type="button" class="link-button" data-side="stop">Stop</button>' : '';
     let html = '';
-    switch (Side.sideStanding(side, sideState.asking.has(task.id), limitReached)) {
+    switch (Side.sideStanding(side, sideState.asking.has(task.id), limitReached || !!limit)) {
         case 'working':
             html = `<div class="status-line"><span class="spinner"></span> Looking into it…${stop}</div>`;
             break;
@@ -363,7 +365,7 @@ function drawStatus(task: AgentView, side: AgentView | null): void {
             html = `<div class="status-line attention">${agentIcons.shield} Waiting for your approval above${stop}</div>`;
             break;
         case 'limit':
-            html = `<div class="status-line attention">${agentIcons.coin} The task reached its spending limit.</div>`;
+            html = `<div class="status-line attention">${agentIcons.coin} ${escapeHtml(limit?.text ?? 'The task reached its spending limit.')}</div>`;
             break;
         case 'failed':
             html = `<div class="status-line error">${agentIcons.alert} It stopped with an error.<button type="button" class="link-button" data-side="continue">Try again</button></div>`;

@@ -403,7 +403,7 @@ impl AgentManager {
                 continue;
             }
             let Some(message) = message else { continue };
-            if let Err(error) = self.send(&id, &message) {
+            if let Err(error) = self.send_or_hold_back(&id, &message) {
                 // It can't take a message now (a spending limit, say): the user hears instead.
                 let notice = format!("GitHub has news on the pull request, but Vixen couldn't pass it on: {error}");
                 if let Ok(index) = self.update(&id, |saved| {

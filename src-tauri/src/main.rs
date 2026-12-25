@@ -1177,6 +1177,13 @@ fn set_agent_permission_mode(manager: State<Arc<AgentManager>>, id: String, perm
     manager.set_permission_mode(&id, permission_mode)
 }
 
+/// Go on over the daily or weekly spending limit that's reached, for the rest of today.
+#[tauri::command]
+async fn go_on_over_limit(manager: State<'_, Arc<AgentManager>>) -> Result<(), String> {
+    manager.go_on_over_limit();
+    Ok(())
+}
+
 /// The last seven days' spending, by project and by provider, for the usage card.
 #[tauri::command]
 fn spending(manager: State<Arc<AgentManager>>) -> agents::spending::Spending {
@@ -2444,6 +2451,7 @@ fn main() {
             sign_in_to_claude_account,
             remove_claude_account,
             raise_budget,
+            go_on_over_limit,
             attachment_data,
             start_attachment,
             add_to_attachment,
