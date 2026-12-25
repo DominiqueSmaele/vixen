@@ -225,7 +225,7 @@ impl AgentManager {
             super::write_atomically_or_log(&self.history_file(&fork_id), &json);
         }
 
-        let saved = Saved { agent, transcript, savings, claude_total, background: None };
+        let saved = Saved { agent, transcript, savings, claude_total, background: None, viewed: std::collections::BTreeMap::new() };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(fork_id.clone(), saved);

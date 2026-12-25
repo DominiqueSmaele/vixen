@@ -21,6 +21,7 @@ export type Action =
     | 'find-in-task'
     | 'pin-task'
     | 'hold-task'
+    | 'view-file'
     | 'plan-mode'
     | 'shortcuts';
 
@@ -42,6 +43,7 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'find-in-task', keys: '⇧⌘F', label: 'Find in the conversation' },
     { action: 'pin-task', keys: '⇧⌘P', label: 'Pin or unpin the task' },
     { action: 'hold-task', keys: '⇧⌘H', label: 'Put the task on hold, or bring it back' },
+    { action: 'view-file', keys: '⇧⌘E', label: 'Mark a file as viewed, or not (in Changes)' },
     { action: 'previous-task', keys: '⌥⌘↑', label: 'Previous task' },
     { action: 'next-task', keys: '⌥⌘↓', label: 'Next task' },
     { action: 'stop', keys: '⌘.', label: 'Stop the agent' },
