@@ -8,7 +8,12 @@ export type Entry = { "kind": "user", text: string,
 /**
  * Images attached to it, saved in Vixen's data folder.
  */
-images?: Array<string>, } | { "kind": "assistant", text: string, } | { "kind": "tool", id: string, name: string, summary: string, input: JsonValue, output: string | null, is_error: boolean, 
+images?: Array<string>, 
+/**
+ * Whether the user typed this text, rather than Vixen or a lead agent writing it or a
+ * reply being redone. None in conversations saved before Vixen kept it.
+ */
+typed_by_user?: boolean | null, } | { "kind": "assistant", text: string, } | { "kind": "tool", id: string, name: string, summary: string, input: JsonValue, output: string | null, is_error: boolean, 
 /**
  * A screenshot the tool took, saved in Vixen's data folder.
  */

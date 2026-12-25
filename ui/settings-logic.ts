@@ -337,7 +337,7 @@ const sections = [
     { id: 'general', label: 'General' },
     { id: 'agents', label: 'Agents' },
     { id: 'git', label: 'Git' },
-    { id: 'schedules', label: 'Schedules' },
+    { id: 'schedules', label: 'Automations' },
     { id: 'providers', label: 'AI providers' },
     { id: 'tools', label: 'Tools' },
     { id: 'notifications', label: 'Notifications' },

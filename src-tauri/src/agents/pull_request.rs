@@ -1,16 +1,27 @@
 //! Watching an agent's pull request: Vixen asks GitHub's `gh` now and then, and tells the
-//! agent about checks that failed and comments it hasn't seen, so it can work on them.
+//! agent about checks that failed and comments it hasn't seen, so it can work on them. What the
+//! screen shows of it, and the buttons that have the agent fix it, are in `pull_request_status.rs`.
 
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{AgentManager, AgentStatus, Entry, Launch, shell_env};
+use super::pull_request_status::{self, Answer, CheckOutcome, PullRequestStatus, check_key, check_name, conclusion};
+use super::{AgentManager, AgentStatus, Entry, Launch, new_token, shell_env};
 
 /// How often open pull requests are looked at.
-pub const INTERVAL: std::time::Duration = std::time::Duration::from_mins(2);
+pub const INTERVAL: Duration = Duration::from_mins(2);
+/// How long `gh` gets to answer a question, so one that hangs doesn't keep a pull request from being read again.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often Vixen looks whether `gh` is done, and how long it waits for its last output once it is.
+const ANSWER_POLL: Duration = Duration::from_millis(10);
+const LAST_OUTPUT: Duration = Duration::from_millis(500);
 /// Messages to the agent start with this; the conversation shows them as GitHub's.
 pub const PREFIX: &str = "[GitHub] ";
 const MAX_ITEMS: usize = 20;
@@ -41,6 +52,28 @@ pub struct Watch {
     /// Tasks saved before there was this setting stay.
     #[ts(skip)]
     pub archive: bool,
+    /// What GitHub said of it last. None before Vixen looked, since a push, and in older files.
+    pub status: Option<PullRequestStatus>,
+    /// Why the last look failed, which makes `status` old. None when it didn't.
+    pub error: Option<String>,
+    /// The agent was asked to fix it, and GitHub wasn't read since it was done.
+    pub fix_sent: bool,
+    /// Those of `seen` the watcher couldn't pass on after all: the user can still have them fixed.
+    pub missed: Vec<String>,
+    /// The number of the look that counts, higher for later ones. Answers of earlier looks are dropped.
+    #[serde(skip)]
+    pub(super) order: u64,
+    /// Only a look numbered higher than this shows how the pull request is since the agent was asked to fix it.
+    #[serde(skip)]
+    pub(super) fix_order: u64,
+    /// The agent works on a fix it was asked for.
+    #[serde(skip)]
+    pub(super) fixing: bool,
+    /// Which time it was asked that is, and the checks that told it about.
+    #[serde(skip)]
+    pub(super) fix: u64,
+    #[serde(skip)]
+    pub(super) fix_keys: Vec<String>,
 }
 
 /// One thing on the pull request the agent should hear about.
@@ -52,17 +85,16 @@ struct News {
 
 /// The pull request as `gh pr view --json state,headRefOid,statusCheckRollup,reviews,comments`
 /// and `gh api …/pulls/N/comments` (comments on lines) describe it.
-fn read(view: &Value, inline: &Value) -> (String, Vec<News>) {
+fn read(view: &Value, inline: &Value) -> Vec<News> {
     let text = |value: &Value| clip(value.as_str().unwrap_or_default().trim());
     let login = |value: &Value| value["login"].as_str().unwrap_or("Someone").to_string();
     let head = view["headRefOid"].as_str().unwrap_or_default();
     let mut news = Vec::new();
 
     for check in view["statusCheckRollup"].as_array().into_iter().flatten() {
-        let name = check["name"].as_str().or_else(|| check["context"].as_str()).unwrap_or("A check");
-        let outcome = check["conclusion"].as_str().filter(|value| !value.is_empty()).or_else(|| check["state"].as_str()).unwrap_or_default();
-        if matches!(outcome, "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED") {
-            news.push(News { key: format!("check:{head}:{name}"), line: format!("The check “{name}” failed.") });
+        let name = check_name(check).unwrap_or("A check");
+        if pull_request_status::outcome(conclusion(check)) == CheckOutcome::Failed {
+            news.push(News { key: check_key(head, name), line: format!("The check “{name}” failed.") });
         }
     }
     for review in view["reviews"].as_array().into_iter().flatten() {
@@ -93,7 +125,7 @@ fn read(view: &Value, inline: &Value) -> (String, Vec<News>) {
         };
         news.push(News { key: format!("inline:{}", comment["id"]), line: format!("{} commented on {place}: “{body}”", login(&comment["user"])) });
     }
-    (view["state"].as_str().unwrap_or_default().to_string(), news)
+    news
 }
 
 /// What to tell the agent about the news it hasn't heard yet, marking it heard; None if nothing's new.
@@ -113,10 +145,10 @@ fn tell(url: &str, news: Vec<News>, watch: &mut Watch) -> Option<String> {
 }
 
 /// What an agent that starts on the pull request at `url` is told about it: what it's for, and
-/// the checks and comments so far, marked heard.
-pub(super) fn introduce(url: &str, view: &Value, inline: &Value, watch: &mut Watch) -> String {
-    let (state, news) = read(view, inline);
-    watch.state = state;
+/// the checks and comments so far, marked heard. They come from look number `order`.
+pub(super) fn introduce(order: u64, url: &str, view: &Value, inline: &Value, watch: &mut Watch) -> String {
+    let news = read(view, inline);
+    watch.take(order, url, view["state"].as_str().unwrap_or_default(), view);
     watch.seen.extend(news.iter().map(|item| item.key.clone()));
     let title = view["title"].as_str().unwrap_or_default().trim();
     let mut text = format!("You're working on the branch of the open pull request {url}, “{title}”. The user pushes your changes to it from Vixen.");
@@ -141,7 +173,9 @@ fn clip(text: &str) -> String {
 /// GitHub's `gh` tool, where the login shell or Homebrew has it.
 pub fn gh(launch: &Launch) -> Result<PathBuf, String> {
     let fallbacks = [PathBuf::from("/opt/homebrew/bin/gh"), PathBuf::from("/usr/local/bin/gh")];
-    shell_env::find_executable("gh", &launch.env, &fallbacks)
+    // Tests only ever run the fake one on their PATH, also once a test is over and its files are gone.
+    let fallbacks = if cfg!(test) { &[][..] } else { &fallbacks[..] };
+    shell_env::find_executable("gh", &launch.env, fallbacks)
         .ok_or_else(|| "Pull requests need GitHub's gh tool. Install it with `brew install gh`, then sign in with `gh auth login`.".to_string())
 }
 
@@ -229,42 +263,87 @@ pub fn merge(launch: &Launch, url: &str, head: &str, method: MergeMethod) -> Res
     Err(refused)
 }
 
-/// Only the state of the pull request at `url`, and its head commit.
-fn state_of(launch: &Launch, url: &str) -> Result<(String, String), String> {
-    let gh = gh(launch)?;
-    let output = std::process::Command::new(&gh)
-        .args(["pr", "view", url, "--json", "state,headRefOid"])
+/// What `gh` answers to `args`, as JSON. It's stopped, with whatever it started, once it takes longer than `patience`.
+fn answer(gh: &Path, launch: &Launch, args: &[&str], patience: Duration) -> Result<Value, String> {
+    let failed = |e: std::io::Error| format!("Couldn't run gh: {e}");
+    let mut child = Command::new(gh)
+        .args(args)
         .env_clear()
         .envs(launch.env.clone())
         .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Couldn't run gh: {e}"))?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(failed)?;
+    // Read on threads of their own: an answer longer than a pipe holds would keep gh from ending.
+    let (stdout, stderr) = (collect(child.stdout.take()), collect(child.stderr.take()));
+    let deadline = Instant::now() + patience;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(ANSWER_POLL),
+            Ok(None) => {
+                crate::process::signal_group(child.id(), libc::SIGKILL);
+                let _ = child.wait();
+                return Err("GitHub took too long to answer.".into());
+            }
+            Err(error) => return Err(failed(error)),
+        }
+    };
+    let text = |output: mpsc::Receiver<Vec<u8>>| output.recv_timeout(LAST_OUTPUT).unwrap_or_default();
+    if !status.success() {
+        return Err(String::from_utf8_lossy(&text(stderr)).trim().to_string());
     }
-    let view: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))?;
-    let state = view["state"].as_str().filter(|state| matches!(*state, "OPEN" | "MERGED" | "CLOSED")).ok_or("gh didn't say whether the pull request is open.")?;
-    Ok((state.to_string(), view["headRefOid"].as_str().unwrap_or_default().to_string()))
+    serde_json::from_slice(&text(stdout)).map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))
 }
 
-/// Ask `gh` about the pull request at `url`, as JSON.
-pub(super) fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
-    let gh = gh(launch)?;
-    let run = |args: &[&str]| -> Result<Value, String> {
-        let output = std::process::Command::new(&gh).args(args).env_clear().envs(launch.env.clone()).stdin(Stdio::null()).output().map_err(|e| format!("Couldn't run gh: {e}"))?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+/// Everything `output` gives until it ends, read on a thread of its own.
+fn collect(output: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut output) = output {
+            let _ = output.read_to_end(&mut bytes);
         }
-        serde_json::from_slice(&output.stdout).map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))
-    };
-    let view = run(&["pr", "view", url, "--json", "state,headRefOid,statusCheckRollup,reviews,comments,reviewDecision,title,body"])?;
+        let _ = done.send(bytes);
+    });
+    result
+}
+
+/// Whether the pull request `gh` describes in `view` is OPEN, MERGED or CLOSED.
+pub(super) fn state_in(view: &Value) -> Result<String, String> {
+    view["state"]
+        .as_str()
+        .filter(|state| matches!(*state, "OPEN" | "MERGED" | "CLOSED"))
+        .map(str::to_string)
+        .ok_or_else(|| "gh didn't say whether the pull request is open.".into())
+}
+
+/// Only the state of the pull request at `url`, and its head commit.
+fn state_of(launch: &Launch, url: &str) -> Result<(String, String), String> {
+    let view = answer(&gh(launch)?, launch, &["pr", "view", url, "--json", "state,headRefOid"], ANSWER_TIMEOUT)?;
+    Ok((state_in(&view)?, view["headRefOid"].as_str().unwrap_or_default().to_string()))
+}
+
+/// Everything Vixen wants to know of the pull request at `url` in one question, as `gh` gives it.
+pub(super) fn view(launch: &Launch, url: &str) -> Result<Value, String> {
+    let fields = "state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup,reviews,comments,reviewDecision,title,body";
+    answer(&gh(launch)?, launch, &["pr", "view", url, "--json", fields], ANSWER_TIMEOUT)
+}
+
+/// The comments on lines of the pull request at `url`. Null when GitHub doesn't give them.
+pub(super) fn inline_comments(launch: &Launch, url: &str) -> Value {
     // https://github.com/OWNER/REPO/pull/N → repos/OWNER/REPO/pulls/N/comments
     let parts: Vec<&str> = url.trim_end_matches('/').rsplit('/').take(4).collect();
-    let inline = match parts.as_slice() {
-        [number, "pull", repo, owner] => run(&["api", &format!("repos/{owner}/{repo}/pulls/{number}/comments")]).unwrap_or(Value::Null),
-        _ => Value::Null,
-    };
-    Ok((view, inline))
+    let [number, "pull", repo, owner] = parts.as_slice() else { return Value::Null };
+    let path = format!("repos/{owner}/{repo}/pulls/{number}/comments");
+    gh(launch).and_then(|gh| answer(&gh, launch, &["api", &path], ANSWER_TIMEOUT)).unwrap_or(Value::Null)
+}
+
+/// Ask `gh` about the pull request at `url` and the comments on its lines, as JSON.
+pub(super) fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
+    Ok((view(launch, url)?, inline_comments(launch, url)))
 }
 
 impl AgentManager {
@@ -294,24 +373,17 @@ impl AgentManager {
             .filter_map(|saved| saved.agent.pull_request.clone().map(|url| (saved.agent.id.clone(), url)))
             .collect();
         for (id, url) in watched {
-            let launch = self.launch.clone();
-            let lookup = url.clone();
-            let Ok(Ok((view, inline))) = tokio::task::spawn_blocking(move || ask(launch.wait(), &lookup)).await else { continue };
-            let (state, news) = read(&view, &inline);
-            let archives = self.options.lock().unwrap().archive_merged_on_github;
-            let Ok((message, changed)) = self.update(&id, |saved| {
+            // A look that failed shows on the status, and the next round tries again.
+            let Ok(Some(Answer { view, inline, state })) = self.look_at_pull_request(&id, &url, true, None).await else { continue };
+            let news = read(&view, &inline);
+            let Ok((message, told)) = self.note_quietly(&id, |saved| {
                 let watch = &mut saved.agent.pull_request_watch;
-                let changed = watch.state != state;
-                watch.state.clone_from(&state);
-                watch.archive = changed && state == "MERGED" && archives;
-                (tell(&url, news, watch), changed)
+                let before = watch.seen.len();
+                let message = tell(&url, news, watch);
+                (message, watch.seen[before..].to_vec())
             }) else {
                 continue;
             };
-            if changed {
-                self.emit_agent(&id);
-                self.pull_request_ended(&id, &state, view["headRefOid"].as_str().unwrap_or_default()).await;
-            }
             // Closed, it's only watched for being reopened: the agent can't push to it meanwhile.
             if state != "OPEN" {
                 continue;
@@ -323,7 +395,10 @@ impl AgentManager {
             if let Err(error) = self.send(&id, &message) {
                 // It can't take a message now (a spending limit, say): the user hears instead.
                 let notice = format!("GitHub has news on the pull request, but Vixen couldn't pass it on: {error}");
-                if let Ok(index) = self.update(&id, |saved| saved.transcript.push(Entry::Notice { text: notice, is_error: true })) {
+                if let Ok(index) = self.update(&id, |saved| {
+                    saved.agent.pull_request_watch.missed(told);
+                    saved.transcript.push(Entry::Notice { text: notice, is_error: true })
+                }) {
                     self.emit_entry(&id, index);
                 }
                 self.needs_a_look(&id);
@@ -332,17 +407,11 @@ impl AgentManager {
         self.archive_merged_on_github().await;
     }
 
-    /// Note that GitHub says task `id`'s pull request is in `state` now. True when that's news:
-    /// only the one who saw it change acts on it, so a merge is acted on once.
-    pub(super) fn pull_request_state(&self, id: &str, state: &str) -> bool {
-        let changed = self
-            .update(id, |saved| {
-                let watch = &mut saved.agent.pull_request_watch;
-                let changed = watch.state != state;
-                watch.state = state.to_string();
-                changed
-            })
-            .unwrap_or(false);
+    /// Note that GitHub says task `id`'s pull request is in `state` now, as look number
+    /// `order` found. True when that's news: only the one who saw it change acts on it, so a merge
+    /// is acted on once.
+    fn pull_request_state(&self, id: &str, order: u64, state: &str) -> bool {
+        let changed = self.update(id, |saved| saved.agent.pull_request_watch.take_state(order, state)).ok().flatten().unwrap_or(false);
         if changed {
             self.emit_agent(id);
         }
@@ -398,10 +467,11 @@ impl AgentManager {
         } else {
             let launch = self.launch.clone();
             let lookup = url.to_string();
+            let order = new_token();
             let asked = tokio::task::spawn_blocking(move || state_of(launch.wait(), &lookup)).await.ok().and_then(Result::ok);
             match asked {
                 Some((state, head)) => {
-                    if self.pull_request_state(id, &state) {
+                    if self.pull_request_state(id, order, &state) {
                         self.pull_request_ended(id, &state, &head).await;
                     }
                     state
@@ -455,8 +525,7 @@ mod tests {
     #[test]
     fn failed_checks_and_comments_become_news_once_each() {
         let inline = json!([{"id": 9, "user": {"login": "ann"}, "path": "src/app.rs", "line": 12, "body": "Use a constant here."}]);
-        let (state, news) = read(&view(), &inline);
-        assert_eq!(state, "OPEN");
+        let news = read(&view(), &inline);
         let mut watch = Watch::default();
         let message = tell("https://github.com/acme/app/pull/7", news.clone(), &mut watch).unwrap();
         assert!(message.starts_with("[GitHub] News on your pull request https://github.com/acme/app/pull/7:"), "{message}");
@@ -471,6 +540,17 @@ mod tests {
         }
         assert!(!message.contains("lint") && !message.contains("bob reviewed"), "passing checks and bare approvals aren't news");
         assert_eq!(tell("u", news, &mut watch), None, "nothing new the second time");
+    }
+
+    #[test]
+    fn a_gh_that_hangs_is_stopped_with_what_it_started() {
+        let launch = Launch { claude: PathBuf::new(), env: vec![("PATH".into(), "/usr/bin:/bin".into())] };
+        let started = Instant::now();
+        let error = answer(Path::new("/bin/sh"), &launch, &["-c", "sleep 600 & sleep 600"], Duration::from_millis(100)).unwrap_err();
+        assert!(error.contains("took too long") && started.elapsed() < Duration::from_secs(60), "{error}");
+        // More than a pipe holds.
+        let long = answer(Path::new("/bin/sh"), &launch, &["-c", "printf '\"'; head -c 300000 /dev/zero | tr '\\0' x; printf '\"'"], Duration::from_secs(60)).unwrap();
+        assert_eq!(long.as_str().unwrap().len(), 300_000);
     }
 
     #[test]
@@ -497,10 +577,10 @@ mod tests {
     #[test]
     fn a_check_that_fails_again_on_a_new_commit_is_news_again() {
         let mut watch = Watch::default();
-        tell("u", read(&view(), &Value::Null).1, &mut watch).unwrap();
+        tell("u", read(&view(), &Value::Null), &mut watch).unwrap();
         let mut pushed = view();
         pushed["headRefOid"] = json!("def");
-        let message = tell("u", read(&pushed, &Value::Null).1, &mut watch).unwrap();
+        let message = tell("u", read(&pushed, &Value::Null), &mut watch).unwrap();
         assert!(message.contains("“tests” failed") && !message.contains("Can this have a test?"), "{message}");
     }
 }

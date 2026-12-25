@@ -64,6 +64,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         merge_method: preferences.merge_method.clone(),
         branch_prefix: preferences.branch_prefix.clone(),
         linear: key_of(config::LINEAR_ACCOUNT).map(|key| crate::agents::tickets::Linear { key, url: crate::agents::tickets::LINEAR_API.into() }),
+        sentry: key_of(config::SENTRY_ACCOUNT).map(|token| crate::agents::events::Sentry { token, url: crate::agents::events::SENTRY.into() }),
         budget_usd: preferences.agent_budget.parse().ok().filter(|limit: &f64| *limit > 0.0),
         compact_at: preferences.compact_at.parse().unwrap_or(crate::agents::DEFAULT_COMPACT_AT),
         endpoints,

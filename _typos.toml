@@ -1,6 +1,8 @@
 # typos: spelling mistakes in code, comments and file names. Words it gets wrong go here.
 
 [default.extend-words]
+# "Not in", as Linear's API filters.
+nin = "nin"
 # SMTP's greeting command.
 HELO = "HELO"
 # ngrok's log level for errors.

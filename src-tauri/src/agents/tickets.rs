@@ -20,6 +20,24 @@ pub struct Linear {
     pub url: String,
 }
 
+/// How much of the issue its first message links to a task reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reading {
+    /// The issue and its comments, as when the user pasted the link.
+    #[default]
+    Everything,
+    /// Without comments of people outside the GitHub project, for a task that started on its own.
+    MembersOnly,
+    /// Nothing: the message quotes text of others, whose links aren't the user's.
+    Nothing,
+}
+
+/// Whether GitHub says that who wrote something belongs to the project.
+pub(super) fn is_member(association: &Value) -> bool {
+    matches!(association.as_str(), Some("OWNER" | "MEMBER" | "COLLABORATOR"))
+}
+
 /// An issue a message links to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Link {
@@ -61,17 +79,17 @@ fn is_linear_id(id: &str) -> bool {
 }
 
 /// Read the issue `link` points at.
-pub async fn read(link: &Link, launch: &Launch, linear: Option<&Linear>) -> Result<Ticket, String> {
+pub async fn read(link: &Link, launch: &Launch, linear: Option<&Linear>, reading: Reading) -> Result<Ticket, String> {
     match link {
         Link::GitHub { url, number } => {
             let (url, number, launch) = (url.clone(), *number, launch.clone());
-            tokio::task::spawn_blocking(move || github(&launch, &url, number)).await.map_err(|e| e.to_string())?
+            tokio::task::spawn_blocking(move || github(&launch, &url, number, reading)).await.map_err(|e| e.to_string())?
         }
         Link::Linear { id } => linear_issue(linear.ok_or("To read Linear issues, add a Linear API key on the Settings page.")?, id).await,
     }
 }
 
-fn github(launch: &Launch, url: &str, number: u64) -> Result<Ticket, String> {
+fn github(launch: &Launch, url: &str, number: u64, reading: Reading) -> Result<Ticket, String> {
     let gh = pull_request::gh(launch)?;
     let output = std::process::Command::new(gh)
         .args(["issue", "view", url, "--json", "title,body,comments"])
@@ -85,22 +103,27 @@ fn github(launch: &Launch, url: &str, number: u64) -> Result<Ticket, String> {
         return Err(format!("gh couldn't read the issue: {}", error.trim().lines().last().unwrap_or("it failed")));
     }
     let issue: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))?;
-    let comments =
-        issue["comments"].as_array().into_iter().flatten().map(|comment| (comment["author"]["login"].as_str().unwrap_or("Someone"), comment["body"].as_str().unwrap_or_default()));
+    let may_read = |comment: &&Value| reading == Reading::Everything || is_member(&comment["authorAssociation"]);
+    let comments = issue["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(may_read)
+        .map(|comment| (comment["author"]["login"].as_str().unwrap_or("Someone"), comment["body"].as_str().unwrap_or_default()));
     let title = issue["title"].as_str().unwrap_or_default().trim().to_string();
     let text = describe(&format!("GitHub issue #{number}, “{title}” ({url})"), issue["body"].as_str().unwrap_or_default(), comments);
     Ok(Ticket { title, text, closes: format!("Closes {url}") })
 }
 
-async fn linear_issue(linear: &Linear, id: &str) -> Result<Ticket, String> {
-    let query = "query($id: String!) { issue(id: $id) { identifier title description url comments { nodes { body user { name } } } } }";
+/// Ask Linear's API. What it says went wrong is in the answer's `errors`.
+pub(super) async fn ask_linear(linear: &Linear, query: &str, variables: &Value) -> Result<Value, String> {
     let response = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .unwrap_or_default()
         .post(&linear.url)
         .header("Authorization", &linear.key)
-        .json(&json!({ "query": query, "variables": { "id": id } }))
+        .json(&json!({ "query": query, "variables": variables }))
         .send()
         .await
         .map_err(|e| format!("Vixen couldn't reach Linear: {e}"))?;
@@ -109,8 +132,17 @@ async fn linear_issue(linear: &Linear, id: &str) -> Result<Ticket, String> {
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err("Linear didn't accept the API key. Check it on the Settings page.".into());
     }
+    if !status.is_success() && body["errors"].is_null() {
+        return Err(format!("Linear answered with an error ({}).", status.as_u16()));
+    }
+    Ok(body)
+}
+
+async fn linear_issue(linear: &Linear, id: &str) -> Result<Ticket, String> {
+    let query = "query($id: String!) { issue(id: $id) { identifier title description url comments { nodes { body user { name } } } } }";
+    let body = ask_linear(linear, query, &json!({ "id": id })).await?;
     let issue = &body["data"]["issue"];
-    if !status.is_success() || issue.is_null() {
+    if issue.is_null() {
         let reason = body["errors"][0]["message"].as_str().unwrap_or("it isn't there, or the key can't see it");
         return Err(format!("Linear couldn't give Vixen {id}: {reason}."));
     }
@@ -137,7 +169,7 @@ fn describe<'a>(what: &str, body: &str, comments: impl Iterator<Item = (&'a str,
     text
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(super) fn clip(text: &str, max: usize) -> String {
     if text.chars().count() > max { format!("{}…", text.chars().take(max).collect::<String>()) } else { text.to_string() }
 }
 

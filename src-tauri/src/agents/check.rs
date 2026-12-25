@@ -36,6 +36,9 @@ pub struct CheckState {
     /// The files it last passed on (`git::fingerprint`), so a turn that changed nothing isn't checked again.
     #[ts(skip)]
     pub passed: Option<String>,
+    /// The user edited a file since the check last looked: merging when ready has it look again.
+    #[ts(skip)]
+    pub edited: bool,
 }
 
 /// How a check ended.
@@ -88,7 +91,12 @@ impl AgentManager {
         let asked = self.last_user_message(id);
         let id = id.to_string();
         tauri::async_runtime::spawn(async move {
+            // Taken before the files are looked at, so an edit made while it runs counts as new.
+            let edited = this.change(&id, true, |saved| std::mem::take(&mut saved.agent.check.edited)).unwrap_or(false);
             let outcome = this.run_check(&id, &command, stopped, &group).await;
+            if edited && !matches!(outcome, Outcome::Unchanged | Outcome::Passed) {
+                let _ = this.change(&id, true, |saved| saved.agent.check.edited = true);
+            }
             // Only its own stop: a newer check may run by now.
             let mut checks = this.checks.lock().unwrap();
             if checks.get(&id).is_some_and(|running| running.generation == generation) {

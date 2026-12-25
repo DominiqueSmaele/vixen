@@ -3,11 +3,15 @@
 // tests drive it from outside through `window.vixenFake`. Loaded before main.ts.
 
 import type { AgentFile } from '../rust/AgentFile.ts';
+import type { FileSave } from '../rust/FileSave.ts';
 import type { ClaudeAccount } from '../rust/ClaudeAccount.ts';
 import type { ClaudeSignIn } from '../rust/ClaudeSignIn.ts';
 import type { AgentView } from '../rust/AgentView.ts';
 import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
+import type { BrowserStatus } from '../rust/BrowserStatus.ts';
+import type { BrowserView } from '../rust/BrowserView.ts';
+import type { PickedElement } from '../rust/PickedElement.ts';
 import type { ClientStatus } from '../rust/ClientStatus.ts';
 import type { CliView } from '../rust/CliView.ts';
 import type { Entry } from '../rust/Entry.ts';
@@ -22,6 +26,8 @@ import type { Project } from '../rust/Project.ts';
 import type { Provider } from '../rust/Provider.ts';
 import type { ScheduleInput } from '../rust/ScheduleInput.ts';
 import type { ScheduleView } from '../rust/ScheduleView.ts';
+import type { TriggerInput } from '../rust/TriggerInput.ts';
+import type { TriggerView } from '../rust/TriggerView.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { CodingToolView } from '../rust/CodingToolView.ts';
@@ -48,6 +54,8 @@ export type Scenario = {
     /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
     keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
+    /** The files marked as viewed before Vixen opened: by task, their fingerprints by path. */
+    viewed?: Record<string, Record<string, string>>;
     usage?: Usage | null;
     /** Claude accounts besides the default one. */
     accounts?: ClaudeAccount[];
@@ -59,6 +67,8 @@ export type Scenario = {
     spending?: Spending;
     /** Commands that fail from the start, with the message Rust gives. */
     refuses?: Record<string, string>;
+    /** What Continue all says about tasks that couldn't go on. */
+    cantContinue?: string;
     /** The caught mail's HTML, instead of the welcome mail's. */
     mailHtml?: string;
     /** MySQL holds the databases shop and blog, and PostgreSQL runs too, holding analytics. */
@@ -95,10 +105,14 @@ export type Scenario = {
     updateFound?: string;
     /** Tasks that start on their own. */
     schedules?: ScheduleView[];
+    /** Tasks that start when something happens. */
+    triggers?: TriggerView[];
     /** No projects at all, not even shop. */
     noProjects?: boolean;
     /** Why the code map can't be drawn; drawn by default. */
     codeGraphError?: string;
+    /** Vixen's browser isn't downloaded yet. */
+    noBrowser?: boolean;
     /** Vixen began recording spending this many days ago, with none of it by task; from before any range by default. */
     recordedDays?: number;
 };
@@ -149,7 +163,7 @@ const transcripts: Record<string, Entry[]> = {
     ready: [
         { kind: 'user', text: 'Add a confirmation page after signing up.' },
         { kind: 'tool', id: 't1', name: 'Edit', summary: 'server.js', input: { file_path: 'server.js' }, output: 'Edited', is_error: false },
-        { kind: 'assistant', text: 'I added a **confirmation page** at `/confirm` and linked it from the signup mail.' },
+        { kind: 'assistant', text: 'I added a **confirmation page** at `/confirm` and linked it from the signup mail. The route is in `server.js`.' },
         { kind: 'turn_ended', is_error: false, cost_usd: 0.42, tokens: { input: 1200, cache_read: 40000, cache_write: 9000, output: 800 }, duration_ms: 42000 },
     ],
     looking: [
@@ -402,6 +416,7 @@ const preferences: Preferences = {
     subagent_model: '',
     reviewer: null,
     clear_leftover_folders: true,
+    usage_in_menu_bar: true,
     code_map: true,
     pull_base_branch: true,
     split_requests: true,
@@ -457,7 +472,9 @@ function settingsView(): SettingsView {
         version: '0.0.0-test',
         templates: [],
         schedules: state.schedules,
+        triggers: state.triggers,
         linear_key_hint: '',
+        sentry_token_hint: '',
         phone: state.phone,
         browser: { version: null, downloading: null, error: null },
         mail_api: 'http://127.0.0.1:2580/api/mails',
@@ -483,13 +500,18 @@ const codingTools: CodingToolView[] = [
 ];
 
 const scenario: Scenario = (window as unknown as { vixenScenario?: Scenario }).vixenScenario ?? {};
+/** Changes as Rust sends them: each file's fingerprint follows from its contents. */
+const withFingerprints = (files: FileDiff[]): FileDiff[] => files.map((file) => ({ ...file, fingerprint: JSON.stringify({ ...file, fingerprint: '' }) }));
+
 const state = {
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
     transcripts: scenario.transcripts ?? transcripts,
     files: { ...files },
     /** The changes of every task's worktree. */
-    diff,
+    diff: withFingerprints(diff),
+    /** The files marked as viewed, by task. */
+    viewed: { ...scenario.viewed } as Record<string, Record<string, string>>,
     usage:
         scenario.usage === undefined
             ? { session: { utilization: 0.12, resets_at: now + 2580, status: 'allowed' }, weekly: { utilization: 0.4, resets_at: now + 4 * 86400, status: 'allowed' } }
@@ -508,6 +530,7 @@ const state = {
     /** Leftover folders deleted from Settings › Storage. */
     deletedFolders: [] as string[],
     schedules: scenario.schedules ?? [],
+    triggers: scenario.triggers ?? [],
     phone: { ntfy: { hint: '', error: '' }, pushover: { hint: '', error: '' } },
     /** How Vixen's entry stands in each coding agent outside Vixen. */
     codingAgents: [
@@ -579,7 +602,7 @@ function actionPrints(id: string, actionId: string, line: string, ended?: { stat
 
 /** An agent as the archive lists it: what was said in its conversation, and its branch kept. */
 function toArchive(view: AgentView): ArchivedTask {
-    const { pending_permissions: _permissions, running: _running, dev_server: _devServer, runtime: _runtime, ...task } = view;
+    const { pending_permissions: _permissions, running: _running, summarizing: _summarizing, dev_server: _devServer, runtime: _runtime, ...task } = view;
     const text = (state.transcripts[view.id] ?? []).map((entry) => (entry.kind === 'user' || entry.kind === 'assistant' ? entry.text : '')).join('\n');
     return {
         ...task,
@@ -590,6 +613,58 @@ function toArchive(view: AgentView): ArchivedTask {
         with_its_task: false,
     };
 }
+
+/** The page in the browser pane, as Rust tells of it. */
+const pane = {
+    view: { version: 0, frame: 0, image: null, width: 0, height: 0, url: '', loading: false, dialog: null } as BrowserView,
+    image: '',
+    /** Looks that wait for something newer. */
+    looks: [] as (() => void)[],
+};
+
+function changePage(change: Partial<BrowserView>): void {
+    pane.view = { ...pane.view, ...change, version: pane.view.version + 1 };
+    for (const look of pane.looks.splice(0)) look();
+}
+
+/** Draw a small shop page of this size, as Chrome's picture of it. */
+function drawPage(width: number, height: number): void {
+    const canvas = document.createElement('canvas');
+    canvas.width = width * 2;
+    canvas.height = height * 2;
+    const context = canvas.getContext('2d');
+    if (!context) return;
+    context.scale(2, 2);
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, width, height);
+    context.fillStyle = '#1c1c22';
+    context.font = '600 24px sans-serif';
+    context.fillText('Your cart', 24, 48);
+    context.font = '14px sans-serif';
+    context.fillText('Three items, 42 euros', 24, 78);
+    context.fillStyle = '#15913f';
+    context.fillRect(24, 100, 120, 36);
+    context.fillStyle = '#ffffff';
+    context.fillText('Pay now', 56, 123);
+    pane.image = canvas.toDataURL('image/jpeg').split(',')[1] ?? '';
+    changePage({ width, height, frame: pane.view.frame + 1 });
+}
+
+const payButton: PickedElement = {
+    label: 'button.pay',
+    selector: 'form > button.pay',
+    text: 'Pay now',
+    html: '<button class="pay">',
+    url: 'http://127.0.0.1:8001/cart',
+    title: 'Your cart',
+    x: 24,
+    y: 100,
+    width: 120,
+    height: 36,
+    request: null,
+};
+
+const browserStatus = (): BrowserStatus => ({ version: scenario.noBrowser ? null : '131.0.0', downloading: null, error: null });
 
 /** Commands that change something and send nothing back. */
 const quiet = new Set([
@@ -624,8 +699,13 @@ const quiet = new Set([
     'reveal_folder',
     'open_agent_in',
     'open_agent_file',
+    'use_browser_pane',
+    'step_browser_pane',
+    'close_browser_pane',
     'set_merge_when_ready',
     'stop_dictation',
+    'refresh_pull_request',
+    'fix_pull_request',
 ]);
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -701,6 +781,16 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             state.agents = state.agents.map((candidate) => (candidate.id === id ? changed : candidate));
             emit('agent-changed', changed);
             return null;
+        }
+        case 'continue_all_agents': {
+            // Room for one: the others wait for their turn.
+            let room = 1;
+            for (const task of state.agents.filter((candidate) => candidate.interrupted && !candidate.on_hold)) {
+                const changed: AgentView = room-- > 0 ? { ...task, interrupted: false, status: 'working' } : { ...task, waits_to_continue: true };
+                state.agents = state.agents.map((candidate) => (candidate.id === task.id ? changed : candidate));
+                emit('agent-changed', changed);
+            }
+            return scenario.cantContinue ?? null;
         }
         case 'hold_agent':
         case 'bring_back_agent': {
@@ -1110,8 +1200,21 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             const text = state.files[path] ?? null;
             return { path, text, problem: text === null ? `“${path}” isn't in this task's files any more.` : null } satisfies AgentFile;
         }
+        case 'save_agent_file': {
+            const path = String(args.path);
+            const text = state.files[path] ?? null;
+            const problem = text === null ? `“${path}” isn't in this task's files any more.` : null;
+            if (text !== args.expected) return { saved: false, file: { path, text, problem } } satisfies FileSave;
+            state.files[path] = String(args.text);
+            return { saved: true, file: { path, text: state.files[path], problem: null } } satisfies FileSave;
+        }
         case 'agent_diff':
-            return { files: state.diff, fingerprint: 'reviewed-files' } satisfies AgentDiff;
+            return { files: state.diff, fingerprint: 'reviewed-files', viewed: { ...state.viewed[id] } } satisfies AgentDiff;
+        case 'set_file_viewed': {
+            const { [String(args.path)]: _, ...others } = state.viewed[id] ?? {};
+            state.viewed[id] = typeof args.fingerprint === 'string' ? { ...others, [String(args.path)]: args.fingerprint } : others;
+            return null;
+        }
         case 'agent_dev_server':
             return { running: false, url: null, command: null, logs: [] };
         case 'action_runs':
@@ -1140,6 +1243,28 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                 remote: ['origin/release-2', 'origin/main', 'upstream/main'],
                 repositories: ['acme/shop'],
             } satisfies Branches;
+        case 'browser_status':
+            return browserStatus();
+        case 'install_browser':
+            scenario.noBrowser = false;
+            return browserStatus();
+        case 'open_browser_pane':
+            changePage({ url: `http://127.0.0.1:8001${typeof args.url === 'string' ? args.url : '/'}` });
+            drawPage(Number(args.width), Number(args.height));
+            return null;
+        case 'resize_browser_pane':
+            drawPage(Number(args.width), Number(args.height));
+            return null;
+        case 'look_at_browser_pane':
+            if (args.seen === pane.view.version) await new Promise<void>((done) => pane.looks.push(done));
+            return { ...pane.view, image: args.frame === pane.view.frame ? null : pane.image };
+        case 'inspect_browser_pane':
+            return Number(args.y) > 90 ? payButton : null;
+        case 'copy_from_browser_pane':
+            return true;
+        case 'answer_page_dialog':
+            changePage({ dialog: null });
+            return null;
         case 'open_terminal':
             emit('terminal-output', { agent_id: id, data: '$ ' });
             return '';
@@ -1238,6 +1363,21 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'delete_schedule':
             state.schedules = state.schedules.filter((schedule) => schedule.id !== args.id);
             return state.schedules;
+        case 'list_triggers':
+            return state.triggers;
+        case 'save_trigger': {
+            const input = args.trigger as TriggerInput;
+            const id = input.id || `trigger-${state.triggers.length + 1}`;
+            const kept = state.triggers.find((trigger) => trigger.id === id);
+            const saved: TriggerView = { last_run: null, last_error: null, waiting: 0, left_alone: 0, ...kept, ...input, id };
+            state.triggers = [...state.triggers.filter((trigger) => trigger.id !== id), saved];
+            return state.triggers;
+        }
+        case 'delete_trigger':
+            state.triggers = state.triggers.filter((trigger) => trigger.id !== args.id);
+            return state.triggers;
+        case 'set_sentry_token':
+            return String(args.token).slice(-4);
         case 'run_schedule_now': {
             const schedule = state.schedules.find((candidate) => candidate.id === args.id);
             return agent({ id: 'scheduled', project_id: schedule?.project_id ?? 'shop', title: schedule?.name ?? 'Scheduled' });
@@ -1294,13 +1434,15 @@ if (!page.__TAURI__) {
         actionPrints,
         /** Change what the worktrees hold, as an agent's edits do. */
         diff: (files: FileDiff[]) => {
-            state.diff = files;
+            state.diff = withFingerprints(files);
         },
         /** Write a file in the worktrees, as an agent does; null deletes it. */
         file: (path: string, text: string | null) => {
             if (text === null) delete state.files[path];
             else state.files[path] = text;
         },
+        /** Change the page in the browser pane, as the page itself does. */
+        page: changePage,
         /** What a project's own .env holds now, or change it as another editor would. */
         env: (projectId: string, text?: string | null) => {
             if (text !== undefined) state.envs[projectId] = text;

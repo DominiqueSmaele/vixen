@@ -10,7 +10,7 @@
 //! A task whose restore failed counts as archived from then on: the user wanted it back, so
 //! clean-up (`clean_up.rs`) mustn't delete it for having been archived long ago.
 
-use super::{Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, HashMap, Project, Role, Saved, Stamp, git, json, worktree_left};
+use super::{Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, HashMap, Project, Role, RunState, Saved, Stamp, git, json, worktree_left};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -115,7 +115,7 @@ pub(super) fn settle_after_closing(saved: &mut Saved) {
 
 impl AgentManager {
     /// Whether the agent is in the archive.
-    pub(super) fn is_archived(&self, id: &str) -> bool {
+    pub(crate) fn is_archived(&self, id: &str) -> bool {
         self.with_agent(id, |saved| saved.agent.archived.is_some()).unwrap_or(false)
     }
 
@@ -230,6 +230,7 @@ impl AgentManager {
             saved.agent.merged = true;
             saved.agent.merge_when_ready.on = false;
             saved.agent.limit_wait = None;
+            saved.agent.continuing = None;
             saved.agent.on_hold = None;
             saved.agent.archived = Some(Archived::now(Step::Done));
             saved.agent.env = AgentEnv::default();
@@ -335,6 +336,7 @@ impl AgentManager {
                 saved.agent.status = AgentStatus::Idle;
             }
             saved.agent.limit_wait = None;
+            saved.agent.continuing = None;
             saved.agent.account_move = None;
             // A reviewer has no files of its own to save: the worktree is its author's.
             saved.agent.archived = Some(Archived::now(if saved.agent.role == Role::Reviewer { Step::Done } else { Step::Saving }));
@@ -468,8 +470,8 @@ impl AgentManager {
         self.restore_worktrees_soon(waiting, Some(id.to_string()), project.id);
         self.start_queued();
         self.host.attention_changed();
-        let running = self.running.lock().unwrap().contains_key(id);
-        self.with_agent(id, |saved| self.view(saved, running))
+        let live = RunState::of(self.running.lock().unwrap().get(id));
+        self.with_agent(id, |saved| self.view(saved, live))
     }
 
     /// Take one agent out of the archive. With `waits`, it isn't there yet: it's being restored

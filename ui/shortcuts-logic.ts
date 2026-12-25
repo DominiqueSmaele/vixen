@@ -8,6 +8,7 @@ export type Action =
     | 'new-task'
     | 'palette'
     | 'terminal'
+    | 'browser'
     | 'agents'
     | 'mail'
     | 'services'
@@ -22,6 +23,7 @@ export type Action =
     | 'find-in-task'
     | 'pin-task'
     | 'hold-task'
+    | 'view-file'
     | 'plan-mode'
     | 'shortcuts';
 
@@ -44,11 +46,13 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'find-in-task', keys: '⇧⌘F', label: 'Find in the conversation' },
     { action: 'pin-task', keys: '⇧⌘P', label: 'Pin or unpin the task' },
     { action: 'hold-task', keys: '⇧⌘H', label: 'Put the task on hold, or bring it back' },
+    { action: 'view-file', keys: '⇧⌘E', label: 'Mark a file as viewed, or not (in Changes)' },
     { action: 'previous-task', keys: '⌥⌘↑', label: 'Previous task' },
     { action: 'next-task', keys: '⌥⌘↓', label: 'Next task' },
     { action: 'stop', keys: '⌘.', label: 'Stop the agent' },
     { action: 'plan-mode', keys: '⇧Tab', label: 'Plan first, or not (in the message box)' },
     { action: 'terminal', keys: '⌘J', label: 'Show or hide the terminal' },
+    { action: 'browser', keys: '⇧⌘B', label: 'Show or hide the browser' },
     { action: 'agents', keys: '⌘1', label: 'Tasks' },
     { action: 'mail', keys: '⌘2', label: 'Mail' },
     { action: 'services', keys: '⌘3', label: 'Services' },

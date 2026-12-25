@@ -85,6 +85,8 @@ test('the context meter says how full a chat is, and stands out once it is nearl
     expect(logic.contextMeter({ used: 119_999, limit: 150_000 })?.high).toBe(false);
     expect(logic.contextMeter({ used: 120_000, limit: 150_000 })?.high).toBe(true);
     expect(logic.contextMeter({ used: 149_999, limit: 150_000 })?.label, 'not full yet').toBe('99%');
+    expect(logic.contextMeter({ used: 399_900, limit: 400_000 }), 'nor do its tokens say it is').toMatchObject({ label: '99%', used: '399k of 400k tokens' });
+    expect(logic.contextMeter({ used: 400_000, limit: 400_000 })).toMatchObject({ label: '100%', used: '400k of 400k tokens' });
     expect(logic.contextMeter({ used: 200_000, limit: 150_000 })?.percent, 'never past full').toBe(100);
     expect(logic.contextMeter({ used: 63_000, limit: null }), 'a model of unknown size').toEqual({ label: '63k', used: '63k tokens in this chat', percent: null, high: false });
 });
@@ -350,6 +352,13 @@ test('a working agent is thinking before its first word and after each tool resu
     expect(logic.activity([...asked, thought('', { live: true })], 'working')?.key).toBe('thinking:1');
     expect(logic.activity([...asked, thought('Hmm', { duration_ms: 4000 })], 'working')?.kind).toBe('thinking');
     expect(logic.activityText(logic.activity([...asked, call('Bash', 'ls', 'a.txt')], 'working')!)).toBe('Thinking…');
+});
+
+test('a working agent says when its chat is being summarized', () => {
+    const entries: Entry[] = [{ kind: 'user', text: 'Go' }, call('Bash', 'ls', 'a.txt')];
+    expect(logic.activityText(logic.activity(entries, 'working', true)!)).toBe('Summarizing the chat to make room…');
+    expect(logic.activity(entries, 'needs_you', true)?.kind, 'a question for the user comes first').toBe('waiting');
+    expect(logic.activity(entries, 'idle', true)).toBeNull();
 });
 
 test('a working agent is writing while its reply grows', () => {
@@ -788,20 +797,13 @@ test('a message takes a few small images of known types, and says why it left ot
     expect(crowded.problem).toMatch(/Up to 6 images/);
 });
 
-test('a pull request shows its number, and whether it was merged or closed', () => {
-    const opened = { pull_request: 'https://github.com/acme/app/pull/7' };
-    expect(logic.pullRequestLabel(opened)).toBe('#7');
-    expect(logic.pullRequestLabel({ ...opened, pull_request_watch: { state: 'MERGED', seen: [] } })).toBe('#7 · Merged');
-    expect(logic.pullRequestLabel({ ...opened, pull_request_watch: { state: 'OPEN', seen: [] } })).toBe('#7');
-});
-
 test('a task whose pull request was merged or closed offers to be archived until it is', () => {
     const opened = { pull_request: 'https://github.com/acme/app/pull/7', archived: null };
     expect(logic.pullRequestEnding(opened)).toBe(null);
-    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'OPEN', seen: [] } })).toBe(null);
-    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'MERGED', seen: [] } })).toBe('Its pull request was merged.');
-    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'CLOSED', seen: [] } })).toBe('Its pull request was closed without being merged.');
-    expect(logic.pullRequestEnding({ ...opened, archived: { at: '2026-12-21T10:00:00+01:00', work: null }, pull_request_watch: { state: 'MERGED', seen: [] } })).toBe(null);
+    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'OPEN' } })).toBe(null);
+    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'MERGED' } })).toBe('Its pull request was merged.');
+    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'CLOSED' } })).toBe('Its pull request was closed without being merged.');
+    expect(logic.pullRequestEnding({ ...opened, archived: { at: '2026-12-21T10:00:00+01:00', work: null }, pull_request_watch: { state: 'MERGED' } })).toBe(null);
 });
 
 test('comments on the diff go to the agent with their file, line and code', () => {
@@ -1192,7 +1194,7 @@ test('the finish row does the usual next step: a pull request, a push to an open
     expect(logic.finishStep(own, true), 'nowhere to push to without a project').toEqual({ action: 'commit', label: 'Commit' });
     expect(logic.finishStep(agent({ role: 'worker' }), false)).toEqual({ action: 'merge', label: 'Commit & merge' });
     for (const state of ['MERGED', 'CLOSED']) {
-        expect(logic.finishStep({ ...own, pull_request: url, pull_request_watch: { state, seen: [] } }, false).action, `never pushes to a ${state} pull request`).toBe('commit');
+        expect(logic.finishStep({ ...own, pull_request: url, pull_request_watch: { state } }, false).action, `never pushes to a ${state} pull request`).toBe('commit');
     }
 });
 

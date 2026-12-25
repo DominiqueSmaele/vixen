@@ -181,7 +181,13 @@ impl AgentManager {
             if let (Some(url), Some(this)) = (agent.pull_request.clone().filter(|_| open), self.this.upgrade()) {
                 let (launch, base, id) = (self.launch.clone(), base.clone(), agent.id.clone());
                 std::thread::spawn(move || {
-                    if let Err(error) = retarget(launch.wait(), &url, &base) {
+                    let aimed = retarget(launch.wait(), &url, &base);
+                    if aimed.is_ok() {
+                        // Whether it conflicted was with its old base.
+                        let _ = this.note_quietly(&id, |saved| saved.agent.pull_request_watch.moved());
+                        this.emit_agent(&id);
+                    }
+                    if let Err(error) = aimed {
                         let _ = this.note(&id, format!("Vixen couldn't aim its pull request at {base}, so it still shows the old base. Change its base on GitHub. {error}"), true);
                         this.emit_agent(&id);
                     }
@@ -432,9 +438,13 @@ impl AgentManager {
         self.settling.lock().unwrap().contains(id)
     }
 
-    /// A task's branch was pushed: what it replaced on origin is gone now.
+    /// A task's branch was pushed: what it replaced on origin is gone now, and what's known of its
+    /// pull request is about the commits before.
     pub(super) fn pushed(&self, id: &str) {
-        let _ = self.update(id, |saved| saved.agent.restack.replaces = None);
+        let _ = self.update(id, |saved| {
+            saved.agent.restack.replaces = None;
+            saved.agent.pull_request_watch.moved();
+        });
     }
 }
 

@@ -14,12 +14,12 @@
 //! - Saves happen one at a time, so of two at once the second finds the file changed.
 //! - What the file holds never goes into an error message: it holds secrets.
 
-use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::replace_file::Replacement;
 
 /// The file's name, in the project's folder.
 pub const NAME: &str = ".env";
@@ -30,7 +30,6 @@ const NEW_MODE: u32 = 0o600;
 
 /// One save at a time, in any project: the check and the rename go together.
 static SAVING: Mutex<()> = Mutex::new(());
-static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 #[ts(export)]
@@ -92,24 +91,13 @@ fn current(path: &Path) -> Result<Option<String>, String> {
 fn replace(target: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     let folder = target.parent().ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "the .env has no folder"))?;
     let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let temporary = folder.join(format!("{name}.vixen-{}-{}.tmp", std::process::id(), TEMPORARY.fetch_add(1, Ordering::Relaxed)));
-    let written = (|| {
-        let mut file: File = OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary)?;
-        // The umask may have taken bits away from what the old file had.
-        file.set_permissions(Permissions::from_mode(mode))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, target)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    written
+    Replacement::write(folder, &name, mode, |file| file.write_all(bytes))?.replace(target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::Permissions;
 
     fn folder(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("vixen-project-env-{name}-{}", std::process::id()));

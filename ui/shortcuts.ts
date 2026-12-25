@@ -189,7 +189,7 @@ function showShortcuts(): void {
     shortcutState.editing = null;
     void showDialog({
         title: 'Keyboard shortcuts',
-        body: '<p class="shortcut-intro">Click a shortcut, then press its new keys.</p><div id="shortcut-editor"></div>',
+        body: '<p class="shortcut-intro">Click a shortcut, then press its new keys. In an empty message box, ↑ and ↓ bring back what you sent.</p><div id="shortcut-editor"></div>',
         actions: [{ label: 'Done', value: null }],
     }).finally(() => {
         shortcutState.showing = false;
