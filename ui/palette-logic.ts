@@ -8,6 +8,7 @@ import type { FoundProject } from './rust/FoundProject.ts';
 import type { ProjectAction } from './rust/ProjectAction.ts';
 import type { Project } from './rust/Project.ts';
 import { keysOfAction } from './actions-logic.ts';
+import { returnTime, snoozeChoices } from './hold-logic.ts';
 import type { SettingRow } from './settings-search-logic.ts';
 import type { Shortcuts } from './shortcuts-logic.ts';
 
@@ -18,6 +19,8 @@ export type Target =
     | { kind: 'task'; id: string }
     | { kind: 'entry'; id: string; entry: number }
     | { kind: 'run-action'; id: string }
+    /** Put the task on hold, until a time or without one, or bring it back. */
+    | { kind: 'hold'; id: string; until: Date | null | 'back' }
     | { kind: 'code-map'; id: string; name: string }
     | { kind: 'setting'; row: SettingRow }
     | { kind: 'found'; path: string }
@@ -108,8 +111,24 @@ function speaker(who: string): string {
     return who;
 }
 
+/** Putting the open task on hold, snoozing it, or bringing it back; nothing while it's busy. */
+function holdItems(id: string, held: boolean, canHold: boolean, shortcut: string, now = new Date()): Item[] {
+    const item = (key: string, label: string, hint: string, keys: string, until: Date | null | 'back'): Item => ({
+        key: `hold:${key}`,
+        group: 'This task',
+        label,
+        hint,
+        shortcut: keys,
+        target: { kind: 'hold', id, until },
+    });
+    if (held) return [item('back', 'Bring back', '', shortcut, 'back')];
+    if (!canHold) return [];
+    const snoozes = snoozeChoices(now).map(({ label, until }) => item(label, `Snooze: ${label.toLowerCase().replace('monday', 'Monday')}`, returnTime(until, now), '', until));
+    return [item('on', 'Put on hold', 'Until you bring it back', shortcut, null), ...snoozes];
+}
+
 /**
- * What ⌘K offers: the project's actions for the open task, Vixen's own, a new task in each
+ * What ⌘K offers: the project's actions for the open task, what `taskItems` do with it, Vixen's own, a new task in each
  * project, and the tasks themselves. Archived tasks, and the places in conversations that
  * mention the query, only show for a search. So do `settings`, the few that match it: they come
  * last, and always fit.
@@ -123,6 +142,7 @@ function mainItems(
     hits: ConversationHit[] = [],
     ownActions: ProjectAction[] = [],
     settings: Item[] = [],
+    taskItems: Item[] = [],
 ): Item[] {
     const actions = actionsWith(shortcuts);
     const ownItems = ownActions.map((action): Item => ({
@@ -143,7 +163,7 @@ function mainItems(
         target: { kind: 'project', id: project.id },
     }));
     const newest = [...agents].sort((a, b) => b.created_at.localeCompare(a.created_at));
-    const taskItems: Item[] = newest.map((agent) => ({
+    const tasks: Item[] = newest.map((agent) => ({
         key: `task:${agent.id}`,
         group: 'Tasks',
         label: agent.title || 'Untitled task',
@@ -151,7 +171,7 @@ function mainItems(
         shortcut: '',
         target: { kind: 'task', id: agent.id },
     }));
-    if (!query.trim()) return [...ownItems, ...actions, ...projectItems, ...taskItems.slice(0, RECENT_TASKS)];
+    if (!query.trim()) return [...ownItems, ...actions, ...taskItems, ...projectItems, ...tasks.slice(0, RECENT_TASKS)];
     const codeMapItems: Item[] = projects.map((project) => ({
         key: `code-map:${project.id}`,
         group: 'Projects',
@@ -187,9 +207,10 @@ function mainItems(
     // conversations were found by every word already, so they keep their order: newest task first.
     return [
         ...narrow(ownItems, query),
+        ...narrow(taskItems, query),
         ...narrow(actions, query),
         ...narrow([...projectItems, ...codeMapItems], query),
-        ...narrow(taskItems, query),
+        ...narrow(tasks, query),
         ...narrow(archivedItems, query),
         ...hitItems,
     ]
@@ -259,4 +280,4 @@ function move(index: number, step: number, count: number): number {
     return (((index + step) % count) + count) % count;
 }
 
-export const Palette = { addItems, isPath, mainItems, move, narrow, score, speaker, splitPath };
+export const Palette = { addItems, holdItems, isPath, mainItems, move, narrow, score, speaker, splitPath };

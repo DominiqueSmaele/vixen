@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Agent, AgentManager, AgentStatus, Alert, Entry, Role, git, pull_request};
+use super::{Agent, AgentManager, AgentStatus, Alert, Entry, Role, Sender, git, hold, pull_request};
 
 /// How many reviews may ask for changes before Vixen leaves the merge to the user.
 pub const MAX_ROUNDS: u32 = 3;
@@ -184,6 +184,10 @@ impl AgentManager {
         {
             return;
         }
+        // On hold, it takes this step once it's back.
+        if self.leaves_step(id) {
+            return;
+        }
         // Its stack changes its branch first, which said what got in the way if it couldn't.
         if !agent.restack.is_empty() || self.waits_for_workers(&agent) {
             return;
@@ -216,7 +220,7 @@ impl AgentManager {
             if looking || self.is_being_reviewed(id) {
                 return;
             }
-            match self.review(id) {
+            match self.start_review(id) {
                 Ok(reviewer) => {
                     let _ = self.update(id, |saved| {
                         let wish = &mut saved.agent.merge_when_ready;
@@ -226,7 +230,7 @@ impl AgentManager {
                     self.say(id, "A reviewer looks at the changes before Vixen merges them.", false);
                 }
                 // The user started one since the check above: wait for it as above.
-                Err(_) if self.is_being_reviewed(id) => {}
+                Err(_) if self.is_being_reviewed(id) || self.leaves_step(id) => {}
                 Err(error) => self.give_up(id, &format!("Vixen couldn't start a reviewer: {error}")),
             }
             return;
@@ -241,7 +245,7 @@ impl AgentManager {
         let still = self.agent(id).is_ok_and(|now| now.status == AgentStatus::Idle && now.limit_wait.is_none() && now.merge_when_ready.on);
         let worktree = agent.worktree.clone();
         let now = tokio::task::spawn_blocking(move || git::fingerprint(&worktree).ok()).await.ok().flatten();
-        if !still || now.as_ref() != Some(&files) {
+        if !still || now.as_ref() != Some(&files) || self.leaves_step(id) {
             return;
         }
 
@@ -278,6 +282,10 @@ impl AgentManager {
         let Ok(review) = self.agent(reviewer) else { return };
         let Some(author) = review.parent_id.clone() else { return };
         let Ok(task) = self.agent(&author) else { return };
+        // Its verdict is taken once the task is back from hold.
+        if self.leaves_step(&author) {
+            return;
+        }
         if task.merge_when_ready.reviewer.as_deref() != Some(reviewer) || !task.merge_when_ready.on {
             self.review_over(&author, reviewer);
             return;
@@ -307,7 +315,20 @@ impl AgentManager {
             self.give_up(&author, &format!("The reviewer asked for changes {MAX_ROUNDS} times. Merging is over to you."));
             return;
         }
-        if let Err(error) = self.send_review(reviewer) {
+        if let Err(error) = self.pass_review(reviewer, Sender::ByItself) {
+            // Put on hold just now: the verdict is taken again once it's back.
+            if error == hold::HELD {
+                let _ = self.update(&author, |saved| {
+                    let wish = &mut saved.agent.merge_when_ready;
+                    wish.rounds = wish.rounds.saturating_sub(1);
+                    wish.reviewer = Some(reviewer.to_string());
+                });
+                // Back already: nothing else would take it.
+                if !self.leaves_step(&author) {
+                    self.ready(reviewer);
+                }
+                return;
+            }
             self.give_up(&author, &format!("Vixen couldn't pass the review on: {error}"));
         }
     }
@@ -345,7 +366,7 @@ impl AgentManager {
         let Some(_finishing) = self.start_finishing(id) else { return false };
         let Ok(agent) = self.agent(id) else { return false };
         let wish = agent.merge_when_ready.clone();
-        if !wish.on || agent.status != AgentStatus::Idle || agent.limit_wait.is_some() || wish.pushed.is_none() || view["state"] != "OPEN" {
+        if !wish.on || agent.status != AgentStatus::Idle || agent.limit_wait.is_some() || self.is_on_hold(id) || wish.pushed.is_none() || view["state"] != "OPEN" {
             return false;
         }
         // Until its branch changed as its stack asks, the pull request may still hold a
@@ -467,6 +488,7 @@ impl AgentManager {
         if let Ok(title) = self.with_agent(id, |saved| saved.agent.title.clone()) {
             self.host.notify(Alert::NeedsYou, &title, why);
         }
+        self.needs_a_look(id);
         self.emit_agent(id);
     }
 

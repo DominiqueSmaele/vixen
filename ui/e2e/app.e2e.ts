@@ -3452,6 +3452,8 @@ test('the title of a task opens a menu to rename it, name it again, pin it and c
         'Find in Conversation…',
         'New Agent on main',
         'Pin',
+        'Put on Hold',
+        'Snooze…',
         'Mark Unread',
         'Rename…',
         'Regenerate Title',
@@ -3487,6 +3489,81 @@ test('the title of a task opens a menu to rename it, name it again, pin it and c
     await page.click('.crumb-menu');
     await page.clickText('.context-item', 'New Agent on main');
     await page.waitFor(`document.querySelector('#new-task-heading')`, 'a new task');
+});
+
+test('a task is put on hold and snoozed from its menus, ⌘K and the keyboard, and comes back', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    const held = '.task-group-held .task-card[data-agent="ready"]';
+
+    // The open task goes to a group of its own, which shows it while it's open.
+    await page.click('.crumb-menu');
+    await page.clickText('.context-item', 'Put on Hold');
+    await page.waitFor(`document.querySelector('${held}')?.innerText.includes('On hold')`, 'the task on hold');
+    expect(await page.text('.status-line')).toContain('On hold until you bring it back.');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    await page.click('.status-line [data-action="bring-back"]');
+    await page.waitFor(`!document.querySelector('.task-group-held') && !document.querySelector('.status-line')`, 'the task to be back');
+
+    // Snooze offers its times where the menu was.
+    await page.click('.crumb-menu');
+    await page.clickText('.context-item', 'Snooze…');
+    await page.waitFor(`document.querySelector('.context-item')?.innerText.includes('In 1 Hour')`, 'the times');
+    expect(await page.clipped('.context-menu')).toEqual([]);
+    await page.clickText('.context-item', 'Tomorrow Morning');
+    await page.waitFor(`document.querySelector('${held} .card-status')?.innerText.includes('Tomorrow')`, 'when it comes back');
+    expect(await page.text('.status-line')).toContain('Snoozed until tomorrow');
+    await page.click('.crumb-menu');
+    expect(await menuLabels(page)).toContain('Bring Back');
+    expect(await menuLabels(page)).not.toContain('Snooze…');
+    await page.press('Escape');
+
+    // The same keys bring it back and put it on hold.
+    await page.press('h', { meta: true, shift: true });
+    await page.waitFor(`!document.querySelector('.task-group-held')`, 'the keys to bring it back');
+    await page.press('h', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('${held}')`, 'the keys to put it on hold');
+
+    // With no task open, the group is closed until it's opened.
+    await page.press('n', { meta: true });
+    await page.waitFor(`document.querySelector('.task-group-held') && !document.querySelector('${held}')`, 'the closed group');
+    await page.click('[data-toggle-group="held"]');
+    await page.click(held);
+    await page.press('k', { meta: true });
+    await page.type('bring back');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Bring back')`, '⌘K to offer it');
+    await page.press('Enter');
+    await page.waitFor(`!document.querySelector('.task-group-held')`, '⌘K to bring it back');
+    await page.press('k', { meta: true });
+    await page.type('snooze monday');
+    await page.press('Enter');
+
+    const calls = await page.calls('hold_agent');
+    expect(calls.map((call) => [call.id, !!call.until])).toEqual([
+        ['ready', false],
+        ['ready', true],
+        ['ready', false],
+        ['ready', true],
+    ]);
+    expect((await page.calls('bring_back_agent')).length).toBe(3);
+});
+
+test('a working task can’t be put on hold, and a worker says it is on hold with its lead', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Busy', status: 'working', running: true });
+    const lead = agent({ id: 'lead', project_id: 'shop', title: 'Lead', role: 'lead', on_hold: { at: '2026-12-15T09:00:00+01:00', until: null } });
+    const worker = agent({ id: 'worker', project_id: 'shop', title: 'Worker', role: 'worker', parent_id: 'lead' });
+    const page = await open({ agents: [busy, lead, worker], transcripts: { busy: [], lead: [], worker: [] } });
+    await openTask(page, 'busy');
+    await page.click('.crumb-menu');
+    const disabled = `[...document.querySelectorAll('.context-item:disabled')].map((item) => item.innerText.trim())`;
+    expect(await page.eval<string[]>(disabled)).toEqual(expect.arrayContaining(['Snooze…']));
+    await page.press('Escape');
+
+    await page.click('[data-toggle-group="held"]');
+    await page.click('.task-card[data-agent="worker"]');
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('On hold')`, 'the worker to say so');
+    await page.emit('agent-changed', { ...lead, on_hold: null });
+    await page.waitFor(`!document.querySelector('.status-line')`, 'it to be back with its lead');
 });
 
 test('a task marked unread stays so while it is open, until it is opened again', async () => {

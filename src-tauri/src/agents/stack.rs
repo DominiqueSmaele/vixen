@@ -236,8 +236,9 @@ impl AgentManager {
     /// said once in its conversation.
     pub(super) async fn settle_when_idle(&self, id: &str) {
         let Ok(agent) = self.agent(id) else { return };
-        // An archived task has no worktree to change: restoring it settles it.
-        if agent.restack.is_empty() || busy(&agent) || agent.archived.is_some() {
+        // An archived task has no worktree to change: restoring it settles it. So does bringing
+        // back one on hold, whose files stay as they are.
+        if agent.restack.is_empty() || busy(&agent) || agent.archived.is_some() || self.is_on_hold(id) {
             self.refresh_standing(id);
             return;
         }
@@ -349,7 +350,7 @@ impl AgentManager {
         }
         // Marked, nothing can start it working now; it might have started meanwhile.
         let agent = self.agent(id)?;
-        if busy(&agent) {
+        if busy(&agent) || (!for_finishing && self.is_on_hold(id)) {
             return Ok(true);
         }
         if let Some(dropped) = agent.restack.drop.clone() {

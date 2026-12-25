@@ -57,7 +57,9 @@ impl AgentManager {
     }
 
     /// Have a finished task ask to be looked at again.
+    /// On hold, it comes back.
     pub fn mark_unseen(&self, id: &str) -> Result<(), String> {
+        self.take_off_hold(id)?;
         self.arrange(id, |agent| {
             if !matches!(agent.status, AgentStatus::Idle | AgentStatus::Failed) {
                 return Err("Wait for the task to finish before marking it unread.".into());
