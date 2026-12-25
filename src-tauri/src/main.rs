@@ -4,6 +4,7 @@ mod clock;
 mod code_map;
 mod coding_agents;
 mod config;
+mod dictation;
 mod engine;
 mod hub;
 mod instance;
@@ -1568,7 +1569,13 @@ async fn remove_browser(browser: State<'_, Arc<browser::Browser>>) -> Result<bro
 }
 
 #[tauri::command]
-fn save_preferences(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>, preferences: Preferences) -> Result<(), String> {
+fn save_preferences(
+    app: AppHandle,
+    state: State<AppState>,
+    manager: State<Arc<AgentManager>>,
+    dictation: State<dictation::Dictation>,
+    preferences: Preferences,
+) -> Result<(), String> {
     {
         let mut config = state.config.lock().unwrap();
         preferences.validate(&config.providers)?;
@@ -1576,8 +1583,44 @@ fn save_preferences(app: AppHandle, state: State<AppState>, manager: State<Arc<A
         config.preferences = Preferences { coding_agents_mcp: config.preferences.coding_agents_mcp, ..preferences.clone() };
         config.try_save()?;
     }
+    if !preferences.dictation {
+        dictation.cancel();
+    }
     apply_preferences(&app, &manager, &preferences);
     Ok(())
+}
+
+/// Start dictating in the message box, in a recording the window calls `session`. Answers once
+/// the microphone is on, or with false when it was stopped before that.
+#[tauri::command]
+async fn start_dictation(state: State<'_, AppState>, dictation: State<'_, dictation::Dictation>, session: String) -> Result<bool, String> {
+    let (on, language) = {
+        let preferences = &state.config.lock().unwrap().preferences;
+        (preferences.dictation, preferences.dictation_language.clone())
+    };
+    if !on {
+        return Err("Switch on Dictation in Settings › General first.".into());
+    }
+    dictation.start(session, language).await
+}
+
+/// Close the microphone; with `keep_last_words`, what was just said still comes.
+#[tauri::command]
+fn stop_dictation(dictation: State<dictation::Dictation>, session: String, keep_last_words: bool) {
+    dictation.stop(session, keep_last_words);
+}
+
+/// The languages Settings offers for dictation.
+#[tauri::command]
+async fn dictation_languages(dictation: State<'_, dictation::Dictation>) -> Result<Vec<dictation::DictationLanguage>, String> {
+    dictation.languages().await
+}
+
+/// The window can't show that it's listening any more, so it stops.
+fn stop_listening(app: &AppHandle) {
+    if let Some(dictation) = app.try_state::<dictation::Dictation>() {
+        dictation.cancel();
+    }
 }
 
 /// Vixen's settings, where the coding agents switch and what it made are kept.
@@ -2137,6 +2180,10 @@ fn main() {
             let manager = ServiceManager::new(Arc::new(services::TauriEvents(app.handle().clone())), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
             app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: Arc::default() });
+            let listener = app.handle().clone();
+            app.manage(dictation::Dictation::new(move |heard| {
+                let _ = listener.emit("dictation-heard", heard);
+            }));
             let announcer = app.handle().clone();
             let browser = browser::Browser::new(
                 data_dir.join("browser"),
@@ -2250,10 +2297,19 @@ fn main() {
             Ok(())
         })
         // Closing the window keeps the app (and its servers) running in the menu bar.
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
+                stop_listening(window.app_handle());
                 let _ = window.hide();
+            }
+            WindowEvent::Destroyed => stop_listening(window.app_handle()),
+            _ => {}
+        })
+        // A page that loads again no longer knows of a recording the one before it started.
+        .on_page_load(|webview, page| {
+            if page.event() == tauri::webview::PageLoadEvent::Started {
+                stop_listening(webview.app_handle());
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -2439,6 +2495,9 @@ fn main() {
             open_agent_in,
             get_settings,
             save_preferences,
+            start_dictation,
+            stop_dictation,
+            dictation_languages,
             add_provider,
             save_provider,
             remove_provider,
@@ -2460,6 +2519,8 @@ fn main() {
     app.run(|app, event| match event {
         RunEvent::Reopen { .. } => show_main_window(app),
         RunEvent::Exit => {
+            // First: stopping the rest can take seconds.
+            stop_listening(app);
             app.state::<Arc<AgentManager>>().stop_all();
             app.state::<Arc<browser::Browser>>().stop_now();
             app.state::<Arc<webhooks::Webhooks>>().switch_off();

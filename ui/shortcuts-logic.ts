@@ -18,6 +18,7 @@ export type Action =
     | 'previous-task'
     | 'stop'
     | 'focus-message'
+    | 'dictate'
     | 'find-task'
     | 'find-in-task'
     | 'pin-task'
@@ -40,6 +41,7 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'new-task', keys: '⌘N', label: 'New task' },
     { action: 'palette', keys: '⌘K', label: 'Start, open or find anything' },
     { action: 'focus-message', keys: '⌘L', label: 'Write a message' },
+    { action: 'dictate', keys: '⇧⌘D', label: 'Dictate the message, or stop' },
     { action: 'find-task', keys: '⌘F', label: 'Search tasks (in Mail, Webhooks and Settings: search them)' },
     { action: 'find-in-task', keys: '⇧⌘F', label: 'Find in the conversation' },
     { action: 'pin-task', keys: '⇧⌘P', label: 'Pin or unpin the task' },

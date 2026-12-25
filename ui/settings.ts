@@ -7,6 +7,7 @@ import { agentState } from './agents.ts';
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
 import type { ClientStatus } from './rust/ClientStatus.ts';
 import type { CliView } from './rust/CliView.ts';
+import type { DictationLanguage } from './rust/DictationLanguage.ts';
 import type { CodingToolView } from './rust/CodingToolView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
@@ -83,6 +84,8 @@ type SettingsState = {
     cleaningUp: boolean;
     askingAge: boolean;
     cleanUpPreview: CleanUpPreview | null;
+    /** What macOS can dictate in; empty until it has said. */
+    dictationLanguages: DictationLanguage[];
 };
 
 /** A choice in a dropdown or segmented control. */
@@ -117,6 +120,7 @@ const settingsState: SettingsState = {
     askingAge: false,
     /** What Vixen deletes by itself, and which old tasks it keeps; null while it never does. */
     cleanUpPreview: null,
+    dictationLanguages: [],
 };
 
 const MAX_MODEL_GROUPS = 150;
@@ -343,6 +347,21 @@ function lookRowsHtml(preferences: Preferences): string {
     );
 }
 
+function dictationRowsHtml(preferences: Preferences): string {
+    const on = preferences.dictation ?? true;
+    const language = preferences.dictation_language ?? '';
+    const words = 'microphone voice speech speak talk transcribe';
+    return (
+        rowHtml('Dictate messages', 'What you say stays on this Mac.', toggleHtml('dictation', on), { words }) +
+        (on
+            ? rowHtml('Language', '', dropdownHtml('dictation_language', language, Settings.dictationLanguages(settingsState.dictationLanguages, language)), {
+                  key: 'dictation-language',
+                  words,
+              })
+            : '')
+    );
+}
+
 function generalSectionHtml(view: SettingsView): string {
     const options = (values: string[]): Option[] => values.map((value) => ({ value, label: value }));
     return (
@@ -372,6 +391,7 @@ function generalSectionHtml(view: SettingsView): string {
             rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', view.preferences.editor, options(view.editors)), { words: 'ide code editor' }) +
                 rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', view.preferences.terminal, options(view.terminals)), { words: 'shell console' }),
         ) +
+        sectionHtml('Dictation', dictationRowsHtml(view.preferences)) +
         sectionHtml(
             'Updates',
             rowHtml('Check automatically', 'Download new versions in the background.', toggleHtml('check_for_updates', view.preferences.check_for_updates ?? true), {
@@ -2190,6 +2210,8 @@ async function initSettings(): Promise<void> {
     renderSettings();
     announceProviders();
     void waitForClaudePath();
+    settingsState.dictationLanguages = await invoke<DictationLanguage[]>('dictation_languages').catch(() => []);
+    if (settingsState.section === 'general') renderSettings();
 }
 
 // ---- Right-click menus ----------------------------------------------------------------------

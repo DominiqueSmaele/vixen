@@ -502,6 +502,7 @@ function setView(view: string): void {
     state.view = view;
     document.querySelectorAll<HTMLElement>('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
     document.querySelectorAll('.view').forEach((section) => section.classList.toggle('active', section.id === `view-${view}`));
+    window.dispatchEvent(new CustomEvent('vixen:view-changed', { detail: view }));
 }
 
 function renderCounts() {
