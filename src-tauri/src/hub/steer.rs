@@ -1,14 +1,15 @@
 //! Points agents at the code map at the moment they read a lot of code without it. Told only in
 //! their instructions, agents mostly print long files anyway, and what they print is sent
 //! again with every later turn. So a long code file read whole comes back as its outline, and
-//! a shell command that printed a lot of code says what would have cost less.
+//! a shell command that printed hundreds of lines of a file says what would have cost less. One
+//! that printed the few dozen lines it needed gets no advice: a lookup would cost as much.
 //!
 //! What an agent asked for precisely is never held back: Read with an offset or a limit, and
 //! what a command printed, always come through whole. Where the map has no answer (it's off,
 //! slow, or doesn't know the file), the tool's own answer stays as it was.
 
 use super::{Hub, code};
-use crate::code_map::{Snapshot, lookup};
+use crate::code_map::{Snapshot, lookup, printed};
 use crate::engine::tools::Outcome;
 use serde_json::Value;
 use std::time::Duration;
@@ -45,7 +46,7 @@ pub async fn steer(hub: &Hub, agent: &str, name: &str, input: &Value, outcome: O
 fn wants_steering(name: &str, input: &Value, outcome: &Outcome) -> bool {
     let steerable = match name {
         "Read" => !outcome.is_error && input["offset"].is_null() && input["limit"].is_null(),
-        "Bash" => input["command"].as_str().is_some_and(lookup::prints_files),
+        "Bash" => input["command"].as_str().is_some_and(printed::prints_files),
         _ => false,
     };
     steerable && outcome.image.is_none() && outcome.output.chars().count() > LONG
@@ -62,11 +63,8 @@ fn steered(snapshot: &Snapshot, name: &str, input: &Value, mut outcome: Outcome)
         }
         return outcome;
     }
-    let files = lookup::files_named(snapshot, input["command"].as_str().unwrap_or_default());
-    if let Some(first) = files.first() {
-        outcome.output.push_str(&format!(
-            "\n\n[Vixen: this printed a lot of code, which stays in your context for every later turn. Next time, get only what you need: code_symbols gives the code of definitions by name, several at once, and code_outline on {first} lists what it defines.]"
-        ));
+    if let Some(advice) = printed::advice(snapshot, input["command"].as_str().unwrap_or_default()) {
+        outcome.output.push_str(&format!("\n\n[Vixen: {advice}]"));
     }
     outcome
 }
@@ -86,7 +84,8 @@ mod tests {
         assert!(!wants_steering("Read", &json!({"file_path": "a.rs", "limit": 2000}), &long()));
         assert!(!wants_steering("Read", &json!({"file_path": "a.rs"}), &fail("x".repeat(LONG + 1))));
         assert!(wants_steering("Bash", &json!({"command": "cd src && sed -n 1,900p a.rs"}), &long()));
-        assert!(!wants_steering("Bash", &json!({"command": "cargo test"}), &long()), "a build's output isn't code");
+        assert!(!wants_steering("Bash", &json!({"command": "cargo test 2>&1 | tail -900"}), &long()), "a build's output isn't code, and doesn't wait for the map");
+        assert!(!wants_steering("Bash", &json!({"command": "sed -n 1,20p a.rs"}), &ok("x".repeat(LONG))));
         assert!(!wants_steering("Grep", &json!({"pattern": "a"}), &long()));
     }
 }

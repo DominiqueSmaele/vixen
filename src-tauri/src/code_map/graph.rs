@@ -3,6 +3,7 @@
 
 use super::Snapshot;
 use super::imports::Files;
+use super::languages::Kind;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -22,7 +23,7 @@ pub struct GraphFile {
     pub lines: u32,
     /// What the file says it is for.
     pub about: Option<String>,
-    /// Its own definitions, not what's inside them.
+    /// Its own definitions, not what's inside them, nor tests with a title.
     pub definitions: Vec<GraphDefinition>,
 }
 
@@ -112,7 +113,7 @@ fn graph_of(snapshot: &Snapshot, most: usize) -> CodeGraph {
                     .symbols
                     .symbols
                     .iter()
-                    .filter(|symbol| symbol.parent.is_none())
+                    .filter(|symbol| symbol.parent.is_none() && symbol.kind != Kind::Test)
                     .take(MAX_DEFINITIONS)
                     .map(|symbol| GraphDefinition { name: symbol.name.clone(), kind: symbol.kind.name().to_string(), line: symbol.name_line.max(symbol.start) })
                     .collect(),

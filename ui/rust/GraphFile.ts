@@ -18,6 +18,6 @@ lang: string, lines: number,
  */
 about: string | null, 
 /**
- * Its own definitions, not what's inside them.
+ * Its own definitions, not what's inside them, nor tests with a title.
  */
 definitions: Array<GraphDefinition>, };

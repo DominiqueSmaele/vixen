@@ -17,6 +17,7 @@ mod imports;
 pub mod languages;
 mod links;
 pub mod lookup;
+pub mod printed;
 pub mod search;
 
 use languages::{FileSymbols, Lang};
@@ -34,7 +35,7 @@ const MAX_FILE_BYTES: u64 = 512 * 1024;
 /// The most files one map holds; a project with more is mapped up to there, in path order.
 const MAX_FILES: usize = 40_000;
 /// Raised whenever what the map takes from a file changes, so maps saved before are read again.
-const FORMAT: u32 = 7;
+const FORMAT: u32 = 8;
 /// A map is saved once this many files are new to it since it was last saved…
 const SAVE_AFTER_FILES: usize = 200;
 /// …or once this long has passed, so an agent's every edit doesn't write the whole map again.
