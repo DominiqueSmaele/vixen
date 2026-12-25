@@ -226,4 +226,12 @@ merge_method: string,
  * What new tasks' branches start with, which may be nothing. Older settings get `vixen/`,
  * as every branch had. Branches made before a change keep their names.
  */
-branch_prefix: string, };
+branch_prefix: string, 
+/**
+ * The message box has a button to dictate with. On in older settings too.
+ */
+dictation: boolean, 
+/**
+ * The language dictated in, such as `nl-BE`; empty, also in older settings, is the Mac's.
+ */
+dictation_language: string, };

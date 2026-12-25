@@ -51,6 +51,7 @@ Debug builds (`cargo tauri dev`, `npm run test:app`) keep their data in `~/Libra
 | `src-tauri/src/browser/` | The headless Chrome agents try their app in: download, the pipe to it, tabs, page outlines |
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
 | `src-tauri/src/code_map/` | The code map agents look things up in (`code_*` tools in `hub/code.rs`): tree-sitter grammars and queries per language, saved per project; `lookup.rs` answers by name, `links.rs` finds uses, tests and calls, `search.rs` answers questions, `printed.rs` tells which lines a shell command prints |
+| `src-tauri/src/dictation.rs` | Dictating in the message box: when the microphone is on; `dictation/apple.rs` is macOS's speech recognition |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
 | `src-tauri/src/services.rs` | Homebrew services |
 | `src-tauri/src/updates.rs` | Vixen updating itself from `updates/latest.json`, which `scripts/release.sh` writes |

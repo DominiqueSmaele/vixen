@@ -533,12 +533,12 @@ test('the + menu turns on Lead and Start after as chips that turn them off again
     expect((await page.calls('create_agent'))[0]).toMatchObject({ lead: false, after: 'ready' });
 });
 
-test('an open agent’s bar holds only the side question, the context, the model and send until its mode is changed', async () => {
+test('an open agent’s bar holds only the side question, the context, the model, the microphone and send until its mode is changed', async () => {
     const page = await open({}, { width: 1000, height: 700 });
     await openTask(page, 'ready');
     await page.waitFor(`document.querySelector('#agent-composer')`);
     const controls = await page.eval<number>(`document.querySelectorAll('#agent-composer .composer-bar :is(button, .dropdown)').length`);
-    expect(controls, 'the side question, the context meter, the model picker and send').toBe(6);
+    expect(controls, 'the side question, the context meter, the model picker, the microphone and send').toBe(7);
     await page.click('#model-slot [data-agent-model-menu]');
     await page.click('[data-agent-permission="default"]');
     await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the mode chip');
@@ -5536,4 +5536,167 @@ test('archiving the task closes the overlay and lists its side conversation as a
     await page.waitFor(`document.querySelector('#side-chat').hidden`, 'the overlay to close');
     await openTask(page, 'aside');
     expect(await page.text('.crumb-title')).toBe('Why two tables?');
+});
+
+// ---- Dictation ----------------------------------------------------------------------------
+
+/** Press the microphone and wait until it listens. Gives the recording's name. */
+async function dictate(page: Page): Promise<string> {
+    await page.click('[data-dictate]');
+    await page.waitFor(`document.querySelector('.dictate-button.listening')`, 'the microphone to be on');
+    return String((await page.calls('start_dictation')).at(-1)?.session);
+}
+
+const heard = (page: Page, session: string, text: string) => page.emit('dictation-heard', { session, text, ended: false, error: null });
+const message = (page: Page, box = '#agent-input') => page.eval<string>(`document.querySelector('${box}').value`);
+const listening = (page: Page) => page.visible('.dictate-button.listening');
+
+test('dictated words appear at the caret as they are recognised, and wait to be sent', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('#agent-input');
+    await page.type('Also now');
+    for (let step = 0; step < 3; step++) await page.press('ArrowLeft');
+    const session = await dictate(page);
+    expect(await page.text('.dictate-button')).toBe('Listening');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    await page.screenshot('dictation-listening');
+    await heard(page, session, 'check the');
+    expect(await message(page)).toBe('Also check the now');
+    await heard(page, session, 'check the mail');
+    expect(await message(page)).toBe('Also check the mail now');
+
+    await page.click('[data-dictate]');
+    expect(await listening(page)).toBe(false);
+    expect(await page.calls('stop_dictation')).toEqual([{ session, keepLastWords: true }]);
+    await heard(page, session, 'check the mail page');
+    await page.emit('dictation-heard', { session, text: null, ended: true, error: null });
+    await heard(page, session, 'check nothing');
+    expect(await message(page), 'the last words still come, and nothing after the end').toBe('Also check the mail page now');
+    expect(await page.calls('send_to_agent')).toEqual([]);
+
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to go');
+    expect((await page.calls('send_to_agent'))[0].text).toBe('Also check the mail page now');
+});
+
+test('the shortcut starts dictation in a new task, and Escape stops it', async () => {
+    const page = await open();
+    await page.click('#new-agent-input');
+    await page.press('d', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('.dictate-button.listening')`, 'the microphone to be on');
+    const session = String((await page.calls('start_dictation'))[0].session);
+    await heard(page, session, 'Build a shop');
+    expect(await message(page, '#new-agent-input')).toBe('Build a shop');
+    await page.press('Escape');
+    expect(await listening(page)).toBe(false);
+    expect(await page.calls('stop_dictation')).toEqual([{ session, keepLastWords: true }]);
+    expect(await page.calls('create_agent')).toEqual([]);
+});
+
+test('switching task stops the microphone, and late words land in no message', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    const session = await dictate(page);
+    await heard(page, session, 'for this task');
+    await openTask(page, 'looking');
+    expect(await page.calls('stop_dictation')).toEqual([{ session, keepLastWords: false }]);
+    await heard(page, session, 'for this task and more');
+    expect(await message(page)).toBe('');
+    expect(await listening(page)).toBe(false);
+    await openTask(page, 'ready');
+    expect(await message(page), 'what was there is kept').toBe('for this task');
+});
+
+test('late words after a stop do not follow the user to another task either', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    const session = await dictate(page);
+    await page.click('[data-dictate]');
+    await openTask(page, 'looking');
+    await heard(page, session, 'too late');
+    expect(await message(page)).toBe('');
+    expect((await page.calls('stop_dictation')).at(-1)).toEqual({ session, keepLastWords: false });
+});
+
+test('sending the message stops the microphone and drops late words', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    const session = await dictate(page);
+    await heard(page, session, 'ship it');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to go');
+    await heard(page, session, 'ship it now');
+    expect(await page.calls('stop_dictation')).toEqual([{ session, keepLastWords: false }]);
+    expect(await message(page)).toBe('');
+    expect(await listening(page)).toBe(false);
+});
+
+test('leaving the message box for mail, the changes or another window stops the microphone', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    const leave = [
+        () => page.click('.nav-item[data-view="mail"]'),
+        () => page.click('[data-agent-view="changes"]'),
+        () =>
+            page.eval(
+                `Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); delete document.hidden`,
+            ),
+    ];
+    for (const [index, go] of leave.entries()) {
+        const session = await dictate(page);
+        await go();
+        await page.waitFor(`window.vixenFake.callsOf('stop_dictation').length === ${index + 1}`, 'the microphone to stop');
+        expect((await page.calls('stop_dictation')).at(-1)).toEqual({ session, keepLastWords: false });
+        await page.press('1', { meta: true });
+        if (await page.visible('[data-agent-view="chat"]')) await page.click('[data-agent-view="chat"]');
+    }
+});
+
+test('stopping while macOS still asks for permission keeps the microphone off', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.eval(`window.vixenFake.hold('start_dictation')`);
+    await page.click('[data-dictate]');
+    await page.waitFor(`document.querySelector('.dictate-button.starting')`, 'the button to say it starts');
+    await page.press('Escape');
+    expect(await page.calls('stop_dictation')).toHaveLength(1);
+    await page.eval(`window.vixenFake.release('start_dictation')`);
+    await page.waitFor(`window.vixenFake.callsOf('stop_dictation').length === 2`, 'a microphone that came on after all to be stopped');
+    expect(await listening(page)).toBe(false);
+});
+
+test('dictation that can’t start or fails says why and leaves the message as it was', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    const toasts = () => page.eval<string[]>(`[...document.querySelectorAll('.toast.error')].map((toast) => { toast.remove(); return toast.innerText; })`);
+    await page.click('#agent-input');
+    await page.type('Kept');
+    const denied = 'Allow Vixen in System Settings › Privacy & Security › Microphone to dictate.';
+    await page.eval(`window.vixenFake.refuse('start_dictation', ${JSON.stringify(denied)}, 1)`);
+    await page.click('[data-dictate]');
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it can’t');
+    expect(await toasts()).toEqual([denied]);
+    expect(await page.visible('.dictate-button.off')).toBe(true);
+
+    const session = await dictate(page);
+    await page.emit('dictation-heard', { session, text: null, ended: true, error: 'Speech recognition stopped. Start dictation again.' });
+    expect(await toasts()).toEqual(['Speech recognition stopped. Start dictation again.']);
+    expect(await listening(page)).toBe(false);
+    expect(await message(page)).toBe('Kept');
+});
+
+test('dictation’s language is picked in Settings, and switching it off hides the button', async () => {
+    const page = await open();
+    expect(await page.visible('[data-dictate]')).toBe(true);
+    await page.press(',', { meta: true });
+    await page.click('[data-dropdown="dictation_language"]');
+    await page.click('[data-pref="dictation_language"][data-value="nl-BE"]');
+    await page.click('[data-toggle-pref="dictation"]');
+    const saved = (await page.calls('save_preferences')).at(-1)?.preferences as { dictation: boolean; dictation_language: string };
+    expect([saved.dictation, saved.dictation_language]).toEqual([false, 'nl-BE']);
+    await page.press('1', { meta: true });
+    expect(await page.visible('[data-dictate]')).toBe(false);
+    await page.press('d', { meta: true, shift: true });
+    expect(await page.calls('start_dictation')).toEqual([]);
 });

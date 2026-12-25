@@ -1,4 +1,5 @@
 use crate::agents::{ModelChoice, branches, pull_request::MERGE_METHODS, writing};
+use crate::dictation;
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -502,6 +503,10 @@ pub struct Preferences {
     /// What new tasks' branches start with, which may be nothing. Older settings get `vixen/`,
     /// as every branch had. Branches made before a change keep their names.
     pub branch_prefix: String,
+    /// The message box has a button to dictate with. On in older settings too.
+    pub dictation: bool,
+    /// The language dictated in, such as `nl-BE`; empty, also in older settings, is the Mac's.
+    pub dictation_language: String,
 }
 
 fn default_compact_at() -> String {
@@ -566,6 +571,8 @@ impl Default for Preferences {
             follow_pull_request_template: true,
             merge_method: "automatic".into(),
             branch_prefix: branches::DEFAULT_PREFIX.into(),
+            dictation: true,
+            dictation_language: String::new(),
         }
     }
 }
@@ -642,6 +649,9 @@ impl Preferences {
         check(&self.writing_style, writing::STYLES, "writing style")?;
         check(&self.merge_method, MERGE_METHODS, "way to merge")?;
         branches::check_prefix(&self.branch_prefix)?;
+        if !dictation::is_language(&self.dictation_language) {
+            return Err(format!("Unknown language for dictation: {}", self.dictation_language));
+        }
         if self.writing_instructions.chars().count() > writing::MAX_INSTRUCTIONS {
             return Err("Keep the writing instructions to 2,000 characters.".into());
         }
@@ -682,6 +692,7 @@ impl Preferences {
         keep_offered(&mut self.writing_style, &listed(writing::STYLES), defaults.writing_style);
         keep_offered(&mut self.merge_method, &listed(MERGE_METHODS), defaults.merge_method);
         keep_offered(&mut self.branch_prefix, &|prefix| branches::check_prefix(prefix).is_ok(), defaults.branch_prefix);
+        keep_offered(&mut self.dictation_language, &dictation::is_language, defaults.dictation_language);
         keep_offered(&mut self.diff_layout, &listed(DIFF_LAYOUTS), defaults.diff_layout);
         keep_offered(&mut self.diff_colors, &listed(DIFF_COLORS), defaults.diff_colors);
         keep_offered(&mut self.tool_calls, &listed(TOOL_CALLS), defaults.tool_calls);
@@ -1153,6 +1164,16 @@ mod tests {
         let mut newer: Preferences = serde_json::from_str(r#"{"diff_layout": "three_way", "diff_colors": "blue_orange"}"#).unwrap();
         assert!(newer.repair(&[]));
         assert_eq!((newer.diff_layout.as_str(), newer.diff_colors.as_str()), ("stacked", "blue_orange"));
+    }
+
+    #[test]
+    fn settings_from_before_dictation_have_it_on_in_the_macs_language() {
+        let saved: Preferences = serde_json::from_str(r#"{"appearance": "dark", "branch_prefix": "me/"}"#).unwrap();
+        assert_eq!((saved.dictation, saved.dictation_language.as_str(), saved.branch_prefix.as_str()), (true, "", "me/"));
+        let mut odd: Preferences = serde_json::from_str(r#"{"dictation": false, "dictation_language": "../nl"}"#).unwrap();
+        assert!(odd.validate(&[]).is_err());
+        assert!(odd.repair(&[]));
+        assert_eq!((odd.dictation, odd.dictation_language.as_str()), (false, ""));
     }
 
     #[test]

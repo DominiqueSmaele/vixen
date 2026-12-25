@@ -44,6 +44,7 @@
 - **Safe by default:** commands on Vixen's tools run in a sandbox that keeps writes inside the worktree (Codex uses its own). You set per-project allow and never rules, every turn is a checkpoint you can restore, and each agent has a spending limit.
 - **Work through the night:** a task the Claude limit stops goes on by itself once the limit resets, and queued tasks start then too.
 - **Several Claude accounts:** add your other accounts in Settings, and continue a stopped task on one of them.
+- **Dictate instead of typing:** talk, and the words appear in the message box to edit and send (<kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>D</kbd>). Your Mac does the listening, without a server.
 - **Side questions:** type `/btw` and a question to ask about a task while it works, without interrupting it.
 - **Put a task on hold,** or snooze it until this evening, tomorrow or Monday. It keeps its worktree, database and conversation, while its agent and app stop to free memory. A message or news on its pull request brings it back.
 - **Review the change** with inline comments that go back to the agent, then commit, merge or open a pull request. Vixen tells the agent about failed checks and review comments on its pull request. It can archive the task once that's merged on GitHub.
@@ -92,6 +93,8 @@ It keeps Claude Code, Codex and Gemini up to date too, once a day, each the way 
 ## Privacy
 
 Your code, prompts and keys stay on your Mac. Keys live in the macOS Keychain, and Vixen's servers only listen on 127.0.0.1.
+
+When you dictate a message, macOS turns your speech into text on your Mac. The sound is never saved or sent anywhere.
 
 To help fix bugs, Vixen sends **error reports** to its makers through [Sentry](https://sentry.io) when it crashes or its window hits an error. Before a report leaves, Vixen strips your computer's name, your home folder and anything that looks like a key. Turn reports off in **Settings → General → Error reports**.
 

@@ -73,6 +73,8 @@ if [ -z "$dsn" ] || ! grep -q "$dsn" "$binary"; then
     exit 1
 fi
 
+sh scripts/check-microphone.sh "$root/src-tauri/target/release/bundle/macos/Vixen.app"
+
 archive="$root/src-tauri/target/release/bundle/macos/Vixen.app.tar.gz"
 if [ ! -f "$archive" ] || [ ! -f "$archive.sig" ]; then
     echo "The build made no signed update at $archive. Check the updater key and try again."

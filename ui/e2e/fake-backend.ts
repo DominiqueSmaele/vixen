@@ -435,6 +435,8 @@ const preferences: Preferences = {
     follow_pull_request_template: true,
     merge_method: 'automatic',
     branch_prefix: 'vixen/',
+    dictation: true,
+    dictation_language: '',
 };
 
 function settingsView(): SettingsView {
@@ -623,6 +625,7 @@ const quiet = new Set([
     'open_agent_in',
     'open_agent_file',
     'set_merge_when_ready',
+    'stop_dictation',
 ]);
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -639,6 +642,13 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             if (/\s/.test((args.preferences as Preferences).branch_prefix)) throw 'Use only letters, digits and slashes in the branch prefix.';
             state.preferences = args.preferences as Preferences;
             return null;
+        case 'start_dictation':
+            return true;
+        case 'dictation_languages':
+            return [
+                { id: 'nl-BE', name: 'Dutch (Belgium)' },
+                { id: 'en-US', name: 'English (United States)' },
+            ];
         case 'list_projects':
             return state.projects;
         case 'list_agents':

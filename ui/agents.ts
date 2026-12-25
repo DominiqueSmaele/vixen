@@ -6,6 +6,7 @@ import * as Agents from './agents-logic.ts';
 import * as Comparisons from './comparisons-logic.ts';
 import { drawComparisons } from './comparisons.ts';
 import { hiddenLabel, type ShownDiff } from './diff-logic.ts';
+import { cancelDictation, dictateOnlyIn, dictationButtonHtml, toggleDictation } from './dictation.ts';
 import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespaceAsked } from './diff.ts';
 import { look } from './look.ts';
 import { closeFile, drawFile, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
@@ -537,6 +538,7 @@ function archivedCard(task: ArchivedTask): string {
 // ---- Main pane -------------------------------------------------------------------
 
 function renderAgentMain(): void {
+    dictateOnlyIn(shownComposerKey());
     renderSide();
     const place = commentBoxPlace();
     const main = need('#agent-main');
@@ -761,6 +763,7 @@ function composerHtml(agent: AgentView): string {
                     <span id="context-slot">${contextMeterHtml(agent)}</span>
                     <span id="permission-slot">${permissionChipHtml(agent)}</span>
                     <span id="model-slot">${modelPickerHtml(agent)}</span>
+                    <span id="dictation-slot">${dictationButtonHtml()}</span>
                     <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
                 </div>
             </div>
@@ -1826,6 +1829,7 @@ async function scheduleTyped(): Promise<void> {
     const project = newTaskProject();
     if (!project) return;
     const input = $<HTMLTextAreaElement>('#new-agent-input');
+    cancelDictation();
     const saved = await scheduleFromComposer(project.id, input?.value ?? '', agentState.projects);
     if (saved && input) {
         input.value = '';
@@ -1958,6 +1962,7 @@ function renderNewTask(main: HTMLElement): void {
                     </div>
                     <div class="composer-actions">
                         <span id="model-slot">${modelPickerHtml(null)}</span>
+                        <span id="dictation-slot">${dictationButtonHtml()}</span>
                         <button class="send-button" type="submit" title="Start (Enter)">${agentIcons.send}</button>
                     </div>
                 </div>
@@ -3192,6 +3197,21 @@ function composerKey(form: HTMLElement): string | undefined {
     return form.id === 'new-agent-composer' ? `new:${form.dataset.project}` : selectedAgent()?.id;
 }
 
+/** The composer whose message is on screen, by the drafts' keys, going by the state that is about to be drawn. */
+function shownComposerKey(): string | null {
+    if (!agentState.projects.length || selectedArchived()) return null;
+    const agent = selectedAgent();
+    if (!agent) return `new:${newTaskProject()?.id ?? ''}`;
+    return agentState.view === 'chat' ? agent.id : null;
+}
+
+/** The message box on screen, if there is one, and the drafts' key of what's in it. */
+function openComposer(): { key: string; box: HTMLTextAreaElement } | null {
+    const box = state.view === 'agents' ? $<HTMLTextAreaElement>('#agent-input, #new-agent-input') : null;
+    const key = box?.form ? composerKey(box.form) : undefined;
+    return box && key ? { key, box } : null;
+}
+
 function refreshAttachments(form: HTMLElement): void {
     const strip = form.querySelector('.composer-attachments');
     if (strip) strip.outerHTML = attachmentsHtml(composerKey(form));
@@ -3991,6 +4011,8 @@ function bindAgentEvents(): void {
         const form = event.target;
         if (!(form instanceof HTMLFormElement)) return;
         const box = form.querySelector<HTMLTextAreaElement>('#new-agent-input, #agent-input');
+        // What's in the box is what's sent: words still on their way aren't.
+        if (box) cancelDictation();
         if (box && runOwnCommand(box)) return;
         closeCommandMenu();
         if (form.id === 'new-agent-composer') {
@@ -4154,6 +4176,10 @@ function bindAgentEvents(): void {
                 input.setSelectionRange(input.value.length, input.value.length);
                 break;
             }
+            case 'dictate':
+                // Held down, it switches once.
+                if (!event.repeat && !toggleDictation()) return;
+                break;
             case 'find-task':
                 if (state.view === 'settings') {
                     focusSettingsSearch();
@@ -4669,6 +4695,7 @@ export {
     renderSidePanel,
     selectAgent,
     selectedAgent as openAgent,
+    openComposer,
     showEntry,
     showNewTask,
     takeProject,
