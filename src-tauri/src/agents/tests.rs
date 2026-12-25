@@ -13,6 +13,7 @@ mod clean_up;
 mod cli_agents;
 mod cli_updates;
 mod commands;
+mod continue_all;
 mod engine_replies;
 mod hold;
 mod limits;
@@ -5650,6 +5651,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 writers: Vec::new(),
                 note: None,
                 interrupted: false,
+                continuing: None,
                 limit_wait: None,
                 claude_account: None,
                 account_move: None,

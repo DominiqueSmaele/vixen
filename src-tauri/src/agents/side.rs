@@ -174,6 +174,7 @@ impl AgentManager {
             writers: Vec::new(),
             note: None,
             interrupted: false,
+            continuing: None,
             limit_wait: None,
             // Set from its task as it's added.
             claude_account: None,

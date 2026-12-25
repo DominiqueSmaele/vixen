@@ -16,6 +16,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         pending_permissions: 0,
         running: false,
         dev_server: false,
+        waits_to_continue: false,
         runtime: null,
         id: 'agent',
         parent_id: null,
@@ -77,7 +78,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
 }
 
 export function archivedTask(fields: Partial<ArchivedTask> = {}): ArchivedTask {
-    const { pending_permissions: _permissions, running: _running, dev_server: _devServer, runtime: _runtime, ...task } = agent();
+    const { pending_permissions: _permissions, running: _running, dev_server: _devServer, waits_to_continue: _waits, runtime: _runtime, ...task } = agent();
     return {
         ...task,
         archived: { at: '2026-12-16T09:00:00+01:00', work: null },

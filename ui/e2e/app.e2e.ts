@@ -4433,6 +4433,50 @@ test('clicking /model opens the model menu and leaves it open', async () => {
     expect(await page.visible('#model-slot .model-menu')).toBe(true);
 });
 
+test('tasks interrupted when Vixen closed are continued together from the sidebar', async () => {
+    const cut = ['One', 'Two', 'Three'].map((title) => agent({ id: title, project_id: 'shop', title, interrupted: true, base_commit: 'abc' }));
+    const held = agent({ id: 'held', project_id: 'shop', title: 'Aside', interrupted: true, on_hold: { at: new Date().toISOString(), until: null } });
+    const cantContinue = 'Couldn’t continue “Aside” (on hold).';
+    const page = await open({ agents: [...cut, held], transcripts: { One: [], Two: [], Three: [] }, cantContinue }, { width: 1000, height: 700 });
+    expect(await page.text('#continue-all')).toContain('3 tasks were interrupted');
+    expect(await page.clipped('#task-pane')).toEqual([]);
+
+    // Twice before the first is answered: asked once.
+    await page.eval(`window.vixenFake.hold('continue_all_agents')`);
+    await page.click('[data-action="continue-all"]');
+    await page.click('[data-action="continue-all"]');
+    expect(await page.calls('continue_all_agents')).toHaveLength(1);
+    await page.eval(`window.vixenFake.release('continue_all_agents')`);
+
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('“Aside” (on hold)')`, 'which couldn’t go on');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    expect(await page.visible('#continue-all')).toBe(false);
+    expect(await page.text('.task-card[data-agent="Two"] .card-status')).toContain('Waiting');
+
+    await page.click('.task-card[data-agent="Two"]');
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Continues when another agent finishes')`, 'what it waits for');
+    await page.click('[data-action="continue"]');
+    expect(await page.calls('continue_agent')).toEqual([{ id: 'Two' }]);
+});
+
+test('⌘K continues interrupted tasks together, and with only one its own button is enough', async () => {
+    const cut = (id: string) => agent({ id, project_id: 'shop', title: `Task ${id}`, interrupted: true });
+    const page = await open({ agents: [cut('a')], transcripts: { a: [], b: [] } });
+    expect(await page.visible('#continue-all')).toBe(false);
+    await page.press('k', { meta: true });
+    await page.type('continue all');
+    await page.waitFor(`document.querySelector('.palette-empty')`, 'nothing to offer');
+    await page.press('Escape');
+
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(cut('b'))})`);
+    await page.waitFor(`!document.querySelector('#continue-all').hidden`, 'the offer');
+    await page.press('k', { meta: true });
+    await page.type('continue all');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Continue all 2 interrupted tasks')`, 'the item');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('continue_all_agents').length === 1`, 'them to be continued');
+});
+
 test('a task the Claude limit stopped says when it goes on, and can go on now or not at all', async () => {
     const until = Math.floor(Date.now() / 1000) + 3600;
     const stopped = agent({ id: 'stopped', project_id: 'shop', title: 'Work all night', limit_wait: { until, whole_plan: true } });

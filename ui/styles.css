@@ -3346,6 +3346,37 @@ svg.provider-icon.plain {
     background: var(--surface);
 }
 
+/* Interrupted tasks to continue together, above the list */
+
+.continue-all {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 8px 6px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.continue-all[hidden] {
+    display: none;
+}
+
+.continue-all-text {
+    min-width: 0;
+}
+
+.continue-all .link-button {
+    color: var(--accent-text);
+}
+
+.continue-all .link-button:hover {
+    color: var(--text);
+}
+
 .task-list {
     flex: 1;
     min-height: 80px;

@@ -21,6 +21,7 @@ mod codex;
 pub mod commands;
 mod commit;
 pub mod comparison;
+mod continue_all;
 pub mod diff;
 pub mod disk;
 pub mod environment;
@@ -76,7 +77,7 @@ use setup::ProjectSettings;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use stream::{Context, Entry, Event, Tokens, Transcript, Usage};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -383,6 +384,11 @@ pub struct Agent {
     /// Vixen closed during its last turn, which stopped part-way.
     #[serde(default)]
     pub interrupted: bool,
+    /// The user had it continued with all interrupted tasks, and it didn't go on yet. Not saved:
+    /// after a restart the user is asked again.
+    #[serde(skip)]
+    #[ts(skip)]
+    continuing: Option<continue_all::Turn>,
     /// The Claude limit stopped its last turn part-way: Vixen has it go on once that resets.
     #[serde(default)]
     pub limit_wait: Option<limits::LimitWait>,
@@ -437,6 +443,8 @@ pub struct AgentView {
     pub running: bool,
     /// Its app is running for a preview.
     pub dev_server: bool,
+    /// Interrupted when Vixen closed, and continued with the others: it goes on once there's room.
+    pub waits_to_continue: bool,
     /// Where the agent's conversation lives, so the composer only offers models that can
     /// continue it: Claude Code's session or the engine's history. None before the first reply.
     pub runtime: Option<Runtime>,
@@ -673,6 +681,10 @@ enum Sender {
     ByItself,
     /// Vixen, having a task the Claude limit stopped go on: only while it still waits.
     AfterLimit,
+    /// The user, having a task that Vixen closed on go on: only while it's still interrupted.
+    Continue,
+    /// The same for all such tasks at once: only while its turn is claimed, and not to one on hold.
+    ContinueAll,
     /// Vixen, having a task the Claude limit stopped go on on the account the user picked.
     Moved,
     /// The user, asking again what the reply at `reply` answered: only while it is the last.
@@ -735,6 +747,8 @@ pub struct AgentManager {
     /// Room for `test_runner::CHECKS_AT_ONCE` checks at a time across every project, so checks
     /// that end together share the cores instead of fighting over them.
     check_slots: Arc<tokio::sync::Semaphore>,
+    /// How many times Continue all is under way: meanwhile only it has tasks go on (`continue_all.rs`).
+    continuing_all: AtomicUsize,
     /// Tasks that merging when ready is moving on now: one step at a time each. True when it was
     /// asked again meanwhile, so the step is looked at once more after.
     advancing: Mutex<HashMap<String, bool>>,
@@ -1046,6 +1060,7 @@ impl AgentManager {
             checkouts: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
             check_slots: Arc::new(tokio::sync::Semaphore::new(test_runner::CHECKS_AT_ONCE)),
+            continuing_all: AtomicUsize::new(0),
             advancing: Mutex::new(HashMap::new()),
             settling: Mutex::new(std::collections::HashSet::new()),
             finishing: Mutex::new(HashMap::new()),
@@ -1527,6 +1542,7 @@ impl AgentManager {
             writers: Vec::new(),
             note: None,
             interrupted: false,
+            continuing: None,
             limit_wait: None,
             // An agent a task starts is part of it, so it runs on the same account.
             claude_account: parent.and_then(|parent| parent.claude_account.clone()),
@@ -1752,6 +1768,11 @@ impl AgentManager {
         if sender != Sender::Moved && self.with_agent(id, |saved| saved.agent.account_move.is_some())? {
             return Err(account_switch::MOVING.into());
         }
+        // Gone on already, it may be in its check by now, which this mustn't stop.
+        let continues = matches!(sender, Sender::Continue | Sender::ContinueAll);
+        if continues && !self.with_agent(id, |saved| continue_all::stopped_part_way(&saved.agent))? {
+            return Err(continue_all::NOTHING_TO_CONTINUE.into());
+        }
         // Its branch is being changed under it: a turn now would work in a half-done rebase.
         if self.is_settling(id) {
             return Err(stack::SETTLING.into());
@@ -1802,7 +1823,7 @@ impl AgentManager {
                 return Err(account_switch::MOVING);
             }
             // Only the user, or news for them, brings a task back from hold: the start below does.
-            if held && matches!(sender, Sender::AfterLimit | Sender::ByItself) {
+            if held && matches!(sender, Sender::AfterLimit | Sender::ByItself | Sender::ContinueAll) {
                 return Err(hold::HELD);
             }
             if sender == Sender::Moved && !account_switch::take_off(&mut saved.agent) {
@@ -1817,6 +1838,12 @@ impl AgentManager {
             if sender == Sender::AfterLimit && saved.agent.limit_wait.is_none() {
                 return Err(limits::NOT_WAITING);
             }
+            // And for one that Vixen closed on: another click or message had it go on, or a hold
+            // took the turn it was given with the others.
+            let still = if sender == Sender::ContinueAll { continue_all::is_starting(&saved.agent) } else { continue_all::stopped_part_way(&saved.agent) };
+            if continues && !still {
+                return Err(continue_all::NOTHING_TO_CONTINUE);
+            }
             // And for a reply redone: only once, and not when the task went on meanwhile.
             if let Sender::Redo { reply } = sender
                 && !(matches!(saved.agent.status, AgentStatus::Idle | AgentStatus::Failed) && redo::is_last_reply(&saved.transcript.entries, reply))
@@ -1828,6 +1855,7 @@ impl AgentManager {
             saved.agent.error = None;
             saved.agent.unseen = false;
             saved.agent.interrupted = false;
+            saved.agent.continuing = None;
             if by_user {
                 saved.agent.check.failures = 0;
             }
@@ -1888,12 +1916,11 @@ impl AgentManager {
             return self.go_on_after_limit(id);
         }
         let (status, interrupted) = self.with_agent(id, |saved| (saved.agent.status, saved.agent.interrupted))?;
-        let text = match (status, interrupted) {
-            (AgentStatus::Idle, true) => "Vixen was closed while you were working, so your last turn stopped part-way. Carry on where you left off.",
-            (AgentStatus::Failed, _) => "Your last turn stopped with an error. Try again.",
-            _ => return Err("This agent has nothing to continue.".into()),
-        };
-        self.send(id, text)
+        match (status, interrupted) {
+            (AgentStatus::Idle, true) => self.send_message(id, continue_all::CARRY_ON, &[], &[], Sender::Continue),
+            (AgentStatus::Failed, _) => self.send(id, "Your last turn stopped with an error. Try again."),
+            _ => Err(continue_all::NOTHING_TO_CONTINUE.into()),
+        }
     }
 
     pub fn answer_permission(self: &Arc<Self>, id: &str, request_id: &str, allow: bool) -> Result<(), String> {
@@ -4086,6 +4113,7 @@ impl AgentManager {
             pending_permissions: saved.transcript.pending_permissions(),
             running,
             dev_server: self.dev.lock().unwrap().contains_key(&saved.agent.id),
+            waits_to_continue: continue_all::waits_to_continue(&saved.agent),
             runtime: self.runtime(&saved.agent),
         }
     }
