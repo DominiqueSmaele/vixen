@@ -263,7 +263,7 @@ impl AgentManager {
     fn say_limit_cant_apply(&self, id: &str) {
         let Ok(choice) = self.with_agent(id, |saved| saved.agent.choice.clone()) else { return };
         let (name, total) = {
-            let options = self.options.lock().unwrap();
+            let options = self.options_of(id);
             (options.runtime(choice.as_ref()).name(), options.total)
         };
         let text = if self.allowance(id).is_some() {

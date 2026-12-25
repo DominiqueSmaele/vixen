@@ -1665,6 +1665,53 @@ test('how pull requests merge is picked in Settings, and a project can pick its 
     expect((await page.calls('save_project_settings'))[0]?.settings).toMatchObject({ merge_method: 'rebase', check_tries: 3 });
 });
 
+test('a project picks what its own agents start with, and the new-task box shows it', async () => {
+    const page = await open({
+        kinds: [kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true })],
+        providers: [
+            provider({
+                id: 'claude_code',
+                kind: 'claude_code',
+                name: 'Claude Code',
+                key_hint: '',
+                models: ['opus', 'sonnet'],
+                available: [model('opus', 'Opus'), model('sonnet', 'Sonnet')],
+            }),
+        ],
+        preferences: { provider: 'claude_code', model: 'sonnet' },
+    });
+    await openTask(page, 'ready');
+    await page.click('[data-action="project-settings"]');
+    await page.waitFor(`!!document.querySelector('#ps-model')`, 'the project settings to open');
+    for (const id of ['ps-model', 'ps-effort', 'ps-permission', 'ps-budget', 'ps-prefix-from']) expect(await page.text(`#${id}-label`), id).toBe('As in Settings');
+    expect(await page.eval(`document.querySelector('#ps-prefix').hidden`)).toBe(true);
+    await page.pick('ps-model', 'claude_code|opus');
+    await page.pick('ps-effort', 'low');
+    await page.pick('ps-permission', 'plan');
+    await page.pick('ps-budget', '');
+    await page.pick('ps-prefix-from', 'own');
+    expect(await page.eval(`document.activeElement.id`), 'the prefix is typed right away').toBe('ps-prefix');
+    await page.eval(`document.querySelector('#ps-prefix').value = 'shop/'; document.querySelector('#ps-instructions').value = 'Use pnpm.'`);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the project settings to be saved');
+    expect((await page.calls('save_project_settings'))[0]?.settings).toMatchObject({
+        defaults: {
+            model: { provider: 'claude_code', model: 'opus' },
+            effort: 'low',
+            permission_mode: 'plan',
+            agent_budget: '',
+            instructions: 'Use pnpm.',
+            branch_prefix: 'shop/',
+        },
+    });
+    await page.click('[data-action="new-task"]');
+    await page.waitFor(`!!document.querySelector('#new-agent-input')`, 'the new-task box');
+    await page.waitFor(`document.querySelector('#permission-slot').innerText.includes('Plan')`, 'the project’s mode to show');
+    expect(await page.text('#model-slot')).toContain('Opus');
+    expect(await page.text('#model-slot')).toContain('Low');
+});
+
 test('the branch prefix is saved once git takes it, and one it refuses stays to correct', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

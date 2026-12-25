@@ -291,7 +291,7 @@ pub fn is_shortcut(keys: &str) -> bool {
 }
 
 /// The longest instructions for every agent, in bytes.
-const MAX_INSTRUCTIONS: usize = 10_000;
+pub const MAX_INSTRUCTIONS: usize = 10_000;
 
 /// Claude Code's `--effort` levels; empty leaves it to Claude Code.
 pub const EFFORTS: &[&str] = &["", "low", "medium", "high", "xhigh", "max"];

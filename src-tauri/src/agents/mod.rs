@@ -39,6 +39,7 @@ mod limits;
 mod mcp_file;
 mod plan;
 mod plan_usage;
+mod project_defaults;
 mod projects;
 pub mod pull_request;
 pub mod pull_request_status;
@@ -940,6 +941,9 @@ pub struct AgentOptions {
     pub merge_method: String,
     /// What new tasks' branches start with.
     pub branch_prefix: String,
+    /// The model picked in the project's settings can't run, as its provider is gone or switched
+    /// off, so its agents get the Settings default.
+    pub project_model_gone: bool,
 }
 
 impl Default for AgentOptions {
@@ -981,20 +985,21 @@ impl Default for AgentOptions {
             writing: writing::Writing::default(),
             merge_method: "automatic".into(),
             branch_prefix: branches::DEFAULT_PREFIX.into(),
+            project_model_gone: false,
         }
     }
 }
 
 impl AgentOptions {
     /// The provider and model an agent starts with: its own pick if it made one and that
-    /// provider is still there, else the Settings default. No endpoint means a coding CLI
+    /// provider is still there, else the default. No endpoint means a coding CLI
     /// (`cli` says which). The bool says it fell back.
     fn resolve(&self, choice: Option<&ModelChoice>) -> (Option<&Endpoint>, Option<String>, bool) {
         let default = || (self.provider.as_ref().and_then(|id| self.endpoints.get(id)), self.model.clone());
         match choice {
             None => {
                 let (route, model) = default();
-                (route, model, false)
+                (route, model, self.project_model_gone)
             }
             Some(choice) if crate::providers::is_builtin(&choice.provider) => (None, (!choice.model.is_empty()).then(|| choice.model.clone()), false),
             Some(choice) => {
@@ -1225,7 +1230,7 @@ impl AgentManager {
 
     /// Change the ledger by a cost of agent `id`, as `record` does, and save and show it.
     fn record_as(&self, id: &str, project_id: &str, choice: Option<&ModelChoice>, cost_usd: f64, record: impl FnOnce(&mut spending::Ledger, &str, &spending::Turn)) {
-        let provider = self.options.lock().unwrap().provider_of(choice);
+        let provider = self.options_for(project_id).provider_of(choice);
         let model = choice.map(|choice| choice.model.clone()).unwrap_or_default();
         // A worker's or reviewer's spending is its task's.
         let (task_id, title) = self.task_of(id);
@@ -1392,11 +1397,23 @@ impl AgentManager {
     /// Change how a project's worktrees are set up and its app is run, for agents started from now on.
     pub fn save_project_settings(&self, id: &str, settings: ProjectSettings) -> Result<Project, String> {
         settings.validate()?;
-        let mut projects = self.projects.lock().unwrap();
-        let project = projects.iter_mut().find(|project| project.id == id).ok_or("That project no longer exists.")?;
-        project.settings = settings;
-        let saved = project.clone();
-        self.save_projects(&projects);
+        let known = self.projects.lock().unwrap().iter().find(|project| project.id == id).map(|project| project.settings.defaults.clone());
+        // One picked before its provider went away mustn't keep the rest from being saved.
+        if let Some(model) = &settings.defaults.model
+            && known.is_none_or(|known| known.model.as_ref() != Some(model))
+        {
+            self.options.lock().unwrap().check(model)?;
+        }
+        let saved = {
+            let mut projects = self.projects.lock().unwrap();
+            let project = projects.iter_mut().find(|project| project.id == id).ok_or("That project no longer exists.")?;
+            project.settings = settings;
+            let saved = project.clone();
+            self.save_projects(&projects);
+            saved
+        };
+        // On another model, a waiting task may no longer wait for the Claude limit.
+        self.start_queued();
         Ok(saved)
     }
 
@@ -1557,7 +1574,7 @@ impl AgentManager {
         let stacked_on = below.map(|below| below.id);
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None)?;
-        let starts_now = after.is_none() && self.may_start(choice.as_ref(), parent.and_then(|parent| parent.claude_account.as_deref()));
+        let starts_now = after.is_none() && self.may_start(project_id, choice.as_ref(), parent.and_then(|parent| parent.claude_account.as_deref()));
         let now = Stamp::now();
         let existing_branch = existing.is_some();
         let (branch, pull_request) = existing.map_or((branch, None), |existing| (existing.branch, existing.pull_request));
@@ -1619,7 +1636,7 @@ impl AgentManager {
             claude_account: parent.and_then(|parent| parent.claude_account.clone()),
             account_move: None,
             looking: false,
-            budget_usd: self.options.lock().unwrap().budget_usd,
+            budget_usd: self.options_for(project_id).budget_usd,
             pull_request_watch: pull_request::Watch::default(),
             merged: false,
             closes: None,
@@ -1720,17 +1737,14 @@ impl AgentManager {
     /// plan is approved. A lead's work, and its workers', start in worktrees, and so do agents
     /// in Codex and Gemini, which keep their conversation by the folder they start in.
     fn can_wait_for_worktree(&self, id: &str) -> bool {
-        let (when_needed, settings_mode, options) = {
-            let options = self.options.lock().unwrap();
-            (options.worktree_when_needed, options.permission_mode.clone(), options.clone())
-        };
+        let options = self.options_of(id);
         self.with_agent(id, |saved| {
             let agent = &saved.agent;
-            let planning = agent.permission_mode.as_deref().unwrap_or(&settings_mode) == engine::plan::PLAN;
+            let planning = agent.permission_mode.as_deref().unwrap_or(&options.permission_mode) == engine::plan::PLAN;
             // On an existing branch, the project's own folder doesn't have what it's about.
             agent.role == Role::Solo
                 && !agent.existing_branch
-                && (when_needed || planning)
+                && (options.worktree_when_needed || planning)
                 && matches!(options.runtime(agent.choice.as_ref()), Runtime::ClaudeCode | Runtime::Engine)
         })
         .unwrap_or(false)
@@ -1845,7 +1859,7 @@ impl AgentManager {
         // Only what the user wrote is read as a command.
         let compact = commands::compact_instructions(text).filter(|_| by_user && along.is_empty());
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone())?;
-        let runtime = self.options.lock().unwrap().runtime(choice.as_ref());
+        let runtime = self.options_of(id).runtime(choice.as_ref());
         if let Some(refusal) = compact.and_then(|instructions| commands::compact_refusal(runtime, instructions)) {
             return Err(refusal.into());
         }
@@ -2073,7 +2087,7 @@ impl AgentManager {
             if !allow {
                 return Err("Approve the plan, or say what should change in it.".into());
             }
-            return self.approve_plan(id, request_id, &self.default_mode_after_plan(), None);
+            return self.approve_plan(id, request_id, &self.default_mode_after_plan(id), None);
         }
         let ((index, input), back_to_work) = self
             .update(id, |saved| {
@@ -2212,7 +2226,7 @@ impl AgentManager {
     /// in the same runtime only: Claude Code's session can't move into the engine, nor back.
     pub fn set_model(&self, id: &str, choice: Option<ModelChoice>) -> Result<(), String> {
         let target = {
-            let options = self.options.lock().unwrap();
+            let options = self.options_of(id);
             if let Some(choice) = &choice {
                 options.check(choice)?;
             }
@@ -2897,7 +2911,7 @@ impl AgentManager {
     async fn ask_small_model(&self, id: &str, system: &str, question: &str) -> Option<String> {
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone()).ok()?;
         let picked = {
-            let options = self.options.lock().unwrap();
+            let options = self.options_of(id);
             let (endpoint, model, _) = options.resolve(choice.as_ref());
             endpoint.cloned().zip(model)
         };
@@ -2918,7 +2932,7 @@ impl AgentManager {
     async fn ask_own_model(&self, id: &str, system: &str, question: &str, room: engine::Room) -> Option<String> {
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone()).ok()?;
         let (endpoint, model, runtime) = {
-            let options = self.options.lock().unwrap();
+            let options = self.options_of(id);
             let (endpoint, model, _) = options.resolve(choice.as_ref());
             (endpoint.cloned(), model, options.runtime(choice.as_ref()))
         };
@@ -2938,7 +2952,7 @@ impl AgentManager {
     /// asking the small model after its own one failed would only ask the same model again.
     fn small_model_is_own(&self, id: &str) -> bool {
         let Ok(choice) = self.with_agent(id, |saved| saved.agent.choice.clone()) else { return false };
-        let options = self.options.lock().unwrap();
+        let options = self.options_of(id);
         let (endpoint, model, _) = options.resolve(choice.as_ref());
         endpoint.is_some() && model.is_some()
     }
@@ -3303,7 +3317,7 @@ impl AgentManager {
             )
         })?;
 
-        let options = self.options.lock().unwrap().clone();
+        let options = self.options_for(&agent_now.project_id);
         // Its approval may merge the task, so it only counts from the model picked for it.
         if role == Role::Reviewer && options.resolve(choice.as_ref()).2 {
             return Err("The provider this reviewer was started on is gone or switched off. Check it on the Settings page, then review again.".into());
@@ -3319,11 +3333,12 @@ impl AgentManager {
         };
         let (endpoint, model, fell_back) = options.resolve(choice.as_ref());
         if fell_back {
-            let index = self.update(id, |saved| {
-                saved
-                    .transcript
-                    .push(Entry::Notice { text: "The provider this agent was started on is gone or switched off, so it continues on your default model.".into(), is_error: false })
-            })?;
+            let text = if options.project_model_gone {
+                "The model picked in this project's settings is gone or switched off, so the agent runs on your default model from Settings."
+            } else {
+                "The provider this agent was started on is gone or switched off, so it continues on your default model."
+            };
+            let index = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: text.into(), is_error: false }))?;
             self.emit_entry(id, index);
         }
         let effort = match own_effort {
@@ -4129,7 +4144,7 @@ impl AgentManager {
     /// Whether an agent only looked so far and isn't planning, so running its app sets up its
     /// worktree.
     pub fn may_set_up(&self, id: &str) -> bool {
-        let settings_mode = self.options.lock().unwrap().permission_mode.clone();
+        let settings_mode = self.options_of(id).permission_mode;
         self.with_agent(id, |saved| saved.agent.looking && saved.agent.side_of.is_none() && saved.agent.permission_mode.as_deref().unwrap_or(&settings_mode) != engine::plan::PLAN)
             .unwrap_or(false)
     }
@@ -4359,11 +4374,11 @@ impl AgentManager {
     }
 
     /// Where the agent's conversation lives. Should both a CLI's session and the engine's
-    /// history exist (the Settings default moved it once), the one it runs on now wins.
+    /// history exist (the default moved it once), the one it runs on now wins.
     fn runtime(&self, agent: &Agent) -> Option<Runtime> {
         let session = agent.session_id.as_ref().map(|_| agent.session_runtime.unwrap_or(Runtime::ClaudeCode));
         let engine = self.history_file(&agent.id).exists();
-        let current = self.options.lock().unwrap().runtime(agent.choice.as_ref());
+        let current = self.options_for(&agent.project_id).runtime(agent.choice.as_ref());
         match (session, engine) {
             (Some(_), true) => Some(current),
             (Some(session), false) => Some(session),

@@ -239,7 +239,7 @@ impl AgentManager {
     pub async fn chat_commands(&self, id: Option<&str>, project_id: &str, choice: Option<&ModelChoice>) -> Result<Vec<ChatCommand>, String> {
         let (folder, runtime) = match id {
             Some(id) => (self.workplace(id)?, self.runs_in(id)?),
-            None => (self.project(project_id)?.path, self.options.lock().unwrap().runtime(choice)),
+            None => (self.project(project_id)?.path, self.options_for(project_id).runtime(choice)),
         };
         let from_claude = if runtime == Runtime::ClaudeCode { self.ask_claude_for_commands(&folder).await } else { None };
         let mut commands = match from_claude {
@@ -255,7 +255,7 @@ impl AgentManager {
     /// The runtime agent `id` runs in from its next message.
     fn runs_in(&self, id: &str) -> Result<Runtime, String> {
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone())?;
-        Ok(self.options.lock().unwrap().runtime(choice.as_ref()))
+        Ok(self.options_of(id).runtime(choice.as_ref()))
     }
 
     /// The commands Vixen knows without asking: compacting, and the skills in the folders.

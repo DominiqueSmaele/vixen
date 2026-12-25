@@ -213,7 +213,7 @@ impl AgentManager {
             claude_account: source.claude_account.clone(),
             account_move: None,
             looking: false,
-            budget_usd: self.options.lock().unwrap().budget_usd,
+            budget_usd: self.options_for(&source.project_id).budget_usd,
             pull_request_watch: super::pull_request::Watch::default(),
             merged: false,
             // The issue is the source's to close.

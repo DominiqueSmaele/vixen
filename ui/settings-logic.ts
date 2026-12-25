@@ -569,6 +569,11 @@ function reviewerLabel(reviewer: ModelChoice | null | undefined, groups: ChoiceG
 /** The built-in provider whose CLI runs a conversation of each runtime but the engine's. */
 const runtimeProviders: Partial<Record<Runtime, string>> = { claude_code: CLAUDE_CODE, codex: 'codex', gemini: 'gemini_cli' };
 
+/** Whether a provider is a coding CLI, which runs without Vixen's engine. */
+function isCodingCli(provider: string): boolean {
+    return Object.values(runtimeProviders).includes(provider);
+}
+
 /**
  * The choices that can continue a conversation: a coding CLI's own models for one in that
  * CLI (such as 'claude_code' or 'codex'), every API provider's for one in Vixen's engine
@@ -843,6 +848,7 @@ export {
     parseChoice,
     modelChoices,
     choicesForRuntime,
+    isCodingCli,
     choiceLabel,
     reviewerChoices,
     reviewerValue,
