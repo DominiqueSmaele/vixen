@@ -93,6 +93,7 @@ impl AgentManager {
         if let Some(budget) = agent.budget_usd.filter(|budget| agent.cost_usd >= *budget) {
             return Err(format!("This agent has spent its ${budget:.2} limit. Allow it more to keep going."));
         }
+        self.within_total()?;
         // An agent that is only looking changed nothing. Any other needs its snapshot: asked
         // again on top of its first try, it would do the work twice.
         if !agent.looking {

@@ -95,7 +95,7 @@ impl AgentManager {
     /// default one. Refused, and nothing changed, when that account can't take it.
     pub async fn continue_on_account(self: &Arc<Self>, id: &str, to: Option<&str>) -> Result<(), String> {
         let name = self.accounts.name(to)?;
-        if self.with_agent(id, |saved| saved.agent.limit_wait.is_none())? {
+        if self.with_agent(id, |saved| saved.agent.limit_wait.is_none_or(|wait| wait.spending))? {
             return Err(limits::NOT_WAITING.into());
         }
         if self.account_limited(to) {
@@ -154,7 +154,7 @@ impl AgentManager {
                 return Err("The task is on that account already.".into());
             }
             self.accounts.check_open(to.as_deref())?;
-            let wait = agent.limit_wait.as_mut().filter(|wait| !wait.going_on).ok_or(limits::NOT_WAITING)?;
+            let wait = agent.limit_wait.as_mut().filter(|wait| !wait.going_on && !wait.spending).ok_or(limits::NOT_WAITING)?;
             let kept = *wait;
             wait.going_on = true;
             let from = agent.claude_account.clone();
@@ -258,7 +258,7 @@ impl AgentManager {
         self.emit_entry(id, index);
         self.emit_agent(id);
         self.host.attention_changed();
-        self.host.notify(Alert::NeedsYou, &title, &format!("Couldn't go on on “{to}”. It still waits for the reset."));
+        self.host.notify(Alert::Stopped, &title, &format!("Couldn't go on on “{to}”. It still waits for the reset."));
         self.refresh_standing(id);
         self.start_queued();
         true

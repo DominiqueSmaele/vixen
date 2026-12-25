@@ -155,8 +155,75 @@ code,
     height: 100vh;
 }
 
+/* The line between two panes, to drag. It takes no room: what the mouse can grab lies over the
+   pane after it, clear of the scrollbar before it. resize.ts sets the panes' sizes as
+   variables; each pane's own clamp() keeps what's beside it usable in any window. */
+.resize-handle {
+    position: relative;
+    z-index: 5;
+    flex: 0 0 0;
+    outline: none;
+    touch-action: none;
+}
+
+.resize-handle::before,
+.resize-handle::after {
+    content: '';
+    position: absolute;
+    inset: 0 -6px 0 -2px;
+    cursor: col-resize;
+}
+
+/* The line itself, once the mouse rests on it. */
+.resize-handle::after {
+    inset: 0 -2px 0 0;
+    background: var(--accent);
+    opacity: 0;
+    transition: opacity 0.12s var(--ease);
+}
+
+.resize-handle:hover::after {
+    opacity: 0.6;
+    transition-delay: 0.1s;
+}
+
+.resize-handle:focus-visible::after {
+    opacity: 1;
+}
+
+.terminal-below > .resize-handle::before {
+    inset: -3px 0 -4px;
+    cursor: row-resize;
+}
+
+.terminal-below > .resize-handle::after {
+    inset: 0 0 -2px;
+    cursor: row-resize;
+}
+
+.drawer > .resize-handle {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+}
+
+:root[data-resizing] * {
+    cursor: col-resize !important;
+    -webkit-user-select: none !important;
+    user-select: none !important;
+}
+
+:root[data-resizing='vertical'] * {
+    cursor: row-resize !important;
+}
+
+:root[data-resizing] iframe {
+    pointer-events: none;
+}
+
 .sidebar {
-    width: 272px;
+    width: clamp(220px, var(--sidebar-width, 272px), min(480px, 100vw - 668px));
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
@@ -433,7 +500,7 @@ h1 {
 }
 
 .mail-list-pane {
-    width: 340px;
+    width: clamp(280px, var(--list-width, 340px), 100% - 320px);
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
@@ -2327,6 +2394,18 @@ h1 {
     gap: 6px;
 }
 
+.event-devices {
+    gap: 18px;
+}
+
+.quiet-times {
+    color: var(--muted);
+}
+
+.quiet-times .dropdown-button {
+    min-width: 88px;
+}
+
 .status-text {
     display: inline-flex;
     align-items: center;
@@ -2564,7 +2643,7 @@ svg.provider-icon.plain {
     z-index: 21;
     display: flex;
     flex-direction: column;
-    width: min(640px, 70vw);
+    width: clamp(420px, var(--drawer-width, min(640px, 70vw)), 100vw - 80px);
     border-left: 1px solid var(--border);
     background: var(--surface);
     transform: translateX(102%);
@@ -3841,10 +3920,15 @@ svg.provider-icon.plain {
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
-    width: clamp(340px, 40%, 720px);
+    width: clamp(340px, var(--terminal-width, min(40%, 720px)), 100% - 320px);
     min-height: 0;
     border-left: 1px solid var(--border);
     background: var(--surface);
+}
+
+/* The worktree panel floats over the conversation, which needs room beside it. */
+.agent-split:has(.with-panel) > .terminal-panel {
+    max-width: max(340px, 100% - 580px);
 }
 
 .agent-split.terminal-below {
@@ -3863,7 +3947,7 @@ svg.provider-icon.plain {
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
-    width: clamp(340px, 46%, 860px);
+    width: clamp(340px, var(--file-width, min(46%, 860px)), 100% - 320px);
     min-height: 0;
     border-left: 1px solid var(--border);
     background: var(--surface);
@@ -4030,7 +4114,7 @@ svg.provider-icon.plain {
 .browser-panel {
     display: flex;
     flex-shrink: 0;
-    width: clamp(380px, 54%, 1320px);
+    width: clamp(380px, var(--browser-width, min(54%, 1320px)), 100% - 320px);
     min-height: 0;
     border-left: 1px solid var(--border);
     background: var(--surface);
@@ -4214,9 +4298,10 @@ svg.provider-icon.plain {
     max-width: none;
 }
 
-.terminal-below > .terminal-panel {
+.agent-split.terminal-below > .terminal-panel {
     width: auto;
-    height: clamp(160px, 36%, 420px);
+    max-width: none;
+    height: clamp(120px, var(--terminal-height, clamp(160px, 36%, 420px)), 100% - 260px);
     border-top: 1px solid var(--border);
     border-left: 0;
 }
@@ -6211,18 +6296,19 @@ button.panel-row:hover {
     border-radius: var(--radius-sm);
 }
 
+/* Each name on the side its picture shows: after left of the line, before right of it. */
 .compare-stage .compare-tag {
     position: absolute;
     top: 10px;
-    left: 10px;
+    right: 10px;
     z-index: 1;
     margin: 0;
     box-shadow: var(--shadow-md);
 }
 
 .compare-stage .compare-tag.after {
-    right: 10px;
-    left: auto;
+    right: auto;
+    left: 10px;
 }
 
 /* Doesn't clip: at either end, half the handle hangs over the edge. The pictures round their own corners. */
@@ -6250,10 +6336,11 @@ button.panel-row:hover {
     isolation: isolate;
 }
 
-/* As tall as the taller picture, so a shorter after doesn't show the before under it. */
+/* Dragging to the right uncovers it: all before at the left end, all after at the right.
+   As tall as the taller picture, so a shorter after doesn't show the before under it. */
 .compare-stage > .compare-after {
     background: var(--surface-2);
-    clip-path: inset(0 0 0 var(--split));
+    clip-path: inset(0 calc(100% - var(--split)) 0 0);
 }
 
 /* White with a dark edge, so it stands out on any picture. */
@@ -7390,7 +7477,7 @@ button.crumb-fork:hover span {
 
 /* The Browse drawer: databases, then keys or collections, then the value or documents. */
 .drawer.browse-drawer {
-    width: min(1040px, 88vw);
+    width: clamp(640px, var(--browse-width, min(1040px, 88vw)), 100vw - 80px);
 }
 
 .browse-body {

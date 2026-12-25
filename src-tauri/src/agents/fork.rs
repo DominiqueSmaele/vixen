@@ -213,7 +213,7 @@ impl AgentManager {
             claude_account: source.claude_account.clone(),
             account_move: None,
             looking: false,
-            budget_usd: self.options.lock().unwrap().budget_usd,
+            budget_usd: self.options_for(&source.project_id).budget_usd,
             pull_request_watch: super::pull_request::Watch::default(),
             merged: false,
             // The issue is the source's to close.
@@ -239,7 +239,8 @@ impl AgentManager {
             super::write_atomically_or_log(&self.history_file(&fork_id), &json);
         }
 
-        let saved = Saved { agent, transcript, savings, claude_total, background: None, viewed: std::collections::BTreeMap::new() };
+        let saved =
+            Saved { agent, transcript, savings, claude_total, background: None, held_back: super::total_limit::HeldBack::default(), viewed: std::collections::BTreeMap::new() };
         self.persist(&saved);
         let created = self.view(&saved, super::RunState::default());
         self.agents.lock().unwrap().insert(fork_id.clone(), saved);

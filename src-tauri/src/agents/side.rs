@@ -80,7 +80,7 @@ impl AgentManager {
     /// `stopped` when its process was stopped for it, which leaves its turn unfinished.
     fn graduate(&self, id: &str, notice: &str, stopped: bool) -> Result<Option<()>, String> {
         let project = self.with_agent(id, |saved| saved.agent.project_id.clone()).and_then(|project| self.project(&project))?;
-        let budget = self.options.lock().unwrap().budget_usd;
+        let budget = self.options_for(&project.id).budget_usd;
         let kept = self.update(id, |saved| {
             saved.agent.side_of.as_ref()?;
             saved.agent.budget_usd = budget;
@@ -200,6 +200,7 @@ impl AgentManager {
             savings: super::savings::Savings::default(),
             claude_total: None,
             background: None,
+            held_back: super::total_limit::HeldBack::default(),
             viewed: std::collections::BTreeMap::new(),
         };
         // Looked at and added under one lock: two questions at once open one conversation, and
@@ -310,7 +311,7 @@ impl AgentManager {
         let bare = tool_name.strip_prefix("mcp__vixen__").unwrap_or(tool_name);
         let Ok((agent, project)) = self.agent(id).and_then(|agent| self.project(&agent.project_id).map(|project| (agent, project))) else { return false };
         let near = super::paths_in(input).iter().all(|path| super::inside(path, &[&folder, &agent.worktree, &project.path]) || self.are_attachments(id, &[path]));
-        let mode = agent.permission_mode.unwrap_or_else(|| self.options.lock().unwrap().permission_mode.clone());
+        let mode = agent.permission_mode.unwrap_or_else(|| self.options_for(&project.id).permission_mode);
         let decision = self.tools.get().map_or_else(|| engine::tools::decide(&mode, bare, input), |tools| tools.decide(id, &mode, bare, input));
         // A command that gets here only looks.
         if bare != "Bash" && !(near && decision == Decision::Allow) {
@@ -334,7 +335,7 @@ impl AgentManager {
     /// worktree from the start, and has none yet.
     pub(super) fn needs_worktree_first(&self, id: &str) -> bool {
         let Ok(agent) = self.agent(id) else { return false };
-        let runtime = self.options.lock().unwrap().runtime(agent.choice.as_ref());
+        let runtime = self.options_for(&agent.project_id).runtime(agent.choice.as_ref());
         agent.looking && matches!(runtime, Runtime::Codex | Runtime::Gemini) && !self.only_reads(id)
     }
 }

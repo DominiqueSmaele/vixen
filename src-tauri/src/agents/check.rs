@@ -223,7 +223,7 @@ impl AgentManager {
                 // Back to the agent, as a message of its own that starts its next turn.
                 let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
                 if let Some(this) = self.this.upgrade()
-                    && let Err(error) = this.send(id, &failure_message(command, &output, failures, tries))
+                    && let Err(error) = this.send_or_hold_back(id, &failure_message(command, &output, failures, tries))
                 {
                     self.finish_turn(id, Some((error, true)), "The check failed.");
                 }
@@ -240,7 +240,7 @@ impl AgentManager {
             saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
             saved.agent.unseen = true;
             saved.agent.unreported = saved.agent.reports;
-            let alert = if failed || saved.agent.status == AgentStatus::NeedsYou { Alert::NeedsYou } else { Alert::Finished };
+            let alert = Alert::for_ended_turn(failed, saved.agent.status == AgentStatus::NeedsYou);
             (index, saved.agent.title.clone(), alert)
         });
         let Ok((index, title, alert)) = done else { return };

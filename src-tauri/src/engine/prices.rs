@@ -57,6 +57,17 @@ pub fn cost(kind: &str, model: &str, tokens: &Tokens) -> Option<f64> {
     )
 }
 
+/// Writing to the cache for an hour, as Claude Code may, costs twice as much as plain input.
+const HOUR_CACHE_WRITE: f64 = 2.0;
+
+/// What a Claude request cost, from its `usage` as Anthropic's API reports it, where Vixen knows
+/// the model's price.
+pub fn claude_request(model: &str, usage: &serde_json::Value) -> Option<f64> {
+    let hour = Tokens { input: usage["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0), ..Tokens::default() };
+    let longer = cost("anthropic", model, &hour)? * (HOUR_CACHE_WRITE - CACHE_WRITE);
+    Some(cost("anthropic", model, &Tokens::from_anthropic(usage))? + longer + web_searches(usage))
+}
+
 /// What Anthropic charges for one search its own web search tool makes: $10 per thousand.
 const WEB_SEARCH: f64 = 0.01;
 

@@ -230,6 +230,7 @@ impl AgentManager {
             saved.agent.merged = true;
             saved.agent.merge_when_ready.on = false;
             saved.agent.limit_wait = None;
+            saved.held_back.let_go();
             saved.agent.continuing = None;
             saved.agent.on_hold = None;
             saved.agent.archived = Some(Archived::now(Step::Done));
@@ -336,6 +337,7 @@ impl AgentManager {
                 saved.agent.status = AgentStatus::Idle;
             }
             saved.agent.limit_wait = None;
+            saved.held_back.let_go();
             saved.agent.continuing = None;
             saved.agent.account_move = None;
             // A reviewer has no files of its own to save: the worktree is its author's.
@@ -520,7 +522,7 @@ impl AgentManager {
                 if let Err(error) = restored {
                     manager.back_to_archive(id, &error);
                     if let Ok(title) = manager.with_agent(id, |saved| saved.agent.title.clone()) {
-                        manager.host.notify(crate::config::Alert::NeedsYou, &title, "The task couldn't be restored.");
+                        manager.host.notify(crate::config::Alert::Stopped, &title, "The task couldn't be restored.");
                     }
                     lead_failed = lead.as_ref() == Some(id);
                 }

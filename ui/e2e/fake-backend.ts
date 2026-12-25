@@ -415,6 +415,8 @@ const preferences: Preferences = {
     instructions: '',
     max_agents: '',
     agent_budget: '',
+    daily_limit: '',
+    weekly_limit: '',
     compact_at: '400000',
     watch_pull_requests: true,
     archive_merged: true,
@@ -467,6 +469,12 @@ const preferences: Preferences = {
     branch_prefix: 'vixen/',
     dictation: true,
     dictation_language: '',
+    mac_events: { finished: true, needs_permission: true, plan_ready: true, stopped: true },
+    phone_events: { finished: true, needs_permission: true, plan_ready: true, stopped: true },
+    quiet_hours: false,
+    quiet_from: '22:00',
+    quiet_to: '08:00',
+    phone_away_after: '5',
 };
 
 function settingsView(): SettingsView {
@@ -711,6 +719,7 @@ const quiet = new Set([
     'continue_agent',
     'redo_reply',
     'cancel_limit_wait',
+    'go_on_over_limit',
     'sign_in_to_claude_account',
     'take_snapshot',
     'set_service_port',

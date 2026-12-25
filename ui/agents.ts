@@ -57,12 +57,15 @@ import type { ProjectEnv } from './rust/ProjectEnv.ts';
 import type { ProjectSettings } from './rust/ProjectSettings.ts';
 import type { ProjectSettingsView } from './rust/ProjectSettingsView.ts';
 import type { Provider } from './rust/Provider.ts';
+import type { Spending } from './rust/Spending.ts';
 import type { Template } from './rust/Template.ts';
 import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
 import { focusSettingsSearch } from './settings-search.ts';
 import { sendHint, sendsMessage } from './sending.ts';
-import { takeTemplates } from './settings.ts';
+import * as ProjectDefaults from './project-defaults-logic.ts';
+import { openSettingsSection, takeTemplates } from './settings.ts';
+import { limitLine } from './spending-limit-logic.ts';
 import { providerIcon } from './provider-icons.ts';
 import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
@@ -138,11 +141,9 @@ type AgentState = {
     terminalBelow: boolean;
     groupsOpen: { working: boolean; settled: boolean; held: boolean; archived: boolean; projects: boolean };
     modelGroups: ChoiceGroup[];
-    defaultModel: string;
+    defaults: ProjectDefaults.AgentDefaults;
     modelChoice: string | null;
-    defaultEffort: string;
     effortChoice: string | null;
-    defaultPermission: string;
     permissionChoice: string | null;
     leadChoice: boolean;
     afterChoice: string | null;
@@ -162,7 +163,6 @@ type AgentState = {
     /** The pull request linked in the message that the next task doesn't work on. */
     dismissedPullRequest: string | null;
     /** How much more an agent that reached its spending limit may spend, from the Settings page. */
-    budgetStep: number;
     templates: Template[];
     /** The step each working agent's status line and card show, and since when (`Agents.steadyActivity`). */
     shown: Record<string, Agents.ShownActivity>;
@@ -214,15 +214,13 @@ const agentState: AgentState = {
     },
     /** What agents can run on, from the Settings page; Claude Code's sign-in until it has loaded. */
     modelGroups: Settings.modelChoices([], []),
-    /** The Settings default, as a choice value. */
-    defaultModel: Settings.choiceValue({ provider: '', model: '' }),
+    /** What Settings has agents start with; `defaultsOf` puts their project's own picks before it. */
+    defaults: { model: Settings.choiceValue({ provider: '', model: '' }), effort: '', permission: 'auto', budget: '' },
     /** The model picked for the next agent; null follows the default. */
     modelChoice: null,
-    /** The Settings default effort, and the one picked for the next agent (null follows it). */
-    defaultEffort: '',
+    /** The effort picked for the next agent; null follows the default. */
     effortChoice: null,
-    /** The Settings permission mode, and the one picked for the next agent (null follows it). */
-    defaultPermission: 'auto',
+    /** The permission mode picked for the next agent; null follows the default. */
     permissionChoice: null,
     /** The next new agent leads a team. */
     leadChoice: false,
@@ -239,7 +237,6 @@ const agentState: AgentState = {
     baseChoice: null,
     onBaseChoice: false,
     dismissedPullRequest: null,
-    budgetStep: 5,
     templates: [],
     shown: {},
     activities: {},
@@ -364,6 +361,23 @@ function newTaskProject(): Project | null {
     return Agents.newTaskProject(agentState.projects, agentState.newTaskProjectId);
 }
 
+/** What an agent starts with when nothing is picked for it: as its project says, else Settings. Without one, the next new agent. */
+function defaultsOf(agent: Pick<AgentView, 'project_id'> | null): ProjectDefaults.AgentDefaults {
+    const project = agent ? agentState.projects.find((candidate) => candidate.id === agent.project_id) : newTaskProject();
+    return ProjectDefaults.defaultsIn(agentState.defaults, project?.settings.defaults, agentState.modelGroups);
+}
+
+/** The model an agent runs on, or the next new one will, as a choice value. */
+function modelOf(agent: AgentView | null): string {
+    const picked = agent ? agent.choice && Settings.choiceValue(agent.choice) : agentState.modelChoice;
+    return picked ?? defaultsOf(agent).model;
+}
+
+/** What Allow more adds to an agent's spending limit. */
+function budgetStep(agent: AgentView): number {
+    return Number(defaultsOf(agent).budget) || 5;
+}
+
 function isBusy(agent: AgentView): boolean {
     return ['preparing', 'working', 'needs_you'].includes(agent.status);
 }
@@ -395,6 +409,7 @@ function cardStatus(agent: AgentView): string {
     if (agent.status === 'queued') return `<span class="card-status">${agentIcons.clock} ${agent.after ? 'Waiting' : 'Queued'}</span>`;
     if (agent.status === 'working') return '<span class="card-status busy"><span class="spinner"></span> Working</span>';
     if (agent.waits_to_continue) return `<span class="card-status" title="Continues once there’s room">${agentIcons.clock} Waiting</span>`;
+    if (agent.limit_wait?.spending) return `<span class="card-status" title="Held by the spending limit">${agentIcons.clock} Waiting</span>`;
     if (agent.limit_wait) return `<span class="card-status" title="${escapeHtml(Agents.limitWaitLabel(agent.limit_wait))}">${agentIcons.clock} Waiting</span>`;
     if (agent.unseen) return `<span class="card-status ready">${agentIcons.checkCircle} Done</span>`;
     return `<span class="card-status">${escapeHtml(relativeTime(agent.updated_at))}</span>`;
@@ -650,10 +665,10 @@ function renderAgentMain(): void {
                 </div>
                 ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line"></div>${composerHtml(agent)}</div>` : ''}
             </div>
-            ${file ? '<aside class="file-panel" id="file-panel"></aside>' : ''}
-            ${browser ? '<aside class="browser-panel" id="browser-panel"></aside>' : ''}
+            ${file ? '<div class="resize-handle" data-resize="file" role="separator" tabindex="0" aria-label="Resize the file" title="Drag to resize, double-click to reset"></div><aside class="file-panel" id="file-panel"></aside>' : ''}
+            ${browser ? '<div class="resize-handle" data-resize="browser" role="separator" tabindex="0" aria-label="Resize the browser" title="Drag to resize, double-click to reset"></div><aside class="browser-panel" id="browser-panel"></aside>' : ''}
             </div>
-            ${terminal ? `<aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
+            ${terminal ? `<div class="resize-handle" data-resize="terminal" role="separator" tabindex="0" aria-label="Resize the terminal" title="Drag to resize, double-click to reset"></div><aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
         </div>`;
     renderFinishBar();
     renderTerminalPanel(agent);
@@ -895,7 +910,7 @@ async function summarizeChat(agent: AgentView): Promise<void> {
 
 /** Whether the Claude limit is what a waiting task waits for. */
 function limitHolds(agent: AgentView): boolean {
-    return Agents.heldByLimitUntil(agent, agentState.agents, Settings.parseChoice(agentState.defaultModel).provider, undefined, claudeAccounts()) !== null;
+    return Agents.heldByLimitUntil(agent, agentState.agents, Settings.parseChoice(defaultsOf(agent).model).provider, undefined, claudeAccounts()) !== null;
 }
 
 function statusLineHtml(agent: AgentView): string {
@@ -908,6 +923,15 @@ function statusLineHtml(agent: AgentView): string {
     if (hold)
         return `<div class="status-line">${agentIcons.pause} ${escapeHtml(Hold.holdLine(hold))}<button class="link-button" data-action="bring-back">Bring back</button></div>`;
     const tools = (agentState.transcripts[agent.id] ?? []).filter((entry) => entry.kind === 'tool').length;
+    // What to do with a task that's finished on GitHub comes first.
+    const elsewhere = movingTo(agent.id) || (agent.status === 'idle' && !agent.limit_wait && Agents.pullRequestEnding(agent));
+    const limit = elsewhere ? null : limitLine(agent, state.spending?.reached);
+    if (limit) {
+        const anyway = '<button class="link-button" data-action="go-on-over-limit" title="No limit until midnight">Go on today</button>';
+        const change = '<button class="link-button" data-action="change-limit">Change limit</button>';
+        const cancel = agent.limit_wait?.spending ? '<button class="link-button" data-action="cancel-limit-wait" title="Leave it stopped">Cancel</button>' : '';
+        return `<div class="status-line wraps ${limit.offer ? 'attention' : ''}">${agentIcons.coin} ${escapeHtml(limit.text)}${limit.offer ? anyway + change : ''}${cancel}</div>`;
+    }
     switch (agent.status) {
         case 'preparing':
             return '<div class="status-line"><span class="spinner"></span> Setting up the worktree…</div>';
@@ -937,7 +961,7 @@ function statusLineHtml(agent: AgentView): string {
             return `<div class="status-line error">${agentIcons.alert} The agent stopped with an error.<button class="link-button" data-action="continue">Try again</button></div>`;
         default:
             if (Agents.budgetState(withSideSpending(agent))?.reached) {
-                const step = agentState.budgetStep;
+                const step = budgetStep(agent);
                 return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${escapeHtml(Agents.formatCost(step))} more</button></div>`;
             }
             if (movingTo(agent.id)) {
@@ -1301,6 +1325,61 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
                     <span class="field-help">How Merge When Ready merges them on GitHub.</span>
                 </div>
                 <div class="field">
+                    <span class="field-label">Branch prefix</span>
+                    ${selectMenuHtml({
+                        id: 'ps-prefix-from',
+                        name: 'Branch prefix',
+                        value: settings.defaults.branch_prefix === null ? ProjectDefaults.FOLLOW : 'own',
+                        options: ProjectDefaults.prefixOptions,
+                    })}
+                    <input class="input mono" id="ps-prefix" aria-label="The project’s branch prefix" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" value="${escapeHtml(settings.defaults.branch_prefix ?? '')}" placeholder="No prefix" ${settings.defaults.branch_prefix === null ? 'hidden' : ''}>
+                    <span class="field-help">What new tasks' branches start with, such as <code>shop/</code>.</span>
+                </div>
+                <div class="field">
+                    <span class="field-label">Model</span>
+                    ${selectMenuHtml({
+                        id: 'ps-model',
+                        name: 'Model',
+                        value: ProjectDefaults.modelMenuValue(settings.defaults.model),
+                        options: ProjectDefaults.modelOptions(agentState.modelGroups, settings.defaults.model),
+                    })}
+                    <span class="field-help">For this project's agents, unless you pick another in a task.</span>
+                </div>
+                <div class="field">
+                    <span class="field-label">Effort</span>
+                    ${selectMenuHtml({
+                        id: 'ps-effort',
+                        name: 'Effort',
+                        value: ProjectDefaults.menuValue(settings.defaults.effort),
+                        options: ProjectDefaults.effortOptions,
+                    })}
+                </div>
+                <div class="field">
+                    <span class="field-label">Permission mode</span>
+                    ${selectMenuHtml({
+                        id: 'ps-permission',
+                        name: 'Permission mode',
+                        value: ProjectDefaults.menuValue(settings.defaults.permission_mode),
+                        options: ProjectDefaults.permissionOptions,
+                    })}
+                    <span class="field-help">What agents may do without asking.</span>
+                </div>
+                <div class="field">
+                    <span class="field-label">Spending limit</span>
+                    ${selectMenuHtml({
+                        id: 'ps-budget',
+                        name: 'Spending limit',
+                        value: ProjectDefaults.menuValue(settings.defaults.agent_budget),
+                        options: ProjectDefaults.budgetOptions,
+                    })}
+                    <span class="field-help">For each new agent.</span>
+                </div>
+                <label class="field">
+                    <span class="field-label">Instructions</span>
+                    <textarea class="input" id="ps-instructions" rows="3" spellcheck="false" placeholder="For example: use pnpm, never npm.">${escapeHtml(settings.defaults.instructions)}</textarea>
+                    <span class="field-help">Added to your instructions from Settings.</span>
+                </label>
+                <div class="field">
                     <span class="field-label">Actions</span>
                     <div class="action-list" id="ps-actions"></div>
                     <span class="field-help">Your own commands, run in a task's worktree when you pick them.</span>
@@ -1333,6 +1412,12 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
     });
     // The dialog's body is in place as soon as it opens.
     const actions = editActions(need('#ps-actions'), settings.actions ?? []);
+    const prefixFrom = need<HTMLInputElement>('#ps-prefix-from');
+    const prefix = need<HTMLInputElement>('#ps-prefix');
+    prefixFrom.onchange = () => {
+        prefix.hidden = prefixFrom.value === ProjectDefaults.FOLLOW;
+        if (!prefix.hidden) prefix.focus();
+    };
     const use = $<HTMLButtonElement>('#ps-check-use');
     if (use && offer)
         use.onclick = () => {
@@ -1363,6 +1448,14 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
         merge_method: $<HTMLInputElement>('#ps-merge')?.value ?? '',
         actions: actions.typed(),
+        defaults: {
+            model: ProjectDefaults.modelPickOf(need<HTMLInputElement>('#ps-model').value),
+            effort: ProjectDefaults.pickOf(need<HTMLInputElement>('#ps-effort').value),
+            permission_mode: ProjectDefaults.pickOf(need<HTMLInputElement>('#ps-permission').value),
+            agent_budget: ProjectDefaults.pickOf(need<HTMLInputElement>('#ps-budget').value),
+            instructions: need<HTMLTextAreaElement>('#ps-instructions').value.trim(),
+            branch_prefix: prefixFrom.value === ProjectDefaults.FOLLOW ? null : prefix.value.trim(),
+        },
     };
     try {
         takeSavedProject(await call<Project>('save_project_settings', { projectId, settings: typed }));
@@ -1373,13 +1466,15 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
     }
     // Keys the user agreed to take from Vixen's own shortcuts.
     await giveUpKeys(actions.takenKeys());
-    toast('Saved. Rules, merging and actions apply now, the rest to new agents.');
+    toast('Saved. Rules, merging and actions apply now, the rest as agents start.');
 }
 
 /** A project's settings were saved: use them, and show its actions as they are now. */
 function takeSavedProject(project: Project): void {
     agentState.projects = Agents.upsertById(agentState.projects, project);
     renderSidePanel();
+    // Its agents may start on another model or mode now.
+    renderPickers();
 }
 
 /**
@@ -1456,22 +1551,22 @@ function mergeWordingOf(agent: AgentView): Agents.MergeWording | null {
 
 /** The model an agent runs on, for its side panel. */
 function agentModelLabel(agent: AgentView): string {
-    if (!agent.choice) return Agents.defaultModelLabel(Settings.choiceLabel(agentState.defaultModel, agentState.modelGroups));
+    if (!agent.choice) return Agents.defaultModelLabel(ProjectDefaults.defaultLabel(modelOf(agent), agentState.modelGroups));
     const value = Settings.choiceValue(agent.choice);
     return Settings.choiceLabel(value, agentState.modelGroups) ?? `${agent.choice.model || 'Default'} (provider unavailable)`;
 }
 
 /** Which model each agent ran on, for the picker to name what an alias like opus meant. */
 function modelRuns(): { value: string; model: string | null; at: string }[] {
-    return agentState.agents.map((run) => ({ value: run.choice ? Settings.choiceValue(run.choice) : agentState.defaultModel, model: run.model, at: run.updated_at }));
+    return agentState.agents.map((run) => ({ value: modelOf(run), model: run.model, at: run.updated_at }));
 }
 
 /** The model for the next agent, or for the open agent from its next message: its provider's mark, its name and the effort. */
 function modelPickerHtml(agent: AgentView | null): string {
-    const value = agent ? (agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
+    const value = modelOf(agent);
     const runs = modelRuns();
-    const full = agent ? agentModelLabel(agent) : (Settings.choiceLabel(value, agentState.modelGroups) ?? 'Claude Code default');
-    const effort = agent ? (agent.effort ?? agentState.defaultEffort) : (agentState.effortChoice ?? agentState.defaultEffort);
+    const full = agent ? agentModelLabel(agent) : ProjectDefaults.defaultLabel(value, agentState.modelGroups);
+    const effort = (agent ? agent.effort : agentState.effortChoice) ?? defaultsOf(agent).effort;
     const label = Settings.choiceName(value, agentState.modelGroups, runs) ?? full;
     const open = agentState.openMenu === 'model';
     const title = effort ? `${full}, ${effortLabel(effort).toLowerCase()} effort` : full;
@@ -1558,7 +1653,7 @@ function refreshModelMenu(): void {
     const menu = $('#model-slot .model-menu');
     if (!menu) return renderPickers();
     const agent = selectedAgent();
-    const value = agent ? (agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
+    const value = modelOf(agent);
     const groups = agent ? Settings.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
     const query = agentState.modelQuery;
     const provider = agentState.modelProvider ?? Agents.modelMenuProvider(groups, value);
@@ -1577,7 +1672,7 @@ function refreshModelMenu(): void {
 /** The model ⌘1–⌘9 picks while the model menu is open. */
 function modelAtKey(index: number): string | null {
     const agent = selectedAgent();
-    const value = agent ? (agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel) : (agentState.modelChoice ?? agentState.defaultModel);
+    const value = modelOf(agent);
     const groups = agent ? Settings.choicesForRuntime(agentState.modelGroups, agent.runtime) : agentState.modelGroups;
     const provider = agentState.modelProvider ?? Agents.modelMenuProvider(groups, value);
     return Agents.modelMenuModels(groups, provider, agentState.modelQuery)[index]?.option.value ?? null;
@@ -1587,12 +1682,12 @@ async function pickModel(value: string): Promise<void> {
     agentState.openMenu = null;
     const agent = selectedAgent();
     if (!agent) {
-        agentState.modelChoice = value === agentState.defaultModel ? null : value;
+        agentState.modelChoice = value === defaultsOf(null).model ? null : value;
         renderPickers();
         $<HTMLTextAreaElement>('#new-agent-input')?.focus();
         return;
     }
-    const current = agent.choice ? Settings.choiceValue(agent.choice) : agentState.defaultModel;
+    const current = modelOf(agent);
     if (value === current) {
         renderPickers();
         return;
@@ -1621,10 +1716,10 @@ function permissionLabel(value: string): string {
 /** What the next agent, or the open agent from its next message, may do without asking. */
 /** The agent's permission mode: the one it runs in, or the one the next agent will. */
 function permissionOf(agent: AgentView | null): string {
-    return agent ? (agent.permission_mode ?? agentState.defaultPermission) : (agentState.permissionChoice ?? agentState.defaultPermission);
+    return (agent ? agent.permission_mode : agentState.permissionChoice) ?? defaultsOf(agent).permission;
 }
 
-/** The permission mode, on the bar only while it isn't the one set in Settings. It's chosen in the model menu. */
+/** The permission mode, on the bar only while it isn't the default. It's chosen in the model menu. */
 /** "What should we build in shop?", naming the project the new task is for. */
 function newTaskHeadingHtml(project: Project | null): string {
     return project && !Agents.isScratch(project)
@@ -1642,7 +1737,7 @@ function permissionChipHtml(agent: AgentView | null): string {
         const planKeys = currentShortcuts()['plan-mode'];
         return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu${planKeys ? `, or press ${escapeHtml(planKeys)} for Plan` : ''}.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
     }
-    if (value === agentState.defaultPermission) return '';
+    if (value === defaultsOf(agent).permission) return '';
     return `<button type="button" class="composer-chip mode-chip" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
 }
 
@@ -1650,7 +1745,7 @@ async function pickPermission(value: string): Promise<void> {
     agentState.openMenu = null;
     const agent = selectedAgent();
     if (!agent) {
-        agentState.permissionChoice = value === agentState.defaultPermission ? null : value;
+        agentState.permissionChoice = value === defaultsOf(null).permission ? null : value;
         renderPickers();
         $<HTMLTextAreaElement>('#new-agent-input')?.focus();
         return;
@@ -1711,7 +1806,7 @@ function effortLabel(value: string): string {
 async function pickEffort(value: string): Promise<void> {
     const agent = selectedAgent();
     if (!agent) {
-        agentState.effortChoice = value === agentState.defaultEffort ? null : value;
+        agentState.effortChoice = value === defaultsOf(null).effort ? null : value;
         showEffort(value);
         return;
     }
@@ -1724,7 +1819,7 @@ async function pickEffort(value: string): Promise<void> {
         // Unless another effort was picked meanwhile: that one stands.
         if (agent.effort !== value) return;
         agent.effort = previous;
-        showEffort(previous ?? agentState.defaultEffort);
+        showEffort(previous ?? defaultsOf(agent).effort);
     }
 }
 
@@ -2021,18 +2116,21 @@ function toggleMenu(menu: Menu): void {
 }
 
 function takeModelChoices({ providers, kinds, preferences, clis }: ProvidersChanged): void {
-    agentState.defaultEffort = preferences.effort ?? '';
-    agentState.budgetStep = Number(preferences.agent_budget) || 5;
+    agentState.defaults = {
+        model: Settings.choiceValue({ provider: preferences.provider, model: preferences.model }),
+        effort: preferences.effort ?? '',
+        permission: preferences.permission_mode ?? 'auto',
+        budget: preferences.agent_budget ?? '',
+    };
+    agentState.modelGroups = Settings.modelChoices(providers, kinds, clis);
     agentState.terminalBelow = preferences.terminal_position === 'bottom';
     // Moved in place: the terminal keeps its shell and fits its new size.
     $('#terminal-panel')?.closest('.agent-split')?.classList.toggle('terminal-below', agentState.terminalBelow);
-    if (agentState.effortChoice === agentState.defaultEffort) agentState.effortChoice = null;
-    agentState.defaultPermission = preferences.permission_mode ?? 'auto';
-    if (agentState.permissionChoice === agentState.defaultPermission) agentState.permissionChoice = null;
-    agentState.modelGroups = Settings.modelChoices(providers, kinds, clis);
-    agentState.defaultModel = Settings.choiceValue({ provider: preferences.provider, model: preferences.model });
+    const defaults = defaultsOf(null);
+    if (agentState.effortChoice === defaults.effort) agentState.effortChoice = null;
+    if (agentState.permissionChoice === defaults.permission) agentState.permissionChoice = null;
     const offered = (value: string) => Settings.choiceLabel(value, agentState.modelGroups) !== null;
-    if (agentState.modelChoice && (!offered(agentState.modelChoice) || agentState.modelChoice === agentState.defaultModel)) agentState.modelChoice = null;
+    if (agentState.modelChoice && (!offered(agentState.modelChoice) || agentState.modelChoice === defaults.model)) agentState.modelChoice = null;
     renderPickers();
     renderSidePanel();
 }
@@ -2350,7 +2448,7 @@ function planCardHtml(entry: Agents.PermissionEntry, agent: AgentView): string {
             </div>`;
     }
     const draft = planDraft(agent.id, entry.request_id);
-    const choice = Agents.modesAfterPlan(Settings.permissionModes, agentState.defaultPermission);
+    const choice = Agents.modesAfterPlan(Settings.permissionModes, defaultsOf(agent).permission);
     const picked = draft.mode && choice.modes.some((mode) => mode.value === draft.mode) ? draft.mode : choice.picked;
     const modes = choice.modes
         .map(
@@ -2398,7 +2496,7 @@ async function answerOnce(question: string, send: () => Promise<unknown>): Promi
 /** Approve a plan in the mode picked on its card, as the user may have edited it. */
 async function approvePlan(agent: AgentView, requestId: string): Promise<void> {
     const draft = planDraft(agent.id, requestId);
-    const mode = draft.mode ?? Agents.modesAfterPlan(Settings.permissionModes, agentState.defaultPermission).picked;
+    const mode = draft.mode ?? Agents.modesAfterPlan(Settings.permissionModes, defaultsOf(agent).permission).picked;
     await call('approve_plan', { id: agent.id, requestId, mode, plan: draft.edit });
     delete agentState.planDrafts[planDraftKey(agent.id, requestId)];
 }
@@ -3309,7 +3407,7 @@ function runOwnCommand(box: HTMLTextAreaElement): boolean {
     autosize(box);
     if (action === 'side') {
         if (task) openSide(task, question);
-    } else if (action === 'plan') pickPermission(Agents.togglePlan(permissionOf(selectedAgent()), agentState.defaultPermission)).catch(() => {});
+    } else if (action === 'plan') pickPermission(Agents.togglePlan(permissionOf(selectedAgent()), defaultsOf(selectedAgent()).permission)).catch(() => {});
     else if (agentState.openMenu !== 'model') toggleMenu('model');
     return true;
 }
@@ -3967,7 +4065,7 @@ function handleAction(action: string, agent: AgentView | null): void {
             if (agent) sendDiffComments(agent).catch(() => {});
             break;
         case 'raise-budget':
-            if (agent) call('raise_budget', { id: agent.id, more: agentState.budgetStep }).catch(() => {});
+            if (agent) call('raise_budget', { id: agent.id, more: budgetStep(agent) }).catch(() => {});
             break;
         case 'continue':
             if (agent) call('continue_agent', { id: agent.id }).catch(() => {});
@@ -3980,6 +4078,12 @@ function handleAction(action: string, agent: AgentView | null): void {
             if (agent && button) void openAccountMenu(button, agent, () => agentState.agents).catch(() => {});
             break;
         }
+        case 'go-on-over-limit':
+            call('go_on_over_limit').catch(() => {});
+            break;
+        case 'change-limit':
+            openSettingsSection('agents');
+            break;
         case 'cancel-limit-wait':
             if (agent) call('cancel_limit_wait', { id: agent.id }).catch(() => {});
             break;
@@ -4305,7 +4409,7 @@ function bindAgentEvents(): void {
         if ((target.id === 'new-agent-input' || target.id === 'agent-input') && Shortcuts.togglesPlan(event, currentShortcuts())) {
             event.preventDefault();
             const agent = selectedAgent();
-            pickPermission(Agents.togglePlan(permissionOf(agent), agentState.defaultPermission)).catch(() => {});
+            pickPermission(Agents.togglePlan(permissionOf(agent), defaultsOf(agent).permission)).catch(() => {});
             return;
         }
         // A plan being edited takes Enter as a new line, whichever key sends.
@@ -4551,6 +4655,11 @@ function bindAgentEvents(): void {
 }
 
 async function listenToAgents(): Promise<void> {
+    // Whether a spending limit holds the task that shows may have changed.
+    await listen<Spending>('spending-changed', ({ payload }) => {
+        state.spending = payload;
+        renderStatusLine();
+    });
     await listen<AgentView>('agent-changed', ({ payload }) => {
         if (sideChanged(payload)) {
             renderTaskList();
@@ -4694,12 +4803,14 @@ async function initAgents(): Promise<void> {
     bindAgentEvents();
     window.addEventListener('vixen:claude-accounts-changed', renderAgentsAll);
     await listenToAgents();
-    const [projects, agents, templates, archived] = await Promise.all([
+    const [projects, agents, templates, archived, spending] = await Promise.all([
         invoke<Project[]>('list_projects'),
         invoke<AgentView[]>('list_agents'),
         invoke<Template[]>('list_templates'),
         invoke<ArchivedTask[]>('list_archived'),
+        invoke<Spending>('spending').catch(() => null),
     ]);
+    state.spending ??= spending;
     agentState.projects = projects;
     agentState.archived = archived;
     agentState.templates = templates;

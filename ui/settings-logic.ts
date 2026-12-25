@@ -4,12 +4,14 @@ import type { CleanUpPreview } from './rust/CleanUpPreview.ts';
 import type { ClientStatus } from './rust/ClientStatus.ts';
 import type { CliView } from './rust/CliView.ts';
 import type { CodingToolView } from './rust/CodingToolView.ts';
+import type { Events } from './rust/Events.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
 import type { ModelChoice } from './rust/ModelChoice.ts';
 import type { PhoneService } from './rust/PhoneService.ts';
 import type { PhoneView } from './rust/PhoneView.ts';
+import type { Preferences } from './rust/Preferences.ts';
 import type { Provider } from './rust/Provider.ts';
 import type { Relay } from './rust/Relay.ts';
 import type { Runtime } from './rust/Runtime.ts';
@@ -19,6 +21,7 @@ import type { Project } from './rust/Project.ts';
 import type { Usage } from './rust/Usage.ts';
 import type { Spending } from './rust/Spending.ts';
 import { formatCost } from './agents-logic.ts';
+import { CUSTOM, parseAmount } from './spending-limit-logic.ts';
 import type { Window } from './rust/Window.ts';
 
 /** How worrying something is, for its colour. */
@@ -138,29 +141,22 @@ function templatePreview(text: string): string {
 /** The amounts offered beside one of the user's own. */
 const BUDGETS = ['1', '5', '20', '50'];
 
-/** What “Custom…” stands for in the spending limit's menu; never saved. */
-const CUSTOM_BUDGET = 'custom';
-
 /** The most one agent may be given, in US dollars: `MAX_BUDGET` in src-tauri/src/config.rs. */
 const MAX_BUDGET = 1000;
+
+/** The spending limits a project can pick: only the fixed ones. */
+const projectBudgets = [{ value: '', label: 'No limit' }, ...BUDGETS.map((value) => ({ value, label: `$${value}` }))];
 
 /** The spending limits to pick from: the fixed ones, the user's own if they have one, and Custom…. */
 function agentBudgets(current: string) {
     const amounts = current && !BUDGETS.includes(current) ? [...BUDGETS, current].toSorted((a, b) => Number(a) - Number(b)) : BUDGETS;
-    return [{ value: '', label: 'No limit' }, ...amounts.map((value) => ({ value, label: `$${value}` })), { value: CUSTOM_BUDGET, label: 'Custom…' }];
+    return [{ value: '', label: 'No limit' }, ...amounts.map((value) => ({ value, label: `$${value}` })), { value: CUSTOM, label: 'Custom…' }];
 }
 
 /** The amount typed, as Vixen saves it, such as “7.50” for “$7,5”; null for one it can't take. */
 function parseBudget(typed: string): string | null {
-    const amount = typed
-        .trim()
-        .replace(/^\$\s*/, '')
-        .replace(',', '.');
-    // Only digits: Number() would also read “1e3”, “0x10” and “Infinity”.
-    if (!/^\d+(\.\d{1,2})?$/.test(amount)) return null;
-    const dollars = Number(amount);
-    if (dollars <= 0 || dollars > MAX_BUDGET) return null;
-    return Number.isInteger(dollars) ? String(dollars) : dollars.toFixed(2);
+    const amount = parseAmount(typed);
+    return amount !== null && Number(amount) <= MAX_BUDGET ? amount : null;
 }
 
 /** Why an amount wasn't taken. */
@@ -260,6 +256,51 @@ const phoneWhen = [
     { value: '', label: 'When you’re away' },
     { value: 'always', label: 'Always' },
 ];
+
+/** How long the Mac goes unused before the user counts as away, in minutes. */
+const phoneAwayAfter = ['1', '2', '5', '10', '15', '30'].map((minutes) => ({ value: minutes, label: minutes === '1' ? '1 minute' : `${minutes} minutes` }));
+
+/** What being away means, with the time picked for it. */
+function phoneAwayHelp(minutes: string): string {
+    const picked = phoneAwayAfter.find((option) => option.value === minutes);
+    return `Away means this Mac went unused for ${picked?.label ?? `${minutes} minutes`}.`;
+}
+
+/** What tasks notify about, each picked for the Mac and the phone apart. */
+const notifyEvents: { event: keyof Events; label: string; help: string; words: string }[] = [
+    { event: 'finished', label: 'Finished', help: 'Its turn ended, or it was merged.', words: 'done ready review notify' },
+    { event: 'needs_permission', label: 'Needs permission', help: 'An agent asks before it goes on.', words: 'allow approve ask notify' },
+    { event: 'plan_ready', label: 'Plan ready', help: 'A plan waits for your approval.', words: 'approve notify' },
+    { event: 'stopped', label: 'Failed or stopped', help: 'Also at a limit, or when a check or merge fails.', words: 'error stuck notify' },
+];
+
+/** The preferences that hold a device's events. */
+type EventsKey = 'mac_events' | 'phone_events';
+
+/** The devices to pick events for: the phone only once a service is chosen for it. */
+function notifyDevices(service: string): { key: EventsKey; label: string }[] {
+    const mac = { key: 'mac_events' as const, label: 'Mac' };
+    return service ? [mac, { key: 'phone_events', label: 'Phone' }] : [mac];
+}
+
+/** The preferences with one event switched on or off for one device; the same ones for an event or device there isn't. */
+function withEvent<T extends Pick<Preferences, EventsKey>>(preferences: T, device: string | undefined, event: string | undefined, on: boolean): T {
+    const key = notifyDevices('any').find((candidate) => candidate.key === device)?.key;
+    const known = notifyEvents.find((candidate) => candidate.event === event)?.event;
+    return key && known ? { ...preferences, [key]: { ...preferences[key], [known]: on } } : preferences;
+}
+
+/** The times quiet hours can start and end at: every half hour of the day. */
+const quietTimes = Array.from({ length: 48 }, (_, at) => {
+    const time = `${String(Math.floor(at / 2)).padStart(2, '0')}:${at % 2 ? '30' : '00'}`;
+    return { value: time, label: time };
+});
+
+/** What the two times don't say by themselves. Written alike, they compare as text. */
+function quietTimesHelp(from: string, to: string): string {
+    if (from === to) return 'All day long.';
+    return to < from ? 'Ends the next day.' : '';
+}
 
 /** Where the chosen service sends and why its last one failed; nothing for no service. */
 function phoneServiceOf(view: PhoneView, service: string): PhoneService {
@@ -583,6 +624,11 @@ function reviewerLabel(reviewer: ModelChoice | null | undefined, groups: ChoiceG
 /** The built-in provider whose CLI runs a conversation of each runtime but the engine's. */
 const runtimeProviders: Partial<Record<Runtime, string>> = { claude_code: CLAUDE_CODE, codex: 'codex', gemini: 'gemini_cli' };
 
+/** Whether a provider is a coding CLI, which runs without Vixen's engine. */
+function isCodingCli(provider: string): boolean {
+    return Object.values(runtimeProviders).includes(provider);
+}
+
 /**
  * The choices that can continue a conversation: a coding CLI's own models for one in that
  * CLI (such as 'claude_code' or 'codex'), every API provider's for one in Vixen's engine
@@ -801,6 +847,13 @@ export {
     webSearchHelp,
     phoneServices,
     phoneWhen,
+    phoneAwayAfter,
+    phoneAwayHelp,
+    notifyEvents,
+    notifyDevices,
+    withEvent,
+    quietTimes,
+    quietTimesHelp,
     phoneHelp,
     phoneServiceOf,
     browserHelp,
@@ -819,7 +872,7 @@ export {
     subagentModels,
     subagentModelHelp,
     agentBudgets,
-    CUSTOM_BUDGET,
+    projectBudgets,
     parseBudget,
     BUDGET_PROBLEM,
     reviewRounds,
@@ -858,6 +911,7 @@ export {
     parseChoice,
     modelChoices,
     choicesForRuntime,
+    isCodingCli,
     choiceLabel,
     reviewerChoices,
     reviewerValue,

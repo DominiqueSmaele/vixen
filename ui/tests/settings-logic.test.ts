@@ -570,6 +570,38 @@ test('the phone row shows the chosen service’s own address and error, not the 
     expect(logic.phoneHelp('pushover', logic.phoneServiceOf(view, 'pushover'))).toContain('pushover.net');
 });
 
+test('what being away means follows the time picked for it', () => {
+    expect(logic.phoneAwayAfter.map((option) => option.value)).toEqual(['1', '2', '5', '10', '15', '30']);
+    expect(logic.phoneAwayHelp('5')).toBe('Away means this Mac went unused for 5 minutes.');
+    expect(logic.phoneAwayHelp('1')).toBe('Away means this Mac went unused for 1 minute.');
+});
+
+test('the phone is offered for events only once a service is chosen', () => {
+    expect(logic.notifyDevices('').map((device) => device.label)).toEqual(['Mac']);
+    expect(logic.notifyDevices('ntfy').map((device) => device.label)).toEqual(['Mac', 'Phone']);
+});
+
+test('an event is switched for one device, and leaves the others as they are', () => {
+    const all = { finished: true, needs_permission: true, plan_ready: true, stopped: true };
+    const before = { banners: true, mac_events: all, phone_events: all };
+    const after = logic.withEvent(before, 'phone_events', 'plan_ready', false);
+    expect(after).toStrictEqual({ ...before, phone_events: { ...all, plan_ready: false } });
+    expect(before.phone_events.plan_ready, 'the ones before stay, to go back to').toBe(true);
+    expect(logic.withEvent(after, 'phone_events', 'plan_ready', true)).toStrictEqual(before);
+    expect(logic.withEvent(before, 'watch_events', 'plan_ready', false)).toBe(before);
+    expect(logic.withEvent(before, 'mac_events', 'lunch', false)).toBe(before);
+});
+
+test('quiet hours start and end at any half hour, and say when they end the next day', () => {
+    expect(logic.quietTimes).toHaveLength(48);
+    expect(logic.quietTimes.slice(0, 3).map((time) => time.value)).toEqual(['00:00', '00:30', '01:00']);
+    expect(logic.quietTimes.at(-1)?.value).toBe('23:30');
+    expect(logic.quietTimesHelp('22:00', '08:00')).toBe('Ends the next day.');
+    expect(logic.quietTimesHelp('22:00', '00:00')).toBe('Ends the next day.');
+    expect(logic.quietTimesHelp('09:00', '12:30')).toBe('');
+    expect(logic.quietTimesHelp('08:00', '08:00')).toBe('All day long.');
+});
+
 test('an outgoing server’s port may be a mail port below 1024, and left empty is the usual one', () => {
     expect(logic.parseRelayPort('25', 'none')).toBe(25);
     expect(logic.parseRelayPort(' 2525 ', 'starttls')).toBe(2525);

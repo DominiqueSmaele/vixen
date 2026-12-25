@@ -13,6 +13,7 @@ mod mail;
 mod mail_check;
 mod mail_relay;
 mod missing_page;
+mod notify_rules;
 mod phone;
 mod process;
 mod project_env;
@@ -90,8 +91,13 @@ fn window_is_in_front(app: &AppHandle) -> bool {
 
 fn notify(app: &AppHandle, alert: config::Alert, title: &str, body: &str, about: phone::About) {
     let preferences = preferences(app);
-    settings::run_notification(settings::notification(window_is_in_front(app), &preferences, alert, title, body, &vixen_sounds(app)));
-    notify_phone(app, &preferences, title, body, about);
+    let allowed = notify_rules::allowed(&preferences, alert, clock::time_of_day());
+    if allowed.mac {
+        settings::run_notification(settings::notification(window_is_in_front(app), &preferences, alert, title, body, &vixen_sounds(app)));
+    }
+    if allowed.phone {
+        notify_phone(app, &preferences, title, body, about);
+    }
 }
 
 /// Send the notification to the phone too, when Settings says so: by default only while the
@@ -107,8 +113,9 @@ fn notify_phone(app: &AppHandle, preferences: &Preferences, title: &str, body: &
         Err(error) => return phone::note_error(&preferences.phone, error),
     };
     let away_only = preferences.phone_when.is_empty();
+    let away_after = phone::away_after(&preferences.phone_away_after);
     tauri::async_runtime::spawn(async move {
-        if away_only && !tokio::task::spawn_blocking(phone::is_away).await.unwrap_or(true) {
+        if away_only && !tokio::task::spawn_blocking(move || phone::is_away(away_after)).await.unwrap_or(true) {
             return;
         }
         // Settings shows why it didn't get there.
@@ -1202,6 +1209,13 @@ fn set_agent_permission_mode(manager: State<Arc<AgentManager>>, id: String, perm
     manager.set_permission_mode(&id, permission_mode)
 }
 
+/// Go on over the daily or weekly spending limit that's reached, for the rest of today.
+#[tauri::command]
+async fn go_on_over_limit(manager: State<'_, Arc<AgentManager>>) -> Result<(), String> {
+    manager.go_on_over_limit();
+    Ok(())
+}
+
 /// The last seven days' spending, by project and by provider, for the usage card.
 #[tauri::command]
 fn spending(manager: State<Arc<AgentManager>>) -> agents::spending::Spending {
@@ -2115,7 +2129,7 @@ async fn start_mail_server(app: &AppHandle, port: u16) {
                 if preferences(&handle).mail_notifications && !window_is_in_front(&handle) {
                     let from = if summary.from.is_empty() { "Unknown sender".to_string() } else { format!("From {}", summary.from) };
                     let subject = if summary.subject.is_empty() { "(no subject)" } else { summary.subject.as_str() };
-                    notify(&handle, config::Alert::Finished, subject, &from, phone::About::Mail);
+                    notify(&handle, config::Alert::Mail, subject, &from, phone::About::Mail);
                 }
                 let _ = handle.emit("mail-received", summary);
                 update_badge(&handle);
@@ -2482,6 +2496,7 @@ fn main() {
             sign_in_to_claude_account,
             remove_claude_account,
             raise_budget,
+            go_on_over_limit,
             attachment_data,
             start_attachment,
             add_to_attachment,
