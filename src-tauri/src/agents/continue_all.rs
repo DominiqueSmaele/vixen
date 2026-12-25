@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::attachments::Along;
 use super::{Agent, AgentManager, AgentStatus, Alert, Saved, Sender, hold, limits, queue};
 
 /// What an agent whose turn stopped part-way because Vixen closed is told.
@@ -162,7 +163,7 @@ impl AgentManager {
     /// Tell a task whose turn was claimed to go on. Refused with why, and whether it's still
     /// interrupted with nobody else having taken its turn away: then its room is free again.
     fn take_turn(self: &Arc<Self>, id: &str) -> Result<(), (String, bool)> {
-        self.send_message(id, CARRY_ON, &[], &[], Sender::ContinueAll).map_err(|why| {
+        self.send_message(id, CARRY_ON, Along::default(), Sender::ContinueAll).map_err(|why| {
             let gave_back = self.change(id, false, |saved| saved.agent.continuing.take().is_some()).unwrap_or(false);
             if gave_back {
                 self.emit_agent(id);

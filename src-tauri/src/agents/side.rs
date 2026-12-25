@@ -309,7 +309,7 @@ impl AgentManager {
         }
         let bare = tool_name.strip_prefix("mcp__vixen__").unwrap_or(tool_name);
         let Ok((agent, project)) = self.agent(id).and_then(|agent| self.project(&agent.project_id).map(|project| (agent, project))) else { return false };
-        let near = super::paths_in(input).iter().all(|path| super::inside(path, &[&folder, &agent.worktree, &project.path]));
+        let near = super::paths_in(input).iter().all(|path| super::inside(path, &[&folder, &agent.worktree, &project.path]) || self.are_attachments(id, &[path]));
         let mode = agent.permission_mode.unwrap_or_else(|| self.options.lock().unwrap().permission_mode.clone());
         let decision = self.tools.get().map_or_else(|| engine::tools::decide(&mode, bare, input), |tools| tools.decide(id, &mode, bare, input));
         // A command that gets here only looks.
@@ -448,7 +448,7 @@ mod tests {
     use serde_json::json;
 
     fn user(text: &str) -> Entry {
-        Entry::User { text: text.into(), images: Vec::new(), typed_by_user: None }
+        Entry::User { text: text.into(), images: Vec::new(), files: Vec::new(), typed_by_user: None }
     }
 
     fn tool(output: Option<&str>) -> Entry {

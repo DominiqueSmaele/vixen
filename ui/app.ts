@@ -1,4 +1,5 @@
 import { ContextMenu } from './context-menu.ts';
+import { fileSize } from './attachments-logic.ts';
 import * as EnvLogic from './env-logic.ts';
 import type { EnvLine } from './env-logic.ts';
 import type { LinkCheck } from './rust/LinkCheck.ts';
@@ -149,10 +150,10 @@ const avatarColors = ['#5b47e0', '#e2387f', '#0ea5e9', '#16a34a', '#d97706', '#9
 
 // ---- Helpers ----------------------------------------------------------------
 
-/** Call a Tauri command; a failure shows its error and still rejects. */
-async function call<T = unknown>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+/** Call a Tauri command; a failure shows its error and still rejects. Bytes go as they are, with what they're for in `options`. */
+async function call<T = unknown>(command: string, args: Record<string, unknown> | Uint8Array = {}, options?: { headers: Record<string, string> }): Promise<T> {
     try {
-        return await invoke<T>(command, args);
+        return await invoke<T>(command, args, options);
     } catch (error) {
         toast(String(error), 'error');
         throw error;
@@ -331,12 +332,6 @@ function relativeTime(iso: string): string {
 
 function fullDate(iso: string): string {
     return new Date(iso).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-}
-
-function fileSize(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function extension(name: string): string {

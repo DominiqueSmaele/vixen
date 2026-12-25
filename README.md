@@ -35,7 +35,7 @@
 
 ### 🦊 Agents that work beside you
 
-- **Start a task** from a prompt, a pasted GitHub issue or a Linear ticket, with images if you like.
+- **Start a task** from a prompt, a pasted GitHub issue or a Linear ticket, with images and other files if you like.
 - **Continue what's there:** paste a pull request's link, or pick a branch, and the task works on that branch instead of a new one.
 - **Pick your agent:** Claude Code, or Vixen's own engine on Anthropic, OpenAI, Google Gemini, Mistral, xAI, DeepSeek, Moonshot, Groq, OpenRouter, Ollama or any compatible API.
 - **Each task gets its own worktree and branch,** set up the first time the agent changes something, so a quick question costs nothing.

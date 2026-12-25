@@ -20,6 +20,8 @@ const MAX_PAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_PICTURE_BYTES: u64 = 5 * 1024 * 1024;
 const WEB_TIMEOUT: Duration = Duration::from_secs(30);
 const SEARCH_RESULTS: usize = 8;
+/// Told to the agent when Read opens a PDF. The second command works on every Mac as it is.
+const PDF_HINT: &str = "Read can't show it. Take its text out with a command: pdftotext if it's there, or osascript -l JavaScript -e 'function run(a) { ObjC.import(\"PDFKit\"); return $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(a[0])).string.js }' <the file's path>";
 /// Fewer visible characters than this, with scripts on the page, means the page builds itself.
 const MIN_PAGE_TEXT: usize = 200;
 
@@ -55,27 +57,37 @@ pub struct Toolbox {
     pub browser: Option<Arc<crate::browser::Browser>>,
     /// Commands started in the background; they stop when the last copy of the tools goes.
     pub jobs: Arc<super::jobs::Jobs>,
-    /// Where pictures the agent reads are copied, so its conversation keeps them as they were
-    /// even once the file changes or is gone; None shows them from where they are.
-    pub pictures: Option<PathBuf>,
+    /// The agent's attachments, outside the worktree: Read and Grep reach the files the user
+    /// gave it there, and no tool writes there. Vixen also copies pictures the agent reads to
+    /// it, so its conversation keeps them as they were even once the file changes or is gone;
+    /// None shows them from where they are.
+    pub attachments: Option<PathBuf>,
 }
 
 impl Toolbox {
     pub fn new(root: PathBuf, env: Vec<(String, String)>, search: Option<Search>) -> Self {
         let web = reqwest::Client::builder().timeout(WEB_TIMEOUT).user_agent(concat!("Vixen/", env!("CARGO_PKG_VERSION"), " (coding agent)")).build().unwrap_or_default();
-        Self { root, env, search, web, extras: None, sandbox: None, browser: None, jobs: Arc::default(), pictures: None }
+        Self { root, env, search, web, extras: None, sandbox: None, browser: None, jobs: Arc::default(), attachments: None }
     }
 
     /// Run Bash's commands in a sandbox that keeps their writes inside the worktree.
     pub fn sandboxed(mut self, on: bool) -> Self {
-        self.sandbox = on.then(|| super::sandbox::Sandbox::for_worktree(&self.root, &self.env));
+        self.sandbox = on.then(|| self.sandbox_in(&self.root));
         self
+    }
+
+    fn sandbox_in(&self, root: &Path) -> super::sandbox::Sandbox {
+        let sandbox = super::sandbox::Sandbox::for_worktree(root, &self.env);
+        match &self.attachments {
+            Some(folder) => sandbox.with_attachments(folder),
+            None => sandbox,
+        }
     }
 
     /// The same tools, working in `root` instead: for an agent that was only looking at the
     /// project and now has its own worktree.
     pub fn moved_to(&self, root: PathBuf) -> Self {
-        let sandbox = self.sandbox.as_ref().map(|_| super::sandbox::Sandbox::for_worktree(&root, &self.env));
+        let sandbox = self.sandbox.as_ref().map(|_| self.sandbox_in(&root));
         Self {
             root,
             env: self.env.clone(),
@@ -85,12 +97,13 @@ impl Toolbox {
             sandbox,
             browser: self.browser.clone(),
             jobs: self.jobs.clone(),
-            pictures: self.pictures.clone(),
+            attachments: self.attachments.clone(),
         }
     }
 
-    pub fn with_pictures(mut self, folder: PathBuf) -> Self {
-        self.pictures = Some(folder);
+    /// Comes before `sandboxed`, which keeps commands to the same folder.
+    pub fn with_attachments(mut self, folder: PathBuf) -> Self {
+        self.attachments = Some(folder);
         self
     }
 
@@ -966,8 +979,8 @@ async fn run_tool(name: &str, input: &Value, toolbox: &Toolbox) -> Outcome {
     let text = |key: &str| input[key].as_str().map(str::to_string);
     let result = match name {
         "Read" => match text("file_path") {
-            Some(path) if super::Attachment::from_path(Path::new(&path)).is_some() => return picture(root, &path, toolbox.pictures.as_deref()),
-            Some(path) => read(root, &path, input["offset"].as_u64(), input["limit"].as_u64()),
+            Some(path) if super::Attachment::from_path(Path::new(&path)).is_some() => return picture(root, &path, toolbox.attachments.as_deref()),
+            Some(path) => read(root, toolbox.attachments.as_deref(), &path, input["offset"].as_u64(), input["limit"].as_u64()),
             None => Err("file_path is required.".to_string()),
         },
         "Write" => match (text("file_path"), text("content")) {
@@ -984,7 +997,7 @@ async fn run_tool(name: &str, input: &Value, toolbox: &Toolbox) -> Outcome {
             None => Err("pattern is required.".to_string()),
         },
         "Grep" => match text("pattern") {
-            Some(pattern) => grep(root, &pattern, text("path").as_deref()).await,
+            Some(pattern) => grep(root, toolbox.attachments.as_deref(), &pattern, text("path").as_deref()).await,
             None => Err("pattern is required.".to_string()),
         },
         "WebFetch" => match text("url") {
@@ -1043,6 +1056,12 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     if real.starts_with(&root) { Ok(real) } else { Err(outside()) }
 }
 
+/// A path to read: inside `root`, or in the agent's own `attachments` when it's given in full.
+fn resolve_to_read(root: &Path, attachments: Option<&Path>, path: &str) -> Result<PathBuf, String> {
+    let attached = || attachments.filter(|_| Path::new(path.trim()).is_absolute()).and_then(|folder| resolve(folder, path).ok());
+    resolve(root, path).or_else(|outside| attached().ok_or(outside))
+}
+
 /// The most links `resolve` follows in one path, as the system's own limit for a loop of links.
 const MAX_LINKS: u32 = 32;
 
@@ -1097,10 +1116,11 @@ fn real_path(path: &Path, links_left: u32) -> Option<PathBuf> {
     Some(real)
 }
 
-/// A picture in the project, shown to the model as one; copied into `pictures` when given.
-fn picture(root: &Path, path: &str, pictures: Option<&Path>) -> Outcome {
+/// A picture in the project or the agent's `attachments`, shown to the model as one; copied into
+/// `attachments` when given.
+fn picture(root: &Path, path: &str, attachments: Option<&Path>) -> Outcome {
     let shown = (|| {
-        let file = resolve(root, path)?;
+        let file = resolve_to_read(root, attachments, path)?;
         let size = std::fs::metadata(&file).map_err(|e| format!("Couldn't read {path}: {e}"))?.len();
         if size > MAX_PICTURE_BYTES {
             return Err(format!(
@@ -1108,7 +1128,7 @@ fn picture(root: &Path, path: &str, pictures: Option<&Path>) -> Outcome {
                 size.div_ceil(1024 * 1024)
             ));
         }
-        let Some(folder) = pictures else { return super::Attachment::from_path(&file).ok_or_else(|| format!("{path} isn't a picture Vixen can show.")) };
+        let Some(folder) = attachments else { return super::Attachment::from_path(&file).ok_or_else(|| format!("{path} isn't a picture Vixen can show.")) };
         let name = file.file_name().and_then(|name| name.to_str()).unwrap_or("picture");
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or_default();
         let copy = folder.join(format!("read-{stamp}-{name}"));
@@ -1121,12 +1141,16 @@ fn picture(root: &Path, path: &str, pictures: Option<&Path>) -> Outcome {
     }
 }
 
-fn read(root: &Path, path: &str, offset: Option<u64>, limit: Option<u64>) -> Result<String, String> {
-    let file = resolve(root, path)?;
+fn read(root: &Path, attachments: Option<&Path>, path: &str, offset: Option<u64>, limit: Option<u64>) -> Result<String, String> {
+    let file = resolve_to_read(root, attachments, path)?;
     if file.is_dir() {
         return Err(format!("{path} is a folder. Use Glob to list files."));
     }
     let bytes = std::fs::read(&file).map_err(|e| format!("Couldn't read {path}: {e}"))?;
+    // Before looking for zeros: a PDF may have none where they're looked for.
+    if bytes.starts_with(b"%PDF-") {
+        return Err(format!("{path} is a PDF. {PDF_HINT}"));
+    }
     if bytes.iter().take(8000).any(|&byte| byte == 0) {
         return Err(format!("{path} is a binary file."));
     }
@@ -1264,7 +1288,13 @@ async fn glob(root: &Path, pattern: &str) -> Result<String, String> {
     Ok(out)
 }
 
-async fn grep(root: &Path, pattern: &str, path: Option<&str>) -> Result<String, String> {
+async fn grep(root: &Path, attachments: Option<&Path>, pattern: &str, path: Option<&str>) -> Result<String, String> {
+    if let (Some(path), Some(folder)) = (path, attachments)
+        && resolve(root, path).is_err()
+        && let Ok(file) = resolve_to_read(root, attachments, path)
+    {
+        return grep_attached(folder, pattern, &file).await;
+    }
     let mut args = vec!["grep".to_string(), "-n".into(), "-I".into(), "--untracked".into(), "-E".into(), "-e".into(), pattern.to_string(), "--".into()];
     if let Some(path) = path {
         let full = resolve(root, path)?;
@@ -1272,7 +1302,21 @@ async fn grep(root: &Path, pattern: &str, path: Option<&str>) -> Result<String, 
         let relative = full.strip_prefix(&root).map(|p| p.display().to_string()).unwrap_or_default();
         args.push(if relative.is_empty() { ".".into() } else { relative });
     }
-    let output = tokio::process::Command::new("git").args(crate::agents::git::SAFE_SETTINGS).args(&args).current_dir(root).output().await.map_err(|e| e.to_string())?;
+    found_by_grep(root, pattern, &args).await
+}
+
+/// Search `file` in the agent's attachments `folder`, or all of them. They're in no repository,
+/// and their names are taken as they are rather than as patterns.
+async fn grep_attached(folder: &Path, pattern: &str, file: &Path) -> Result<String, String> {
+    let folder = std::fs::canonicalize(folder).map_err(|e| e.to_string())?;
+    let name = file.strip_prefix(&folder).map(|name| name.display().to_string()).unwrap_or_default();
+    let name = if name.is_empty() { "." } else { &name };
+    let args = ["--literal-pathspecs", "grep", "--no-index", "-n", "-I", "-E", "-e", pattern, "--", name].map(String::from);
+    found_by_grep(&folder, pattern, &args).await
+}
+
+async fn found_by_grep(folder: &Path, pattern: &str, args: &[String]) -> Result<String, String> {
+    let output = tokio::process::Command::new("git").args(crate::agents::git::SAFE_SETTINGS).args(args).current_dir(folder).output().await.map_err(|e| e.to_string())?;
     match output.status.code() {
         Some(0) => Ok(cut(&String::from_utf8_lossy(&output.stdout))),
         Some(1) => Ok(format!("No matches for {pattern}.")),
@@ -1681,7 +1725,7 @@ mod tests {
         let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d];
         std::fs::write(root.join("shot.PNG"), png).unwrap();
         let kept = root.join("kept");
-        let read = run("Read", &json!({"file_path": "shot.PNG"}), &tools(&root).with_pictures(kept.clone())).await;
+        let read = run("Read", &json!({"file_path": "shot.PNG"}), &tools(&root).with_attachments(kept.clone())).await;
         assert!(!read.is_error, "{}", read.output);
         let image = read.image.expect("the picture comes with the answer");
         assert_eq!(image.media_type, "image/png");
@@ -1786,6 +1830,46 @@ mod tests {
         assert!(glob_match("**/*.md", "README.md"));
         assert!(glob_match("ma?n.rs", "src/main.rs"));
         assert!(!glob_match("*.md", "src/main.rs"));
+    }
+
+    #[tokio::test]
+    async fn read_and_grep_reach_the_agents_own_attachments_and_nothing_beside_them() {
+        let root = project("attached");
+        let data = project("attached-data");
+        let own = data.join("attachments/a1");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(data.join("attachments/a2")).unwrap();
+        std::fs::write(own.join("app [1].log"), "one\ntwo\n").unwrap();
+        std::fs::write(own.join("report.pdf"), b"%PDF-1.7\nbinary").unwrap();
+        std::fs::write(data.join("attachments/a2/app.log"), "two, theirs").unwrap();
+        std::os::unix::fs::symlink(data.join("attachments/a2/app.log"), own.join("link.log")).unwrap();
+        let toolbox = tools(&root).with_attachments(own.clone());
+        let at = |path: &Path| path.display().to_string();
+
+        let read = run("Read", &json!({"file_path": at(&own.join("app [1].log"))}), &toolbox).await;
+        assert!(!read.is_error && read.output.contains("two"), "{}", read.output);
+        let found = run("Grep", &json!({"pattern": "two", "path": at(&own.join("app [1].log"))}), &toolbox).await;
+        assert_eq!(found, ok("app [1].log:2:two\n"));
+        let all = run("Grep", &json!({"pattern": "two", "path": at(&own)}), &toolbox).await;
+        assert!(all.output.contains("app [1].log:2") && !all.output.contains("theirs"), "{}", all.output);
+        let pdf = run("Read", &json!({"file_path": at(&own.join("report.pdf"))}), &toolbox).await;
+        assert!(pdf.is_error && pdf.output.contains("PDFKit"), "{}", pdf.output);
+
+        for (name, path) in [
+            ("Read", at(&data.join("attachments/a2/app.log"))),
+            ("Read", at(&own.join("../a2/app.log"))),
+            ("Read", at(&own.join("link.log"))),
+            ("Read", at(&data.join("README.md"))),
+            ("Grep", at(&data.join("attachments"))),
+            ("Grep", at(&own.join("link.log"))),
+            ("Write", at(&own.join("new.txt"))),
+            ("Edit", at(&own.join("app [1].log"))),
+        ] {
+            let refused = run(name, &json!({"file_path": path, "path": path, "pattern": "two", "content": "x", "old_string": "one", "new_string": "x"}), &toolbox).await;
+            assert!(refused.is_error && refused.output.contains("outside the project"), "{name} {path}: {}", refused.output);
+        }
+        let without = run("Read", &json!({"file_path": at(&own.join("app [1].log"))}), &tools(&root)).await;
+        assert!(without.is_error, "{}", without.output);
     }
 
     #[tokio::test]

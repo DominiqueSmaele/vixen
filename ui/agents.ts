@@ -9,6 +9,8 @@ import { drawComparisons } from './comparisons.ts';
 import { hiddenLabel, type ShownDiff } from './diff-logic.ts';
 import { cancelDictation, dictateOnlyIn, dictationButtonHtml, toggleDictation } from './dictation.ts';
 import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespaceAsked } from './diff.ts';
+import * as Attachments from './attachments.ts';
+import { attachable, fileSize } from './attachments-logic.ts';
 import { look } from './look.ts';
 import { canEdit } from './edit-file-logic.ts';
 import { rememberScroll, withoutUnsaved, worktreeGone } from './edit-file.ts';
@@ -34,6 +36,7 @@ import type { MenuEntry } from './context-menu.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { AgentEntry } from './rust/AgentEntry.ts';
 import type { AgentRemoved } from './rust/AgentRemoved.ts';
+import type { AttachedFile } from './rust/AttachedFile.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { ArchivedTask } from './rust/ArchivedTask.ts';
 import type { Branches } from './rust/Branches.ts';
@@ -79,9 +82,6 @@ import {
 import { accountName } from './claude-accounts-logic.ts';
 import { claudeAccounts, movingTo, openAccountMenu } from './claude-accounts.ts';
 
-/** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
-type Upload = { media_type: string; data: string; url: string };
-
 /** The comment being written on a line of an agent's diff, with its text so far. */
 type CommentDraft = DiffComment & { agentId: string };
 
@@ -108,7 +108,7 @@ type AgentState = {
     diffComments: Record<string, DiffComment[]>;
     commentDraft: CommentDraft | null;
     planDrafts: Record<string, PlanDraft>;
-    attachments: Record<string, Upload[]>;
+    attachments: Record<string, Attachments.WaitingAttachment[]>;
     imageUrls: Record<string, string>;
     view: 'chat' | 'changes' | 'compare';
     diff: FileDiff[] | null;
@@ -181,7 +181,7 @@ const agentState: AgentState = {
     commentDraft: null,
     /** The answers being written on plan cards, by their requests, until sent. */
     planDrafts: {},
-    /** Images pasted or dropped into a composer, by the drafts' keys, until sent. */
+    /** Images and files pasted, dropped or picked for a composer, by the drafts' keys, until sent. */
     attachments: {},
     /** Attached images in the conversation, as data URLs, by their paths. */
     imageUrls: {},
@@ -285,6 +285,8 @@ for (const name of [
 const agentIcons = {
     folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
     folderPlus: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 10v6M9 13h6"/></svg>',
+    paperclip: '<svg viewBox="0 0 24 24"><path d="m21 11-8.6 8.6a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/></svg>',
+    file: '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"/></svg>',
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
     compose: '<svg viewBox="0 0 24 24"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg>',
     search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
@@ -834,6 +836,7 @@ function composerHtml(agent: AgentView): string {
             ${attachmentsHtml(agent.id)}
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(messageShown(agent.id))}</textarea>
             <div class="composer-bar">
+                <div class="composer-options">${attachButtonHtml()}</div>
                 <div class="composer-actions">
                     <span id="side-slot">${sideButtonHtml(agent)}</span>
                     <span id="context-slot">${contextMeterHtml(agent)}</span>
@@ -1869,15 +1872,13 @@ function composerChipsHtml(project: Project | null): string {
     ].join('');
 }
 
-/** The + menu: images, templates, leading a team, and waiting for another task. */
+/** The + menu: templates, leading a team, and waiting for another task. */
 function openComposerMore(button: HTMLElement | null): void {
-    const form = $<HTMLFormElement>('#new-agent-composer');
-    if (!button || !form) return;
+    if (!button) return;
     const box = button.getBoundingClientRect();
     const followable = Agents.followable(agentState.agents, newTaskProject()?.id ?? '');
     const stackable = Agents.stackable(agentState.agents, newTaskProject()?.id ?? '');
     ContextMenu.open(box.left, box.bottom + 4, [
-        { label: 'Attach images…', run: () => pickImages(form) },
         { label: 'Templates…', run: () => openTemplates(button) },
         { label: 'Schedule…', disabled: !newTaskProject(), run: () => void scheduleTyped().catch(() => {}) },
         ContextMenu.SEPARATOR,
@@ -1936,13 +1937,12 @@ function openStartAfter(button: HTMLElement, followable: AgentView[]): void {
     ]);
 }
 
-/** Let the user pick images from disk, as if dropped on the composer. */
-function pickImages(form: HTMLElement): void {
+/** Let the user pick files from disk, as if dropped on the composer. */
+function pickFiles(form: HTMLElement): void {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = 'image/*';
     input.multiple = true;
-    input.addEventListener('change', () => void attachFiles(form, [...(input.files ?? [])]).catch(() => {}));
+    input.addEventListener('change', () => void attachFiles(form, Attachments.picked([...(input.files ?? [])])).catch(() => {}));
     input.click();
 }
 
@@ -2042,7 +2042,8 @@ function renderNewTask(main: HTMLElement): void {
                 <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a link to an issue or pull request…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
                     <div class="composer-options">
-                        <button type="button" class="plus-button" data-action="composer-more" aria-haspopup="menu" title="Images, templates, teams and more">${agentIcons.plus}</button>
+                        <button type="button" class="plus-button" data-action="composer-more" aria-haspopup="menu" title="Templates, teams and more">${agentIcons.plus}</button>
+                        ${attachButtonHtml()}
                         <span id="chips-slot" class="composer-chips">${composerChipsHtml(project)}</span>
                     </div>
                     <div class="composer-actions">
@@ -2175,6 +2176,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
     switch (entry?.kind) {
         case 'user': {
             const images = entry.images ?? [];
+            const files = entry.files ?? [];
             if (entry.text.startsWith('[GitHub] ')) {
                 // News from the agent's pull request, passed on by Vixen.
                 return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.pullRequest} From GitHub</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(9))}</div></div>`;
@@ -2191,6 +2193,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                 <div class="block message-user" data-entry="${index}">
                     <div class="message-user-body">
                         ${images.length ? `<div class="message-images">${images.map((path) => `<img class="message-image" data-attachment="${escapeHtml(path)}" alt="Attached image">`).join('')}</div>` : ''}
+                        ${files.length ? `<div class="message-files">${files.map((file) => fileChipHtml(file, fileSize(file.size))).join('')}</div>` : ''}
                         <div class="bubble">${escapeHtml(entry.text)}</div>
                     </div>
                     ${copyButtonHtml(index, 'Copy Message')}
@@ -3229,7 +3232,7 @@ function startAgent(projectId: string | undefined, prompt: string): Promise<void
 }
 
 async function createAgent(projectId: string, prompt: string): Promise<void> {
-    const images = uploads(`new:${projectId}`);
+    const attached = agentState.attachments[`new:${projectId}`] ?? [];
     const choice = agentState.modelChoice ? Settings.parseChoice(agentState.modelChoice) : null;
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
@@ -3237,7 +3240,7 @@ async function createAgent(projectId: string, prompt: string): Promise<void> {
     const on = workOnShown(agentState.projects.find((project) => project.id === projectId) ?? null);
     if (on.pullRequest) toast('Getting the pull request’s branch…');
     // Only what the composer showed: a task that started working, say, is no longer a choice.
-    const created = await call<AgentView>('create_agent', {
+    const asked = {
         projectId,
         prompt,
         choice,
@@ -3247,10 +3250,11 @@ async function createAgent(projectId: string, prompt: string): Promise<void> {
         lead: agentState.leadChoice,
         after: Agents.afterChoiceShown(agentState.agents, projectId, agentState.afterChoice),
         stackedOn: Agents.stackChoiceShown(agentState.agents, projectId, agentState.stackChoice),
-        images,
+        images: Attachments.imagesOf(attached),
         ...on,
-    });
-    agentState.attachments[`new:${projectId}`] = [];
+    };
+    const created = await call<AgentView>('create_agent', { ...asked, files: await Attachments.filesOf(attached) });
+    agentState.attachments[`new:${projectId}`] = (agentState.attachments[`new:${projectId}`] ?? []).filter((attachment) => !attached.includes(attachment));
     agentState.baseChoice = null;
     agentState.onBaseChoice = false;
     agentState.dismissedPullRequest = null;
@@ -3307,23 +3311,23 @@ function sendToAgent(text: string): Promise<void> {
 
 /** Send what was typed and attached; if it can't go, put it back in the composer. */
 async function sendMessage(agent: AgentView, text: string): Promise<void> {
-    // Taken now: images attached while this one is on its way go with the next message.
+    // Taken now: what's attached while this one is on its way goes with the next message.
     const attached = agentState.attachments[agent.id] ?? [];
-    const images = uploads(agent.id);
-    if (!text.trim() && !images.length) return;
+    if (!text.trim() && !attached.length) return;
     agentState.drafts[agent.id] = '';
     agentState.attachments[agent.id] = [];
     showComposer(agent.id);
     try {
-        await call('send_to_agent', { id: agent.id, text, images });
+        const files = await Attachments.filesOf(attached);
+        await call('send_to_agent', { id: agent.id, text, images: Attachments.imagesOf(attached), files });
     } catch {
         agentState.drafts[agent.id] = Agents.restoredDraft(text, agentState.drafts[agent.id] ?? '');
-        agentState.attachments[agent.id] = [...attached, ...(agentState.attachments[agent.id] ?? [])];
+        agentState.attachments[agent.id] = [...attached, ...(agentState.attachments[agent.id] ?? [])].filter(isAttached);
         showComposer(agent.id);
     }
 }
 
-/** Show agent `id`'s draft and attached images in the composer, if it's the one open. */
+/** Show agent `id`'s draft and what's attached in the composer, if it's the one open. */
 function showComposer(id: string): void {
     if (selectedAgent()?.id !== id) return;
     agentState.recall = null;
@@ -3351,17 +3355,34 @@ function recallKey(event: KeyboardEvent, box: HTMLTextAreaElement): boolean {
     return true;
 }
 
-// ---- Attached images ----------------------------------------------------------------
+// ---- Attached images and files --------------------------------------------------------
 
-/** Images waiting to go with the message typed in the composer `key` (the drafts' keys). */
+function attachButtonHtml(): string {
+    return `<button type="button" class="plus-button" data-action="attach" title="Attach files">${agentIcons.paperclip}</button>`;
+}
+
+/** A file in the composer or in a message that was sent: its name, its size or what it waits for, and a button to remove it. */
+function fileChipHtml(file: Pick<AttachedFile, 'name'>, detail: string, button = ''): string {
+    return `<span class="file-chip" title="${escapeHtml(file.name)}">${agentIcons.file}<span class="file-chip-name">${escapeHtml(file.name)}</span><span class="file-chip-size">${escapeHtml(detail)}</span>${button}</span>`;
+}
+
+/** What waits to go with the message typed in the composer `key` (the drafts' keys): images as thumbnails, other files by name. */
 function attachmentsHtml(key: string | undefined): string {
-    const images = (key ? agentState.attachments[key] : undefined) ?? [];
-    return `<div class="composer-attachments" ${images.length ? '' : 'hidden'}>${images
-        .map(
-            (image, index) =>
-                `<span class="composer-image"><img src="${escapeHtml(image.url)}" alt="Attached image"><button type="button" class="attachment-remove" data-remove-attachment="${index}" title="Remove this image">${agentIcons.cross}</button></span>`,
+    const attachments = (key ? agentState.attachments[key] : undefined) ?? [];
+    const removeHtml = (index: number, what: string) =>
+        `<button type="button" class="attachment-remove" data-remove-attachment="${index}" title="Remove this ${what}">${agentIcons.cross}</button>`;
+    return `<div class="composer-attachments" ${attachments.length ? '' : 'hidden'}>${attachments
+        .map((attachment, index) =>
+            attachment.kind === 'image'
+                ? `<span class="composer-image"><img src="${escapeHtml(attachment.url)}" alt="Attached image">${removeHtml(index, 'image')}</span>`
+                : fileChipHtml(attachment, attachment.state === 'adding' ? 'Adding…' : fileSize(attachment.size), removeHtml(index, 'file')),
         )
         .join('')}</div>`;
+}
+
+/** Whether an attachment can still go with a message: a file that couldn't be read can't. */
+function isAttached(attachment: Attachments.WaitingAttachment): boolean {
+    return attachment.kind === 'image' || attachment.state === 'adding' || attachment.state === 'ready';
 }
 
 function composerKey(form: HTMLElement): string | undefined {
@@ -3388,32 +3409,23 @@ function refreshAttachments(form: HTMLElement): void {
     if (strip) strip.outerHTML = attachmentsHtml(composerKey(form));
 }
 
-/** The images waiting in composer `key`, as Vixen takes them. */
-function uploads(key: string | undefined): { media_type: string; data: string }[] {
-    return ((key ? agentState.attachments[key] : undefined) ?? []).map(({ media_type, data }) => ({ media_type, data }));
-}
-
-async function attachFiles(form: HTMLElement, files: File[]): Promise<void> {
+async function attachFiles(form: HTMLElement, picked: Attachments.PickedFile[]): Promise<void> {
     const key = composerKey(form);
     if (!key) return;
-    const current = agentState.attachments[key] ?? [];
-    const { take, problem } = Agents.attachable(files, current.length);
+    const images = (agentState.attachments[key] ?? []).filter((attachment) => attachment.kind === 'image').length;
+    const { take, problem } = attachable(picked, { images, files: (agentState.attachments[key] ?? []).length - images });
     if (problem) toast(problem, 'error');
-    const read = await Promise.all(take.map(readImage));
-    agentState.attachments[key] = [...(agentState.attachments[key] ?? []), ...read];
+    const waiting = await Promise.all(take.map((file) => Attachments.waitFor(file, () => settleAttachments(key))));
+    // One may have turned out unreadable while the others were read.
+    agentState.attachments[key] = [...(agentState.attachments[key] ?? []), ...waiting].filter(isAttached);
     refreshAttachments(form);
 }
 
-function readImage(file: File): Promise<Upload> {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-            const url = typeof reader.result === 'string' ? reader.result : '';
-            resolve({ media_type: file.type, data: url.slice(url.indexOf(',') + 1), url });
-        };
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
-    });
+/** Show that a file of composer `key` is all there, or drop it when it couldn't be read. */
+function settleAttachments(key: string): void {
+    agentState.attachments[key] = (agentState.attachments[key] ?? []).filter(isAttached);
+    const form = $('#new-agent-composer') ?? $('#agent-composer');
+    if (form && composerKey(form) === key) refreshAttachments(form);
 }
 
 /** Let go of an agent's conversation and its pictures, once it's archived or gone. */
@@ -3870,6 +3882,11 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'fork':
             if (agent) forkAgent(agent, null).catch(() => {});
             break;
+        case 'attach': {
+            const form = $('#new-agent-composer') ?? $('#agent-composer');
+            if (form) pickFiles(form);
+            break;
+        }
         case 'composer-more':
             openComposerMore(document.querySelector('[data-action="composer-more"]'));
             break;
@@ -4183,7 +4200,10 @@ function bindAgentEvents(): void {
             const form = target.closest('form');
             const key = form ? composerKey(form) : undefined;
             if (form && key) {
-                agentState.attachments[key] = (agentState.attachments[key] ?? []).filter((_, index) => index !== Number(target.dataset.removeAttachment));
+                const attachments = agentState.attachments[key] ?? [];
+                const removed = attachments[Number(target.dataset.removeAttachment)];
+                if (removed) Attachments.remove(removed);
+                agentState.attachments[key] = attachments.filter((attachment) => attachment !== removed);
                 refreshAttachments(form);
             }
             return;
@@ -4258,7 +4278,7 @@ function bindAgentEvents(): void {
 
     main.addEventListener('paste', (event) => {
         const form = closest(event, 'form.composer');
-        const files = [...(event.clipboardData?.files ?? [])];
+        const files = Attachments.pickedFrom(event.clipboardData);
         if (!form || !files.length) return;
         event.preventDefault();
         attachFiles(form, files).catch(() => {});
@@ -4270,7 +4290,7 @@ function bindAgentEvents(): void {
         const form = closest(event, 'form.composer');
         if (!form) return;
         event.preventDefault();
-        attachFiles(form, [...(event.dataTransfer?.files ?? [])]).catch(() => {});
+        attachFiles(form, Attachments.pickedFrom(event.dataTransfer)).catch(() => {});
     });
 
     main.addEventListener('input', (event) => {

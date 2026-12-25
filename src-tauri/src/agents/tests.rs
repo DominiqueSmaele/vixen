@@ -10,6 +10,7 @@ use std::time::Duration;
 mod accounts;
 mod actions;
 mod archive_interrupted;
+mod attached;
 mod clean_up;
 mod cli_agents;
 mod cli_updates;
@@ -1989,6 +1990,7 @@ async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
         after: None,
         stacked_on: None,
         images: Vec::new(),
+        files: Vec::new(),
         existing: None,
     };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
@@ -2946,7 +2948,7 @@ async fn a_message_that_comes_as_the_check_ends_keeps_its_turn() {
     fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { name, .. } if name == check::TOOL))).await;
 
     // The message lands as the check's script ends, too late to stop it: it joins the turn.
-    fixture.manager.update(&id, |saved| saved.transcript.push(Entry::User { text: "One more thing".into(), images: Vec::new(), typed_by_user: None })).unwrap();
+    fixture.manager.update(&id, |saved| saved.transcript.push(Entry::User { text: "One more thing".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None })).unwrap();
     std::fs::write(worktree.join("go"), "").unwrap();
     fixture.wait_until(|| checks(&fixture.manager.transcript(&id).unwrap()).len() == 1).await;
     // Ending the turn would come straight after the check's result: room for it to show.

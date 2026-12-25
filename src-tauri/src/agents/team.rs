@@ -179,6 +179,7 @@ impl AgentManager {
             after: None,
             stacked_on: None,
             images: Vec::new(),
+            files: Vec::new(),
             existing: None,
             reads_issue: super::tickets::Reading::default(),
         };
@@ -249,7 +250,7 @@ impl AgentManager {
         let reviewer = self.agent(id)?;
         let author = reviewer.parent_id.filter(|_| reviewer.role == Role::Reviewer).ok_or("That agent isn't a reviewer.")?;
         let review = self.last_message(id).ok_or("The reviewer hasn't written a review yet.")?;
-        self.send_message(&author, &review::handoff(&review), &[], &[], sender)
+        self.send_message(&author, &review::handoff(&review), super::attachments::Along::default(), sender)
     }
 
     /// A reviewer works in its author's worktree, on its branch, from the same base.
@@ -334,7 +335,7 @@ impl AgentManager {
         };
         let id = agent.id.clone();
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new(), typed_by_user: Some(false) });
+        transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new(), files: Vec::new(), typed_by_user: Some(false) });
         let saved = Saved { agent, transcript, savings: super::savings::Savings::default(), claude_total: None, background: None, viewed: std::collections::BTreeMap::new() };
         let created = self.view(&saved, RunState::default());
         {
@@ -491,7 +492,7 @@ impl AgentManager {
         self.mark_reported(&finished.iter().map(|child| child.id.clone()).collect::<Vec<_>>());
         let Some(this) = self.this.upgrade() else { return };
         // Put on hold just now: it hears of them once it's back.
-        if this.send_message(parent, &reports.join("\n\n---\n\n"), &[], &[], Sender::ByItself).is_err_and(|error| error == hold::HELD) {
+        if this.send_message(parent, &reports.join("\n\n---\n\n"), super::attachments::Along::default(), Sender::ByItself).is_err_and(|error| error == hold::HELD) {
             for child in &finished {
                 let _ = self.change(&child.id, true, |saved| saved.agent.unreported = true);
             }

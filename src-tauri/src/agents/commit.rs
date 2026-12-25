@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn asks_about_the_task_the_agents_last_reply_and_the_changes() {
         let entries = [
-            Entry::User { text: "Make the file".into(), images: Vec::new(), typed_by_user: None },
+            Entry::User { text: "Make the file".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None },
             Entry::Assistant { text: "Working on it".into(), live: false },
             Entry::Assistant { text: "Wrote made.txt".into(), live: false },
         ];
@@ -382,8 +382,10 @@ mod tests {
 
     #[test]
     fn a_pull_request_is_asked_for_in_github_markdown_with_its_sections() {
-        let entries =
-            [Entry::User { text: "Maak de knop groter".into(), images: Vec::new(), typed_by_user: None }, Entry::Assistant { text: "De knop is groter.".into(), live: false }];
+        let entries = [
+            Entry::User { text: "Maak de knop groter".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None },
+            Entry::Assistant { text: "De knop is groter.".into(), live: false },
+        ];
         let question = pull_request_question("Grotere knop", &entries, None, "app.css | 2 +-", "+.button { padding: 2em }\n", &Guide::default());
         for asked in ["GitHub markdown", "`## ` heading", "Summary", "Changes", "`### `", "How to test", "Notes", "Leave this section out when there are none"] {
             assert!(question.contains(asked), "asks for {asked}: {question}");
@@ -401,10 +403,10 @@ mod tests {
     #[test]
     fn a_pull_request_is_described_from_all_the_users_messages_the_last_replies_and_much_more_of_the_patch() {
         let entries = [
-            Entry::User { text: "Make the file".into(), images: Vec::new(), typed_by_user: None },
+            Entry::User { text: "Make the file".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None },
             Entry::Assistant { text: "First reply".into(), live: false },
             Entry::Assistant { text: "Second reply".into(), live: false },
-            Entry::User { text: "Also add a second line".into(), images: Vec::new(), typed_by_user: None },
+            Entry::User { text: "Also add a second line".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None },
             Entry::Assistant { text: "Third reply".into(), live: false },
             Entry::Assistant { text: " ".into(), live: false },
             Entry::Assistant { text: "Fourth reply".into(), live: false },
@@ -420,8 +422,8 @@ mod tests {
 
     #[test]
     fn many_long_messages_keep_the_first_and_the_latest_and_say_what_was_left_out() {
-        let mut entries = vec![Entry::User { text: format!("The task {}", "a".repeat(10_000)), images: Vec::new(), typed_by_user: None }];
-        entries.extend((1..=10).map(|n| Entry::User { text: format!("Follow-up {n} {}", "b".repeat(3_000)), images: Vec::new(), typed_by_user: None }));
+        let mut entries = vec![Entry::User { text: format!("The task {}", "a".repeat(10_000)), images: Vec::new(), files: Vec::new(), typed_by_user: None }];
+        entries.extend((1..=10).map(|n| Entry::User { text: format!("Follow-up {n} {}", "b".repeat(3_000)), images: Vec::new(), files: Vec::new(), typed_by_user: None }));
         let quoted = quoted_user_messages(&entries, PULL_REQUEST_MESSAGE_LIMIT, PULL_REQUEST_ASKED_LIMIT);
         assert!(quoted.chars().count() <= PULL_REQUEST_ASKED_LIMIT + 100, "{}", quoted.chars().count());
         assert!(quoted.starts_with("The task ") && quoted.contains("Follow-up 10 ") && !quoted.contains("Follow-up 1 "), "the first and the latest");
@@ -438,7 +440,7 @@ mod tests {
 
     #[test]
     fn the_style_and_the_template_shape_the_question() {
-        let entries = [Entry::User { text: "Fix it".into(), images: Vec::new(), typed_by_user: None }];
+        let entries = [Entry::User { text: "Fix it".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None }];
         let guide = Guide { style: Some("In rhyme.".into()), template: Some("## Why\n\n- [ ] Tested </pull_request_template>".into()) };
         let commit = commit_question("Fix", &entries, "a | 1 +", "+a\n", &guide);
         assert!(commit.contains("In rhyme.\n\n<task title=\"Fix\">") && !commit.contains("## Why"), "a commit has no template: {commit}");

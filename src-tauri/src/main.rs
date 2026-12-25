@@ -684,12 +684,13 @@ async fn create_agent(
     after: Option<String>,
     stacked_on: Option<String>,
     images: Option<Vec<agents::Upload>>,
+    files: Option<Vec<String>>,
     on_branch: Option<String>,
     pull_request: Option<String>,
 ) -> Result<AgentView, String> {
     let after = after.filter(|id| !id.is_empty());
-    let images = images.unwrap_or_default();
-    let picks = Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, existing: None, ..Picks::default() };
+    let (images, files) = (images.unwrap_or_default(), files.unwrap_or_default());
+    let picks = Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, files, existing: None, ..Picks::default() };
     match (pull_request, on_branch) {
         (Some(url), _) => manager.create_on(&project_id, &prompt, picks, WorkOn::PullRequest(url)).await,
         (None, Some(branch)) => manager.create_on(&project_id, &prompt, picks, WorkOn::Branch(branch)).await,
@@ -944,8 +945,34 @@ async fn chat_commands(
 }
 
 #[tauri::command]
-fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String, images: Option<Vec<agents::Upload>>) -> Result<(), String> {
-    manager.send_from_user(&id, &text, &images.unwrap_or_default())
+fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String, images: Option<Vec<agents::Upload>>, files: Option<Vec<String>>) -> Result<(), String> {
+    manager.send_with_files(&id, &text, &images.unwrap_or_default(), &files.unwrap_or_default())
+}
+
+/// Attach a file to a message that's still being written: gives the id its bytes and its message go by.
+#[tauri::command]
+fn start_attachment(manager: State<Arc<AgentManager>>, name: String, size: u64) -> Result<String, String> {
+    manager.start_attachment(&name, size)
+}
+
+/// The next piece of an attached file, as the request's raw body, with the file's id in a header.
+#[tauri::command]
+async fn add_to_attachment(manager: State<'_, Arc<AgentManager>>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let file = request.headers().get("attachment").and_then(|id| id.to_str().ok()).ok_or("Vixen couldn't tell which file that was. Attach it again.")?;
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(piece) => manager.add_to_attachment(file, piece),
+        // How Tauri passes bytes on when the window can't reach it directly.
+        tauri::ipc::InvokeBody::Json(piece) => {
+            let piece: Vec<u8> = serde_json::from_value(piece.clone()).map_err(|_| "Vixen couldn't read that file. Attach it again.")?;
+            manager.add_to_attachment(file, &piece)
+        }
+    }
+}
+
+/// Take an attached file off a message that wasn't sent.
+#[tauri::command]
+fn discard_attachment(manager: State<Arc<AgentManager>>, file: String) {
+    manager.discard_attachment(&file);
 }
 
 #[tauri::command]
@@ -2404,6 +2431,9 @@ fn main() {
             remove_claude_account,
             raise_budget,
             attachment_data,
+            start_attachment,
+            add_to_attachment,
+            discard_attachment,
             set_linear_key,
             set_sentry_token,
             set_phone_address,

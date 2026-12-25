@@ -546,12 +546,12 @@ test('the + menu turns on Lead and Start after as chips that turn them off again
     expect((await page.calls('create_agent'))[0]).toMatchObject({ lead: false, after: 'ready' });
 });
 
-test('an open agent’s bar holds only the side question, the context, the model, the microphone and send until its mode is changed', async () => {
+test('an open agent’s bar holds only attaching files, the side question, the context, the model, the microphone and send until its mode is changed', async () => {
     const page = await open({}, { width: 1000, height: 700 });
     await openTask(page, 'ready');
     await page.waitFor(`document.querySelector('#agent-composer')`);
     const controls = await page.eval<number>(`document.querySelectorAll('#agent-composer .composer-bar :is(button, .dropdown)').length`);
-    expect(controls, 'the side question, the context meter, the model picker, the microphone and send').toBe(7);
+    expect(controls, 'attaching files, the side question, the context meter, the model picker, the microphone and send').toBe(8);
     await page.click('#model-slot [data-agent-model-menu]');
     await page.click('[data-agent-permission="default"]');
     await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the mode chip');
@@ -2523,6 +2523,129 @@ test('a message that can’t be sent goes back in the composer with its image', 
     expect(await page.eval<number>(`document.querySelectorAll('#agent-composer .composer-image').length`), 'its image back too').toBe(1);
     expect(await page.text('.toast.error')).toContain('The agent is being set up.');
     await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
+/** Give files to the composer `form` as a paste or drop does: each a name and how many bytes it has. */
+async function giveFiles(page: Page, form: string, how: 'paste' | 'drop', files: [name: string, bytes: number][]): Promise<void> {
+    await page.eval(`(() => {
+        const data = new DataTransfer();
+        for (const [name, bytes] of ${JSON.stringify(files)}) data.items.add(new File([new Uint8Array(bytes)], name));
+        const event = '${how}' === 'paste' ? new ClipboardEvent('paste', { clipboardData: data, bubbles: true }) : new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true });
+        document.querySelector('${form} textarea').dispatchEvent(event);
+    })()`);
+}
+
+const chips = (page: Page, within: string) =>
+    page.eval<string[]>(`[...document.querySelectorAll('${within} .file-chip')].map((chip) => chip.innerText.replaceAll('\\n', ' ').trim())`);
+
+test('files of any kind are attached by drop, paste and the attach button, show by name and size, and go with the message', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    const composer = '#agent-composer';
+    const large = 9 * 1024 * 1024;
+    await giveFiles(page, composer, 'drop', [
+        ['app.log', 2048],
+        ['<img src=x onerror=alert(1)>.csv', 3],
+    ]);
+    await giveFiles(page, composer, 'paste', [['report.pdf', large]]);
+    await page.waitFor(
+        `document.querySelectorAll('${composer} .file-chip').length === 3 && !document.querySelector('${composer}').innerText.includes('Adding…')`,
+        'the files to be taken in',
+    );
+    expect(await chips(page, composer)).toEqual(['app.log 2.0 KB', '<img src=x onerror=alert(1)>.csv 3 B', 'report.pdf 9.0 MB']);
+    expect(await page.eval(`document.querySelector('${composer} .composer-attachments img')`), 'a name is only text').toBeNull();
+    const pieces = (await page.calls('add_to_attachment')) as { bytes: number; attachment: string }[];
+    const ofLarge = pieces.filter((piece) => piece.attachment === 'file-2').map((piece) => piece.bytes);
+    expect(ofLarge.reduce((sum, bytes) => sum + bytes, 0)).toBe(large);
+    expect(Math.max(...ofLarge), 'a large file goes in pieces').toBeLessThanOrEqual(4 * 1024 * 1024);
+
+    await page.click(`${composer} [data-remove-attachment="1"]`);
+    await page.waitFor(`window.vixenFake.callsOf('discard_attachment').length === 1`, 'Vixen to forget the removed file');
+    expect(await page.calls('discard_attachment')).toEqual([{ file: 'file-1' }]);
+    await pasteImage(page, composer);
+
+    // The button opens the system's own picker, which a test can't click through.
+    await page.eval(`(() => {
+        HTMLInputElement.prototype.click = function () {
+            const data = new DataTransfer();
+            data.items.add(new File(['a,b'], 'picked.csv'));
+            this.files = data.files;
+            this.dispatchEvent(new Event('change'));
+        };
+    })()`);
+    await page.click(`${composer} [data-action="attach"]`);
+    await page.waitFor(`document.querySelectorAll('${composer} .file-chip').length === 3`, 'the picked file');
+
+    // Without a word typed: what's attached is the message.
+    await page.click('#agent-input');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to go');
+    const [sent] = (await page.calls('send_to_agent')) as { images: unknown[]; files: string[] }[];
+    expect([sent.images.length, sent.files]).toEqual([1, ['file-0', 'file-2', 'file-3']]);
+    expect(await chips(page, composer)).toEqual([]);
+});
+
+test('a message that can’t be sent keeps its files in the composer, and sends them again', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await giveFiles(page, '#agent-composer', 'drop', [['app.log', 10]]);
+    await page.waitFor(`document.querySelector('#agent-composer .file-chip')`, 'the file');
+    await page.eval(`window.vixenFake.refuse('send_to_agent', 'The agent is being set up. Try again in a moment.', 1)`);
+    await page.click('#agent-input');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it wasn’t sent');
+    await page.waitFor(`document.querySelector('#agent-composer .file-chip')`, 'its file back');
+    expect(await page.calls('discard_attachment')).toEqual([]);
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 2 && !document.querySelector('#agent-composer .file-chip')`, 'the message to go');
+    expect(((await page.calls('send_to_agent')) as { files: string[] }[]).map((call) => call.files)).toEqual([['file-0'], ['file-0']]);
+});
+
+test('a message waits for a file that is still being taken in, and a file that can’t be read leaves the composer', async () => {
+    const page = await open();
+    await page.eval(`window.vixenFake.hold('add_to_attachment')`);
+    await giveFiles(page, '#new-agent-composer', 'drop', [['slow.log', 10]]);
+    await page.waitFor(`document.querySelector('#new-agent-composer .file-chip')?.innerText.includes('Adding…')`, 'the file on its way');
+    await page.click('#new-agent-input');
+    await page.type('Read the log.');
+    await page.press('Enter');
+    expect(await page.calls('create_agent')).toEqual([]);
+    await page.eval(`window.vixenFake.release('add_to_attachment')`);
+    await page.waitFor(`document.querySelector('.crumb-title')`, 'the new task to open');
+    expect(await page.calls('create_agent')).toMatchObject([{ prompt: 'Read the log.', images: [], files: ['file-0'] }]);
+
+    await openTask(page, 'ready');
+    await page.eval(`window.vixenFake.refuse('add_to_attachment', 'Vixen couldn’t save “bad.log”.')`);
+    await giveFiles(page, '#agent-composer', 'drop', [['bad.log', 10]]);
+    await page.waitFor(`document.querySelector('.toast.error') && !document.querySelector('#agent-composer .file-chip')`, 'the file to leave, with the reason');
+    expect(await page.calls('discard_attachment')).toEqual([{ file: 'file-1' }]);
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
+test('a dropped folder is refused with a clear sentence', async () => {
+    const page = await open();
+    await page.eval(`DataTransferItem.prototype.webkitGetAsEntry = () => ({ isDirectory: true, name: 'src' })`);
+    await giveFiles(page, '#new-agent-composer', 'drop', [['src', 96]]);
+    await page.waitFor(`document.querySelector('.toast.error')`, 'the reason');
+    expect(await page.text('.toast.error')).toContain('Folders can’t be attached. Zip them first.');
+    expect(await page.calls('start_attachment')).toEqual([]);
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
+test('a sent message shows its files by name and size, however long the name', async () => {
+    const name = `${'quarterly-figures-'.repeat(8)}.xlsx`;
+    const shared = agent({ id: 'shared', project_id: 'shop', title: 'Read the figures', status: 'idle' });
+    const files = [
+        { path: '/attachments/shared/a.xlsx', name, size: 1_572_864 },
+        { path: '/attachments/shared/b.html', name: '<b>bold</b>.html', size: 12 },
+    ];
+    const page = await open({ agents: [shared], transcripts: { shared: [{ kind: 'user', text: 'Sum these up.', files }] } }, { width: 1000, height: 700 });
+    await openTask(page, 'shared');
+    expect(await chips(page, '.message-user')).toEqual([`${name} 1.5 MB`, '<b>bold</b>.html 12 B']);
+    const [chip, message] = [await page.box('.message-user .file-chip'), await page.box('.message-user')];
+    expect(chip.width, 'a long name is cut short').toBeLessThanOrEqual(260);
+    expect(chip.width).toBeLessThan(message.width);
 });
 
 test('Enter pressed twice in the new-task composer starts one task', async () => {
@@ -4832,7 +4955,7 @@ test('typing a slash offers the agent’s commands, and Enter runs the one marke
     await page.waitFor(`document.querySelector('.command-option.marked .command-name')?.textContent === '/compact'`, '/compact to be marked');
     await page.press('Enter');
     await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the command to be sent');
-    expect(await page.calls('send_to_agent')).toEqual([{ id: 'ready', text: '/compact', images: [] }]);
+    expect(await page.calls('send_to_agent')).toEqual([{ id: 'ready', text: '/compact', images: [], files: [] }]);
     expect(await page.visible('.command-menu')).toBe(false);
     expect(await page.calls('chat_commands'), 'asked once, not with every letter').toHaveLength(1);
 });
@@ -6492,7 +6615,7 @@ test('↑ and ↓ in an empty message box step through what the user sent, and E
     await page.click('#agent-input');
     await page.press('Enter');
     await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to be sent');
-    expect(await page.calls('send_to_agent')).toEqual([{ id: 'cart', text: coupons, images: [] }]);
+    expect(await page.calls('send_to_agent')).toEqual([{ id: 'cart', text: coupons, images: [], files: [] }]);
     expect(await messageTyped(page), 'the box empties').toBe('');
     await page.click('[data-action="toggle-panel"]');
     expect(await messageTyped(page), 'and stays empty').toBe('');

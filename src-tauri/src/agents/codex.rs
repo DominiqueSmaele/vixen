@@ -655,6 +655,7 @@ mod tests {
             fork: None,
             compact_at: 400_000,
             side: None,
+            attachments: PathBuf::from("/data/attachments/a1"),
         }
     }
 

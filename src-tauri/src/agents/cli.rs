@@ -123,6 +123,8 @@ pub(super) struct Setup {
     pub compact_at: u64,
     /// For a side conversation, the folder it reads.
     pub side: Option<PathBuf>,
+    /// Where the files the user attaches are, for the agent to read and never to write.
+    pub attachments: PathBuf,
 }
 
 /// The CLI to start, and what it starts with.

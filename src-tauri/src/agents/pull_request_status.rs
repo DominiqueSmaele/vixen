@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::attachments::Along;
 use super::pull_request::{self, PREFIX, Watch};
 use super::{AgentManager, AgentStatus, Saved, Sender, git, new_token};
 use crate::clock::Stamp;
@@ -523,7 +524,7 @@ impl AgentManager {
         }
         let (message, _) = message?;
         let ask = new_token();
-        self.send_message(id, &message, &[], &[], Sender::Fix { problem, ask }).inspect_err(|_| {
+        self.send_message(id, &message, Along::default(), Sender::Fix { problem, ask }).inspect_err(|_| {
             // It took the message, but its agent didn't start: it never heard, so it can be asked again.
             let undone = self.note_quietly(id, |saved| {
                 let watch = &mut saved.agent.pull_request_watch;

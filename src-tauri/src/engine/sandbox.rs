@@ -95,6 +95,22 @@ impl Sandbox {
         Self { profile: profile(&writable, &protected, common.as_deref(), &secret) }
     }
 
+    /// Keep commands to the agent's own attachments, in `folder`: they may read those and no
+    /// other task's, in the folders beside it, and write in none. These rules come last, so
+    /// they win from the ones before.
+    pub fn with_attachments(mut self, folder: &Path) -> Self {
+        let Some((around, name)) = folder.parent().zip(folder.file_name()) else { return self };
+        // The task's folder may not be there yet: the one around it says where it really is.
+        let _ = std::fs::create_dir_all(around);
+        let around = real(around);
+        let (all, own) = (Place::Subpath(around.clone()).rule(), Place::Subpath(around.join(name)).rule());
+        // The folder around them may be looked up on the way to a file, but not listed.
+        let itself = Place::Literal(around).rule();
+        self.profile
+            .push_str(&format!("(deny file-write* {all})\n(deny file-read-data {itself})\n(deny file-read* (require-all {all} (require-not {itself}) (require-not {own})))\n"));
+        self
+    }
+
     /// `bash -c command`, run inside the sandbox.
     pub fn bash(&self, command: &str) -> Result<tokio::process::Command, String> {
         if !Path::new(SANDBOX_EXEC).exists() {
@@ -369,6 +385,31 @@ mod tests {
         assert!(remembered.status.success(), "{}", String::from_utf8_lossy(&remembered.stderr));
         let elsewhere = run(&sandbox, &format!("echo no > '{}/settings.json'", home.join(".claude").display()), &worktree).await;
         assert!(!elsewhere.status.success());
+    }
+
+    #[tokio::test]
+    async fn commands_read_the_agents_own_attachments_but_no_other_tasks_and_change_none() {
+        if !can_nest() {
+            eprintln!("Skipped: these tests run inside a sandbox already, and macOS can't start one inside another.");
+            return;
+        }
+        let (_repo, worktree) = repo_with_worktree("attachments");
+        // Inside a folder commands may write otherwise: a caches folder.
+        let home = worktree.parent().unwrap().join("home");
+        let all = home.join("Library/Caches/attachments");
+        std::fs::create_dir_all(all.join("a1")).unwrap();
+        std::fs::create_dir_all(all.join("a2")).unwrap();
+        std::fs::write(all.join("a1/app.log"), "mine").unwrap();
+        std::fs::write(all.join("a2/app.log"), "theirs").unwrap();
+        let sandbox = Sandbox::for_worktree(&worktree, &[("HOME".into(), home.display().to_string())]).with_attachments(&all.join("a1"));
+
+        let read = run(&sandbox, &format!("cd '{0}/a1' && ls && cat '{0}/a1/app.log' && cp app.log '{1}/'", all.display(), worktree.display()), &worktree).await;
+        assert_eq!(String::from_utf8_lossy(&read.stdout), "app.log\nmine", "{}", String::from_utf8_lossy(&read.stderr));
+        for refused in ["cat a2/app.log", "ls", "ls a2", "echo x > a1/app.log", "touch a1/new", "rm a1/app.log", "mv a1 a3", "mkdir a4"] {
+            let output = run(&sandbox, &format!("cd '{}' ; {refused}", all.display()), &worktree).await;
+            assert!(!output.status.success() && !String::from_utf8_lossy(&output.stdout).contains("theirs"), "{refused} was allowed");
+        }
+        assert_eq!(std::fs::read_to_string(all.join("a1/app.log")).unwrap(), "mine");
     }
 
     #[tokio::test]

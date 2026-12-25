@@ -417,6 +417,9 @@ pub enum Entry {
         /// Images attached to it, saved in Vixen's data folder.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<std::path::PathBuf>,
+        /// Other files attached to it. None in conversations from before any file could be.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<super::AttachedFile>,
         /// Whether the user typed this text, rather than Vixen or a lead agent writing it or a
         /// reply being redone. None in conversations saved before Vixen kept it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -918,7 +921,7 @@ mod tests {
     #[test]
     fn a_streamed_thought_finishes_with_its_duration_when_the_text_begins() {
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: "Is 391 prime?".into(), images: Vec::new(), typed_by_user: None });
+        transcript.push(Entry::User { text: "Is 391 prime?".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None });
         assert_eq!(transcript.apply(&Event::ThinkingDelta(String::new()), "/w"), Some(1));
         assert_eq!(transcript.apply(&Event::ThinkingDelta("391 is ".into()), "/w"), Some(1));
         assert_eq!(transcript.apply(&Event::ThinkingDelta("17 × 23".into()), "/w"), Some(1));
@@ -943,7 +946,7 @@ mod tests {
     #[test]
     fn a_hidden_thought_keeps_no_text_but_still_its_time() {
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: "Go".into(), images: Vec::new(), typed_by_user: None });
+        transcript.push(Entry::User { text: "Go".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None });
         transcript.apply(&Event::ThinkingDelta(String::new()), "/w");
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(transcript.apply(&Event::Thinking(String::new()), "/w"), Some(1));

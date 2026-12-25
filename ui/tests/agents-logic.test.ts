@@ -787,16 +787,6 @@ test('a template goes in place of an empty prompt, or after what is typed', () =
     expect(logic.insertTemplate('Fix it\n', 'Add tests.')).toBe('Fix it\n\nAdd tests.');
 });
 
-test('a message takes a few small images of known types, and says why it left others out', () => {
-    const png = { type: 'image/png', size: 1000 };
-    expect(logic.attachable([png], 0)).toStrictEqual({ take: [png], problem: null });
-    expect(logic.attachable([png, { type: 'application/pdf', size: 10 }], 0).problem).toMatch(/Only PNG, JPEG, GIF and WebP/);
-    expect(logic.attachable([{ type: 'image/png', size: 6 * 1024 * 1024 }], 0).problem).toMatch(/over 5 MB/);
-    const crowded = logic.attachable([png, png, png], 5);
-    expect(crowded.take.length).toBe(1);
-    expect(crowded.problem).toMatch(/Up to 6 images/);
-});
-
 test('a task whose pull request was merged or closed offers to be archived until it is', () => {
     const opened = { pull_request: 'https://github.com/acme/app/pull/7', archived: null };
     expect(logic.pullRequestEnding(opened)).toBe(null);

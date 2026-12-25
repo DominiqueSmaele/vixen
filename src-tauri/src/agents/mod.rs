@@ -69,7 +69,8 @@ use crate::engine::tools::{BoxFuture, Decision, Extras, Toolbox};
 use crate::engine::{self, Input};
 use crate::providers::Endpoint;
 pub use archive::ArchivedTask;
-pub use attachments::Upload;
+use attachments::Along;
+pub use attachments::{AttachedFile, Upload};
 pub use checkpoint::Checkpoint;
 use environment::{AgentEnv, Created, Database};
 pub use fork::{ForkedFrom, SessionFork};
@@ -514,6 +515,8 @@ pub struct Picks {
     pub stacked_on: Option<String>,
     /// Images attached to the task.
     pub images: Vec<Upload>,
+    /// Files attached to the task, by the ids they wait under (see `attachments.rs`).
+    pub files: Vec<String>,
     /// Work on this branch rather than on a new one. `create_on` makes it ready.
     pub existing: Option<existing_branch::Existing>,
     /// How much of an issue the message links to the task reads.
@@ -774,6 +777,8 @@ pub struct AgentManager {
     dev: Mutex<HashMap<String, DevServer>>,
     /// Tasks whose app the user stopped: auto-start leaves them alone until it's started again.
     dev_stopped: Mutex<std::collections::HashSet<String>>,
+    /// Files that wait for the message they were attached to. Never locked while files are written.
+    waiting_files: attachments::WaitingFiles,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     /// The user's own commands running in tasks. Taken before `agents`, `finishing`, `settling`
@@ -1073,6 +1078,7 @@ impl AgentManager {
         // Only once the agents are read, so they load as the Vixen that closed left them.
         stop_leftover_processes(&data_dir);
         mcp_file::remove_leftovers(&data_dir);
+        attachments::forget_waiting(&data_dir);
 
         let usage = plan_usage::PlanUsage::load(data_dir.join(plan_usage::CLAUDE_FILE));
         let codex_usage = plan_usage::PlanUsage::load(data_dir.join(plan_usage::CODEX_FILE));
@@ -1107,6 +1113,7 @@ impl AgentManager {
             spending_file: Mutex::new(()),
             dev: Mutex::new(HashMap::new()),
             dev_stopped: Mutex::new(std::collections::HashSet::new()),
+            waiting_files: Mutex::default(),
             terminals: Mutex::new(HashMap::new()),
             actions: Mutex::default(),
             setup_gates: Mutex::new(HashMap::new()),
@@ -1456,7 +1463,7 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, existing, reads_issue } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue } = picks;
         // Built on another task: its branch, with its work so far committed, is where this one starts.
         let below = match stacked_on.filter(|id| !id.is_empty()) {
             Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
@@ -1590,20 +1597,22 @@ impl AgentManager {
             updated_at: now,
         };
         let id = agent.id.clone();
-        let images = self.store_images(&id, &images)?;
+        let along = Along { images: &images, files: &files, ..Along::default() };
+        let stored = self.store(&id, &along)?;
         // Held until the task is added: another may have taken the branch since it was made ready.
         let mut agents = self.agents.lock().unwrap();
         if existing_branch && let Err(taken) = existing_branch::check_free(&agents, project_id, &agent.branch, None) {
-            self.forget_images(&id);
+            stored.discard();
             return Err(taken);
         }
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: prompt.to_string(), images, typed_by_user: Some(parent.is_none()) });
+        transcript.push(Entry::User { text: prompt.to_string(), images: stored.images, files: stored.files, typed_by_user: Some(parent.is_none()) });
         let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None, background: None, viewed: BTreeMap::new() };
         self.persist(&saved);
         let created = self.view(&saved, RunState::default());
         agents.insert(id.clone(), saved);
         drop(agents);
+        self.sent(&along);
         self.host.emit("agent-changed", json!(created));
         if starts_now {
             self.launch(&id, project, prompt.to_string());
@@ -1748,10 +1757,10 @@ impl AgentManager {
         }
         // Set up and running: the screen still shows "Setting up" until it hears so.
         self.emit_agent(id);
-        let images = self
+        let (images, files) = self
             .with_agent(id, |saved| {
                 saved.transcript.entries.iter().find_map(|entry| match entry {
-                    Entry::User { images, .. } => Some(images.clone()),
+                    Entry::User { images, files, .. } => Some((images.clone(), files.clone())),
                     _ => None,
                 })
             })
@@ -1759,27 +1768,35 @@ impl AgentManager {
             .flatten()
             .unwrap_or_default();
         let prompt = self.told_for(id, &prompt);
-        self.write(id, Input::User(attachments::message(prompt, &images)));
+        self.write(id, Input::User(attachments::message(&prompt, &images, &files)));
     }
 
     /// Send a follow-up. A stopped agent (after a restart, or a crash) is resumed first.
     pub fn send(self: &Arc<Self>, id: &str, text: &str) -> Result<(), String> {
-        self.send_message(id, text, &[], &[], Sender::Vixen)
+        self.send_message(id, text, Along::default(), Sender::Vixen)
     }
 
     /// Send what the user wrote, with any images. Only this gives the check its tries again:
     /// a lead, reviewer or pull request telling the agent to fix it doesn't.
-    pub fn send_from_user(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload]) -> Result<(), String> {
-        self.send_message(id, text, uploads, &[], Sender::User)
+    pub fn send_from_user(self: &Arc<Self>, id: &str, text: &str, images: &[Upload]) -> Result<(), String> {
+        self.send_with_files(id, text, images, &[])
     }
 
-    /// Send a message with new images (`uploads`) and ones the conversation has already (`kept`).
-    fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], kept: &[PathBuf], sender: Sender) -> Result<(), String> {
+    /// `send_from_user`, with the waiting files that have the ids `files` too.
+    pub fn send_with_files(self: &Arc<Self>, id: &str, text: &str, images: &[Upload], files: &[String]) -> Result<(), String> {
+        let along = Along { images, files, ..Along::default() };
+        self.send_message(id, text, along, Sender::User)?;
+        self.sent(&along);
+        Ok(())
+    }
+
+    /// Send a message with what goes `along` with it.
+    fn send_message(self: &Arc<Self>, id: &str, text: &str, along: Along, sender: Sender) -> Result<(), String> {
         let by_user = matches!(sender, Sender::User | Sender::Redo { .. } | Sender::Fix { .. });
         let typed_by_user = sender == Sender::User && !text.trim().is_empty();
         let text = match text.trim() {
-            "" if uploads.is_empty() => return Ok(()),
-            "" => "Look at the attached image.",
+            "" if along.is_empty() => return Ok(()),
+            "" => along.request(),
             text => text,
         };
         // The user goes on with a merged task, so it stays. Before looking whether it's being
@@ -1788,7 +1805,7 @@ impl AgentManager {
             self.keep_out_of_archive(id);
         }
         // Only what the user wrote is read as a command.
-        let compact = commands::compact_instructions(text).filter(|_| by_user && uploads.is_empty());
+        let compact = commands::compact_instructions(text).filter(|_| by_user && along.is_empty());
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone())?;
         let runtime = self.options.lock().unwrap().runtime(choice.as_ref());
         if let Some(refusal) = compact.and_then(|instructions| commands::compact_refusal(runtime, instructions)) {
@@ -1848,7 +1865,9 @@ impl AgentManager {
         // A message that starts a turn gets a snapshot of the files from before it; one sent
         // while the agent works joins that turn.
         let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
-        let images = [kept.to_vec(), self.store_images(id, uploads)?].concat();
+        let stored = self.store(id, &along)?;
+        let images = [along.kept_images, &stored.images].concat();
+        let files = [along.kept_files, &stored.files].concat();
         let started = self.change_held(id, true, |saved, held| {
             // Git work may have begun since the look above. It marks itself first and then looks whether the agent
             // works, while this sets it working under the same lock it looks under. So one waits.
@@ -1903,9 +1922,13 @@ impl AgentManager {
             if by_user {
                 saved.agent.check.failures = 0;
             }
-            Ok((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone(), typed_by_user: Some(typed_by_user) }), saved.agent.last_message.clone()))
-        })?;
-        let (index, after) = started?;
+            Ok((
+                saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone(), files: files.clone(), typed_by_user: Some(typed_by_user) }),
+                saved.agent.last_message.clone(),
+            ))
+        });
+        // Refused after all: nothing in the conversation would lead to what was saved for it.
+        let (index, after) = started.and_then(|started| started.map_err(String::from)).inspect_err(|_| stored.discard())?;
         self.keep_checkpoint(id, index, snapshot, after);
         // One sent while the agent works joins a turn whose model is noted already.
         if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
@@ -1927,7 +1950,7 @@ impl AgentManager {
         let give = move |manager: &Arc<Self>| {
             let input = match by_request {
                 Some(instructions) => Input::Compact { instructions },
-                None => Input::User(attachments::message(manager.with_background(&agent, manager.with_note_beside(&agent, text)), &images)),
+                None => Input::User(attachments::message(&manager.with_background(&agent, manager.with_note_beside(&agent, text)), &images, &files)),
             };
             manager.write(&agent, input);
         };
@@ -1961,7 +1984,7 @@ impl AgentManager {
         }
         let (status, interrupted) = self.with_agent(id, |saved| (saved.agent.status, saved.agent.interrupted))?;
         match (status, interrupted) {
-            (AgentStatus::Idle, true) => self.send_message(id, continue_all::CARRY_ON, &[], &[], Sender::Continue),
+            (AgentStatus::Idle, true) => self.send_message(id, continue_all::CARRY_ON, Along::default(), Sender::Continue),
             (AgentStatus::Failed, _) => self.send(id, "Your last turn stopped with an error. Try again."),
             _ => Err(continue_all::NOTHING_TO_CONTINUE.into()),
         }
@@ -3279,6 +3302,7 @@ impl AgentManager {
                 fork,
                 compact_at: options.compact_at,
                 side,
+                attachments: self.attachments_dir(id),
             };
             let lease = lease.expect("an agent in a CLI took a lease on it above");
             if runtime == Runtime::Codex { self.start_codex(id, setup, lease) } else { self.start_gemini(id, setup, lease) }?;
@@ -3299,7 +3323,7 @@ impl AgentManager {
             Arc::new(VixenTools {
                 toolbox: Toolbox::new(root.clone(), env.clone(), options.search.clone())
                     .with_browser(tools.as_ref().and_then(|tools| tools.browser()))
-                    .with_pictures(self.attachments_dir(id))
+                    .with_attachments(self.attachments_dir(id))
                     .sandboxed(options.sandbox),
                 permission_mode: permission_mode.clone(),
                 read_only: role == Role::Reviewer || side.is_some(),
@@ -3326,7 +3350,7 @@ impl AgentManager {
                 env,
                 search: options.search.clone(),
                 history_file: self.history_file(id),
-                pictures: self.attachments_dir(id),
+                attachments: self.attachments_dir(id),
                 subagent_models: if options.subagents_pick_model { endpoint.models.clone() } else { Vec::new() },
                 extras: tools.as_ref().and_then(|tools| tools.extras(id)),
                 browser: tools.as_ref().and_then(|tools| tools.browser()),
@@ -3406,6 +3430,13 @@ impl AgentManager {
         if (role == Role::Reviewer || side.is_some()) && vixen.is_none() {
             // It shares the author's worktree: it looks and runs things, but doesn't edit.
             denied_tools.extend(["Edit", "Write", "NotebookEdit", "MultiEdit"].map(String::from));
+        }
+        if vixen.is_none() {
+            // Its own tools ask about every file outside its folder. What the user attached it
+            // may read, also while it only looks or plans, and never change.
+            let attached = format!("(/{}/**)", self.attachments_dir(id).display());
+            allowed_tools.push(format!("Read{attached}"));
+            denied_tools.push(format!("Edit{attached}"));
         }
         if !allowed_tools.is_empty() {
             command.arg(format!("--allowedTools={}", allowed_tools.join(",")));
@@ -3970,7 +4001,9 @@ impl AgentManager {
             return true;
         }
         // Outside the project and the worktree, the user decides, unless they allowed all.
-        let reachable = mode == engine::tools::ALLOW_ALL || paths.iter().all(|path| inside(path, &[&worktree, &project.path]));
+        // What they attached is there to be read, and only that: changes were refused above.
+        let attached = !engine::tools::changes_things(tool_name) && self.are_attachments(id, &paths);
+        let reachable = mode == engine::tools::ALLOW_ALL || attached || paths.iter().all(|path| inside(path, &[&worktree, &project.path]));
         // Vixen's own tools are decided as Vixen decides them for every agent.
         let decision = self.tools.get().map_or_else(|| engine::tools::decide(&mode, tool_name, input), |tools| tools.decide(id, &mode, tool_name, input));
         if reachable && decision == Decision::Allow && !changes_unknown_files(tool_name, input) {
@@ -4238,7 +4271,7 @@ impl AgentManager {
         self.remove_saved(id);
         let _ = std::fs::remove_file(self.history_file(id));
         let _ = std::fs::remove_dir_all(self.runtime_context_dir(id));
-        self.forget_images(id);
+        self.forget_attachments(id);
         self.host.emit("agent-removed", json!(AgentRemoved { id }));
         self.host.attention_changed();
     }

@@ -237,7 +237,7 @@ async fn a_turn_taken_away_just_after_it_was_claimed_no_longer_counts() {
     let _ = fixture.manager.update(&ids[0], |saved| saved.agent.continuing = Some(crate::agents::continue_all::Turn::Starts));
     fixture.manager.hold(&ids[0], None, Stamp::now()).await.unwrap();
     fixture.manager.take_off_hold(&ids[0]).unwrap();
-    let late = fixture.manager.send_message(&ids[0], "Carry on", &[], &[], Sender::ContinueAll);
+    let late = fixture.manager.send_message(&ids[0], "Carry on", Along::default(), Sender::ContinueAll);
     assert_eq!(late.unwrap_err(), crate::agents::continue_all::NOTHING_TO_CONTINUE);
     assert!(fixture.agent(&ids[0]).agent.interrupted, "still there to continue");
 }

@@ -44,8 +44,11 @@ impl AgentManager {
         if let Some(model) = &setup.model {
             args.extend(["--model".to_string(), model.clone()]);
         }
-        if let Some(folder) = &setup.side {
-            // Its file tools only reach the folders they're given.
+        // Its file tools only reach the folders they're given, and only ones that exist when it
+        // starts: a file may be attached later. It asks before it writes in one, and Vixen
+        // refuses what's outside the worktree.
+        std::fs::create_dir_all(&setup.attachments).map_err(|e| format!("Couldn't make the folder for attached files, {}: {e}", setup.attachments.display()))?;
+        for folder in setup.side.iter().chain([&setup.attachments]) {
             args.extend(["--include-directories".to_string(), folder.display().to_string()]);
         }
         let launching =
@@ -536,6 +539,7 @@ mod tests {
             fork: None,
             compact_at: 400_000,
             side: None,
+            attachments: PathBuf::from("/data/attachments/a1"),
         }
     }
 
