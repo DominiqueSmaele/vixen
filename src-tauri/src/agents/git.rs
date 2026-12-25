@@ -398,10 +398,12 @@ pub fn create_worktree(repo: &Path, worktree: &Path, branch: &str, base: &str) -
 
 /// Everything the agent changed since `base_commit`: its commits, uncommitted edits and new
 /// files. With the patch comes the `fingerprint` of the files it shows: the patch is taken
-/// from exactly those, so merging can check nothing changed since the user looked.
+/// from exactly those, so merging can check nothing changed since the user looked. It names
+/// contents by their whole hash, which git otherwise shortens to a length that grows with the
+/// repository: `diff::parse` takes each file's own fingerprint from it.
 pub fn diff(worktree: &Path, base_commit: &str) -> Result<(String, String), String> {
     let tree = fingerprint(worktree)?;
-    let patch = diff_trees(worktree, &["--find-renames"], base_commit, &tree)?;
+    let patch = diff_trees(worktree, &["--find-renames", "--full-index"], base_commit, &tree)?;
     Ok((patch, tree))
 }
 
@@ -700,6 +702,12 @@ pub fn push_branch_over(repo: &Path, branch: &str, replacing: Option<&str>) -> R
 pub fn remote_tip(repo: &Path, branch: &str) -> Option<String> {
     let remote = push_remote(repo, branch)?;
     run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{remote}/{branch}")]).ok().map(|tip| tip.trim().to_string()).filter(|tip| !tip.is_empty())
+}
+
+/// Whether `head`, the commit GitHub says `branch` is at, is older than what was pushed to it from here.
+pub fn is_before_push(repo: &Path, branch: &str, head: &str) -> bool {
+    let known = !head.is_empty() && head.chars().all(|c| c.is_ascii_hexdigit());
+    known && remote_tip(repo, branch).is_some_and(|tip| tip != head && run(repo, &["--no-optional-locks", "merge-base", "--is-ancestor", head, &tip]).is_ok())
 }
 
 /// Push `branch` to the remote it follows, else origin. Returns the remote's name.

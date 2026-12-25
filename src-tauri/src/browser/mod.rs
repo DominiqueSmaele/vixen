@@ -7,6 +7,7 @@
 mod cdp;
 pub mod install;
 pub mod page;
+pub mod pane;
 mod snapshot;
 
 use page::Page;

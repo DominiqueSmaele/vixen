@@ -28,6 +28,10 @@ summarizing: boolean,
  */
 dev_server: boolean, 
 /**
+ * Interrupted when Vixen closed, and continued with the others: it goes on once there's room.
+ */
+waits_to_continue: boolean, 
+/**
  * Where the agent's conversation lives, so the composer only offers models that can
  * continue it: Claude Code's session or the engine's history. None before the first reply.
  */

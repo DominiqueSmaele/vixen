@@ -423,7 +423,7 @@ impl AgentManager {
         match merged {
             Ok(kept) => {
                 let _ = self.update(id, |saved| {
-                    saved.agent.pull_request_watch.state = "MERGED".into();
+                    saved.agent.pull_request_watch.merged_here();
                     saved.agent.merge_when_ready.on = false;
                     saved.agent.merged = true;
                 });

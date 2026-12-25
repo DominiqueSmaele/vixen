@@ -240,6 +240,7 @@ function statusInfo(agent: AgentView): StatusInfo {
             return { label: 'Failed', tone: 'error' };
         default:
             if (agent.limit_wait) return { label: 'Waiting for the Claude limit', tone: 'idle' };
+            if (agent.waits_to_continue) return { label: 'Waiting to continue', tone: 'idle' };
             return agent.unseen ? { label: 'Ready for review', tone: 'ready' } : { label: 'Idle', tone: 'idle' };
     }
 }
@@ -609,17 +610,8 @@ function commentsMessage(comments: DiffComment[]): string {
     return `Comments on your changes:\n\n${items.join('\n')}\n\nWork on each of them, then say what you changed.`;
 }
 
-/** A pull request in the side panel: its number, and whether it was merged or closed. */
-function pullRequestLabel(agent: Pick<AgentView, 'pull_request'> & { pull_request_watch?: AgentView['pull_request_watch'] }): string {
-    const number = (agent.pull_request ?? '').match(/\/pull\/(\d+)/)?.[1];
-    const label = number ? `#${number}` : 'Open';
-    const states: Record<string, string> = { MERGED: 'Merged', CLOSED: 'Closed' };
-    const state = states[agent.pull_request_watch?.state ?? ''];
-    return state ? `${label} · ${state}` : label;
-}
-
 /** What the status line says of a task whose pull request GitHub merged or closed, which it offers to archive. Null while it's open. */
-function pullRequestEnding(agent: Pick<AgentView, 'pull_request' | 'archived'> & { pull_request_watch?: AgentView['pull_request_watch'] }): string | null {
+function pullRequestEnding(agent: Pick<AgentView, 'pull_request' | 'archived'> & { pull_request_watch?: Pick<AgentView['pull_request_watch'], 'state'> }): string | null {
     if (!agent.pull_request || agent.archived) return null;
     const endings: Record<string, string> = { MERGED: 'Its pull request was merged.', CLOSED: 'Its pull request was closed without being merged.' };
     return endings[agent.pull_request_watch?.state ?? ''] ?? null;
@@ -862,8 +854,8 @@ function sectionFamilies(agents: AgentView[]): Sections {
         else if (family.agent.status === 'queued') sections.queued.push(family);
         else if (members.some((agent) => agent.status === 'needs_you' || (agent.status === 'failed' && agent.unseen))) sections.attention.push(family);
         else if (members.some((agent) => agent.status === 'working' || agent.status === 'preparing')) sections.working.push(family);
-        // Stopped at the Claude limit: it waits to go on, as a queued one does to start.
-        else if (members.some((agent) => agent.limit_wait)) sections.queued.push(family);
+        // Stopped at the Claude limit, or interrupted and without room yet: it waits to go on, as a queued one does to start.
+        else if (members.some((agent) => agent.limit_wait || agent.waits_to_continue)) sections.queued.push(family);
         else if (members.some((agent) => agent.unseen)) sections.ready.push(family);
         else sections.settled.push(family);
     }
@@ -1231,7 +1223,6 @@ export {
     writingCommentOn,
     commentsMessage,
     lineSpot,
-    pullRequestLabel,
     pullRequestEnding,
     budgetState,
     insertTemplate,
@@ -1332,7 +1323,10 @@ export interface FinishStep {
  * What clicking the row that finishes a task does: the usual next step for where its work goes.
  * The row's menu has the others. `scratch` is a task without a project, which has nowhere to push to.
  */
-export function finishStep(agent: Pick<AgentView, 'role' | 'pull_request'> & { pull_request_watch?: AgentView['pull_request_watch'] }, scratch: boolean): FinishStep {
+export function finishStep(
+    agent: Pick<AgentView, 'role' | 'pull_request'> & { pull_request_watch?: Pick<AgentView['pull_request_watch'], 'state'> },
+    scratch: boolean,
+): FinishStep {
     if (agent.role === 'worker') return { action: 'merge', label: 'Commit & merge' };
     if (scratch) return { action: 'commit', label: 'Commit' };
     if (!agent.pull_request) return { action: 'pull-request', label: 'Commit, push & PR' };

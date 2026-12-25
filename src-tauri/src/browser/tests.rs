@@ -47,6 +47,8 @@ pub(crate) async fn site() -> String {
                 "<title>App</title><div id=\"root\"></div>
                  <script>setTimeout(() => { document.getElementById('root').innerHTML = '<h1>Built by script</h1><p>' + 'The cart holds three items. '.repeat(20) + '</p>'; }, 50);</script>",
             ),
+            "/confirm" => html("<body style=\"margin:0\"><button style=\"width:200px;height:50px\" onclick=\"location.hash = confirm('Delete it?')\">Delete</button>"),
+            "/links" => html("<body style=\"margin:0\"><a target=\"_blank\" style=\"display:block;height:50px\" href=\"/account\">Account</a>"),
             "/busy" => html(
                 "<title>Busy</title><p id=\"count\">Clicked 0 times</p>
                  <button onclick=\"fetch('/never')\">Ask the server</button>
@@ -146,6 +148,114 @@ async fn real_browser_accepts_dialogs_and_says_when_nothing_answers() {
     drop(closed);
     let error = tab.open(&format!("http://{address}/")).await.unwrap_err();
     assert!(error.contains("dev_server"), "{error}");
+    browser.stop().await;
+}
+
+/// Look at `tab` until `wanted` holds for what it shows.
+async fn look_until(tab: &Page, what: &str, wanted: impl Fn(&pane::BrowserView) -> bool) -> pane::BrowserView {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut view = tab.look(0, 0).await.unwrap();
+    while !wanted(&view) {
+        let image = view.image.take();
+        assert!(std::time::Instant::now() < deadline, "waited in vain for {what}: {view:?}");
+        view = tab.look(view.version, view.frame).await.unwrap();
+        view.image = view.image.or(image);
+    }
+    view
+}
+
+/// The width in pixels of a JPEG in base64.
+fn pixels_wide(image: &str) -> u16 {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(image).unwrap();
+    let mut at = 2;
+    loop {
+        let (marker, length) = (bytes[at + 1], u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+        if (0xc0..=0xc2).contains(&marker) {
+            return u16::from_be_bytes([bytes[at + 7], bytes[at + 8]]);
+        }
+        at += 2 + usize::from(length);
+    }
+}
+
+fn click_at(x: f64, y: f64) -> Vec<pane::PageInput> {
+    let mouse = |action, buttons| pane::PageInput::Mouse { action, x, y, button: "left".into(), buttons, clicks: 1, modifiers: 0 };
+    vec![mouse(pane::MouseAction::Move, 0), mouse(pane::MouseAction::Down, 1), mouse(pane::MouseAction::Up, 0)]
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_shows_the_user_a_page_they_can_click_type_in_and_pick_from() {
+    let (browser, base) = (real_browser(), site().await);
+    let tab = browser.tab(&pane::owner("agent-1")).await.unwrap();
+    tab.show();
+    tab.resize(500, 600).await.unwrap();
+    tab.go_to(&format!("{base}/")).await.unwrap();
+    let view = look_until(&tab, "a sharp picture", |view| view.image.as_deref().is_some_and(|image| pixels_wide(image) == 1000)).await;
+    assert_eq!((view.width.round(), view.height.round()), (500.0, 600.0));
+    assert_eq!(view.url, format!("{base}/"));
+
+    // A page that's still sends nothing more, or the pane would never rest.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let rested = tab.look(0, 0).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(tab.look(0, 0).await.unwrap().version, rested.version);
+
+    let find = "(() => { const box = document.querySelector('input').getBoundingClientRect(); return [box.x + 5, box.y + 5]; })()";
+    let place = tab.call("Runtime.evaluate", serde_json::json!({ "expression": find, "returnByValue": true })).await.unwrap();
+    let (x, y) = (place["result"]["value"][0].as_f64().unwrap(), place["result"]["value"][1].as_f64().unwrap());
+    tab.play(&click_at(x, y)).await.unwrap();
+    tab.play(&[pane::PageInput::Text { text: "ada@example.com".into() }]).await.unwrap();
+    let command =
+        |name: &str| pane::PageInput::Key { down: true, key: "a".into(), code: "KeyA".into(), key_code: 65, text: String::new(), modifiers: 4, commands: vec![name.into()] };
+    tab.play(&[command("selectAll")]).await.unwrap();
+    assert_eq!(tab.selected().await.unwrap(), "ada@example.com");
+
+    let field = tab.inspect(x, y).await.unwrap().unwrap();
+    assert_eq!((field.label.as_str(), field.selector.as_str()), ("input", "input[name=\"email\"]"));
+    assert_eq!((field.title.as_str(), field.html.as_str()), ("Sign up", "<input name=\"email\">"), "without what was typed");
+    assert_eq!(tab.inspect(-5.0, -5.0).await.unwrap(), None);
+
+    tab.delete_selected().await.unwrap();
+    tab.play(&[command("selectAll")]).await.unwrap();
+    assert_eq!(tab.selected().await.unwrap(), "", "cutting took it out");
+
+    let enter = |down| pane::PageInput::Key { down, key: "Enter".into(), code: "Enter".into(), key_code: 13, text: "\r".into(), modifiers: 0, commands: Vec::new() };
+    tab.play(&[enter(true), enter(false)]).await.unwrap();
+    look_until(&tab, "the welcome page", |view| view.url.contains("/welcome?")).await;
+    tab.step(pane::BrowserStep::Back).await.unwrap();
+    look_until(&tab, "the first page again", |view| view.url == format!("{base}/")).await;
+    browser.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_lets_the_user_answer_a_pages_dialogs_and_opens_new_windows_in_place() {
+    let (browser, base) = (real_browser(), site().await);
+    let tab = browser.tab(&pane::owner("agent-1")).await.unwrap();
+    tab.show();
+    tab.resize(500, 600).await.unwrap();
+    tab.go_to(&format!("{base}/confirm")).await.unwrap();
+    look_until(&tab, "the page", |view| view.frame > 0 && !view.loading).await;
+    let clicking = tokio::spawn({
+        let tab = tab.clone();
+        async move { tab.play(&click_at(20.0, 20.0)).await }
+    });
+    let asked = look_until(&tab, "the dialog", |view| view.dialog.is_some()).await;
+    assert_eq!(asked.dialog.unwrap().message, "Delete it?");
+    tab.answer_dialog(false, "").await.unwrap();
+    clicking.await.unwrap().unwrap();
+    look_until(&tab, "the answer to reach the page", |view| view.dialog.is_none() && view.url.ends_with("#false")).await;
+
+    tab.go_to(&format!("{base}/links")).await.unwrap();
+    look_until(&tab, "the link's page", |view| view.url.ends_with("/links") && !view.loading).await;
+    tab.play(&click_at(20.0, 10.0)).await.unwrap();
+    look_until(&tab, "the link to open here", |view| view.url == format!("{base}/account")).await;
+
+    // The agent's own tab is another one, and still accepts dialogs by itself.
+    let agents = browser.tab("agent-1").await.unwrap();
+    assert!(agents.open(&format!("{base}/alert")).await.unwrap().contains("After the alert"));
+    assert!(tab.look(0, 0).await.unwrap().url.ends_with("/account"));
     browser.stop().await;
 }
 

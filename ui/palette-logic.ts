@@ -14,7 +14,10 @@ import type { Shortcuts } from './shortcuts-logic.ts';
 
 /** What choosing an item does. */
 export type Target =
-    | { kind: 'action'; action: 'new-task' | 'add-project' | 'new-project' | 'mail' | 'webhooks' | 'services' | 'settings' | 'setup' | 'shortcuts' | 'usage-history' }
+    | {
+          kind: 'action';
+          action: 'new-task' | 'continue-all' | 'add-project' | 'new-project' | 'mail' | 'webhooks' | 'services' | 'settings' | 'setup' | 'shortcuts' | 'usage-history';
+      }
     | { kind: 'project'; id: string }
     | { kind: 'task'; id: string }
     | { kind: 'entry'; id: string; entry: number }
@@ -131,7 +134,7 @@ function holdItems(id: string, held: boolean, canHold: boolean, shortcut: string
  * What ⌘K offers: the project's actions for the open task, what `taskItems` do with it, Vixen's own, a new task in each
  * project, and the tasks themselves. Archived tasks, and the places in conversations that
  * mention the query, only show for a search. So do `settings`, the few that match it: they come
- * last, and always fit.
+ * last, and always fit. `continueItems` continue what was interrupted when Vixen closed.
  */
 function mainItems(
     shortcuts: Shortcuts,
@@ -143,8 +146,11 @@ function mainItems(
     ownActions: ProjectAction[] = [],
     settings: Item[] = [],
     taskItems: Item[] = [],
+    continueItems: Item[] = [],
 ): Item[] {
     const actions = actionsWith(shortcuts);
+    // After New task, which stays what Enter does.
+    actions.splice(1, 0, ...continueItems);
     const ownItems = ownActions.map((action): Item => ({
         key: `run:${action.id}`,
         group: 'Run in this task',

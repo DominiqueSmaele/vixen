@@ -797,20 +797,13 @@ test('a message takes a few small images of known types, and says why it left ot
     expect(crowded.problem).toMatch(/Up to 6 images/);
 });
 
-test('a pull request shows its number, and whether it was merged or closed', () => {
-    const opened = { pull_request: 'https://github.com/acme/app/pull/7' };
-    expect(logic.pullRequestLabel(opened)).toBe('#7');
-    expect(logic.pullRequestLabel({ ...opened, pull_request_watch: { state: 'MERGED', seen: [] } })).toBe('#7 · Merged');
-    expect(logic.pullRequestLabel({ ...opened, pull_request_watch: { state: 'OPEN', seen: [] } })).toBe('#7');
-});
-
 test('a task whose pull request was merged or closed offers to be archived until it is', () => {
     const opened = { pull_request: 'https://github.com/acme/app/pull/7', archived: null };
     expect(logic.pullRequestEnding(opened)).toBe(null);
-    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'OPEN', seen: [] } })).toBe(null);
-    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'MERGED', seen: [] } })).toBe('Its pull request was merged.');
-    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'CLOSED', seen: [] } })).toBe('Its pull request was closed without being merged.');
-    expect(logic.pullRequestEnding({ ...opened, archived: { at: '2026-12-21T10:00:00+01:00', work: null }, pull_request_watch: { state: 'MERGED', seen: [] } })).toBe(null);
+    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'OPEN' } })).toBe(null);
+    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'MERGED' } })).toBe('Its pull request was merged.');
+    expect(logic.pullRequestEnding({ ...opened, pull_request_watch: { state: 'CLOSED' } })).toBe('Its pull request was closed without being merged.');
+    expect(logic.pullRequestEnding({ ...opened, archived: { at: '2026-12-21T10:00:00+01:00', work: null }, pull_request_watch: { state: 'MERGED' } })).toBe(null);
 });
 
 test('comments on the diff go to the agent with their file, line and code', () => {
@@ -1201,7 +1194,7 @@ test('the finish row does the usual next step: a pull request, a push to an open
     expect(logic.finishStep(own, true), 'nowhere to push to without a project').toEqual({ action: 'commit', label: 'Commit' });
     expect(logic.finishStep(agent({ role: 'worker' }), false)).toEqual({ action: 'merge', label: 'Commit & merge' });
     for (const state of ['MERGED', 'CLOSED']) {
-        expect(logic.finishStep({ ...own, pull_request: url, pull_request_watch: { state, seen: [] } }, false).action, `never pushes to a ${state} pull request`).toBe('commit');
+        expect(logic.finishStep({ ...own, pull_request: url, pull_request_watch: { state } }, false).action, `never pushes to a ${state} pull request`).toBe('commit');
     }
 });
 
