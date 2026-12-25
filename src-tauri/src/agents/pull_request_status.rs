@@ -35,6 +35,8 @@ const OPENED_EVERY: Duration = Duration::from_secs(30);
 const PRESSED_EVERY: Duration = Duration::from_secs(3);
 /// Why an answer about a commit from before a push doesn't count.
 const NOT_CAUGHT_UP: &str = "GitHub still shows an older commit than was pushed. Refresh it in a moment.";
+/// How long a pull request has no checks before it counts as having none.
+const QUIET_MS: i64 = 20_000;
 /// The most characters kept of why a look failed.
 const MAX_ERROR: usize = 300;
 
@@ -97,6 +99,14 @@ pub struct PullRequestStatus {
     /// Whether it conflicts with its base branch. None while GitHub works that out.
     #[serde(default)]
     pub conflicts: Option<bool>,
+    /// Its checks are known: it has some, or had none for a while, as GitHub takes a moment to
+    /// start them after a push. False in files from before Vixen noted it.
+    #[serde(default)]
+    pub settled: bool,
+    /// Since when it was seen without any checks, at this head.
+    #[serde(default)]
+    #[ts(skip)]
+    pub quiet_since: Option<Stamp>,
     pub read_at: Stamp,
 }
 
@@ -169,8 +179,21 @@ impl PullRequestStatus {
                 (Some("MERGEABLE"), Some(state)) if !matches!(state, "DIRTY" | "UNKNOWN") => Some(false),
                 _ => None,
             },
+            settled: false,
+            quiet_since: None,
             read_at: Stamp::now(),
         }
+    }
+
+    /// Note whether its checks are known, going by what was known `before`.
+    fn settle(&mut self, before: Option<&Self>) {
+        if !self.checks.is_empty() {
+            self.settled = true;
+            return;
+        }
+        let since = before.filter(|before| before.url == self.url && before.head == self.head).and_then(|before| before.quiet_since).unwrap_or(self.read_at);
+        self.quiet_since = Some(since);
+        self.settled = self.read_at.millis() - since.millis() >= QUIET_MS;
     }
 }
 
@@ -187,7 +210,9 @@ impl Watch {
     /// state changed; None when something newer is known already.
     pub(super) fn take(&mut self, order: u64, url: &str, state: &str, view: &Value) -> Option<bool> {
         let changed = self.take_state(order, state)?;
-        self.status = Some(PullRequestStatus::read(url, view));
+        let mut status = PullRequestStatus::read(url, view);
+        status.settle(self.status.as_ref());
+        self.status = Some(status);
         self.error = None;
         // Read after the agent was last asked, or was done with it: it may be asked again.
         if order > self.fix_order {
@@ -204,6 +229,7 @@ impl Watch {
         self.order = order;
         let changed = self.state != state;
         self.state = state.to_string();
+        self.merge_sent &= !changed;
         Some(changed)
     }
 
@@ -223,6 +249,7 @@ impl Watch {
         self.status = None;
         self.error = None;
         self.fix_sent = false;
+        self.merge_sent = false;
         self.missed.clear();
     }
 
@@ -230,6 +257,7 @@ impl Watch {
     pub(super) fn merged_here(&mut self) {
         self.order = new_token();
         self.state = "MERGED".into();
+        self.merge_sent = false;
     }
 
     /// The message that has the agent fix `problem`, with the checks it names as noted in `seen`.
@@ -428,6 +456,9 @@ impl AgentManager {
             }
             let watch = &mut saved.agent.pull_request_watch;
             let changed = watch.take(order, url, &state, &view)?;
+            if why == Some(Why::Pressed) {
+                watch.merge_sent = false;
+            }
             if changed {
                 watch.archive = state == "MERGED" && archives;
             }

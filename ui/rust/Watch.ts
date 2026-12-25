@@ -26,6 +26,11 @@ error: string | null,
  */
 fix_sent: boolean, 
 /**
+ * GitHub was asked to merge it and does so later, as with a merge queue: it isn't asked again
+ * until its branch changed or the user looked again.
+ */
+merge_sent: boolean, 
+/**
  * Those of `seen` the watcher couldn't pass on after all: the user can still have them fixed.
  */
 missed: Array<string>, };

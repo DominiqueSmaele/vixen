@@ -398,7 +398,7 @@ function showDialog({
     body?: string;
     /** Room for a chart or a table rather than a sentence. */
     wide?: boolean;
-    input?: Partial<HTMLInputElement> & { multiline?: boolean; waiting?: string };
+    input?: Partial<HTMLInputElement> & { multiline?: boolean; rows?: number; waiting?: string };
     filling?: Promise<string>;
     actions: DialogAction[];
 }): Promise<DialogResult> {

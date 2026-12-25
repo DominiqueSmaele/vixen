@@ -704,6 +704,50 @@ pub fn remote_tip(repo: &Path, branch: &str) -> Option<String> {
     run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{remote}/{branch}")]).ok().map(|tip| tip.trim().to_string()).filter(|tip| !tip.is_empty())
 }
 
+/// What a worktree has that isn't finished yet: the commit it's at, how many files changed since,
+/// and how many of its commits aren't on its remote, or in its base branch.
+pub struct Unfinished {
+    pub head: String,
+    pub to_commit: u32,
+    /// None without a remote to push to.
+    pub to_push: Option<u32>,
+    pub ahead: u32,
+}
+
+/// What's `Unfinished` in the worktree on `branch`, whose work starts at `base_commit`.
+pub fn unfinished(worktree: &Path, branch: &str, base_commit: &str) -> Result<Unfinished, String> {
+    // Without git's index lock: this runs in the background while the agent or the user commits.
+    // One line per file, also in a new folder, and as many for a file that moved as it would be before `git add`.
+    let changed = run(worktree, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--no-renames"])?;
+    let head = run(worktree, &["--no-optional-locks", "rev-parse", "HEAD"])?.trim().to_string();
+    let since = |from: &str| -> Result<u32, String> {
+        let count = run(worktree, &["--no-optional-locks", "rev-list", "--count", &format!("{from}..{head}")])?;
+        count.trim().parse().map_err(|_| "Git didn't say how many commits there are.".to_string())
+    };
+    let ahead = since(base_commit)?;
+    let to_push = match (push_remote(worktree, branch), remote_tip(worktree, branch)) {
+        (None, _) => None,
+        (Some(_), Some(tip)) => Some(since(&tip)?),
+        (Some(_), None) => Some(ahead),
+    };
+    Ok(Unfinished { to_commit: u32::try_from(changed.lines().count()).unwrap_or(u32::MAX), to_push, ahead, head })
+}
+
+/// Whether the remote `branch` is pushed to may be on GitHub: it has a host, which isn't known to
+/// be another service's. A host of a company's own may run GitHub, and an SSH alias can have any name.
+pub fn may_be_on_github(repo: &Path, branch: &str) -> bool {
+    let Some(remote) = push_remote(repo, branch) else { return false };
+    let Ok(address) = run(repo, &["config", "--get", &format!("remote.{remote}.url")]) else { return false };
+    let address = address.trim().to_lowercase();
+    let host = match address.split_once("://") {
+        Some(("file", _)) => None,
+        Some((_, rest)) => rest.split('/').next(),
+        // As SSH takes it, `git@host:owner/name`; a colon after a slash is part of a folder's name.
+        None => address.split_once(':').map(|(host, _)| host).filter(|host| !host.contains('/')),
+    };
+    host.is_some_and(|host| !host.is_empty() && !["gitlab", "bitbucket", "codeberg", "gitea", "dev.azure.com"].iter().any(|other| host.contains(other)))
+}
+
 /// Whether `head`, the commit GitHub says `branch` is at, is older than what was pushed to it from here.
 pub fn is_before_push(repo: &Path, branch: &str, head: &str) -> bool {
     let known = !head.is_empty() && head.chars().all(|c| c.is_ascii_hexdigit());
@@ -1380,5 +1424,54 @@ pub mod tests {
         change("six\n");
         Command::new("git").args(["status", "--porcelain"]).current_dir(&worktree).output().unwrap();
         assert!(ran.exists(), "plain git runs the filter, so the test can tell");
+    }
+
+    #[test]
+    fn unfinished_work_is_counted_by_file_and_commit_without_the_index_lock() {
+        let repo = TestRepo::new("unfinished");
+        let git = |args: &[&str]| run(&repo.repo, args).unwrap();
+        let base = git(&["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::create_dir_all(repo.repo.join("new folder")).unwrap();
+        for file in ["one.txt", "new folder/two.txt", "new folder/thrée.txt"] {
+            std::fs::write(repo.repo.join(file), "x\n").unwrap();
+        }
+        let count = || unfinished(&repo.repo, "main", &base).unwrap();
+        let now = count();
+        assert_eq!((now.to_commit, now.to_push, now.ahead, &now.head), (3, None, 0, &base), "each file in a new folder, and nowhere to push to");
+
+        commit_all(&repo.repo, "Three files").unwrap();
+        let remote = repo.root.join("remote.git");
+        run(&repo.root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).unwrap();
+        git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+        assert_eq!((count().to_commit, count().to_push, count().ahead), (0, Some(1), 1), "never pushed: all of its own commits");
+        push(&repo.repo, "main").unwrap();
+        assert_eq!((count().to_push, count().ahead), (Some(0), 1));
+
+        // As a commit under way holds it. A file written again as it was makes git want to refresh the index.
+        std::fs::write(repo.repo.join("one.txt"), "x\n").unwrap();
+        let (index, lock) = (repo.repo.join(".git/index"), repo.repo.join(".git/index.lock"));
+        let before = std::fs::read(&index).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(count().to_commit, 0);
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(count().to_commit, 0);
+        assert!(std::fs::read(&index).unwrap() == before && !lock.exists(), "the index is left alone");
+    }
+
+    #[test]
+    fn a_remote_may_be_on_github_unless_its_a_folder_or_another_service() {
+        let repo = TestRepo::new("maybe-github");
+        assert!(!may_be_on_github(&repo.repo, "main"), "no remote");
+        run(&repo.repo, &["remote", "add", "origin", "x"]).unwrap();
+        let may = |address: &str| {
+            run(&repo.repo, &["remote", "set-url", "origin", address]).unwrap();
+            may_be_on_github(&repo.repo, "main")
+        };
+        for address in ["https://github.com/acme/app.git", "git@github.com:acme/app.git", "git@work:acme/app.git", "ssh://git@git.acme.com:22/acme/app"] {
+            assert!(may(address), "{address}");
+        }
+        for address in ["/srv/git/app.git", "../app.git", "./a:b", "file:///srv/app.git", "git@gitlab.com:acme/app.git", "https://bitbucket.org/acme/app"] {
+            assert!(!may(address), "{address}");
+        }
     }
 }

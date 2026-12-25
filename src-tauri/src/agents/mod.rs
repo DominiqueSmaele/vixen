@@ -29,6 +29,7 @@ pub mod environment;
 pub mod events;
 pub mod existing_branch;
 pub mod files;
+pub mod finish;
 mod fork;
 mod gemini;
 pub mod git;
@@ -2228,6 +2229,12 @@ impl AgentManager {
     /// When the files changed since, as an agent told something while the merge dialog was
     /// open, nothing is merged.
     pub async fn merge_reviewed(&self, id: &str, message: &str, reviewed: &str) -> Result<String, String> {
+        let agent = self.agent(id)?;
+        // Merged here behind GitHub's back, its checks and reviews would count for nothing.
+        let open = agent.pull_request.is_some() && !matches!(agent.pull_request_watch.state.as_str(), "MERGED" | "CLOSED");
+        if open && agent.role != Role::Worker && self.below(&agent).is_none() {
+            return Err("This task has an open pull request. Merge that instead.".into());
+        }
         let _finishing = self.start_merging(id)?;
         Box::pin(self.merge_finishing(id, message, Some(reviewed.to_string()))).await
     }

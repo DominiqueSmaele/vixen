@@ -1302,6 +1302,20 @@ async fn open_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, me
     manager.open_pull_request(&id, &message).await.inspect(|_| manager.pull_request_pushed(&id))
 }
 
+/// Where a task's branch stands: what's left to commit and push. Its pull request is read again
+/// too, unless that was just done.
+#[tauri::command]
+async fn branch_state(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<agents::finish::BranchState, String> {
+    manager.pull_request_opened(&id);
+    manager.branch_state(&id).await
+}
+
+/// Merge a task's pull request on GitHub, only at the commit the user was shown.
+#[tauri::command]
+async fn merge_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, head: String) -> Result<String, String> {
+    manager.merge_pull_request(&id, &head).await
+}
+
 /// Commit the agent's work on its branch; an empty message is written from the changes.
 #[tauri::command]
 async fn commit_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
@@ -2484,6 +2498,8 @@ fn main() {
             resize_terminal,
             close_terminal,
             open_pull_request,
+            branch_state,
+            merge_pull_request,
             refresh_pull_request,
             fix_pull_request,
             open_project_in,

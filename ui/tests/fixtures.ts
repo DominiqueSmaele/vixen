@@ -9,6 +9,7 @@ import type { Kind } from '../rust/Kind.ts';
 import type { Model } from '../rust/Model.ts';
 import type { Project } from '../rust/Project.ts';
 import type { Provider } from '../rust/Provider.ts';
+import type { BranchState } from '../rust/BranchState.ts';
 import type { PullRequestStatus } from '../rust/PullRequestStatus.ts';
 import type { SearchService } from '../rust/SearchService.ts';
 import type { Watch } from '../rust/Watch.ts';
@@ -68,7 +69,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         limit_wait: null,
         claude_account: null,
         budget_usd: null,
-        pull_request_watch: { state: '', seen: [], status: null, error: null, fix_sent: false, missed: [] },
+        pull_request_watch: { state: '', seen: [], status: null, error: null, fix_sent: false, merge_sent: false, missed: [] },
         merged: false,
         closes: null,
         check: { failures: 0 },
@@ -142,13 +143,18 @@ export function tool(name: string, image?: string): Entry {
 /** A task with the open pull request #7, as `status` says GitHub described it a moment ago. */
 export function withPullRequest(fields: Partial<AgentView> = {}, status: Partial<PullRequestStatus> = {}, watch: Partial<Watch> = {}): AgentView {
     const url = 'https://github.com/acme/shop/pull/7';
-    const read = { url, head: 'abc', base: 'main', draft: false, checks: [], review: null, conflicts: null, read_at: new Date().toISOString(), ...status };
+    const read = { url, head: 'abc', base: 'main', draft: false, checks: [], review: null, conflicts: null, settled: true, read_at: new Date().toISOString(), ...status };
     return agent({
         base_commit: 'abc',
         pull_request: url,
-        pull_request_watch: { state: 'OPEN', seen: [], status: read, error: null, fix_sent: false, missed: [], ...watch },
+        pull_request_watch: { state: 'OPEN', seen: [], status: read, error: null, fix_sent: false, merge_sent: false, missed: [], ...watch },
         ...fields,
     });
+}
+
+/** Where a task's branch stands: all of it pushed, at the commit `withPullRequest` was read for. */
+export function branch(fields: Partial<BranchState> = {}): BranchState {
+    return { head: 'abc', to_commit: 0, to_push: 0, ahead: 1, pull_requests: true, busy: false, merge_method: 'automatic', ...fields };
 }
 
 /** A tool call with what the conversation shows of it; `output` null while it runs. */

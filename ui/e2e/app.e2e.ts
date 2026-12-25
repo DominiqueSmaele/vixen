@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import type { Scenario } from './fake-backend.ts';
 import type { Entry } from '../rust/Entry.ts';
 import type { ProjectAction } from '../rust/ProjectAction.ts';
-import { agent, archivedTask, kind, model, project, provider, searchService, withPullRequest } from '../tests/fixtures.ts';
+import { agent, archivedTask, branch, kind, model, project, provider, searchService, withPullRequest } from '../tests/fixtures.ts';
 import { Chrome, type Page, startUi, type Viewport } from './harness.ts';
 
 let server: ViteDevServer;
@@ -48,6 +48,11 @@ async function openTask(page: Page, id: string): Promise<void> {
     if (!(await page.visible(`.task-card[data-agent="${id}"]`))) await page.click('[data-toggle-group="settled"]');
     await page.click(`.task-card[data-agent="${id}"]`);
     await page.waitFor(`document.querySelector('.crumb-title')`, 'the task to open');
+}
+
+/** Wait until the bar that finishes the open task has this title. */
+async function barSays(page: Page, title: string): Promise<void> {
+    await page.waitFor(`document.querySelector('#finish-bar .finish-title')?.innerText.trim() === ${JSON.stringify(title)}`, `the bar to say “${title}”`);
 }
 
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
@@ -4253,7 +4258,7 @@ test('review changes is greyed out while a reviewer of the task is at work, and 
     await page.waitFor(`window.vixenFake.callsOf('review_agent').length === 1`, 'the review to start');
 });
 
-test('the Commit menu switches merging when ready on, after a review, and the row says what it waits for', async () => {
+test('the Commit menu switches merging when ready on, after a review, and the bar says what it waits for', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');
     await page.click('[data-panel-menu="finish"]');
@@ -4264,7 +4269,7 @@ test('the Commit menu switches merging when ready on, after a review, and the ro
 
     const ready = await page.eval<Record<string, unknown>>(`window.__TAURI__.core.invoke('list_agents').then((agents) => agents.find((agent) => agent.id === 'ready'))`);
     await page.emit('agent-changed', { ...ready, merge_when_ready: { on: true, review: true, rounds: 0, reviewer: null } });
-    await page.waitFor(`document.querySelector('[data-panel-menu="finish"]')?.innerText.includes('Merges after review')`, 'the row to say it waits for a review');
+    await page.waitFor(`document.querySelector('#finish-bar')?.innerText.includes('Merges after review')`, 'the bar to say it waits for a review');
     await page.click('[data-panel-menu="finish"]');
     await page.waitFor(
         `[...document.querySelectorAll('.context-item')].some((item) => item.innerText.includes('After a Review') && item.getAttribute('aria-checked') === 'true')`,
@@ -4284,7 +4289,7 @@ test('a task whose pull request was merged on GitHub offers to be archived', asy
         ...ready,
         status: 'idle',
         pull_request: 'https://github.com/acme/shop/pull/7',
-        pull_request_watch: { state: 'MERGED', seen: [], status: null, error: null, fix_sent: false, missed: [] },
+        pull_request_watch: { state: 'MERGED', seen: [], status: null, error: null, fix_sent: false, merge_sent: false, missed: [] },
         merged: true,
     });
     await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Its pull request was merged.')`, 'the status line to offer archiving');
@@ -4841,7 +4846,7 @@ test('discarding a task shows it being discarded until its worktree is gone', as
     await page.waitFor(`document.querySelector('${card}')?.classList.contains('removing')`, 'the card to show it is going');
     expect(await page.text(card)).toContain('Discarding');
     expect(await page.text('#status-line')).toContain('Discarding');
-    expect(await page.text('[data-panel-menu="finish"]')).toContain('Discarding');
+    expect(await page.text('#finish-bar')).toContain('Discarding');
     expect(await page.eval<boolean>(`document.querySelector('[data-panel-menu="finish"]').disabled`), 'nothing else to do with it meanwhile').toBe(true);
 
     await page.eval(`window.vixenFake.release('discard_agent')`);
@@ -4879,7 +4884,7 @@ test('while a task commits, its menus offer no second commit, even once its pane
     await page.waitFor(`window.vixenFake.callsOf('commit_agent').length === 1`, 'the commit to start');
     const ready = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_agents')`)).find((task) => task.id === 'ready');
     await page.emit('agent-changed', ready);
-    await page.waitFor(`document.querySelector('[data-panel-menu="finish"]')?.innerText.includes('Committing…')`, 'the Commit row to still say it commits');
+    await page.waitFor(`document.querySelector('#finish-bar')?.innerText.includes('Committing…')`, 'the bar to still say it commits');
     expect(await page.eval<boolean>(`document.querySelector('[data-panel-menu="finish"]').disabled`)).toBe(true);
 
     await page.rightClick('.task-card[data-agent="ready"]');
@@ -4889,7 +4894,7 @@ test('while a task commits, its menus offer no second commit, even once its pane
     await page.press('Escape');
 
     await page.eval(`window.vixenFake.release('commit_agent')`);
-    await page.waitFor(`!document.querySelector('[data-panel-menu="finish"]').disabled`, 'the Commit row to be offered again');
+    await page.waitFor(`!document.querySelector('[data-panel-menu="finish"]').disabled`, 'the bar to be offered again');
     expect(await page.calls('commit_agent')).toHaveLength(1);
 });
 
@@ -5166,42 +5171,43 @@ test('going on after the Claude limit is on until turned off in Settings', async
     expect(saved.preferences.continue_after_limit).toBe(false);
 });
 
-test('the finish row opens a pull request in one click, once at a time, then pushes to it', async () => {
+test('the bar opens a pull request in one click, once at a time, then pushes to it', async () => {
     const page = await open({}, { width: 1240, height: 800 });
     await openTask(page, 'ready');
-    const main = '.panel-split > [data-action]';
-    expect(await page.text(main)).toBe('Commit, push & PR');
-    expect(await page.clipped('#side-panel .panel-split')).toEqual([]);
+    const main = '#finish-bar [data-action]';
+    await barSays(page, 'No pull request yet');
+    expect(await page.text(main)).toBe('Create pull request');
     await page.eval(`window.vixenFake.hold('open_pull_request')`);
     await page.click(main);
     await page.waitFor(`document.querySelector('#dialog-body textarea')?.value.startsWith('Add a confirmation page')`, 'the written title');
     expect(await page.calls('open_pull_request'), 'nothing is pushed before the user confirms').toEqual([]);
     await page.clickText('#dialog-actions button', 'Open pull request');
     await page.waitFor(`window.vixenFake.callsOf('open_pull_request').length === 1`, 'the pull request');
-    expect(await page.eval(`!!document.querySelector('.panel-split')`), 'nothing to click meanwhile').toBe(false);
+    expect(await page.eval(`!!document.querySelector('${main}')`), 'nothing to click meanwhile').toBe(false);
     expect(await page.eval(`document.querySelector('[data-panel-menu="finish"]').disabled`)).toBe(true);
     await page.eval(`window.vixenFake.release('open_pull_request')`);
-    await page.waitFor(`document.querySelector('${main}')`, 'the row to be offered again');
+    await page.waitFor(`document.querySelector('${main}')`, 'the bar to be offered again');
 
     const ready = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_agents')`)).find((task) => task.id === 'ready');
     const opened = { ...ready, status: 'idle', pull_request: 'https://github.com/acme/shop/pull/7' };
     await page.emit('agent-changed', opened);
-    await page.waitFor(`document.querySelector('${main}')?.innerText.trim() === 'Commit & push'`, 'the row to push to the pull request');
+    await page.waitFor(`document.querySelector('${main}')?.innerText.trim() === 'Commit and push'`, 'the bar to push to the pull request');
     await page.emit('agent-changed', { ...opened, status: 'working', running: true });
-    await page.waitFor(`document.querySelector('${main}')?.disabled`, 'the row to wait for the agent');
+    await barSays(page, 'The agent is working');
+    expect(await page.eval(`!!document.querySelector('${main}')`)).toBe(false);
     expect(await page.eval(`document.querySelector('[data-panel-menu="finish"]').disabled`), 'its menu still opens').toBe(false);
 });
 
-test('the finish row is offered again after its action fails', async () => {
+test('the bar is offered again after its action fails', async () => {
     const page = await open();
     await openTask(page, 'ready');
     await page.eval(`window.vixenFake.refuse('open_pull_request', 'This project has no remote to push to.', 1)`);
-    const main = '.panel-split > [data-action="pull-request"]';
+    const main = '#finish-bar [data-action="pull-request"]';
     await page.click(main);
     await page.waitFor(`document.querySelector('#dialog-body textarea')?.value.startsWith('Add a confirmation page')`, 'the written title');
     await page.clickText('#dialog-actions button', 'Open pull request');
     await page.waitFor(`document.querySelector('#toasts')?.innerText.includes('no remote to push to')`, 'why it failed');
-    await page.waitFor(`document.querySelector('${main}')?.disabled === false`, 'the row to be offered again');
+    await page.waitFor(`document.querySelector('${main}')?.disabled === false`, 'the bar to be offered again');
     // Seen: an error still on the page fails the test.
     await page.eval(`document.querySelector('.toast.error').remove()`);
 });
@@ -5496,7 +5502,7 @@ test('an unsaved edit is asked about before a merge, and offered when the task g
     await page.type('mine ');
     // The worktree panel takes the file's place; the edit waits with the file.
     await page.click('[data-action="toggle-panel"]');
-    await page.click('.panel-split > [data-action="pull-request"]');
+    await page.click('#finish-bar [data-action="pull-request"]');
     await page.waitFor(`document.querySelector('#dialog-title')?.innerText === 'Go on without your unsaved edit?'`, 'the question');
     expect(await page.text('#dialog-body')).toContain('server.js');
     await page.clickText('#dialog-actions button', 'Cancel');
@@ -6663,4 +6669,146 @@ test('an edited or typed message keeps the arrows for the caret, and another tas
     await page.press('/', { meta: true });
     await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the list of shortcuts');
     expect(await page.text('#dialog-body')).toContain('In an empty message box, ↑ and ↓ bring back what you sent.');
+});
+
+const passed = [
+    { name: 'tests', outcome: 'passed' as const, url: null },
+    { name: 'lint', outcome: 'passed' as const, url: null },
+];
+const prTask = { id: 'pr', project_id: 'shop', title: 'Add a page', branch: 'vixen/answer-to-everything' };
+const green = { conflicts: false, checks: passed };
+
+test('the bar shows each state of a task, fits the narrowest window and reads well in light and dark', async () => {
+    const failing = [{ name: 'tests', outcome: 'failed' as const, url: null }];
+    const running = [{ name: 'tests', outcome: 'running' as const, url: null }];
+    const states = [
+        { task: agent({ ...prTask, base_commit: 'abc' }), title: 'No pull request yet', button: 'Create pull request' },
+        { task: withPullRequest(prTask, green), at: branch({ to_commit: 2, to_push: 1 }), title: 'Local changes', button: 'Commit and push' },
+        { task: withPullRequest(prTask, green), title: 'Ready to merge', button: 'Merge' },
+        { task: withPullRequest(prTask, green, { state: 'MERGED' }), title: 'Merged', button: null },
+        { task: withPullRequest(prTask, green, { state: 'CLOSED' }), title: 'Closed', button: 'Open on GitHub' },
+        { task: withPullRequest(prTask, { ...green, checks: running }), title: 'Checks running', button: null },
+        { task: withPullRequest(prTask, { ...green, checks: failing }), title: 'Checks failed', button: 'Fix checks' },
+        { task: withPullRequest(prTask, { ...green, conflicts: true }), title: 'Conflicts', button: 'Fix conflicts' },
+        { task: withPullRequest(prTask, { ...green, review: 'changes_requested' }), title: 'Changes requested', button: 'Open on GitHub' },
+        { task: withPullRequest(prTask, { ...green, review: 'review_required' }), title: 'Review needed', button: 'Open on GitHub' },
+        { task: withPullRequest(prTask, { ...green, draft: true }), title: 'Draft', button: 'Open on GitHub' },
+        { task: withPullRequest(prTask, { ...green, conflicts: null }), title: 'Checking…', button: null },
+        { task: withPullRequest(prTask, green, { error: 'offline' }), title: 'Couldn’t check GitHub', button: 'Check again' },
+        { task: withPullRequest(prTask, green), at: branch({ busy: true }), title: 'Vixen is working on the branch…', button: null },
+        { task: withPullRequest({ ...prTask, status: 'working', running: true }, green), title: 'The agent is working', button: null },
+        { task: agent({ ...prTask, base_commit: 'abc' }), at: branch({ pull_requests: false, to_push: null }), title: 'Not merged yet', button: 'Merge' },
+    ];
+    for (const scheme of ['light', 'dark'] as const) {
+        for (const [index, { task, at, title, button }] of states.entries()) {
+            const page = await open({ agents: [task], branches: { pr: at ?? branch() }, transcripts: { pr: [] } }, { width: 940, height: 560, scheme });
+            await openTask(page, 'pr');
+            await barSays(page, title);
+            const main = await page.eval<string | null>(`document.querySelector('#finish-bar .finish-actions .button:not(.finish-more)')?.innerText.trim() ?? null`);
+            expect(main, title).toBe(button);
+            expect(await page.eval(`document.querySelector('.finish-chip')?.innerText.trim() ?? null`), title).toBe(task.pull_request ? '#7' : null);
+            expect(await page.clipped('#finish-bar'), title).toEqual([]);
+            expect(await page.hardToRead('#finish-bar'), `${title} in ${scheme}`).toEqual([]);
+            const fits = `(() => { const bar = document.querySelector('.finish-bar').getBoundingClientRect(); const more = document.querySelector('.finish-more').getBoundingClientRect(); return bar.right <= innerWidth && more.right <= bar.right; })()`;
+            expect(await page.eval(fits), title).toBe(true);
+            const looks = `[...new Set([...document.querySelectorAll('.finish-actions .button')].map((part) => getComputedStyle(part).backgroundColor))]`;
+            expect(await page.eval<string[]>(looks), `${title}: the arrow has its button's color`).toHaveLength(1);
+            await page.screenshot(`finish-${scheme}-${index}`);
+            expect(await page.problems()).toEqual([]);
+            if (scheme === 'light' || index < states.length - 1) await page.close();
+        }
+    }
+});
+
+test('Merge merges the shown commit once, and after a failure the bar shows how it really is', async () => {
+    const page = await open({ agents: [withPullRequest(prTask, green)], branches: { pr: branch() }, transcripts: { pr: [] } }, { width: 1240, height: 800 });
+    await openTask(page, 'pr');
+    await barSays(page, 'Ready to merge');
+    const merge = '#finish-bar [data-merge-head]';
+    await page.eval(`window.vixenFake.refuse('merge_pull_request', 'The branch changed since you looked at it.', 1); window.vixenFake.hold('merge_pull_request')`);
+    await page.eval(`(() => { const button = document.querySelector('${merge}'); button.click(); button.click(); document.querySelector('${merge}')?.click(); })()`);
+    await barSays(page, 'Merging…');
+    expect(await page.calls('merge_pull_request')).toEqual([{ id: 'pr', head: 'abc' }]);
+    // The panel being drawn again doesn't bring the button back.
+    await page.emit('agent-changed', withPullRequest(prTask, { ...green, read_at: '2026-12-25T10:00:00Z' }));
+    await barSays(page, 'Merging…');
+
+    // It failed because someone committed: the bar never goes back to what it showed before.
+    await page.eval(
+        `window.vixenFake.branch('pr', ${JSON.stringify(branch({ head: 'def', to_push: 1 }))}); window.vixenFake.hold('branch_state'); window.vixenFake.release('merge_pull_request')`,
+    );
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it failed');
+    await barSays(page, 'Checking…');
+    await page.eval(`window.vixenFake.release('branch_state')`);
+    await barSays(page, 'Local changes');
+    expect(await page.calls('merge_pull_request')).toHaveLength(1);
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    // All of it is committed: pushing asks nothing.
+    await page.clickText('#finish-bar .button', 'Push');
+    await page.waitFor(`window.vixenFake.callsOf('open_pull_request').length === 1`, 'the push');
+    expect(await page.calls('open_pull_request')).toEqual([{ id: 'pr', message: '' }]);
+
+    await page.click('.finish-chip');
+    await page.waitFor(`window.vixenFake.callsOf('open_url').length === 1`, 'GitHub to open');
+});
+
+test('the bar stays in every view and with the panel closed, and an old answer about the branch is dropped', async () => {
+    const page = await open({ agents: [withPullRequest(prTask, green)], branches: { pr: branch({ to_commit: 1 }) }, transcripts: { pr: [] } }, { width: 1240, height: 800 });
+    await page.eval(`window.vixenFake.hold('branch_state')`);
+    await openTask(page, 'pr');
+    await barSays(page, 'Checking…');
+    // The agent starts and is done again while git still answers.
+    await page.waitFor(`window.vixenFake.callsOf('branch_state').length >= 1`, 'the first look');
+    await page.emit('agent-changed', withPullRequest({ ...prTask, status: 'working', running: true }, green));
+    await barSays(page, 'The agent is working');
+    const before = (await page.calls('branch_state')).length;
+    await page.eval(`window.vixenFake.releaseOldest('branch_state')`);
+    await page.emit('agent-changed', withPullRequest(prTask, green));
+    await page.waitFor(`window.vixenFake.callsOf('branch_state').length > ${before}`, 'a new look');
+    await barSays(page, 'Checking…');
+    await page.eval(`window.vixenFake.release('branch_state')`);
+    await barSays(page, 'Local changes');
+
+    const top = `document.querySelector('.finish-bar').offsetTop`;
+    const place = await page.eval<number>(top);
+    await page.click('[data-action="toggle-panel"]');
+    await page.click('#view-tabs [data-agent-view="changes"]');
+    await barSays(page, 'Local changes');
+    expect(await page.eval(top)).toBe(place);
+});
+
+test('Ask Agent to Merge shows its message first, and sends it as changed', async () => {
+    const page = await open({ agents: [withPullRequest(prTask, { ...green, conflicts: true })], branches: { pr: branch({ merge_method: 'squash' }) }, transcripts: { pr: [] } });
+    await openTask(page, 'pr');
+    await barSays(page, 'Conflicts');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Ask Agent to Merge…');
+    const field = `document.querySelector('#dialog-body textarea')`;
+    await page.waitFor(`${field}?.value.includes('gh pr merge --squash')`, 'the message');
+    expect(await page.calls('send_to_agent')).toEqual([]);
+    await page.eval(`${field}.value = 'Merge it, but keep the old header.'`);
+    await page.clickText('#dialog-actions button', 'Send');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to go');
+    expect(await page.calls('send_to_agent')).toEqual([{ id: 'pr', text: 'Merge it, but keep the old header.' }]);
+});
+
+test('a project that can’t have pull requests commits and merges here, and its menu never mentions one', async () => {
+    const page = await open({
+        agents: [agent({ ...prTask, base_commit: 'abc', base_branch: 'main' })],
+        branches: { pr: branch({ pull_requests: false, to_push: null }) },
+        transcripts: { pr: [] },
+    });
+    await openTask(page, 'pr');
+    await barSays(page, 'Not merged yet');
+    await page.click('[data-panel-menu="finish"]');
+    await page.waitFor(`document.querySelector('.context-menu')`, 'the menu');
+    const menu = await page.text('.context-menu');
+    expect(menu).toContain('Commit & Merge into main');
+    expect(menu).not.toMatch(/pull request|push|ask agent/i);
+    await page.press('Escape');
+    await page.click('#finish-bar [data-action="merge"]');
+    await page.waitFor(`document.querySelector('#dialog-body textarea')?.value === 'Add the confirmation page'`, 'the written message');
+    await page.clickText('#dialog-actions button', 'Commit & merge');
+    await page.waitFor(`window.vixenFake.callsOf('merge_agent').length === 1`, 'the merge');
+    expect(await page.calls('merge_agent')).toMatchObject([{ id: 'pr', reviewed: 'reviewed-files' }]);
 });

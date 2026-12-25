@@ -19,6 +19,8 @@ use super::{AgentManager, AgentStatus, Entry, Launch, new_token, shell_env};
 pub const INTERVAL: Duration = Duration::from_mins(2);
 /// How long `gh` gets to answer a question, so one that hangs doesn't keep a pull request from being read again.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long it gets to merge one.
+const MERGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often Vixen looks whether `gh` is done, and how long it waits for its last output once it is.
 const ANSWER_POLL: Duration = Duration::from_millis(10);
 const LAST_OUTPUT: Duration = Duration::from_millis(500);
@@ -38,11 +40,12 @@ const CLOSED_NOTE: &str = "Its pull request was closed without being merged. Reo
 /// Why Vixen won't push to a merged pull request.
 const MERGED_REFUSAL: &str = "Its pull request was merged already, so Vixen doesn't push to it. Start a new task for further changes.";
 /// Why Vixen won't push to a closed pull request.
-const CLOSED_REFUSAL: &str = "Its pull request was closed without being merged. Reopen it on GitHub, then push again.";
+pub(super) const CLOSED_REFUSAL: &str = "Its pull request was closed without being merged. Reopen it on GitHub, then push again.";
 
 /// What Vixen knows of an agent's pull request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
+#[expect(clippy::struct_excessive_bools, reason = "separate facts, each saved under its own name")]
 pub struct Watch {
     /// OPEN, MERGED or CLOSED, as GitHub said last; empty before Vixen looked.
     pub state: String,
@@ -58,6 +61,9 @@ pub struct Watch {
     pub error: Option<String>,
     /// The agent was asked to fix it, and GitHub wasn't read since it was done.
     pub fix_sent: bool,
+    /// GitHub was asked to merge it and does so later, as with a merge queue: it isn't asked again
+    /// until its branch changed or the user looked again.
+    pub merge_sent: bool,
     /// Those of `seen` the watcher couldn't pass on after all: the user can still have them fixed.
     pub missed: Vec<String>,
     /// The number of the look that counts, higher for later ones. Answers of earlier looks are dropped.
@@ -215,8 +221,9 @@ impl MergeMethod {
     }
 
     /// Why GitHub didn't merge, from what it said when it `refused`. When it was the method
-    /// picked in `place`, this says what to do about it, as Vixen doesn't try another.
-    pub(super) fn explain(self, refused: &str, place: &str) -> String {
+    /// picked in `place`, this says what to do about it before the user can do `again`, as Vixen
+    /// doesn't try another.
+    pub(super) fn explain(self, refused: &str, place: &str, again: &str) -> String {
         let how = match self {
             Self::Automatic => return refused.to_string(),
             Self::Merge => "with a merge commit",
@@ -230,7 +237,7 @@ impl MergeMethod {
         }
         format!(
             "GitHub doesn't let it merge {how}, the way picked in {place}. It says: “{refused}” Pick another way there or allow this one in the \
-             repository's settings on GitHub, then turn on Merge When Ready again."
+             repository's settings on GitHub, then {again}."
         )
     }
 }
@@ -244,17 +251,10 @@ pub fn merge(launch: &Launch, url: &str, head: &str, method: MergeMethod) -> Res
     let mut refused = String::new();
     for method in method.flags() {
         // Only the head whose checks passed: GitHub refuses if anything was pushed since.
-        let output = std::process::Command::new(&gh)
-            .args(["pr", "merge", url, method, "--match-head-commit", head])
-            .env_clear()
-            .envs(launch.env.clone())
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Couldn't run gh: {e}"))?;
-        if output.status.success() {
-            return Ok(*method == "--merge");
+        match run(&gh, launch, &["pr", "merge", url, method, "--match-head-commit", head], MERGE_TIMEOUT) {
+            Ok(_) => return Ok(*method == "--merge"),
+            Err(error) => refused = error,
         }
-        refused = String::from_utf8_lossy(&output.stderr).trim().to_string();
         // Only a method the repository doesn't allow is worth another try.
         if !refused.to_lowercase().contains("not allowed") {
             break;
@@ -263,8 +263,13 @@ pub fn merge(launch: &Launch, url: &str, head: &str, method: MergeMethod) -> Res
     Err(refused)
 }
 
-/// What `gh` answers to `args`, as JSON. It's stopped, with whatever it started, once it takes longer than `patience`.
+/// What `gh` answers to `args`, as JSON.
 fn answer(gh: &Path, launch: &Launch, args: &[&str], patience: Duration) -> Result<Value, String> {
+    serde_json::from_slice(&run(gh, launch, args, patience)?).map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))
+}
+
+/// What `gh` prints for `args`, or why it failed. It's stopped, with whatever it started, once it takes longer than `patience`.
+fn run(gh: &Path, launch: &Launch, args: &[&str], patience: Duration) -> Result<Vec<u8>, String> {
     let failed = |e: std::io::Error| format!("Couldn't run gh: {e}");
     let mut child = Command::new(gh)
         .args(args)
@@ -295,7 +300,7 @@ fn answer(gh: &Path, launch: &Launch, args: &[&str], patience: Duration) -> Resu
     if !status.success() {
         return Err(String::from_utf8_lossy(&text(stderr)).trim().to_string());
     }
-    serde_json::from_slice(&text(stdout)).map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))
+    Ok(text(stdout))
 }
 
 /// Everything `output` gives until it ends, read on a thread of its own.
@@ -321,7 +326,7 @@ pub(super) fn state_in(view: &Value) -> Result<String, String> {
 }
 
 /// Only the state of the pull request at `url`, and its head commit.
-fn state_of(launch: &Launch, url: &str) -> Result<(String, String), String> {
+pub(super) fn state_of(launch: &Launch, url: &str) -> Result<(String, String), String> {
     let view = answer(&gh(launch)?, launch, &["pr", "view", url, "--json", "state,headRefOid"], ANSWER_TIMEOUT)?;
     Ok((state_in(&view)?, view["headRefOid"].as_str().unwrap_or_default().to_string()))
 }
@@ -347,6 +352,12 @@ pub(super) fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> 
 }
 
 impl AgentManager {
+    /// How pull requests of project `id` merge now, as one of `MERGE_METHODS`.
+    pub(super) fn merge_setting(&self, id: &str) -> Result<String, String> {
+        let own = self.project(id)?.settings.merge_method;
+        Ok(if own.is_empty() { self.options.lock().unwrap().merge_method.clone() } else { own })
+    }
+
     /// How pull requests of project `id` merge now, and where that was picked: in the project's
     /// settings, or else on the Settings page.
     pub(super) fn merge_method(&self, id: &str) -> Result<(MergeMethod, String), String> {
@@ -564,14 +575,14 @@ mod tests {
     #[test]
     fn a_refused_way_to_merge_says_why_and_what_to_do_and_other_refusals_stay_as_they_are() {
         let refused = "GraphQL: Squash merges are not allowed on this repository. (mergePullRequest)";
-        let why = MergeMethod::Squash.explain(refused, "Settings, under Git");
+        let why = MergeMethod::Squash.explain(refused, "Settings, under Git", "turn on Merge When Ready again");
         for said in [refused, "by squashing", "picked in Settings, under Git", "Pick another way", "turn on Merge When Ready again."] {
             assert!(why.contains(said), "{said}: {why}");
         }
-        assert!(MergeMethod::Rebase.explain("This branch can't be rebased", "Settings").contains("by rebasing"));
+        assert!(MergeMethod::Rebase.explain("This branch can't be rebased", "Settings", "merge again").contains("by rebasing"));
         let network = "error connecting to api.github.com";
-        assert_eq!(MergeMethod::Squash.explain(network, "Settings"), network, "not about the method");
-        assert_eq!(MergeMethod::Automatic.explain(refused, "Settings"), refused, "as before there was a choice");
+        assert_eq!(MergeMethod::Squash.explain(network, "Settings", "merge again"), network, "not about the method");
+        assert_eq!(MergeMethod::Automatic.explain(refused, "Settings", "merge again"), refused, "as before there was a choice");
     }
 
     #[test]

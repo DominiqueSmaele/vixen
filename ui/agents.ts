@@ -19,6 +19,8 @@ import { Archive } from './archive-logic.ts';
 import { continuable } from './continue-logic.ts';
 import * as Hold from './hold-logic.ts';
 import { closeFind, openFind, refreshFind } from './find.ts';
+import { branchOf, forgetBranch, isUnreadable, lookAtBranch, renderFinishBar } from './finish-bar.ts';
+import * as Finish from './finish-logic.ts';
 import * as Title from './title-logic.ts';
 import { envEditorNote } from './env-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
@@ -636,6 +638,7 @@ function renderAgentMain(): void {
                 <button class="icon-button ${panel ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
             </div>
         </header>
+        <div id="finish-bar"></div>
         <div class="agent-split ${agentState.terminalBelow ? 'terminal-below' : ''}">
             <div class="agent-row">
             <div class="agent-column">
@@ -650,6 +653,7 @@ function renderAgentMain(): void {
             </div>
             ${terminal ? `<aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
         </div>`;
+    renderFinishBar();
     renderTerminalPanel(agent);
     const browserPanel = $('#browser-panel');
     if (browserPanel) mountBrowser(agent.id, browserPanel);
@@ -958,7 +962,6 @@ function sidePanelHtml(agent: AgentView): string {
     const project = projectOf(agent);
     const ready = !!agent.base_commit;
     const totals = agentState.diffFor === agent.id && agentState.diff ? Agents.diffTotals(agentState.diff) : null;
-    const finish = Agents.canFinish(agent);
     const looking = Agents.worktreeState(agent) === 'looking';
     return `
         <div class="panel-section">
@@ -975,7 +978,7 @@ function sidePanelHtml(agent: AgentView): string {
         ${standingHtml(agent)}
         ${looking ? '' : pullRequestHtml(agent, canFinishNow(agent))}
         <div class="panel-section">
-            ${looking ? '' : worktreeRowsHtml(agent, finish, totals)}
+            ${looking ? '' : worktreeRowsHtml(agent, totals)}
             <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
             ${accountRowHtml(agent)}
             ${withSideSpending(agent).cost_usd > 0 || agent.budget_usd ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.budgetState(withSideSpending(agent))?.label ?? Agents.formatCost(withSideSpending(agent).cost_usd))}</span></div>` : ''}
@@ -999,14 +1002,13 @@ function savedRowHtml(agent: AgentView): string {
     return `<div class="panel-row static" id="panel-code-map-saved" title="Code the chat left out, counted with every request like Tokens.">${agentIcons.codeMap}<span>Saved</span><span class="panel-value">${escapeHtml(saved)}</span></div>`;
 }
 
-/** The branch, finishing and changes: only once the agent has a worktree. */
-function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<typeof Agents.diffTotals> | null): string {
+/** The branch and its changes: only once the agent has a worktree. */
+function worktreeRowsHtml(agent: AgentView, totals: ReturnType<typeof Agents.diffTotals> | null): string {
     const changed = totals && (totals.additions || totals.deletions);
     const compared = comparisonsOf(agent).length;
     return `
             <div class="panel-row static" title="${escapeHtml(agent.branch)}, branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
             ${belowRowHtml(agent)}
-            ${finishRowHtml(agent, finish)}
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${changed ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : totals ? 'None' : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
             </button>
@@ -1025,30 +1027,6 @@ function menuRowHtml(menu: string, icon: string, label: string, disabled = false
     return `<button class="panel-row panel-menu-row" data-panel-menu="${menu}" ${disabled ? 'disabled' : ''} aria-haspopup="menu">${icon}<span>${label}</span>${extra}<span class="panel-chevron">${agentIcons.chevron}</span></button>`;
 }
 
-/** The row that finishes the agent's work: commit and merge, or send a review. */
-function finishRowHtml(agent: AgentView, finish: boolean): string {
-    if (agentState.removing.has(agent.id)) {
-        return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.trash}<span>${agent.role === 'reviewer' ? 'Review' : 'Commit'}</span><span class="panel-value"><span class="spinner"></span> Discarding…</span></button>`;
-    }
-    const busy = finishingLabels.get(agent.id);
-    if (busy) return finishBusyHtml(busy);
-    if (agent.role === 'reviewer') return menuRowHtml('finish', agentIcons.send, 'Review', false, finish ? '<span class="panel-value">Ready</span>' : '');
-    const auto = Agents.mergeWhenReadyLabel(agent);
-    if (auto) return menuRowHtml('finish', agentIcons.merge, 'Commit', false, `<span class="panel-value merge-when-ready">${escapeHtml(auto)}</span>`);
-    const step = Agents.finishStep(agent, Agents.isScratch(projectOf(agent)));
-    const ready = finish && (step.action !== 'merge' || !!parentOf(agent));
-    return `
-        <div class="panel-split">
-            <button class="panel-row" data-action="${step.action}" ${ready ? '' : 'disabled'} title="${finish ? '' : 'Once the agent finishes'}">${step.action === 'pull-request' ? agentIcons.pullRequest : agentIcons.merge}<span>${escapeHtml(step.label)}</span></button>
-            <button class="panel-row panel-split-more" data-panel-menu="finish" aria-haspopup="menu" aria-label="More ways to finish" title="More ways to finish"><span class="panel-chevron">${agentIcons.chevron}</span></button>
-        </div>`;
-}
-
-/** The row that finishes the agent's work while that's under way: nothing to click until it's over. */
-function finishBusyHtml(text: string): string {
-    return `<button class="panel-row panel-menu-row" data-panel-menu="finish" disabled>${agentIcons.merge}<span>Commit</span><span class="panel-value"><span class="spinner"></span> ${escapeHtml(text)}</span></button>`;
-}
-
 /** What each menu row offers. Items run the same actions the shortcuts and right-click menus do. */
 function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[] {
     const finish = canFinishNow(agent);
@@ -1058,6 +1036,10 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
     const archive = { label: 'Archive…', hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: run('archive') };
     // No project's repository is Vixen's own, with nowhere to push to.
     const scratch = Agents.isScratch(projectOf(agent));
+    const branch = branchOf(agent.id);
+    // Until the branch is read, what can't be done says why when it's tried.
+    const noPullRequest = scratch || (!agent.pull_request && branch?.pull_requests === false);
+    const wording = mergeWordingOf(agent);
     switch (menu) {
         case 'open-in':
             return openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit);
@@ -1089,14 +1071,15 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
             }
             return [
                 { label: 'Commit', disabled: !finish, run: run('commit') },
-                { label: 'Commit and Push', hidden: scratch, disabled: !finish, run: run('push') },
+                { label: 'Commit and Push', hidden: scratch || branch?.to_push === null, disabled: !finish, run: run('push') },
                 {
                     label: agent.pull_request ? 'Commit and Push to Pull Request' : 'Commit, Push and Open Pull Request',
-                    hidden: scratch,
+                    hidden: noPullRequest,
                     disabled: !finish,
                     run: run('pull-request'),
                 },
-                { label: Agents.mergeWording(agent, agentState.agents)?.menu ?? '', hidden: !Agents.mergeWording(agent, agentState.agents), disabled: !finish, run: run('merge') },
+                { label: wording?.menu ?? '', hidden: !wording, disabled: !finish, run: run('merge') },
+                { label: 'Ask Agent to Merge…', hidden: !Finish.canAskToMerge({ task: agent, branch, scratch }), disabled: !finish, run: () => askToMerge(agent).catch(() => {}) },
                 { label: 'Review Changes', disabled: !Agents.canReview(agent, agentState.agents), run: run('review') },
                 ContextMenu.SEPARATOR,
                 { label: 'New Task on Top…', disabled: !Agents.stackable([agent], agent.project_id).length, run: run('new-task-on-top') },
@@ -1125,14 +1108,13 @@ function setMergeWhenReady(agent: AgentView, review: boolean): void {
 /** Show on a menu row that its action is under way; the panel's next render clears it. */
 function showRowBusy(menu: string, text: string): void {
     const id = selectedAgent()?.id;
-    if (menu === 'finish' && id && once.has(finishKey(id))) finishingLabels.set(id, text);
-    const row = document.querySelector<HTMLButtonElement>(`[data-panel-menu="${menu}"]`);
-    if (!row) return;
-    const split = row.closest('.panel-split');
-    if (split) {
-        split.outerHTML = finishBusyHtml(text);
+    if (menu === 'finish') {
+        if (id && once.has(finishKey(id))) finishingLabels.set(id, text);
+        renderFinishBar();
         return;
     }
+    const row = document.querySelector<HTMLButtonElement>(`[data-panel-menu="${menu}"]`);
+    if (!row) return;
     row.disabled = true;
     row.querySelector('.panel-chevron')?.remove();
     row.querySelector('.panel-value')?.remove();
@@ -1141,7 +1123,7 @@ function showRowBusy(menu: string, text: string): void {
 
 /** Open a panel row's menu just under it. */
 function openPanelMenu(row: HTMLElement, agent: AgentView): void {
-    const box = (row.closest('.panel-split') ?? row).getBoundingClientRect();
+    const box = (row.closest('.panel-split, .finish-actions') ?? row).getBoundingClientRect();
     ContextMenu.open(box.left, box.bottom + 4, panelMenuItems(row.dataset.panelMenu, agent));
 }
 
@@ -1174,6 +1156,9 @@ async function updateFromBase(agent: AgentView): Promise<void> {
         toast(await call<string>('update_agent_from_base', { id: agent.id }));
     } catch {
         renderSidePanel();
+    } finally {
+        forgetBranch(agent.id);
+        void lookAtBranch(agent.id);
     }
 }
 
@@ -1441,6 +1426,28 @@ function renderSidePanel(): void {
     const panel = $('#side-panel');
     const agent = selectedAgent();
     if (panel && agent) panel.innerHTML = sidePanelHtml(agent);
+    renderFinishBar();
+}
+
+/** Everything the bar that finishes a task goes by. */
+export function finishSituation(agent: AgentView): Finish.Situation {
+    return {
+        task: agent,
+        branch: branchOf(agent.id),
+        unreadable: isUnreadable(agent.id),
+        busy: agentState.removing.has(agent.id) ? 'Discarding…' : (finishingLabels.get(agent.id) ?? ''),
+        scratch: Agents.isScratch(projectOf(agent)),
+        into: mergeWordingOf(agent),
+        orphan: !!agent.parent_id && !parentOf(agent),
+        now: new Date(),
+    };
+}
+
+/** Where merging a task here puts its work. Into its base branch only when no pull request can be made for it. */
+function mergeWordingOf(agent: AgentView): Agents.MergeWording | null {
+    const branch = branchOf(agent.id);
+    const here = !!branch && !branch.pull_requests && !agent.pull_request && !Agents.isScratch(projectOf(agent));
+    return Agents.mergeWording(agent, agentState.agents, here, branch?.to_push !== null);
 }
 
 // ---- Model picker ---------------------------------------------------------------------
@@ -2886,6 +2893,8 @@ async function loadDiff(): Promise<void> {
         renderDiff();
         return;
     }
+    // What changed the files, such as an edit saved in Vixen, changed what's left to commit.
+    if (Agents.canFinish(agent) && agent.role !== 'reviewer') void lookAtBranch(agent.id);
     const request = ++diffRequest;
     const current = () => request === diffRequest && selectedAgent()?.id === agent.id;
     agentState.diffLoading = true;
@@ -3472,20 +3481,28 @@ function finishing<A extends unknown[]>(action: (...args: A) => Promise<void>): 
         const id = selectedAgent()?.id;
         if (!id) return;
         let ran = false;
+        let changed = false;
         await once(finishKey(id), async () => {
             ran = true;
             try {
                 await withoutUnsaved(id, () => action(...args));
             } finally {
-                finishingLabels.delete(id);
+                // Not when its dialog was cancelled. Also when it failed, maybe halfway: the bar
+                // shows how it is now, not how it was.
+                changed = finishingLabels.delete(id);
+                if (changed) forgetBranch(id);
             }
+        }).finally(() => {
+            if (!changed) return;
+            void lookAtBranch(id);
+            if (selectedAgent()?.id === id) renderSidePanel();
         });
-        // Once it's over, the menus and the Commit row offer finishing again.
+        // Once it's over, the menus and the bar offer finishing again.
         if (ran && selectedAgent()?.id === id) renderSidePanel();
     };
 }
 
-/** What each task's finishing action says it's doing while it runs, so the Commit row keeps saying so when the panel is drawn again. */
+/** What each task's finishing action says it's doing while it runs, so the bar keeps saying so when it's drawn again. */
 const finishingLabels = new Map<string, string>();
 
 /** What a task's finishing action runs under, in `once`. */
@@ -3502,6 +3519,8 @@ const commitAgent = finishing(commitAgentNow);
 const mergeAgent = finishing(mergeAgentNow);
 const openPullRequest = finishing(openPullRequestNow);
 const archiveAgent = finishing(archiveAgentNow);
+/** Merge the open task's pull request on GitHub, only at `head`, the commit the bar showed. */
+export const mergePullRequest = finishing(mergePullRequestNow);
 
 /** Commit the agent's work on its branch, and with `push` push the branch, with a message written from the changes. */
 async function commitAgentNow(push: boolean): Promise<void> {
@@ -3516,10 +3535,32 @@ async function commitAgentNow(push: boolean): Promise<void> {
     }
 }
 
+async function mergePullRequestNow(head: string): Promise<void> {
+    const agent = selectedAgent();
+    if (!agent || !Agents.canFinish(agent)) return;
+    showRowBusy('finish', 'Merging…');
+    toast(await call<string>('merge_pull_request', { id: agent.id, head }));
+}
+
+/** Ask the agent to get its work merged, in words the user can change first. */
+async function askToMerge(agent: AgentView): Promise<void> {
+    const result = await showDialog({
+        title: 'Ask the agent to merge',
+        body: '<p class="dialog-text">It works through conflicts and failed checks in this conversation.</p>',
+        input: { value: Finish.askToMergeText(agent, branchOf(agent.id)), rows: 9, multiline: true },
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Send', value: 'send', className: 'button-primary' },
+        ],
+    });
+    const text = result?.value?.trim();
+    if (text) await once(`send:${agent.id}`, () => call('send_to_agent', { id: agent.id, text }));
+}
+
 async function mergeAgentNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
-    const wording = Agents.mergeWording(agent, agentState.agents);
+    const wording = mergeWordingOf(agent);
     if (!wording) return;
     // What the user reviewed: the files the diff shows, or else those there as they click. Taken
     // now, so changes made while the dialog is open aren't merged.
@@ -3530,7 +3571,7 @@ async function mergeAgentNow(): Promise<void> {
     const written = writeCommitMessage(agent, false);
     const result = await showDialog({
         title: wording.title,
-        body: `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into ${escapeHtml(wording.into)} (<code>${escapeHtml(agent.base_branch)}</code>), and removes the worktree.</p>${hidden ? `<p class="dialog-text dialog-note">Including ${escapeHtml(hiddenLabel(hidden))} in the Changes view.</p>` : ''}`,
+        body: `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into ${escapeHtml(wording.into)} (<code>${escapeHtml(agent.base_branch)}</code>)${wording.pushes ? ', pushes that' : ''}, and removes the worktree.</p>${hidden ? `<p class="dialog-text dialog-note">Including ${escapeHtml(hiddenLabel(hidden))} in the Changes view.</p>` : ''}`,
         input: { value: '', placeholder: 'Commit message', waiting: 'Writing the commit message from the changes…', multiline: true },
         filling: written,
         actions: [
@@ -3654,24 +3695,28 @@ async function openPullRequestNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const pushing = !!agent.pull_request;
-    const written = writeCommitMessage(agent, !pushing);
-    const result = await showDialog({
-        title: pushing ? 'Commit & push to the pull request' : 'Open a pull request',
-        body: pushing
-            ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code> and pushes it to the open pull request. The worktree stays.</p>`
-            : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, pushes the branch and opens a pull request into <code>${escapeHtml(agent.base_branch)}</code> with GitHub's <code>gh</code> tool. The worktree stays, so the agent can work on review comments.</p><p class="dialog-text dialog-note">The title and description are written from the changes: the first line is the title, the rest the description. Change them if you like.</p>`,
-        input: {
-            value: '',
-            placeholder: pushing ? 'Commit message' : 'Title, then the description',
-            waiting: pushing ? 'Writing the commit message from the changes…' : 'Writing the title and description from the changes…',
-            multiline: true,
-        },
-        filling: written,
-        actions: [
-            { label: 'Cancel', value: null },
-            { label: pushing ? 'Commit & push' : 'Open pull request', value: 'pull-request', className: 'button-primary' },
-        ],
-    });
+    // Everything is committed: there's no message to write, and nothing to ask.
+    const onlyPush = pushing && branchOf(agent.id)?.to_commit === 0;
+    const written = onlyPush ? Promise.resolve('') : writeCommitMessage(agent, !pushing);
+    const result = onlyPush
+        ? { value: '' }
+        : await showDialog({
+              title: pushing ? 'Commit & push to the pull request' : 'Open a pull request',
+              body: pushing
+                  ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code> and pushes it to the open pull request. The worktree stays.</p>`
+                  : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, pushes the branch and opens a pull request into <code>${escapeHtml(agent.base_branch)}</code> with GitHub's <code>gh</code> tool. The worktree stays, so the agent can work on review comments.</p><p class="dialog-text dialog-note">The title and description are written from the changes: the first line is the title, the rest the description. Change them if you like.</p>`,
+              input: {
+                  value: '',
+                  placeholder: pushing ? 'Commit message' : 'Title, then the description',
+                  waiting: pushing ? 'Writing the commit message from the changes…' : 'Writing the title and description from the changes…',
+                  multiline: true,
+              },
+              filling: written,
+              actions: [
+                  { label: 'Cancel', value: null },
+                  { label: pushing ? 'Commit & push' : 'Open pull request', value: 'pull-request', className: 'button-primary' },
+              ],
+          });
     if (!result) return;
 
     showRowBusy('finish', pushing ? 'Pushing…' : 'Opening…');
@@ -4543,6 +4588,10 @@ async function listenToAgents(): Promise<void> {
             if (standingMoved) renderSidePanel();
             return;
         }
+        // The branch may be another one by now, also while the agent works: what was read before doesn't count.
+        if (isBusy(payload) || previous?.status !== payload.status || previous.base_commit !== payload.base_commit) forgetBranch(payload.id);
+        const branchMoved = !branchOf(payload.id) || standingMoved || previous?.pull_request !== payload.pull_request;
+        if (branchMoved && Agents.canFinish(payload) && payload.role !== 'reviewer') void lookAtBranch(payload.id);
         if (standingMoved) renderSidePanel();
         // Vixen names the task once it has read the first message.
         if (previous && previous.title !== payload.title) {
@@ -4786,14 +4835,14 @@ ContextMenu.register('.task-card[data-agent]', (card, event) => {
             run: () => withAgent(agent.id, () => commitAgent(true).catch(() => {})),
         },
         {
-            label: `${Agents.mergeWording(agent, agentState.agents)?.menu ?? ''}…`,
-            hidden: !Agents.mergeWording(agent, agentState.agents),
+            label: `${mergeWordingOf(agent)?.menu ?? ''}…`,
+            hidden: !mergeWordingOf(agent),
             disabled: !finish,
             run: () => withAgent(agent.id, mergeAgent),
         },
         {
             label: agent.pull_request ? 'Commit & Push to Pull Request…' : 'Commit, Push & Open Pull Request…',
-            hidden: agent.role === 'reviewer' || agent.role === 'worker' || scratch,
+            hidden: agent.role === 'reviewer' || agent.role === 'worker' || scratch || (!agent.pull_request && branchOf(agent.id)?.pull_requests === false),
             disabled: !finish,
             run: () => withAgent(agent.id, openPullRequest),
         },

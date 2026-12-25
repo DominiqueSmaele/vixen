@@ -26,4 +26,9 @@ review: ReviewDecision | null,
 /**
  * Whether it conflicts with its base branch. None while GitHub works that out.
  */
-conflicts: boolean | null, read_at: Stamp, };
+conflicts: boolean | null, 
+/**
+ * Its checks are known: it has some, or had none for a while, as GitHub takes a moment to
+ * start them after a push. False in files from before Vixen noted it.
+ */
+settled: boolean, read_at: Stamp, };
