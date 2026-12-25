@@ -338,7 +338,7 @@ fn is_font_name(name: &str) -> bool {
 pub enum Alert {
     /// A task finished its turn, or mail was caught.
     Finished,
-    /// A task asks for permission, has a plan to approve, stopped with an error or failed.
+    /// A task asks for permission, has a plan to approve, stopped with an error or failed, or its snooze ended.
     NeedsYou,
     /// A task's pull request was found merged on GitHub: shown without a sound, as no task
     /// just finished or needs the user.

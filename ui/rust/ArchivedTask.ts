@@ -10,6 +10,7 @@ import type { ForkedFrom } from "./ForkedFrom.ts";
 import type { LimitWait } from "./LimitWait.ts";
 import type { MergeWhenReady } from "./MergeWhenReady.ts";
 import type { ModelChoice } from "./ModelChoice.ts";
+import type { OnHold } from "./OnHold.ts";
 import type { RatedReply } from "./RatedReply.ts";
 import type { Role } from "./Role.ts";
 import type { Runtime } from "./Runtime.ts";
@@ -89,6 +90,11 @@ unseen: boolean,
  * Kept on top of the sidebar. False in agents saved before tasks could be pinned.
  */
 pinned: boolean, 
+/**
+ * Put aside by the user, with its workers and reviewers; None on those, which go by the hold of
+ * the task they belong to. None in agents saved before tasks could be put on hold.
+ */
+on_hold: OnHold | null, 
 /**
  * Put away in the archive: its worktree, app and database are gone, its branch and
  * conversation stay. None while it is in the task list.

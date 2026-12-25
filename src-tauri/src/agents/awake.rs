@@ -66,7 +66,11 @@ impl AgentManager {
         // Read the setting on its own line so its lock is released before `agents` is taken:
         // `view()` takes `options` while holding `agents`, and the other order deadlocks.
         let keep_awake = self.options.lock().unwrap().keep_awake;
-        keep_awake && self.agents.lock().unwrap().values().any(|saved| working(saved.agent.status) || super::limits::goes_on_soon(&saved.agent))
+        if !keep_awake {
+            return false;
+        }
+        let agents = self.agents.lock().unwrap();
+        agents.values().any(|saved| working(saved.agent.status) || (super::limits::goes_on_soon(&saved.agent) && !super::hold::is_held(&agents, &saved.agent.id)))
     }
 
     /// Keep the Mac awake while tasks work, for as long as Vixen runs.

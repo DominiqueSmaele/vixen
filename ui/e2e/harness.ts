@@ -256,6 +256,8 @@ export class Page {
             ArrowUp: { code: 'ArrowUp', keyCode: 38 },
             ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
             ArrowRight: { code: 'ArrowRight', keyCode: 39 },
+            Home: { code: 'Home', keyCode: 36 },
+            End: { code: 'End', keyCode: 35 },
             Tab: { code: 'Tab', keyCode: 9 },
             Backspace: { code: 'Backspace', keyCode: 8 },
             ',': { code: 'Comma', keyCode: 188 },

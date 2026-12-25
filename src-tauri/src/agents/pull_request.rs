@@ -302,6 +302,7 @@ impl AgentManager {
                 if let Ok(index) = self.update(&id, |saved| saved.transcript.push(Entry::Notice { text: notice, is_error: true })) {
                     self.emit_entry(&id, index);
                 }
+                self.needs_a_look(&id);
             }
         }
         self.archive_merged_on_github().await;
@@ -346,6 +347,7 @@ impl AgentManager {
                 self.followers_go(id);
                 let note = if agent.pull_request_watch.archive { MERGED_ARCHIVES_NOTE } else { MERGED_NOTE };
                 let _ = self.note(id, note.into(), false);
+                self.needs_a_look(id);
                 self.host.notify(super::Alert::MergedOnGitHub, &agent.title, note);
             }
             "CLOSED" => {
@@ -355,6 +357,7 @@ impl AgentManager {
                 } else {
                     let _ = self.note(id, CLOSED_NOTE.into(), true);
                 }
+                self.needs_a_look(id);
             }
             _ => {}
         }

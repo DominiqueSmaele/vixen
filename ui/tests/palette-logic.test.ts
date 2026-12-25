@@ -170,3 +170,14 @@ test('settings come last in ⌘K, and never push a task out of a list that fits'
     expect(items).toHaveLength(50);
     expect(items.at(-1)?.label, 'still there under a long list').toBe('Merge checkout');
 });
+
+test('⌘K puts the open task on hold, snoozes it or brings it back, and offers nothing while it is busy', () => {
+    const now = new Date(2026, 11, 16, 10);
+    const items = Palette.holdItems('a1', false, true, '⇧⌘H', now);
+    expect(items.map((item) => item.label)).toEqual(['Put on hold', 'Snooze: in 1 hour', 'Snooze: this evening', 'Snooze: tomorrow morning', 'Snooze: next Monday']);
+    expect(items[0]).toMatchObject({ shortcut: '⇧⌘H', target: { kind: 'hold', id: 'a1', until: null } });
+    expect(Palette.holdItems('a1', false, false, '⇧⌘H', now)).toEqual([]);
+    expect(Palette.holdItems('a1', true, false, '⇧⌘H', now).map((item) => item.target)).toEqual([{ kind: 'hold', id: 'a1', until: 'back' }]);
+    const found = Palette.mainItems(shortcuts, projects, agents, 'snooze monday', [], [], [], [], items);
+    expect(found.map((item) => item.label)).toEqual(['Snooze: next Monday']);
+});
