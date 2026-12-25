@@ -22,7 +22,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::{Agent, AgentManager, AgentStatus, AgentView, Decision, Entry, Input, Role, Runtime, Saved, Transcript, Value, git, new_id, title_from};
+use super::{Agent, AgentManager, AgentStatus, AgentView, Decision, Entry, Input, Role, RunState, Runtime, Saved, Transcript, Value, git, new_id, title_from};
 use crate::clock::Stamp;
 use crate::engine;
 
@@ -174,6 +174,7 @@ impl AgentManager {
             writers: Vec::new(),
             note: None,
             interrupted: false,
+            continuing: None,
             limit_wait: None,
             // Set from its task as it's added.
             claude_account: None,
@@ -184,6 +185,7 @@ impl AgentManager {
             pull_request_watch: super::pull_request::Watch::default(),
             merged: false,
             closes: None,
+            reads_issue: super::tickets::Reading::default(),
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             stacked_on: None,
@@ -192,7 +194,14 @@ impl AgentManager {
             updated_at: now,
         };
         let side = agent.id.clone();
-        let mut saved = Saved { agent, transcript: Transcript::default(), savings: super::savings::Savings::default(), claude_total: None, background: None };
+        let mut saved = Saved {
+            agent,
+            transcript: Transcript::default(),
+            savings: super::savings::Savings::default(),
+            claude_total: None,
+            background: None,
+            viewed: std::collections::BTreeMap::new(),
+        };
         // Looked at and added under one lock: two questions at once open one conversation, and
         // a task leaving meanwhile either refuses this or finds it when it lets go of its sides.
         let mut agents = self.agents.lock().unwrap();
@@ -248,8 +257,8 @@ impl AgentManager {
     }
 
     fn view_of(&self, id: &str) -> Result<AgentView, String> {
-        let running = self.running.lock().unwrap().contains_key(id);
-        self.with_agent(id, |saved| self.view(saved, running))
+        let live = RunState::of(self.running.lock().unwrap().get(id));
+        self.with_agent(id, |saved| self.view(saved, live))
     }
 
     /// The folder a side conversation reads: its task's worktree, or the project's own while the
@@ -439,7 +448,7 @@ mod tests {
     use serde_json::json;
 
     fn user(text: &str) -> Entry {
-        Entry::User { text: text.into(), images: Vec::new(), files: Vec::new() }
+        Entry::User { text: text.into(), images: Vec::new(), files: Vec::new(), typed_by_user: None }
     }
 
     fn tool(output: Option<&str>) -> Entry {

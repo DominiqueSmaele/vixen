@@ -13,7 +13,12 @@ images?: Array<string>,
 /**
  * Other files attached to it. None in conversations from before any file could be.
  */
-files?: Array<AttachedFile>, } | { "kind": "assistant", text: string, } | { "kind": "tool", id: string, name: string, summary: string, input: JsonValue, output: string | null, is_error: boolean, 
+files?: Array<AttachedFile>, 
+/**
+ * Whether the user typed this text, rather than Vixen or a lead agent writing it or a
+ * reply being redone. None in conversations saved before Vixen kept it.
+ */
+typed_by_user?: boolean | null, } | { "kind": "assistant", text: string, } | { "kind": "tool", id: string, name: string, summary: string, input: JsonValue, output: string | null, is_error: boolean, 
 /**
  * A screenshot the tool took, saved in Vixen's data folder.
  */

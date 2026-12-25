@@ -7,6 +7,7 @@ import { agentState } from './agents.ts';
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
 import type { ClientStatus } from './rust/ClientStatus.ts';
 import type { CliView } from './rust/CliView.ts';
+import type { DictationLanguage } from './rust/DictationLanguage.ts';
 import type { CodingToolView } from './rust/CodingToolView.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
@@ -20,8 +21,11 @@ import type { SettingsView } from './rust/SettingsView.ts';
 import type { Template } from './rust/Template.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { ScheduleView } from './rust/ScheduleView.ts';
+import type { TriggerView } from './rust/TriggerView.ts';
 import { draftSchedule } from './schedules-logic.ts';
 import { bindScheduleDialog, editSchedule, inputOf, schedulesHtml } from './schedules.ts';
+import { draftTrigger } from './triggers-logic.ts';
+import { bindTriggerDialog, editTrigger, triggerInputOf, triggersHtml } from './triggers.ts';
 import type { TaskSize } from './rust/TaskSize.ts';
 import type { CleanUp } from './rust/CleanUp.ts';
 import type { CleanUpPreview } from './rust/CleanUpPreview.ts';
@@ -80,6 +84,8 @@ type SettingsState = {
     cleaningUp: boolean;
     askingAge: boolean;
     cleanUpPreview: CleanUpPreview | null;
+    /** What macOS can dictate in; empty until it has said. */
+    dictationLanguages: DictationLanguage[];
 };
 
 /** A choice in a dropdown or segmented control. */
@@ -114,6 +120,7 @@ const settingsState: SettingsState = {
     askingAge: false,
     /** What Vixen deletes by itself, and which old tasks it keeps; null while it never does. */
     cleanUpPreview: null,
+    dictationLanguages: [],
 };
 
 const MAX_MODEL_GROUPS = 150;
@@ -340,6 +347,21 @@ function lookRowsHtml(preferences: Preferences): string {
     );
 }
 
+function dictationRowsHtml(preferences: Preferences): string {
+    const on = preferences.dictation ?? true;
+    const language = preferences.dictation_language ?? '';
+    const words = 'microphone voice speech speak talk transcribe';
+    return (
+        rowHtml('Dictate messages', 'What you say stays on this Mac.', toggleHtml('dictation', on), { words }) +
+        (on
+            ? rowHtml('Language', '', dropdownHtml('dictation_language', language, Settings.dictationLanguages(settingsState.dictationLanguages, language)), {
+                  key: 'dictation-language',
+                  words,
+              })
+            : '')
+    );
+}
+
 function generalSectionHtml(view: SettingsView): string {
     const options = (values: string[]): Option[] => values.map((value) => ({ value, label: value }));
     return (
@@ -353,6 +375,9 @@ function generalSectionHtml(view: SettingsView): string {
                     { words: 'shell console panel' },
                 ) +
                 rowHtml('Open at login', 'Start Vixen in the menu bar.', toggleHtml('open_at_login', view.open_at_login), { words: 'startup launch boot autostart' }) +
+                rowHtml('Plan limits in the menu bar', 'Claude and Codex, as last reported.', toggleHtml('usage_in_menu_bar', view.preferences.usage_in_menu_bar ?? true), {
+                    words: 'usage plan session weekly percent tray',
+                }) +
                 rowHtml('Keyboard shortcuts', 'See them all, and change any.', '<button class="button" type="button" data-show-shortcuts>Change</button>', {
                     words: 'keybinding keybindings key bindings hotkey hotkeys',
                 }) +
@@ -366,6 +391,7 @@ function generalSectionHtml(view: SettingsView): string {
             rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', view.preferences.editor, options(view.editors)), { words: 'ide code editor' }) +
                 rowHtml('Terminal', 'Used by “Open in Terminal”.', dropdownHtml('terminal', view.preferences.terminal, options(view.terminals)), { words: 'shell console' }),
         ) +
+        sectionHtml('Dictation', dictationRowsHtml(view.preferences)) +
         sectionHtml(
             'Updates',
             rowHtml('Check automatically', 'Download new versions in the background.', toggleHtml('check_for_updates', view.preferences.check_for_updates ?? true), {
@@ -445,6 +471,15 @@ function takeSchedules(schedules: ScheduleView[]): void {
 /** Schedules ran on their own: show when they ran and when they next start. */
 async function refreshSchedules(): Promise<void> {
     if (settingsState.view) takeSchedules(await invoke<ScheduleView[]>('list_schedules'));
+}
+
+/** Show the triggers as saved now. */
+function takeTriggers(triggers: TriggerView[]): void {
+    if (!settingsState.view) return;
+    settingsState.view.triggers = triggers;
+    const section = $('#settings-triggers');
+    if (section) section.outerHTML = triggersSectionHtml(triggers);
+    settingsRedrawn();
 }
 
 function agentsSectionHtml(view: SettingsView): string {
@@ -618,6 +653,11 @@ function schedulesSectionHtml(schedules: ScheduleView[]): string {
     return sectionHtml('Schedules', schedulesHtml(schedules, agentState.projects), 'settings-schedules');
 }
 
+/** Tasks that start when something happens, each with its switch, and one to add another. */
+function triggersSectionHtml(triggers: TriggerView[]): string {
+    return sectionHtml('Triggers', triggersHtml(triggers, agentState.projects), 'settings-triggers');
+}
+
 /** What agents work with besides their model: the web, a browser, other coding CLIs and services. */
 function toolsSectionHtml(view: SettingsView): string {
     return (
@@ -654,6 +694,18 @@ function toolsSectionHtml(view: SettingsView): string {
                      ${view.linear_key_hint ? '<button class="button button-ghost" type="button" data-remove-linear-key>Remove</button>' : ''}
                  </form>`,
                     { words: 'api key issues tickets' },
+                ) +
+                rowHtml(
+                    'Sentry',
+                    view.sentry_token_hint
+                        ? `Token ends in <span class="mono">${escapeHtml(view.sentry_token_hint)}</span>.`
+                        : 'A token with <code>event:read</code>, for triggers on new errors.',
+                    `<form class="inline-form" data-sentry-token-form>
+                     <input type="password" class="input input-key" name="key" placeholder="${view.sentry_token_hint ? 'Replace token' : 'Paste token'}" autocomplete="off" spellcheck="false">
+                     <button class="button" type="submit">Save</button>
+                     ${view.sentry_token_hint ? '<button class="button button-ghost" type="button" data-remove-sentry-token>Remove</button>' : ''}
+                 </form>`,
+                    { words: 'api key errors' },
                 ),
         )
     );
@@ -720,6 +772,12 @@ async function saveLinearKey(key: string): Promise<void> {
     loaded().linear_key_hint = await call<string>('set_linear_key', { key });
     renderSettings();
     if (key) toast('Key saved in the Keychain');
+}
+
+async function saveSentryToken(token: string): Promise<void> {
+    loaded().sentry_token_hint = await call<string>('set_sentry_token', { token });
+    renderSettings();
+    if (token) toast('Token saved in the Keychain');
 }
 
 async function saveSearchKey(service: string, key: string): Promise<void> {
@@ -1379,7 +1437,7 @@ function sectionContentHtml(view: SettingsView, section: string): string {
         case 'git':
             return gitSectionHtml(view);
         case 'schedules':
-            return schedulesSectionHtml(view.schedules ?? []);
+            return schedulesSectionHtml(view.schedules ?? []) + triggersSectionHtml(view.triggers ?? []);
         case 'providers':
             return providersSectionHtml(view);
         case 'tools':
@@ -1891,6 +1949,24 @@ function bindSettingsEvents() {
                     .catch(() => {});
             return;
         }
+        if (data.triggerNew !== undefined || data.triggerEdit) {
+            const shown = loaded().triggers.find((trigger) => trigger.id === data.triggerEdit);
+            const input = shown ? triggerInputOf(shown) : draftTrigger(agentState.projects[0]?.id ?? '');
+            void editTrigger(input, agentState.projects)
+                .then((triggers) => {
+                    if (triggers) takeTriggers(triggers);
+                })
+                .catch(() => {});
+            return;
+        }
+        if (data.triggerToggle) {
+            const shown = loaded().triggers.find((trigger) => trigger.id === data.triggerToggle);
+            if (shown)
+                void call<TriggerView[]>('save_trigger', { trigger: { ...triggerInputOf(shown), on: !shown.on } })
+                    .then(takeTriggers)
+                    .catch(() => {});
+            return;
+        }
         if (data.scheduleRun) {
             // One task per press: a second press while it starts does nothing.
             const id = data.scheduleRun;
@@ -1938,6 +2014,7 @@ function bindSettingsEvents() {
         if (data.removePhone) return savePhoneAddress(data.removePhone, '', '').catch(() => {});
         if (data.testPhone !== undefined) return testPhone();
         if (data.removeLinearKey !== undefined) return saveLinearKey('').catch(() => {});
+        if (data.removeSentryToken !== undefined) return saveSentryToken('').catch(() => {});
         if (data.removeProvider) return removeProvider(data.removeProvider).catch(() => {});
         if (data.openUrl) return call('open_url', { url: data.openUrl }).catch(() => {});
         if (data.browser === 'install' || data.browser === 'remove') {
@@ -1984,6 +2061,7 @@ function bindSettingsEvents() {
         if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
         if (form.dataset.phoneForm && field('address').trim()) savePhoneAddress(form.dataset.phoneForm, field('address'), field('token')).catch(() => {});
         if (form.dataset.linearKeyForm !== undefined && key) saveLinearKey(key).catch(() => {});
+        if (form.dataset.sentryTokenForm !== undefined && key) saveSentryToken(key).catch(() => {});
         if (form.dataset.modelForm) addCustomModel(form.dataset.modelForm, field('model'));
     });
 
@@ -2118,12 +2196,22 @@ async function initSettings(): Promise<void> {
     });
     await listen('schedules-changed', () => void refreshSchedules().catch(() => {}));
     await listen<CodingToolView[]>('coding-tools-changed', ({ payload }) => takeCodingTools(payload));
+    await listen('triggers-changed', () => {
+        // Not open yet: it's read afresh then.
+        if (settingsState.view)
+            void invoke<TriggerView[]>('list_triggers')
+                .then(takeTriggers)
+                .catch(() => {});
+    });
     bindScheduleDialog();
+    bindTriggerDialog();
     settingsState.view = await invoke<SettingsView>('get_settings');
     applyLook(loaded().preferences);
     renderSettings();
     announceProviders();
     void waitForClaudePath();
+    settingsState.dictationLanguages = await invoke<DictationLanguage[]>('dictation_languages').catch(() => []);
+    if (settingsState.section === 'general') renderSettings();
 }
 
 // ---- Right-click menus ----------------------------------------------------------------------

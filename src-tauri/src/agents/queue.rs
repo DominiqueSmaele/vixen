@@ -1,9 +1,10 @@
 //! The queue: tasks that wait to start, for the task they follow to be merged, for room
 //! when the user limits how many agents work at once, or for the Claude limit to reset.
+//! Interrupted tasks the user had continued wait here for room too, ahead of those.
 
 use std::collections::HashMap;
 
-use super::{AgentManager, AgentStatus, Arc, Entry, ModelChoice, Saved, Stamp, hold, limits};
+use super::{AgentManager, AgentStatus, Arc, Entry, ModelChoice, Saved, Stamp, continue_all, hold, limits};
 
 /// Whether another agent may start working, with `limit` agents at most.
 pub(super) fn room(agents: &HashMap<String, Saved>, limit: Option<usize>) -> bool {
@@ -14,7 +15,7 @@ pub(super) fn room(agents: &HashMap<String, Saved>, limit: Option<usize>) -> boo
         .filter(|saved| saved.agent.side_of.is_none())
         .filter(|saved| {
             let busy = matches!(saved.agent.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou);
-            saved.agent.archived.is_none() && (busy || super::limits::is_going_on(&saved.agent))
+            saved.agent.archived.is_none() && (busy || limits::is_going_on(&saved.agent) || continue_all::is_starting(&saved.agent))
         })
         .count();
     busy < limit
@@ -47,6 +48,7 @@ impl AgentManager {
     /// two agents finishing at once can't start the same task twice, nor go over the limit.
     pub(super) fn start_queued(&self) {
         let Some(this) = self.this.upgrade() else { return };
+        this.continue_in_turn();
         let options = self.options.lock().unwrap().clone();
         loop {
             let (id, project_id, prompt) = {

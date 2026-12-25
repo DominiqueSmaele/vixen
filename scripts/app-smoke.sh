@@ -33,6 +33,7 @@ if [ "${1:-}" != "--no-build" ]; then
     rm -f "$build_log"
 fi
 [ -x "$binary" ] || { echo "There's no app at $app. Run this without --no-build."; exit 1; }
+sh scripts/check-microphone.sh "$app"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/vixen-app-check.XXXXXX")
 pid=""

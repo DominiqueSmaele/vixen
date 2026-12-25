@@ -44,10 +44,14 @@
 - **Safe by default:** commands on Vixen's tools run in a sandbox that keeps writes inside the worktree (Codex uses its own). You set per-project allow and never rules, every turn is a checkpoint you can restore, and each agent has a spending limit.
 - **Work through the night:** a task the Claude limit stops goes on by itself once the limit resets, and queued tasks start then too.
 - **Several Claude accounts:** add your other accounts in Settings, and continue a stopped task on one of them.
+- **Dictate instead of typing:** talk, and the words appear in the message box to edit and send (<kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>D</kbd>). Your Mac does the listening, without a server.
+- **Pick up after a restart:** when Vixen closed while agents worked, one click continues them all.
+- **Tasks that start on their own:** on a schedule, or when a GitHub or Linear issue gets a label, someone asks you for a review, or Sentry sees a new error. They can plan first and wait for your approval.
 - **Side questions:** type `/btw` and a question to ask about a task while it works, without interrupting it.
 - **Put a task on hold,** or snooze it until this evening, tomorrow or Monday. It keeps its worktree, database and conversation, while its agent and app stop to free memory. A message or news on its pull request brings it back.
-- **Review the change** with inline comments that go back to the agent, then commit, merge or open a pull request. Vixen tells the agent about failed checks and review comments on its pull request. It can archive the task once that's merged on GitHub.
+- **Review the change** file by file, ticking off what you viewed, with inline comments that go back to the agent, or edit a file yourself right there, then commit, merge or open a pull request. Vixen tells the agent about failed checks and review comments on its pull request. The task shows the pull request's checks, review and conflicts, with buttons to have the agent fix them. Vixen can archive the task once that's merged on GitHub.
 - **See what changed on screen:** when an agent changes how a page looks, it takes pictures before and after, and you compare them with a slider.
+- **Your app beside the chat:** open a task's app next to its conversation (<kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>B</kbd>) and use it there. Click an element to comment on it, and the agent gets your comment with a picture.
 - **A map of your code:** agents look up a project's folders, a file's outline, where something is defined and who uses it, instead of reading whole files. The map is kept per project, shared by all its worktrees, and stays up to date with each agent's changes. It reads Rust, TypeScript, JavaScript, PHP, Python and Go.
 - **Runtime context** (off until you switch it on): agents see what each request to their app did, its queries, log lines, queued jobs, `dump()` output and outgoing HTTP calls, without you changing the app. PHP, Node, Python and Ruby apps report by themselves; any other stack can post to the same endpoint.
 - **Built in:** a terminal in the agent's worktree (<kbd>⌘</kbd> <kbd>J</kbd>), a headless browser for agents to try their app, and a palette to find any task (<kbd>⌘</kbd> <kbd>K</kbd>).
@@ -74,7 +78,7 @@ MySQL, PostgreSQL, Redis, Memcached, Meilisearch, Typesense, MongoDB and S3 stor
 - Copy the `.env` lines for your project and read the logs.
 - Browse databases, open them in TablePlus, Sequel Ace or Postico, and take snapshots you can restore.
 
-Close the window and Vixen keeps running in the menu bar, with your services and agents still going.
+Close the window and Vixen keeps running in the menu bar, with your services and agents still going. Its menu shows how much of your Claude and Codex plans' session and weekly limits is used, and when they reset.
 
 ## Install
 
@@ -92,6 +96,8 @@ It keeps Claude Code, Codex and Gemini up to date too, once a day, each the way 
 ## Privacy
 
 Your code, prompts and keys stay on your Mac. Keys live in the macOS Keychain, and Vixen's servers only listen on 127.0.0.1.
+
+When you dictate a message, macOS turns your speech into text on your Mac. The sound is never saved or sent anywhere.
 
 To help fix bugs, Vixen sends **error reports** to its makers through [Sentry](https://sentry.io) when it crashes or its window hits an error. Before a report leaves, Vixen strips your computer's name, your home folder and anything that looks like a key. Turn reports off in **Settings → General → Error reports**.
 

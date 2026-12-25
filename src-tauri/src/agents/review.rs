@@ -151,7 +151,7 @@ mod tests {
     }
 
     fn user(text: &str) -> Entry {
-        Entry::User { text: text.into(), images: Vec::new(), files: Vec::new() }
+        Entry::User { text: text.into(), images: Vec::new(), files: Vec::new(), typed_by_user: None }
     }
 
     fn said(text: &str) -> Entry {

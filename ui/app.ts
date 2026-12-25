@@ -497,6 +497,7 @@ function setView(view: string): void {
     state.view = view;
     document.querySelectorAll<HTMLElement>('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
     document.querySelectorAll('.view').forEach((section) => section.classList.toggle('active', section.id === `view-${view}`));
+    window.dispatchEvent(new CustomEvent('vixen:view-changed', { detail: view }));
 }
 
 function renderCounts() {
@@ -1349,7 +1350,7 @@ async function listenToBackend() {
         state.spending = payload;
         renderUsage();
     });
-    await listen<string>('navigate', ({ payload }) => setView(payload));
+    await listen<string>('navigate', ({ payload }) => (payload === 'usage' ? showUsage() : setView(payload)));
 }
 
 /**
@@ -1417,6 +1418,12 @@ function toggleUsageCard(open = need('#usage-card').hidden): void {
     if (open) renderUsage();
     need('#usage-card').hidden = !open;
     need('#usage-ring').setAttribute('aria-expanded', String(open));
+}
+
+/** Open the usage card, from the menu bar; the history when there's nothing to put in the card. */
+function showUsage(): void {
+    if (need('#usage').hidden) void openUsageHistory();
+    else toggleUsageCard(true);
 }
 
 async function init() {

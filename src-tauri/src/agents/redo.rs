@@ -47,7 +47,7 @@ pub(super) fn asked(agent: &Agent, entries: &[Entry], reply: usize) -> Option<As
     let mut messages: Vec<(usize, &String, &Vec<PathBuf>, &Vec<AttachedFile>)> = Vec::new();
     for (index, entry) in entries.iter().enumerate().take(reply).rev() {
         match entry {
-            Entry::User { text, images, files } => {
+            Entry::User { text, images, files, .. } => {
                 messages.push((index, text, images, files));
                 if agent.checkpoints.iter().any(|checkpoint| checkpoint.entry == index) {
                     break;

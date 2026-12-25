@@ -25,6 +25,7 @@
 //! - **Queued** tasks behind it keep waiting for its merge. On hold itself, a queued task isn't started.
 //! - **Merging when ready** pauses, and goes on from the step it left (`OnHold::owes_step`).
 //! - **Archiving by itself** leaves it alone. Merged or closed on GitHub, it comes back first.
+//! - **Interrupted** tasks the user had continued, and that still waited for room, lose their turn.
 //! - **The Claude limit**: one that waits for it goes on once it's back, not before.
 //!   The user having it go on on another Claude account brings it back; while it moves there,
 //!   it can't be put on hold.
@@ -144,7 +145,7 @@ impl AgentManager {
 
     /// The hold itself, on disk before anything is stopped for it.
     fn put_on_hold(&self, id: &str, hold: &OnHold) -> Result<(), String> {
-        let (before, was_unseen, children, pending) = {
+        let (before, was_unseen, children, waited, pending) = {
             let mut agents = self.agents.lock().unwrap();
             let agent = &agents.get(id).ok_or("That agent no longer exists.")?.agent;
             if agent.archived.is_some() {
@@ -165,6 +166,13 @@ impl AgentManager {
             if team.iter().any(|member| self.is_settling(member)) {
                 return Err("Vixen is updating this task's branch. Try again in a moment.".into());
             }
+            // Put aside, an interrupted one doesn't go on by itself once it's back.
+            let mut waited = Vec::new();
+            for member in &team {
+                if agents.get_mut(member).is_some_and(|saved| saved.agent.continuing.take().is_some()) {
+                    waited.push(member.clone());
+                }
+            }
             let mut children = Vec::new();
             for member in team.iter().filter(|member| *member != id) {
                 if let Some(saved) = agents.get_mut(member).filter(|saved| saved.agent.unseen) {
@@ -177,10 +185,13 @@ impl AgentManager {
             // Put on hold again, for another time, it still owes what it owed.
             let owes_step = saved.agent.on_hold.as_ref().is_some_and(|before| before.owes_step);
             let before = saved.agent.on_hold.replace(OnHold { owes_step, ..hold.clone() });
-            (before, was_unseen, children, Self::serialize(saved).ok_or("Vixen couldn't save the task.")?)
+            (before, was_unseen, children, waited, Self::serialize(saved).ok_or("Vixen couldn't save the task.")?)
         };
         for child in children {
             self.write_saved(child);
+        }
+        for member in waited {
+            self.emit_agent(&member);
         }
         self.try_write_saved(pending).map_err(|error| {
             if let Some(saved) = self.agents.lock().unwrap().get_mut(id)

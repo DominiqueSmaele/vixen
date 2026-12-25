@@ -204,8 +204,10 @@ impl AgentManager {
             // The source's ratings: counted there, and not again here.
             ratings: Vec::new(),
             writers: source.writers.iter().filter(|writer| writer.from < cut).cloned().collect(),
-            note,
+            // One from the files as they are has the user's own edits in them, which its agent hasn't heard of.
+            note: if entry.is_none() { super::edit_file::with_edits_of(note, source.note.as_deref()) } else { note },
             interrupted: false,
+            continuing: None,
             limit_wait: None,
             // Its conversation is in the source's account.
             claude_account: source.claude_account.clone(),
@@ -216,6 +218,7 @@ impl AgentManager {
             merged: false,
             // The issue is the source's to close.
             closes: None,
+            reads_issue: super::tickets::Reading::default(),
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             // Built on the same task: it moves with the source when that task leaves.
@@ -236,9 +239,9 @@ impl AgentManager {
             super::write_atomically_or_log(&self.history_file(&fork_id), &json);
         }
 
-        let saved = Saved { agent, transcript, savings, claude_total, background: None };
+        let saved = Saved { agent, transcript, savings, claude_total, background: None, viewed: std::collections::BTreeMap::new() };
         self.persist(&saved);
-        let created = self.view(&saved, false);
+        let created = self.view(&saved, super::RunState::default());
         self.agents.lock().unwrap().insert(fork_id.clone(), saved);
         self.host.emit("agent-changed", json!(created));
 
@@ -296,10 +299,11 @@ impl AgentManager {
     /// A copied entry's images and files, copied too, so they stay when the source is discarded.
     fn adopt_attachments(&self, entry: Entry, from: &str, to: &str) -> Entry {
         match entry {
-            Entry::User { text, images, files } => Entry::User {
+            Entry::User { text, images, files, typed_by_user } => Entry::User {
                 text,
                 images: images.iter().map(|path| self.adopt_attachment(path, from, to)).collect(),
                 files: files.into_iter().map(|file| AttachedFile { path: self.adopt_attachment(&file.path, from, to), ..file }).collect(),
+                typed_by_user,
             },
             Entry::Tool { id, name, summary, input, output, is_error, image, compared } => {
                 Entry::Tool { id, name, summary, input, output, is_error, image: image.map(|path| self.adopt_attachment(&path, from, to)), compared }
@@ -460,7 +464,7 @@ mod tests {
     use super::*;
 
     fn user(text: &str) -> Entry {
-        Entry::User { text: text.into(), images: Vec::new(), files: Vec::new() }
+        Entry::User { text: text.into(), images: Vec::new(), files: Vec::new(), typed_by_user: None }
     }
 
     fn reply(text: &str) -> Entry {

@@ -307,6 +307,13 @@ function permissionHelp(mode: string): string {
     return permissionModes.find((option) => option.value === mode)?.help ?? '';
 }
 
+/** The languages to dictate in: the Mac's own first, and the saved one even while macOS hasn't named any. */
+function dictationLanguages(languages: { id: string; name: string }[], saved: string): { value: string; label: string }[] {
+    const known = languages.map(({ id, name }) => ({ value: id, label: name }));
+    const missing = saved && !languages.some(({ id }) => id === saved) ? [{ value: saved, label: saved }] : [];
+    return [{ value: '', label: 'The Mac’s language' }, ...missing, ...known];
+}
+
 /** A copy of the preferences with one value changed. */
 function withPreference<T extends object>(preferences: T, key: string, value: unknown): T {
     if (!(key in preferences)) throw new Error(`Unknown preference: ${key}`);
@@ -330,7 +337,7 @@ const sections = [
     { id: 'general', label: 'General' },
     { id: 'agents', label: 'Agents' },
     { id: 'git', label: 'Git' },
-    { id: 'schedules', label: 'Schedules' },
+    { id: 'schedules', label: 'Automations' },
     { id: 'providers', label: 'AI providers' },
     { id: 'tools', label: 'Tools' },
     { id: 'notifications', label: 'Notifications' },
@@ -704,6 +711,7 @@ function spendingSummary(spending: Spending | null | undefined, projects: Record
 export type { StorageRow, SpendingRow };
 
 export {
+    dictationLanguages,
     codingAgentsHelp,
     spendingSummary,
     CARD_PROJECTS,

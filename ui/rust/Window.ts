@@ -15,4 +15,8 @@ resets_at: number,
 /**
  * "allowed", "`allowed_warning`" or "rejected".
  */
-status: string, };
+status: string, 
+/**
+ * When Vixen heard it, in Unix seconds. Unknown in what older versions saved.
+ */
+reported_at?: number, };

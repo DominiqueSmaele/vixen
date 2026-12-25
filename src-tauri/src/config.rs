@@ -1,4 +1,5 @@
 use crate::agents::{ModelChoice, branches, pull_request::MERGE_METHODS, writing};
+use crate::dictation;
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -66,6 +67,9 @@ pub struct Config {
     /// whole config.
     #[serde(default, deserialize_with = "crate::schedules::readable")]
     pub schedules: Vec<crate::schedules::Schedule>,
+    /// Tasks that start when something happens. One Vixen can't read is left out, as above.
+    #[serde(default, deserialize_with = "crate::triggers::readable")]
+    pub triggers: Vec<crate::triggers::Trigger>,
     /// The server caught mail is sent on through, when the user asks.
     #[serde(default)]
     pub relay: crate::mail_relay::Relay,
@@ -81,10 +85,12 @@ pub struct Config {
     pub coding_agents: crate::coding_agents::Record,
     #[serde(skip)]
     path: PathBuf,
-    /// Schedules this Vixen can't read, such as ones a newer Vixen saved: written back as they
-    /// were, so going back to an older Vixen doesn't lose them.
+    /// Schedules and triggers this Vixen can't read, such as ones a newer Vixen saved: written
+    /// back as they were, so going back to an older Vixen doesn't lose them.
     #[serde(skip)]
     unread_schedules: Vec<serde_json::Value>,
+    #[serde(skip)]
+    unread_triggers: Vec<serde_json::Value>,
 }
 
 /// A prompt saved to start agents with.
@@ -117,6 +123,11 @@ impl Config {
     pub fn delete_template(&mut self, name: &str) {
         self.templates.retain(|template| template.name != name);
     }
+}
+
+/// The entries of a saved `list` that don't read as a `T`.
+fn unread<T: serde::de::DeserializeOwned>(list: &serde_json::Value) -> Vec<serde_json::Value> {
+    list.as_array().into_iter().flatten().filter(|entry| serde_json::from_value::<T>((*entry).clone()).is_err()).cloned().collect()
 }
 
 fn yes() -> bool {
@@ -160,22 +171,19 @@ impl Config {
             providers: Vec::new(),
             templates: Vec::new(),
             schedules: Vec::new(),
+            triggers: Vec::new(),
             relay: crate::mail_relay::Relay::default(),
             webhooks: crate::webhooks::TunnelSettings::default(),
             setup_done: false,
             coding_agents: crate::coding_agents::Record::default(),
             path: PathBuf::new(),
             unread_schedules: Vec::new(),
+            unread_triggers: Vec::new(),
         });
         config.path = path.to_path_buf();
-        config.unread_schedules = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-            .and_then(|saved| saved.get("schedules").and_then(serde_json::Value::as_array).cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|schedule| serde_json::from_value::<crate::schedules::Schedule>(schedule.clone()).is_err())
-            .collect();
+        let saved = std::fs::read_to_string(path).ok().and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok()).unwrap_or_default();
+        config.unread_schedules = unread::<crate::schedules::Schedule>(&saved["schedules"]);
+        config.unread_triggers = unread::<crate::triggers::Trigger>(&saved["triggers"]);
         config.providers.retain(|provider| providers::kind(&provider.kind).is_some());
         // The coding CLIs (Claude Code, Codex, Gemini) are always there, and always first.
         for (at, kind) in providers::KINDS.iter().filter(|kind| kind.builtin).enumerate() {
@@ -194,8 +202,10 @@ impl Config {
     /// Save the settings, saying why when they couldn't be: for a change the user just made.
     pub fn try_save(&self) -> Result<(), String> {
         let mut saved = serde_json::to_value(self).map_err(|e| format!("Vixen couldn't save its settings: {e}"))?;
-        if let Some(schedules) = saved.get_mut("schedules").and_then(serde_json::Value::as_array_mut) {
-            schedules.extend(self.unread_schedules.iter().cloned());
+        for (list, unread) in [("schedules", &self.unread_schedules), ("triggers", &self.unread_triggers)] {
+            if let Some(list) = saved.get_mut(list).and_then(serde_json::Value::as_array_mut) {
+                list.extend(unread.iter().cloned());
+            }
         }
         let json = serde_json::to_string_pretty(&saved).map_err(|e| format!("Vixen couldn't save its settings: {e}"))?;
         // Never half written: a crash mid-write would lose every setting on the next start.
@@ -249,6 +259,8 @@ pub const WEB_SEARCH: &[&str] = &["", "brave", "tavily"];
 
 /// The Keychain account of the Linear API key, for tasks started from Linear issues.
 pub const LINEAR_ACCOUNT: &str = "linear";
+/// The Keychain account of the Sentry token, for tasks started from Sentry errors.
+pub const SENTRY_ACCOUNT: &str = "sentry";
 
 /// The Keychain account of a web search service's key.
 pub fn search_account(service: &str) -> String {
@@ -414,6 +426,9 @@ pub struct Preferences {
     /// Delete folders under the worktree root that no task owns, when nothing in them would be lost.
     #[serde(default = "yes")]
     pub clear_leftover_folders: bool,
+    /// Show the Claude and Codex plans' limits at the top of the menu bar menu. On in older settings too.
+    #[serde(default = "yes")]
+    pub usage_in_menu_bar: bool,
     /// Agents look up the project's code in Vixen's code map instead of reading whole files.
     #[serde(default = "yes")]
     pub code_map: bool,
@@ -502,6 +517,10 @@ pub struct Preferences {
     /// What new tasks' branches start with, which may be nothing. Older settings get `vixen/`,
     /// as every branch had. Branches made before a change keep their names.
     pub branch_prefix: String,
+    /// The message box has a button to dictate with. On in older settings too.
+    pub dictation: bool,
+    /// The language dictated in, such as `nl-BE`; empty, also in older settings, is the Mac's.
+    pub dictation_language: String,
 }
 
 fn default_compact_at() -> String {
@@ -533,6 +552,7 @@ impl Default for Preferences {
             subagent_model: String::new(),
             reviewer: None,
             clear_leftover_folders: true,
+            usage_in_menu_bar: true,
             code_map: true,
             pull_base_branch: true,
             split_requests: true,
@@ -566,6 +586,8 @@ impl Default for Preferences {
             follow_pull_request_template: true,
             merge_method: "automatic".into(),
             branch_prefix: branches::DEFAULT_PREFIX.into(),
+            dictation: true,
+            dictation_language: String::new(),
         }
     }
 }
@@ -642,6 +664,9 @@ impl Preferences {
         check(&self.writing_style, writing::STYLES, "writing style")?;
         check(&self.merge_method, MERGE_METHODS, "way to merge")?;
         branches::check_prefix(&self.branch_prefix)?;
+        if !dictation::is_language(&self.dictation_language) {
+            return Err(format!("Unknown language for dictation: {}", self.dictation_language));
+        }
         if self.writing_instructions.chars().count() > writing::MAX_INSTRUCTIONS {
             return Err("Keep the writing instructions to 2,000 characters.".into());
         }
@@ -682,6 +707,7 @@ impl Preferences {
         keep_offered(&mut self.writing_style, &listed(writing::STYLES), defaults.writing_style);
         keep_offered(&mut self.merge_method, &listed(MERGE_METHODS), defaults.merge_method);
         keep_offered(&mut self.branch_prefix, &|prefix| branches::check_prefix(prefix).is_ok(), defaults.branch_prefix);
+        keep_offered(&mut self.dictation_language, &dictation::is_language, defaults.dictation_language);
         keep_offered(&mut self.diff_layout, &listed(DIFF_LAYOUTS), defaults.diff_layout);
         keep_offered(&mut self.diff_colors, &listed(DIFF_COLORS), defaults.diff_colors);
         keep_offered(&mut self.tool_calls, &listed(TOOL_CALLS), defaults.tool_calls);
@@ -866,6 +892,7 @@ mod tests {
         assert!(preferences.continue_after_limit, "and tasks going on after the Claude limit");
         assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
         assert!(preferences.clear_leftover_folders, "and leftover folders cleared");
+        assert!(preferences.usage_in_menu_bar, "and the plan limits in the menu bar");
         assert!(preferences.code_map, "and the code map on");
         assert!(preferences.pull_base_branch, "and the base branch pulled before a task starts");
         assert!(preferences.split_requests, "and big requests split into tasks");
@@ -1156,6 +1183,16 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_before_dictation_have_it_on_in_the_macs_language() {
+        let saved: Preferences = serde_json::from_str(r#"{"appearance": "dark", "branch_prefix": "me/"}"#).unwrap();
+        assert_eq!((saved.dictation, saved.dictation_language.as_str(), saved.branch_prefix.as_str()), (true, "", "me/"));
+        let mut odd: Preferences = serde_json::from_str(r#"{"dictation": false, "dictation_language": "../nl"}"#).unwrap();
+        assert!(odd.validate(&[]).is_err());
+        assert!(odd.repair(&[]));
+        assert_eq!((odd.dictation, odd.dictation_language.as_str()), (false, ""));
+    }
+
+    #[test]
     fn settings_from_before_tool_calls_could_be_hidden_show_them_all() {
         let saved: Preferences = serde_json::from_str(r#"{"appearance": "dark", "diff_layout": "side_by_side"}"#).unwrap();
         assert_eq!((saved.tool_calls.as_str(), saved.diff_layout.as_str()), ("all", "side_by_side"));
@@ -1218,5 +1255,24 @@ mod tests {
     fn very_long_instructions_are_rejected() {
         let preferences = Preferences { instructions: "x".repeat(10_001), ..Preferences::default() };
         assert!(preferences.validate(&[]).is_err());
+    }
+
+    #[test]
+    fn triggers_read_back_and_one_from_a_newer_vixen_is_kept_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("vixen-config-triggers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"smtp_port": 2600}"#).unwrap();
+        assert!(Config::load(&path).triggers.is_empty(), "settings from before there were triggers");
+
+        let known = r#"{"id":"a","name":"Bugs","project_id":"shop","prompt":"Fix it.","when":"github_issue","label":"bug","daily_limit":5,"on":true,"since":"2026-12-25T10:00:00+01:00","round":3,"armed":true,"seen":["12"]}"#;
+        let newer = r#"{"id":"b","when":"full_moon"}"#;
+        std::fs::write(&path, format!(r#"{{"triggers": [{known}, {newer}]}}"#)).unwrap();
+        let config = Config::load(&path);
+        assert_eq!(config.triggers.iter().map(|trigger| (trigger.picked.id.as_str(), trigger.round)).collect::<Vec<_>>(), [("a", 3)]);
+        config.try_save().unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((&saved["triggers"][0]["seen"][0], &saved["triggers"][1]["when"]), (&"12".into(), &"full_moon".into()));
     }
 }

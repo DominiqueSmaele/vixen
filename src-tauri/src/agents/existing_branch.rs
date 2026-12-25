@@ -226,11 +226,12 @@ impl AgentManager {
     pub(super) async fn read_its_pull_request(&self, id: &str, prompt: String) -> (String, Option<String>) {
         let Ok(Some(url)) = self.with_agent(id, |saved| saved.agent.pull_request.clone().filter(|_| saved.agent.existing_branch)) else { return (prompt, None) };
         let (launch, lookup) = (self.launch.clone(), url.clone());
+        let order = super::new_token();
         let asked = tokio::task::spawn_blocking(move || pull_request::ask(launch.wait(), &lookup)).await.map_err(|e| e.to_string()).and_then(|asked| asked);
         let (prompt, title, notice) = match asked {
             Ok((view, inline)) => {
                 // What it's told now isn't news to it later.
-                let text = self.update(id, |saved| pull_request::introduce(&url, &view, &inline, &mut saved.agent.pull_request_watch)).unwrap_or_default();
+                let text = self.update(id, |saved| pull_request::introduce(order, &url, &view, &inline, &mut saved.agent.pull_request_watch)).unwrap_or_default();
                 let title = view["title"].as_str().map(str::trim).filter(|title| !title.is_empty()).map(str::to_string);
                 let notice = Entry::Notice { text: format!("Read the pull request “{}” for the agent.", title.as_deref().unwrap_or(&url)), is_error: false };
                 (format!("{prompt}\n\n{text}"), title, notice)

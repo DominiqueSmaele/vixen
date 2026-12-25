@@ -74,7 +74,7 @@ function archivedNote(task: ArchivedTask): string {
 /** The archived task in the shape the conversation view draws: nothing runs. */
 function asAgentView(task: ArchivedTask): AgentView {
     const { text: _text, branch_exists: _branchExists, with_its_task: _withItsTask, ...agent } = task;
-    return { ...agent, pending_permissions: 0, running: false, dev_server: false, runtime: null };
+    return { ...agent, pending_permissions: 0, running: false, summarizing: false, dev_server: false, waits_to_continue: false, runtime: null };
 }
 
 /** The list without the task of this id, for when it's restored or deleted. */

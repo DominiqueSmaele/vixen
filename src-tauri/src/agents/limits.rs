@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn the_last_known_usage_tells_the_reset_when_claude_code_did_not() {
-        let window = |resets_at, status: &str| Some(Window { utilization: 1.0, resets_at, status: status.into() });
+        let window = |resets_at, status: &str| Some(Window { utilization: 1.0, resets_at, status: status.into(), reported_at: None });
         assert_eq!(limit_in(&Usage { session: window(5, "rejected"), weekly: window(9, "allowed") }), Some(limit(5)));
         assert_eq!(limit_in(&Usage { session: window(5, "rejected"), weekly: window(9, "rejected") }), Some(limit(9)));
         assert_eq!(limit_in(&Usage { session: window(5, "allowed_warning"), weekly: None }), None);

@@ -84,6 +84,7 @@ async fn files_sent_while_the_agent_works_and_ones_that_share_a_name_are_all_kep
     assert_eq!(std::fs::read_to_string(&kept[1].path).unwrap(), "two");
     assert!(!fixture.test.root.join("data/agents/evil.json").exists());
     fixture.wait_until(|| told(&fixture).iter().any(|message| message.contains("Look at the attached files.") && message.contains("app-2.log"))).await;
+    assert_eq!(typed_by_user(&fixture.manager.transcript(&id).unwrap()).last(), Some(&Some(false)), "the words are Vixen's, so the arrow keys don't bring them back");
 }
 
 #[tokio::test]
@@ -276,8 +277,8 @@ async fn a_redo_tells_of_the_same_files_without_saving_them_again() {
 fn a_conversation_from_before_any_file_could_be_attached_loads_and_saves_as_it_was() {
     let old = r#"{"kind":"user","text":"Like this","images":["/data/attachments/a1/1.png"]}"#;
     let entry: Entry = serde_json::from_str(old).unwrap();
-    assert_eq!(entry, Entry::User { text: "Like this".into(), images: vec!["/data/attachments/a1/1.png".into()], files: Vec::new() });
+    assert_eq!(entry, Entry::User { text: "Like this".into(), images: vec!["/data/attachments/a1/1.png".into()], files: Vec::new(), typed_by_user: None });
     assert_eq!(serde_json::to_string(&entry).unwrap(), old);
     let older: Entry = serde_json::from_str(r#"{"kind":"user","text":"Hi"}"#).unwrap();
-    assert_eq!(older, Entry::User { text: "Hi".into(), images: Vec::new(), files: Vec::new() });
+    assert_eq!(older, Entry::User { text: "Hi".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None });
 }

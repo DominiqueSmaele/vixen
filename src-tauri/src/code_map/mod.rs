@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The largest file the map reads: bigger ones are data or generated, not code to find one's way in.
-const MAX_FILE_BYTES: u64 = 512 * 1024;
+pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 /// The most files one map holds; a project with more is mapped up to there, in path order.
 const MAX_FILES: usize = 40_000;
 /// Raised whenever what the map takes from a file changes, so maps saved before are read again.

@@ -65,6 +65,8 @@ pub enum Event {
     },
     /// How much of the Claude plan's session and weekly limits is used.
     Usage(Usage),
+    /// The same of the Codex plan.
+    CodexUsage(Usage),
     /// Whether the Claude plan still lets this agent work: the limit it's at, or None when
     /// it's under them all.
     PlanLimit(Option<PlanLimit>),
@@ -72,6 +74,9 @@ pub enum Event {
     LimitReached,
     /// How full the conversation is now.
     Context(Context),
+    /// Whether the conversation is being summarized right now, which takes up to minutes. False
+    /// also when that failed; `Compacted` alone ends it as well.
+    Compacting(bool),
     /// The conversation was summarized to make room, and goes on from the summary.
     Compacted,
     /// A line for the user from Vixen's engine, such as a provider's error.
@@ -149,6 +154,10 @@ pub struct Window {
     pub resets_at: i64,
     /// "allowed", "`allowed_warning`" or "rejected".
     pub status: String,
+    /// When Vixen heard it, in Unix seconds. Unknown in what older versions saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reported_at: Option<i64>,
 }
 
 /// The plan usage Claude Code reports with every turn.
@@ -191,6 +200,7 @@ fn window(value: &Value) -> Option<Window> {
         utilization: value["utilization"].as_f64()?.clamp(0.0, 1.0),
         resets_at: value["resetsAt"].as_i64().or_else(|| value["resets_at"].as_i64())?,
         status: value["status"].as_str().unwrap_or("allowed").to_string(),
+        reported_at: None,
     })
 }
 
@@ -216,6 +226,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             requested.into_iter().chain(partial_message(&value["event"])).collect()
         }
         Some("system") if value["subtype"] == "compact_boundary" => vec![Event::Compacted],
+        Some("system") if value["subtype"] == "status" => compacting(&value).into_iter().collect(),
         Some("control_response") => context_answer(&value["response"]["response"]).into_iter().collect(),
         Some("assistant") => message_id(&value)
             .into_iter()
@@ -288,6 +299,15 @@ fn partial_message(event: &Value) -> Option<Event> {
 fn context_after(usage: &Value) -> Option<Event> {
     let tokens = Tokens::from_anthropic(usage);
     (tokens.prompt() > 0).then(|| Event::Context(Context { used: tokens.prompt() + tokens.output, limit: None }))
+}
+
+/// Whether a status line of Claude Code says it starts or stops summarizing the conversation. Its
+/// other statuses, such as `requesting`, say nothing about that: the summary is a request too.
+fn compacting(status: &Value) -> Option<Event> {
+    if status["status"] == "compacting" {
+        return Some(Event::Compacting(true));
+    }
+    status["compact_result"].is_string().then_some(Event::Compacting(false))
 }
 
 /// Claude Code's answer to `context_request`. Its answers to other requests, and a version that
@@ -400,6 +420,10 @@ pub enum Entry {
         /// Other files attached to it. None in conversations from before any file could be.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<super::AttachedFile>,
+        /// Whether the user typed this text, rather than Vixen or a lead agent writing it or a
+        /// reply being redone. None in conversations saved before Vixen kept it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed_by_user: Option<bool>,
     },
     Assistant {
         text: String,
@@ -523,9 +547,11 @@ impl Transcript {
             event,
             Event::Init { .. }
                 | Event::Usage(_)
+                | Event::CodexUsage(_)
                 | Event::PlanLimit(_)
                 | Event::LimitReached
                 | Event::Context(_)
+                | Event::Compacting(_)
                 | Event::TextRestart
                 | Event::Requested
                 | Event::ThinkingDelta(_)
@@ -536,9 +562,11 @@ impl Transcript {
         match event {
             Event::Init { .. }
             | Event::Usage(_)
+            | Event::CodexUsage(_)
             | Event::PlanLimit(_)
             | Event::LimitReached
             | Event::Context(_)
+            | Event::Compacting(_)
             | Event::Requested
             | Event::RunningTotal { .. }
             | Event::Message { .. } => None,
@@ -798,8 +826,8 @@ mod tests {
             parse_line(line),
             vec![
                 Event::Usage(Usage {
-                    session: Some(Window { utilization: 0.27, resets_at: 1_797_339_600, status: "allowed".into() }),
-                    weekly: Some(Window { utilization: 0.15, resets_at: 1_797_814_800, status: "allowed_warning".into() }),
+                    session: Some(Window { utilization: 0.27, resets_at: 1_797_339_600, status: "allowed".into(), reported_at: None }),
+                    weekly: Some(Window { utilization: 0.15, resets_at: 1_797_814_800, status: "allowed_warning".into(), reported_at: None }),
                 }),
                 Event::PlanLimit(None),
             ]
@@ -893,7 +921,7 @@ mod tests {
     #[test]
     fn a_streamed_thought_finishes_with_its_duration_when_the_text_begins() {
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: "Is 391 prime?".into(), images: Vec::new(), files: Vec::new() });
+        transcript.push(Entry::User { text: "Is 391 prime?".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None });
         assert_eq!(transcript.apply(&Event::ThinkingDelta(String::new()), "/w"), Some(1));
         assert_eq!(transcript.apply(&Event::ThinkingDelta("391 is ".into()), "/w"), Some(1));
         assert_eq!(transcript.apply(&Event::ThinkingDelta("17 × 23".into()), "/w"), Some(1));
@@ -918,7 +946,7 @@ mod tests {
     #[test]
     fn a_hidden_thought_keeps_no_text_but_still_its_time() {
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: "Go".into(), images: Vec::new(), files: Vec::new() });
+        transcript.push(Entry::User { text: "Go".into(), images: Vec::new(), files: Vec::new(), typed_by_user: None });
         transcript.apply(&Event::ThinkingDelta(String::new()), "/w");
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(transcript.apply(&Event::Thinking(String::new()), "/w"), Some(1));
@@ -1029,6 +1057,16 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_says_while_it_summarizes_the_conversation() {
+        // Recorded from Claude Code 2.1.358.
+        let status = |rest: &str| parse_line(&format!(r#"{{"type":"system","subtype":"status",{rest},"session_id":"s"}}"#));
+        assert_eq!(status(r#""status":"compacting""#), [Event::Compacting(true)]);
+        assert_eq!(status(r#""status":null,"compact_result":"failed","compact_error":"Not enough messages to compact.""#), [Event::Compacting(false)]);
+        assert!(status(r#""status":"requesting""#).is_empty(), "a request says nothing about it");
+        assert!(status(r#""status":null"#).is_empty());
+    }
+
+    #[test]
     fn ignores_sub_agent_messages_noise_and_garbage() {
         let sub_agent = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"inside"}]},"parent_tool_use_id":"toolu_9"}"#;
         assert!(parse_line(sub_agent).is_empty());
@@ -1073,6 +1111,12 @@ mod tests {
         transcript.apply(&Event::ToolResult { tool_use_id: "t2".into(), output: "make: *** No targets.".into(), is_error: true }, "/w");
         let errors: Vec<bool> = transcript.entries.iter().filter_map(|entry| if let Entry::Tool { is_error, .. } = entry { Some(*is_error) } else { None }).collect();
         assert_eq!(errors, [false, true]);
+    }
+
+    #[test]
+    fn a_message_from_before_vixen_kept_who_typed_it_still_loads() {
+        let Entry::User { text, typed_by_user, .. } = serde_json::from_str::<Entry>(r#"{"kind": "user", "text": "Fix it"}"#).unwrap() else { panic!() };
+        assert_eq!((text.as_str(), typed_by_user), ("Fix it", None));
     }
 
     #[test]

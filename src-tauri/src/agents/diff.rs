@@ -1,6 +1,9 @@
 //! Parses `git diff` output into files, hunks and numbered lines for the diff view.
 
+use std::collections::{BTreeMap, HashMap};
+
 use serde::Serialize;
+use sha1_smol::Sha1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +46,9 @@ pub struct FileDiff {
     pub additions: u32,
     pub deletions: u32,
     pub hunks: Vec<Hunk>,
+    /// Stands for all git says of this file's changes, contents included: it's another one as
+    /// soon as they change. A file marked as viewed is marked with it.
+    pub fingerprint: String,
 }
 
 /// What the diff view shows: the agent's changes, and which files they are of.
@@ -53,6 +59,8 @@ pub struct AgentDiff {
     /// The files shown (`git::fingerprint`), which merging gets back: it merges only these.
     /// Empty when there's no worktree yet.
     pub fingerprint: String,
+    /// The files marked as viewed: by path, the fingerprint of the changes the user saw.
+    pub viewed: BTreeMap<String, String>,
 }
 
 pub fn parse(diff: &str) -> Vec<FileDiff> {
@@ -62,7 +70,7 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let path = header_path(rest);
-            files.push(FileDiff { path, old_path: None, status: FileStatus::Modified, binary: false, additions: 0, deletions: 0, hunks: Vec::new() });
+            files.push(FileDiff { path, old_path: None, status: FileStatus::Modified, binary: false, additions: 0, deletions: 0, hunks: Vec::new(), fingerprint: String::new() });
             continue;
         }
         let Some(file) = files.last_mut() else { continue };
@@ -121,7 +129,24 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
         hunk.lines.push(Line { kind, text: text.to_string(), old_number: old, new_number: new });
     }
 
+    fingerprint_files(&mut files, diff);
     files
+}
+
+/// Give each file its fingerprint: the hash of its part of `diff`. A path with two parts, as when
+/// a file became a link, has one of both.
+fn fingerprint_files(files: &mut [FileDiff], diff: &str) {
+    let first = diff.starts_with("diff --git ").then_some(0);
+    // Inside a file's part every line starts with something else, whatever the file holds.
+    let starts: Vec<usize> = first.into_iter().chain(diff.match_indices("\ndiff --git ").map(|(at, _)| at + 1)).collect();
+    let mut hashes: HashMap<String, Sha1> = HashMap::new();
+    for (index, (file, start)) in files.iter().zip(&starts).enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(diff.len());
+        hashes.entry(file.path.clone()).or_default().update(&diff.as_bytes()[*start..end]);
+    }
+    for file in files {
+        file.fingerprint = hashes.get(&file.path).map(|hash| hash.digest().to_string()).unwrap_or_default();
+    }
 }
 
 /// The path in a `diff --git a/<path> b/<path>` line. Both halves are the same path, except for
@@ -298,6 +323,45 @@ deleted file mode 100644
 ";
         let paths: Vec<String> = parse(diff).into_iter().map(|file| file.path).collect();
         assert_eq!(paths, ["docs/a b/c.md", "café/naïve.txt", "say \"hi\"\t.txt", "été.txt"]);
+    }
+
+    /// The fingerprints of `diff`'s files, in order.
+    fn fingerprints(diff: &str) -> Vec<String> {
+        parse(diff).into_iter().map(|file| file.fingerprint).collect()
+    }
+
+    #[test]
+    fn only_the_file_whose_changes_differ_gets_another_fingerprint() {
+        let before = fingerprints(DIFF);
+        assert_eq!(before.iter().collect::<std::collections::HashSet<_>>().len(), 5, "each file has its own");
+        assert_eq!(before, fingerprints(DIFF), "the same changes, the same fingerprints");
+
+        let after = fingerprints(&DIFF.replace("+hello", "+hello there"));
+        let changed: Vec<usize> = (0..5).filter(|&at| before[at] != after[at]).collect();
+        assert_eq!(changed, [1]);
+
+        let without_first = &DIFF[DIFF.find("diff --git a/notes.txt").unwrap()..];
+        assert_eq!(fingerprints(without_first), before[1..], "other files coming or going don't matter");
+    }
+
+    #[test]
+    fn changes_that_show_no_line_change_the_fingerprint_too() {
+        let image = |blob: &str| format!("diff --git a/logo.png b/logo.png\nindex 1111111..{blob} 100644\nBinary files a/logo.png and b/logo.png differ\n");
+        assert_ne!(fingerprints(&image("2222222")), fingerprints(&image("3333333")));
+        let ending = DIFF.replace("\\ No newline at end of file\n", "");
+        assert_ne!(fingerprints(DIFF)[0], fingerprints(&ending)[0]);
+    }
+
+    #[test]
+    fn a_file_that_became_a_link_has_one_fingerprint_for_both_its_parts() {
+        let diff = |target: &str| {
+            format!(
+                "diff --git a/a b/a\ndeleted file mode 100644\n--- a/a\n+++ /dev/null\n@@ -1 +0,0 @@\n-text\ndiff --git a/a b/a\nnew file mode 120000\n--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+{target}\n"
+            )
+        };
+        let [removed, added] = &fingerprints(&diff("b"))[..] else { panic!("two parts") };
+        assert_eq!(removed, added);
+        assert_ne!(*removed, fingerprints(&diff("c"))[0]);
     }
 
     #[test]

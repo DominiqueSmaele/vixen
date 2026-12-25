@@ -14,6 +14,7 @@ echo "token ${VIXEN_MCP_TOKEN-unset}" >> "$log"
 echo "cwd $PWD" >> "$log"
 turns=0
 finish() {
+  printf '%s\n' '{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":'$((turns * 10))',"windowDurationMins":300,"resetsAt":4102444800},"secondary":null}}}'
   printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"msg-'$turns'","delta":"'"$1"'"}}'
   printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-'$turns'","text":"'"$1"'"},"threadId":"thread-1","turnId":"'$turn'"}}'
   printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-1","turnId":"'$turn'","tokenUsage":{"total":{"inputTokens":'$((turns * 1000))',"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":'$((turns * 10))'},"last":{"inputTokens":1000,"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":10}}}}'
@@ -182,6 +183,19 @@ async fn a_codex_agent_answers_and_streams_a_tool_call_in_its_worktree() {
     let turn = sent.iter().find(|message| message["method"] == "turn/start").unwrap();
     assert_eq!(turn["params"]["effort"], "high");
     assert_eq!(turn["params"]["input"][0]["text"], "please-run the listing");
+}
+
+#[tokio::test]
+async fn codexs_plan_usage_is_kept_apart_from_claudes_and_across_restarts() {
+    let fixture = Fixture::new("codex-usage");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "please-run the listing", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let used = |manager: &AgentManager| manager.codex_usage().and_then(|usage| usage.session).map(|window| window.utilization);
+    assert_eq!((used(&fixture.manager), fixture.manager.usage()), (Some(0.1), None));
+    assert!(fixture.host.events.lock().unwrap().iter().any(|(event, _)| event == "codex-usage-changed"));
+    let reopened = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    assert_eq!((used(&reopened), reopened.usage()), (Some(0.1), None));
 }
 
 #[tokio::test]

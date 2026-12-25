@@ -3,15 +3,20 @@
 
 import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
+import { browserIsOpen, focusBrowser, focusedInBrowser, mountBrowser, setBrowserOpen } from './browser-pane.ts';
 import * as Comparisons from './comparisons-logic.ts';
 import { drawComparisons } from './comparisons.ts';
 import { hiddenLabel, type ShownDiff } from './diff-logic.ts';
+import { cancelDictation, dictateOnlyIn, dictationButtonHtml, toggleDictation } from './dictation.ts';
 import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespaceAsked } from './diff.ts';
 import * as Attachments from './attachments.ts';
 import { attachable, fileSize } from './attachments-logic.ts';
 import { look } from './look.ts';
-import { closeFile, drawFile, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
+import { canEdit } from './edit-file-logic.ts';
+import { rememberScroll, withoutUnsaved, worktreeGone } from './edit-file.ts';
+import { closeFile, drawFile, editButtonHtml, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
 import { Archive } from './archive-logic.ts';
+import { continuable } from './continue-logic.ts';
 import * as Hold from './hold-logic.ts';
 import { closeFind, openFind, refreshFind } from './find.ts';
 import * as Title from './title-logic.ts';
@@ -19,11 +24,14 @@ import { envEditorNote } from './env-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
 import { type Item, Palette } from './palette-logic.ts';
+import { type Recall, recalledText, sentMessages, stepRecall } from './recall-logic.ts';
 import { scheduleFromComposer } from './schedules.ts';
 import { selectMenuHtml } from './select-menu.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
 import { actionMenuEntries, actionPressed, actionsSectionHtml, editActions, listedFor, loadRuns, runAction } from './actions.ts';
 import { currentShortcuts, giveUpKeys, shortcutTitle, showShortcuts } from './shortcuts.ts';
+import { pullRequestHtml, pullRequestSign } from './pull-request.ts';
+import * as PullRequest from './pull-request-logic.ts';
 import type { MenuEntry } from './context-menu.ts';
 import { ContextMenu } from './context-menu.ts';
 import type { AgentEntry } from './rust/AgentEntry.ts';
@@ -54,6 +62,7 @@ import { focusSettingsSearch } from './settings-search.ts';
 import { providerIcon } from './provider-icons.ts';
 import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
+import * as Viewed from './viewed-logic.ts';
 import { closeCommandMenu, commandMenuHtml, commandMenuKey, type CommandsFor, reopenCommandMenu, updateCommandMenu } from './commands.ts';
 import { ownAction, sideQuestion } from './commands-logic.ts';
 import {
@@ -109,10 +118,14 @@ type AgentState = {
     diffLoading: boolean;
     /** Why the last diff didn't load, for the agent in `diffFor`. */
     diffError: string | null;
+    /** The files marked as viewed, by agent. Read with its first diff; from then on the marks made here are the newest. */
+    viewed: Map<string, Map<string, string>>;
     expanded: Set<string>;
     /** Groups of tool calls shown whole though Settings hides calls, by the key `expanded` has: ⌘K went to one in it. */
     revealed: Set<string>;
     drafts: Record<string, string>;
+    /** The earlier message ↑ put in the open task's message box, until it's edited or sent. It's no draft. */
+    recall: Recall | null;
     search: string;
     panelOpen: boolean;
     /** The built-in terminal shows beside the conversation, or below it. */
@@ -178,9 +191,11 @@ const agentState: AgentState = {
     diffFor: null,
     diffLoading: false,
     diffError: null,
+    viewed: new Map(),
     expanded: new Set(),
     revealed: new Set(),
     drafts: {},
+    recall: null,
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
     terminalOpen: localStorage.getItem('vixen.terminal') === 'open',
@@ -375,6 +390,7 @@ function cardStatus(agent: AgentView): string {
     if (agent.status === 'preparing') return '<span class="card-status busy"><span class="spinner"></span> Setting up</span>';
     if (agent.status === 'queued') return `<span class="card-status">${agentIcons.clock} ${agent.after ? 'Waiting' : 'Queued'}</span>`;
     if (agent.status === 'working') return '<span class="card-status busy"><span class="spinner"></span> Working</span>';
+    if (agent.waits_to_continue) return `<span class="card-status" title="Continues once there’s room">${agentIcons.clock} Waiting</span>`;
     if (agent.limit_wait) return `<span class="card-status" title="${escapeHtml(Agents.limitWaitLabel(agent.limit_wait))}">${agentIcons.clock} Waiting</span>`;
     if (agent.unseen) return `<span class="card-status ready">${agentIcons.checkCircle} Done</span>`;
     return `<span class="card-status">${escapeHtml(relativeTime(agent.updated_at))}</span>`;
@@ -391,6 +407,7 @@ function taskCard(agent: AgentView): string {
                 ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
                 ${agent.pinned ? `<span class="pin-hint" title="Pinned">${agentIcons.pin}</span>` : ''}
                 ${overlapHint(agent)}
+                ${pullRequestSign(agent)}
                 ${sideHint(agent)}
                 ${cardStatus(agent)}
             </span>
@@ -428,7 +445,37 @@ function familyHtml(family: Family): string {
     return taskCard(family.agent) + (family.children.length ? `<div class="task-children">${family.children.map(childCard).join('')}</div>` : '');
 }
 
+/** How many interrupted tasks Continue all is offered for; 0 when it isn't. */
+function interruptedCount(): number {
+    return continuable(
+        agentState.agents.filter((agent) => !agentState.removing.has(agent.id)),
+        withSideSpending,
+    );
+}
+
+/** The offer to continue every task Vixen closed on, above the list. */
+function renderContinueAll(): void {
+    const count = interruptedCount();
+    const bar = need('#continue-all');
+    bar.hidden = count === 0;
+    const html = count
+        ? `<span class="continue-all-text">${count} tasks were interrupted</span><button type="button" class="link-button" data-action="continue-all" title="Vixen closed while they worked">Continue all</button>`
+        : '';
+    // Only when it changed, so the button keeps the keyboard's focus.
+    if (bar.dataset.count !== String(count)) bar.innerHTML = html;
+    bar.dataset.count = String(count);
+}
+
+/** Continue every interrupted task, and say which couldn't. */
+function continueAll(): Promise<void> {
+    return once('continue-all', async () => {
+        const refused = await call<string | null>('continue_all_agents');
+        if (refused) toast(refused, 'error');
+    });
+}
+
 function renderTaskList(): void {
+    renderContinueAll();
     const list = need('#task-list');
     const groups = need('#task-groups');
     groups.innerHTML = '';
@@ -539,10 +586,13 @@ function archivedCard(task: ArchivedTask): string {
 // ---- Main pane -------------------------------------------------------------------
 
 function renderAgentMain(): void {
+    dictateOnlyIn(shownComposerKey());
     renderSide();
     const place = commentBoxPlace();
+    rememberScroll();
     const main = need('#agent-main');
     const agent = selectedAgent();
+    if (agentState.recall?.taskId !== agent?.id) agentState.recall = null;
 
     if (agentState.projects.length === 0) {
         main.innerHTML = `
@@ -567,7 +617,8 @@ function renderAgentMain(): void {
     }
 
     const project = projectOf(agent);
-    const { panel, terminal, file } = besideShown(agent);
+    const { panel, terminal, file, browser } = besideShown(agent);
+    const typingInBrowser = focusedInBrowser();
     main.innerHTML = `
         <header class="topbar" data-tauri-drag-region>
             <div class="crumbs" data-tauri-drag-region>
@@ -580,6 +631,7 @@ function renderAgentMain(): void {
             </div>
             <div class="toolbar">
                 <div class="segmented segmented-icons" id="view-tabs">${viewTabsHtml(agent)}</div>
+                <button class="icon-button ${browser ? 'active' : ''}" data-action="toggle-browser" ${shortcutTitle('Browser', 'browser')}>${agentIcons.globe}</button>
                 <button class="icon-button ${terminal ? 'active' : ''}" data-action="toggle-terminal" ${shortcutTitle('Terminal', 'terminal')}>${agentIcons.terminal}</button>
                 <button class="icon-button ${panel ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
             </div>
@@ -594,10 +646,14 @@ function renderAgentMain(): void {
                 ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line"></div>${composerHtml(agent)}</div>` : ''}
             </div>
             ${file ? '<aside class="file-panel" id="file-panel"></aside>' : ''}
+            ${browser ? '<aside class="browser-panel" id="browser-panel"></aside>' : ''}
             </div>
             ${terminal ? `<aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
         </div>`;
     renderTerminalPanel(agent);
+    const browserPanel = $('#browser-panel');
+    if (browserPanel) mountBrowser(agent.id, browserPanel);
+    if (typingInBrowser?.isConnected) typingInBrowser.focus({ preventScroll: true });
     drawFile(diffsShown());
     shownStatusLine = '';
     renderStatusLine();
@@ -613,12 +669,29 @@ function renderAgentMain(): void {
 }
 
 /**
- * What shows around a task's conversation. An open file takes the place of the worktree panel, and
- * of a terminal on the side: three columns leave none enough room. Both come back once it's closed.
+ * What shows around a task's conversation. An open file or the browser takes the place of the
+ * worktree panel, and of a terminal on the side: three columns leave none enough room. A file
+ * also covers the browser. What was covered comes back once the other is closed.
  */
-function besideShown(agent: AgentView): { panel: boolean; terminal: boolean; file: boolean } {
+function besideShown(agent: AgentView): { panel: boolean; terminal: boolean; file: boolean; browser: boolean } {
     const file = fileIsOpen(agent.id);
-    return { file, panel: agentState.panelOpen && !file, terminal: agentState.terminalOpen && (agentState.terminalBelow || !file) };
+    const browser = browserIsOpen(agent.id) && !file;
+    const free = !file && !browser;
+    return { file, browser, panel: agentState.panelOpen && free, terminal: agentState.terminalOpen && (agentState.terminalBelow || free) };
+}
+
+/** Make room beside the conversation for the panel or the terminal. */
+function clearBeside(agent: AgentView | null): void {
+    closeFile();
+    if (agent) setBrowserOpen(agent.id, false);
+}
+
+function showBrowser(agent: AgentView, open: boolean): void {
+    if (open) closeFile();
+    setBrowserOpen(agent.id, open);
+    renderAgentMain();
+    if (open) focusBrowser(agent.id);
+    else $<HTMLTextAreaElement>('#agent-input')?.focus();
 }
 
 /** The selected task's changes, once they're loaded. */
@@ -750,13 +823,18 @@ function forkedFromHtml(agent: AgentView): string {
         : `<span class="crumb-fork" title="“${escapeHtml(source.title)}” is gone">${label}</span>`;
 }
 
+/** What agent `id`'s message box holds: the message being recalled, or else its draft. */
+function messageShown(id: string): string {
+    return recalledText(agentState.recall, id) ?? agentState.drafts[id] ?? '';
+}
+
 function composerHtml(agent: AgentView): string {
     const placeholder = isBusy(agent) ? 'Add to this task…' : 'Ask a follow-up…';
     return `
         <form class="composer" id="agent-composer">
             ${commandMenuHtml()}
             ${attachmentsHtml(agent.id)}
-            <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
+            <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(messageShown(agent.id))}</textarea>
             <div class="composer-bar">
                 <div class="composer-options">${attachButtonHtml()}</div>
                 <div class="composer-actions">
@@ -764,6 +842,7 @@ function composerHtml(agent: AgentView): string {
                     <span id="context-slot">${contextMeterHtml(agent)}</span>
                     <span id="permission-slot">${permissionChipHtml(agent)}</span>
                     <span id="model-slot">${modelPickerHtml(agent)}</span>
+                    <span id="dictation-slot">${dictationButtonHtml()}</span>
                     <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
                 </div>
             </div>
@@ -796,7 +875,7 @@ function contextMenuHtml(agent: AgentView, meter: Agents.ContextMeter): string {
         <div class="dropdown-menu context-menu-panel" role="dialog" aria-label="Context">
             <div class="context-head"><strong>Context</strong><span>${escapeHtml(meter.used)}</span></div>
             ${bar}
-            <p>What the agent remembers of this chat. Summarized automatically when full.</p>
+            <p>${agent.summarizing ? 'Being summarized now, to make room. The agent goes on after it.' : 'What the agent remembers of this chat. Once full, it’s summarized before the agent’s next step.'}</p>
             ${waits === null ? '' : `<button type="button" class="button" data-summarize="1" ${waits ? 'disabled' : ''} title="${escapeHtml(waits)}">Summarize Now</button>`}
         </div>`;
 }
@@ -806,6 +885,11 @@ async function summarizeChat(agent: AgentView): Promise<void> {
     agentState.openMenu = null;
     renderPickers();
     await once(`send:${agent.id}`, () => call('send_to_agent', { id: agent.id, text: '/compact', images: [] }));
+}
+
+/** Whether the Claude limit is what a waiting task waits for. */
+function limitHolds(agent: AgentView): boolean {
+    return Agents.heldByLimitUntil(agent, agentState.agents, Settings.parseChoice(agentState.defaultModel).provider, undefined, claudeAccounts()) !== null;
 }
 
 function statusLineHtml(agent: AgentView): string {
@@ -824,14 +908,13 @@ function statusLineHtml(agent: AgentView): string {
         case 'queued': {
             const first = agent.after ? agentState.agents.find((candidate) => candidate.id === agent.after) : null;
             const archivedFirst = agent.after ? agentState.archived.find((candidate) => candidate.id === agent.after) : null;
-            const limited = Agents.heldByLimitUntil(agent, agentState.agents, Settings.parseChoice(agentState.defaultModel).provider, undefined, claudeAccounts()) !== null;
             const why = agent.after
                 ? first
                     ? `Starts once “${escapeHtml(first.title)}” is merged`
                     : archivedFirst
                       ? `Waits for “${escapeHtml(archivedFirst.title)}”, which is archived`
                       : 'The task it waited for was discarded'
-                : limited
+                : limitHolds(agent)
                   ? 'Starts once the Claude limit resets'
                   : 'Starts when another agent finishes';
             return `<div class="status-line">${agentIcons.clock} ${why}<button class="link-button" data-action="start-now">Start now</button></div>`;
@@ -861,6 +944,10 @@ function statusLineHtml(agent: AgentView): string {
             if (ending) {
                 return `<div class="status-line">${agentIcons.pullRequest} ${escapeHtml(ending)}<button class="link-button" data-action="archive">Archive</button></div>`;
             }
+            if (agent.waits_to_continue) {
+                const why = limitHolds(agent) ? 'Continues once the Claude limit resets' : 'Continues when another agent finishes';
+                return `<div class="status-line">${agentIcons.clock} ${why}<button class="link-button" data-action="continue">Continue now</button></div>`;
+            }
             return agent.interrupted
                 ? `<div class="status-line">${agentIcons.clock} Vixen closed while this agent was working.<button class="link-button" data-action="continue">Continue</button></div>`
                 : '';
@@ -886,6 +973,7 @@ function sidePanelHtml(agent: AgentView): string {
         ${appSectionHtml(agent, ready)}
         ${actionsSectionHtml(agent)}
         ${standingHtml(agent)}
+        ${looking ? '' : pullRequestHtml(agent, canFinishNow(agent))}
         <div class="panel-section">
             ${looking ? '' : worktreeRowsHtml(agent, finish, totals)}
             <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
@@ -911,7 +999,7 @@ function savedRowHtml(agent: AgentView): string {
     return `<div class="panel-row static" id="panel-code-map-saved" title="Code the chat left out, counted with every request like Tokens.">${agentIcons.codeMap}<span>Saved</span><span class="panel-value">${escapeHtml(saved)}</span></div>`;
 }
 
-/** The branch, finishing, pull request and changes: only once the agent has a worktree. */
+/** The branch, finishing and changes: only once the agent has a worktree. */
 function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<typeof Agents.diffTotals> | null): string {
     const changed = totals && (totals.additions || totals.deletions);
     const compared = comparisonsOf(agent).length;
@@ -919,7 +1007,6 @@ function worktreeRowsHtml(agent: AgentView, finish: boolean, totals: ReturnType<
             <div class="panel-row static" title="${escapeHtml(agent.branch)}, branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
             ${belowRowHtml(agent)}
             ${finishRowHtml(agent, finish)}
-            ${agent.pull_request ? `<a class="panel-row" href="#" data-href="${escapeHtml(agent.pull_request)}" title="${escapeHtml(agent.pull_request)}">${agentIcons.pullRequest}<span>Pull request</span><span class="panel-value">${escapeHtml(Agents.pullRequestLabel(agent))}</span></a>` : ''}
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${changed ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : totals ? 'None' : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
             </button>
@@ -976,7 +1063,8 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
             return openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit);
         case 'app':
             return [
-                { label: 'Preview', disabled: !agent.base_commit, run: run('preview') },
+                { label: 'Preview Beside Chat', disabled: !agent.base_commit, run: () => showBrowser(agent, true) },
+                { label: 'Preview in Your Browser', disabled: !agent.base_commit, run: run('preview') },
                 { label: 'Show Logs', disabled: !agent.base_commit, run: run('dev-logs') },
                 { label: 'Stop App', hidden: !agent.dev_server, run: run('dev-stop') },
             ];
@@ -1140,7 +1228,7 @@ async function openDevLogs(agent: AgentView): Promise<void> {
         title: `${agent.title} · app`,
         subtitle: view.command ? `$ ${view.command}` : 'No dev command: set one in the project settings',
         lines: view.logs,
-        empty: "The app isn't running. Press Preview to start it.",
+        empty: "The app isn't running. Open its preview to start it.",
     });
 }
 
@@ -1827,6 +1915,7 @@ async function scheduleTyped(): Promise<void> {
     const project = newTaskProject();
     if (!project) return;
     const input = $<HTMLTextAreaElement>('#new-agent-input');
+    cancelDictation();
     const saved = await scheduleFromComposer(project.id, input?.value ?? '', agentState.projects);
     if (saved && input) {
         input.value = '';
@@ -1959,6 +2048,7 @@ function renderNewTask(main: HTMLElement): void {
                     </div>
                     <div class="composer-actions">
                         <span id="model-slot">${modelPickerHtml(null)}</span>
+                        <span id="dictation-slot">${dictationButtonHtml()}</span>
                         <button class="send-button" type="submit" title="Start (Enter)">${agentIcons.send}</button>
                     </div>
                 </div>
@@ -2412,7 +2502,7 @@ const activityChecks = new Map<string, ReturnType<typeof setTimeout>>();
  * lasted a moment, so quick tool calls don't flash by.
  */
 function shownActivity(agent: AgentView, entries: Entry[]): Agents.Activity | null {
-    const doing = Agents.activity(entries, agent.status);
+    const doing = Agents.activity(entries, agent.status, agent.summarizing);
     if (!doing) {
         delete agentState.shown[agent.id];
         return null;
@@ -2580,9 +2670,16 @@ function renderDiff({ focusComment = false, place = commentBoxPlace() }: { focus
         return;
     }
     const totals = Agents.diffTotals(files);
-    // Keep the place and the files the user folded or opened across the redraw.
+    const marks = marksOf(agent.id);
+    // Keep the place, the files the user folded or opened, and the checkbox with the keyboard across the redraw.
     const scroll = body.scrollTop;
-    const opened = new Map([...body.querySelectorAll<HTMLDetailsElement>('details.diff-file')].map((file) => [file.querySelector('summary')?.dataset.path, file.open]));
+    const before = new Map(
+        [...body.querySelectorAll<HTMLDetailsElement>('details.diff-file')].map((file) => [
+            file.querySelector('summary')?.dataset.path,
+            { open: file.open, viewed: file.dataset.viewed === 'true' },
+        ]),
+    );
+    const focused = document.activeElement instanceof HTMLInputElement ? document.activeElement.dataset.viewedPath : undefined;
     drawnSideBySide = sideBySideIn(body);
     diffWidth.disconnect();
     diffWidth.observe(body);
@@ -2592,21 +2689,28 @@ function renderDiff({ focusComment = false, place = commentBoxPlace() }: { focus
                 ${totals.files} ${totals.files === 1 ? 'file' : 'files'} changed
                 <span class="additions">+${totals.additions}</span>
                 <span class="deletions">−${totals.deletions}</span>
+                ${files.length ? `<span class="diff-viewed">${escapeHtml(Viewed.viewedLabel(marks, files))}</span>` : ''}
                 ${comments.length ? `<button class="button button-primary diff-send" data-action="send-comments">Send ${comments.length === 1 ? 'comment' : `${comments.length} comments`}</button>` : '<span class="diff-tip">Comment on a line with the + beside it</span>'}
                 <button class="button button-ghost" data-action="refresh-diff">Refresh</button>
             </div>
             ${hiddenHtml(hidden, agent.id)}
             ${stray}
-            ${shown.map((file) => fileDiffHtml(file, comments, drawnSideBySide)).join('')}
+            ${shown
+                .map((file) => {
+                    const mark = Viewed.markOf(marks, file.file);
+                    const lines = file.file.hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0);
+                    return fileDiffHtml(file, comments, drawnSideBySide, mark === 'viewed', Viewed.isOpen(mark, lines, before.get(file.file.path)));
+                })
+                .join('')}
         </div>`;
-    body.querySelectorAll<HTMLDetailsElement>('details.diff-file').forEach((file) => {
-        file.open = opened.get(file.querySelector('summary')?.dataset.path) ?? file.open;
-    });
     body.scrollTop = scroll;
+    if (focused !== undefined) viewedBox(body, focused)?.focus({ preventScroll: true });
 
     const box = body.querySelector<HTMLTextAreaElement>('#comment-input');
+    // Folded away with its file, it keeps its text but has no size and can't be typed in.
+    if (!box || box.closest('details:not([open])')) return;
     autosize(box);
-    if (!box || !(focusComment || place?.typing)) return;
+    if (!focusComment && !place?.typing) return;
     if (place?.typing) {
         // Lines that came or went above the box don't move it while it's typed in.
         body.scrollTop += box.getBoundingClientRect().top - place.top;
@@ -2664,24 +2768,77 @@ function addCommentHtml(file: FileDiff, line: Line): string {
     return `<button class="diff-comment-add" data-comment-path="${escapeHtml(file.path)}" data-comment-line="${spot.number}" data-comment-side="${spot.side}" data-comment-code="${escapeHtml(line.text)}" title="Comment on this line">+</button>`;
 }
 
-function fileDiffHtml(shown: ShownDiff, comments: DiffComment[], sideBySide: boolean): string {
+function fileDiffHtml(shown: ShownDiff, comments: DiffComment[], sideBySide: boolean, viewed: boolean, open: boolean): string {
     const { file, hidden } = shown;
-    const lineCount = file.hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0);
     const table = diffTableHtml(shown, sideBySide, {
         beside: (line) => addCommentHtml(file, line),
         under: (line) => lineCommentsHtml(file, line, comments),
     });
     return `
-        <details class="diff-file" ${lineCount <= 400 ? 'open' : ''}>
+        <details class="diff-file" data-viewed="${viewed}" ${open ? 'open' : ''}>
             <summary data-path="${escapeHtml(file.path)}">
                 <span class="diff-status ${file.status}">${fileStatusLetters[file.status]}</span>
                 <span class="diff-path mono">${file.old_path ? `${escapeHtml(file.old_path)} → ` : ''}${escapeHtml(file.path)}</span>
                 ${hidden ? `<span class="diff-tip" title="${escapeHtml(hiddenLabel(hidden))}">${hidden} hidden</span>` : ''}
+                <span class="diff-unsent">${escapeHtml(unsentOn(file, comments))}</span>
                 <span class="additions">+${file.additions}</span>
                 <span class="deletions">−${file.deletions}</span>
+                ${editButtonHtml(file)}
+                <label class="checkbox" ${shortcutTitle('Fold until it changes', 'view-file')}><input type="checkbox" data-viewed-path="${escapeHtml(file.path)}" data-fingerprint="${escapeHtml(file.fingerprint)}" ${viewed ? 'checked' : ''}> Viewed</label>
             </summary>
             ${table}
         </details>`;
+}
+
+/** What a file's header says, once it's folded, of the comments on it still to send. */
+function unsentOn(file: FileDiff, comments: DiffComment[]): string {
+    const draft = agentState.commentDraft;
+    return Viewed.unsentLabel(file, comments, draft?.agentId === selectedAgent()?.id ? draft : null);
+}
+
+/** Say on a file's header that the comment being written on it came or went: typing doesn't draw the changes again. */
+function showUnsent(box: HTMLElement): void {
+    const agent = selectedAgent();
+    const details = box.closest('.diff-file');
+    const label = details?.querySelector('.diff-unsent');
+    const path = details?.querySelector('summary')?.dataset.path;
+    const file = diffsShown()?.find((candidate) => candidate.path === path);
+    if (agent && label && file) label.textContent = unsentOn(shownDiff(file, agent.id).file, agentState.diffComments[agent.id] ?? []);
+}
+
+/** The files of task `id` marked as viewed. */
+function marksOf(id: string): Map<string, string> {
+    return agentState.viewed.get(id) ?? new Map<string, string>();
+}
+
+/** The Viewed checkbox of the file at `path`. */
+function viewedBox(body: HTMLElement, path: string): HTMLInputElement | null {
+    return body.querySelector<HTMLInputElement>(`[data-viewed-path="${CSS.escape(path)}"]`);
+}
+
+/** Mark a file as viewed with the `fingerprint` its changes had on screen, or take its mark away with null. */
+function setViewed(agent: AgentView, path: string, fingerprint: string | null): void {
+    const marks = new Map(marksOf(agent.id));
+    if (fingerprint === null) marks.delete(path);
+    else marks.set(path, fingerprint);
+    agentState.viewed.set(agent.id, marks);
+    renderDiff();
+    // Folded from further down, its header would be left above the window.
+    const body = $('#agent-body');
+    if (body) viewedBox(body, path)?.closest('summary')?.scrollIntoView({ block: 'nearest' });
+    void call('set_file_viewed', { id: agent.id, path, fingerprint });
+}
+
+/** Mark the file with the keyboard, or the first in sight that isn't viewed. */
+function markFileInSight(): void {
+    const body = $('#agent-body');
+    if (!body) return;
+    const files = [...body.querySelectorAll<HTMLElement>('details.diff-file')];
+    const places = files.map((file) => {
+        const { top, bottom } = file.getBoundingClientRect();
+        return { top, bottom, viewed: file.dataset.viewed === 'true', focused: file.contains(document.activeElement) };
+    });
+    files[Viewed.fileToMark(places, body.getBoundingClientRect())]?.querySelector<HTMLInputElement>('[data-viewed-path]')?.click();
 }
 
 /** The task's files as the Changes view draws them, and how many whitespace changes that leaves out. */
@@ -2740,6 +2897,8 @@ async function loadDiff(): Promise<void> {
             agentState.diffFingerprint = diff.fingerprint;
             agentState.diffFor = agent.id;
             agentState.diffError = null;
+            // Only the first time: a later answer may have left before the newest mark was made.
+            if (!agentState.viewed.has(agent.id)) agentState.viewed.set(agent.id, new Map(Object.entries(diff.viewed)));
         }
     } catch (error) {
         if (current()) {
@@ -3133,6 +3292,7 @@ function runOwnCommand(box: HTMLTextAreaElement): boolean {
     const question = sideQuestion(box.value) ?? '';
     closeCommandMenu();
     box.value = '';
+    agentState.recall = null;
     const key = box.form ? composerKey(box.form) : undefined;
     if (key) agentState.drafts[key] = '';
     autosize(box);
@@ -3170,6 +3330,7 @@ async function sendMessage(agent: AgentView, text: string): Promise<void> {
 /** Show agent `id`'s draft and what's attached in the composer, if it's the one open. */
 function showComposer(id: string): void {
     if (selectedAgent()?.id !== id) return;
+    agentState.recall = null;
     const input = $<HTMLTextAreaElement>('#agent-input');
     if (input) {
         input.value = agentState.drafts[id] ?? '';
@@ -3177,6 +3338,21 @@ function showComposer(id: string): void {
     }
     const form = $('#agent-composer');
     if (form) refreshAttachments(form);
+}
+
+/** Step through the messages the user sent earlier with ↑ and ↓. Whether the key did that. */
+function recallKey(event: KeyboardEvent, box: HTMLTextAreaElement): boolean {
+    const agent = selectedAgent();
+    if (!agent) return false;
+    const recall = stepRecall(event, box.value, agent.id, agentState.recall, () => sentMessages(agentState.transcripts[agent.id] ?? [], agent.role));
+    if (recall === undefined) return false;
+    event.preventDefault();
+    agentState.recall = recall;
+    // Without an input event: that would keep it as a draft, and open the commands on a slash.
+    box.value = messageShown(agent.id);
+    box.setSelectionRange(box.value.length, box.value.length);
+    autosize(box);
+    return true;
 }
 
 // ---- Attached images and files --------------------------------------------------------
@@ -3211,6 +3387,21 @@ function isAttached(attachment: Attachments.WaitingAttachment): boolean {
 
 function composerKey(form: HTMLElement): string | undefined {
     return form.id === 'new-agent-composer' ? `new:${form.dataset.project}` : selectedAgent()?.id;
+}
+
+/** The composer whose message is on screen, by the drafts' keys, going by the state that is about to be drawn. */
+function shownComposerKey(): string | null {
+    if (!agentState.projects.length || selectedArchived()) return null;
+    const agent = selectedAgent();
+    if (!agent) return `new:${newTaskProject()?.id ?? ''}`;
+    return agentState.view === 'chat' ? agent.id : null;
+}
+
+/** The message box on screen, if there is one, and the drafts' key of what's in it. */
+function openComposer(): { key: string; box: HTMLTextAreaElement } | null {
+    const box = state.view === 'agents' ? $<HTMLTextAreaElement>('#agent-input, #new-agent-input') : null;
+    const key = box?.form ? composerKey(box.form) : undefined;
+    return box && key ? { key, box } : null;
 }
 
 function refreshAttachments(form: HTMLElement): void {
@@ -3284,7 +3475,7 @@ function finishing<A extends unknown[]>(action: (...args: A) => Promise<void>): 
         await once(finishKey(id), async () => {
             ran = true;
             try {
-                await action(...args);
+                await withoutUnsaved(id, () => action(...args));
             } finally {
                 finishingLabels.delete(id);
             }
@@ -3448,7 +3639,7 @@ async function forkAgent(agent: AgentView, entry: number | null): Promise<void> 
 async function restoreFiles(agent: AgentView, entry: number): Promise<void> {
     const result = await showDialog({
         title: 'Restore the files?',
-        body: `<p class="dialog-text">The files and the branch go back to how they were before this message. Everything the agent changed since is undone, commits too. Files git ignores, like installed dependencies, stay as they are.</p><p class="dialog-text dialog-note">The conversation stays, and the agent hears about it with your next message.</p>`,
+        body: `<p class="dialog-text">The files and the branch go back to how they were before this message. Everything you and the agent changed since is undone, commits too. Files git ignores, like installed dependencies, stay as they are.</p><p class="dialog-text dialog-note">The conversation stays, and the agent hears about it with your next message.</p>`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Restore files', value: 'restore', className: 'button-danger' },
@@ -3501,6 +3692,11 @@ function childNote(agent: AgentView): string {
 }
 
 async function discardAgent(): Promise<void> {
+    const agent = selectedAgent();
+    if (agent) await withoutUnsaved(agent.id, discardAgentNow);
+}
+
+async function discardAgentNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || agentState.removing.has(agent.id)) return;
     const result = await showDialog({
@@ -3729,6 +3925,9 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'continue':
             if (agent) call('continue_agent', { id: agent.id }).catch(() => {});
             break;
+        case 'continue-all':
+            continueAll().catch(() => {});
+            break;
         case 'other-account': {
             const button = $('#status-line [data-action="other-account"]');
             if (agent && button) void openAccountMenu(button, agent, () => agentState.agents).catch(() => {});
@@ -3765,15 +3964,18 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'toggle-terminal':
             if (!agent) break;
             agentState.terminalOpen = !besideShown(agent).terminal;
-            if (agentState.terminalOpen && !agentState.terminalBelow) closeFile();
+            if (agentState.terminalOpen && !agentState.terminalBelow) clearBeside(agent);
             localStorage.setItem('vixen.terminal', agentState.terminalOpen ? 'open' : 'closed');
             renderAgentMain();
             if (agentState.terminalOpen) focusTerminal(agent.id);
             else $<HTMLTextAreaElement>('#agent-input')?.focus();
             break;
+        case 'toggle-browser':
+            if (agent) showBrowser(agent, !besideShown(agent).browser);
+            break;
         case 'toggle-panel':
             agentState.panelOpen = !agent || !besideShown(agent).panel;
-            if (agentState.panelOpen) closeFile();
+            if (agentState.panelOpen) clearBeside(agent);
             localStorage.setItem('vixen.panel', agentState.panelOpen ? 'open' : 'closed');
             renderAgentMain();
             break;
@@ -3835,7 +4037,13 @@ function bindAgentEvents(): void {
         { passive: true },
     );
 
-    installFiles(main, { agentId: () => selectedAgent()?.id ?? null, diffs: diffsShown, redraw: renderAgentMain });
+    installFiles(main, {
+        agentId: () => selectedAgent()?.id ?? null,
+        diffs: diffsShown,
+        redraw: renderAgentMain,
+        canEdit: () => canEdit(selectedAgent()),
+        changed: () => void loadDiff(),
+    });
     main.addEventListener('click', (event) => {
         const parent = closest(event, '.crumb-link[data-agent], [data-open-agent]');
         if (parent) {
@@ -4006,11 +4214,20 @@ function bindAgentEvents(): void {
         if (target.dataset.action) handleAction(target.dataset.action, agent);
     });
 
+    main.addEventListener('change', (event) => {
+        const agent = selectedAgent();
+        if (!(event.target instanceof HTMLInputElement) || !agent) return;
+        const { viewedPath, fingerprint = '' } = event.target.dataset;
+        if (viewedPath !== undefined) setViewed(agent, viewedPath, event.target.checked ? fingerprint : null);
+    });
+
     main.addEventListener('submit', (event) => {
         event.preventDefault();
         const form = event.target;
         if (!(form instanceof HTMLFormElement)) return;
         const box = form.querySelector<HTMLTextAreaElement>('#new-agent-input, #agent-input');
+        // What's in the box is what's sent: words still on their way aren't.
+        if (box) cancelDictation();
         if (box && runOwnCommand(box)) return;
         closeCommandMenu();
         if (form.id === 'new-agent-composer') {
@@ -4030,6 +4247,7 @@ function bindAgentEvents(): void {
             return;
         }
         if (commandMenuKey(event)) return;
+        if (target instanceof HTMLTextAreaElement && target.id === 'agent-input' && recallKey(event, target)) return;
         // Enter picks the first match; in the composer's form it would start the agent.
         if (target.id === 'project-search' && event.key === 'Enter') {
             event.preventDefault();
@@ -4097,13 +4315,18 @@ function bindAgentEvents(): void {
             return;
         }
         if (target.id === 'comment-input') {
-            if (agentState.commentDraft) agentState.commentDraft.text = target.value;
+            const draft = agentState.commentDraft;
+            if (!draft) return;
+            const hadText = !!draft.text.trim();
+            draft.text = target.value;
+            if (hadText !== !!draft.text.trim()) showUnsent(target);
             return;
         }
         // Only the composers hold a message: any other box keeps its text itself.
         const form = target.id === 'new-agent-input' || target.id === 'agent-input' ? closest(event, 'form.composer') : null;
         const key = form ? composerKey(form) : undefined;
         if (key) {
+            agentState.recall = null;
             agentState.drafts[key] = target.value;
             updateCommandMenu(target, commandsFor());
         }
@@ -4147,6 +4370,10 @@ function bindAgentEvents(): void {
                 if (!agent) return;
                 handleAction('toggle-terminal', agent);
                 break;
+            case 'browser':
+                if (!agent) return;
+                handleAction('toggle-browser', agent);
+                break;
             case 'agents':
             case 'mail':
             case 'services':
@@ -4174,6 +4401,10 @@ function bindAgentEvents(): void {
                 input.setSelectionRange(input.value.length, input.value.length);
                 break;
             }
+            case 'dictate':
+                // Held down, it switches once.
+                if (!event.repeat && !toggleDictation()) return;
+                break;
             case 'find-task':
                 if (state.view === 'settings') {
                     focusSettingsSearch();
@@ -4194,6 +4425,10 @@ function bindAgentEvents(): void {
             case 'hold-task':
                 if (!agent) return;
                 if (!event.repeat) toggleHold(agent);
+                break;
+            case 'view-file':
+                if (!agent || agentState.view !== 'changes') return;
+                if (!event.repeat) markFileInSight();
                 break;
             case 'shortcuts':
                 showShortcuts();
@@ -4285,6 +4520,9 @@ async function listenToAgents(): Promise<void> {
         if (previous?.status !== payload.status) {
             noteActivity(payload.id, null, false);
             if (keptUnread === payload.id) keptUnread = null;
+        } else if (previous.summarizing !== payload.summarizing) {
+            noteActivity(payload.id, null, false);
+            if (payload.id === agentState.selectedAgentId) renderStatusLine();
         }
         // Restored: it's back in the task list.
         if (agentState.archived.some((task) => task.id === payload.id)) {
@@ -4297,6 +4535,7 @@ async function listenToAgents(): Promise<void> {
         const standingMoved =
             String(previous?.changed_files) !== String(payload.changed_files) ||
             previous?.behind !== payload.behind ||
+            PullRequest.changed(previous, payload) ||
             Agents.mergeWhenReadyLabel(previous ?? payload) !== Agents.mergeWhenReadyLabel(payload);
         // Also for another task than the one shown: a worker is on hold with its lead, and says so.
         if (previous?.on_hold?.at !== payload.on_hold?.at || previous?.on_hold?.until !== payload.on_hold?.until) renderStatusLine();
@@ -4381,6 +4620,7 @@ async function listenToAgents(): Promise<void> {
         }
         if (shown) renderAgentMain();
         renderTaskList();
+        void worktreeGone(payload.id);
     });
 
     await listen<AgentRemoved>('agent-removed', ({ payload }) => {
@@ -4389,12 +4629,14 @@ async function listenToAgents(): Promise<void> {
         agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
         agentState.archived = Archive.without(agentState.archived, payload.id);
         forgetConversation(payload.id);
+        agentState.viewed.delete(payload.id);
         if (agentState.selectedAgentId === payload.id) {
             agentState.selectedAgentId = null;
             agentState.newTaskProjectId = removed?.project_id ?? agentState.newTaskProjectId;
             renderAgentMain();
         }
         renderTaskList();
+        void worktreeGone(payload.id);
     });
 }
 
@@ -4517,7 +4759,17 @@ ContextMenu.register('.task-card[data-agent]', (card, event) => {
         ...openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit),
         { label: 'Open Pull Request', hidden: !agent.pull_request, run: () => call('open_url', { url: agent.pull_request }) },
         ContextMenu.SEPARATOR,
-        { label: 'Preview App', hidden: !agent.env?.port, disabled: !agent.base_commit, run: () => withAgent(agent.id, () => previewAgent(agent)) },
+        {
+            label: 'Preview Beside Chat',
+            hidden: !agent.env?.port,
+            disabled: !agent.base_commit,
+            run: () =>
+                withAgent(agent.id, () => {
+                    const opened = selectedAgent();
+                    if (opened) showBrowser(opened, true);
+                }),
+        },
+        { label: 'Preview in Your Browser', hidden: !agent.env?.port, disabled: !agent.base_commit, run: () => withAgent(agent.id, () => previewAgent(agent)) },
         ContextMenu.SEPARATOR,
         { label: 'Copy Branch Name', run: () => copyText(agent.branch) },
         { label: 'Copy Worktree Path', disabled: !agent.base_commit, run: () => copyText(agent.worktree) },
@@ -4650,10 +4902,21 @@ ContextMenu.register('.diff-file summary[data-path]', (summary) => {
     const path = summary.dataset.path ?? '';
     const file = summary.parentElement;
     if (!(file instanceof HTMLDetailsElement)) return [];
+    const edit = summary.querySelector<HTMLElement>('[data-edit-file]');
+    const viewed = file.dataset.viewed === 'true';
+    // Taken as the menu opens: the changes may be drawn again behind it.
+    const fingerprint = file.querySelector<HTMLInputElement>('[data-viewed-path]')?.dataset.fingerprint ?? '';
     return [
+        { label: 'Edit File', hidden: !edit, run: () => edit?.click() },
         { label: 'Copy Path', run: () => copyText(path) },
         { label: 'Copy Full Path', hidden: !agent, run: () => copyText(`${agent?.worktree ?? ''}/${path}`) },
         ContextMenu.SEPARATOR,
+        {
+            label: viewed ? 'Mark as Not Viewed' : 'Mark as Viewed',
+            hidden: !agent,
+            shortcut: currentShortcuts()['view-file'],
+            run: () => agent && setViewed(agent, path, viewed ? null : fingerprint),
+        },
         { label: file.open ? 'Collapse' : 'Expand', run: () => (file.open = !file.open) },
         {
             label: 'Collapse All Files',
@@ -4680,15 +4943,18 @@ export {
     elementFrom,
     loadTranscript,
     markdownOf,
+    continueAll,
     createProjectAt,
     newProject,
     agentState,
     holdFromPalette,
     holdPaletteItems,
     initAgents,
+    interruptedCount,
     renderSidePanel,
     selectAgent,
     selectedAgent as openAgent,
+    openComposer,
     showEntry,
     showNewTask,
     takeProject,
