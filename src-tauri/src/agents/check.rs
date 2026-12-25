@@ -1,7 +1,8 @@
 //! The project's check: commands Vixen runs in an agent's worktree when its turn ends, such as
 //! `npm test`. A failure goes back to the agent, which works on it, until the check passes or
 //! has failed as many times in a row as the project allows. Until then the task isn't done.
-//! Checks take turns across every project and each gets its share of the cores (`test_runner`).
+//! Checks take turns across every project (`check_slots`) and each gets its share of the cores
+//! (`test_runner`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -153,7 +154,6 @@ impl AgentManager {
             Ok(variables) => variables,
             Err(error) => return Outcome::Failed { output: error },
         };
-        test_runner::limit_processes(&mut variables, test_runner::cores());
         let superseded = std::sync::atomic::AtomicBool::new(false);
         let stop = async {
             // Dropped unsent only when Vixen goes away: that stops it too.
@@ -161,24 +161,23 @@ impl AgentManager {
         };
         let mut stop = std::pin::pin!(stop);
         // Held until the check ends, however it ends: dropped with it.
-        let slot = if let Ok(slot) = self.check_slots.clone().try_acquire_owned() {
+        let slot = if let Some(slot) = self.check_slots.try_take() {
             slot
         } else {
             if let Ok(index) = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: WAITING.into(), is_error: false })) {
                 self.emit_entry(id, index);
             }
             tokio::select! {
-                slot = self.check_slots.clone().acquire_owned() => match slot {
-                    Ok(slot) => slot,
-                    // Only closed when Vixen goes away.
-                    Err(_) => return Outcome::Stopped { superseded: false },
-                },
+                slot = self.check_slots.take() => slot,
                 () = stop.as_mut() => return Outcome::Stopped { superseded: superseded.load(std::sync::atomic::Ordering::Relaxed) },
             }
         };
+        // Only now: how many may run at once can change while this one waits.
+        test_runner::limit_processes(&mut variables, test_runner::cores(), slot.at_once());
+        let timeout = self.options.lock().unwrap().script_timeout;
         let call = format!("check-{}", super::new_token());
         self.log_event(id, &Event::ToolUse { id: call.clone(), name: TOOL.into(), input: json!({ "command": command }) });
-        let run = setup::run_script_until(command, None, &worktree, &variables, setup::SCRIPT_TIMEOUT, |pid| group.store(pid, Ordering::SeqCst), stop.as_mut()).await;
+        let run = setup::run_script_until(command, None, &worktree, &variables, timeout, |pid| group.store(pid, Ordering::SeqCst), stop.as_mut()).await;
         // Ended: its process group may belong to something else soon, and the next check may start.
         group.store(0, Ordering::SeqCst);
         drop(slot);

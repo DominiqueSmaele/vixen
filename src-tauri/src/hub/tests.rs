@@ -371,7 +371,7 @@ async fn agents_and_test_suites_read_wait_for_and_replay_the_webhooks_their_app_
     let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app_url = format!("http://127.0.0.1:{}", app.local_addr().unwrap().port());
     tokio::spawn(http::serve(app, |_request: Request| async { Response::text(200, "paid") }));
-    let webhooks = crate::webhooks::Webhooks::new(&mail_dir("webhooks-data"), Arc::new(OneApp(app_url)), 0);
+    let webhooks = crate::webhooks::Webhooks::new(&mail_dir("webhooks-data"), Arc::new(OneApp(app_url)), 0, 100);
     hub.set_webhooks(webhooks.clone());
     let caught = |target: &str, path: &str| crate::webhooks::store::Caught {
         target: target.into(),

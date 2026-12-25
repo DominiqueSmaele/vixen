@@ -1,7 +1,7 @@
 //! What the Settings page changes, turned into commands and files.
 
 use crate::agents::writing::Writing;
-use crate::agents::{AgentOptions, ModelChoice};
+use crate::agents::{AgentOptions, ModelChoice, auto_merge, setup, test_runner};
 use crate::config::{self, Alert, Preferences};
 use crate::providers::{self, Endpoint, Provider};
 use std::collections::HashMap;
@@ -67,6 +67,9 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         project_model_gone: false,
         linear: key_of(config::LINEAR_ACCOUNT).map(|key| crate::agents::tickets::Linear { key, url: crate::agents::tickets::LINEAR_API.into() }),
         sentry: key_of(config::SENTRY_ACCOUNT).map(|token| crate::agents::events::Sentry { token, url: crate::agents::events::SENTRY.into() }),
+        review_rounds: preferences.review_rounds.parse().unwrap_or(auto_merge::DEFAULT_ROUNDS),
+        checks_at_once: preferences.checks_at_once.parse().unwrap_or(test_runner::DEFAULT_CHECKS_AT_ONCE),
+        script_timeout: preferences.script_timeout.parse().map_or(setup::DEFAULT_SCRIPT_TIMEOUT, Duration::from_mins),
         budget_usd: preferences.agent_budget.parse().ok().filter(|limit: &f64| *limit > 0.0),
         total: crate::agents::spending::Limits { day: preferences.daily_limit.parse().ok(), week: preferences.weekly_limit.parse().ok() },
         compact_at: preferences.compact_at.parse().unwrap_or(crate::agents::DEFAULT_COMPACT_AT),
@@ -153,8 +156,29 @@ pub fn run_notification(notification: Notification) {
     }
 }
 
+/// How to tell a terminal its folder, for those that don't start in one `open` hands them:
+/// Alacritty takes no folders at all, `WezTerm` runs what it's handed as a script, and what kitty
+/// does with one is up to the user's own settings.
+fn folder_arguments(terminal: &str) -> Option<&'static [&'static str]> {
+    match terminal {
+        "kitty" => Some(&["--directory"]),
+        "WezTerm" => Some(&["start", "--cwd"]),
+        "Alacritty" => Some(&["--working-directory"]),
+        _ => None,
+    }
+}
+
 /// Arguments for `open` that show a worktree in the chosen editor, terminal or Finder.
 pub fn open_arguments(target: &str, folder: &Path, preferences: &Preferences) -> Vec<String> {
+    if target == "terminal"
+        && let Some(arguments) = folder_arguments(&preferences.terminal)
+    {
+        // As a new instance: one that runs already never sees the arguments.
+        let mut open = vec!["-n".to_string(), "-a".into(), preferences.terminal.clone(), "--args".into()];
+        open.extend(arguments.iter().map(ToString::to_string));
+        open.push(folder.display().to_string());
+        return open;
+    }
     let folder = folder.display().to_string();
     match target {
         "editor" => vec!["-a".into(), preferences.editor.clone(), folder],
@@ -429,6 +453,29 @@ mod tests {
         assert_eq!(open_arguments("editor", folder, &preferences), ["-a", "Cursor", "/w/project"]);
         assert_eq!(open_arguments("terminal", folder, &preferences), ["-a", "Ghostty", "/w/project"]);
         assert_eq!(open_arguments("finder", folder, &preferences), ["/w/project"]);
+    }
+
+    #[test]
+    fn terminals_that_dont_open_a_folder_they_are_handed_are_told_where_to_start() {
+        let folder = Path::new("/w/my project");
+        let opened = |terminal: &str| open_arguments("terminal", folder, &Preferences { terminal: terminal.into(), ..Preferences::default() });
+        assert_eq!(opened("kitty"), ["-n", "-a", "kitty", "--args", "--directory", "/w/my project"]);
+        assert_eq!(opened("WezTerm"), ["-n", "-a", "WezTerm", "--args", "start", "--cwd", "/w/my project"]);
+        assert_eq!(opened("Alacritty"), ["-n", "-a", "Alacritty", "--args", "--working-directory", "/w/my project"]);
+        for terminal in ["Terminal", "iTerm", "Warp", "Ghostty"] {
+            assert_eq!(opened(terminal), ["-a", terminal, "/w/my project"], "as before");
+        }
+        let in_editor = Preferences { terminal: "kitty".into(), ..Preferences::default() };
+        assert_eq!(open_arguments("editor", folder, &in_editor), ["-a", "Visual Studio Code", "/w/my project"]);
+    }
+
+    #[test]
+    fn the_limits_picked_reach_the_agents_and_the_defaults_are_what_vixen_always_did() {
+        let options = agent_options(&Preferences::default(), &[], |_| None);
+        assert_eq!((options.review_rounds, options.checks_at_once, options.script_timeout, options.budget_usd), (3, 2, Duration::from_mins(15), None));
+        let picked = Preferences { review_rounds: "5".into(), checks_at_once: "1".into(), script_timeout: "60".into(), agent_budget: "7.50".into(), ..Preferences::default() };
+        let options = agent_options(&picked, &[], |_| None);
+        assert_eq!((options.review_rounds, options.checks_at_once, options.script_timeout, options.budget_usd), (5, 1, Duration::from_hours(1), Some(7.5)));
     }
 
     #[test]

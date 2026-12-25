@@ -62,8 +62,9 @@ import type { Template } from './rust/Template.ts';
 import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
 import { focusSettingsSearch } from './settings-search.ts';
+import { sendHint, sendsMessage } from './sending.ts';
 import * as ProjectDefaults from './project-defaults-logic.ts';
-import { openSettingsSection } from './settings.ts';
+import { openSettingsSection, takeTemplates } from './settings.ts';
 import { limitLine } from './spending-limit-logic.ts';
 import { providerIcon } from './provider-icons.ts';
 import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
@@ -863,7 +864,7 @@ function composerHtml(agent: AgentView): string {
                     <span id="permission-slot">${permissionChipHtml(agent)}</span>
                     <span id="model-slot">${modelPickerHtml(agent)}</span>
                     <span id="dictation-slot">${dictationButtonHtml()}</span>
-                    <button class="send-button" type="submit" title="Send (Enter)">${agentIcons.send}</button>
+                    <button class="send-button" type="submit" ${sendHint('title', 'Send ({key})')}>${agentIcons.send}</button>
                 </div>
             </div>
         </form>`;
@@ -2155,7 +2156,7 @@ function renderNewTask(main: HTMLElement): void {
                     <div class="composer-actions">
                         <span id="model-slot">${modelPickerHtml(null)}</span>
                         <span id="dictation-slot">${dictationButtonHtml()}</span>
-                        <button class="send-button" type="submit" title="Start (Enter)">${agentIcons.send}</button>
+                        <button class="send-button" type="submit" ${sendHint('title', 'Start ({key})')}>${agentIcons.send}</button>
                     </div>
                 </div>
             </form>
@@ -2464,7 +2465,7 @@ function planCardHtml(entry: Agents.PermissionEntry, agent: AgentView): string {
             ${head}
             ${body}
             <div class="plan-answer">
-                <textarea class="input plan-feedback" data-plan-feedback="${request}" rows="1" placeholder="What should change? Enter sends it back." aria-label="What should change in the plan">${escapeHtml(draft.feedback)}</textarea>
+                <textarea class="input plan-feedback" data-plan-feedback="${request}" rows="1" ${sendHint('placeholder', 'What should change? {key} sends it back.')} aria-label="What should change in the plan">${escapeHtml(draft.feedback)}</textarea>
                 <div class="plan-actions">
                     <button type="button" class="button" data-plan-toggle-edit="${request}">${draft.edit === null ? 'Edit Plan' : 'Undo Edits'}</button>
                     <span class="plan-spacer"></span>
@@ -3749,7 +3750,7 @@ function openTemplates(button: HTMLElement | null): void {
 async function saveTemplate(text: string): Promise<void> {
     const result = await showDialog({
         title: 'Save as a template',
-        body: '<p class="dialog-text">Start agents from it with Templates in the composer. A template with the same name is replaced; remove them on the Settings page.</p>',
+        body: '<p class="dialog-text">Start agents from it with Templates in the composer. A template with the same name is replaced; change or remove them in Settings.</p>',
         input: { value: '', placeholder: 'Name, like “Upgrade dependencies”' },
         actions: [
             { label: 'Cancel', value: null },
@@ -3757,7 +3758,7 @@ async function saveTemplate(text: string): Promise<void> {
         ],
     });
     if (!result?.value?.trim()) return;
-    agentState.templates = await call<Template[]>('save_template', { name: result.value, text });
+    takeTemplates(await call<Template[]>('save_template', { name: result.value, text }));
     toast('Template saved.');
 }
 
@@ -4411,17 +4412,16 @@ function bindAgentEvents(): void {
             pickPermission(Agents.togglePlan(permissionOf(agent), defaultsOf(agent).permission)).catch(() => {});
             return;
         }
-        // A plan being edited takes Enter as a new line; Enter in what should change sends it back.
+        // A plan being edited takes Enter as a new line, whichever key sends.
         if (target.dataset.planEdit !== undefined) return;
-        if (target.dataset.planFeedback !== undefined && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-            event.preventDefault();
+        if (!(target instanceof HTMLTextAreaElement) || !sendsMessage(event)) return;
+        event.preventDefault();
+        if (target.dataset.planFeedback !== undefined) {
             const agent = selectedAgent();
             const requestId = target.dataset.planFeedback;
             if (agent) void answerOnce(`${agent.id}:${requestId}`, () => revisePlan(agent, requestId));
             return;
         }
-        if (target.tagName !== 'TEXTAREA' || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
-        event.preventDefault();
         if (target.id === 'comment-input') handleAction('add-comment', selectedAgent());
         else closest<HTMLFormElement>(event, 'form')?.requestSubmit();
     });

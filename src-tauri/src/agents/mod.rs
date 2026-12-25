@@ -12,6 +12,7 @@ pub mod auto_merge;
 pub mod awake;
 pub mod branches;
 pub mod check;
+mod check_slots;
 mod checkpoint;
 mod claude_costs;
 pub mod clean_up;
@@ -818,9 +819,9 @@ pub struct AgentManager {
     /// Checks running after agents' turns, each stopped by sending whether it was superseded,
     /// with its generation, so a finished check never takes a newer one's stop.
     checks: Mutex<HashMap<String, check::RunningCheck>>,
-    /// Room for `test_runner::CHECKS_AT_ONCE` checks at a time across every project, so checks
+    /// Room for as many checks at a time as Settings allows, across every project, so checks
     /// that end together share the cores instead of fighting over them.
-    check_slots: Arc<tokio::sync::Semaphore>,
+    check_slots: Arc<check_slots::CheckSlots>,
     /// How many times Continue all is under way: meanwhile only it has tasks go on (`continue_all.rs`).
     continuing_all: AtomicUsize,
     /// Tasks that merging when ready is moving on now: one step at a time each. True when it was
@@ -892,6 +893,12 @@ pub struct AgentOptions {
     pub total: spending::Limits,
     /// How many tokens a chat may hold before it is summarized.
     pub compact_at: u64,
+    /// How many reviews may ask for changes before merging when ready is left to the user.
+    pub review_rounds: u32,
+    /// How many checks run at the same time, across every project.
+    pub checks_at_once: usize,
+    /// How long a setup script or a check may run before it's stopped.
+    pub script_timeout: std::time::Duration,
     /// Tell agents about failed checks and comments on their pull requests.
     pub watch_pull_requests: bool,
     /// A merged task goes into the archive with its conversation, rather than away for good.
@@ -963,6 +970,9 @@ impl Default for AgentOptions {
             budget_usd: None,
             total: spending::Limits::default(),
             compact_at: DEFAULT_COMPACT_AT,
+            review_rounds: auto_merge::DEFAULT_ROUNDS,
+            checks_at_once: test_runner::DEFAULT_CHECKS_AT_ONCE,
+            script_timeout: setup::DEFAULT_SCRIPT_TIMEOUT,
             watch_pull_requests: false,
             archive_merged: false,
             archive_merged_on_github: false,
@@ -1155,7 +1165,7 @@ impl AgentManager {
             setup_gates: Mutex::new(HashMap::new()),
             checkouts: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
-            check_slots: Arc::new(tokio::sync::Semaphore::new(test_runner::CHECKS_AT_ONCE)),
+            check_slots: check_slots::CheckSlots::new(test_runner::DEFAULT_CHECKS_AT_ONCE),
             continuing_all: AtomicUsize::new(0),
             advancing: Mutex::new(HashMap::new()),
             settling: Mutex::new(std::collections::HashSet::new()),
@@ -1177,6 +1187,7 @@ impl AgentManager {
     pub fn set_options(&self, options: AgentOptions) {
         let (turned_off, runtime_off) = (!options.code_map, !options.runtime_context);
         let continues = options.continue_after_limit;
+        self.check_slots.set_limit(options.checks_at_once);
         let total = options.total;
         let was = std::mem::replace(&mut *self.options.lock().unwrap(), options);
         if was.total != total {
@@ -3215,9 +3226,10 @@ impl AgentManager {
         }
         let variables = self.script_env(id)?;
         for (n, (name, script, file)) in scripts.into_iter().enumerate() {
+            let timeout = self.options.lock().unwrap().script_timeout;
             let call = format!("setup-{n}");
             self.handle_event(id, Event::ToolUse { id: call.clone(), name: "Setup".into(), input: json!({ "name": name, "command": script }) });
-            let run = setup::run_script(&script, file, worktree, &variables, setup::SCRIPT_TIMEOUT).await;
+            let run = setup::run_script(&script, file, worktree, &variables, timeout).await;
             self.handle_event(id, Event::ToolResult { tool_use_id: call, output: run.output, is_error: !run.ok });
             if !run.ok {
                 let index = self
@@ -4243,7 +4255,7 @@ impl AgentManager {
 
     /// Let the agent spend `more` dollars on top of its limit.
     pub fn raise_budget(&self, id: &str, more: f64) -> Result<(), String> {
-        if !(more > 0.0 && more <= 1000.0) {
+        if !(more > 0.0 && more <= crate::config::MAX_BUDGET) {
             return Err("Allow between $0.01 and $1,000 more.".into());
         }
         // A running Claude Code was told what was left when it started: it starts again.

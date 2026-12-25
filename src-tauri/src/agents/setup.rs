@@ -30,8 +30,8 @@ pub const REPO_SCRIPT: &str = ".vixen/setup.sh";
 /// A teardown script in the project's folder, run in a worktree before it goes away. As with
 /// setup, the project's own copy runs.
 pub const REPO_TEARDOWN: &str = ".vixen/teardown.sh";
-/// How long a setup script may run.
-pub const SCRIPT_TIMEOUT: Duration = Duration::from_mins(15);
+/// How long a setup script or a check may run, unless Settings says otherwise.
+pub const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_mins(15);
 /// How long a teardown script may run: the worktree waits for it before it goes away.
 pub const TEARDOWN_TIMEOUT: Duration = Duration::from_mins(2);
 /// The longest script a project's settings keep.
@@ -509,10 +509,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vixen-setup-script-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string()), ("PORT".to_string(), "8123".to_string())];
-        let run = run_script("echo on $PORT && touch ready", None, &dir, &env, SCRIPT_TIMEOUT).await;
+        let run = run_script("echo on $PORT && touch ready", None, &dir, &env, DEFAULT_SCRIPT_TIMEOUT).await;
         assert_eq!(run, ScriptRun { ok: true, output: "on 8123".into() });
         assert!(dir.join("ready").exists());
-        let failed = run_script("echo nope >&2; exit 4", None, &dir, &env, SCRIPT_TIMEOUT).await;
+        let failed = run_script("echo nope >&2; exit 4", None, &dir, &env, DEFAULT_SCRIPT_TIMEOUT).await;
         assert!(!failed.ok && failed.output.contains("nope") && failed.output.contains("Exit code 4"), "{}", failed.output);
         let _ = std::fs::remove_dir_all(dir);
     }

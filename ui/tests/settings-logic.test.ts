@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
 import type { MenuItem } from '../context-menu.ts';
 import { ContextMenu as menu } from '../context-menu.ts';
@@ -7,6 +8,7 @@ import type { CliView } from '../rust/CliView.ts';
 import type { Provider } from '../rust/Provider.ts';
 import type { Runtime } from '../rust/Runtime.ts';
 import type { ChoiceGroup, Meter } from '../settings-logic.ts';
+import { sendKeys } from '../sending-logic.ts';
 import * as logic from '../settings-logic.ts';
 import { codingTool, kind, model, project, provider, searchService } from './fixtures.ts';
 
@@ -393,9 +395,44 @@ test('the usage ring shows the session, in the most worrying tone of either wind
 });
 
 test('the spending limit offers a few amounts and says what each does', () => {
-    expect(logic.agentBudgets.map((option) => option.label)).toStrictEqual(['No limit', '$1', '$5', '$20', '$50']);
+    expect(logic.agentBudgets('5').map((option) => option.label)).toStrictEqual(['No limit', '$1', '$5', '$20', '$50', 'Custom…']);
+    expect(
+        logic.agentBudgets('7.50').map((option) => option.label),
+        'the user’s own is in its place',
+    ).toStrictEqual(['No limit', '$1', '$5', '$7.50', '$20', '$50', 'Custom…']);
     expect(logic.agentBudgetHelp('5')).toBe('Stops at $5 and asks to go on.');
     expect(logic.agentBudgetHelp('')).toBe('No limit.');
+});
+
+test('a spending limit of the user’s own is read as people type it, and saved one way', () => {
+    const typed = { '7.5': '7.50', '7,50': '7.50', ' $12 ': '12', '$ 0.01': '0.01', '5.00': '5', '007': '7', '1000': '1000' };
+    for (const [text, amount] of Object.entries(typed)) expect(logic.parseBudget(text), text).toBe(amount);
+});
+
+test('no spending limit is taken that is zero, negative, not a number, finer than a cent or absurd', () => {
+    for (const text of ['', '0', '0.00', '-5', 'Infinity', 'NaN', '1e3', '0x10', '1,000', '0.001', '1000.01', '999999999', '5 dollars', '.', '5.', '٥']) {
+        expect(logic.parseBudget(text), text).toBeNull();
+    }
+});
+
+test('keeping fewer mails or webhooks says how many go', () => {
+    expect(logic.keepFewerQuestion('mails', 1200, '1000')).toStrictEqual({
+        title: 'Delete 1,200 mails?',
+        text: 'Vixen keeps the newest 1,000 and deletes the 1,200 oldest now. This can’t be undone.',
+        button: 'Delete 1,200 Mails',
+    });
+    expect(logic.keepFewerQuestion('webhooks', 1, '100')).toMatchObject({ title: 'Delete 1 webhook?', button: 'Delete 1 Webhook' });
+});
+
+test('Settings offers the numbers Rust takes', () => {
+    const rust = readFileSync(new URL('../../src-tauri/src/config.rs', import.meta.url), 'utf8');
+    const list = (name: string) => [...(new RegExp(`const ${name}: [^=]*= &?\\[([^\\]]*)\\]`).exec(rust)?.[1] ?? '').matchAll(/"([^"]*)"/g)].map((match) => match[1]);
+    const values = (options: { value: string }[]) => options.map((option) => option.value);
+    expect(values(logic.reviewRounds)).toStrictEqual(list('REVIEW_ROUNDS'));
+    expect(values(logic.checksAtOnce)).toStrictEqual(list('CHECKS_AT_ONCE'));
+    expect(values(logic.scriptTimeouts)).toStrictEqual(list('SCRIPT_TIMEOUTS'));
+    expect(values(logic.keptChoices)).toStrictEqual(list('KEPT'));
+    expect(values(sendKeys)).toStrictEqual(list('SEND_WITH'));
 });
 
 test('subagents run on the model their agent picks, or on its own, as the user chooses', () => {

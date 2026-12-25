@@ -9,8 +9,9 @@ use serde_json::Value;
 
 use super::{Agent, AgentManager, AgentStatus, Alert, Entry, Role, Sender, git, hold, pull_request};
 
-/// How many reviews may ask for changes before Vixen leaves the merge to the user.
-pub const MAX_ROUNDS: u32 = 3;
+/// How many reviews may ask for changes before Vixen leaves the merge to the user, unless
+/// Settings says otherwise.
+pub const DEFAULT_ROUNDS: u32 = 3;
 
 /// What merging when ready says while a lead's workers are still open.
 const WAITS_FOR_WORKERS: &str = "Vixen merges this task once its workers are merged or discarded.";
@@ -325,6 +326,7 @@ impl AgentManager {
             self.advance(&author).await;
             return;
         }
+        let most = self.options.lock().unwrap().review_rounds;
         let rounds = self
             .update(&author, |saved| {
                 let wish = &mut saved.agent.merge_when_ready;
@@ -333,9 +335,10 @@ impl AgentManager {
                 wish.reviewing = None;
                 wish.rounds
             })
-            .unwrap_or(MAX_ROUNDS);
-        if rounds >= MAX_ROUNDS {
-            self.give_up(&author, &format!("The reviewer asked for changes {MAX_ROUNDS} times. Merging is over to you."));
+            .unwrap_or(most);
+        if rounds >= most {
+            let times = if rounds == 1 { "once".to_string() } else { format!("{rounds} times") };
+            self.give_up(&author, &format!("The reviewer asked for changes {times}. Merging is over to you."));
             return;
         }
         if let Err(error) = self.pass_review(reviewer, Sender::ByItself) {

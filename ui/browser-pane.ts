@@ -17,6 +17,7 @@ import type { BrowserStep } from './rust/BrowserStep.ts';
 import type { BrowserView } from './rust/BrowserView.ts';
 import type { PageInput } from './rust/PageInput.ts';
 import type { PickedElement } from './rust/PickedElement.ts';
+import { sendsMessage } from './sending.ts';
 import { shortcutTitle } from './shortcuts.ts';
 
 type Session = {
@@ -660,7 +661,13 @@ function listenTo(session: Session): void {
             reload(session);
             return;
         }
-        if (event.isComposing || event.key !== 'Enter' || event.shiftKey || !(event.target instanceof HTMLElement)) return;
+        if (!(event.target instanceof HTMLElement)) return;
+        if (event.target.dataset.part === 'comment' && sendsMessage(event)) {
+            event.preventDefault();
+            addComment(session);
+            return;
+        }
+        if (event.isComposing || event.key !== 'Enter' || event.shiftKey) return;
         if (event.target.dataset.part === 'address') {
             event.preventDefault();
             const { value } = address;
@@ -669,10 +676,6 @@ function listenTo(session: Session): void {
             address.blur();
             session.wantsKeys = true;
             void openPage(session, value);
-        }
-        if (event.target.dataset.part === 'comment') {
-            event.preventDefault();
-            addComment(session);
         }
     });
 

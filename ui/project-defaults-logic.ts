@@ -51,7 +51,7 @@ export function modelOptions(groups: Groups, saved: ModelChoice | null | undefin
 
 export const effortOptions = [followed, ...Settings.efforts.map(({ value, label }) => ({ value, label: value ? label : 'The model decides' }))];
 export const permissionOptions = [followed, ...Settings.permissionModes.map(({ value, label }) => ({ value, label }))];
-export const budgetOptions = [followed, ...Settings.agentBudgets];
+export const budgetOptions = [followed, ...Settings.projectBudgets];
 /** Whether branches start as Settings says, or with a prefix of the project's own, which may be empty. */
 export const prefixOptions = [followed, { value: 'own', label: 'Its own' }];
 

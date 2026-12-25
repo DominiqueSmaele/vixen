@@ -56,11 +56,8 @@ function tunnelSwitch(state: TunnelState | undefined, busy: string | null): { on
     return { on: state === 'on' || state === 'starting', disabled: state === undefined || busy === 'switch-off' };
 }
 
-/** How many caught webhooks Vixen keeps: `MAX_KEPT` in src-tauri/src/webhooks/mod.rs. */
-const MAX_KEPT = 1000;
-
-/** The list with `webhook` arrived on top, no longer than the store keeps. */
-function withArrival(webhooks: WebhookSummary[], webhook: WebhookSummary, limit = MAX_KEPT): WebhookSummary[] {
+/** The list with `webhook` arrived on top, no longer than the `limit` picked in Settings. */
+function withArrival(webhooks: WebhookSummary[], webhook: WebhookSummary, limit: number): WebhookSummary[] {
     return [webhook, ...webhooks.filter((kept) => kept.id !== webhook.id)].slice(0, limit);
 }
 
@@ -111,5 +108,5 @@ function exampleUrl(address: string): string {
     return `${address}/webhooks/mollie`;
 }
 
-export { readBody, answerTone, answerLabel, tunnelLabel, tunnelSwitch, withArrival, MAX_KEPT, filterWebhooks, shellQuote, curlCommand, exampleUrl };
+export { readBody, answerTone, answerLabel, tunnelLabel, tunnelSwitch, withArrival, filterWebhooks, shellQuote, curlCommand, exampleUrl };
 export type { Body };
