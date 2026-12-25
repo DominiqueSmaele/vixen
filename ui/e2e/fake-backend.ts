@@ -38,10 +38,11 @@ import type { TaskSize } from '../rust/TaskSize.ts';
 import type { Spending } from '../rust/Spending.ts';
 import type { ActionOutput } from '../rust/ActionOutput.ts';
 import type { ActionRun } from '../rust/ActionRun.ts';
+import type { BranchState } from '../rust/BranchState.ts';
 import type { WebhookDetail } from '../rust/WebhookDetail.ts';
 import type { WebhookStatus } from '../rust/WebhookStatus.ts';
 import type { WebhookSummary } from '../rust/WebhookSummary.ts';
-import { agent, fileDiff, project, provider } from '../tests/fixtures.ts';
+import { agent, branch, fileDiff, project, provider } from '../tests/fixtures.ts';
 
 type Handler = (event: { payload: unknown }) => void;
 type Call = { command: string; args: Record<string, unknown> };
@@ -51,6 +52,8 @@ export type Scenario = {
     agents?: AgentView[];
     /** Tasks in the archive. */
     archived?: ArchivedTask[];
+    /** Where the tasks' branches stand, by task; two files to commit by default. */
+    branches?: Record<string, BranchState>;
     /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
     keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
@@ -510,6 +513,7 @@ const withFingerprints = (files: FileDiff[]): FileDiff[] => files.map((file) => 
 const state = {
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
+    branches: { ...scenario.branches } as Record<string, BranchState>,
     transcripts: scenario.transcripts ?? transcripts,
     files: { ...files },
     /** The changes of every task's worktree. */
@@ -905,6 +909,10 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             return 'Committed “Add the confirmation page” on vixen/add-a-confirmation-page-after-signing-up.';
         case 'push_agent':
             return 'Committed “Add the confirmation page” and pushed vixen/add-a-confirmation-page-after-signing-up to origin.';
+        case 'branch_state':
+            return state.branches[id] ?? branch({ to_commit: 2, to_push: 0, ahead: 0 });
+        case 'merge_pull_request':
+            return 'Merged the pull request into main.';
         case 'merge_agent':
             return 'Merged into main and pushed.';
         case 'open_pull_request':
@@ -1455,6 +1463,10 @@ if (!page.__TAURI__) {
         /** Change what the worktrees hold, as an agent's edits do. */
         diff: (files: FileDiff[]) => {
             state.diff = withFingerprints(files);
+        },
+        /** Change where a task's branch stands. */
+        branch: (id: string, now: BranchState) => {
+            state.branches[id] = now;
         },
         /** Write a file in the worktrees, as an agent does; null deletes it. */
         file: (path: string, text: string | null) => {

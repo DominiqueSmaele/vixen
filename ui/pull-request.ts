@@ -15,6 +15,11 @@ const once = Agents.oneAtATime();
 const refreshKey = (id: string) => `refresh:${id}`;
 const fixKey = (id: string) => `fix:${id}`;
 
+/** Whether the agent is being asked to fix the task's pull request right now. */
+export const isAskingToFix = (id: string): boolean => once.has(fixKey(id));
+/** Whether GitHub is being asked about it right now. */
+export const isRefreshing = (id: string): boolean => once.has(refreshKey(id));
+
 /** The section of the side panel on the task's pull request. `free` says that nothing works on the task. */
 export function pullRequestHtml(agent: AgentView, free: boolean): string {
     if (!agent.pull_request) return '';

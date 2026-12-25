@@ -445,20 +445,7 @@ impl AgentManager {
         let merged = tokio::task::spawn_blocking(move || pull_request::merge(launch.wait(), &target, &head, method)).await.map_err(|e| e.to_string()).and_then(|merged| merged);
         match merged {
             Ok(kept) => {
-                let _ = self.update(id, |saved| {
-                    saved.agent.pull_request_watch.merged_here();
-                    saved.agent.merge_when_ready.on = false;
-                    saved.agent.merged = true;
-                });
-                self.say(id, &format!("Merged the pull request on its own: {url}"), false);
-                self.landed(&agent);
-                if kept {
-                    self.ended(&agent, true);
-                } else {
-                    // Squashed or rebased: the tasks built on it drop its own commits.
-                    self.ended_as(&agent, &super::stack::Left::Squashed { onto: format!("origin/{}", agent.base_branch) });
-                }
-                self.followers_go(id);
+                self.merged_here(&agent, kept, format!("Merged the pull request on its own: {url}"));
                 self.host.notify(Alert::Finished, &agent.title, "Its pull request was merged on its own.");
                 // Its work is in: the worktree, app and database go, and the conversation stays
                 // in the archive unless the user doesn't keep merged tasks.
@@ -471,7 +458,7 @@ impl AgentManager {
             // Pushed to since it was looked at: the next look sees what changed.
             Err(error) if error.to_lowercase().contains("head branch was modified") => false,
             Err(error) => {
-                self.give_up(id, &format!("Vixen couldn't merge the pull request: {}", method.explain(&error, &place)));
+                self.give_up(id, &format!("Vixen couldn't merge the pull request: {}", method.explain(&error, &place, "turn on Merge When Ready again")));
                 false
             }
         }

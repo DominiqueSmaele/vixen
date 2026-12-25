@@ -5070,6 +5070,144 @@ button.thought-row:hover {
     }
 }
 
+/* The bar that finishes a task: where its branch stands, tinted by it, and the next step. */
+
+.finish-bar {
+    --tint: var(--border-strong);
+    --tint-soft: var(--surface-2);
+    --tint-text: var(--muted);
+
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 10px;
+    min-height: 46px;
+    margin: 0 14px 6px;
+    padding: 6px 8px 6px 12px;
+    border: 1px solid color-mix(in srgb, var(--tint) 45%, transparent);
+    border-radius: 10px;
+    background: var(--tint-soft);
+}
+
+.finish-neutral {
+    border-color: var(--border-strong);
+}
+
+.finish-amber {
+    --tint: var(--amber);
+    --tint-soft: var(--amber-soft);
+    --tint-text: var(--amber);
+}
+
+.finish-red {
+    --tint: var(--red);
+    --tint-soft: var(--red-soft);
+    --tint-text: var(--red);
+}
+
+.finish-green {
+    --tint: var(--green);
+    --tint-soft: var(--green-soft);
+    --tint-text: var(--green);
+}
+
+.finish-purple {
+    --tint: var(--accent);
+    --tint-soft: var(--accent-soft);
+    --tint-text: var(--accent-text);
+}
+
+.finish-chip {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: calc(12px * var(--text-scale));
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.finish-chip:hover {
+    background: var(--surface-3);
+}
+
+.finish-chip svg {
+    width: 13px;
+    height: 13px;
+    color: var(--tint-text);
+}
+
+.finish-text {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.finish-title,
+.finish-line {
+    overflow: hidden;
+    line-height: 1.35;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.finish-title {
+    font-weight: 600;
+}
+
+.finish-line {
+    color: var(--muted);
+    font-size: calc(11.5px * var(--text-scale));
+}
+
+.finish-line:empty {
+    display: none;
+}
+
+.finish-actions {
+    display: flex;
+    flex-shrink: 0;
+}
+
+.finish-actions .button:not(:last-child) {
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+}
+
+.finish-actions .finish-more {
+    width: 28px;
+    padding: 0;
+}
+
+.finish-actions .button + .finish-more {
+    margin-left: -1px;
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+}
+
+/* One split button: the arrow has the color of the button it belongs to. */
+.finish-actions .button-primary + .finish-more {
+    border-color: transparent;
+    border-left-color: rgb(255 255 255 / 30%);
+    background: var(--accent);
+    color: #fff;
+}
+
+.finish-actions .button-primary + .finish-more:hover {
+    background: var(--accent-hover);
+}
+
+.finish-more svg {
+    transform: rotate(90deg);
+}
+
 /* Side panel */
 
 .side-panel {

@@ -18,6 +18,7 @@ mod commands;
 mod continue_all;
 mod edit_file;
 mod engine_replies;
+mod finish;
 mod hold;
 mod limits;
 mod on_existing_branch;

@@ -1296,35 +1296,13 @@ export function copyableText(entry: Entry | undefined): string | null {
     return entry.text.trim() ? entry.text : null;
 }
 
-export interface FinishStep {
-    /** What `handleAction` runs. */
-    action: 'commit' | 'pull-request' | 'merge';
-    label: string;
-}
-
-/**
- * What clicking the row that finishes a task does: the usual next step for where its work goes.
- * The row's menu has the others. `scratch` is a task without a project, which has nowhere to push to.
- */
-export function finishStep(
-    agent: Pick<AgentView, 'role' | 'pull_request'> & { pull_request_watch?: Pick<AgentView['pull_request_watch'], 'state'> },
-    scratch: boolean,
-): FinishStep {
-    if (agent.role === 'worker') return { action: 'merge', label: 'Commit & merge' };
-    if (scratch) return { action: 'commit', label: 'Commit' };
-    if (!agent.pull_request) return { action: 'pull-request', label: 'Commit, push & PR' };
-    // Vixen doesn't push to a pull request that was merged or closed.
-    if (['MERGED', 'CLOSED'].includes(agent.pull_request_watch?.state ?? '')) return { action: 'commit', label: 'Commit' };
-    return { action: 'pull-request', label: 'Commit & push' };
-}
-
 /** Whether the task merges on its own once ready, the given way: after a review or without one. */
 export function mergesWhenReady(agent: Pick<AgentView, 'merge_when_ready'>, review: boolean): boolean {
     const wish = agent.merge_when_ready;
     return !!wish?.on && wish.review === review;
 }
 
-/** What the Commit row says while the task merges on its own: what it waits for. Null when it doesn't. */
+/** What the bar says while the task merges on its own: what it waits for. Null when it doesn't. */
 export function mergeWhenReadyLabel(agent: Pick<AgentView, 'merge_when_ready' | 'pull_request'>): string | null {
     const wish = agent.merge_when_ready;
     if (!wish?.on) return null;
@@ -1408,14 +1386,27 @@ export interface MergeWording {
     button: string;
     /** Into what, as a sentence's end, such as “the task it builds on, “Add login””. */
     into: string;
+    /** What it's merged into is pushed too. */
+    pushes: boolean;
 }
 
-/** Null for a task of its own: the menus don't offer merging it into its base branch. */
-export function mergeWording(agent: Pick<AgentView, 'role' | 'stacked_on' | 'base_branch'>, agents: Pick<AgentView, 'id' | 'title' | 'branch'>[]): MergeWording | null {
+/**
+ * Null for a task of its own, unless it's merged `here`, as no pull request can be made for it:
+ * then into its base branch, which is pushed too if it `pushes`.
+ */
+export function mergeWording(
+    agent: Pick<AgentView, 'role' | 'stacked_on' | 'base_branch'>,
+    agents: Pick<AgentView, 'id' | 'title' | 'branch'>[],
+    here = false,
+    pushes = false,
+): MergeWording | null {
     if (agent.role === 'worker') {
-        return { menu: 'Commit & Merge into Lead', title: 'Commit & merge into lead', button: 'Commit & merge', into: "its lead's branch" };
+        return { menu: 'Commit & Merge into Lead', title: 'Commit & merge into lead', button: 'Commit & merge', into: "its lead's branch", pushes: false };
     }
     const below = agent.stacked_on ? agents.find((candidate) => candidate.id === agent.stacked_on && candidate.branch === agent.base_branch) : undefined;
-    if (!below) return null;
-    return { menu: 'Commit & Merge into the Task Below', title: 'Commit & merge into the task below', button: 'Commit & merge', into: `“${below.title}”, which it builds on` };
+    const button = 'Commit & merge';
+    if (below)
+        return { menu: 'Commit & Merge into the Task Below', title: 'Commit & merge into the task below', button, into: `“${below.title}”, which it builds on`, pushes: false };
+    if (!here || agent.role === 'reviewer') return null;
+    return { menu: `Commit & Merge into ${agent.base_branch}`, title: `Commit & merge into ${agent.base_branch}`, button, into: 'its base branch', pushes };
 }
