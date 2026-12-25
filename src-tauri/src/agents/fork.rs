@@ -139,6 +139,7 @@ impl AgentManager {
         // from their source unnoticed.
         let agent = Agent {
             id: fork_id.clone(),
+            side_of: None,
             // A task of its own: a fork of a worker is out of its lead's team, so discarding or
             // archiving the lead, or the lead's own tools, can't take the fork with it.
             parent_id: None,
@@ -220,7 +221,7 @@ impl AgentManager {
             super::write_atomically_or_log(&self.history_file(&fork_id), &json);
         }
 
-        let saved = Saved { agent, transcript, savings, claude_total };
+        let saved = Saved { agent, transcript, savings, claude_total, background: None };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(fork_id.clone(), saved);

@@ -974,6 +974,18 @@ fn fork_agent(manager: State<Arc<AgentManager>>, id: String, entry: Option<usize
     manager.fork(&id, entry)
 }
 
+/// Ask a question beside a task, in its side conversation. Gives that conversation's agent.
+#[tauri::command]
+fn ask_side(manager: State<Arc<AgentManager>>, id: String, question: String) -> Result<AgentView, String> {
+    manager.ask_side(&id, &question)
+}
+
+/// Make a side conversation a task of its own, with its history.
+#[tauri::command]
+fn keep_side(manager: State<Arc<AgentManager>>, id: String) -> Result<AgentView, String> {
+    manager.keep_side(&id)
+}
+
 #[tauri::command]
 fn stop_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.stop(&id)
@@ -2072,6 +2084,8 @@ fn main() {
             rate_reply,
             redo_reply,
             fork_agent,
+            ask_side,
+            keep_side,
             continue_agent,
             cancel_limit_wait,
             raise_budget,

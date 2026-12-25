@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { allCommands, commandQuery, matching, menuKey, ownAction, runsAtOnce } from '../commands-logic.ts';
+import { allCommands, commandQuery, matching, menuKey, ownAction, runsAtOnce, sideQuestion } from '../commands-logic.ts';
 import type { ChatCommand } from '../rust/ChatCommand.ts';
 
 const command = (name: string, fields: Partial<ChatCommand> = {}): ChatCommand => ({ name, description: '', argument_hint: '', kind: 'command', ...fields });
@@ -46,6 +46,20 @@ test('Vixen takes only its own commands, and only as a whole message', () => {
     expect(ownAction('/plan')).toBe('plan');
     expect(ownAction('/plan the release')).toBeNull();
     expect(ownAction('/compact')).toBeNull();
+});
+
+test('/btw takes the question after it, on one line or more, and works without one', () => {
+    expect(ownAction('/btw')).toBe('side');
+    expect(ownAction('/btw why two tables?')).toBe('side');
+    expect(sideQuestion(' /btw  why two\ntables? ')).toBe('why two\ntables?');
+    expect(sideQuestion('/btw ')).toBe('');
+    for (const text of ['/btwice', 'And /btw this', 'btw', '']) expect(sideQuestion(text), text).toBeNull();
+});
+
+test('/btw waits for its question once picked, and isn’t offered before there is a task', () => {
+    const btw = allCommands([]).find(({ name }) => name === 'btw');
+    expect(btw && runsAtOnce(btw, '/bt')).toBe(false);
+    expect(names(allCommands([command('btw')], false))).not.toContain('btw');
 });
 
 test('a command that takes more, and a skill, wait for it unless typed whole', () => {

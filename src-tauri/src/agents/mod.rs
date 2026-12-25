@@ -41,6 +41,7 @@ mod savings;
 mod search;
 pub mod setup;
 pub mod shell_env;
+mod side;
 pub mod spending;
 mod stack;
 pub mod stream;
@@ -234,6 +235,10 @@ pub struct Agent {
     /// The agent that started this one: a worker's lead, a reviewer's author.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// For a side conversation, the task it's beside: it answers questions there and only reads.
+    /// None once it's kept as a task, and in agents saved before Vixen had them.
+    #[serde(default)]
+    pub side_of: Option<String>,
     /// The task it was forked from, and from which of its messages.
     #[serde(default)]
     pub forked_from: Option<ForkedFrom>,
@@ -559,6 +564,10 @@ struct Saved {
     /// finds it in their turns.
     #[serde(default)]
     claude_total: Option<claude_costs::SessionTotal>,
+    /// For a side conversation, its task's conversation as it was then, until the agent has
+    /// answered once. None for other agents, and in those saved before there were any.
+    #[serde(default)]
+    background: Option<String>,
 }
 
 /// An agent's app, running for a preview.
@@ -629,6 +638,9 @@ struct Running {
     mode_by_vixen: Option<String>,
     /// It plans until the user approves its plan, and goes on from it as its runtime does.
     planning: Option<plan::Planner>,
+    /// Started for a side conversation, with the folder it reads: it changes nothing until it
+    /// ends. None for every other agent.
+    side: Option<PathBuf>,
 }
 
 /// Who a message to an agent comes from.
@@ -931,7 +943,7 @@ impl AgentManager {
     pub fn new(host: Arc<dyn Host>, data_dir: PathBuf, worktree_root: PathBuf, launch: impl FnOnce() -> Launch + Send + 'static) -> Arc<Self> {
         let _ = std::fs::create_dir_all(data_dir.join("agents"));
         // Set aside when it doesn't read, so the next save can't overwrite every project.
-        let projects = crate::config::read_or_set_aside(&data_dir.join(PROJECTS_FILE)).unwrap_or_default();
+        let projects: Vec<Project> = crate::config::read_or_set_aside(&data_dir.join(PROJECTS_FILE)).unwrap_or_default();
 
         let mut agents = HashMap::new();
         for entry in std::fs::read_dir(data_dir.join("agents")).into_iter().flatten().flatten() {
@@ -964,6 +976,7 @@ impl AgentManager {
             }
             agents.insert(saved.agent.id.clone(), saved);
         }
+        side::settle_orphans(&mut agents, &projects);
 
         // Only once the agents are read, so they load as the Vixen that closed left them.
         stop_leftover_processes(&data_dir);
@@ -1113,7 +1126,7 @@ impl AgentManager {
         let Ok(mut top) = self.agent(id) else { return (id.to_string(), String::new()) };
         // A few levels at most; the limit only guards against a loop in saved data.
         for _ in 0..8 {
-            match top.parent_id.as_deref().and_then(|parent| self.agent(parent).ok()) {
+            match top.parent_id.as_deref().or(top.side_of.as_deref()).and_then(|parent| self.agent(parent).ok()) {
                 Some(parent) => top = parent,
                 None => break,
             }
@@ -1329,7 +1342,8 @@ impl AgentManager {
             .lock()
             .unwrap()
             .values()
-            .filter(|saved| saved.agent.archived.is_none())
+            // A side conversation shows on its task's own screen, not in the list.
+            .filter(|saved| saved.agent.archived.is_none() && saved.agent.side_of.is_none())
             .filter(|saved| saved.agent.status == AgentStatus::NeedsYou || (saved.agent.unseen && saved.agent.status != AgentStatus::Working))
             .count()
     }
@@ -1430,6 +1444,7 @@ impl AgentManager {
 
         let agent = Agent {
             id: new_id(),
+            side_of: None,
             parent_id: parent.map(|parent| parent.id.clone()),
             forked_from: None,
             session_fork: None,
@@ -1494,7 +1509,7 @@ impl AgentManager {
         let images = self.store_images(&id, &images)?;
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images });
-        let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None };
+        let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None, background: None };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(id.clone(), saved);
@@ -1696,7 +1711,10 @@ impl AgentManager {
         if self.is_archived(id) {
             return Err(ARCHIVED.into());
         }
-        if let Some(budget) = self.with_agent(id, |saved| saved.agent.budget_usd.filter(|budget| saved.agent.cost_usd >= *budget))? {
+        if let Some((budget, _)) = self.allowance(id).filter(|(budget, spent)| spent >= budget) {
+            if self.only_reads(id) {
+                return Err(format!("This task has spent its ${budget:.2} limit. Allow it more to keep asking."));
+            }
             return Err(format!("This agent has spent its ${budget:.2} limit. Allow it more to keep going."));
         }
         // A message while the check runs takes the turn over: the check runs again after it.
@@ -1776,10 +1794,23 @@ impl AgentManager {
         let give = move |manager: &Arc<Self>| {
             let input = match by_request {
                 Some(instructions) => Input::Compact { instructions },
-                None => Input::User(attachments::message(manager.with_note_beside(&agent, text), &images)),
+                None => Input::User(attachments::message(manager.with_background(&agent, manager.with_note_beside(&agent, text)), &images)),
             };
             manager.write(&agent, input);
         };
+        if self.needs_worktree_first(id) {
+            let (manager, id) = (self.clone(), id.to_string());
+            tauri::async_runtime::spawn(async move {
+                let started = match manager.set_up_now(&id).await {
+                    Ok(_) => manager.start_then(&id, Box::new(give)),
+                    Err(error) => Err(format!("Vixen couldn't set up this task's worktree. {error}")),
+                };
+                if let Err(error) = started {
+                    manager.fail(&id, error);
+                }
+            });
+            return Ok(());
+        }
         if let Err(error) = self.start_then(id, Box::new(give)) {
             self.fail(id, error.clone());
             return Err(error);
@@ -2243,6 +2274,7 @@ impl AgentManager {
         }
         let repo = self.project(&agent.project_id).map(|project| project.path).ok();
         self.kill(id);
+        self.let_go_of_sides(id, "discarded");
         self.stop_dev_server(id);
         self.close_terminal(id);
         self.stop_actions(id).await;
@@ -3044,22 +3076,26 @@ impl AgentManager {
             None => options.effort.clone(),
         };
         let permission_mode = own_mode.unwrap_or_else(|| options.permission_mode.clone());
+        // A side conversation reads its task's files where they are, and has no plan to make.
+        let side = self.side_folder(&agent_now);
+        let permission_mode = if side.is_some() { plan::mode_after_plan(&permission_mode).to_string() } else { permission_mode };
         let tools = self.tools.get().cloned();
         // An agent that is only looking reads the project in place, from the empty folder its
         // worktree will be in; Claude Code keeps its conversation by that folder.
         let looking = agent_now.looking;
         let project = self.project(&agent_now.project_id)?;
-        let root = if looking { project.path.clone() } else { worktree.clone() };
+        let root = side.clone().unwrap_or_else(|| if looking { project.path.clone() } else { worktree.clone() });
         if looking {
             std::fs::create_dir_all(&worktree).map_err(|e| format!("Couldn't make the folder for the agent's worktree, {}: {e}", worktree.display()))?;
         }
         let mut instructions = match (project.scratch, looking) {
+            _ if side.is_some() => side::prompt(&root, &options.instructions),
             (true, _) => projects::scratch_prompt(&worktree, looking, &options.instructions),
             (false, true) => looking_prompt(&project.path, &worktree, &base, &options.instructions),
             (false, false) => system_prompt(&worktree, &branch, &base, &options.instructions),
         };
         instructions.push_str(&environment_prompt(&env));
-        if role != Role::Reviewer {
+        if role != Role::Reviewer && side.is_none() {
             instructions.push_str(CAREFUL_PROMPT);
         }
         instructions.push_str(&self.team_prompt(&agent_now));
@@ -3074,12 +3110,24 @@ impl AgentManager {
             if permission_mode == engine::plan::PLAN {
                 instructions.push_str(engine::plan::PLAN_PROMPT);
             }
-            let read_only = role == Role::Reviewer;
+            let read_only = role == Role::Reviewer || side.is_some();
             let writable = cli::git_folder(&worktree).into_iter().collect();
             let mcp = tools.as_ref().and_then(|tools| tools.mcp(id, &permission_mode));
             let fork = agent_now.session_fork.clone().filter(|_| session_id.is_some());
-            let setup =
-                cli::Setup { session: session_id, cwd: worktree, model, effort, instructions, permission_mode, read_only, writable, mcp, fork, compact_at: options.compact_at };
+            let setup = cli::Setup {
+                session: session_id,
+                cwd: worktree,
+                model,
+                effort,
+                instructions,
+                permission_mode,
+                read_only,
+                writable,
+                mcp,
+                fork,
+                compact_at: options.compact_at,
+                side,
+            };
             let lease = lease.expect("an agent in a CLI took a lease on it above");
             if runtime == Runtime::Codex { self.start_codex(id, setup, lease) } else { self.start_gemini(id, setup, lease) }?;
             return Ok(cli_updates::Started::Now);
@@ -3094,14 +3142,15 @@ impl AgentManager {
             })?;
         }
         // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
+        let env = side::environment(&launch.env, side.is_some());
         let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
             Arc::new(VixenTools {
-                toolbox: Toolbox::new(root.clone(), launch.env.clone(), options.search.clone())
+                toolbox: Toolbox::new(root.clone(), env.clone(), options.search.clone())
                     .with_browser(tools.as_ref().and_then(|tools| tools.browser()))
                     .with_pictures(self.attachments_dir(id))
                     .sandboxed(options.sandbox),
                 permission_mode: permission_mode.clone(),
-                read_only: role == Role::Reviewer,
+                read_only: role == Role::Reviewer || side.is_some(),
                 model: model.clone(),
                 subagent_models: if options.subagents_pick_model { crate::hub::research_models() } else { Vec::new() },
                 looking,
@@ -3122,21 +3171,22 @@ impl AgentManager {
                 permission_mode: permission_mode.clone(),
                 instructions,
                 root,
-                env: launch.env.clone(),
+                env,
                 search: options.search.clone(),
                 history_file: self.history_file(id),
                 pictures: self.attachments_dir(id),
                 subagent_models: if options.subagents_pick_model { endpoint.models.clone() } else { Vec::new() },
                 extras: tools.as_ref().and_then(|tools| tools.extras(id)),
                 browser: tools.as_ref().and_then(|tools| tools.browser()),
-                read_only: role == Role::Reviewer,
+                read_only: role == Role::Reviewer || side.is_some(),
+                side: side.is_some(),
                 sandbox: options.sandbox,
                 rules: self.rules_source(id),
                 budget_left: self.budget_source(id),
                 compact_at: options.compact_at,
                 set_up: looking.then(|| self.set_up_source(id)),
             };
-            self.start_engine(id, setup);
+            self.start_engine(id, setup, side);
             return Ok(cli_updates::Started::Now);
         }
 
@@ -3193,7 +3243,15 @@ impl AgentManager {
             command.arg("--mcp-config").arg(file.path());
             mcp_file = Some(file);
         }
-        if role == Role::Reviewer && vixen.is_none() {
+        if side.is_some() {
+            // The user's settings may allow commands, run hooks or start MCP servers, which Vixen
+            // would never hear of.
+            command.args(["--setting-sources", ""]);
+            if vixen.is_none() {
+                command.arg("--strict-mcp-config");
+            }
+        }
+        if (role == Role::Reviewer || side.is_some()) && vixen.is_none() {
             // It shares the author's worktree: it looks and runs things, but doesn't edit.
             denied_tools.extend(["Edit", "Write", "NotebookEdit", "MultiEdit"].map(String::from));
         }
@@ -3208,7 +3266,7 @@ impl AgentManager {
         let mut child = command
             .current_dir(&worktree)
             .env_clear()
-            .envs(launch.env.clone())
+            .envs(env)
             .env(MCP_TIMEOUT_VARIABLE, MCP_TIMEOUT_MS)
             .env(COMPACT_VARIABLE, (options.compact_at + COMPACT_RESERVE).to_string())
             .stdin(Stdio::piped())
@@ -3275,7 +3333,7 @@ impl AgentManager {
         });
 
         let token = new_token();
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen, mode_by_vixen, planning });
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen, mode_by_vixen, planning, side });
 
         let manager = self.clone();
         let id = id.to_string();
@@ -3314,7 +3372,7 @@ impl AgentManager {
     }
 
     /// Run the agent in Vixen's engine, on a provider's API.
-    fn start_engine(self: &Arc<Self>, id: &str, setup: engine::Setup) {
+    fn start_engine(self: &Arc<Self>, id: &str, setup: engine::Setup, side: Option<PathBuf>) {
         let mode = setup.permission_mode.clone();
         let (input, inbox) = mpsc::unbounded_channel::<Input>();
         let token = new_token();
@@ -3324,7 +3382,7 @@ impl AgentManager {
         let task = tauri::async_runtime::spawn(engine::run(setup, inbox, emit));
         let abort = Some(task.inner().abort_handle());
         let planning = plan::Planner::for_engine(&mode);
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None, mode_by_vixen: None, planning });
+        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None, mode_by_vixen: None, planning, side });
 
         // Watch the task, so a crash marks the agent failed instead of leaving it "working".
         let manager = self.clone();
@@ -3359,6 +3417,10 @@ impl AgentManager {
             let ruling = self.rules_for(id).and_then(|(rules, worktree)| rules.decide(tool_name, input, &worktree));
             if let Some(Ruling::Deny(rule)) = ruling {
                 self.write(id, Input::Refuse { request_id: request_id.clone(), message: Rules::refusal(&rule) });
+                return;
+            }
+            // Before all else that could set up a worktree or allow a change.
+            if self.answer_side(id, request_id, tool_name, input) {
                 return;
             }
             // Before looking: an agent that plans changes nothing, so it sets up no worktree.
@@ -3401,6 +3463,7 @@ impl AgentManager {
         // One the Claude limit stopped isn't done: it goes on once the limit resets.
         let limit_wait = matches!(event, Event::TurnEnded { .. }).then(|| self.take_limit_stop(id)).flatten();
         let mut held = false;
+        let side = self.with_agent(id, |saved| saved.agent.side_of.is_some()).unwrap_or(false);
         let mut check = match &event {
             Event::TurnEnded { is_error: false, .. } if limit_wait.is_none() => self.check_command(id),
             _ => None,
@@ -3413,6 +3476,10 @@ impl AgentManager {
             }
             let worktree = saved.agent.worktree.to_string_lossy().into_owned();
             let index = saved.transcript.apply(&event, &worktree);
+            if matches!(event, Event::Text(_) | Event::TextDelta(_) | Event::ToolUse { .. }) {
+                // It answers, so it has the snapshot it was given.
+                saved.background = None;
+            }
             let settled = saved.transcript.take_settled().filter(|settled| Some(*settled) != index);
             match &event {
                 Event::Init { session_id, model } => {
@@ -3474,7 +3541,8 @@ impl AgentManager {
                 Event::Message { id } => saved.agent.last_message = Some(id.clone()),
                 Event::Usage(_) | Event::PlanLimit(_) | Event::LimitReached | Event::Context(_) | Event::Requested | Event::Notice { .. } | Event::RunningTotal { .. } => {}
                 Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
-                    if saved.agent.status == AgentStatus::Idle {
+                    // What a process Vixen just stopped still said doesn't set the agent working.
+                    if saved.agent.status == AgentStatus::Idle && self.running.lock().unwrap().contains_key(id) {
                         saved.agent.status = AgentStatus::Working;
                         saved.agent.limit_wait = None;
                     }
@@ -3498,6 +3566,8 @@ impl AgentManager {
             self.emit_agent(id);
             self.host.attention_changed();
         }
+        // An answer beside a task shows there; only a question for the user is worth a notification.
+        let notification = notification.filter(|_| !side || matches!(event, Event::PermissionRequest { .. }));
         if let Some((alert, title, body)) = notification {
             self.host.notify(alert, &title, &body);
         }
@@ -3576,7 +3646,7 @@ impl AgentManager {
             self.emit_entry(id, index);
             self.emit_agent(id);
             self.host.attention_changed();
-            if let Ok(title) = self.with_agent(id, |saved| saved.agent.title.clone()) {
+            if let Ok(Some(title)) = self.with_agent(id, |saved| saved.agent.side_of.is_none().then(|| saved.agent.title.clone())) {
                 self.host.notify(Alert::NeedsYou, &title, "The agent failed.");
             }
             self.review_failed(id);
@@ -3598,6 +3668,9 @@ impl AgentManager {
         let (project_id, worktree, looking) =
             self.agents.lock().unwrap().get(id).map(|saved| (saved.agent.project_id.clone(), saved.agent.worktree.clone(), saved.agent.looking))?;
         let project = self.project(&project_id).ok()?;
+        if let Some(folder) = self.only_reads_in(id) {
+            return Some((project.settings.rules, folder));
+        }
         Some((project.settings.rules, if looking { project.path } else { worktree }))
     }
 
@@ -3714,7 +3787,8 @@ impl AgentManager {
     /// worktree.
     pub fn may_set_up(&self, id: &str) -> bool {
         let settings_mode = self.options.lock().unwrap().permission_mode.clone();
-        self.with_agent(id, |saved| saved.agent.looking && saved.agent.permission_mode.as_deref().unwrap_or(&settings_mode) != engine::plan::PLAN).unwrap_or(false)
+        self.with_agent(id, |saved| saved.agent.looking && saved.agent.side_of.is_none() && saved.agent.permission_mode.as_deref().unwrap_or(&settings_mode) != engine::plan::PLAN)
+            .unwrap_or(false)
     }
 
     /// Set up the worktree of an agent that was only looking, and say so for the agent. It
@@ -3740,6 +3814,14 @@ impl AgentManager {
         // Calls that change things can come at once; the first sets up, the others wait for it.
         let gate = self.setup_gates.lock().unwrap().entry(id.to_string()).or_default().clone();
         let _turn = gate.lock().await;
+        // Kept as a task, and between turns: the process that only read makes way.
+        let kept = self.agent(id)?;
+        if kept.side_of.is_none() && matches!(kept.status, AgentStatus::Idle | AgentStatus::Failed) && self.only_reads(id) {
+            self.kill(id);
+        }
+        if self.only_reads(id) {
+            return Err("A side conversation only reads, so it gets no worktree.".into());
+        }
         let (looking, project_id, named_by_user, branch, worktree) = self
             .with_agent(id, |saved| (saved.agent.looking, saved.agent.project_id.clone(), saved.agent.named_by_user, saved.agent.branch.clone(), saved.agent.worktree.clone()))?;
         let project = self.project(&project_id)?;
@@ -3807,7 +3889,9 @@ impl AgentManager {
             return Err("Allow between $0.01 and $1,000 more.".into());
         }
         // A running Claude Code was told what was left when it started: it starts again.
-        self.reconfigure(id, |agent| agent.budget_usd = Some(agent.budget_usd.unwrap_or(agent.cost_usd).max(agent.cost_usd) + more))
+        // What was spent beside it counts too, so there's really that much more.
+        let beside = self.allowance(id).map_or(0.0, |(_, spent)| spent);
+        self.reconfigure(id, |agent| agent.budget_usd = Some(agent.budget_usd.unwrap_or(agent.cost_usd).max(agent.cost_usd).max(beside) + more))
     }
 
     /// What the agent may still spend, read when asked; None for no limit.
@@ -3815,7 +3899,7 @@ impl AgentManager {
         let (manager, id) = (self.this.clone(), id.to_string());
         Arc::new(move || {
             let manager = manager.upgrade()?;
-            manager.with_agent(&id, |saved| saved.agent.budget_usd.map(|budget| budget - saved.agent.cost_usd)).ok().flatten()
+            manager.allowance(&id).map(|(budget, spent)| budget - spent)
         })
     }
 
@@ -3948,6 +4032,8 @@ impl AgentManager {
         self.dev_stopped.lock().unwrap().remove(id);
         self.limits.lock().unwrap().remove(id);
         self.agents.lock().unwrap().remove(id);
+        // After it's gone: a question asked until then is found here, and none can come after.
+        self.let_go_of_sides(id, "discarded");
         self.start_queued();
         self.remove_saved(id);
         let _ = std::fs::remove_file(self.history_file(id));

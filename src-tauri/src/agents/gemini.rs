@@ -44,7 +44,12 @@ impl AgentManager {
         if let Some(model) = &setup.model {
             args.extend(["--model".to_string(), model.clone()]);
         }
-        let launching = Launching { cli: GEMINI, path, args, env: Vec::new(), cwd: setup.cwd.clone(), permission_mode: setup.permission_mode.clone(), lease };
+        if let Some(folder) = &setup.side {
+            // Its file tools only reach the folders they're given.
+            args.extend(["--include-directories".to_string(), folder.display().to_string()]);
+        }
+        let launching =
+            Launching { cli: GEMINI, path, args, env: Vec::new(), cwd: setup.cwd.clone(), permission_mode: setup.permission_mode.clone(), side: setup.side.clone(), lease };
         self.update(id, |saved| saved.agent.session_runtime = Some(Runtime::Gemini))?;
         self.start_cli(id, launching, Box::new(Gemini::new(setup)))
     }
@@ -530,6 +535,7 @@ mod tests {
             mcp: Some(McpAccess { url: "http://127.0.0.1:2580/mcp".into(), token: "secret".into(), allowed: Vec::new() }),
             fork: None,
             compact_at: 400_000,
+            side: None,
         }
     }
 

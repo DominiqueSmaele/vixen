@@ -13,6 +13,7 @@ pub mod team;
 mod tools;
 mod webhook_api;
 mod worktree;
+pub use tools::side_may_call;
 pub use worktree::research_models;
 
 use crate::agents::{AgentManager, AgentTools};
