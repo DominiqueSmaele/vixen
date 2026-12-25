@@ -5693,3 +5693,87 @@ test('archiving the task closes the overlay and lists its side conversation as a
     await openTask(page, 'aside');
     expect(await page.text('.crumb-title')).toBe('Why two tables?');
 });
+
+/** What the open task's message box holds. */
+const messageTyped = (page: Page) => page.eval<string>(`document.querySelector('#agent-input').value`);
+
+const sentBefore: Entry[] = [
+    { kind: 'user', text: 'Build the cart.', typed_by_user: true },
+    { kind: 'user', text: 'Add coupons:\n- by code\n- by date', typed_by_user: true },
+    { kind: 'user', text: 'Also cover the empty cart.', typed_by_user: false },
+    { kind: 'user', text: '/review the coupons', typed_by_user: true },
+    { kind: 'user', text: '[GitHub] News on your pull request', typed_by_user: false },
+];
+
+test('↑ and ↓ in an empty message box step through what the user sent, and Enter sends the one shown', async () => {
+    const cart = agent({ id: 'cart', project_id: 'shop', title: 'Build the cart', base_commit: 'abc' });
+    const page = await open({ agents: [cart], transcripts: { cart: sentBefore } });
+    await openTask(page, 'cart');
+    await page.click('#agent-input');
+    const steps: string[] = [];
+    for (const key of ['ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowDown']) {
+        await page.press(key);
+        steps.push(await messageTyped(page));
+    }
+    const coupons = 'Add coupons:\n- by code\n- by date';
+    expect(steps).toEqual(['/review the coupons', coupons, 'Build the cart.', 'Build the cart.', coupons, '/review the coupons', '']);
+    expect(await page.visible('.command-menu'), 'a recalled command opens no menu').toBe(false);
+    expect(await page.calls('send_to_agent'), 'stepping sends nothing').toEqual([]);
+
+    await page.press('ArrowUp');
+    await page.press('ArrowUp');
+    // Drawn again with the worktree panel, the box keeps what it shows.
+    await page.click('[data-action="toggle-panel"]');
+    expect(await messageTyped(page)).toBe(coupons);
+    await page.click('#agent-input');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to be sent');
+    expect(await page.calls('send_to_agent')).toEqual([{ id: 'cart', text: coupons, images: [] }]);
+    expect(await messageTyped(page), 'the box empties').toBe('');
+    await page.click('[data-action="toggle-panel"]');
+    expect(await messageTyped(page), 'and stays empty').toBe('');
+});
+
+test('an edited or typed message keeps the arrows for the caret, and another task has its own messages', async () => {
+    const cart = agent({ id: 'cart', project_id: 'shop', title: 'Build the cart', base_commit: 'abc' });
+    const footer = agent({ id: 'footer', project_id: 'shop', title: 'Fix the footer', base_commit: 'abc' });
+    const page = await open({ agents: [cart, footer], transcripts: { cart: sentBefore, footer: [{ kind: 'user', text: 'Fix the footer.' }] } });
+    await openTask(page, 'cart');
+    await page.click('#agent-input');
+    await page.press('ArrowUp');
+    await page.press('ArrowUp');
+
+    // Left while a message is recalled: neither task keeps it.
+    await openTask(page, 'footer');
+    await page.waitFor(`document.querySelector('.crumb-title')?.textContent === 'Fix the footer'`, 'the other task');
+    expect(await messageTyped(page)).toBe('');
+    await page.click('#agent-input');
+    await page.press('ArrowUp');
+    expect(await messageTyped(page)).toBe('Fix the footer.');
+    await openTask(page, 'cart');
+    await page.waitFor(`document.querySelector('.crumb-title')?.textContent === 'Build the cart'`, 'the first task again');
+    expect(await messageTyped(page), 'no draft was made of it').toBe('');
+
+    await page.click('#agent-input');
+    await page.press('ArrowUp');
+    await page.press('ArrowUp');
+    await page.type('!');
+    const edited = 'Add coupons:\n- by code\n- by date!';
+    const caret = `document.querySelector('#agent-input').selectionStart`;
+    await page.press('ArrowUp');
+    expect(await messageTyped(page), 'the edited message stays').toBe(edited);
+    expect(await page.eval<number>(caret), 'and the caret moves up a line').toBeLessThan(edited.length);
+    await page.press('ArrowDown');
+    await page.press('ArrowDown');
+    expect(await messageTyped(page)).toBe(edited);
+
+    // Once edited it is a draft like any other.
+    await openTask(page, 'footer');
+    await page.waitFor(`document.querySelector('.crumb-title')?.textContent === 'Fix the footer'`, 'the other task');
+    await openTask(page, 'cart');
+    await page.waitFor(`document.querySelector('#agent-input')?.value === ${JSON.stringify(edited)}`, 'the draft to be kept');
+
+    await page.press('/', { meta: true });
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the list of shortcuts');
+    expect(await page.text('#dialog-body')).toContain('In an empty message box, ↑ and ↓ bring back what you sent.');
+});

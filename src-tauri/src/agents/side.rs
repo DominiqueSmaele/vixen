@@ -446,7 +446,7 @@ mod tests {
     use serde_json::json;
 
     fn user(text: &str) -> Entry {
-        Entry::User { text: text.into(), images: Vec::new() }
+        Entry::User { text: text.into(), images: Vec::new(), typed_by_user: None }
     }
 
     fn tool(output: Option<&str>) -> Entry {

@@ -331,7 +331,7 @@ impl AgentManager {
         };
         let id = agent.id.clone();
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new() });
+        transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new(), typed_by_user: Some(false) });
         let saved = Saved { agent, transcript, savings: super::savings::Savings::default(), claude_total: None, background: None, viewed: std::collections::BTreeMap::new() };
         let created = self.view(&saved, false);
         {

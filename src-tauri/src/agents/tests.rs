@@ -426,6 +426,11 @@ impl Drop for Fixture {
     }
 }
 
+/// For each message sent to the agent, whether the user typed it.
+fn typed_by_user(entries: &[Entry]) -> Vec<Option<bool>> {
+    entries.iter().filter_map(|entry| if let Entry::User { typed_by_user, .. } = entry { Some(*typed_by_user) } else { None }).collect()
+}
+
 fn kinds(entries: &[Entry]) -> Vec<&'static str> {
     entries
         .iter()
@@ -2884,7 +2889,7 @@ async fn a_message_that_comes_as_the_check_ends_keeps_its_turn() {
     fixture.wait_until(|| fixture.manager.transcript(&id).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { name, .. } if name == check::TOOL))).await;
 
     // The message lands as the check's script ends, too late to stop it: it joins the turn.
-    fixture.manager.update(&id, |saved| saved.transcript.push(Entry::User { text: "One more thing".into(), images: Vec::new() })).unwrap();
+    fixture.manager.update(&id, |saved| saved.transcript.push(Entry::User { text: "One more thing".into(), images: Vec::new(), typed_by_user: None })).unwrap();
     std::fs::write(worktree.join("go"), "").unwrap();
     fixture.wait_until(|| checks(&fixture.manager.transcript(&id).unwrap()).len() == 1).await;
     // Ending the turn would come straight after the check's result: room for it to show.
@@ -5624,6 +5629,7 @@ async fn an_agent_vixen_closed_on_continues_with_one_click() {
     assert!(fixture.log().contains("--resume sess-1"), "{}", fixture.log());
     let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
     assert!(sent.contains("Carry on where you left off"), "{sent}");
+    assert_eq!(typed_by_user(&restarted.transcript(&id).unwrap()), [Some(true), Some(false)], "Vixen wrote the second message");
     restarted.stop_all();
 }
 
@@ -7234,6 +7240,7 @@ async fn a_lead_runs_its_team_through_its_tools() {
     // Only its own agents.
     assert!(call(&fixture.manager, &lead.id, "agent_discard", &json!({ "id": other.id })).await.unwrap_err().contains("isn't one you started"));
     assert!(call(&fixture.manager, &lead.id, "agent_send", &json!({ "id": worker.id, "message": "One more thing" })).await.is_ok());
+    assert_eq!(typed_by_user(&fixture.manager.transcript(&worker.id).unwrap()), [Some(false), Some(false)], "the lead wrote both");
     fixture.wait_until(|| user_texts(&fixture.manager.transcript(&worker.id).unwrap()).len() == 2).await;
     fixture.wait_for(&worker.id, AgentStatus::Idle).await;
     assert!(call(&fixture.manager, &lead.id, "agent_discard", &json!({ "id": worker.id })).await.is_ok());
@@ -8627,7 +8634,7 @@ async fn an_image_goes_to_claude_code_with_the_message_and_stays_in_the_conversa
     let image = transcript
         .iter()
         .find_map(|entry| match entry {
-            Entry::User { text, images } if text == "What's wrong here?" => images.first().cloned(),
+            Entry::User { text, images, .. } if text == "What's wrong here?" => images.first().cloned(),
             _ => None,
         })
         .expect("the message keeps its image");
