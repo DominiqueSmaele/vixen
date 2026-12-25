@@ -21,8 +21,8 @@ pub struct Owed {
     pub drop: Option<Dropped>,
     /// The user heard why it couldn't be done yet.
     pub told: bool,
-    /// What origin's copy of the branch held before Vixen rewrote the branch: its next push
-    /// replaces that, as a plain push would be refused.
+    /// What origin's copy of the branch held before Vixen rewrote the branch, for its stack or
+    /// to update it from its base branch: its next push replaces that, as a plain push would be refused.
     pub replaces: Option<String>,
 }
 
@@ -73,6 +73,8 @@ struct Settling<'a> {
 impl Drop for Settling<'_> {
     fn drop(&mut self) {
         self.manager.settling.lock().unwrap().remove(&self.id);
+        // What its workers finished meanwhile waited for this.
+        self.manager.report_soon(&self.id);
     }
 }
 
@@ -124,7 +126,7 @@ impl AgentManager {
 
     /// Every task built on task `id`, archived ones too: their branches change with the stack
     /// as well, once they're restored.
-    fn built_on(&self, id: &str) -> Vec<Agent> {
+    pub(super) fn built_on(&self, id: &str) -> Vec<Agent> {
         self.agents.lock().unwrap().values().filter(|saved| saved.agent.stacked_on.as_deref() == Some(id)).map(|saved| saved.agent.clone()).collect()
     }
 

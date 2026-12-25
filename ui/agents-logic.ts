@@ -392,6 +392,11 @@ function restoredDraft(sent: string, typedSince: string): string {
     return typedSince.trim() ? `${sent}\n${typedSince}` : sent;
 }
 
+/** What stays in the new-task box once a task started from `sent`: only what was typed after sending it. */
+function draftAfterStart(sent: string, draft: string): string {
+    return draft.startsWith(sent) ? draft.slice(sent.length).trimStart() : draft;
+}
+
 /** An entry the backend reported, at its index in the transcript. */
 export type ReportedEntry = { index: number; entry: Entry };
 
@@ -1247,6 +1252,7 @@ export {
     applyEntry,
     replayEntries,
     restoredDraft,
+    draftAfterStart,
     oneAtATime,
     upsertById,
     describeInput,

@@ -89,6 +89,17 @@ async fn snapshot_round_trip(id: &str) {
     assert_eq!(manager.create_agent_database(port, "shop").await, Ok(Created::Taken));
     assert_eq!(manager.create_agent_database(port, "shop_task").await, Ok(Created::Made));
     manager.drop_agent_database(port, "shop_task").await.unwrap();
+    // What new tables get, and where they're looked for, is the database's own.
+    let (set, ask, own) = if id == "mysql" {
+        ("ALTER DATABASE shop CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;", "SELECT @@collation_database;", "utf8mb4_unicode_ci")
+    } else {
+        (
+            "ALTER DATABASE shop SET search_path = \"$user\", public, extra; ALTER DATABASE shop SET app.tenant = 'a b';",
+            "SELECT current_setting('search_path') || current_setting('app.tenant');",
+            "\"$user\", public, extraa b",
+        )
+    };
+    sql(&manager, id, "shop", set).await;
     sql(&manager, id, "shop", "CREATE TABLE orders (id INT); INSERT INTO orders VALUES (1), (2);").await;
     let snapshot = manager.take_snapshot(id, "shop").await.unwrap();
     assert!(snapshot.size > 0, "the dump has something in it");
@@ -97,6 +108,7 @@ async fn snapshot_round_trip(id: &str) {
     assert_eq!(sql(&manager, id, "shop", "SELECT COUNT(*) FROM orders;").await, "0");
     manager.restore_snapshot(id, "shop", &snapshot.id).await.unwrap();
     assert_eq!(sql(&manager, id, "shop", "SELECT COUNT(*) FROM orders;").await, "2", "the rows are back");
+    assert_eq!(sql(&manager, id, "shop", ask).await, own, "with the database's own settings");
 
     // A snapshot that doesn't load leaves the database as it was.
     let broken = format!("1000000000000.{}", snapshot.id.rsplit('.').next().unwrap());
@@ -200,6 +212,34 @@ async fn real_services_postgres_restores_a_snapshot_while_an_app_is_connected_an
 
     let _ = app.kill().await;
     stopped(&manager, "postgres").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs PostgreSQL with Homebrew and runs it; npm run test:services"]
+async fn real_services_postgres_stops_at_once_and_cleanly_while_an_app_is_connected() {
+    let (manager, dir) = manager("pg-stop");
+    running(&manager, "postgres").await;
+    let mut app = tokio::process::Command::new(manager.binary_path(&manager.instance("postgres").unwrap(), "psql"))
+        .args(["-h", "127.0.0.1", "-p", &port(&manager, "postgres").to_string(), "-U", "root", "-d", "postgres"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sql(&manager, "postgres", "postgres", "SELECT COUNT(*) FROM pg_stat_activity WHERE application_name = 'psql';").await != "2" {
+        assert!(Instant::now() < deadline, "the app never connected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let asked = Instant::now();
+    stopped(&manager, "postgres").await;
+    assert!(asked.elapsed() < Duration::from_secs(10), "it didn't wait for the app: {:?}", asked.elapsed());
+    let log = manager.logs("postgres").unwrap().join("\n");
+    assert!(!log.contains("forcing it"), "{log}");
+    let _ = app.kill().await;
     let _ = std::fs::remove_dir_all(dir);
 }
 

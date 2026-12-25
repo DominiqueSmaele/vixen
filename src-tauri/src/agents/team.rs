@@ -399,7 +399,7 @@ impl AgentManager {
         self.stop_actions(id).await;
         let message = message.to_string();
         let (repo, from, into, branch, lead_branch) = (project.path.clone(), worker.worktree.clone(), lead.worktree.clone(), worker.branch.clone(), lead.branch.clone());
-        let worktree = from.clone();
+        let (worktree, base_commit) = (from.clone(), worker.base_commit.clone());
         let conflict = if worker.parent_id.as_deref() == Some(lead.id.as_str()) {
             "Its branch conflicts with yours, so nothing was merged. Ask it to merge your branch into its own and resolve the conflicts, then try again.".to_string()
         } else {
@@ -409,6 +409,7 @@ impl AgentManager {
         let checkout = self.merging_into(&lead.worktree).await;
         let merged = tokio::task::spawn_blocking(move || -> Result<(), String> {
             git::check_worktree(&from, &branch)?;
+            git::check_submodules(&from, &base_commit)?;
             git::check_worktree(&into, &lead_branch)?;
             let committed = git::commit_reviewed(&from, &message, reviewed.as_deref())?;
             let tip = git::run(&from, &["rev-parse", "HEAD"])?.trim().to_string();
@@ -478,10 +479,17 @@ impl AgentManager {
         self.report_to(id);
     }
 
+    /// `report_to`, in the background: what kept a lead from hearing of its agents is over.
+    pub(super) fn report_soon(&self, lead: &str) {
+        let Some(this) = self.this.upgrade() else { return };
+        let lead = lead.to_string();
+        tauri::async_runtime::spawn(async move { this.report_to(&lead) });
+    }
+
     fn report_to(&self, parent: &str) {
         let Ok(lead) = self.agent(parent) else { return };
-        if lead.status != AgentStatus::Idle || lead.limit_wait.is_some() || self.is_on_hold(parent) {
-            // Busy, on hold, or stopped at the Claude limit: it hears of them when that's over, unless it looks itself first.
+        if lead.status != AgentStatus::Idle || lead.limit_wait.is_some() || self.is_on_hold(parent) || self.is_settling(parent) || self.git_work_on(parent).is_some() {
+            // Busy, on hold, changed with git, or stopped at the Claude limit: it hears of them when that's over, unless it looks itself first.
             return;
         }
         let finished: Vec<Agent> = self.children(parent).into_iter().filter(|child| child.unreported).collect();
@@ -491,15 +499,14 @@ impl AgentManager {
         let reports: Vec<String> = finished.iter().map(|child| self.report(child)).collect();
         self.mark_reported(&finished.iter().map(|child| child.id.clone()).collect::<Vec<_>>());
         let Some(this) = self.this.upgrade() else { return };
-        // Put on hold just now: it hears of them once it's back.
-        if this.send_message(parent, &reports.join("\n\n---\n\n"), super::attachments::Along::default(), Sender::ByItself).is_err_and(|error| error == hold::HELD) {
+        // Put on hold just now, or a git step began: it hears of them once that's over.
+        if this.send_message(parent, &reports.join("\n\n---\n\n"), super::attachments::Along::default(), Sender::ByItself).is_err_and(|error| super::waits_for_vixen(&error)) {
             for child in &finished {
                 let _ = self.change(&child.id, true, |saved| saved.agent.unreported = true);
             }
-            // Back already, before they counted as unheard again: nothing else would tell it.
-            if !self.is_on_hold(parent) {
-                self.report_to(parent);
-            }
+            // Over already, before they counted as unheard again: nothing else would tell it. One
+            // that isn't leaves again at once, and hears when it's over.
+            self.report_soon(parent);
         }
     }
 

@@ -1505,6 +1505,21 @@ function restoreTyped(content: Element): void {
     }
 }
 
+/** Draw Settings anew for something that happened meanwhile: what's typed and not saved stays, and so does the caret. */
+function redrawSettings(): void {
+    const content = $('#settings-content');
+    const focused = document.activeElement;
+    const typing = content && (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) && content.contains(focused) ? focused : null;
+    const caret = typing?.selectionStart ?? null;
+    keepTyped();
+    renderSettings();
+    if (!typing || typing.isConnected) return;
+    const field = fieldsIn(need('#settings-content')).find((candidate) => fieldKey(candidate) === fieldKey(typing));
+    field?.focus();
+    // Some kinds of field, such as a number, have no caret to put back.
+    if (field && caret !== null) field.setSelectionRange(caret, caret);
+}
+
 function renderSettings() {
     const view = settingsState.view;
     const root = need('#settings');
@@ -1755,7 +1770,7 @@ function changeProvider(id: string, change: Partial<Provider>, redraw: 'all' | '
             const saved = await invoke<SettingsView>('get_settings').catch(() => null);
             if (saved) {
                 settingsState.view = saved;
-                renderSettings();
+                redrawSettings();
             }
         }
     });
@@ -1776,7 +1791,7 @@ async function removeProviderKey(id: string): Promise<void> {
 
 async function refreshModels(id: string, { quiet = false }: { quiet?: boolean } = {}): Promise<void> {
     settingsState.refreshing = id;
-    renderSettings();
+    redrawSettings();
     try {
         const before = findProvider(id)?.available.length ?? 0;
         takeProviders(await invoke<ProvidersView>('refresh_provider_models', { id }));
@@ -1786,7 +1801,7 @@ async function refreshModels(id: string, { quiet = false }: { quiet?: boolean } 
         toast(String(error), 'error');
     } finally {
         settingsState.refreshing = null;
-        renderSettings();
+        redrawSettings();
     }
 }
 
@@ -2120,8 +2135,7 @@ function bindSettingsEvents() {
         item.addEventListener('click', async () => {
             if (document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea')) return;
             settingsState.view = await invoke<SettingsView>('get_settings');
-            keepTyped();
-            renderSettings();
+            redrawSettings();
             if (settingsState.section === 'storage') refreshStorage();
         }),
     );
@@ -2142,8 +2156,7 @@ async function waitForClaudePath(attempt = 0): Promise<void> {
     if (path) path.textContent = claude_path;
     const typing = document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea');
     if (clis.length && !typing) {
-        keepTyped();
-        renderSettings();
+        redrawSettings();
     } else settingsRedrawn();
     announceProviders();
 }
@@ -2151,7 +2164,7 @@ async function waitForClaudePath(attempt = 0): Promise<void> {
 /** Check Now: look for a newer Vixen at once. A failure shows its own toast. */
 async function checkForUpdates(): Promise<void> {
     settingsState.updateCheck = { checking: true, result: '' };
-    renderSettings();
+    redrawSettings();
     try {
         const found = await call<string | null>('check_for_updates');
         // The download it started: shown at once rather than when its event arrives.
@@ -2160,14 +2173,14 @@ async function checkForUpdates(): Promise<void> {
     } catch {
         settingsState.updateCheck = { checking: false, result: '' };
     }
-    renderSettings();
+    redrawSettings();
 }
 
 /** Show the coding CLIs as they are now, redrawing General only, where they are. */
 function takeCodingTools(tools: CodingToolView[]): void {
     if (!settingsState.view) return;
     settingsState.view.coding_tools = tools;
-    if (settingsState.section === 'general') renderSettings();
+    if (settingsState.section === 'general') redrawSettings();
     else settingsRedrawn();
 }
 
@@ -2185,7 +2198,7 @@ async function updateCodingTool(program: string): Promise<void> {
 async function initSettings(): Promise<void> {
     bindSettingsEvents();
     window.addEventListener('vixen:update-changed', () => {
-        if (settingsState.section === 'general') renderSettings();
+        if (settingsState.section === 'general') redrawSettings();
         else settingsRedrawn();
     });
     await listen<BrowserStatus>('browser-changed', ({ payload }) => showBrowserStatus(payload));
@@ -2211,7 +2224,7 @@ async function initSettings(): Promise<void> {
     announceProviders();
     void waitForClaudePath();
     settingsState.dictationLanguages = await invoke<DictationLanguage[]>('dictation_languages').catch(() => []);
-    if (settingsState.section === 'general') renderSettings();
+    if (settingsState.section === 'general') redrawSettings();
 }
 
 // ---- Right-click menus ----------------------------------------------------------------------

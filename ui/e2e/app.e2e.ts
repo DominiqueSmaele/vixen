@@ -2193,6 +2193,23 @@ test('what is typed in Settings stays while the mail catcher or the tunnel repor
     expect(await page.eval<string>(`document.querySelector('#tunnel-form input[name="ngrok_key"]').value`), 'the key typed').toBe('2abcSECRET');
 });
 
+test('what is typed in Settings stays when a provider’s models arrive', async () => {
+    const page = await open({ providers: [provider({ id: 'router', name: 'OpenRouter' })] });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="providers"]');
+    await page.click('[data-provider-open="router"]');
+    await page.eval(`window.vixenFake.hold('refresh_provider_models')`);
+    await page.click('[data-refresh-models]');
+    await page.waitFor(`window.vixenFake.callsOf('refresh_provider_models').length === 1`, 'the models to be asked for');
+    await page.click('[data-section="mail"]');
+    await page.click('#relay-form input[name="host"]');
+    await page.type('smtp.example.com');
+    await page.eval(`window.vixenFake.release('refresh_provider_models')`);
+    await page.waitFor(`document.querySelector('.toast')`, 'the models to arrive');
+    expect(await page.eval<string>(`document.querySelector('#relay-form input[name="host"]').value`), 'the server typed').toBe('smtp.example.com');
+    expect(await page.eval<boolean>(`document.activeElement === document.querySelector('#relay-form input[name="host"]')`), 'still being typed in').toBe(true);
+});
+
 test('agent instructions typed just before a setting is switched stay, and are saved with it', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
@@ -2665,6 +2682,30 @@ test('Enter pressed twice in the new-task composer starts one task', async () =>
     await page.eval(`window.vixenFake.release('create_agent')`);
     await page.waitFor(`document.querySelector('.crumb-title')`, 'the new task to open');
     expect(await page.calls('create_agent')).toHaveLength(1);
+});
+
+test('what is typed while a new task starts stays, and the user stays where they went', async () => {
+    const page = await open();
+    await page.eval(`window.vixenFake.hold('create_agent')`);
+    await page.click('#new-agent-input');
+    await page.type('Add a sitemap.');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the task to start');
+    await page.type(' Now the footer');
+    await page.eval(`window.vixenFake.release('create_agent')`);
+    await page.waitFor(`document.querySelector('#new-agent-input')?.value === 'Now the footer'`, 'only the message that went to leave');
+    expect(await page.eval<boolean>(`document.activeElement?.id === 'new-agent-input'`), 'still being typed in').toBe(true);
+
+    await page.eval(`window.vixenFake.hold('create_agent')`);
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 2`, 'the second task to start');
+    await openTask(page, 'ready');
+    await page.click('#agent-input');
+    await page.type('A reply');
+    await page.eval(`window.vixenFake.release('create_agent')`);
+    await page.waitFor(`[...document.querySelectorAll('.toast')].some((toast) => toast.innerText.includes('Started'))`, 'word that it started');
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('A reply');
+    expect(await page.eval<boolean>(`!!document.querySelector('.task-card.selected[data-agent="ready"]')`), 'the task they opened is still open').toBe(true);
 });
 
 test('Send comment clicked twice sends the comments on the diff once', async () => {

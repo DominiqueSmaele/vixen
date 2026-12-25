@@ -578,7 +578,7 @@ impl ServiceManager {
 
     /// Ask the server to stop, and force it if it hasn't after a while.
     fn terminate(self: &Arc<Self>, instance: Instance, pid: u32) {
-        signal(pid, libc::SIGTERM);
+        signal(pid, stop_signal(instance.def.binary));
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(manager.patience.stop).await;
@@ -1096,12 +1096,18 @@ impl ServiceManager {
     }
 }
 
+/// What asks the server program `binary` to stop. On the usual signal PostgreSQL waits for every
+/// app to disconnect, however long that takes; on this one it disconnects them and shuts down cleanly.
+fn stop_signal(binary: &str) -> i32 {
+    if binary == "postgres" { libc::SIGINT } else { libc::SIGTERM }
+}
+
 /// Ask the servers in `leftovers` (pid, program) to stop, all at once, and force those still
 /// running after `patience`, with the helpers in their process group.
 fn stop_leftovers(leftovers: &[(u32, &'static str)], patience: Duration) {
     let still_running = || leftovers.iter().filter(|(pid, binary)| runs_program(*pid, binary)).map(|(pid, _)| *pid).collect::<Vec<u32>>();
-    for (pid, _) in leftovers {
-        signal(*pid, libc::SIGTERM);
+    for (pid, binary) in leftovers {
+        signal(*pid, stop_signal(binary));
     }
     let deadline = Instant::now() + patience;
     while Instant::now() < deadline && !still_running().is_empty() {

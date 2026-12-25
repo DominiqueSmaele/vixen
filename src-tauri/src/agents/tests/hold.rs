@@ -215,7 +215,7 @@ async fn what_a_stopped_agent_still_says_doesnt_set_a_held_task_working() {
     hold(&fixture, &id).await;
     with_check(&fixture, "touch checked.txt", 3);
     fixture.manager.record_event(&id, Event::Text("One more thing".into()));
-    fixture.manager.record_event(&id, Event::TurnEnded { is_error: false, cost_usd: 0.0, tokens: Tokens::default(), duration_ms: 1, summary: String::new() });
+    fixture.manager.record_event(&id, Event::TurnEnded { is_error: false, cost_usd: 0.0, tokens: Tokens::default(), duration_ms: 1, summary: String::new(), goes_on: false });
     assert!(fixture.manager.checks.lock().unwrap().is_empty(), "nor does it start the project's check");
     assert!(is_held(&fixture, &id));
     assert_eq!(fixture.agent(&id).agent.status, AgentStatus::Idle);
@@ -481,4 +481,20 @@ fn a_task_saved_before_there_was_a_hold_loads_without_one_and_a_hold_reads_back(
     assert!(old.agent.on_hold.is_none() && old.agent.pinned);
     let bare: super::super::hold::OnHold = serde_json::from_str(r#"{"at":"2026-12-15T10:04:05+01:00"}"#).unwrap();
     assert_eq!((bare.until, bare.owes_step), (None, false));
+}
+
+#[tokio::test]
+async fn a_workers_report_waits_until_the_git_step_on_its_lead_is_done() {
+    let fixture = Fixture::new("report-git-work");
+    let (lead, worker) = lead_with_worker(&fixture).await;
+    let heard = told(&fixture, &lead).len();
+    let committing = fixture.manager.start_git_work(&lead, super::super::COMMITTING).await.unwrap();
+    fixture.manager.update(&worker, |saved| saved.agent.unreported = true).unwrap();
+    fixture.manager.report_after_turn(&worker);
+    assert!(fixture.manager.agent(&worker).unwrap().unreported, "it isn't lost");
+    assert_eq!(told(&fixture, &lead).len(), heard);
+
+    drop(committing);
+    fixture.wait_until(|| told(&fixture, &lead).len() == heard + 1).await;
+    assert!(!fixture.manager.agent(&worker).unwrap().unreported);
 }

@@ -7908,6 +7908,7 @@ async fn an_outline_in_place_of_reading_a_file_counts_as_saved_until_the_agent_r
         tokens: Tokens { input: 0, cache_read: 1_000_000, cache_write: 0, output: 0 },
         duration_ms: 1,
         summary: String::new(),
+        goes_on: false,
     };
 
     let outline = mcp(port, &token, "tools/call", json!({"name": "code_outline", "arguments": {"path": "big.rs"}})).await;
@@ -7946,6 +7947,7 @@ async fn a_saving_from_before_vixen_restarted_ends_when_a_shell_command_prints_t
         tokens: Tokens { input: 0, cache_read: 1_000_000, cache_write: 0, output: 0 },
         duration_ms: 1,
         summary: String::new(),
+        goes_on: false,
     };
     let outline = mcp(port, &hub.token_for(&id), "tools/call", json!({"name": "code_outline", "arguments": {"path": "big.rs"}})).await;
     assert_eq!(outline["result"]["isError"], false, "{outline}");
@@ -8025,7 +8027,14 @@ async fn a_research_subagents_lookups_count_toward_no_savings() {
     assert_eq!(outline["result"]["isError"], false, "it may still look things up: {outline}");
     fixture.manager.handle_event(
         &id,
-        Event::TurnEnded { is_error: false, cost_usd: 1.0, tokens: Tokens { input: 0, cache_read: 1_000_000, cache_write: 0, output: 0 }, duration_ms: 1, summary: String::new() },
+        Event::TurnEnded {
+            is_error: false,
+            cost_usd: 1.0,
+            tokens: Tokens { input: 0, cache_read: 1_000_000, cache_write: 0, output: 0 },
+            duration_ms: 1,
+            summary: String::new(),
+            goes_on: false,
+        },
     );
     assert_eq!(fixture.manager.usage_history(7).code_map, spending::CodeMapSaved::default());
 }
@@ -8056,8 +8065,14 @@ async fn a_long_code_file_read_whole_comes_back_as_its_outline_and_any_part_of_i
         answer["result"]["content"][0]["text"].as_str().unwrap().to_string()
     };
 
-    let turn =
-        || Event::TurnEnded { is_error: false, cost_usd: 1.0, tokens: Tokens { input: 0, cache_read: 1_000, cache_write: 0, output: 0 }, duration_ms: 1, summary: String::new() };
+    let turn = || Event::TurnEnded {
+        is_error: false,
+        cost_usd: 1.0,
+        tokens: Tokens { input: 0, cache_read: 1_000, cache_write: 0, output: 0 },
+        duration_ms: 1,
+        summary: String::new(),
+        goes_on: false,
+    };
     let saved = || fixture.manager.usage_history(7).code_map.tokens;
     let reads = |call: &str| Event::ToolUse { id: call.into(), name: "mcp__vixen__Read".into(), input: json!({"file_path": "big.rs"}) };
     let answers = |call: &str, output: String| Event::ToolResult { tool_use_id: call.into(), output, is_error: false };
@@ -9652,4 +9667,229 @@ async fn each_task_reads_only_what_its_own_app_reported_while_runtime_context_is
     assert_eq!(report(&url, &token, json!({"url": "/later"})).await, 401, "its token was forgotten: the app reports again once restarted");
     assert!(hub.runtime.list(&first.id).is_empty());
     fixture.manager.stop_dev_server(&first.id);
+}
+
+/// Commit `file` in `folder`, as someone would by hand.
+fn commit_file(folder: &std::path::Path, file: &str) {
+    std::fs::write(folder.join(file), format!("{file}\n")).unwrap();
+    git::run(folder, &["add", "."]).unwrap();
+    git::run(folder, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", &format!("Add {file}")]).unwrap();
+}
+
+#[tokio::test]
+async fn a_pushed_branch_updated_from_main_can_be_pushed_again_but_never_over_someone_elses_commit() {
+    let fixture = Fixture::new("update-pushed");
+    let remote = with_remote(&fixture);
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let agent = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    fixture.manager.push(&id, "Add made.txt").await.unwrap();
+
+    // Main moves on twice before the next push.
+    for file in ["one.txt", "two.txt"] {
+        commit_file(&fixture.test.repo, file);
+        fixture.manager.update_from_base(&id).await.unwrap();
+    }
+    std::fs::write(agent.worktree.join("more.txt"), "more\n").unwrap();
+    fixture.manager.push(&id, "Add more.txt").await.unwrap();
+    let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"]).unwrap();
+    assert_eq!(git::run(&remote, &["rev-parse", &agent.branch]).unwrap(), tip);
+    assert!(fixture.manager.agent(&id).unwrap().restack.replaces.is_none());
+
+    let other = fixture.test.root.join("other");
+    git::run(&fixture.test.root, &["clone", "--quiet", "--branch", &agent.branch, remote.to_str().unwrap(), other.to_str().unwrap()]).unwrap();
+    commit_file(&other, "theirs.txt");
+    git::run(&other, &["push", "--quiet", "origin", &agent.branch]).unwrap();
+    commit_file(&fixture.test.repo, "three.txt");
+    fixture.manager.update_from_base(&id).await.unwrap();
+    assert!(fixture.manager.push(&id, "").await.is_err(), "a push that would drop their commit is refused");
+    assert!(git::run(&remote, &["cat-file", "-e", &format!("{}:theirs.txt", agent.branch)]).is_ok());
+}
+
+#[tokio::test]
+async fn files_are_not_restored_while_the_worktree_is_on_another_branch() {
+    let fixture = Fixture::new("checkpoint-other-branch");
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let agent = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    git::run(&agent.worktree, &["switch", "--quiet", "-c", "develop"]).unwrap();
+    commit_file(&agent.worktree, "theirs.txt");
+    let develop = git::run(&agent.worktree, &["rev-parse", "develop"]).unwrap();
+
+    let error = fixture.manager.restore_checkpoint(&id, agent.checkpoints[0].entry).unwrap_err();
+    assert!(error.contains("the branch develop"), "{error}");
+    assert_eq!(git::run(&agent.worktree, &["rev-parse", "develop"]).unwrap(), develop, "the branch stays where it was");
+    assert!(agent.worktree.join("theirs.txt").exists());
+}
+
+#[tokio::test]
+async fn a_task_with_work_only_in_a_submodule_is_neither_archived_nor_merged_until_its_pushed() {
+    let fixture = Fixture::new("submodule-work");
+    let library = fixture.test.root.join("library.git");
+    git::run(&fixture.test.root, &["init", "--quiet", "--bare", "--initial-branch=main", library.to_str().unwrap()]).unwrap();
+    let source = fixture.test.root.join("library");
+    git::run(&fixture.test.root, &["clone", "--quiet", library.to_str().unwrap(), source.to_str().unwrap()]).unwrap();
+    commit_file(&source, "lib.txt");
+    git::run(&source, &["push", "--quiet", "origin", "HEAD:main"]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "please-write a file").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+    git::run(&worktree, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", library.to_str().unwrap(), "lib"]).unwrap();
+    let lib = worktree.join("lib");
+
+    std::fs::write(lib.join("new.txt"), "work\n").unwrap();
+    let error = fixture.manager.archive(&id).await.unwrap_err();
+    assert!(error.contains("The submodule “lib” has work of its own"), "{error}");
+    assert!(lib.join("new.txt").exists() && fixture.manager.agent(&id).unwrap().archived.is_none());
+
+    commit_file(&lib, "new.txt");
+    let error = fixture.manager.merge(&id, "Use the library").await.unwrap_err();
+    assert!(error.contains("The submodule “lib”"), "{error}");
+    assert!(lib.exists() && !fixture.test.repo.join("made.txt").exists());
+
+    git::run(&lib, &["push", "--quiet", "origin", "HEAD:main"]).unwrap();
+    fixture.manager.archive(&id).await.unwrap();
+    assert!(!worktree.exists() && fixture.manager.is_archived(&id), "with nothing left to lose, it goes");
+}
+
+#[tokio::test]
+async fn an_archived_task_drops_the_commits_of_one_squashed_by_hand_on_github() {
+    let fixture = Fixture::new("stack-squashed-archived");
+    with_remote(&fixture);
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let below_view = fixture.wait_for(&below, AgentStatus::Idle).await;
+    fixture.manager.open_pull_request(&below, "Add made.txt").await.unwrap();
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+    fixture.manager.archive(&above).await.unwrap();
+
+    let head = git::run(&fixture.test.repo, &["rev-parse", &below_view.agent.branch]).unwrap().trim().to_string();
+    let squash = git::run(&fixture.test.repo, &["commit-tree", &format!("{head}^{{tree}}"), "-p", "main", "-m", "Add made.txt (#7)"]).unwrap().trim().to_string();
+    git::run(&fixture.test.repo, &["push", "--quiet", "origin", &format!("{squash}:refs/heads/main")]).unwrap();
+    std::fs::write(root.join("pr.json"), json!({"state": "MERGED", "headRefOid": head, "reviews": [], "comments": [], "statusCheckRollup": []}).to_string()).unwrap();
+    fixture.manager.check_pull_requests().await;
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.base_branch == "main")).await;
+    assert!(fixture.manager.agent(&above).unwrap().restack.drop.is_some(), "its commits come off once it's back");
+
+    fixture.manager.restore(&above).unwrap();
+    fixture.wait_for(&above, AgentStatus::Idle).await;
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.is_empty())).await;
+    assert!(git::run(&worktree, &["merge-base", "--is-ancestor", &head, "HEAD"]).is_err(), "the original commits are off its branch");
+    assert_eq!(std::fs::read_to_string(worktree.join("more.txt")).unwrap(), "more\n");
+}
+
+/// A commit hook that adds a line to made.txt once, as a formatter would.
+fn with_formatting_hook(fixture: &Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = fixture.test.repo.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\n[ -f made.txt ] && ! grep -q formatted made.txt && echo formatted >> made.txt && git add made.txt\nexit 0\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn a_pull_request_merges_on_its_own_when_a_commit_hook_changed_the_files() {
+    let fixture = Fixture::new("merge-hook");
+    let remote = with_remote(&fixture);
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    std::fs::write(root.join("pr.json"), json!({"state": "OPEN", "headRefOid": "abc", "reviews": [], "comments": [], "statusCheckRollup": []}).to_string()).unwrap();
+    with_formatting_hook(&fixture);
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.wait_until_pushed(&id).await;
+
+    let head = git::run(&remote, &["rev-parse", &fixture.manager.agent(&id).unwrap().branch]).unwrap().trim().to_string();
+    let green = json!({"state": "OPEN", "headRefOid": head, "reviews": [], "comments": [], "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}]});
+    std::fs::write(root.join("pr.json"), green.to_string()).unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert!(std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"), "merged with what the hook made of it");
+}
+
+#[tokio::test]
+async fn files_a_commit_hook_changed_are_reviewed_again_before_they_merge() {
+    let fixture = Fixture::new("merge-hook-review");
+    with_remote(&fixture);
+    let root = merging_gh(&fixture);
+    std::fs::write(root.join("inline.json"), "[]").unwrap();
+    std::fs::write(root.join("pr.json"), json!({"state": "OPEN", "headRefOid": "abc", "reviews": [], "comments": [], "statusCheckRollup": []}).to_string()).unwrap();
+    with_formatting_hook(&fixture);
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+    let reviewed = git::fingerprint(&worktree).unwrap();
+    fixture
+        .manager
+        .update(&id, |saved| {
+            let wish = &mut saved.agent.merge_when_ready;
+            (wish.on, wish.review, wish.approved) = (true, true, Some(reviewed.clone()));
+        })
+        .unwrap();
+    fixture.manager.advance(&id).await;
+    fixture.wait_until(|| fixture.manager.agent(&id).is_ok_and(|agent| agent.merge_when_ready.reviewing.is_some() || agent.merge_when_ready.rounds > 0)).await;
+    let wish = fixture.manager.agent(&id).unwrap().merge_when_ready;
+    assert_ne!(wish.pushed, Some(reviewed), "what was pushed isn't what was reviewed");
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("so a reviewer looks at them again"));
+    assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"));
+}
+
+#[tokio::test]
+async fn an_engine_agent_goes_on_after_vixen_closed_during_a_tool_call() {
+    let api = MockApi::start(vec![(200, tool_reply("", "Bash", json!({ "command": "sleep 30" }))), (200, text_reply("Carried on."))]).await;
+    let fixture = Fixture::new("engine-closed-mid-call");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Wait a while", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_until(|| kinds(&fixture.manager.transcript(&id).unwrap()).contains(&"tool")).await;
+    // What's on disk while the command runs is all that's left when Vixen goes down with it.
+    let file = fixture.manager.history_file(&id);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("sleep 30") && !saved.contains("\"results\""), "{saved}");
+    let reopened = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    reopened.set_options(api.options());
+    reopened.send(&id, "Go on").unwrap();
+    fixture.wait_until(|| api.count() == 2).await;
+    let messages = api.request(1)["messages"].as_array().cloned().unwrap();
+    let roles: Vec<&str> = messages.iter().map(|message| message["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool", "user"], "the call has an answer: {messages:?}");
+    assert!(messages[3]["content"].as_str().unwrap().contains("Vixen closed before this finished"), "{:?}", &messages[1..]);
+    assert_eq!(messages[3]["tool_call_id"], messages[2]["tool_calls"][0]["id"]);
+    fixture.wait_until(|| reopened.agent(&id).is_ok_and(|agent| agent.status == AgentStatus::Idle)).await;
+}
+
+#[tokio::test]
+async fn a_message_sent_as_the_conversation_is_summarized_reaches_the_model_whole() {
+    let mut big = text_reply("Hello.");
+    big["usage"] = json!({ "prompt_tokens": 500_000 });
+    let api = MockApi::start(vec![(200, big), (200, text_reply("SUMMARY: said hello.")), (200, text_reply("Fixed."))]).await;
+    let fixture = Fixture::new("engine-compact-message");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Hi", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let long = format!("{} Why does it crash?", "log line ".repeat(2_000));
+    fixture.manager.send_from_user(&id, &long, &[png()]).unwrap();
+    fixture.wait_until(|| api.count() == 3).await;
+
+    let source = api.request(1)["messages"][1]["content"].as_str().unwrap().to_string();
+    assert!(source.contains("Hello.") && !source.contains("log line"), "only what came before is summarized");
+    let after = api.request(2)["messages"].to_string();
+    assert!(after.contains("SUMMARY: said hello.") && after.contains("Why does it crash?") && after.contains("image_url"), "{}", &after[..500]);
+}
+
+#[tokio::test]
+async fn an_engine_turn_that_a_waiting_message_follows_isnt_called_finished() {
+    let api = MockApi::start(vec![(200, streamed_reply(&["One ", "two ", "three ", "four ", "five."])), (200, tool_reply("", "Bash", json!({ "command": "sleep 30" })))]).await;
+    let fixture = Fixture::new("engine-goes-on");
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Count", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_until(|| api.count() == 1).await;
+    fixture.manager.send(&id, "And wait").unwrap();
+    fixture.wait_until(|| api.count() == 2).await;
+    fixture.wait_until(|| kinds(&fixture.manager.transcript(&id).unwrap()).contains(&"tool")).await;
+    assert_eq!(fixture.agent(&id).agent.status, AgentStatus::Working);
+    let told = fixture.host.notifications.lock().unwrap().clone();
+    assert!(!told.iter().any(|(_, body)| body.starts_with("Finished")), "{told:?}");
+    fixture.manager.stop_all();
 }

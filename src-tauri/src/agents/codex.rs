@@ -228,7 +228,7 @@ impl Codex {
         self.approvals.clear();
         vec![
             Event::Notice { text: super::cli::with_dropped(text, dropped), is_error: true },
-            Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: std::mem::take(&mut self.turn_tokens), duration_ms: 0, summary: String::new() },
+            Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: std::mem::take(&mut self.turn_tokens), duration_ms: 0, summary: String::new(), goes_on: false },
         ]
     }
 
@@ -237,32 +237,32 @@ impl Codex {
         let error = message.get("error").filter(|error| !error.is_null()).map(|error| error["message"].as_str().unwrap_or("Codex refused it.").to_string());
         let result = &message["result"];
         match (asked, error) {
-            (Asked::Initialize, Some(error)) => Reply::events(self.give_up(format!("Codex didn't start: {error}"))),
+            (Asked::Initialize, Some(error)) => Reply::ending(self.give_up(format!("Codex didn't start: {error}"))),
             (Asked::Initialize, None) => {
                 let thread = self.open_thread();
-                Reply { send: vec![json!({ "jsonrpc": "2.0", "method": "initialized" }), thread], events: Vec::new() }
+                Reply { send: vec![json!({ "jsonrpc": "2.0", "method": "initialized" }), thread], ..Reply::default() }
             }
             (Asked::Thread { resuming: true }, Some(_)) => {
                 // Codex no longer has it (its sessions folder was cleared): start afresh.
                 self.thread = None;
                 let thread = self.open_thread();
                 let notice = Event::Notice { text: "Codex no longer has this agent's earlier conversation, so it starts a new one.".into(), is_error: false };
-                Reply { send: vec![thread], events: vec![notice] }
+                Reply { send: vec![thread], events: vec![notice], ..Reply::default() }
             }
-            (Asked::Thread { .. }, Some(error)) => Reply::events(self.give_up(format!("Codex couldn't start a conversation: {error}"))),
+            (Asked::Thread { .. }, Some(error)) => Reply::ending(self.give_up(format!("Codex couldn't start a conversation: {error}"))),
             (Asked::Thread { .. }, None) => {
                 let Some(thread) = result["thread"]["id"].as_str().map(str::to_string) else {
-                    return Reply::events(self.give_up("Codex didn't say which conversation it started.".into()));
+                    return Reply::ending(self.give_up("Codex didn't say which conversation it started.".into()));
                 };
                 self.thread = Some(thread.clone());
                 self.opened = true;
                 let model = result["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string);
-                Reply { send: self.start_turn(), events: vec![Event::Init { session_id: thread, model }] }
+                Reply { send: self.start_turn(), events: vec![Event::Init { session_id: thread, model }], ..Reply::default() }
             }
             (Asked::Turn, Some(error)) => Reply::events(self.give_up(format!("Codex couldn't start the turn: {error}"))),
             (Asked::Turn, None) => {
                 self.name_turn(result["turn"]["id"].as_str());
-                Reply { send: self.interrupt_if_stopping(), events: Vec::new() }
+                Reply { send: self.interrupt_if_stopping(), ..Reply::default() }
             }
             (Asked::Other, _) => Reply::default(),
         }
@@ -348,7 +348,7 @@ impl Codex {
         match method {
             "turn/started" => {
                 self.name_turn(params["turn"]["id"].as_str());
-                Reply { send: self.interrupt_if_stopping(), events: Vec::new() }
+                Reply { send: self.interrupt_if_stopping(), ..Reply::default() }
             }
             "item/started" => Reply::events(self.item_started(&params["item"])),
             "item/agentMessage/delta" => {
@@ -430,19 +430,22 @@ impl Codex {
         {
             events.push(Event::Notice { text: error_text(error), is_error: true });
         }
-        events.push(Event::TurnEnded {
-            is_error: status != "completed",
-            cost_usd: 0.0,
-            tokens: std::mem::take(&mut self.turn_tokens),
-            duration_ms: turn["durationMs"].as_u64().unwrap_or(0),
-            summary: std::mem::take(&mut self.last_text),
-        });
+        let (tokens, summary) = (std::mem::take(&mut self.turn_tokens), std::mem::take(&mut self.last_text));
         self.turn = Turn::Free;
         self.told_error = false;
         // Codex drops what the turn asked once it ends, as when it's interrupted.
         self.approvals.clear();
         // Messages sent during the turn start the next one.
-        Reply { send: self.start_turn(), events }
+        let send = self.start_turn();
+        events.push(Event::TurnEnded {
+            is_error: status != "completed",
+            cost_usd: 0.0,
+            tokens,
+            duration_ms: turn["durationMs"].as_u64().unwrap_or(0),
+            summary,
+            goes_on: !send.is_empty(),
+        });
+        Reply { send, events, ..Reply::default() }
     }
 }
 
@@ -452,8 +455,8 @@ impl Protocol for Codex {
         vec![self.request("initialize", json!({ "clientInfo": client, "capabilities": { "experimentalApi": false, "requestAttestation": false } }), Asked::Initialize)]
     }
 
-    fn input(&mut self, input: Input) -> Vec<Value> {
-        match input {
+    fn input(&mut self, input: Input) -> Reply {
+        let send = match input {
             Input::User(message) => {
                 self.waiting.push(message);
                 self.start_turn()
@@ -468,13 +471,20 @@ impl Protocol for Codex {
             Input::ApprovePlan { request_id, .. } => self.decide(&request_id, true),
             // Codex can't be told why; it hears that the call was declined.
             Input::Refuse { request_id, .. } => self.decide(&request_id, false),
+            // Stopped before Codex was ready for what waits: it doesn't go once it is.
+            Input::Interrupt if !self.opened && (self.compact || !self.waiting.is_empty()) => {
+                self.compact = false;
+                self.waiting.clear();
+                return Reply::events(cli::stopped_before_start());
+            }
             Input::Interrupt => {
                 if let Turn::Running { stop, .. } = &mut self.turn {
                     *stop = true;
                 }
                 self.interrupt_if_stopping()
             }
-        }
+        };
+        Reply { send, ..Reply::default() }
     }
 
     fn read(&mut self, message: &Value) -> Reply {
@@ -717,7 +727,7 @@ mod tests {
     fn a_message_sent_before_the_thread_is_ready_waits_for_it_then_starts_a_turn() {
         let mut codex = Codex::new(setup());
         codex.open();
-        assert!(codex.input(Input::User("Fix the tests".to_string().into())).is_empty(), "nothing to start a turn in yet");
+        assert!(codex.input(Input::User("Fix the tests".to_string().into())).send.is_empty(), "nothing to start a turn in yet");
         codex.read(&line(r#"{"id":1,"result":{}}"#));
         let reply = codex.read(&line(r#"{"id":2,"result":{"thread":{"id":"t1"},"model":"m"}}"#));
         let turn = &reply.send[0];
@@ -777,7 +787,8 @@ mod tests {
                     cost_usd: 0.0,
                     tokens: Tokens { input: 500, cache_read: 1000, cache_write: 0, output: 100 },
                     duration_ms: 1234,
-                    summary: "All tests pass.".into()
+                    summary: "All tests pass.".into(),
+                    goes_on: false,
                 },
             ]
         );
@@ -832,16 +843,16 @@ mod tests {
         codex.read(&line(COMMAND_STARTED));
         let reply = codex.read(&line(COMMAND_APPROVAL));
         assert_eq!(reply.events, [Event::PermissionRequest { request_id: "0".into(), tool_name: "Bash".into(), input: json!({ "command": "npm test" }) }]);
-        let answer = codex.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) });
+        let answer = codex.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) }).send;
         assert_eq!(answer, [json!({ "jsonrpc": "2.0", "id": 0, "result": { "decision": "accept" } })]);
 
         codex.read(&line(PATCH_STARTED));
         let reply = codex.read(&line(PATCH_APPROVAL));
         let Event::PermissionRequest { tool_name, input, .. } = &reply.events[0] else { panic!("{reply:?}") };
         assert_eq!((tool_name.as_str(), input["file_path"].as_str()), ("Edit", Some("/w/a.txt")), "the change's file, so rules and the worktree check apply");
-        let answer = codex.input(Input::Refuse { request_id: "1".into(), message: "Never".into() });
+        let answer = codex.input(Input::Refuse { request_id: "1".into(), message: "Never".into() }).send;
         assert_eq!(answer[0]["result"]["decision"], "decline");
-        assert!(codex.input(Input::Permission { request_id: "1".into(), allow: true, input: json!({}) }).is_empty(), "a request is answered once");
+        assert!(codex.input(Input::Permission { request_id: "1".into(), allow: true, input: json!({}) }).send.is_empty(), "a request is answered once");
     }
 
     #[test]
@@ -879,7 +890,7 @@ mod tests {
         assert_eq!(codex.read(&line(started)).events, [Event::ToolUse { id: "call_3".into(), name: "mail_clear".into(), input: json!({ "inbox": "shop" }) }]);
         let asked = r#"{"id":"e1","method":"mcpServer/elicitation/request","params":{"threadId":"t1","turnId":"u1","serverName":"vixen","environmentId":null,"mode":"form","message":"Allow mail_clear?","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"mail_clear","tool_params":{"inbox":"shop"}}}}"#;
         assert_eq!(codex.read(&line(asked)).events, [Event::PermissionRequest { request_id: "e1".into(), tool_name: "mail_clear".into(), input: json!({ "inbox": "shop" }) }]);
-        let answer = codex.input(Input::Permission { request_id: "e1".into(), allow: true, input: json!({}) });
+        let answer = codex.input(Input::Permission { request_id: "e1".into(), allow: true, input: json!({}) }).send;
         assert_eq!(answer[0]["result"]["action"], "accept");
 
         let done = r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"call_3","server":"vixen","tool":"mail_clear","status":"completed","arguments":{},"result":{"content":[{"type":"text","text":"Cleared 3 mails."}],"structuredContent":null,"_meta":null},"error":null},"threadId":"t1","turnId":"u1","completedAtMs":2}}"#;
@@ -892,9 +903,9 @@ mod tests {
     #[test]
     fn stopping_interrupts_the_running_turn_even_before_codex_named_it() {
         let mut codex = ready(setup());
-        assert!(codex.input(Input::Interrupt).is_empty(), "nothing runs");
-        let start = codex.input(Input::User("Go".to_string().into()));
-        assert!(codex.input(Input::Interrupt).is_empty(), "the turn has no id yet");
+        assert!(codex.input(Input::Interrupt).send.is_empty(), "nothing runs");
+        let start = codex.input(Input::User("Go".to_string().into())).send;
+        assert!(codex.input(Input::Interrupt).send.is_empty(), "the turn has no id yet");
         let started = json!({ "id": start[0]["id"], "result": { "turn": { "id": "u7", "status": "inProgress", "items": [] } } });
         let reply = codex.read(&started);
         assert_eq!(reply.send[0]["method"], "turn/interrupt");
@@ -910,28 +921,30 @@ mod tests {
         codex.read(&line(COMMAND_STARTED));
         assert_eq!(codex.read(&line(COMMAND_APPROVAL)).events.len(), 1);
         codex.read(&line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","items":[],"status":"interrupted","error":null,"durationMs":5}}}"#));
-        assert!(codex.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) }).is_empty(), "Codex no longer waits for it");
+        assert!(codex.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) }).send.is_empty(), "Codex no longer waits for it");
     }
 
     #[test]
     fn a_message_sent_during_a_turn_starts_the_next_one() {
         let mut codex = ready(setup());
-        assert_eq!(codex.input(Input::User("First".to_string().into())).len(), 1);
-        assert!(codex.input(Input::User("Second".to_string().into())).is_empty(), "it waits for the turn to end");
+        assert_eq!(codex.input(Input::User("First".to_string().into())).send.len(), 1);
+        assert!(codex.input(Input::User("Second".to_string().into())).send.is_empty(), "it waits for the turn to end");
         let reply = codex.read(&line(TURN_DONE));
         assert_eq!(reply.send[0]["method"], "turn/start");
         assert_eq!(reply.send[0]["params"]["input"][0]["text"], "Second");
+        assert!(matches!(reply.events.last(), Some(Event::TurnEnded { goes_on: true, .. })), "the agent isn't done: {:?}", reply.events);
+        assert!(matches!(codex.read(&line(TURN_DONE)).events.last(), Some(Event::TurnEnded { goes_on: false, .. })));
     }
 
     #[test]
     fn compacting_is_a_turn_that_messages_wait_for() {
         let mut codex = Codex::new(setup());
         codex.open();
-        assert!(codex.input(Input::Compact { instructions: String::new() }).is_empty(), "no thread to compact yet");
+        assert!(codex.input(Input::Compact { instructions: String::new() }).send.is_empty(), "no thread to compact yet");
         codex.read(&line(r#"{"id":1,"result":{}}"#));
         let opened = codex.read(&line(r#"{"id":2,"result":{"thread":{"id":"t1"}}}"#));
         assert_eq!((&opened.send[0]["method"], &opened.send[0]["params"]), (&json!("thread/compact/start"), &json!({ "threadId": "t1" })));
-        assert!(codex.input(Input::User("Go on".to_string().into())).is_empty(), "it waits");
+        assert!(codex.input(Input::User("Go on".to_string().into())).send.is_empty(), "it waits");
 
         codex.read(&line(r#"{"id":3,"result":{}}"#));
         codex.read(&line(r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}"#));
@@ -946,7 +959,7 @@ mod tests {
     fn a_compaction_can_be_stopped_and_a_refused_one_ends_its_turn() {
         let mut codex = ready(setup());
         codex.input(Input::Compact { instructions: String::new() });
-        assert!(codex.input(Input::Interrupt).is_empty(), "the turn has no id yet");
+        assert!(codex.input(Input::Interrupt).send.is_empty(), "the turn has no id yet");
         let started = codex.read(&line(r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}"#));
         assert_eq!(started.send[0]["method"], "turn/interrupt");
 
@@ -954,7 +967,7 @@ mod tests {
         codex.input(Input::Compact { instructions: String::new() });
         let refused = codex.read(&line(r#"{"id":3,"error":{"code":-32600,"message":"nothing to compact"}}"#));
         assert!(matches!(refused.events.last(), Some(Event::TurnEnded { is_error: true, .. })));
-        assert_eq!(codex.input(Input::User("Go".to_string().into()))[0]["method"], "turn/start", "the thread is free again");
+        assert_eq!(codex.input(Input::User("Go".to_string().into())).send[0]["method"], "turn/start", "the thread is free again");
     }
 
     #[test]

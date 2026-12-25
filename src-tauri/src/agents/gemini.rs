@@ -183,7 +183,7 @@ impl Gemini {
         self.approvals.clear();
         vec![
             Event::Notice { text: super::cli::with_dropped(text, dropped), is_error: true },
-            Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: Tokens::default(), duration_ms: 0, summary: String::new() },
+            Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: Tokens::default(), duration_ms: 0, summary: String::new(), goes_on: false },
         ]
     }
 
@@ -209,20 +209,20 @@ impl Gemini {
         let error = message.get("error").filter(|error| !error.is_null());
         let result = &message["result"];
         match (asked, error) {
-            (Asked::Initialize, Some(error)) => Reply::events(self.give_up(error_text("Gemini didn't start", error))),
+            (Asked::Initialize, Some(error)) => Reply::ending(self.give_up(error_text("Gemini didn't start", error))),
             (Asked::Initialize, None) => Reply::send(self.open_session()),
             (Asked::Session { loading: true }, Some(error)) if !is_auth(error) => {
                 // Gemini no longer has it (its sessions were cleared): start afresh.
                 self.session_id = None;
                 let session = self.open_session();
                 let notice = Event::Notice { text: "Gemini no longer has this agent's earlier conversation, so it starts a new one.".into(), is_error: false };
-                Reply { send: vec![session], events: vec![notice] }
+                Reply { send: vec![session], events: vec![notice], ..Reply::default() }
             }
-            (Asked::Session { .. }, Some(error)) => Reply::events(self.give_up(error_text("Gemini couldn't start a conversation", error))),
+            (Asked::Session { .. }, Some(error)) => Reply::ending(self.give_up(error_text("Gemini couldn't start a conversation", error))),
             (Asked::Session { loading }, None) => {
                 let session = if loading { self.session_id.clone() } else { result["sessionId"].as_str().map(str::to_string) };
                 let Some(session) = session else {
-                    return Reply::events(self.give_up("Gemini didn't say which conversation it started.".into()));
+                    return Reply::ending(self.give_up("Gemini didn't say which conversation it started.".into()));
                 };
                 self.session_id = Some(session.clone());
                 self.session = Session::Ready;
@@ -230,7 +230,7 @@ impl Gemini {
                 self.introduced = loading;
                 let model =
                     self.setup.model.clone().or_else(|| result["models"]["currentModelId"].as_str().filter(|model| !model.is_empty() && *model != "auto").map(str::to_string));
-                Reply { send: self.start_prompt(), events: vec![Event::Init { session_id: session, model }] }
+                Reply { send: self.start_prompt(), events: vec![Event::Init { session_id: session, model }], ..Reply::default() }
             }
             (Asked::Prompt, Some(error)) => {
                 // Instructions sent with a prompt Gemini refused weren't heard: the next prompt brings them again.
@@ -265,18 +265,14 @@ impl Gemini {
         if let (Some(session), Some(model)) = (self.session_id.clone(), quota) {
             events.insert(0, Event::Init { session_id: session, model: Some(model.to_string()) });
         }
+        let summary = std::mem::take(&mut self.last_text);
         let duration = self.prompting.take().map(|start| u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)).unwrap_or(0);
         // What the prompt asked can't be answered once it ended.
         self.approvals.clear();
-        events.push(Event::TurnEnded {
-            is_error: stop != "end_turn",
-            cost_usd: 0.0,
-            tokens: tokens(&result["usage"]),
-            duration_ms: duration,
-            summary: std::mem::take(&mut self.last_text),
-        });
         // Messages sent during the prompt go next.
-        Reply { send: self.start_prompt(), events }
+        let send = self.start_prompt();
+        events.push(Event::TurnEnded { is_error: stop != "end_turn", cost_usd: 0.0, tokens: tokens(&result["usage"]), duration_ms: duration, summary, goes_on: !send.is_empty() });
+        Reply { send, events, ..Reply::default() }
     }
 
     /// One of Gemini's own requests: for permission, mostly.
@@ -376,8 +372,8 @@ impl Protocol for Gemini {
         vec![self.request("initialize", json!({ "protocolVersion": 1, "clientCapabilities": capabilities, "clientInfo": client }), Asked::Initialize)]
     }
 
-    fn input(&mut self, input: Input) -> Vec<Value> {
-        match input {
+    fn input(&mut self, input: Input) -> Reply {
+        let send = match input {
             Input::User(message) => {
                 self.waiting.push(message);
                 self.start_prompt()
@@ -389,15 +385,21 @@ impl Protocol for Gemini {
             Input::ApprovePlan { request_id, .. } => self.decide(&request_id, true),
             // Gemini can't be told why; it hears that the call was refused.
             Input::Refuse { request_id, .. } => self.decide(&request_id, false),
+            // Stopped before Gemini was ready for the messages that wait: they don't go once it is.
+            Input::Interrupt if self.session != Session::Ready && !self.waiting.is_empty() => {
+                self.waiting.clear();
+                return Reply::events(cli::stopped_before_start());
+            }
             Input::Interrupt => {
-                let Some(session) = self.session_id.clone().filter(|_| self.prompting.is_some()) else { return Vec::new() };
+                let Some(session) = self.session_id.clone().filter(|_| self.prompting.is_some()) else { return Reply::default() };
                 // ACP: a cancelled prompt's open permission requests are answered as cancelled.
                 let mut messages: Vec<Value> =
                     self.approvals.drain().map(|(_, (id, _))| json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": { "outcome": "cancelled" } } })).collect();
                 messages.push(json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session } }));
                 messages
             }
-        }
+        };
+        Reply { send, ..Reply::default() }
     }
 
     fn read(&mut self, message: &Value) -> Reply {
@@ -590,23 +592,37 @@ mod tests {
     #[test]
     fn vixens_instructions_lead_a_new_sessions_first_prompt_only() {
         let mut gemini = ready(setup());
-        let first = gemini.input(Input::User("Fix the tests".to_string().into()));
+        let first = gemini.input(Input::User("Fix the tests".to_string().into())).send;
         assert_eq!(first[0]["method"], "session/prompt");
         assert_eq!(first[0]["params"]["sessionId"], "s1");
         assert_eq!(first[0]["params"]["prompt"], json!([{ "type": "text", "text": "You are running inside Vixen." }, { "type": "text", "text": "Fix the tests" }]));
         gemini.read(&line(PROMPT_DONE));
-        let second = gemini.input(Input::User("And the docs".to_string().into()));
+        let second = gemini.input(Input::User("And the docs".to_string().into())).send;
         assert_eq!(second[0]["params"]["prompt"], json!([{ "type": "text", "text": "And the docs" }]));
     }
 
     #[test]
     fn a_message_sent_during_a_prompt_waits_for_it_to_end() {
         let mut gemini = ready(setup());
-        assert_eq!(gemini.input(Input::User("First".to_string().into())).len(), 1);
-        assert!(gemini.input(Input::User("Second".to_string().into())).is_empty(), "a second prompt would cancel the first");
+        assert_eq!(gemini.input(Input::User("First".to_string().into())).send.len(), 1);
+        assert!(gemini.input(Input::User("Second".to_string().into())).send.is_empty(), "a second prompt would cancel the first");
         let reply = gemini.read(&line(PROMPT_DONE));
         assert_eq!(reply.send[0]["method"], "session/prompt");
         assert_eq!(reply.send[0]["params"]["prompt"], json!([{ "type": "text", "text": "Second" }]));
+        assert!(matches!(reply.events.last(), Some(Event::TurnEnded { goes_on: true, .. })), "the agent isn't done: {:?}", reply.events);
+    }
+
+    #[test]
+    fn a_message_stopped_before_the_session_opened_never_goes() {
+        let mut gemini = Gemini::new(setup());
+        gemini.open();
+        gemini.read(&line(INITIALIZED));
+        assert!(gemini.input(Input::User("Go".to_string().into())).send.is_empty());
+        let stopped = gemini.input(Input::Interrupt);
+        assert!(stopped.send.is_empty() && matches!(stopped.events.last(), Some(Event::TurnEnded { is_error: true, .. })), "{stopped:?}");
+        let opened = gemini.read(&line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#));
+        assert!(opened.send.is_empty(), "{opened:?}");
+        assert_eq!(gemini.input(Input::User("Now go".to_string().into())).send.len(), 1);
     }
 
     #[test]
@@ -668,14 +684,14 @@ mod tests {
         gemini.read(&line(SHELL));
         let reply = gemini.read(&line(SHELL_ASKS));
         assert_eq!(reply.events, [Event::PermissionRequest { request_id: "0".into(), tool_name: "Bash".into(), input: json!({ "command": "npm test" }) }]);
-        let answer = gemini.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) });
+        let answer = gemini.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) }).send;
         assert_eq!(answer, [json!({ "jsonrpc": "2.0", "id": 0, "result": { "outcome": { "outcome": "selected", "optionId": "proceed_once" } } })], "once, never always");
 
         let reply = gemini.read(&line(EDIT_ASKS));
         assert_eq!(reply.events, [Event::PermissionRequest { request_id: "1".into(), tool_name: "Edit".into(), input: json!({ "file_path": "/w/a.txt" }) }]);
-        let answer = gemini.input(Input::Refuse { request_id: "1".into(), message: "Never".into() });
+        let answer = gemini.input(Input::Refuse { request_id: "1".into(), message: "Never".into() }).send;
         assert_eq!(answer[0]["result"]["outcome"], json!({ "outcome": "selected", "optionId": "cancel" }));
-        assert!(gemini.input(Input::Permission { request_id: "1".into(), allow: true, input: json!({}) }).is_empty(), "a request is answered once");
+        assert!(gemini.input(Input::Permission { request_id: "1".into(), allow: true, input: json!({}) }).send.is_empty(), "a request is answered once");
     }
 
     #[test]
@@ -705,10 +721,10 @@ mod tests {
     #[test]
     fn stopping_cancels_the_prompt_and_its_open_questions() {
         let mut gemini = ready(setup());
-        assert!(gemini.input(Input::Interrupt).is_empty(), "nothing runs");
+        assert!(gemini.input(Input::Interrupt).send.is_empty(), "nothing runs");
         gemini.input(Input::User("Go".to_string().into()));
         gemini.read(&line(SHELL_ASKS));
-        let sent = gemini.input(Input::Interrupt);
+        let sent = gemini.input(Input::Interrupt).send;
         assert_eq!(sent[0], json!({ "jsonrpc": "2.0", "id": 0, "result": { "outcome": { "outcome": "cancelled" } } }));
         assert_eq!(sent[1], json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "s1" } }));
         let ended = gemini.read(&line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#));
@@ -721,7 +737,7 @@ mod tests {
         gemini.input(Input::User("Go".to_string().into()));
         assert_eq!(gemini.read(&line(SHELL_ASKS)).events.len(), 1);
         gemini.read(&line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#));
-        assert!(gemini.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) }).is_empty(), "Gemini no longer waits for it");
+        assert!(gemini.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) }).send.is_empty(), "Gemini no longer waits for it");
     }
 
     #[test]
@@ -731,6 +747,7 @@ mod tests {
         gemini.read(&line(INITIALIZED));
         let reply = gemini.read(&line(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}"#));
         assert_eq!(reply.events[0], Event::Notice { text: SIGN_IN.into(), is_error: true });
+        assert!(reply.ends, "the next message starts Gemini again, signed in");
 
         let mut gemini = ready(setup());
         gemini.input(Input::User("Go".to_string().into()));
