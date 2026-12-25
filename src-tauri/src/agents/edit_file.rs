@@ -26,9 +26,8 @@ use std::path::{Component, Path};
 
 use serde::Serialize;
 
-use super::files::{self, AgentFile};
+use super::files::{self, AgentFile, MAX_SHOWN_BYTES};
 use super::{Agent, AgentManager, AgentStatus, Entry, Role};
-use crate::code_map::MAX_FILE_BYTES;
 use crate::replace_file::Replacement;
 
 /// One save at a time, in any task: of two at once, the second finds the file changed. Taken
@@ -167,7 +166,7 @@ fn write(folder: &Path, path: String, text: &str, expected: &str, meanwhile: imp
         return Ok(FileSave { saved: false, file: now });
     }
     let text = with_endings_of(expected, text);
-    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+    if text.len() > MAX_SHOWN_BYTES {
         return Err("The file would be too large for Vixen to show. Keep it under 512 KB.".into());
     }
     if text.contains('\0') {
@@ -469,7 +468,7 @@ mod tests {
     fn only_text_small_enough_to_show_whole_is_saved() {
         let test = repo("kinds", "one\n");
         let file = test.repo.join("src/a.txt");
-        let large = "x".repeat(usize::try_from(MAX_FILE_BYTES).unwrap() + 1);
+        let large = "x".repeat(MAX_SHOWN_BYTES + 1);
         for bytes in [&b"\x89P\0\x01"[..], &b"na\xefve\n"[..], large.as_bytes()] {
             std::fs::write(&file, bytes).unwrap();
             let refused = save(&test, "mine\n", "one\n").unwrap();

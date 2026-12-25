@@ -40,6 +40,8 @@ const MAX_PLACES: usize = 8;
 const FEW_PLACES: usize = 3;
 /// The longest an answer looks for what uses its definitions.
 const USES_TIME: Duration = Duration::from_secs(2);
+/// The most files too big for the map that an answer names.
+const MAX_TOO_BIG: usize = 3;
 /// The most lines of comments and attributes shown above a definition.
 const MAX_ABOVE: usize = 30;
 /// The longest line of code shown whole.
@@ -174,7 +176,7 @@ pub fn symbols(snapshot: &Snapshot, query: &str, kind: Option<Kind>) -> Result<S
     let query = query.trim();
     let found = matches(snapshot, query, kind)?;
     if found.is_empty() {
-        return Ok(format!("Nothing named like “{query}” is defined in the mapped files. Grep finds it in other files and in text."));
+        return Ok(format!("Nothing named like “{query}” is defined in the mapped files. Grep finds it in other files and in text.{}", too_big(snapshot)));
     }
     let mut out = String::new();
     for (_, path, symbols, symbol) in found.iter().take(MAX_FOUND) {
@@ -184,6 +186,17 @@ pub fn symbols(snapshot: &Snapshot, query: &str, kind: Option<Kind>) -> Result<S
         out.push_str(&format!("… and {} more. Give more of the name, or a kind.\n", found.len() - MAX_FOUND));
     }
     Ok(out)
+}
+
+/// Which files the map leaves out for their size, for an answer that found nothing: what was asked
+/// for may be in one of them. Nothing when there are none.
+fn too_big(snapshot: &Snapshot) -> String {
+    let left_out: Vec<&str> = snapshot.files.iter().filter(|file| file.symbols.too_big).map(|file| file.path.as_str()).collect();
+    if left_out.is_empty() {
+        return String::new();
+    }
+    let more = if left_out.len() > MAX_TOO_BIG { format!(" and {} more", left_out.len() - MAX_TOO_BIG) } else { String::new() };
+    format!(" It may be in a file too big for the code map: {}{more}.", left_out[..left_out.len().min(MAX_TOO_BIG)].join(", "))
 }
 
 /// A definition in a list: where it is, how it's declared and what it's for.

@@ -8100,7 +8100,9 @@ async fn a_long_code_file_read_whole_comes_back_as_its_outline_and_any_part_of_i
     let printed = ask(&token, "Bash", json!({"command": "cat big.rs"})).await;
     assert!(printed.contains("One more line") && printed.contains("Those lines have step_0, step_1,"), "the output is all there, with a hint");
     let ranges = ask(&token, "Bash", json!({"command": "sed -n 1,190p big.rs; sed -n 200,390p big.rs"})).await;
-    assert!(ranges.len() > 12_000 && !ranges.contains("[Vixen:"), "nor does it nag about lines asked for precisely: {}", ranges.len());
+    assert!(ranges.contains("[Vixen: this printed 381 lines of big.rs"), "lines printed in pieces count together");
+    let few = ask(&token, "Bash", json!({"command": "sed -n 1,190p big.rs; sed -n 1,190p big.rs"})).await;
+    assert!(few.len() > 12_000 && !few.contains("[Vixen:"), "nor does it nag about lines asked for precisely: {}", few.len());
     assert!(!ask(&token, "Bash", json!({"command": "cat hidden.rs"})).await.contains("[Vixen:"));
     assert!(!ask(&token, "Bash", json!({"command": "head -5 big.rs"})).await.contains("[Vixen:"), "a few lines are fine");
 
