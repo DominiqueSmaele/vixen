@@ -34,6 +34,7 @@ async fn redoing_a_reply_puts_the_files_back_and_asks_the_same_again() {
     assert!(!worktree.join("later.txt").exists(), "the files went back first");
     assert!(worktree.join("made.txt").exists(), "and the agent did the work again");
     assert_eq!(messages(&fixture, &id), ["Look around", "please-write a file", "please-write a file"]);
+    assert_eq!(typed_by_user(&fixture.manager.transcript(&id).unwrap()), [Some(true), Some(true), Some(false)], "asked again, not typed again");
     let sent = std::fs::read_to_string(fixture.test.root.join("claude.log.stdin")).unwrap();
     assert_eq!(sent.matches("wasn't what they wanted").count(), 1, "{sent}");
     assert_eq!(fixture.agent(&id).agent.note, None);
@@ -134,7 +135,7 @@ async fn an_agent_that_only_looked_answers_again_without_files_to_put_back() {
 
 #[test]
 fn a_redo_asks_everything_the_user_said_in_the_turn_with_its_images_but_nothing_vixen_said() {
-    let user = |text: &str, image: &str| Entry::User { text: text.into(), images: vec![image.into()] };
+    let user = |text: &str, image: &str| Entry::User { text: text.into(), images: vec![image.into()], typed_by_user: None };
     let reply = || Entry::Assistant { text: "Done.".into(), live: false };
     let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"b","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"checkpoints":[{"entry":0,"commit":"c0"},{"entry":2,"commit":"c2"}],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
     let agent = serde_json::from_str::<Saved>(saved).unwrap().agent;

@@ -1552,7 +1552,7 @@ impl AgentManager {
             return Err(taken);
         }
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: prompt.to_string(), images });
+        transcript.push(Entry::User { text: prompt.to_string(), images, typed_by_user: Some(parent.is_none()) });
         let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None, background: None };
         self.persist(&saved);
         let created = self.view(&saved, false);
@@ -1729,6 +1729,7 @@ impl AgentManager {
     /// Send a message with new images (`uploads`) and ones the conversation has already (`kept`).
     fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], kept: &[PathBuf], sender: Sender) -> Result<(), String> {
         let by_user = matches!(sender, Sender::User | Sender::Redo { .. });
+        let typed_by_user = sender == Sender::User && !text.trim().is_empty();
         let text = match text.trim() {
             "" if uploads.is_empty() => return Ok(()),
             "" => "Look at the attached image.",
@@ -1831,7 +1832,7 @@ impl AgentManager {
             if by_user {
                 saved.agent.check.failures = 0;
             }
-            Ok((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone()))
+            Ok((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone(), typed_by_user: Some(typed_by_user) }), saved.agent.last_message.clone()))
         })?;
         let (index, after) = started?;
         self.keep_checkpoint(id, index, snapshot, after);

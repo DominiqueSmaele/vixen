@@ -17,6 +17,7 @@ import { envEditorNote } from './env-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
 import { type Item, Palette } from './palette-logic.ts';
+import { type Recall, recalledText, sentMessages, stepRecall } from './recall-logic.ts';
 import { scheduleFromComposer } from './schedules.ts';
 import { selectMenuHtml } from './select-menu.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
@@ -113,6 +114,8 @@ type AgentState = {
     /** Groups of tool calls shown whole though Settings hides calls, by the key `expanded` has: ⌘K went to one in it. */
     revealed: Set<string>;
     drafts: Record<string, string>;
+    /** The earlier message ↑ put in the open task's message box, until it's edited or sent. It's no draft. */
+    recall: Recall | null;
     search: string;
     panelOpen: boolean;
     /** The built-in terminal shows beside the conversation, or below it. */
@@ -181,6 +184,7 @@ const agentState: AgentState = {
     expanded: new Set(),
     revealed: new Set(),
     drafts: {},
+    recall: null,
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
     terminalOpen: localStorage.getItem('vixen.terminal') === 'open',
@@ -541,6 +545,7 @@ function renderAgentMain(): void {
     const place = commentBoxPlace();
     const main = need('#agent-main');
     const agent = selectedAgent();
+    if (agentState.recall?.taskId !== agent?.id) agentState.recall = null;
 
     if (agentState.projects.length === 0) {
         main.innerHTML = `
@@ -748,13 +753,18 @@ function forkedFromHtml(agent: AgentView): string {
         : `<span class="crumb-fork" title="“${escapeHtml(source.title)}” is gone">${label}</span>`;
 }
 
+/** What agent `id`'s message box holds: the message being recalled, or else its draft. */
+function messageShown(id: string): string {
+    return recalledText(agentState.recall, id) ?? agentState.drafts[id] ?? '';
+}
+
 function composerHtml(agent: AgentView): string {
     const placeholder = isBusy(agent) ? 'Add to this task…' : 'Ask a follow-up…';
     return `
         <form class="composer" id="agent-composer">
             ${commandMenuHtml()}
             ${attachmentsHtml(agent.id)}
-            <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
+            <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(messageShown(agent.id))}</textarea>
             <div class="composer-bar">
                 <div class="composer-actions">
                     <span id="side-slot">${sideButtonHtml(agent)}</span>
@@ -3129,6 +3139,7 @@ function runOwnCommand(box: HTMLTextAreaElement): boolean {
     const question = sideQuestion(box.value) ?? '';
     closeCommandMenu();
     box.value = '';
+    agentState.recall = null;
     const key = box.form ? composerKey(box.form) : undefined;
     if (key) agentState.drafts[key] = '';
     autosize(box);
@@ -3166,6 +3177,7 @@ async function sendMessage(agent: AgentView, text: string): Promise<void> {
 /** Show agent `id`'s draft and attached images in the composer, if it's the one open. */
 function showComposer(id: string): void {
     if (selectedAgent()?.id !== id) return;
+    agentState.recall = null;
     const input = $<HTMLTextAreaElement>('#agent-input');
     if (input) {
         input.value = agentState.drafts[id] ?? '';
@@ -3173,6 +3185,21 @@ function showComposer(id: string): void {
     }
     const form = $('#agent-composer');
     if (form) refreshAttachments(form);
+}
+
+/** Step through the messages the user sent earlier with ↑ and ↓. Whether the key did that. */
+function recallKey(event: KeyboardEvent, box: HTMLTextAreaElement): boolean {
+    const agent = selectedAgent();
+    if (!agent) return false;
+    const recall = stepRecall(event, box.value, agent.id, agentState.recall, () => sentMessages(agentState.transcripts[agent.id] ?? [], agent.role));
+    if (recall === undefined) return false;
+    event.preventDefault();
+    agentState.recall = recall;
+    // Without an input event: that would keep it as a draft, and open the commands on a slash.
+    box.value = messageShown(agent.id);
+    box.setSelectionRange(box.value.length, box.value.length);
+    autosize(box);
+    return true;
 }
 
 // ---- Attached images ----------------------------------------------------------------
@@ -4010,6 +4037,7 @@ function bindAgentEvents(): void {
             return;
         }
         if (commandMenuKey(event)) return;
+        if (target instanceof HTMLTextAreaElement && target.id === 'agent-input' && recallKey(event, target)) return;
         // Enter picks the first match; in the composer's form it would start the agent.
         if (target.id === 'project-search' && event.key === 'Enter') {
             event.preventDefault();
@@ -4084,6 +4112,7 @@ function bindAgentEvents(): void {
         const form = target.id === 'new-agent-input' || target.id === 'agent-input' ? closest(event, 'form.composer') : null;
         const key = form ? composerKey(form) : undefined;
         if (key) {
+            agentState.recall = null;
             agentState.drafts[key] = target.value;
             updateCommandMenu(target, commandsFor());
         }
