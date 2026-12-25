@@ -200,6 +200,7 @@ impl AgentManager {
             savings: super::savings::Savings::default(),
             claude_total: None,
             background: None,
+            held_back: super::total_limit::HeldBack::default(),
             viewed: std::collections::BTreeMap::new(),
         };
         // Looked at and added under one lock: two questions at once open one conversation, and

@@ -48,6 +48,15 @@ max_agents: string,
  */
 agent_budget: string, 
 /**
+ * What all agents together may spend in a day, in US dollars: a preset or the user's own
+ * amount (`is_amount`). Empty, as in settings from before there was one, is no limit.
+ */
+daily_limit: string, 
+/**
+ * The same for the last seven days.
+ */
+weekly_limit: string, 
+/**
  * How many tokens a chat may hold before it is summarized: one of `COMPACT_AT`. Settings
  * from before it could be picked get the default.
  */

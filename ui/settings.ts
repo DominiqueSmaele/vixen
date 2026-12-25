@@ -59,6 +59,7 @@ import { ContextMenu } from './context-menu.ts';
 import * as Look from './look-logic.ts';
 import { applyLook } from './look.ts';
 import * as Settings from './settings-logic.ts';
+import * as Limits from './spending-limit-logic.ts';
 import { checkResult } from './updates-logic.ts';
 import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
 import { claudeAccountsHtml, refreshSignIns } from './claude-accounts.ts';
@@ -86,6 +87,8 @@ type SettingsState = {
     cleanUpPreview: CleanUpPreview | null;
     /** What macOS can dictate in; empty until it has said. */
     dictationLanguages: DictationLanguage[];
+    /** The spending limit the user types an amount of their own for. */
+    customLimit: Limits.LimitKey | null;
 };
 
 /** A choice in a dropdown or segmented control. */
@@ -121,6 +124,7 @@ const settingsState: SettingsState = {
     /** What Vixen deletes by itself, and which old tasks it keeps; null while it never does. */
     cleanUpPreview: null,
     dictationLanguages: [],
+    customLimit: null,
 };
 
 const MAX_MODEL_GROUPS = 150;
@@ -241,6 +245,18 @@ function dropdownHtml(key: string, value: string, options: Option[]): string {
                     : ''
             }
         </div>`;
+}
+
+/** A spending limit for all agents: a menu of amounts, or a field for the user's own once they pick Custom. */
+function limitHtml(key: Limits.LimitKey, value: string): string {
+    if (settingsState.customLimit !== key || drawingWhole) return dropdownHtml(key, value, Limits.limitOptions(key, value));
+    const label = key === 'daily_limit' ? 'Daily limit' : 'Weekly limit';
+    return `
+        <form class="inline-form" data-limit-form="${key}">
+            <input type="text" class="input input-port" id="custom-limit" name="amount" inputmode="decimal" aria-label="${label} in dollars" value="${escapeHtml(value)}" placeholder="$25" autocomplete="off" spellcheck="false">
+            <button class="button" type="submit">Save</button>
+            <button class="link-button" type="button" data-cancel-limit>Cancel</button>
+        </form>`;
 }
 
 /** What a row can have besides its text and control. */
@@ -559,6 +575,12 @@ function agentsSectionHtml(view: SettingsView): string {
                     dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
                     { words: 'budget cost money price' },
                 ) +
+                rowHtml('Daily limit', 'Stops all agents until midnight, then they go on by themselves.', limitHtml('daily_limit', preferences.daily_limit ?? ''), {
+                    words: 'spending budget cost money price total all agents day',
+                }) +
+                rowHtml('Weekly limit', 'Last 7 days. Claude plans count at API prices, Codex and Gemini not at all.', limitHtml('weekly_limit', preferences.weekly_limit ?? ''), {
+                    words: 'spending budget cost money price total all agents week',
+                }) +
                 rowHtml(
                     'Summarize long chats at',
                     'Smaller models do so sooner. Gemini decides itself.',
@@ -1690,6 +1712,18 @@ async function saveBranchPrefix(typed: string): Promise<void> {
     toast('Saved. Tasks you have keep their branches.');
 }
 
+/** Save a spending limit of the user's own. What isn't an amount stays in the field, to correct. */
+function saveLimit(key: Limits.LimitKey, typed: string): void {
+    const amount = Limits.parseAmount(typed);
+    if (amount === null) {
+        toast(Limits.AMOUNT_PROBLEM, 'error');
+        return;
+    }
+    settingsState.customLimit = null;
+    if (loaded().preferences[key] === amount) renderSettings();
+    else void savePreference(key, amount);
+}
+
 async function applySmtpPort(): Promise<void> {
     const port = Settings.parsePort($<HTMLInputElement>('#smtp-port')?.value);
     if (port == null) {
@@ -1921,8 +1955,17 @@ function bindSettingsEvents() {
         if (data.addProvider) return addProvider(data.addProvider).catch(() => {});
         if (data.pref) {
             settingsState.openMenu = null;
-            if (data.pref === 'delete_archived_after') void pickDeleteArchivedAfter(data.value ?? '');
+            if (Limits.isLimitKey(data.pref) && data.value === Limits.CUSTOM) {
+                settingsState.customLimit = data.pref;
+                renderSettings();
+                $<HTMLInputElement>('#custom-limit')?.select();
+            } else if (data.pref === 'delete_archived_after') void pickDeleteArchivedAfter(data.value ?? '');
             else void savePreference(data.pref, data.value ?? '');
+            return;
+        }
+        if (data.cancelLimit !== undefined) {
+            settingsState.customLimit = null;
+            renderSettings();
             return;
         }
         if (Look.isSizeKey(data.size)) {
@@ -2056,6 +2099,7 @@ function bindSettingsEvents() {
         const key = field('key').trim();
         if (form.id === 'smtp-port-form') applySmtpPort().catch(() => {});
         if (form.id === 'branch-prefix-form') saveBranchPrefix(field('prefix')).catch(() => {});
+        if (Limits.isLimitKey(form.dataset.limitForm)) saveLimit(form.dataset.limitForm, field('amount'));
         if (form.id === 'relay-form') saveRelay(form).catch(() => {});
         if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, field('key')).catch(() => {});
         if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
