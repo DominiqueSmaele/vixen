@@ -5807,8 +5807,14 @@ button.panel-row:hover {
 }
 
 /* What comes after the totals sits at the right, together. */
-.diff-summary > :nth-child(3) {
+.diff-summary > :is(.diff-send, .diff-tip) {
     margin-left: auto;
+}
+
+.diff-viewed {
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+    font-weight: 400;
 }
 
 .additions {
@@ -5838,6 +5844,22 @@ button.panel-row:hover {
     background: var(--surface-2);
     list-style: none;
     cursor: default;
+}
+
+.diff-file summary .checkbox {
+    flex-shrink: 0;
+}
+
+/* Said only while the comments themselves are folded away. */
+.diff-unsent {
+    flex-shrink: 0;
+    color: var(--accent-text);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.diff-file[open] .diff-unsent,
+.diff-unsent:empty {
+    display: none;
 }
 
 .diff-file summary::-webkit-details-marker {

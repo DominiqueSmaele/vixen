@@ -22,6 +22,7 @@ mod races;
 mod redo;
 mod side;
 mod title;
+mod viewed;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
 /// such as the engine's pause before it asks again, and a busy machine runs them slower.
@@ -5713,6 +5714,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             savings: super::savings::Savings::default(),
             claude_total: None,
             background: None,
+            viewed: BTreeMap::new(),
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
     };

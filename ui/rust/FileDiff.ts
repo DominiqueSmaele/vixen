@@ -2,4 +2,9 @@
 import type { FileStatus } from "./FileStatus.ts";
 import type { Hunk } from "./Hunk.ts";
 
-export type FileDiff = { path: string, old_path: string | null, status: FileStatus, binary: boolean, additions: number, deletions: number, hunks: Array<Hunk>, };
+export type FileDiff = { path: string, old_path: string | null, status: FileStatus, binary: boolean, additions: number, deletions: number, hunks: Array<Hunk>, 
+/**
+ * Stands for all git says of this file's changes, contents included: it's another one as
+ * soon as they change. A file marked as viewed is marked with it.
+ */
+fingerprint: string, };

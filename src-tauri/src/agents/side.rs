@@ -192,7 +192,14 @@ impl AgentManager {
             updated_at: now,
         };
         let side = agent.id.clone();
-        let mut saved = Saved { agent, transcript: Transcript::default(), savings: super::savings::Savings::default(), claude_total: None, background: None };
+        let mut saved = Saved {
+            agent,
+            transcript: Transcript::default(),
+            savings: super::savings::Savings::default(),
+            claude_total: None,
+            background: None,
+            viewed: std::collections::BTreeMap::new(),
+        };
         // Looked at and added under one lock: two questions at once open one conversation, and
         // a task leaving meanwhile either refuses this or finds it when it lets go of its sides.
         let mut agents = self.agents.lock().unwrap();

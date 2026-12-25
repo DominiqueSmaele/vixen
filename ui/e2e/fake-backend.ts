@@ -48,6 +48,8 @@ export type Scenario = {
     /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
     keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
+    /** The files marked as viewed before Vixen opened: by task, their fingerprints by path. */
+    viewed?: Record<string, Record<string, string>>;
     usage?: Usage | null;
     /** Claude accounts besides the default one. */
     accounts?: ClaudeAccount[];
@@ -481,13 +483,18 @@ const codingTools: CodingToolView[] = [
 ];
 
 const scenario: Scenario = (window as unknown as { vixenScenario?: Scenario }).vixenScenario ?? {};
+/** Changes as Rust sends them: each file's fingerprint follows from its contents. */
+const withFingerprints = (files: FileDiff[]): FileDiff[] => files.map((file) => ({ ...file, fingerprint: JSON.stringify({ ...file, fingerprint: '' }) }));
+
 const state = {
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
     transcripts: scenario.transcripts ?? transcripts,
     files: { ...files },
     /** The changes of every task's worktree. */
-    diff,
+    diff: withFingerprints(diff),
+    /** The files marked as viewed, by task. */
+    viewed: { ...scenario.viewed } as Record<string, Record<string, string>>,
     usage:
         scenario.usage === undefined
             ? { session: { utilization: 0.12, resets_at: now + 2580, status: 'allowed' }, weekly: { utilization: 0.4, resets_at: now + 4 * 86400, status: 'allowed' } }
@@ -1101,7 +1108,12 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return { path, text, problem: text === null ? `“${path}” isn't in this task's files any more.` : null } satisfies AgentFile;
         }
         case 'agent_diff':
-            return { files: state.diff, fingerprint: 'reviewed-files' } satisfies AgentDiff;
+            return { files: state.diff, fingerprint: 'reviewed-files', viewed: { ...state.viewed[id] } } satisfies AgentDiff;
+        case 'set_file_viewed': {
+            const { [String(args.path)]: _, ...others } = state.viewed[id] ?? {};
+            state.viewed[id] = typeof args.fingerprint === 'string' ? { ...others, [String(args.path)]: args.fingerprint } : others;
+            return null;
+        }
         case 'agent_dev_server':
             return { running: false, url: null, command: null, logs: [] };
         case 'action_runs':
@@ -1284,7 +1296,7 @@ if (!page.__TAURI__) {
         actionPrints,
         /** Change what the worktrees hold, as an agent's edits do. */
         diff: (files: FileDiff[]) => {
-            state.diff = files;
+            state.diff = withFingerprints(files);
         },
         /** Write a file in the worktrees, as an agent does; null deletes it. */
         file: (path: string, text: string | null) => {
