@@ -3,6 +3,9 @@
 // tests drive it from outside through `window.vixenFake`. Loaded before main.ts.
 
 import type { AgentFile } from '../rust/AgentFile.ts';
+import type { BrowserStatus } from '../rust/BrowserStatus.ts';
+import type { BrowserView } from '../rust/BrowserView.ts';
+import type { PickedElement } from '../rust/PickedElement.ts';
 import type { ClaudeAccount } from '../rust/ClaudeAccount.ts';
 import type { ClaudeSignIn } from '../rust/ClaudeSignIn.ts';
 import type { AgentView } from '../rust/AgentView.ts';
@@ -99,6 +102,8 @@ export type Scenario = {
     noProjects?: boolean;
     /** Why the code map can't be drawn; drawn by default. */
     codeGraphError?: string;
+    /** Vixen's browser isn't downloaded yet. */
+    noBrowser?: boolean;
     /** Vixen began recording spending this many days ago, with none of it by task; from before any range by default. */
     recordedDays?: number;
 };
@@ -589,6 +594,58 @@ function toArchive(view: AgentView): ArchivedTask {
     };
 }
 
+/** The page in the browser pane, as Rust tells of it. */
+const pane = {
+    view: { version: 0, frame: 0, image: null, width: 0, height: 0, url: '', loading: false, dialog: null } as BrowserView,
+    image: '',
+    /** Looks that wait for something newer. */
+    looks: [] as (() => void)[],
+};
+
+function changePage(change: Partial<BrowserView>): void {
+    pane.view = { ...pane.view, ...change, version: pane.view.version + 1 };
+    for (const look of pane.looks.splice(0)) look();
+}
+
+/** Draw a small shop page of this size, as Chrome's picture of it. */
+function drawPage(width: number, height: number): void {
+    const canvas = document.createElement('canvas');
+    canvas.width = width * 2;
+    canvas.height = height * 2;
+    const context = canvas.getContext('2d');
+    if (!context) return;
+    context.scale(2, 2);
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, width, height);
+    context.fillStyle = '#1c1c22';
+    context.font = '600 24px sans-serif';
+    context.fillText('Your cart', 24, 48);
+    context.font = '14px sans-serif';
+    context.fillText('Three items, 42 euros', 24, 78);
+    context.fillStyle = '#15913f';
+    context.fillRect(24, 100, 120, 36);
+    context.fillStyle = '#ffffff';
+    context.fillText('Pay now', 56, 123);
+    pane.image = canvas.toDataURL('image/jpeg').split(',')[1] ?? '';
+    changePage({ width, height, frame: pane.view.frame + 1 });
+}
+
+const payButton: PickedElement = {
+    label: 'button.pay',
+    selector: 'form > button.pay',
+    text: 'Pay now',
+    html: '<button class="pay">',
+    url: 'http://127.0.0.1:8001/cart',
+    title: 'Your cart',
+    x: 24,
+    y: 100,
+    width: 120,
+    height: 36,
+    request: null,
+};
+
+const browserStatus = (): BrowserStatus => ({ version: scenario.noBrowser ? null : '131.0.0', downloading: null, error: null });
+
 /** Commands that change something and send nothing back. */
 const quiet = new Set([
     'answer_permission',
@@ -622,6 +679,9 @@ const quiet = new Set([
     'reveal_folder',
     'open_agent_in',
     'open_agent_file',
+    'use_browser_pane',
+    'step_browser_pane',
+    'close_browser_pane',
     'set_merge_when_ready',
 ]);
 
@@ -1130,6 +1190,28 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                 remote: ['origin/release-2', 'origin/main', 'upstream/main'],
                 repositories: ['acme/shop'],
             } satisfies Branches;
+        case 'browser_status':
+            return browserStatus();
+        case 'install_browser':
+            scenario.noBrowser = false;
+            return browserStatus();
+        case 'open_browser_pane':
+            changePage({ url: `http://127.0.0.1:8001${typeof args.url === 'string' ? args.url : '/'}` });
+            drawPage(Number(args.width), Number(args.height));
+            return null;
+        case 'resize_browser_pane':
+            drawPage(Number(args.width), Number(args.height));
+            return null;
+        case 'look_at_browser_pane':
+            if (args.seen === pane.view.version) await new Promise<void>((done) => pane.looks.push(done));
+            return { ...pane.view, image: args.frame === pane.view.frame ? null : pane.image };
+        case 'inspect_browser_pane':
+            return Number(args.y) > 90 ? payButton : null;
+        case 'copy_from_browser_pane':
+            return true;
+        case 'answer_page_dialog':
+            changePage({ dialog: null });
+            return null;
         case 'open_terminal':
             emit('terminal-output', { agent_id: id, data: '$ ' });
             return '';
@@ -1291,6 +1373,8 @@ if (!page.__TAURI__) {
             if (text === null) delete state.files[path];
             else state.files[path] = text;
         },
+        /** Change the page in the browser pane, as the page itself does. */
+        page: changePage,
         /** What a project's own .env holds now, or change it as another editor would. */
         env: (projectId: string, text?: string | null) => {
             if (text !== undefined) state.envs[projectId] = text;

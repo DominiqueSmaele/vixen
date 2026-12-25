@@ -8,6 +8,7 @@ import { drawComparisons } from './comparisons.ts';
 import { hiddenLabel, type ShownDiff } from './diff-logic.ts';
 import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespaceAsked } from './diff.ts';
 import { look } from './look.ts';
+import { browserIsOpen, focusBrowser, focusedInBrowser, mountBrowser, setBrowserOpen } from './browser-pane.ts';
 import { closeFile, drawFile, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
 import { Archive } from './archive-logic.ts';
 import * as Hold from './hold-logic.ts';
@@ -565,7 +566,8 @@ function renderAgentMain(): void {
     }
 
     const project = projectOf(agent);
-    const { panel, terminal, file } = besideShown(agent);
+    const { panel, terminal, file, browser } = besideShown(agent);
+    const typingInBrowser = focusedInBrowser();
     main.innerHTML = `
         <header class="topbar" data-tauri-drag-region>
             <div class="crumbs" data-tauri-drag-region>
@@ -578,6 +580,7 @@ function renderAgentMain(): void {
             </div>
             <div class="toolbar">
                 <div class="segmented segmented-icons" id="view-tabs">${viewTabsHtml(agent)}</div>
+                <button class="icon-button ${browser ? 'active' : ''}" data-action="toggle-browser" ${shortcutTitle('Browser', 'browser')}>${agentIcons.globe}</button>
                 <button class="icon-button ${terminal ? 'active' : ''}" data-action="toggle-terminal" ${shortcutTitle('Terminal', 'terminal')}>${agentIcons.terminal}</button>
                 <button class="icon-button ${panel ? 'active' : ''}" data-action="toggle-panel" title="Worktree panel">${agentIcons.panel}</button>
             </div>
@@ -592,10 +595,14 @@ function renderAgentMain(): void {
                 ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line"></div>${composerHtml(agent)}</div>` : ''}
             </div>
             ${file ? '<aside class="file-panel" id="file-panel"></aside>' : ''}
+            ${browser ? '<aside class="browser-panel" id="browser-panel"></aside>' : ''}
             </div>
             ${terminal ? `<aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
         </div>`;
     renderTerminalPanel(agent);
+    const browserPanel = $('#browser-panel');
+    if (browserPanel) mountBrowser(agent.id, browserPanel);
+    if (typingInBrowser?.isConnected) typingInBrowser.focus({ preventScroll: true });
     drawFile(diffsShown());
     shownStatusLine = '';
     renderStatusLine();
@@ -611,12 +618,29 @@ function renderAgentMain(): void {
 }
 
 /**
- * What shows around a task's conversation. An open file takes the place of the worktree panel, and
- * of a terminal on the side: three columns leave none enough room. Both come back once it's closed.
+ * What shows around a task's conversation. An open file or the browser takes the place of the
+ * worktree panel, and of a terminal on the side: three columns leave none enough room. A file
+ * also covers the browser. What was covered comes back once the other is closed.
  */
-function besideShown(agent: AgentView): { panel: boolean; terminal: boolean; file: boolean } {
+function besideShown(agent: AgentView): { panel: boolean; terminal: boolean; file: boolean; browser: boolean } {
     const file = fileIsOpen(agent.id);
-    return { file, panel: agentState.panelOpen && !file, terminal: agentState.terminalOpen && (agentState.terminalBelow || !file) };
+    const browser = browserIsOpen(agent.id) && !file;
+    const free = !file && !browser;
+    return { file, browser, panel: agentState.panelOpen && free, terminal: agentState.terminalOpen && (agentState.terminalBelow || free) };
+}
+
+/** Make room beside the conversation for the panel or the terminal. */
+function clearBeside(agent: AgentView | null): void {
+    closeFile();
+    if (agent) setBrowserOpen(agent.id, false);
+}
+
+function showBrowser(agent: AgentView, open: boolean): void {
+    if (open) closeFile();
+    setBrowserOpen(agent.id, open);
+    renderAgentMain();
+    if (open) focusBrowser(agent.id);
+    else $<HTMLTextAreaElement>('#agent-input')?.focus();
 }
 
 /** The selected task's changes, once they're loaded. */
@@ -973,7 +997,8 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
             return openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit);
         case 'app':
             return [
-                { label: 'Preview', disabled: !agent.base_commit, run: run('preview') },
+                { label: 'Preview Beside Chat', disabled: !agent.base_commit, run: () => showBrowser(agent, true) },
+                { label: 'Preview in Your Browser', disabled: !agent.base_commit, run: run('preview') },
                 { label: 'Show Logs', disabled: !agent.base_commit, run: run('dev-logs') },
                 { label: 'Stop App', hidden: !agent.dev_server, run: run('dev-stop') },
             ];
@@ -1137,7 +1162,7 @@ async function openDevLogs(agent: AgentView): Promise<void> {
         title: `${agent.title} · app`,
         subtitle: view.command ? `$ ${view.command}` : 'No dev command: set one in the project settings',
         lines: view.logs,
-        empty: "The app isn't running. Press Preview to start it.",
+        empty: "The app isn't running. Open its preview to start it.",
     });
 }
 
@@ -3748,15 +3773,18 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'toggle-terminal':
             if (!agent) break;
             agentState.terminalOpen = !besideShown(agent).terminal;
-            if (agentState.terminalOpen && !agentState.terminalBelow) closeFile();
+            if (agentState.terminalOpen && !agentState.terminalBelow) clearBeside(agent);
             localStorage.setItem('vixen.terminal', agentState.terminalOpen ? 'open' : 'closed');
             renderAgentMain();
             if (agentState.terminalOpen) focusTerminal(agent.id);
             else $<HTMLTextAreaElement>('#agent-input')?.focus();
             break;
+        case 'toggle-browser':
+            if (agent) showBrowser(agent, !besideShown(agent).browser);
+            break;
         case 'toggle-panel':
             agentState.panelOpen = !agent || !besideShown(agent).panel;
-            if (agentState.panelOpen) closeFile();
+            if (agentState.panelOpen) clearBeside(agent);
             localStorage.setItem('vixen.panel', agentState.panelOpen ? 'open' : 'closed');
             renderAgentMain();
             break;
@@ -4126,6 +4154,10 @@ function bindAgentEvents(): void {
             case 'terminal':
                 if (!agent) return;
                 handleAction('toggle-terminal', agent);
+                break;
+            case 'browser':
+                if (!agent) return;
+                handleAction('toggle-browser', agent);
                 break;
             case 'agents':
             case 'mail':
@@ -4497,7 +4529,17 @@ ContextMenu.register('.task-card[data-agent]', (card, event) => {
         ...openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit),
         { label: 'Open Pull Request', hidden: !agent.pull_request, run: () => call('open_url', { url: agent.pull_request }) },
         ContextMenu.SEPARATOR,
-        { label: 'Preview App', hidden: !agent.env?.port, disabled: !agent.base_commit, run: () => withAgent(agent.id, () => previewAgent(agent)) },
+        {
+            label: 'Preview Beside Chat',
+            hidden: !agent.env?.port,
+            disabled: !agent.base_commit,
+            run: () =>
+                withAgent(agent.id, () => {
+                    const opened = selectedAgent();
+                    if (opened) showBrowser(opened, true);
+                }),
+        },
+        { label: 'Preview in Your Browser', hidden: !agent.env?.port, disabled: !agent.base_commit, run: () => withAgent(agent.id, () => previewAgent(agent)) },
         ContextMenu.SEPARATOR,
         { label: 'Copy Branch Name', run: () => copyText(agent.branch) },
         { label: 'Copy Worktree Path', disabled: !agent.base_commit, run: () => copyText(agent.worktree) },

@@ -30,6 +30,7 @@ mod webhooks;
 
 use agents::existing_branch::WorkOn;
 use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
+use browser::pane::{BrowserStep, BrowserView, PageInput, PickedElement};
 use config::{Config, Preferences};
 use mail::{MailDetail, MailStore, MailSummary};
 use providers::Provider;
@@ -776,6 +777,76 @@ async fn preview_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Res
     Ok(url)
 }
 
+/// Whether the browser is downloaded, for the pane to offer it.
+#[tauri::command]
+fn browser_status(browser: State<Arc<browser::Browser>>) -> browser::BrowserStatus {
+    browser.status()
+}
+
+/// Open a task's browser pane at an address, or on its app.
+#[tauri::command]
+async fn open_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, url: Option<String>, width: u32, height: u32) -> Result<(), String> {
+    hub.open_pane(&id, url.as_deref(), width, height).await
+}
+
+/// What a task's browser pane shows, once it's newer than what the window has.
+#[tauri::command]
+async fn look_at_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, seen: u64, frame: u64) -> Result<BrowserView, String> {
+    hub.pane(&id)?.look(seen, frame).await
+}
+
+#[tauri::command]
+async fn resize_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, width: u32, height: u32) -> Result<(), String> {
+    hub.pane(&id)?.resize(width, height).await
+}
+
+/// Go back, forward, reload or stop in a task's browser pane.
+#[tauri::command]
+async fn step_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, step: BrowserStep) -> Result<(), String> {
+    hub.pane(&id)?.step(step).await
+}
+
+/// Pass the user's mouse and keys on to the page in a task's browser pane.
+#[tauri::command]
+async fn use_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, inputs: Vec<PageInput>) -> Result<(), String> {
+    hub.pane(&id)?.play(&inputs).await
+}
+
+/// Put what's selected on the page in a task's browser pane on the clipboard; with `cut`, it's
+/// deleted there too. False when nothing is selected.
+#[tauri::command]
+async fn copy_from_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, cut: bool) -> Result<bool, String> {
+    let page = hub.pane(&id)?;
+    let text = page.selected().await?;
+    if text.is_empty() {
+        return Ok(false);
+    }
+    write_clipboard(&text).await?;
+    if cut {
+        page.delete_selected().await?;
+    }
+    Ok(true)
+}
+
+/// Answer the dialog the page in a task's browser pane waits on.
+#[tauri::command]
+async fn answer_page_dialog(hub: State<'_, Arc<hub::Hub>>, id: String, accept: bool, text: String) -> Result<(), String> {
+    hub.pane(&id)?.answer_dialog(accept, &text).await
+}
+
+/// The element at a place on the page in a task's browser pane, to comment on.
+#[tauri::command]
+async fn inspect_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, x: f64, y: f64) -> Result<Option<PickedElement>, String> {
+    hub.inspect_pane(&id, x, y).await
+}
+
+/// Close a task's browser pane for good, forgetting its cookies.
+#[tauri::command]
+async fn close_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String) -> Result<(), String> {
+    hub.close_pane(&id).await;
+    Ok(())
+}
+
 /// The user stopped the agent's app; auto-start leaves it stopped.
 #[tauri::command]
 fn stop_agent_dev_server(manager: State<Arc<AgentManager>>, id: String) {
@@ -1248,6 +1319,24 @@ fn open_project_in(app: AppHandle, manager: State<Arc<AgentManager>>, project_id
 fn read_clipboard() -> Result<String, String> {
     let output = std::process::Command::new("/usr/bin/pbpaste").output().map_err(|e| format!("Couldn't read the clipboard: {e}"))?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Put text on the clipboard. The web view only may just after a click or key, not once an answer came.
+async fn write_clipboard(text: &str) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let failed = |e: std::io::Error| format!("Couldn't copy: {e}");
+    let mut child = tokio::process::Command::new("/usr/bin/pbcopy")
+        // Without it, pbcopy takes the text for Mac Roman when Vixen was opened from Finder.
+        .env("LC_CTYPE", "UTF-8")
+        .stdin(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(failed)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).await.map_err(failed)?;
+    }
+    let status = child.wait().await.map_err(failed)?;
+    if status.success() { Ok(()) } else { Err("The clipboard didn't take the text. Try again.".into()) }
 }
 
 // ---- Settings ---------------------------------------------------------------
@@ -2200,6 +2289,16 @@ fn main() {
             set_search_key,
             install_browser,
             remove_browser,
+            browser_status,
+            open_browser_pane,
+            look_at_browser_pane,
+            resize_browser_pane,
+            step_browser_pane,
+            use_browser_pane,
+            copy_from_browser_pane,
+            answer_page_dialog,
+            inspect_browser_pane,
+            close_browser_pane,
             agent_diff,
             merge_agent,
             commit_agent,
