@@ -35,7 +35,7 @@ function comparisonHtml(comparison: Comparison): string {
                 ${pictures}
                 <div class="compare-line" aria-hidden="true"></div>
                 <div class="compare-rail" aria-hidden="true"><span class="compare-handle"><svg viewBox="0 0 24 24"><path d="m9 7-5 5 5 5M15 7l5 5-5 5"/></svg></span></div>
-                <input class="compare-range" type="range" min="0" max="100" step="0.5" value="${Comparisons.START}" aria-label="${escapeHtml(`${page}: how much of the before picture shows`)}" />
+                <input class="compare-range" type="range" min="0" max="100" step="0.5" value="${Comparisons.START}" aria-label="${escapeHtml(`${page}: how much of the after picture shows`)}" />
             </div>`
                     : `<div class="compare-single">${pictures}</div>`
             }

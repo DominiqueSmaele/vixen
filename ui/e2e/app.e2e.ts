@@ -4721,8 +4721,8 @@ test('before and after pictures lie under a slider, each named only while it sho
     expect(await named()).toEqual(['Before', 'After']);
     await page.click('.compare-range');
     for (const [key, shown] of [
-        ['Home', 'After'],
-        ['End', 'Before'],
+        ['Home', 'Before'],
+        ['End', 'After'],
     ] as const) {
         await page.press(key);
         expect(await named(), `only ${shown} shows, and is named`).toEqual([shown]);
