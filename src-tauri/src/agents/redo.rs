@@ -10,7 +10,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::{Agent, AgentManager, AgentStatus, Entry, Role, Sender};
+use super::attachments::Along;
+use super::{Agent, AgentManager, AgentStatus, AttachedFile, Entry, Role, Sender};
 
 /// Told to the agent with the message it answers again.
 const AGAIN: &str = "[Vixen] The user asks for this again, because your last answer to it wasn't what they wanted. Start afresh rather than repeating that answer.";
@@ -27,6 +28,7 @@ pub(super) struct Asked {
     /// That message, with the ones sent while the agent worked on it.
     pub text: String,
     pub images: Vec<PathBuf>,
+    pub files: Vec<AttachedFile>,
 }
 
 /// Whether nothing was said since the reply at `reply`: no message, and no other reply.
@@ -42,11 +44,11 @@ pub(super) fn is_last_reply(entries: &[Entry], reply: usize) -> bool {
 /// What the reply at `reply` answered: the user's messages back to the one its turn started
 /// with. None when Vixen asked it.
 pub(super) fn asked(agent: &Agent, entries: &[Entry], reply: usize) -> Option<Asked> {
-    let mut messages: Vec<(usize, &String, &Vec<PathBuf>)> = Vec::new();
+    let mut messages: Vec<(usize, &String, &Vec<PathBuf>, &Vec<AttachedFile>)> = Vec::new();
     for (index, entry) in entries.iter().enumerate().take(reply).rev() {
         match entry {
-            Entry::User { text, images } => {
-                messages.push((index, text, images));
+            Entry::User { text, images, files } => {
+                messages.push((index, text, images, files));
                 if agent.checkpoints.iter().any(|checkpoint| checkpoint.entry == index) {
                     break;
                 }
@@ -56,13 +58,14 @@ pub(super) fn asked(agent: &Agent, entries: &[Entry], reply: usize) -> Option<As
         }
     }
     messages.reverse();
-    if messages.iter().any(|(_, text, _)| FROM_VIXEN.iter().any(|prefix| text.starts_with(prefix))) {
+    if messages.iter().any(|(_, text, ..)| FROM_VIXEN.iter().any(|prefix| text.starts_with(prefix))) {
         return None;
     }
     Some(Asked {
         first: messages.first()?.0,
-        text: messages.iter().map(|(_, text, _)| text.as_str()).collect::<Vec<_>>().join("\n\n"),
-        images: messages.iter().flat_map(|(_, _, images)| images.iter().cloned()).collect(),
+        text: messages.iter().map(|(_, text, ..)| text.as_str()).collect::<Vec<_>>().join("\n\n"),
+        images: messages.iter().flat_map(|(_, _, images, _)| images.iter().cloned()).collect(),
+        files: messages.iter().flat_map(|(.., files)| files.iter().cloned()).collect(),
     })
 }
 
@@ -99,7 +102,8 @@ impl AgentManager {
             let note = saved.agent.note.take();
             saved.agent.note = Some(note.map_or_else(|| AGAIN.to_string(), |note| format!("{note}\n\n{AGAIN}")));
         })?;
-        let sent = self.send_message(id, &asked.text, &[], &asked.images, Sender::Redo { reply });
+        let along = Along { kept_images: &asked.images, kept_files: &asked.files, ..Along::default() };
+        let sent = self.send_message(id, &asked.text, along, Sender::Redo { reply });
         if sent.is_err() {
             // Not asked again after all: only that the files went back is still true.
             let _ = self.update(id, |saved| {

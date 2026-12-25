@@ -661,7 +661,8 @@ async fn a_gemini_agent_continues_a_follow_up_in_the_same_session() {
     let prompts: Vec<Value> = sent_to(&fixture, "gemini").into_iter().filter(|message| message["method"] == "session/prompt").collect();
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[1]["params"]["prompt"], json!([{ "type": "text", "text": "And now the tests" }]), "the instructions were given once");
-    assert!(log_of(&fixture, "gemini").contains("args --acp --skip-trust\n"), "Gemini's own default model");
+    let log = log_of(&fixture, "gemini");
+    assert!(log.contains("args --acp --skip-trust ") && !log.contains("--model"), "Gemini's own default model: {log}");
     assert_eq!(fixture.agent(&id).agent.tokens.input, 2000, "each prompt adds its own tokens");
 }
 
@@ -1183,4 +1184,26 @@ async fn a_side_conversation_in_gemini_is_given_the_tasks_folder_to_read_until_i
     assert_eq!(log.matches(&given).count(), 1, "only while it's a side conversation: {log}");
     assert_eq!(gemini_answer(&fixture)["result"]["outcome"]["optionId"], "cancel");
     assert!(log.contains("loaded session-1"), "with its history");
+}
+
+#[tokio::test]
+async fn codex_and_gemini_hear_where_an_attached_file_is_and_gemini_may_look_in_its_folder() {
+    for (program, script, choice, method) in [("codex", FAKE_CODEX, codex(""), "turn/start"), ("gemini", FAKE_GEMINI, gemini(""), "session/prompt")] {
+        let fixture = Fixture::new(&format!("{program}-files"));
+        install(&fixture, program, script);
+        let files = vec![super::attached::attach(&fixture, "report.pdf", b"%PDF-1.7")];
+        let id = fixture.manager.create_picked(&fixture.project.id, "Sum it up", Picks { choice: Some(choice), files, ..Picks::default() }).unwrap().agent.id;
+        fixture.wait_for(&id, AgentStatus::Idle).await;
+
+        let file = super::attached::files_of(&fixture, &id).remove(0);
+        let folder = fixture.manager.attachments_dir(&id);
+        let sent = sent_to(&fixture, program).into_iter().find(|message| message["method"] == method).unwrap().to_string();
+        assert!(sent.contains("Sum it up") && sent.contains("report.pdf") && sent.contains(&file.path.display().to_string()), "{program}: {sent}");
+        if program == "gemini" {
+            assert!(log_of(&fixture, program).contains(&format!("--include-directories {}", folder.display())), "its file tools only reach the folders it's given");
+        } else {
+            let writable = sent_to(&fixture, program).into_iter().find(|message| message["method"] == method).unwrap()["params"]["sandboxPolicy"]["writableRoots"].to_string();
+            assert!(!writable.contains("attachments"), "Codex reads anywhere, and writes only where it's told: {writable}");
+        }
+    }
 }

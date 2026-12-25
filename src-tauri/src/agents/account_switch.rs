@@ -134,7 +134,7 @@ impl AgentManager {
             self.set_account_limited(wait.0.as_deref(), Some(wait.1.until));
         }
         let go_on = format!("Vixen moved you to the Claude account “{name}”, as a limit stopped your last turn part-way. Carry on where you left off.");
-        let sent = self.send_message(id, &go_on, &[], &[], Sender::Moved);
+        let sent = self.send_message(id, &go_on, super::attachments::Along::default(), Sender::Moved);
         if sent.is_err() {
             // Refused before it went on. Once it had, `fail` put it back already.
             self.release_move(id);

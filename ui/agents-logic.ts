@@ -550,22 +550,6 @@ function thoughtLabel(entry: Extract<Entry, { kind: 'thinking' }>): string {
     return entry.duration_ms > 0 ? `Thought for ${formatDuration(Math.max(entry.duration_ms, 1000))}` : 'Thought';
 }
 
-const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
-const MAX_IMAGES = 6;
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-
-/** Which pasted or dropped files a message can take, with `already` attached, and why any were left out. */
-function attachable<T extends { type: string; size: number }>(files: T[], already: number): { take: T[]; problem: string | null } {
-    const images = files.filter((file) => IMAGE_TYPES.includes(file.type));
-    const small = images.filter((file) => file.size <= MAX_IMAGE_BYTES);
-    const take = small.slice(0, Math.max(0, MAX_IMAGES - already));
-    let problem: string | null = null;
-    if (images.length < files.length) problem = 'Only PNG, JPEG, GIF and WebP images can be attached.';
-    else if (small.length < images.length) problem = 'Images over 5 MB were left out.';
-    else if (take.length < small.length) problem = `Up to ${MAX_IMAGES} images per message. Send the rest next.`;
-    return { take, problem };
-}
-
 /** Whether a comment on the diff sits on this line of this file. */
 function commentOn(comment: Pick<DiffComment, 'path' | 'line' | 'side'>, path: string, line: LineSpot): boolean {
     return comment.path === path && comment.line === line.number && comment.side === line.side;
@@ -1221,7 +1205,6 @@ export {
     togglePlan,
     modelMenuModels,
     modelMenuProvider,
-    attachable,
     commentOn,
     lineInDiff,
     lineName,

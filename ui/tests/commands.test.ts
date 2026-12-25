@@ -67,7 +67,7 @@ function topLevel(text: string, language: Language): string[] {
 type Param = { key: string; optional: boolean };
 
 /** What Tauri passes itself rather than taking from the UI. */
-const INJECTED = /^(tauri::)?(State|AppHandle|Window|WebviewWindow|Webview)\b/;
+const INJECTED = /^(tauri::)?(ipc::Request|State|AppHandle|Window|WebviewWindow|Webview)\b/;
 
 const camel = (name: string) => name.replaceAll(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
 

@@ -4067,6 +4067,48 @@ svg.provider-icon.plain {
     gap: 6px;
 }
 
+.message-files {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    max-width: 100%;
+}
+
+/* A file attached to a message: in the composer, and in the message once it's sent. */
+.file-chip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 260px;
+    height: 32px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-2);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.file-chip > svg {
+    flex-shrink: 0;
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+}
+
+.file-chip-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.file-chip-size {
+    flex-shrink: 0;
+    color: var(--muted);
+}
+
 .message-image {
     max-width: 240px;
     max-height: 180px;
@@ -4123,9 +4165,10 @@ svg.provider-icon.plain {
     object-fit: contain;
 }
 
-/* Images waiting to go with the message: small thumbnails above the text. */
+/* What waits to go with the message, above the text: images as small thumbnails, files as chips. */
 .composer-attachments {
     display: flex;
+    align-items: center;
     flex-wrap: wrap;
     gap: 8px;
 }
@@ -4176,6 +4219,7 @@ svg.provider-icon.plain {
 }
 
 .composer-image:hover .attachment-remove,
+.file-chip:hover .attachment-remove,
 .attachment-remove:focus-visible {
     opacity: 1;
 }

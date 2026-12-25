@@ -13,8 +13,9 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::attachments::with_files;
 use super::checkpoint::excerpt;
-use super::{Agent, AgentManager, AgentStatus, AgentView, Entry, Role, Runtime, Saved, Transcript, git, new_id};
+use super::{Agent, AgentManager, AgentStatus, AgentView, AttachedFile, Entry, Role, Runtime, Saved, Transcript, git, new_id};
 use crate::clock::Stamp;
 use crate::engine::{self, Item};
 
@@ -125,14 +126,24 @@ impl AgentManager {
 
         let mut transcript = Transcript::default();
         for entry in &entries[..cut] {
-            transcript.push(self.adopt_images(entry.clone(), &source.id, &fork_id));
+            transcript.push(self.adopt_attachments(entry.clone(), &source.id, &fork_id));
         }
         transcript.expire_permissions();
+        let told = if note.is_some() { " The agent gets a summary of that conversation with your next message." } else { "" };
+        // The conversation it goes on with names the source's folder, which it may not read.
+        let note = note.or_else(|| {
+            let attached = transcript.entries.iter().any(|entry| matches!(entry, Entry::User { files, .. } if !files.is_empty()));
+            attached.then(|| {
+                format!(
+                    "[Vixen] The files attached earlier in this conversation are now in {}, under the same names. Read them there, not at their earlier paths.",
+                    self.attachments_dir(&fork_id).display()
+                )
+            })
+        });
         let since = match entry.and_then(|entry| entries.get(entry)) {
             Some(Entry::User { text, .. }) => format!(" before your message “{}”", excerpt(text)),
             _ => String::new(),
         };
-        let told = if note.is_some() { " The agent gets a summary of that conversation with your next message." } else { "" };
         transcript.push(Entry::Notice { text: format!("Forked from “{title}”{since}. The original task stays as it was.{told}"), is_error: false });
 
         // Every field is spelled out, so a field added to `Agent` later can't slip into forks
@@ -220,7 +231,7 @@ impl AgentManager {
             let _ = git::run(&project.path, &["update-ref", &format!("refs/vixen/checkpoints/{fork_id}/{}", checkpoint.commit), &checkpoint.commit]);
         }
         if let Some(items) = history {
-            let items: Vec<Item> = items.into_iter().map(|item| self.adopt_item_images(item, &source.id, &fork_id)).collect();
+            let items: Vec<Item> = items.into_iter().map(|item| self.adopt_item_attachments(item, &source.id, &fork_id)).collect();
             let json = serde_json::to_string(&items).map_err(|e| format!("Vixen couldn't copy the conversation: {e}"))?;
             super::write_atomically_or_log(&self.history_file(&fork_id), &json);
         }
@@ -272,42 +283,41 @@ impl AgentManager {
             Some(Runtime::Engine) => {
                 let items: Vec<Item> = std::fs::read_to_string(self.history_file(&source.id)).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
                 let next = match entries.get(cut) {
-                    Some(Entry::User { text, .. }) => Some(text.as_str()),
+                    Some(Entry::User { text, files, .. }) => Some(with_files(text.trim(), files)),
                     _ => None,
                 };
-                engine_history(items, before, next).map_or_else(summary, CarryOver::Engine)
+                engine_history(items, before, next.as_deref()).map_or_else(summary, CarryOver::Engine)
             }
             // A conversation that never got a reply, and any runtime that can't copy its own.
             _ => summary(),
         }
     }
 
-    /// A copied entry's images, copied too, so they stay when the source is discarded.
-    fn adopt_images(&self, entry: Entry, from: &str, to: &str) -> Entry {
+    /// A copied entry's images and files, copied too, so they stay when the source is discarded.
+    fn adopt_attachments(&self, entry: Entry, from: &str, to: &str) -> Entry {
         match entry {
-            Entry::User { text, images } => Entry::User { text, images: images.iter().map(|path| self.adopt_image(path, from, to)).collect() },
+            Entry::User { text, images, files } => Entry::User {
+                text,
+                images: images.iter().map(|path| self.adopt_attachment(path, from, to)).collect(),
+                files: files.into_iter().map(|file| AttachedFile { path: self.adopt_attachment(&file.path, from, to), ..file }).collect(),
+            },
             Entry::Tool { id, name, summary, input, output, is_error, image, compared } => {
-                Entry::Tool { id, name, summary, input, output, is_error, image: image.map(|path| self.adopt_image(&path, from, to)), compared }
+                Entry::Tool { id, name, summary, input, output, is_error, image: image.map(|path| self.adopt_attachment(&path, from, to)), compared }
             }
             other => other,
         }
     }
 
-    fn adopt_item_images(&self, item: Item, from: &str, to: &str) -> Item {
+    /// A copied item of the engine's history, which names the fork's own images and files.
+    fn adopt_item_attachments(&self, item: Item, from: &str, to: &str) -> Item {
         match item {
-            Item::Image { attachment } => Item::Image { attachment: engine::Attachment { path: self.adopt_image(&attachment.path, from, to), ..attachment } },
+            Item::Image { attachment } => Item::Image { attachment: engine::Attachment { path: self.adopt_attachment(&attachment.path, from, to), ..attachment } },
+            Item::User { text } => {
+                let folder = |id: &str| format!("{}/", self.attachments_dir(id).display());
+                Item::User { text: text.replace(&folder(from), &folder(to)) }
+            }
             other => other,
         }
-    }
-
-    /// The image at `path`, copied from agent `from`'s attachments to `to`'s. Anything else,
-    /// or an image that can't be copied, stays where it is.
-    fn adopt_image(&self, path: &Path, from: &str, to: &str) -> PathBuf {
-        let attachments = self.data_dir.join("attachments");
-        let Ok(name) = path.strip_prefix(attachments.join(from)) else { return path.to_path_buf() };
-        let target = attachments.join(to).join(name);
-        let copied = std::fs::create_dir_all(target.parent().unwrap_or(&attachments)).and_then(|()| std::fs::copy(path, &target));
-        if copied.is_ok() { target } else { path.to_path_buf() }
     }
 
     /// Put the source's Claude Code conversation where Claude Code looks for it from the fork's
@@ -399,9 +409,9 @@ fn handoff(title: &str, entries: &[Entry]) -> String {
     };
     for entry in entries {
         match entry {
-            Entry::User { text, .. } => {
+            Entry::User { text, files: attached, .. } => {
                 flush(&mut lines, &mut files);
-                lines.push(format!("The user: {}", quote(text)));
+                lines.push(format!("The user: {}", with_files(&quote(text), attached)));
             }
             Entry::Assistant { text, .. } if !text.trim().is_empty() => lines.push(format!("You: {}", quote(text))),
             Entry::Tool { name, summary, is_error: false, .. } if FILE_TOOLS.contains(&name.as_str()) && !files.contains(summary) => files.push(summary.clone()),
@@ -450,7 +460,7 @@ mod tests {
     use super::*;
 
     fn user(text: &str) -> Entry {
-        Entry::User { text: text.into(), images: Vec::new() }
+        Entry::User { text: text.into(), images: Vec::new(), files: Vec::new() }
     }
 
     fn reply(text: &str) -> Entry {

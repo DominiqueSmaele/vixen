@@ -74,7 +74,7 @@ async fn a_message_sent_while_the_files_go_back_keeps_the_reply_from_being_asked
     let reply = last_reply(&fixture, &id);
     // What `redo_reply` does last, once another message came first.
     fixture.manager.send_from_user(&id, "Something else", &[]).unwrap();
-    let error = fixture.manager.send_message(&id, "please-write a file", &[], &[], Sender::Redo { reply }).unwrap_err();
+    let error = fixture.manager.send_message(&id, "please-write a file", Along::default(), Sender::Redo { reply }).unwrap_err();
     assert!(error.contains("went on"), "{error}");
     fixture.wait_for(&id, AgentStatus::Idle).await;
     assert_eq!(messages(&fixture, &id), ["Look around", "please-write a file", "Something else"]);
@@ -134,7 +134,7 @@ async fn an_agent_that_only_looked_answers_again_without_files_to_put_back() {
 
 #[test]
 fn a_redo_asks_everything_the_user_said_in_the_turn_with_its_images_but_nothing_vixen_said() {
-    let user = |text: &str, image: &str| Entry::User { text: text.into(), images: vec![image.into()] };
+    let user = |text: &str, image: &str| Entry::User { text: text.into(), images: vec![image.into()], files: Vec::new() };
     let reply = || Entry::Assistant { text: "Done.".into(), live: false };
     let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"b","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"checkpoints":[{"entry":0,"commit":"c0"},{"entry":2,"commit":"c2"}],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
     let agent = serde_json::from_str::<Saved>(saved).unwrap().agent;

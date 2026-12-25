@@ -147,7 +147,11 @@ function comparePicture(after: boolean): string {
 
 const transcripts: Record<string, Entry[]> = {
     ready: [
-        { kind: 'user', text: 'Add a confirmation page after signing up.' },
+        {
+            kind: 'user',
+            text: 'Add a confirmation page after signing up.',
+            files: [{ path: '/attachments/ready/signup-flow.pdf', name: 'signup-flow.pdf', size: 248_320 }],
+        },
         { kind: 'tool', id: 't1', name: 'Edit', summary: 'server.js', input: { file_path: 'server.js' }, output: 'Edited', is_error: false },
         { kind: 'assistant', text: 'I added a **confirmation page** at `/confirm` and linked it from the signup mail.' },
         { kind: 'turn_ended', is_error: false, cost_usd: 0.42, tokens: { input: 1200, cache_read: 40000, cache_write: 9000, output: 800 }, duration_ms: 42000 },
@@ -608,6 +612,7 @@ const quiet = new Set([
     'open_url',
     'stop_agent',
     'send_to_agent',
+    'discard_attachment',
     'continue_agent',
     'redo_reply',
     'cancel_limit_wait',
@@ -625,8 +630,12 @@ const quiet = new Set([
     'set_merge_when_ready',
 ]);
 
-async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
-    calls.push({ command, args });
+/** How much came in of each file being attached, by its id. */
+const attaching = new Map<string, { size: number; written: number }>();
+
+async function invoke(command: string, args: Record<string, unknown> = {}, options?: { headers: Record<string, string> }): Promise<unknown> {
+    // Bytes are noted by how many there are.
+    calls.push({ command, args: args instanceof Uint8Array ? { bytes: args.length, ...options?.headers } : args });
     // Decided as the call comes, so a call held back fails or not in the order it was made.
     const refusal = refused.get(command);
     if (refusal && --refusal.left <= 0) refused.delete(command);
@@ -664,6 +673,17 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         }
         case 'take_screenshot':
             return true;
+        case 'start_attachment': {
+            const file = `file-${attaching.size}`;
+            attaching.set(file, { size: Number(args.size), written: 0 });
+            return file;
+        }
+        case 'add_to_attachment': {
+            const file = attaching.get(options?.headers.attachment ?? '');
+            if (!file || !(args instanceof Uint8Array)) throw 'That file is no longer being attached. Attach it again.';
+            file.written += args.length;
+            return null;
+        }
         case 'attachment_data':
             if (String(args.path).includes('compare-')) return comparePicture(String(args.path).includes('after'));
             // A red picture of 1200 by 600, as large as a screenshot, for any image in a conversation.

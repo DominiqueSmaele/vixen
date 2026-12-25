@@ -195,8 +195,9 @@ pub struct Setup {
     pub search: Option<tools::Search>,
     /// Where the conversation is saved between runs.
     pub history_file: PathBuf,
-    /// Where copies of the pictures the agent reads are kept, for its conversation.
-    pub pictures: PathBuf,
+    /// The agent's attachments: the files the user gave it, which it may read, and copies of
+    /// the pictures it reads, for its conversation.
+    pub attachments: PathBuf,
     /// The models Task may put a subagent on; none keeps subagents on the agent's own.
     pub subagent_models: Vec<String>,
     /// Vixen's own tools for this agent.
@@ -554,7 +555,7 @@ impl Engine {
         let toolbox = tools::Toolbox::new(setup.root.clone(), setup.env.clone(), setup.search.clone())
             .with_extras(setup.extras.clone())
             .with_browser(setup.browser.clone())
-            .with_pictures(setup.pictures.clone())
+            .with_attachments(setup.attachments.clone())
             .sandboxed(setup.sandbox);
         Self {
             setup,
