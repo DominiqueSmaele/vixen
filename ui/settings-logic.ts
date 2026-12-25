@@ -135,7 +135,68 @@ function templatePreview(text: string): string {
     return line.length > 90 ? `${line.slice(0, 89).trimEnd()}…` : line;
 }
 
-const agentBudgets = [{ value: '', label: 'No limit' }, ...['1', '5', '20', '50'].map((value) => ({ value, label: `$${value}` }))];
+/** The amounts offered beside one of the user's own. */
+const BUDGETS = ['1', '5', '20', '50'];
+
+/** What “Custom…” stands for in the spending limit's menu; never saved. */
+const CUSTOM_BUDGET = 'custom';
+
+/** The most one agent may be given, in US dollars: `MAX_BUDGET` in src-tauri/src/config.rs. */
+const MAX_BUDGET = 1000;
+
+/** The spending limits to pick from: the fixed ones, the user's own if they have one, and Custom…. */
+function agentBudgets(current: string) {
+    const amounts = current && !BUDGETS.includes(current) ? [...BUDGETS, current].toSorted((a, b) => Number(a) - Number(b)) : BUDGETS;
+    return [{ value: '', label: 'No limit' }, ...amounts.map((value) => ({ value, label: `$${value}` })), { value: CUSTOM_BUDGET, label: 'Custom…' }];
+}
+
+/** The amount typed, as Vixen saves it, such as “7.50” for “$7,5”; null for one it can't take. */
+function parseBudget(typed: string): string | null {
+    const amount = typed
+        .trim()
+        .replace(/^\$\s*/, '')
+        .replace(',', '.');
+    // Only digits: Number() would also read “1e3”, “0x10” and “Infinity”.
+    if (!/^\d+(\.\d{1,2})?$/.test(amount)) return null;
+    const dollars = Number(amount);
+    if (dollars <= 0 || dollars > MAX_BUDGET) return null;
+    return Number.isInteger(dollars) ? String(dollars) : dollars.toFixed(2);
+}
+
+/** Why an amount wasn't taken. */
+const BUDGET_PROBLEM = `Enter an amount from $0.01 to $${MAX_BUDGET}, such as 7.50.`;
+
+/** How many review rounds may ask for changes, as `REVIEW_ROUNDS` in src-tauri/src/config.rs. */
+const reviewRounds = ['1', '2', '3', '5', '10'].map((value) => ({ value, label: value }));
+
+/** How many checks run at once, as `CHECKS_AT_ONCE` in src-tauri/src/config.rs. */
+const checksAtOnce = ['1', '2', '3', '4', '6', '8'].map((value) => ({ value, label: value }));
+
+/** How long a setup script or check may run, in minutes, as `SCRIPT_TIMEOUTS` in src-tauri/src/config.rs. */
+const scriptTimeouts = [
+    { value: '5', label: '5 minutes' },
+    { value: '15', label: '15 minutes' },
+    { value: '30', label: '30 minutes' },
+    { value: '60', label: '1 hour' },
+    { value: '120', label: '2 hours' },
+];
+
+/** What Vixen catches and keeps. */
+export type Caught = 'mails' | 'webhooks';
+
+/** How many caught mails or webhooks to keep, as `KEPT` in src-tauri/src/config.rs. */
+const keptChoices = ['100', '250', '500', '1000', '2500'].map((value) => ({ value, label: Number(value).toLocaleString('en-US') }));
+
+/** The question before keeping fewer deletes `count` caught mails or webhooks. */
+function keepFewerQuestion(what: Caught, count: number, keep: string): { title: string; text: string; button: string } {
+    const noun = count === 1 ? what.slice(0, -1) : what;
+    const number = count.toLocaleString('en-US');
+    return {
+        title: `Delete ${number} ${noun}?`,
+        text: `Vixen keeps the newest ${Number(keep).toLocaleString('en-US')} and deletes ${count === 1 ? 'the oldest one' : `the ${number} oldest`} now. This can’t be undone.`,
+        button: `Delete ${number} ${noun[0].toUpperCase()}${noun.slice(1)}`,
+    };
+}
 
 function agentBudgetHelp(value: string): string {
     return value ? `Stops at $${value} and asks to go on.` : 'No limit.';
@@ -758,6 +819,14 @@ export {
     subagentModels,
     subagentModelHelp,
     agentBudgets,
+    CUSTOM_BUDGET,
+    parseBudget,
+    BUDGET_PROBLEM,
+    reviewRounds,
+    checksAtOnce,
+    scriptTimeouts,
+    keptChoices,
+    keepFewerQuestion,
     agentBudgetHelp,
     compactAt,
     templatePreview,

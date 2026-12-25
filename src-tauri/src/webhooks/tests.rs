@@ -77,7 +77,7 @@ fn catcher(dir: &std::path::Path, program: PathBuf, targets: Vec<Target>) -> (Ar
         statuses: Mutex::new(Vec::new()),
         lookups: std::sync::atomic::AtomicUsize::new(0),
     });
-    (Webhooks::new(&dir.join("data"), host.clone(), 0), host)
+    (Webhooks::new(&dir.join("data"), host.clone(), 0, 100), host)
 }
 
 /// An app that writes down what it gets and answers 200 with "OK".
@@ -154,7 +154,7 @@ async fn switching_on_gives_each_app_a_public_address_and_keeps_it_in_their_env_
     assert_eq!(std::fs::read_to_string(&untouched_env).unwrap(), "APP_URL=https://blog.test\n", "a project's own .env only changes once it has the key");
     assert_eq!(host.statuses.lock().unwrap().last(), Some(&TunnelState::On));
 
-    let reopened = Webhooks::new(&dir.join("data"), host.clone(), 0);
+    let reopened = Webhooks::new(&dir.join("data"), host.clone(), 0, 100);
     assert_eq!(reopened.token_for("agent:fix-checkout"), token_in(&agent_url), "an app keeps its address across a restart");
     webhooks.switch_off();
 }
@@ -338,7 +338,7 @@ async fn a_tunnel_that_never_gives_an_address_is_stopped_and_shown_as_failed() {
     let dir = folder("timeout");
     let script = "echo 'INF Requesting new quick Tunnel...' >&2\nexec sleep 600";
     let (_, host) = catcher(&dir, program(&dir, script), vec![]);
-    let webhooks = Webhooks::open(&dir.join("data"), host.clone(), 0, Duration::from_secs(2));
+    let webhooks = Webhooks::open(&dir.join("data"), host.clone(), 0, 100, Duration::from_secs(2));
 
     let starting = {
         let webhooks = webhooks.clone();
@@ -398,7 +398,7 @@ async fn a_new_address_turns_the_old_one_away_and_reaches_the_env_file() {
     assert_eq!(got.lock().unwrap().len(), 1);
     assert!(std::fs::read_to_string(&env_file).unwrap().contains(&format!("VIXEN_WEBHOOK_URL={new_url}")));
     assert_eq!(host.statuses.lock().unwrap().last(), Some(&TunnelState::On), "the view hears of it");
-    let reopened = Webhooks::new(&dir.join("data"), host.clone(), 0);
+    let reopened = Webhooks::new(&dir.join("data"), host.clone(), 0, 100);
     assert_eq!(reopened.token_for("agent:fix-checkout"), new, "the new token is saved");
     webhooks.switch_off();
 }

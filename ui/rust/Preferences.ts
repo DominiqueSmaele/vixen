@@ -44,7 +44,8 @@ instructions: string,
  */
 max_agents: string, 
 /**
- * What one agent may spend before it stops: one of `BUDGETS`.
+ * What one agent may spend before it stops, in US dollars such as `7.50` (`is_budget`).
+ * Empty is no limit.
  */
 agent_budget: string, 
 /**
@@ -78,6 +79,26 @@ keep_awake: boolean,
  * Tasks the Claude limit stopped go on by themselves once it resets.
  */
 continue_after_limit: boolean, 
+/**
+ * How many reviews may ask for changes before merging is left to the user: one of `REVIEW_ROUNDS`.
+ */
+review_rounds: string, 
+/**
+ * How many checks run at once, across every project: one of `CHECKS_AT_ONCE`.
+ */
+checks_at_once: string, 
+/**
+ * How many minutes a setup script or a check may take: one of `SCRIPT_TIMEOUTS`.
+ */
+script_timeout: string, 
+/**
+ * How many caught mails are kept: one of `KEPT`. Older settings keep 1000, as Vixen always did.
+ */
+mails_kept: string, 
+/**
+ * How many caught webhooks are kept: one of `KEPT`, as for mail.
+ */
+webhooks_kept: string, 
 /**
  * Which model Task subagents run on: one of `SUBAGENT_MODELS`, empty for the agent's pick.
  */
@@ -131,6 +152,10 @@ terminal_position: string,
  * the rules for them. Older settings have none.
  */
 shortcuts: { [key in string]: string }, 
+/**
+ * Which key sends a message: one of `SEND_WITH`. Older settings keep Enter.
+ */
+send_with: string, 
 /**
  * The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
  * and the font could be picked get the ones Vixen always had.

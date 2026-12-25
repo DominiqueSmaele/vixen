@@ -31,9 +31,6 @@ pub const DEFAULT_PORT: u16 = 2590;
 pub const ENV_KEY: &str = "VIXEN_WEBHOOK_URL";
 /// How long a tunnel may take to say its public address.
 const START_TIMEOUT: Duration = Duration::from_secs(45);
-/// How many caught webhooks are kept; older ones are deleted as new ones arrive. The view's
-/// list stops at the same number: `MAX_KEPT` in ui/webhooks-logic.ts.
-const MAX_KEPT: usize = 1000;
 /// The biggest request the catcher takes: webhooks are a few kilobytes, and whoever has an
 /// app's address could otherwise fill the disk.
 const MAX_BODY: usize = 1024 * 1024;
@@ -181,18 +178,19 @@ pub struct Webhooks {
 }
 
 impl Webhooks {
-    pub fn new(dir: &std::path::Path, host: Arc<dyn Host>, preferred_port: u16) -> Arc<Self> {
-        Self::open(dir, host, preferred_port, START_TIMEOUT)
+    /// The catcher with what it keeps in `dir`: at most `limit` webhooks.
+    pub fn new(dir: &std::path::Path, host: Arc<dyn Host>, preferred_port: u16, limit: usize) -> Arc<Self> {
+        Self::open(dir, host, preferred_port, limit, START_TIMEOUT)
     }
 
     /// `new`, with how long a tunnel may take to give its address.
-    fn open(dir: &std::path::Path, host: Arc<dyn Host>, preferred_port: u16, start_timeout: Duration) -> Arc<Self> {
+    fn open(dir: &std::path::Path, host: Arc<dyn Host>, preferred_port: u16, limit: usize, start_timeout: Duration) -> Arc<Self> {
         let routes_file = dir.join("routes.json");
         // Set aside when it doesn't read: saving over it would change every app's address for good.
         let routes = crate::config::read_or_set_aside(&routes_file).unwrap_or_default();
         let (arrivals, _) = broadcast::channel(64);
         Arc::new_cyclic(|me| Self {
-            store: Arc::new(WebhookStore::open(dir.join("caught"), MAX_KEPT, MAX_KEPT_BYTES)),
+            store: Arc::new(WebhookStore::open(dir.join("caught"), limit, MAX_KEPT_BYTES)),
             host,
             routes: Mutex::new(routes),
             routes_file,

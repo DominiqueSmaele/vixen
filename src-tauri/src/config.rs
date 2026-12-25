@@ -101,9 +101,9 @@ pub struct Template {
     pub text: String,
 }
 
-impl Config {
-    /// Save `text` as the template `name`, replacing one of the same name.
-    pub fn save_template(&mut self, name: &str, text: &str) -> Result<(), String> {
+impl Template {
+    /// A template with a name and a prompt Vixen can keep.
+    fn new(name: &str, text: &str) -> Result<Self, String> {
         let (name, text) = (name.trim(), text.trim());
         if name.is_empty() || name.chars().count() > 60 {
             return Err("Give the template a name of up to 60 characters.".into());
@@ -111,13 +111,48 @@ impl Config {
         if text.is_empty() || text.len() > 20_000 {
             return Err("A template needs a prompt, of up to 20,000 characters.".into());
         }
-        let template = Template { name: name.to_string(), text: text.to_string() };
-        match self.templates.iter_mut().find(|saved| saved.name.eq_ignore_ascii_case(name)) {
-            Some(saved) => *saved = template,
+        Ok(Self { name: name.to_string(), text: text.to_string() })
+    }
+
+    /// Whether `name` is its name, whatever the capitals.
+    fn is_named(&self, name: &str) -> bool {
+        self.name.to_lowercase() == name.to_lowercase()
+    }
+}
+
+impl Config {
+    /// Save `text` as the template `name`, replacing one of the same name.
+    pub fn save_template(&mut self, name: &str, text: &str) -> Result<(), String> {
+        let template = Template::new(name, text)?;
+        let at = self.templates.iter().position(|saved| saved.is_named(&template.name));
+        self.put_template(at, template);
+        Ok(())
+    }
+
+    /// Change the template `original`, its name too, or add one with None. Unlike
+    /// `save_template` it never replaces another template: a name that's taken is refused.
+    pub fn edit_template(&mut self, original: Option<&str>, name: &str, text: &str) -> Result<(), String> {
+        let template = Template::new(name, text)?;
+        let at = match original {
+            Some(original) => {
+                Some(self.templates.iter().position(|saved| saved.name == original).ok_or_else(|| format!("“{original}” was removed meanwhile. Add it as a new template."))?)
+            }
+            None => None,
+        };
+        if let Some((_, taken)) = self.templates.iter().enumerate().find(|(index, saved)| Some(*index) != at && saved.is_named(&template.name)) {
+            return Err(format!("There is already a template called “{}”. Pick another name.", taken.name));
+        }
+        self.put_template(at, template);
+        Ok(())
+    }
+
+    /// Put `template` in place of the one at `at`, or beside the others, and keep them in order.
+    fn put_template(&mut self, at: Option<usize>, template: Template) {
+        match at {
+            Some(at) => self.templates[at] = template,
             None => self.templates.push(template),
         }
         self.templates.sort_by_key(|template| template.name.to_lowercase());
-        Ok(())
     }
 
     pub fn delete_template(&mut self, name: &str) {
@@ -212,6 +247,17 @@ impl Config {
         crate::agents::write_atomically(&self.path, &json)
     }
 
+    /// Make a change the user asked for and save it. When either fails nothing changes, here or
+    /// on disk, so what isn't saved, such as a lower number of mails to keep, never takes effect.
+    pub fn change_and_save(&mut self, change: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let before = self.clone();
+        let saved = change(self).and_then(|()| self.try_save());
+        if saved.is_err() {
+            *self = before;
+        }
+        saved
+    }
+
     /// Save the settings for a change Vixen made by itself, logging a failure.
     pub fn save(&self) {
         if let Err(error) = self.try_save() {
@@ -248,8 +294,20 @@ pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 pub const MAX_AGENTS: &[&str] = &["", "1", "2", "3", "4", "5", "6", "8", "10"];
 /// After how many days in the archive a task is deleted by itself; empty is never.
 pub const DELETE_ARCHIVED_AFTER: &[&str] = &["", "7", "14", "30", "60", "90"];
-/// What one agent may spend, in US dollars, before it stops and asks. Empty is no limit.
-pub const BUDGETS: &[&str] = &["", "1", "5", "20", "50"];
+/// The most one agent may be allowed to spend in one go, in US dollars.
+pub const MAX_BUDGET: f64 = 1000.0;
+/// How many reviews may ask for changes before Vixen leaves the merge to the user.
+pub const REVIEW_ROUNDS: &[&str] = &["1", "2", "3", "5", "10"];
+/// How many projects' checks run at the same time.
+pub const CHECKS_AT_ONCE: &[&str] = &["1", "2", "3", "4", "6", "8"];
+/// After how many minutes a setup script or a check is stopped.
+pub const SCRIPT_TIMEOUTS: &[&str] = &["5", "15", "30", "60", "120"];
+/// How many caught mails, and how many caught webhooks, are kept.
+pub const KEPT: &[&str] = &["100", "250", "500", "1000", "2500"];
+/// How many of each are kept unless the user picks another number.
+pub const DEFAULT_KEPT: usize = 1000;
+/// Which key sends a message: Enter, or ⌘Enter with Enter for a new line.
+pub const SEND_WITH: &[&str] = &["enter", "command_enter"];
 /// How many tokens a chat may hold before it is summarized; a smaller model does so sooner.
 pub const COMPACT_AT: &[&str] = &["100000", "150000", "200000", "300000", "400000", "600000", "800000"];
 /// Which model a Task subagent runs on: picked by the agent for each, or the agent's own.
@@ -304,7 +362,7 @@ pub const EDITORS: &[&str] = &[
     "CLion",
     "Android Studio",
 ];
-pub const TERMINALS: &[&str] = &["Terminal", "iTerm", "Warp", "Ghostty"];
+pub const TERMINALS: &[&str] = &["Terminal", "iTerm", "Warp", "Ghostty", "kitty", "WezTerm", "Alacritty"];
 /// Vixen's own sounds, with the names Settings shows: the ones that rise suit a finished task,
 /// the ones that repeat or fall a task that needs you. All but Ding ding are made by
 /// `scripts/make-sounds.py` and shipped in `src-tauri/sounds`; Ding ding is macOS's Glass twice.
@@ -338,6 +396,16 @@ pub const SOUNDS: &[(&str, &str)] = &[
 /// A sound Settings offers: macOS's, Vixen's, or silence.
 pub fn is_sound(name: &str) -> bool {
     SOUNDS.iter().any(|(id, _)| *id == name) || is_vixen_sound(name)
+}
+
+/// Whether `amount` can be what one agent may spend before it stops and asks: empty for no limit,
+/// or US dollars, to the cent, from $0.01 to `MAX_BUDGET`. Only digits and a point, so no `inf`,
+/// `NaN` or `1e3`, which Rust would read as a number too.
+fn is_budget(amount: &str) -> bool {
+    let (dollars, cents) = amount.split_once('.').unwrap_or((amount, "0"));
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let written = digits(dollars) && digits(cents) && cents.len() <= 2;
+    amount.is_empty() || (written && amount.parse::<f64>().is_ok_and(|amount| amount > 0.0 && amount <= MAX_BUDGET))
 }
 
 /// Whether `name` can be a font's name. The UI writes it as a CSS string, whatever is in it.
@@ -389,7 +457,8 @@ pub struct Preferences {
     /// How many agents may work at once; more wait in the queue. Empty is no limit. One of `MAX_AGENTS`.
     #[serde(default)]
     pub max_agents: String,
-    /// What one agent may spend before it stops: one of `BUDGETS`.
+    /// What one agent may spend before it stops, in US dollars such as `7.50` (`is_budget`).
+    /// Empty is no limit.
     #[serde(default)]
     pub agent_budget: String,
     /// How many tokens a chat may hold before it is summarized: one of `COMPACT_AT`. Settings
@@ -416,6 +485,16 @@ pub struct Preferences {
     /// Tasks the Claude limit stopped go on by themselves once it resets.
     #[serde(default = "yes")]
     pub continue_after_limit: bool,
+    /// How many reviews may ask for changes before merging is left to the user: one of `REVIEW_ROUNDS`.
+    pub review_rounds: String,
+    /// How many checks run at once, across every project: one of `CHECKS_AT_ONCE`.
+    pub checks_at_once: String,
+    /// How many minutes a setup script or a check may take: one of `SCRIPT_TIMEOUTS`.
+    pub script_timeout: String,
+    /// How many caught mails are kept: one of `KEPT`. Older settings keep 1000, as Vixen always did.
+    pub mails_kept: String,
+    /// How many caught webhooks are kept: one of `KEPT`, as for mail.
+    pub webhooks_kept: String,
     /// Which model Task subagents run on: one of `SUBAGENT_MODELS`, empty for the agent's pick.
     #[serde(default)]
     pub subagent_model: String,
@@ -457,6 +536,8 @@ pub struct Preferences {
     /// they cleared. Only what differs from the defaults, which `ui/shortcuts-logic.ts` holds with
     /// the rules for them. Older settings have none.
     pub shortcuts: BTreeMap<String, String>,
+    /// Which key sends a message: one of `SEND_WITH`. Older settings keep Enter.
+    pub send_with: String,
     /// The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
     /// and the font could be picked get the ones Vixen always had.
     pub interface_size: f64,
@@ -549,6 +630,11 @@ impl Default for Preferences {
             delete_archived_after: String::new(),
             keep_awake: true,
             continue_after_limit: true,
+            review_rounds: crate::agents::auto_merge::DEFAULT_ROUNDS.to_string(),
+            checks_at_once: crate::agents::test_runner::DEFAULT_CHECKS_AT_ONCE.to_string(),
+            script_timeout: (crate::agents::setup::DEFAULT_SCRIPT_TIMEOUT.as_secs() / 60).to_string(),
+            mails_kept: DEFAULT_KEPT.to_string(),
+            webhooks_kept: DEFAULT_KEPT.to_string(),
             subagent_model: String::new(),
             reviewer: None,
             clear_leftover_folders: true,
@@ -563,6 +649,7 @@ impl Default for Preferences {
             terminal: "Terminal".into(),
             terminal_position: "side".into(),
             shortcuts: BTreeMap::new(),
+            send_with: "enter".into(),
             interface_size: 13.0,
             code_size: 12.0,
             terminal_size: 12.5,
@@ -631,7 +718,15 @@ impl Preferences {
         check(&self.web_search, WEB_SEARCH, "web search")?;
         check(&self.max_agents, MAX_AGENTS, "number of agents")?;
         check(&self.delete_archived_after, DELETE_ARCHIVED_AFTER, "age for deleting archived tasks")?;
-        check(&self.agent_budget, BUDGETS, "spending limit")?;
+        if !is_budget(&self.agent_budget) {
+            return Err("Pick a spending limit from $0.01 to $1,000.".into());
+        }
+        check(&self.review_rounds, REVIEW_ROUNDS, "number of review rounds")?;
+        check(&self.checks_at_once, CHECKS_AT_ONCE, "number of checks at once")?;
+        check(&self.script_timeout, SCRIPT_TIMEOUTS, "time limit for scripts")?;
+        check(&self.mails_kept, KEPT, "number of mails to keep")?;
+        check(&self.webhooks_kept, KEPT, "number of webhooks to keep")?;
+        check(&self.send_with, SEND_WITH, "key to send with")?;
         check(&self.compact_at, COMPACT_AT, "chat length")?;
         check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
         check(&self.editor, EDITORS, "editor")?;
@@ -694,7 +789,13 @@ impl Preferences {
         keep_offered(&mut self.web_search, &listed(WEB_SEARCH), defaults.web_search);
         keep_offered(&mut self.max_agents, &listed(MAX_AGENTS), defaults.max_agents);
         keep_offered(&mut self.delete_archived_after, &listed(DELETE_ARCHIVED_AFTER), defaults.delete_archived_after);
-        keep_offered(&mut self.agent_budget, &listed(BUDGETS), defaults.agent_budget);
+        keep_offered(&mut self.agent_budget, &is_budget, defaults.agent_budget);
+        keep_offered(&mut self.review_rounds, &listed(REVIEW_ROUNDS), defaults.review_rounds);
+        keep_offered(&mut self.checks_at_once, &listed(CHECKS_AT_ONCE), defaults.checks_at_once);
+        keep_offered(&mut self.script_timeout, &listed(SCRIPT_TIMEOUTS), defaults.script_timeout);
+        keep_offered(&mut self.mails_kept, &listed(KEPT), defaults.mails_kept);
+        keep_offered(&mut self.webhooks_kept, &listed(KEPT), defaults.webhooks_kept);
+        keep_offered(&mut self.send_with, &listed(SEND_WITH), defaults.send_with);
         keep_offered(&mut self.compact_at, &listed(COMPACT_AT), defaults.compact_at);
         keep_offered(&mut self.subagent_model, &listed(SUBAGENT_MODELS), defaults.subagent_model);
         keep_offered(&mut self.editor, &listed(EDITORS), defaults.editor);
@@ -744,6 +845,16 @@ impl Preferences {
             changed = true;
         }
         changed
+    }
+
+    /// How many caught mails to keep.
+    pub fn mails_to_keep(&self) -> usize {
+        self.mails_kept.parse().unwrap_or(DEFAULT_KEPT)
+    }
+
+    /// How many caught webhooks to keep.
+    pub fn webhooks_to_keep(&self) -> usize {
+        self.webhooks_kept.parse().unwrap_or(DEFAULT_KEPT)
     }
 
     /// The sound to play for this kind of notification; empty is silence.
@@ -841,6 +952,80 @@ mod tests {
         assert!(config.save_template("Empty", "  ").unwrap_err().contains("needs a prompt"));
         config.delete_template("add tests");
         assert_eq!(config.templates.len(), 1);
+    }
+
+    #[test]
+    fn editing_a_template_renames_it_in_place_and_never_replaces_another() {
+        let mut config: Config = serde_json::from_str("{}").unwrap();
+        config.edit_template(None, "Tests", "Add tests.").unwrap();
+        config.edit_template(None, "Écrire", "Write.").unwrap();
+        let pairs = |config: &Config| config.templates.iter().map(|template| (template.name.clone(), template.text.clone())).collect::<Vec<_>>();
+
+        let before = pairs(&config);
+        assert_eq!(config.edit_template(None, " tests ", "Other.").unwrap_err(), "There is already a template called “Tests”. Pick another name.");
+        assert!(config.edit_template(Some("Tests"), "écrire", "Other.").unwrap_err().contains("“Écrire”"), "nor by renaming, whatever the capitals");
+        assert!(config.edit_template(Some("Tests"), " ", "Other.").unwrap_err().contains("name"));
+        assert!(config.edit_template(Some("Gone"), "Gone", "Other.").unwrap_err().contains("removed meanwhile"));
+        assert_eq!(pairs(&config), before, "a refusal changes nothing");
+
+        config.edit_template(Some("Tests"), "Tests", "Add two tests.").unwrap();
+        config.edit_template(Some("Tests"), "tests", "Add two tests.").unwrap();
+        config.edit_template(Some("tests"), "Unit tests", "Add two tests.").unwrap();
+        assert_eq!(pairs(&config), [("Unit tests".to_string(), "Add two tests.".to_string()), ("Écrire".to_string(), "Write.".to_string())], "the old name is gone");
+    }
+
+    #[test]
+    fn settings_from_before_these_options_behave_as_they_did() {
+        let mut saved: Preferences = serde_json::from_str(r#"{"agent_budget": "20", "terminal": "Ghostty", "compact_at": "200000", "archive_merged": false}"#).unwrap();
+        assert_eq!((saved.review_rounds.as_str(), saved.checks_at_once.as_str(), saved.script_timeout.as_str()), ("3", "2", "15"));
+        assert_eq!((saved.mails_to_keep(), saved.webhooks_to_keep(), saved.send_with.as_str()), (1000, 1000, "enter"));
+        assert_eq!((saved.agent_budget.as_str(), saved.terminal.as_str()), ("20", "Ghostty"));
+        assert!(saved.validate(&[]).is_ok() && !saved.repair(&[]));
+    }
+
+    #[test]
+    fn a_change_that_cant_be_saved_isnt_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("unsaved");
+        let folder = path.parent().unwrap();
+        let mut config = Config::load(&path);
+        config.change_and_save(|config| config.edit_template(None, "Tests", "Add tests.")).unwrap();
+
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = config.change_and_save(|config| {
+            config.preferences.mails_kept = "100".into();
+            config.edit_template(Some("Tests"), "Other", "Add tests.")
+        });
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(failed.is_err());
+        assert_eq!((config.preferences.mails_to_keep(), config.templates[0].name.as_str()), (1000, "Tests"), "so no mail is deleted later either");
+        let on_disk = Config::load(&path);
+        assert_eq!((on_disk.preferences.mails_to_keep(), on_disk.templates[0].name.as_str()), (1000, "Tests"));
+    }
+
+    #[test]
+    fn a_spending_limit_can_be_any_amount_to_the_cent_up_to_a_thousand_dollars() {
+        let with = |amount: &str| Preferences { agent_budget: amount.into(), ..Preferences::default() };
+        for amount in ["", "1", "5", "20", "50", "0.01", "7.5", "7.50", "1000", "1000.00"] {
+            assert_eq!(with(amount).validate(&[]), Ok(()), "{amount}");
+            assert!(!with(amount).repair(&[]), "{amount}");
+        }
+        for amount in ["0", "0.00", "-5", "+5", "inf", "NaN", "1e2", "1000.01", "99999999999", "7.505", "7,5", ".5", "5.", " 5", "$5", "five", "٣"] {
+            assert!(with(amount).validate(&[]).unwrap_err().contains("spending limit"), "{amount}");
+            let mut repaired = with(amount);
+            assert!(repaired.repair(&[]), "{amount}");
+            assert_eq!(repaired.agent_budget, "", "{amount}");
+        }
+    }
+
+    #[test]
+    fn choices_these_options_dont_offer_go_back_to_the_defaults_one_by_one() {
+        let saved = r#"{"review_rounds": "0", "checks_at_once": "64", "script_timeout": "soon", "mails_kept": "0", "webhooks_kept": "250", "send_with": "tab"}"#;
+        let mut preferences: Preferences = serde_json::from_str(saved).unwrap();
+        assert!(preferences.repair(&[]));
+        assert_eq!(preferences, Preferences { webhooks_kept: "250".into(), ..Preferences::default() });
+        assert_eq!(preferences.validate(&[]), Ok(()));
     }
 
     fn temp_path(name: &str) -> PathBuf {
@@ -958,6 +1143,12 @@ mod tests {
             ("interface text", Box::new(|p| p.interface_size = 40.0)),
             ("code text", Box::new(|p| p.code_size = f64::NAN)),
             ("terminal text", Box::new(|p| p.terminal_size = -1.0)),
+            ("review rounds", Box::new(|p| p.review_rounds = "0".into())),
+            ("checks at once", Box::new(|p| p.checks_at_once = "0".into())),
+            ("time limit", Box::new(|p| p.script_timeout = "0".into())),
+            ("mails to keep", Box::new(|p| p.mails_kept = "0".into())),
+            ("webhooks to keep", Box::new(|p| p.webhooks_kept = "1".into())),
+            ("key to send with", Box::new(|p| p.send_with = "tab".into())),
             ("font name", Box::new(|p| p.code_font = "Menlo\n".into())),
             ("sound", Box::new(|p| p.sound = "../../etc/passwd".into())),
             ("sound", Box::new(|p| p.needs_you_sound = "../../etc/passwd".into())),

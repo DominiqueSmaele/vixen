@@ -8,6 +8,7 @@ mod dictation;
 mod engine;
 mod hub;
 mod instance;
+mod kept;
 mod mail;
 mod mail_check;
 mod mail_relay;
@@ -419,6 +420,23 @@ fn get_webhook(webhooks: State<Arc<webhooks::Webhooks>>, id: String) -> Result<w
 #[tauri::command]
 fn delete_webhook(webhooks: State<Arc<webhooks::Webhooks>>, id: String) {
     webhooks.store.delete(&id);
+}
+
+/// What Vixen catches and keeps, of which Settings picks how many.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Caught {
+    Mails,
+    Webhooks,
+}
+
+/// How many of the oldest go if only `keep` are kept, to say before it's saved.
+#[tauri::command]
+fn caught_past_limit(mails: State<Arc<MailStore>>, webhooks: State<Arc<webhooks::Webhooks>>, what: Caught, keep: usize) -> usize {
+    match what {
+        Caught::Mails => mails.past_limit(keep),
+        Caught::Webhooks => webhooks.store.past_limit(keep),
+    }
 }
 
 /// Delete the webhooks of one project, or all with None.
@@ -1025,8 +1043,15 @@ fn list_templates(state: State<AppState>) -> Vec<config::Template> {
 #[tauri::command]
 fn save_template(state: State<AppState>, name: String, text: String) -> Result<Vec<config::Template>, String> {
     let mut config = state.config.lock().unwrap();
-    config.save_template(&name, &text)?;
-    config.try_save()?;
+    config.change_and_save(|config| config.save_template(&name, &text))?;
+    Ok(config.templates.clone())
+}
+
+/// Change the template `original`, its name too, or add one with None. A name another has is refused.
+#[tauri::command]
+fn edit_template(state: State<AppState>, original: Option<String>, name: String, text: String) -> Result<Vec<config::Template>, String> {
+    let mut config = state.config.lock().unwrap();
+    config.change_and_save(|config| config.edit_template(original.as_deref(), &name, &text))?;
     Ok(config.templates.clone())
 }
 
@@ -1621,8 +1646,10 @@ fn save_preferences(
         let mut config = state.config.lock().unwrap();
         preferences.validate(&config.providers)?;
         // Only its own command flips it, since that edits coding agents' settings files.
-        config.preferences = Preferences { coding_agents_mcp: config.preferences.coding_agents_mcp, ..preferences.clone() };
-        config.try_save()?;
+        config.change_and_save(|config| {
+            config.preferences = Preferences { coding_agents_mcp: config.preferences.coding_agents_mcp, ..preferences.clone() };
+            Ok(())
+        })?;
     }
     if !preferences.dictation {
         dictation.cancel();
@@ -1774,6 +1801,13 @@ fn apply_preferences(app: &AppHandle, manager: &AgentManager, preferences: &Pref
     let state = app.state::<AppState>();
     let providers = state.config.lock().unwrap().providers.clone();
     manager.set_options(settings::agent_options(preferences, &providers, |id| state.key_of(id)));
+    if let Some(mails) = app.try_state::<Arc<MailStore>>() {
+        mails.set_limit(preferences.mails_to_keep());
+        update_badge(app);
+    }
+    if let Some(webhooks) = app.try_state::<Arc<webhooks::Webhooks>>() {
+        webhooks.store.set_limit(preferences.webhooks_to_keep());
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_theme(match preferences.appearance.as_str() {
             "light" => Some(tauri::Theme::Light),
@@ -2216,7 +2250,11 @@ fn main() {
             let config = Arc::new(Mutex::new(Config::load(&data_dir.join("config.json"))));
             let smtp_port = config.lock().unwrap().smtp_port;
 
-            app.manage(Arc::new(MailStore::open(data_dir.join("mails"))));
+            let (mails_kept, webhooks_kept) = {
+                let preferences = &config.lock().unwrap().preferences;
+                (preferences.mails_to_keep(), preferences.webhooks_to_keep())
+            };
+            app.manage(Arc::new(MailStore::open_keeping(data_dir.join("mails"), mails_kept)));
             app.manage(MailServer { status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }), task: Mutex::new(None) });
             let manager = ServiceManager::new(Arc::new(services::TauriEvents(app.handle().clone())), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
@@ -2314,7 +2352,7 @@ fn main() {
                     }
                 }
             });
-            let caught = webhooks::Webhooks::new(&data_dir.join("webhooks"), Arc::new(TauriWebhooks { app: app.handle().clone() }), webhooks::DEFAULT_PORT);
+            let caught = webhooks::Webhooks::new(&data_dir.join("webhooks"), Arc::new(TauriWebhooks { app: app.handle().clone() }), webhooks::DEFAULT_PORT, webhooks_kept);
             hub.set_webhooks(caught.clone());
             app.manage(caught);
             app.manage(hub);
@@ -2454,6 +2492,7 @@ fn main() {
             test_phone,
             list_templates,
             save_template,
+            edit_template,
             delete_template,
             set_merge_when_ready,
             list_schedules,
@@ -2533,6 +2572,7 @@ fn main() {
             task_sizes,
             clean_up_archived,
             clean_up_preview,
+            caught_past_limit,
             delete_leftover_folder,
             find_agent_files,
             read_agent_file,

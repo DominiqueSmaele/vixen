@@ -9,6 +9,7 @@ import { agentIcons, agentState, answerOnce, autosize, elementFrom, loadTranscri
 import { $, call, closest, escapeHtml, need, pageCovered, showDialog, state, toast } from './app.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { Entry } from './rust/Entry.ts';
+import { sendHint, sendsMessage } from './sending.ts';
 import * as Side from './side-logic.ts';
 
 const sideState = {
@@ -231,7 +232,7 @@ export function renderSide(): void {
             <div id="side-status"></div>
             <form class="composer" id="side-composer">
                 <textarea id="side-input" rows="1" aria-label="Side question" spellcheck="false"></textarea>
-                <button class="send-button" type="submit" title="Ask (Enter)">${agentIcons.send}</button>
+                <button class="send-button" type="submit" ${sendHint('title', 'Ask ({key})')}>${agentIcons.send}</button>
             </form>`;
         Object.assign(shown, { for: over.id, head: '', status: '', blocks: [] });
         showDraft(over.id);
@@ -416,7 +417,7 @@ export function initSide(): void {
         autosize(box);
     });
     overlay.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter' || event.shiftKey || event.isComposing || !(event.target instanceof HTMLTextAreaElement)) return;
+        if (!(event.target instanceof HTMLTextAreaElement) || !sendsMessage(event)) return;
         event.preventDefault();
         event.target.form?.requestSubmit();
     });

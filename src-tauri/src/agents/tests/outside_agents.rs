@@ -51,7 +51,7 @@ async fn an_outside_coding_agent_sees_only_the_webhooks_its_projects_own_app_got
     let fixture = Fixture::new("outside-webhooks");
     let (hub, port) = with_hub(&fixture, false).await;
     hub.set_external_token(Some(OUTSIDE));
-    let webhooks = crate::webhooks::Webhooks::new(&fixture.test.root.join("webhooks"), Arc::new(crate::hub::tests::OneApp("http://127.0.0.1:9".into())), 0);
+    let webhooks = crate::webhooks::Webhooks::new(&fixture.test.root.join("webhooks"), Arc::new(crate::hub::tests::OneApp("http://127.0.0.1:9".into())), 0, 100);
     hub.set_webhooks(webhooks.clone());
     let caught = |target: String, path: &str| crate::webhooks::store::Caught {
         target,

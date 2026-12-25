@@ -6031,6 +6031,15 @@ test('settings are found by words people use for them', async () => {
         telemetry: 'Error reports',
         'subdomain tunnel': 'Tunnel',
         cron: 'Schedules',
+        newline: 'Send messages with',
+        budget: 'Spending limit',
+        'maximum reviewer': 'Review rounds',
+        'tests cpu': 'Checks at once',
+        timeout: 'Time limit for scripts',
+        'mails to keep': 'Mails to keep',
+        'webhooks to keep': 'Webhooks to keep',
+        alacritty: 'Terminal',
+        snippets: 'Templates',
     };
     for (const [query, label] of Object.entries(first)) {
         await searchSettings(page, query);
@@ -6828,4 +6837,273 @@ test('a project that can’t have pull requests commits and merges here, and its
     await page.clickText('#dialog-actions button', 'Commit & merge');
     await page.waitFor(`window.vixenFake.callsOf('merge_agent').length === 1`, 'the merge');
     expect(await page.calls('merge_agent')).toMatchObject([{ id: 'pr', reviewed: 'reviewed-files' }]);
+});
+
+/** Open Settings on one section. */
+async function openSettings(page: Page, section: string): Promise<void> {
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click(`.settings-nav-item[data-section="${section}"]`);
+}
+
+/** Pick `value` in the Settings menu `key`. */
+async function pickSetting(page: Page, key: string, value: string): Promise<void> {
+    await page.click(`[data-dropdown="${key}"]`);
+    await page.click(`[data-pref="${key}"][data-value="${value}"]`);
+}
+
+/** What the Settings menu `key` shows. */
+const settingShown = (page: Page, key: string) => page.eval<string>(`document.querySelector('[data-dropdown="${key}"]').innerText.trim()`);
+
+/** Close the error toasts, which a test expected. */
+const closeErrors = (page: Page) => page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+
+const dialogOpen = `!document.querySelector('#dialog').hidden`;
+const dialogClosed = `document.querySelector('#dialog').hidden`;
+
+test('the Agents settings are in groups with room, and nothing in them is cut off', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await openSettings(page, 'agents');
+    expect(await page.eval(`[...document.querySelectorAll('#settings-content h2')].map((title) => title.innerText)`)).toEqual([
+        'Model',
+        'Permissions',
+        'Starting tasks',
+        'While tasks work',
+        'Limits',
+        'When tasks finish',
+        'Instructions',
+        'Templates',
+    ]);
+    expect(await page.clipped('#settings')).toEqual([]);
+    for (const [key, value] of [
+        ['review_rounds', '5'],
+        ['checks_at_once', '4'],
+        ['script_timeout', '60'],
+    ]) {
+        await pickSetting(page, key, value);
+        await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.${key} === '${value}'`, `${key} to be saved`);
+    }
+    expect(await settingShown(page, 'script_timeout')).toBe('1 hour');
+});
+
+test('with ⌘Enter picked, Enter makes a new line in every message box and ⌘Enter sends', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    expect(await page.eval(`document.querySelector('#agent-composer .send-button').title`)).toBe('Send (Enter)');
+    await openSettings(page, 'general');
+    await page.click('[data-pref="send_with"][data-value="command_enter"]');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.send_with === 'command_enter'`, 'the key to be saved');
+    expect(await page.text('#settings-content')).toContain('Enter makes a new line.');
+
+    await openTask(page, 'ready');
+    expect(await page.eval(`document.querySelector('#agent-composer .send-button').title`)).toBe('Send (⌘Enter)');
+    await page.click('#agent-input');
+    await page.type('One');
+    await page.press('Enter');
+    await page.type('two');
+    expect(await messageTyped(page)).toBe('One\ntwo');
+    expect(await page.calls('send_to_agent')).toEqual([]);
+    await page.press('Enter', { meta: true });
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to be sent');
+    expect((await page.calls('send_to_agent'))[0]).toMatchObject({ text: 'One\ntwo' });
+
+    await page.click('[data-agent-view="changes"]');
+    await page.click('.diff-comment-add');
+    await page.waitFor(`document.activeElement?.id === 'comment-input'`, 'the comment box');
+    await page.type('Use');
+    await page.press('Enter');
+    await page.type('the port.');
+    expect(await page.eval(`document.querySelector('#comment-input').value`)).toBe('Use\nthe port.');
+    await page.press('Enter', { meta: true });
+    await page.waitFor(`document.querySelector('[data-action="send-comments"]')`, 'the comment to be added');
+
+    await page.click('#new-agent, [title^="New agent"]');
+    await page.click('#new-agent-input');
+    await page.type('Add');
+    await page.press('Enter');
+    await page.type('a sitemap.');
+    expect(await page.calls('create_agent')).toEqual([]);
+    await page.press('Enter', { meta: true });
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the task to start');
+});
+
+test('with ⌘Enter picked, plan feedback and side questions take it too', async () => {
+    const planning = agent({
+        id: 'planning',
+        project_id: 'shop',
+        title: 'Add a newsletter signup',
+        base_commit: 'abc',
+        status: 'needs_you',
+        pending_permissions: 1,
+        permission_mode: 'plan',
+    });
+    const plan: Entry = { kind: 'permission', request_id: 'p1', tool_name: 'ExitPlanMode', summary: 'Handed you its plan', input: { plan: '1. Add a form.' }, decision: null };
+    const page = await open({ agents: [planning, working()], transcripts: { planning: [plan], busy: [] }, preferences: { send_with: 'command_enter' } });
+    await openTask(page, 'planning');
+    await page.waitFor(`document.querySelector('[data-plan-feedback="p1"]')`, 'the plan');
+    expect(await page.eval(`document.querySelector('[data-plan-feedback="p1"]').placeholder`)).toBe('What should change? ⌘Enter sends it back.');
+    await page.click('[data-plan-feedback="p1"]');
+    await page.type('Also mail.');
+    await page.press('Enter');
+    expect(await page.calls('revise_plan')).toEqual([]);
+    await page.press('Enter', { meta: true });
+    await page.waitFor(`window.vixenFake.callsOf('revise_plan').length === 1`, 'the plan to be sent back');
+
+    await openTask(page, 'busy');
+    await page.click('#agent-input');
+    await page.type('/btw Why?');
+    await page.press('Enter', { meta: true });
+    await page.waitFor(`window.vixenFake.callsOf('ask_side').length === 1`, 'the side question');
+    await page.waitFor(`document.querySelector('#side-head [data-side="keep"]')`, 'the conversation to open');
+    await page.click('#side-input');
+    await page.type('And');
+    await page.press('Enter');
+    await page.type('then?');
+    expect(await page.eval(`document.querySelector('#side-input').value`)).toBe('And\nthen?');
+    expect(await page.eval(`document.querySelector('#side-composer .send-button').title`)).toBe('Ask (⌘Enter)');
+    await page.press('Enter', { meta: true });
+    await page.waitFor(`document.querySelectorAll('#side-body .bubble').length === 2`, 'the second question');
+});
+
+test('with ⌘Enter picked, Enter in the commit message makes a new line', async () => {
+    const page = await open({
+        agents: [agent({ ...prTask, base_commit: 'abc', base_branch: 'main' })],
+        branches: { pr: branch({ pull_requests: false, to_push: null }) },
+        transcripts: { pr: [] },
+        preferences: { send_with: 'command_enter' },
+    });
+    await openTask(page, 'pr');
+    await barSays(page, 'Not merged yet');
+    await page.click('#finish-bar [data-action="merge"]');
+    await page.waitFor(`document.querySelector('#dialog-body textarea')?.value === 'Add the confirmation page'`, 'the written message');
+    await page.press('End');
+    await page.press('Enter');
+    expect(await page.eval(dialogOpen), 'Enter doesn’t merge').toBe(true);
+    expect(await page.calls('merge_agent')).toEqual([]);
+    await page.press('Enter', { meta: true });
+    await page.waitFor(`window.vixenFake.callsOf('merge_agent').length === 1`, 'the merge');
+});
+
+test('with ⌘Enter picked, a field of one line still takes Enter', async () => {
+    const page = await open({ preferences: { send_with: 'command_enter' } });
+    await openSettings(page, 'agents');
+    await pickSetting(page, 'agent_budget', 'custom');
+    await page.waitFor(dialogOpen, 'the amount to be asked');
+    await page.type('3');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.agent_budget === '3'`, 'the limit to be saved');
+});
+
+test('a spending limit of the user’s own is asked again until it can be one', async () => {
+    const page = await open();
+    await openSettings(page, 'agents');
+    await pickSetting(page, 'agent_budget', 'custom');
+    await page.waitFor(dialogOpen, 'the amount to be asked');
+    for (const refused of ['0', '-5', 'Infinity', '99999']) {
+        await page.eval(`document.querySelector('#dialog-body input').select()`);
+        await page.type(refused);
+        await page.press('Enter');
+        await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('from $0.01 to $1000')`, `${refused} to be refused`);
+        expect(await page.eval(`document.querySelector('#dialog-body input').value`), 'what was typed is there to change').toBe(refused);
+        await closeErrors(page);
+    }
+    expect(await page.calls('save_preferences')).toEqual([]);
+    await page.eval(`document.querySelector('#dialog-body input').select()`);
+    await page.type('7,5');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.agent_budget === '7.50'`, 'the limit to be saved');
+    expect(await settingShown(page, 'agent_budget')).toBe('$7.50');
+    expect(await page.text('#settings-content')).toContain('Stops at $7.50 and asks to go on.');
+    await pickSetting(page, 'agent_budget', 'custom');
+    await page.waitFor(dialogOpen, 'to change it');
+    await page.press('Escape');
+    expect(await settingShown(page, 'agent_budget'), 'cancelled, it stays').toBe('$7.50');
+});
+
+test('keeping fewer mails says how many go, and deletes none when cancelled, not counted or not saved', async () => {
+    const page = await open({ caught: { mails: 299, webhooks: 0 } });
+    const listed = `document.querySelectorAll('.mail-item[data-id]').length`;
+    await page.waitFor(`${listed} === 300`, 'the mails');
+    await openSettings(page, 'mail');
+    await pickSetting(page, 'mails_kept', '100');
+    await page.waitFor(dialogOpen, 'to be asked first');
+    expect(await page.text('#dialog')).toContain('Delete 200 mails?');
+    expect((await page.calls('caught_past_limit'))[0]).toEqual({ what: 'mails', keep: 100 });
+    await page.clickText('#dialog button', 'Cancel');
+    await page.waitFor(dialogClosed, 'the question to close');
+    expect(await settingShown(page, 'mails_kept')).toBe('1,000');
+    expect(await page.calls('save_preferences')).toEqual([]);
+
+    await page.eval(`window.vixenFake.refuse('caught_past_limit', 'Vixen couldn’t count.', 1)`);
+    await pickSetting(page, 'mails_kept', '100');
+    await page.waitFor(`document.querySelector('.toast.error')`, 'the count to fail');
+    await closeErrors(page);
+    expect(await page.calls('save_preferences'), 'not counted, nothing changes').toEqual([]);
+
+    await page.eval(`window.vixenFake.refuse('save_preferences', 'The disk is full.', 1)`);
+    await pickSetting(page, 'mails_kept', '100');
+    await page.waitFor(dialogOpen, 'to be asked again');
+    await page.clickText('#dialog button', 'Delete 200 Mails');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('The disk is full.')`, 'saving to fail');
+    await closeErrors(page);
+    expect(await settingShown(page, 'mails_kept'), 'back to what is saved').toBe('1,000');
+    expect(await page.eval(listed), 'no mail left the list').toBe(300);
+
+    await pickSetting(page, 'mails_kept', '100');
+    await page.waitFor(dialogOpen, 'to be asked again');
+    await page.clickText('#dialog button', 'Delete 200 Mails');
+    await page.waitFor(`${listed} === 100`, 'the older mails to go');
+    // More, or as many as there are, deletes nothing.
+    await pickSetting(page, 'mails_kept', '2500');
+    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.mails_kept === '2500'`, 'more to be kept');
+    expect(await page.eval(dialogClosed)).toBe(true);
+});
+
+test('keeping fewer webhooks asks first and takes the older ones off the list', async () => {
+    const page = await open({ caught: { mails: 0, webhooks: 150 } });
+    const listed = `document.querySelectorAll('[data-webhook-id]').length`;
+    await page.waitFor(`${listed} > 150`, 'the webhooks');
+    await openSettings(page, 'webhooks');
+    await pickSetting(page, 'webhooks_kept', '100');
+    await page.waitFor(dialogOpen, 'to be asked first');
+    expect(await page.text('#dialog-title')).toMatch(/^Delete \d+ webhooks\?$/);
+    await page.press('Enter');
+    await page.waitFor(`${listed} === 100`, 'the older webhooks to go');
+    expect(await settingShown(page, 'webhooks_kept')).toBe('100');
+    expect(await page.clipped('#settings')).toEqual([]);
+});
+
+test('templates are added, renamed and changed in Settings, and a name that is taken loses nothing typed', async () => {
+    const page = await open({ settings: { templates: [{ name: 'Release', text: 'Release it.' }] } });
+    await openSettings(page, 'agents');
+    await page.click('[data-new-template]');
+    await page.click('#template-name');
+    await page.type('release');
+    await page.click('#template-text');
+    await page.type('Review');
+    await page.press('Enter');
+    await page.type('it all.');
+    await page.clickText('#dialog button', 'Add Template');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('already a template called “Release”')`, 'the name to be refused');
+    await closeErrors(page);
+    expect(await page.eval(`document.querySelector('#template-text').value`)).toBe('Review\nit all.');
+    await page.eval(`document.querySelector('#template-name').select()`);
+    await page.click('#template-name');
+    await page.eval(`document.querySelector('#template-name').select()`);
+    await page.type('Review');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('[data-edit-template="Review"]')`, 'the new template');
+
+    await page.click('[data-edit-template="Review"]');
+    await page.eval(`document.querySelector('#template-name').select()`);
+    await page.click('#template-name');
+    await page.eval(`document.querySelector('#template-name').select()`);
+    await page.type('Look over');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('[data-edit-template="Look over"]')`, 'its new name');
+    expect(await page.eval(`[...document.querySelectorAll('[data-edit-template]')].map((button) => button.dataset.editTemplate)`)).toEqual(['Look over', 'Release']);
+    expect((await page.calls('edit_template')).at(-1)).toEqual({ original: 'Review', name: 'Look over', text: 'Review\nit all.' });
+
+    await page.click('[data-delete-template="Release"]');
+    await page.waitFor(`!document.querySelector('[data-edit-template="Release"]')`, 'it to be removed');
+    expect(await page.clipped('#settings')).toEqual([]);
 });

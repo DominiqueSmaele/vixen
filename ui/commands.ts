@@ -10,6 +10,7 @@ import * as Commands from './commands-logic.ts';
 import type { ChatCommand } from './rust/ChatCommand.ts';
 import type { ModelChoice } from './rust/ModelChoice.ts';
 import { SelectMenu } from './select-menu-logic.ts';
+import { sendWith } from './sending.ts';
 
 /** Whose commands a message box offers: an open agent's, or a new task's on the picked model. */
 export type CommandsFor = { id: string | null; projectId: string; choice: ModelChoice | null };
@@ -161,7 +162,7 @@ function pick(index: number, run: boolean): void {
 export function commandMenuKey(event: KeyboardEvent): boolean {
     const { box, shown, index } = menuState;
     if (!box || event.target !== box || event.isComposing) return false;
-    const key = Commands.menuKey(event, shown.length);
+    const key = Commands.menuKey(event, shown.length, sendWith());
     if (!key) return false;
     if (key === 'close') {
         menuState.dismissed = box.value;

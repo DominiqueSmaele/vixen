@@ -21,6 +21,7 @@ import { listKeyFor } from './shortcuts-logic.ts';
 import { currentShortcuts } from './shortcuts.ts';
 import { openBrowser } from './browse.ts';
 import { openDatabases } from './databases.ts';
+import { sendsMessage } from './sending.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
 import { openUsageHistory } from './usage.ts';
 import { closeCodeGraph } from './graph.ts';
@@ -412,7 +413,7 @@ function showDialog({
 
         let field: HTMLInputElement | HTMLTextAreaElement | null = null;
         if (input) {
-            // multiline: a few rows; Enter still confirms, Shift+Enter adds a line.
+            // multiline: a few rows; the key that sends messages confirms, any other Enter adds a line.
             const { multiline, waiting, ...props } = input;
             if (multiline) {
                 const area = document.createElement('textarea');
@@ -439,7 +440,8 @@ function showDialog({
             if (event.target instanceof HTMLButtonElement) return;
             // Enter confirms, except in a dialog's own text areas, where it starts a new line.
             const ownTextarea = event.target instanceof HTMLTextAreaElement && event.target !== field;
-            if (event.key === 'Enter' && !ownTextarea && !(event.shiftKey && field instanceof HTMLTextAreaElement)) {
+            const confirms = field instanceof HTMLTextAreaElement ? sendsMessage(event) : event.key === 'Enter';
+            if (confirms && !ownTextarea) {
                 event.preventDefault();
                 const last = actions.at(-1)?.value;
                 close(last == null ? null : { action: last, value: field?.value });
@@ -1320,9 +1322,25 @@ function bindEvents() {
     setInterval(renderMailList, 60_000);
 }
 
+/** How many mails Settings keeps. */
+let mailsKept = Number.POSITIVE_INFINITY;
+
+/** Take how many mails Settings keeps, and drop the older ones the store deleted. */
+function takeMailsKept(limit: number): void {
+    mailsKept = limit;
+    if (state.mails.length <= limit) return;
+    state.mails = state.mails.slice(0, limit);
+    if (state.selectedId && !state.mails.some((mail) => mail.id === state.selectedId)) {
+        state.selectedId = null;
+        state.detail = null;
+        renderMailDetail();
+    }
+    renderMailList();
+}
+
 async function listenToBackend() {
     await listen<MailSummary>('mail-received', ({ payload }) => {
-        state.mails.unshift(payload);
+        state.mails = [payload, ...state.mails].slice(0, mailsKept);
         state.newIds.add(payload.id);
         renderMailList();
         searchBodies();
@@ -1575,5 +1593,6 @@ export {
     spendingNames,
     stackEnvHtml,
     state,
+    takeMailsKept,
     toast,
 };
