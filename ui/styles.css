@@ -117,6 +117,11 @@ textarea {
     color: inherit;
 }
 
+/* Every checkbox in Vixen's purple, not the system's blue. */
+input[type='checkbox'] {
+    accent-color: var(--accent);
+}
+
 button {
     cursor: default;
 }
@@ -418,7 +423,6 @@ h1 {
     width: 14px;
     height: 14px;
     margin: 0;
-    accent-color: var(--accent);
 }
 
 /* ---- Mail ---------------------------------------------------------------- */
@@ -2098,7 +2102,6 @@ h1 {
     height: 14px;
     margin: 0;
     flex-shrink: 0;
-    accent-color: var(--accent);
 }
 
 .model-name {
@@ -6222,13 +6225,11 @@ button.panel-row:hover {
     left: auto;
 }
 
-/* Clipped rather than hidden: the handle sticks to the window that scrolls, not to this. */
+/* Doesn't clip: at either end, half the handle hangs over the edge. The pictures round their own corners. */
 .compare-stage {
     --split: 50%;
     position: relative;
     display: grid;
-    overflow: hidden;
-    overflow: clip;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
@@ -6244,6 +6245,8 @@ button.panel-row:hover {
 .compare-stage > figure {
     position: relative;
     grid-area: 1 / 1;
+    overflow: hidden;
+    border-radius: calc(var(--radius-sm) - 1px);
     isolation: isolate;
 }
 
@@ -6268,7 +6271,7 @@ button.panel-row:hover {
     pointer-events: none;
 }
 
-/* As wide as the pictures, so the handle can stop at their edges instead of being cut off. */
+/* As tall as the pictures, so the handle stays in sight along them while they scroll. */
 .compare-rail {
     position: absolute;
     inset: 0;
@@ -6276,6 +6279,7 @@ button.panel-row:hover {
     pointer-events: none;
 }
 
+/* Always centred on the line. Half of it fits in the padding of .comparisons, so it isn't cut off. */
 .compare-handle {
     position: sticky;
     top: calc(50% - 22px);
@@ -6284,7 +6288,7 @@ button.panel-row:hover {
     justify-content: center;
     width: 44px;
     height: 44px;
-    margin-left: clamp(4px, calc(var(--split) - 22px), calc(100% - 48px));
+    margin-left: calc(var(--split) - 22px);
     border: 3px solid #ffffff;
     border-radius: 50%;
     background: #5b47e0;
@@ -6331,7 +6335,6 @@ button.panel-row:hover {
 
 .compare-stage:focus-within .compare-handle {
     outline: 3px solid var(--accent-soft);
-    outline-offset: 2px;
 }
 
 /* Diff */
