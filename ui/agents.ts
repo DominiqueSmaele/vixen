@@ -50,7 +50,21 @@ import { providerIcon } from './provider-icons.ts';
 import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
 import { closeCommandMenu, commandMenuHtml, commandMenuKey, type CommandsFor, reopenCommandMenu, updateCommandMenu } from './commands.ts';
-import { ownAction } from './commands-logic.ts';
+import { ownAction, sideQuestion } from './commands-logic.ts';
+import {
+    escapeSide,
+    markSideSeen,
+    openSide,
+    renderSide,
+    sideButtonHtml,
+    sideChanged,
+    sideEntryCame,
+    sideHint,
+    sideRemoved,
+    takeSides,
+    toggleSide,
+    withSideSpending,
+} from './side.ts';
 
 /** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
 type Upload = { media_type: string; data: string; url: string };
@@ -361,6 +375,7 @@ function taskCard(agent: AgentView): string {
                 ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
                 ${agent.pinned ? `<span class="pin-hint" title="Pinned">${agentIcons.pin}</span>` : ''}
                 ${overlapHint(agent)}
+                ${sideHint(agent)}
                 ${cardStatus(agent)}
             </span>
             <span class="task-title">${escapeHtml(agent.title)}</span>
@@ -387,6 +402,7 @@ function childCard(agent: AgentView): string {
                 <span class="child-corner">${agentIcons.corner}</span>
                 <span class="task-title">${escapeHtml(agent.title)}</span>
                 ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
+                ${sideHint(agent)}
                 ${cardStatus(agent)}
             </span>
         </button>`;
@@ -501,6 +517,7 @@ function archivedCard(task: ArchivedTask): string {
 // ---- Main pane -------------------------------------------------------------------
 
 function renderAgentMain(): void {
+    renderSide();
     const place = commentBoxPlace();
     const main = need('#agent-main');
     const agent = selectedAgent();
@@ -720,6 +737,7 @@ function composerHtml(agent: AgentView): string {
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
             <div class="composer-bar">
                 <div class="composer-actions">
+                    <span id="side-slot">${sideButtonHtml(agent)}</span>
                     <span id="context-slot">${contextMeterHtml(agent)}</span>
                     <span id="permission-slot">${permissionChipHtml(agent)}</span>
                     <span id="model-slot">${modelPickerHtml(agent)}</span>
@@ -802,7 +820,7 @@ function statusLineHtml(agent: AgentView): string {
         case 'failed':
             return `<div class="status-line error">${agentIcons.alert} The agent stopped with an error.<button class="link-button" data-action="continue">Try again</button></div>`;
         default:
-            if (Agents.budgetState(agent)?.reached) {
+            if (Agents.budgetState(withSideSpending(agent))?.reached) {
                 const step = agentState.budgetStep;
                 return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${escapeHtml(Agents.formatCost(step))} more</button></div>`;
             }
@@ -841,7 +859,7 @@ function sidePanelHtml(agent: AgentView): string {
         <div class="panel-section">
             ${looking ? '' : worktreeRowsHtml(agent, finish, totals)}
             <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
-            ${agent.cost_usd > 0 || agent.budget_usd ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.budgetState(agent)?.label ?? Agents.formatCost(agent.cost_usd))}</span></div>` : ''}
+            ${withSideSpending(agent).cost_usd > 0 || agent.budget_usd ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.budgetState(withSideSpending(agent))?.label ?? Agents.formatCost(withSideSpending(agent).cost_usd))}</span></div>` : ''}
             ${Agents.tokenTotal(agent.tokens) > 0 ? `<div class="panel-row static" title="${escapeHtml(Agents.tokenBreakdown(agent.tokens))}">${agentIcons.tokens}<span>Tokens</span><span class="panel-value">${escapeHtml(Agents.formatTokens(Agents.tokenTotal(agent.tokens)))}</span></div>` : ''}
             ${savedRowHtml(agent)}
         </div>`;
@@ -2766,6 +2784,7 @@ function showNewTask(projectId?: string | null): void {
 let keptUnread: string | null = null;
 
 function markSeenIfLooking(): void {
+    markSideSeen();
     const agent = selectedAgent();
     if (agent?.unseen && agent.id !== keptUnread && state.view === 'agents' && document.hasFocus()) {
         agent.unseen = false;
@@ -2980,12 +2999,20 @@ function runOwnCommand(box: HTMLTextAreaElement): boolean {
         reopenCommandMenu(box, commandsFor());
         return true;
     }
+    const task = selectedAgent();
+    if (action === 'side' && !task) {
+        toast('Start the task first, then ask beside it.', 'error');
+        return true;
+    }
+    const question = sideQuestion(box.value) ?? '';
     closeCommandMenu();
     box.value = '';
     const key = box.form ? composerKey(box.form) : undefined;
     if (key) agentState.drafts[key] = '';
     autosize(box);
-    if (action === 'plan') pickPermission(Agents.togglePlan(permissionOf(selectedAgent()), agentState.defaultPermission)).catch(() => {});
+    if (action === 'side') {
+        if (task) openSide(task, question);
+    } else if (action === 'plan') pickPermission(Agents.togglePlan(permissionOf(selectedAgent()), agentState.defaultPermission)).catch(() => {});
     else if (agentState.openMenu !== 'model') toggleMenu('model');
     return true;
 }
@@ -3454,6 +3481,9 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'new-task':
             showNewTask();
+            break;
+        case 'side':
+            if (agent) toggleSide(agent);
             break;
         case 'stop':
             if (agent) void call('stop_agent', { id: agent.id });
@@ -4038,7 +4068,7 @@ function bindAgentEvents(): void {
             agentState.openMenu = null;
             renderPickers();
             $<HTMLTextAreaElement>('#new-agent-input, #agent-input')?.focus();
-        }
+        } else if (event.key === 'Escape') escapeSide(event);
         // ⌘1–⌘9 pick from the open model menu's list.
         const digit = Shortcuts.digitWithCommand(event);
         if (agentState.openMenu === 'model' && digit !== null) {
@@ -4073,6 +4103,15 @@ function bindAgentEvents(): void {
 
 async function listenToAgents(): Promise<void> {
     await listen<AgentView>('agent-changed', ({ payload }) => {
+        if (sideChanged(payload)) {
+            renderTaskList();
+            // What it spends counts towards its task.
+            if (payload.side_of === agentState.selectedAgentId) {
+                renderSidePanel();
+                renderStatusLine();
+            }
+            return;
+        }
         const previous = agentState.agents.find((agent) => agent.id === payload.id);
         agentState.agents = Agents.upsertById(agentState.agents, payload);
         if (previous?.status !== payload.status) {
@@ -4142,6 +4181,7 @@ async function listenToAgents(): Promise<void> {
         }
         agentState.transcripts[payload.agent_id] = Agents.applyEntry(entries, payload.index, payload.entry);
         noteActivity(payload.agent_id, payload.entry);
+        sideEntryCame(payload.agent_id);
         if (payload.agent_id === agentState.selectedAgentId) {
             renderTranscript();
             renderStatusLine();
@@ -4174,6 +4214,7 @@ async function listenToAgents(): Promise<void> {
     });
 
     await listen<AgentRemoved>('agent-removed', ({ payload }) => {
+        sideRemoved(payload.id);
         const removed = agentState.agents.find((agent) => agent.id === payload.id) ?? agentState.archived.find((task) => task.id === payload.id);
         agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
         agentState.archived = Archive.without(agentState.archived, payload.id);
@@ -4199,11 +4240,11 @@ async function initAgents(): Promise<void> {
     agentState.projects = projects;
     agentState.archived = archived;
     agentState.templates = templates;
-    agentState.agents = agents;
+    agentState.agents = takeSides(agents);
     renderAgentsAll();
 
     // Open straight on whatever is waiting for you.
-    const waiting = Agents.firstNeedingAttention(agents);
+    const waiting = Agents.firstNeedingAttention(agentState.agents);
     if (waiting) await selectAgent(waiting.id);
 }
 
@@ -4451,6 +4492,12 @@ ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
 
 export {
     addProjectAt,
+    agentIcons,
+    answerOnce,
+    autosize,
+    elementFrom,
+    loadTranscript,
+    markdownOf,
     createProjectAt,
     newProject,
     agentState,

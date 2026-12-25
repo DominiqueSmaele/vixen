@@ -17,6 +17,7 @@ mod limits;
 mod outside_agents;
 mod races;
 mod redo;
+mod side;
 mod title;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
@@ -155,6 +156,11 @@ while IFS= read -r line; do
       ;;
     *interrupt*)
       report error_during_execution true
+      ;;
+    *'"please-hang'*)
+      # Writing its reply until the test stops it. Only when the message starts with it, not when
+      # a side question quotes it.
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Halfway through"}},"parent_tool_use_id":null}'
       ;;
     *please-spend-*)
       # A turn that costs that many cents.
@@ -5634,6 +5640,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 stacked_on: None,
                 restack: stack::Owed::default(),
                 parent_id: None,
+                side_of: None,
                 forked_from: None,
                 session_fork: None,
                 last_message: None,
@@ -5674,6 +5681,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             transcript,
             savings: super::savings::Savings::default(),
             claude_total: None,
+            background: None,
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
     };

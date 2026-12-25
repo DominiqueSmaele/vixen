@@ -121,6 +121,8 @@ pub(super) struct Setup {
     pub fork: Option<super::fork::SessionFork>,
     /// How many tokens the conversation may hold before it is summarized, where the CLI takes it.
     pub compact_at: u64,
+    /// For a side conversation, the folder it reads.
+    pub side: Option<PathBuf>,
 }
 
 /// The CLI to start, and what it starts with.
@@ -133,6 +135,8 @@ pub(super) struct Launching {
     pub cwd: PathBuf,
     /// The agent's permission mode: Vixen answers what the CLI asks by it.
     pub permission_mode: String,
+    /// For a side conversation, the folder it reads.
+    pub side: Option<PathBuf>,
     /// Keeps the CLI from updating until the process ends.
     pub lease: super::cli_updates::Lease,
 }
@@ -151,7 +155,7 @@ impl AgentManager {
             .args(&launching.args)
             .current_dir(&launching.cwd)
             .env_clear()
-            .envs(launch.env.clone())
+            .envs(super::side::environment(&launch.env, launching.side.is_some()))
             .envs(launching.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -189,7 +193,7 @@ impl AgentManager {
         // Vixen answers what the CLI asks by the agent's own permission mode, as it does for
         // Claude Code agents that ask it about everything.
         let planning = super::plan::Planner::for_cli(&launching.permission_mode);
-        let running = Running { input, pid, token, abort: None, stale: false, vixen: None, mode_by_vixen: Some(launching.permission_mode), planning };
+        let running = Running { input, pid, token, abort: None, stale: false, vixen: None, mode_by_vixen: Some(launching.permission_mode), planning, side: launching.side };
         self.running.lock().unwrap().insert(id.to_string(), running);
 
         let manager = self.clone();
@@ -244,8 +248,8 @@ impl AgentManager {
     /// A coding CLI doesn't say what its turns cost, so a spending limit can't stop its agent:
     /// said once in its conversation, as Vixen's engine says it of a provider without prices.
     fn say_limit_cant_apply(&self, id: &str) {
-        let Ok((budget, choice)) = self.with_agent(id, |saved| (saved.agent.budget_usd, saved.agent.choice.clone())) else { return };
-        if budget.is_none() {
+        let Ok(choice) = self.with_agent(id, |saved| saved.agent.choice.clone()) else { return };
+        if self.allowance(id).is_none() {
             return;
         }
         let name = self.options.lock().unwrap().runtime(choice.as_ref()).name();

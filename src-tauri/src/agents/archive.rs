@@ -236,6 +236,7 @@ impl AgentManager {
         }) else {
             return;
         };
+        self.let_go_of_sides(id, "merged");
         self.emit_entry(id, index);
         self.emit_archived(id, false);
         self.host.attention_changed();
@@ -341,6 +342,7 @@ impl AgentManager {
             saved.agent.clone()
         })?;
         self.kill(id);
+        self.let_go_of_sides(id, "archived");
         self.stop_dev_server(id);
         self.close_terminal(id);
         self.stop_actions(id).await;

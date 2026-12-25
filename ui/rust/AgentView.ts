@@ -32,6 +32,11 @@ runtime: Runtime | null, id: string,
  */
 parent_id: string | null, 
 /**
+ * For a side conversation, the task it's beside: it answers questions there and only reads.
+ * None once it's kept as a task, and in agents saved before Vixen had them.
+ */
+side_of: string | null, 
+/**
  * The task it was forked from, and from which of its messages.
  */
 forked_from: ForkedFrom | null, role: Role, 

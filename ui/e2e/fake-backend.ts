@@ -1018,6 +1018,32 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             state.agents = [...state.agents, created];
             return created;
         }
+        case 'ask_side': {
+            // As Rust does: one conversation beside a task, by an agent of its own.
+            const task = state.agents.find((candidate) => candidate.id === id);
+            if (!task) throw 'That agent no longer exists.';
+            const beside = state.agents.find((candidate) => candidate.side_of === id);
+            const side = agent({
+                ...(beside ?? { id: `side-${id}`, project_id: task.project_id, title: String(args.question), side_of: id, looking: true }),
+                status: 'working',
+                running: true,
+            });
+            state.agents = [...state.agents.filter((candidate) => candidate.id !== side.id), side];
+            const entries = state.transcripts[side.id] ?? [];
+            const asked = { kind: 'user' as const, text: String(args.question), images: [] };
+            state.transcripts = { ...state.transcripts, [side.id]: [...entries, asked] };
+            emit('agent-changed', side);
+            emit('agent-entry', { agent_id: side.id, index: entries.length, entry: asked });
+            return side;
+        }
+        case 'keep_side': {
+            const side = state.agents.find((candidate) => candidate.id === id);
+            if (!side?.side_of) throw 'This conversation is a task already.';
+            const kept = { ...side, side_of: null };
+            state.agents = state.agents.map((candidate) => (candidate.id === id ? kept : candidate));
+            emit('agent-changed', kept);
+            return kept;
+        }
         case 'agent_transcript':
             return state.transcripts[id] ?? [];
         case 'find_agent_files':

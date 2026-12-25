@@ -3,6 +3,7 @@
 //! through MCP.
 
 use super::{Hub, browser, code, requests, tasks, team, worktree};
+use crate::engine::side;
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
 use crate::mail::MailSummary;
 use crate::webhooks::WebhookSummary;
@@ -163,6 +164,10 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
     if tasks::offered(hub, agent) {
         specs.extend(tasks::specs());
     }
+    if hub.agents().is_some_and(|agents| agents.only_reads(agent)) {
+        // These two look or change by what they're given: each call is judged by itself.
+        specs.retain(|spec| matches!(spec.name.as_str(), "Bash" | "dev_server") || side::refusal(&spec.name, &json!({})).is_none());
+    }
     specs
 }
 
@@ -173,6 +178,15 @@ pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
         || (requests::is_request_tool(name) && requests::offered(hub))
         || (team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent))
         || (tasks::is_task_tool(name) && tasks::offered(hub, agent))
+}
+
+/// Whether a side conversation may call Vixen's tool `name`: those that only look, but for
+/// waiting for a mail or webhook, which would take it from the task that waits for it.
+pub fn side_may_call(name: &str, input: &Value) -> bool {
+    DEFS.iter().any(|def| def.name == name && def.read_only && !name.ends_with("_wait"))
+        || code::is_code_tool(name)
+        || requests::is_request_tool(name)
+        || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")))
 }
 
 /// Looking runs straight away; changing things asks first in the ask-first mode, and while planning.
@@ -194,6 +208,9 @@ pub fn instructions(hub: &Hub, agent: &str) -> String {
     } else {
         ""
     };
+    if hub.agents().is_some_and(|agents| agents.only_reads(agent)) {
+        return code.into();
+    }
     let browser = if browser::offered(hub) { browser::INSTRUCTIONS } else { "" };
     let tasks = if tasks::offered(hub, agent) { tasks::INSTRUCTIONS } else { "" };
     let requests = if requests::offered(hub) { requests::INSTRUCTIONS } else { "" };
@@ -209,6 +226,13 @@ pub fn instructions(hub: &Hub, agent: &str) -> String {
 }
 
 pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome {
+    let mut looks_at = agent.to_string();
+    if let Some(agents) = hub.agents().filter(|agents| agents.only_reads(agent)) {
+        if let Some(refusal) = side::refusal(name, input) {
+            return fail(refusal);
+        }
+        looks_at = agents.looks_at(agent);
+    }
     if worktree::is_worktree_tool(name)
         && let Some(vixen) = hub.agents().and_then(|agents| agents.vixen_tools(agent))
     {
@@ -227,15 +251,15 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
     }
     let text = |key: &str| input[key].as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
     let result = match name {
-        "environment" => Ok(environment(hub, agent)),
-        "mail_list" => Ok(mail_list(hub, agent, input)),
+        "environment" => Ok(environment(hub, &looks_at)),
+        "mail_list" => Ok(mail_list(hub, &looks_at, input)),
         "mail_read" => match text("id") {
             Some(id) => mail_read(hub, &id),
             None => Err("id is required.".to_string()),
         },
         "mail_wait" => mail_wait(hub, agent, input).await,
         "mail_clear" => Ok(mail_clear(hub, agent, input["all"].as_bool().unwrap_or(false))),
-        "webhook_list" => webhook_list(hub, agent, input),
+        "webhook_list" => webhook_list(hub, &looks_at, input),
         "webhook_read" => match text("id") {
             Some(id) => webhook_read(hub, &id),
             None => Err("id is required.".to_string()),
@@ -250,10 +274,10 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
             (_, None) => Err(NO_WEBHOOKS.to_string()),
         },
         "services" | "service_start" | "service_stop" | "database_create" => service_call(hub, name, input).await,
-        "dev_server" => dev_server(hub, agent, text("action").as_deref().unwrap_or("status")).await,
+        "dev_server" => dev_server(hub, &looks_at, text("action").as_deref().unwrap_or("status")).await,
         _ if code::is_code_tool(name) && code::offered(hub) => code::call(hub, agent, name, input, true).await,
         _ if browser::is_browser_tool(name) && browser::offered(hub) => browser::call(hub, agent, name, input).await,
-        _ if requests::is_request_tool(name) && requests::offered(hub) => requests::call(hub, agent, name, input),
+        _ if requests::is_request_tool(name) && requests::offered(hub) => requests::call(hub, &looks_at, name, input),
         _ if team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent) => match hub.agents() {
             Some(agents) => team::call(&agents, agent, name, input).await,
             None => Err("Vixen's agents aren't available.".to_string()),

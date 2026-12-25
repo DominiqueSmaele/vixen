@@ -39,7 +39,12 @@ impl AgentManager {
         let mut tasks: Vec<_> = {
             let agents = self.agents.lock().unwrap();
             // A worker or reviewer archived with its task comes back with it; it can't be opened alone.
-            agents.values().filter(|saved| !super::archive::is_with_its_task(&agents, &saved.agent)).map(|saved| (saved.agent.created_at, saved.agent.id.clone())).collect()
+            agents
+                .values()
+                // Nor can a side conversation, which opens over its task.
+                .filter(|saved| saved.agent.side_of.is_none() && !super::archive::is_with_its_task(&agents, &saved.agent))
+                .map(|saved| (saved.agent.created_at, saved.agent.id.clone()))
+                .collect()
         };
         tasks.sort_by_key(|(created_at, _)| std::cmp::Reverse(*created_at));
         let mut hits = Vec::new();

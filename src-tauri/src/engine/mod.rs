@@ -8,6 +8,7 @@ pub mod plan;
 pub mod prices;
 pub mod rules;
 pub mod sandbox;
+pub mod side;
 mod sse;
 mod text_tools;
 pub mod tools;
@@ -204,6 +205,8 @@ pub struct Setup {
     pub browser: Option<Arc<crate::browser::Browser>>,
     /// A reviewer: it looks and runs things, but doesn't edit files.
     pub read_only: bool,
+    /// A side conversation: it only reads, and what doesn't is refused without asking.
+    pub side: bool,
     /// Bash runs its commands in a sandbox that keeps their writes inside the worktree.
     pub sandbox: bool,
     /// The project's rules for what runs without asking and what never runs.
@@ -943,6 +946,11 @@ impl Engine {
                 is_error: true,
                 image: None,
             });
+        }
+        if self.setup.side
+            && let Some(refusal) = side::refusal(&call.name, &call.input)
+        {
+            return Some(tools::fail(refusal));
         }
         if self.setup.read_only && matches!(call.name.as_str(), "Write" | "Edit") {
             return Some(tools::fail("This agent reviews only: it can't change files. Describe the change in your review instead."));

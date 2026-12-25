@@ -490,12 +490,12 @@ test('the + menu turns on Lead and Start after as chips that turn them off again
     expect((await page.calls('create_agent'))[0]).toMatchObject({ lead: false, after: 'ready' });
 });
 
-test('an open agent’s bar holds only the context, the model and send until its mode is changed', async () => {
+test('an open agent’s bar holds only the side question, the context, the model and send until its mode is changed', async () => {
     const page = await open({}, { width: 1000, height: 700 });
     await openTask(page, 'ready');
     await page.waitFor(`document.querySelector('#agent-composer')`);
     const controls = await page.eval<number>(`document.querySelectorAll('#agent-composer .composer-bar :is(button, .dropdown)').length`);
-    expect(controls, 'the context meter, the model picker and send').toBe(5);
+    expect(controls, 'the side question, the context meter, the model picker and send').toBe(6);
     await page.click('#model-slot [data-agent-model-menu]');
     await page.click('[data-agent-permission="default"]');
     await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the mode chip');
@@ -5210,4 +5210,126 @@ test('⌘K finds settings too, after the tasks, and opens the one picked', async
     await page.waitFor(`${litRow} === 'Appearance'`, 'the row');
     expect(await page.visible('#view-settings')).toBe(true);
     expect(await page.visible('#palette')).toBe(false);
+});
+
+/** Type in the open task's message box and send it. */
+async function sendInTask(page: Page, text: string): Promise<void> {
+    await page.click('#agent-input');
+    await page.type(text);
+    await page.press('Enter');
+}
+
+const working = () => agent({ id: 'busy', project_id: 'shop', title: 'Build the checkout', status: 'working', running: true, cost_usd: 0.4, base_commit: 'abc' });
+
+test('/btw asks beside a working task, takes a follow-up, and Escape hides it without stopping either', async () => {
+    const page = await open({ agents: [working()], transcripts: { busy: [{ kind: 'user', text: 'Build the checkout', images: [] }] } }, { width: 1000, height: 700 });
+    await openTask(page, 'busy');
+    await sendInTask(page, '/btw Why two tables?');
+    await page.waitFor(`document.querySelector('#side-body .bubble')?.textContent === 'Why two tables?'`, 'the question in the overlay');
+    expect(await page.calls('ask_side')).toEqual([{ id: 'busy', question: 'Why two tables?' }]);
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('');
+    expect(await page.text('#agent-body'), 'the task’s own conversation is left alone').not.toContain('Why two tables?');
+    expect(await page.eval<number>(`document.querySelectorAll('.task-card').length`), 'it isn’t in the task list').toBe(1);
+
+    await page.eval(`(() => {
+        const side = { ...${JSON.stringify(agent({ id: 'side-busy', project_id: 'shop', side_of: 'busy', looking: true, cost_usd: 0.05 }))} };
+        window.vixenFake.emit('agent-entry', { agent_id: 'side-busy', index: 1, entry: { kind: 'assistant', text: 'One holds **orders**.' } });
+        window.vixenFake.emit('agent-changed', side);
+    })()`);
+    await page.waitFor(`document.querySelector('#side-body .markdown strong')?.textContent === 'orders'`, 'the answer');
+    expect(await page.text('#side-head')).toContain('$0.05');
+    expect(await page.text('.side-panel'), 'the task’s cost counts it').toContain('$0.45');
+    expect(await page.clipped('#side-chat')).toEqual([]);
+
+    await page.click('#side-input');
+    await page.type('And the other?');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelectorAll('#side-body .bubble').length === 2`, 'the follow-up in the same conversation');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#side-chat').hidden`, 'the overlay to hide');
+    expect(await page.eval<string>(`document.activeElement.id`)).toBe('agent-input');
+    expect(await page.calls('stop_agent')).toEqual([]);
+    expect(await page.calls('send_to_agent'), 'the task heard nothing').toEqual([]);
+
+    await sendInTask(page, '/btw ');
+    await page.waitFor(`document.querySelectorAll('#side-body .bubble').length === 2`, 'the same conversation again');
+    expect(await page.calls('ask_side')).toHaveLength(2);
+});
+
+test('the side question button opens it empty, marks an answer that came while hidden, and hides it', async () => {
+    const page = await open({ agents: [working()], transcripts: { busy: [] } });
+    await openTask(page, 'busy');
+    await page.click('[data-action="side"]');
+    await page.waitFor(`document.activeElement?.id === 'side-input'`, 'the box to take the keyboard');
+    expect(await page.text('#side-body')).toContain('never interrupts');
+    await page.type('Is it tested?');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#side-status .spinner')`, 'the agent to look into it');
+    await page.click('[data-action="side"]');
+    expect(await page.visible('#side-chat')).toBe(false);
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(agent({ id: 'side-busy', project_id: 'shop', side_of: 'busy', unseen: true }))})`);
+    await page.waitFor(`document.querySelector('.side-dot') && document.querySelector('.task-card .side-hint')`, 'the marks');
+});
+
+test('a side question that needs approval can be allowed in the overlay', async () => {
+    const side = agent({ id: 'aside', project_id: 'shop', side_of: 'busy', status: 'needs_you' });
+    const asks: Entry = { kind: 'permission', request_id: 'r1', tool_name: 'WebFetch', summary: '', input: { url: 'https://example.com' }, decision: null };
+    const page = await open({ agents: [working(), side], transcripts: { busy: [], aside: [asks] } });
+    expect(await page.eval<number>(`document.querySelectorAll('.task-card').length`)).toBe(1);
+    await openTask(page, 'busy');
+    await page.click('[data-action="side"]');
+    await page.click('[data-side-permission="r1"][data-allow="true"]');
+    await page.waitFor(`window.vixenFake.callsOf('answer_permission').length === 1`, 'the answer to go');
+    expect((await page.calls('answer_permission'))[0]).toEqual({ id: 'aside', requestId: 'r1', allow: true });
+});
+
+test('Keep as Task moves the side conversation to the task list and opens it with its history', async () => {
+    const page = await open({ agents: [working()], transcripts: { busy: [] } });
+    await openTask(page, 'busy');
+    await sendInTask(page, '/btw Why two tables?');
+    await page.click('[data-side="keep"]');
+    await page.waitFor(`document.querySelector('.task-card.selected')?.dataset.agent === 'side-busy'`, 'the kept task to open');
+    await page.waitFor(`document.querySelector('#agent-body .bubble')?.textContent === 'Why two tables?'`, 'its history');
+    expect(await page.visible('#side-chat')).toBe(false);
+    expect(await page.eval<number>(`document.querySelectorAll('.task-card').length`)).toBe(2);
+});
+
+test('a side question that can’t go is put back in its box', async () => {
+    const page = await open({ agents: [working()], transcripts: { busy: [] } });
+    await openTask(page, 'busy');
+    await page.eval(`window.vixenFake.refuse('ask_side', 'Claude Code isn’t signed in.')`);
+    await sendInTask(page, '/btw Why two tables?');
+    await page.waitFor(`document.querySelector('#side-input')?.value === 'Why two tables?'`, 'the question back in the box');
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it didn’t go');
+    expect(await page.eval<number>(`document.querySelectorAll('#side-body .bubble').length`)).toBe(0);
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
+test('a second question typed while the first is on its way waits in the box', async () => {
+    const page = await open({ agents: [working()], transcripts: { busy: [] } });
+    await openTask(page, 'busy');
+    await page.eval(`window.vixenFake.hold('ask_side')`);
+    await sendInTask(page, '/btw Why two tables?');
+    await page.waitFor(`document.querySelector('#side-body .bubble')`, 'the question on its way');
+    await page.click('#side-input');
+    await page.type('And the other?');
+    await page.press('Enter');
+    expect(await page.eval<string>(`document.querySelector('#side-input').value`)).toBe('And the other?');
+    expect(await page.calls('ask_side')).toHaveLength(1);
+    await page.eval(`window.vixenFake.release('ask_side')`);
+    await page.waitFor(`document.querySelector('#side-head [data-side="keep"]')`, 'the conversation to open');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelectorAll('#side-body .bubble').length === 2`, 'the second question');
+});
+
+test('archiving the task closes the overlay and lists its side conversation as a task', async () => {
+    const side = agent({ id: 'aside', project_id: 'shop', title: 'Why two tables?', side_of: 'busy' });
+    const page = await open({ agents: [working(), side], transcripts: { busy: [], aside: [] } });
+    await openTask(page, 'busy');
+    await page.click('[data-action="side"]');
+    await page.waitFor(`document.querySelector('#side-head [data-side="keep"]')`, 'the overlay');
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify({ ...side, side_of: null })})`);
+    await page.waitFor(`document.querySelector('#side-chat').hidden`, 'the overlay to close');
+    await openTask(page, 'aside');
+    expect(await page.text('.crumb-title')).toBe('Why two tables?');
 });

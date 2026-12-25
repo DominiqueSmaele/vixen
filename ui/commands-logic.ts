@@ -4,14 +4,15 @@
 import type { ChatCommand } from './rust/ChatCommand.ts';
 
 /** What Vixen does itself for a command, instead of telling the agent. */
-export type OwnAction = 'skills' | 'model' | 'plan';
+export type OwnAction = 'skills' | 'model' | 'plan' | 'side';
 
 /** Vixen's own commands, for what a coding CLI has its own screens for. */
-const OWN: { name: string; description: string; action: OwnAction }[] = [
+const OWN: { name: string; description: string; hint?: string; action: OwnAction }[] = [
     { name: 'skills', description: 'Find a skill to run', action: 'skills' },
     { name: 'model', description: 'Pick the model, effort and permissions', action: 'model' },
     { name: 'effort', description: 'Pick how hard the agent thinks', action: 'model' },
     { name: 'plan', description: 'Plan first, or stop planning', action: 'plan' },
+    { name: 'btw', description: 'Ask beside this task without interrupting it', hint: '[question]', action: 'side' },
 ];
 
 /** What's being typed after the slash. */
@@ -32,10 +33,15 @@ export function commandQuery(text: string, caret: number): Query | null {
     return name ? { text: name[1], skillsOnly: false } : null;
 }
 
-/** Vixen's own commands and the agent's, each name once. */
-export function allCommands(commands: ChatCommand[]): ChatCommand[] {
-    const own = OWN.map(({ name, description }): ChatCommand => ({ name, description, argument_hint: '', kind: 'command' }));
-    const taken = new Set(own.map((command) => command.name));
+/** Vixen's own commands and the agent's, each name once. A new task has nothing to ask beside yet. */
+export function allCommands(commands: ChatCommand[], inTask = true): ChatCommand[] {
+    const own = OWN.filter(({ action }) => inTask || action !== 'side').map(({ name, description, hint = '' }): ChatCommand => ({
+        name,
+        description,
+        argument_hint: hint,
+        kind: 'command',
+    }));
+    const taken = new Set(OWN.map((command) => command.name));
     return [...own, ...commands.filter((command) => !taken.has(command.name))];
 }
 
@@ -61,10 +67,17 @@ export function matching(commands: ChatCommand[], query: Query): ChatCommand[] {
         .map(({ command }) => command);
 }
 
+/** The question in a `/btw` message, empty when it has none, or null for any other message. */
+export function sideQuestion(message: string): string | null {
+    const typed = /^\/btw(?:\s+([\s\S]*))?$/.exec(message.trim());
+    return typed ? (typed[1] ?? '') : null;
+}
+
 /** What Vixen does itself for a whole message, or null when it goes to the agent. */
 export function ownAction(message: string): OwnAction | null {
     const text = message.trim();
     if (/^\/skills(\s+\S*)?$/.test(text)) return 'skills';
+    if (sideQuestion(text) !== null) return 'side';
     return OWN.find((command) => text === `/${command.name}`)?.action ?? null;
 }
 

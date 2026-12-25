@@ -10,6 +10,8 @@ pub(super) fn room(agents: &HashMap<String, Saved>, limit: Option<usize>) -> boo
     let Some(limit) = limit else { return true };
     let busy = agents
         .values()
+        // A side question is a quick one: it neither waits for room nor takes any.
+        .filter(|saved| saved.agent.side_of.is_none())
         .filter(|saved| {
             let busy = matches!(saved.agent.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou);
             saved.agent.archived.is_none() && (busy || super::limits::is_going_on(&saved.agent))
