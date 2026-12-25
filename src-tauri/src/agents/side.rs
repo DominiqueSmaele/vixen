@@ -142,6 +142,8 @@ impl AgentManager {
             worktree,
             base_branch,
             start_from,
+            // Kept as a task, it works on a new branch of its own, also beside a task that doesn't.
+            existing_branch: false,
             base_commit: String::new(),
             session_id: None,
             status: AgentStatus::Idle,
