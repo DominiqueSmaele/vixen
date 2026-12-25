@@ -3926,7 +3926,7 @@ function kept(id: string, side: 'before' | 'after', page: string, image: string)
     return { kind: 'tool', id, name: 'browser_screenshot', summary: `${page}, ${side}`, input: {}, output: 'Taken', is_error: false, image, compared: { side, page } };
 }
 
-test('before and after pictures show side by side, each labelled, with what changed outlined, or under a slider', async () => {
+test('before and after pictures lie under a slider, each named only while it shows', async () => {
     const restyled = agent({ id: 'restyled', project_id: 'shop', title: 'Restyle the checkout', status: 'idle' });
     const transcript = [{ kind: 'user', text: 'Restyle the checkout.' } satisfies Entry, kept('t1', 'before', 'Checkout', '/compare-before.jpg')];
     const page = await open({ agents: [restyled], transcripts: { restyled: transcript } });
@@ -3934,22 +3934,12 @@ test('before and after pictures show side by side, each labelled, with what chan
     await page.waitFor(`document.querySelector('.side-panel [data-agent-view="compare"]')`, 'the row in the panel');
     await page.click('#view-tabs [data-agent-view="compare"]');
     expect(await page.text('.compare-head')).toContain('No after picture yet');
-
-    await page.emit('agent-entry', { agent_id: 'restyled', index: 2, entry: kept('t2', 'after', 'checkout', '/compare-after.jpg') });
-    await page.waitFor(`document.querySelectorAll('.compare-pair .compare-after .compare-mark').length > 0`, 'what changed to be outlined');
-    expect(await page.text('.compare-note')).toMatch(/changes? outlined/);
-    for (const side of ['before', 'after']) {
-        const [tag, picture] = [await page.box(`.compare-tag.${side}`), await page.box(`.compare-${side} img`)];
-        expect((await page.text(`.compare-tag.${side}`)).toLowerCase()).toBe(side);
-        expect(tag.y + tag.height, `${side} is named right above its picture`).toBeLessThanOrEqual(picture.y);
-    }
-    const [one, other] = [await page.box('.compare-before'), await page.box('.compare-after')];
-    expect(other.x >= one.x + one.width || other.y >= one.y + one.height, 'neither picture covers the other').toBe(true);
+    await page.waitFor(`document.querySelector('.compare-before img')?.naturalWidth > 0`, 'the only picture');
     await page.click('.compare-before img');
     await page.waitFor(`document.querySelector('.image-preview')`, 'the picture to open large');
     await page.press('Escape');
 
-    await page.click('[data-compare-mode="slider"]');
+    await page.emit('agent-entry', { agent_id: 'restyled', index: 2, entry: kept('t2', 'after', 'checkout', '/compare-after.jpg') });
     await page.waitFor(`[...document.querySelectorAll('.compare-stage img')].filter((image) => image.naturalWidth > 0).length === 2`, 'both pictures');
     expect(await page.text('.compare-stage'), 'named on the pictures here').toMatch(/Before\s+After/);
     const [before, after, stage] = [await page.box('.compare-before img'), await page.box('.compare-after img'), await page.box('.compare-stage')];
@@ -3961,6 +3951,24 @@ test('before and after pictures show side by side, each labelled, with what chan
         return (line.x + line.width / 2 - before.x) / before.width;
     };
     expect(await split()).toBeCloseTo(0.5, 2);
+    // Which names are on top: the range over the pictures takes the pointer, so look under it.
+    const named = () =>
+        page.eval<string[]>(`[...document.querySelectorAll('.compare-tag')].filter((tag) => {
+            const { x, y, width, height } = tag.getBoundingClientRect();
+            return document.elementsFromPoint(x + width / 2, y + height / 2).find((element) => element.closest('figure')) === tag;
+        }).map((tag) => tag.textContent)`);
+    expect(await named()).toEqual(['Before', 'After']);
+    await page.click('.compare-range');
+    for (const [key, shown] of [
+        ['Home', 'After'],
+        ['End', 'Before'],
+    ] as const) {
+        await page.press(key);
+        expect(await named(), `only ${shown} shows, and is named`).toEqual([shown]);
+        const handle = await page.box('.compare-handle');
+        expect(handle.x, 'the handle stays whole on the left').toBeGreaterThanOrEqual(before.x);
+        expect(handle.x + handle.width, 'and on the right').toBeLessThanOrEqual(before.x + before.width);
+    }
     // Pressing on the pictures brings the line to the pointer, and dragging takes it along.
     const y = Math.max(before.y, 0) + 150;
     const at = (share: number) => ({ x: before.x + before.width * share, y, button: 'left', clickCount: 1 });
