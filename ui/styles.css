@@ -6211,18 +6211,19 @@ button.panel-row:hover {
     border-radius: var(--radius-sm);
 }
 
+/* Each name on the side its picture shows: after left of the line, before right of it. */
 .compare-stage .compare-tag {
     position: absolute;
     top: 10px;
-    left: 10px;
+    right: 10px;
     z-index: 1;
     margin: 0;
     box-shadow: var(--shadow-md);
 }
 
 .compare-stage .compare-tag.after {
-    right: 10px;
-    left: auto;
+    right: auto;
+    left: 10px;
 }
 
 /* Doesn't clip: at either end, half the handle hangs over the edge. The pictures round their own corners. */
@@ -6250,10 +6251,11 @@ button.panel-row:hover {
     isolation: isolate;
 }
 
-/* As tall as the taller picture, so a shorter after doesn't show the before under it. */
+/* Dragging to the right uncovers it: all before at the left end, all after at the right.
+   As tall as the taller picture, so a shorter after doesn't show the before under it. */
 .compare-stage > .compare-after {
     background: var(--surface-2);
-    clip-path: inset(0 0 0 var(--split));
+    clip-path: inset(0 calc(100% - var(--split)) 0 0);
 }
 
 /* White with a dark edge, so it stands out on any picture. */
