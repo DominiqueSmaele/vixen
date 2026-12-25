@@ -15,6 +15,8 @@ pub const INTERVAL: std::time::Duration = std::time::Duration::from_mins(2);
 pub const PREFIX: &str = "[GitHub] ";
 const MAX_ITEMS: usize = 20;
 const MAX_TEXT: usize = 1_500;
+/// The most characters of a pull request's description an agent that starts on it reads.
+const MAX_BODY: usize = 8_000;
 
 /// What the conversation and a notification say once a task's pull request was merged.
 const MERGED_NOTE: &str = "Its pull request was merged. Archive the task once you're done with it.";
@@ -108,6 +110,28 @@ fn tell(url: &str, news: Vec<News>, watch: &mut Watch) -> Option<String> {
         "{PREFIX}News on your pull request {url}:\n{}{more}\n\nWork on what needs it: `gh pr checks` and `gh run view --log-failed` show why a check failed. Then say what you changed; the user pushes it to the pull request from Vixen.",
         lines.join("\n")
     ))
+}
+
+/// What an agent that starts on the pull request at `url` is told about it: what it's for, and
+/// the checks and comments so far, marked heard.
+pub(super) fn introduce(url: &str, view: &Value, inline: &Value, watch: &mut Watch) -> String {
+    let (state, news) = read(view, inline);
+    watch.state = state;
+    watch.seen.extend(news.iter().map(|item| item.key.clone()));
+    let title = view["title"].as_str().unwrap_or_default().trim();
+    let mut text = format!("You're working on the branch of the open pull request {url}, “{title}”. The user pushes your changes to it from Vixen.");
+    let body: String = view["body"].as_str().unwrap_or_default().trim().chars().take(MAX_BODY).collect();
+    if !body.is_empty() {
+        text.push_str(&format!("\n\nIts description:\n{body}"));
+    }
+    if !news.is_empty() {
+        let lines: Vec<String> = news.iter().take(MAX_ITEMS).map(|item| format!("- {}", item.line)).collect();
+        text.push_str(&format!("\n\nIts failed checks and comments so far, some of which may be dealt with already:\n{}", lines.join("\n")));
+        if news.len() > MAX_ITEMS {
+            text.push_str(&format!("\n- …and {} more: see them with `gh pr view {url} --comments`.", news.len() - MAX_ITEMS));
+        }
+    }
+    text
 }
 
 fn clip(text: &str) -> String {
@@ -224,7 +248,7 @@ fn state_of(launch: &Launch, url: &str) -> Result<(String, String), String> {
 }
 
 /// Ask `gh` about the pull request at `url`, as JSON.
-fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
+pub(super) fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
     let gh = gh(launch)?;
     let run = |args: &[&str]| -> Result<Value, String> {
         let output = std::process::Command::new(&gh).args(args).env_clear().envs(launch.env.clone()).stdin(Stdio::null()).output().map_err(|e| format!("Couldn't run gh: {e}"))?;
@@ -233,7 +257,7 @@ fn ask(launch: &Launch, url: &str) -> Result<(Value, Value), String> {
         }
         serde_json::from_slice(&output.stdout).map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))
     };
-    let view = run(&["pr", "view", url, "--json", "state,headRefOid,statusCheckRollup,reviews,comments,reviewDecision"])?;
+    let view = run(&["pr", "view", url, "--json", "state,headRefOid,statusCheckRollup,reviews,comments,reviewDecision,title,body"])?;
     // https://github.com/OWNER/REPO/pull/N → repos/OWNER/REPO/pulls/N/comments
     let parts: Vec<&str> = url.trim_end_matches('/').rsplit('/').take(4).collect();
     let inline = match parts.as_slice() {

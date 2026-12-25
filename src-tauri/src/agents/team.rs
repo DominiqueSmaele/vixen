@@ -179,6 +179,7 @@ impl AgentManager {
             after: None,
             stacked_on: None,
             images: Vec::new(),
+            existing: None,
         };
         let role = if reviewer { Role::Reviewer } else { Role::Worker };
         self.create_agent(&lead.project_id, task, picks, Some(&lead), role, true)
@@ -268,6 +269,7 @@ impl AgentManager {
             worktree: author.worktree.clone(),
             base_branch: author.base_branch.clone(),
             start_from: None,
+            existing_branch: false,
             base_commit: author.base_commit.clone(),
             session_id: None,
             status: AgentStatus::Working,

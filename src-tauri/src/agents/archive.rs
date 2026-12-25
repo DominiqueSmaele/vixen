@@ -528,6 +528,9 @@ impl AgentManager {
         let Ok(agent) = self.agent(id) else { return Ok(()) };
         let Some(Restoring { archived, .. }) = agent.restoring.clone() else { return Ok(()) };
         if needs_worktree(&agent) {
+            if agent.existing_branch {
+                super::existing_branch::check_free(&self.agents.lock().unwrap(), &agent.project_id, &agent.branch, Some(id))?;
+            }
             let branch = Branch::Existing { work: archived.work, leftover: archived.step == Step::Clearing };
             if let Err(error) = self.prepare_worktree(id, project, branch, None).await {
                 let files_back = self.update(id, |saved| saved.agent.restoring.take_if(|restoring| restoring.files_back).is_some()).unwrap_or(false);

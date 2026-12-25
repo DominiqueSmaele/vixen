@@ -122,6 +122,49 @@ test('the project menu also picks the branch to start from', async () => {
     expect((await page.calls('create_agent'))[0]).toMatchObject({ projectId: 'shop', baseBranch: 'develop' });
 });
 
+test('a task works on the picked branch itself when its chip is switched', async () => {
+    const page = await open();
+    await page.click('[data-agent-project-menu]');
+    await page.waitFor(`document.querySelector('[data-agent-base="develop"]')`, 'the branches');
+    expect(await page.visible('[data-action="toggle-on-base"]'), 'nothing to choose for the default branch').toBe(false);
+    await page.click('[data-agent-base="develop"]');
+    await page.waitFor(`document.querySelector('[data-action="toggle-on-base"]')?.innerText.includes('New branch')`, 'a new branch by default');
+    await page.click('[data-action="toggle-on-base"]');
+    await page.waitFor(`document.querySelector('[data-action="toggle-on-base"]')?.innerText.includes('Works on develop')`, 'the chip to say so');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    await page.click('#new-agent-input');
+    await page.type('Finish it');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ onBranch: 'develop', pullRequest: null });
+});
+
+test('a linked pull request of the project is worked on, unless its chip is dismissed', async () => {
+    const page = await open();
+    await page.click('[data-agent-project-menu]');
+    await page.waitFor(`document.querySelector('[data-agent-base="develop"]')`, 'the project’s repositories to be known');
+    await page.press('Escape');
+    await page.click('#new-agent-input');
+    await page.type('Finish https://github.com/acme/shop/pull/12');
+    await page.waitFor(`document.querySelector('[data-action="dismiss-pull-request"]')?.innerText.includes('On pull request #12')`, 'the chip');
+    expect(await page.eval<string>(`document.activeElement?.id`), 'typing goes on').toBe('new-agent-input');
+    await page.click('[data-action="dismiss-pull-request"]');
+    await page.waitFor(`!document.querySelector('[data-action="dismiss-pull-request"]')`, 'the chip to go');
+    await page.click('#new-agent-input');
+    await page.type(' https://github.com/acme/shop/pull/12');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 1`, 'the agent to start');
+    expect((await page.calls('create_agent'))[0]).toMatchObject({ onBranch: null, pullRequest: null });
+
+    await page.click('[data-action="new-task"]');
+    await page.waitFor(`document.querySelector('#new-agent-input')`, 'the composer again');
+    await page.click('#new-agent-input');
+    await page.type('Finish https://github.com/acme/shop/pull/12');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('create_agent').length === 2`, 'the second agent to start');
+    expect((await page.calls('create_agent'))[1]).toMatchObject({ onBranch: null, pullRequest: 'https://github.com/acme/shop/pull/12' });
+});
+
 test('the project menu offers local branches and each remote’s, under their own headings', async () => {
     const page = await open();
     await page.click('[data-agent-project-menu]');

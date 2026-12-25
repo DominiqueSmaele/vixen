@@ -21,4 +21,9 @@ branches: Array<string>,
  * The remotes' branches, such as origin/main, most recent first. Starting from one starts
  * from what's pushed, and merges into the local branch of that name.
  */
-remote: Array<string>, };
+remote: Array<string>, 
+/**
+ * The GitHub repositories of its remotes, as `owner/name` in lower case: a task can work
+ * on their pull requests.
+ */
+repositories: Array<string>, };

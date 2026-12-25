@@ -30,6 +30,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         worktree: '/worktrees/a-task',
         base_branch: 'main',
         start_from: null,
+        existing_branch: false,
         base_commit: '',
         looking: false,
         session_id: null,

@@ -22,6 +22,7 @@ pub mod comparison;
 pub mod diff;
 pub mod disk;
 pub mod environment;
+pub mod existing_branch;
 pub mod files;
 mod fork;
 mod gemini;
@@ -271,6 +272,10 @@ pub struct Agent {
     /// such as origin/main, picked to start from what's pushed rather than what's local.
     #[serde(default)]
     pub start_from: Option<String>,
+    /// `branch` was there before the task, such as a pull request's: Vixen never deletes,
+    /// renames or rebases it. False in agents saved before tasks could work on one.
+    #[serde(default)]
+    pub existing_branch: bool,
     /// Empty until the worktree exists.
     pub base_commit: String,
     pub session_id: Option<String>,
@@ -469,6 +474,8 @@ pub struct Picks {
     pub stacked_on: Option<String>,
     /// Images attached to the task.
     pub images: Vec<Upload>,
+    /// Work on this branch rather than on a new one. `create_on` makes it ready.
+    pub existing: Option<existing_branch::Existing>,
 }
 
 /// The branches a new agent can start from.
@@ -486,6 +493,9 @@ pub struct Branches {
     /// The remotes' branches, such as origin/main, most recent first. Starting from one starts
     /// from what's pushed, and merges into the local branch of that name.
     pub remote: Vec<String>,
+    /// The GitHub repositories of its remotes, as `owner/name` in lower case: a task can work
+    /// on their pull requests.
+    pub repositories: Vec<String>,
 }
 
 /// What a message to a task hears while Vixen merges it.
@@ -1284,7 +1294,7 @@ impl AgentManager {
         let remote = remote_bases(&project.path, &of_tasks);
         let current = git::current_branch(&project.path).ok();
         let default = default_start(&project.path, &branches, &remote, current.as_deref(), &project);
-        Ok(Branches { default: Some(default), current, branches, remote })
+        Ok(Branches { default: Some(default), current, branches, remote, repositories: existing_branch::repositories(&project.path) })
     }
 
     /// A project by its id. The scratch project's repository is made the first time it's needed.
@@ -1362,7 +1372,7 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, existing } = picks;
         // Built on another task: its branch, with its work so far committed, is where this one starts.
         let below = match stacked_on.filter(|id| !id.is_empty()) {
             Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
@@ -1411,13 +1421,18 @@ impl AgentManager {
                 start => (start, None),
             },
         };
+        if existing.as_ref().is_some_and(|existing| existing.branch == base_branch) {
+            return Err(format!("New work goes into “{base_branch}”, so a task can't work on it directly. Start from it with a new branch instead."));
+        }
         // Only now that nothing else refuses the task: committing changes the task below.
         if let Some(below) = &below {
             self.commit_below(below)?;
         }
         let stacked_on = below.map(|below| below.id);
         let title = title_from(prompt);
-        let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None)?;
+        let (new_branch, worktree) = self.free_branch(&project, &git::slugify(&title), None)?;
+        let existing_branch = existing.is_some();
+        let (branch, pull_request) = existing.map_or((new_branch, None), |existing| (existing.branch, existing.pull_request));
         let starts_now = after.is_none() && self.may_start(choice.as_ref());
         let now = Stamp::now();
 
@@ -1437,6 +1452,7 @@ impl AgentManager {
             worktree,
             base_branch,
             start_from,
+            existing_branch,
             base_commit: String::new(),
             session_id: None,
             status: if starts_now { AgentStatus::Preparing } else { AgentStatus::Queued },
@@ -1455,7 +1471,7 @@ impl AgentManager {
             session_runtime: None,
             effort,
             permission_mode,
-            pull_request: None,
+            pull_request,
             env: AgentEnv::default(),
             changed_files: Vec::new(),
             behind: 0,
@@ -1487,9 +1503,17 @@ impl AgentManager {
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images });
         let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None };
-        self.persist(&saved);
         let created = self.view(&saved, false);
-        self.agents.lock().unwrap().insert(id.clone(), saved);
+        {
+            let mut agents = self.agents.lock().unwrap();
+            // Again, in one step with adding it: another task may have taken the branch meanwhile.
+            if existing_branch && let Err(taken) = existing_branch::check_free(&agents, project_id, &saved.agent.branch, None) {
+                self.forget_images(&id);
+                return Err(taken);
+            }
+            self.persist(&saved);
+            agents.insert(id.clone(), saved);
+        }
         self.host.emit("agent-changed", json!(created));
         if starts_now {
             self.launch(&id, project, prompt.to_string());
@@ -1504,6 +1528,8 @@ impl AgentManager {
         tauri::async_runtime::spawn(async move {
             // A task from an issue gets the issue, and its name.
             let (prompt, ticket) = manager.read_ticket(&id, prompt).await;
+            let (prompt, pull_request) = manager.read_its_pull_request(&id, prompt).await;
+            let ticket = pull_request.or(ticket);
             if manager.can_wait_for_worktree(&id) {
                 match ticket {
                     Some(title) => manager.retitle(&id, title),
@@ -1559,7 +1585,11 @@ impl AgentManager {
         self.with_agent(id, |saved| {
             let agent = &saved.agent;
             let planning = agent.permission_mode.as_deref().unwrap_or(&settings_mode) == engine::plan::PLAN;
-            agent.role == Role::Solo && (when_needed || planning) && matches!(options.runtime(agent.choice.as_ref()), Runtime::ClaudeCode | Runtime::Engine)
+            // On an existing branch, the project's own folder doesn't have what it's about.
+            agent.role == Role::Solo
+                && !agent.existing_branch
+                && (when_needed || planning)
+                && matches!(options.runtime(agent.choice.as_ref()), Runtime::ClaudeCode | Runtime::Engine)
         })
         .unwrap_or(false)
     }
@@ -2140,7 +2170,7 @@ impl AgentManager {
             }
             let committed = git::commit_reviewed(&agent.worktree, &message, reviewed.as_deref())?;
             let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
-            if let Err(error) = git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch) {
+            if let Err(error) = git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch, agent.existing_branch) {
                 // Not merged: the commit made for it goes again, so the work is as it was.
                 let kept = committed.then(|| git::uncommit(&agent.worktree, &tip, &agent.branch)).flatten();
                 return Err(kept.map_or(error.clone(), |kept| format!("{error}\n\n{kept}")));
@@ -2170,7 +2200,7 @@ impl AgentManager {
                 let leaving = agent.clone();
                 let removed = tokio::task::spawn_blocking(move || {
                     git::drop_checkpoints(&repo, &leaving.id);
-                    git::remove_worktree(&repo, &leaving.worktree, &leaving.branch)
+                    if leaving.existing_branch { git::remove_worktree_folder(&repo, &leaving.worktree) } else { git::remove_worktree(&repo, &leaving.worktree, &leaving.branch) }
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -2652,7 +2682,8 @@ impl AgentManager {
     /// Before the worktree exists: take the model's title, and a branch and folder named after it.
     fn rename_before_setup(&self, id: &str, project: &Project, title: &str) {
         let slug = git::slugify(title);
-        if slug.is_empty() {
+        // A branch that was there before the task keeps its name.
+        if slug.is_empty() || self.with_agent(id, |saved| saved.agent.existing_branch).unwrap_or(false) {
             return self.retitle(id, title.to_string());
         }
         // No branch can have the prefix: making its worktree says why.
@@ -2700,17 +2731,18 @@ impl AgentManager {
     /// with the files of its source's snapshot.
     async fn prepare_worktree(&self, id: &str, project: &Project, branch_from: archive::Branch, fork: Option<fork::Start>) -> Result<(), String> {
         let on_its_branch = branch_from != archive::Branch::New;
-        let (worktree, branch, base, start_from) = self.with_agent(id, |saved| {
+        let (worktree, branch, base, start_from, existing) = self.with_agent(id, |saved| {
             let agent = &saved.agent;
-            (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.start_from.clone())
+            (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.start_from.clone(), agent.existing_branch)
         })?;
         let repo = project.path.clone();
         let settings = project.settings.clone();
         let target = worktree.clone();
-        let own_branch = branch.clone();
+        let own_branch = (!existing).then(|| branch.clone());
         let agent_id = id.to_string();
         let pull_base = self.options.lock().unwrap().pull_base;
-        let base_is_vixens = branches::is_vixens(&base, &self.task_branches(&project.id));
+        // A worker's base is its lead's branch, also when that was there before the lead.
+        let base_is_vixens = branches::is_vixens(&base, &self.task_branches(&project.id)) || self.with_agent(id, |saved| saved.agent.parent_id.is_some())?;
         let (commit, copied, notice) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let (commit, notice) = match (branch_from, fork) {
                 (archive::Branch::Existing { work, leftover }, _) => archive::bring_back_files(&repo, &target, &branch, &agent_id, work.as_deref(), leftover)?,
@@ -2718,6 +2750,7 @@ impl AgentManager {
                     fork::create_worktree(&repo, &target, &branch, &fork.snapshot)?;
                     (fork.base_commit, None)
                 }
+                (archive::Branch::New, None) if existing => (existing_branch::create_worktree(&repo, &target, &branch, &base, start_from.as_deref(), pull_base)?, None),
                 // A lead's branch is Vixen's own: its team starts from it as it is.
                 (archive::Branch::New, None) if start_from.is_none() && base_is_vixens => (git::create_worktree(&repo, &target, &branch, &base)?, None),
                 (archive::Branch::New, None) => {
@@ -2744,7 +2777,7 @@ impl AgentManager {
             self.emit_entry(id, index);
         }
         if self.agent(id).is_err() {
-            return Err(self.undo_discarded_setup(&project.path, &worktree, &own_branch, None).await);
+            return Err(self.undo_discarded_setup(&project.path, &worktree, own_branch.as_deref(), None).await);
         }
         let copied = copied?;
 
@@ -2774,7 +2807,7 @@ impl AgentManager {
         });
         // Discarded while its database was made: the discard couldn't see it yet.
         let Ok(index) = index else {
-            return Err(self.undo_discarded_setup(&project.path, &worktree, &own_branch, env.database).await);
+            return Err(self.undo_discarded_setup(&project.path, &worktree, own_branch.as_deref(), env.database).await);
         };
         self.emit_entry(id, index);
         for problem in problems {
@@ -2796,13 +2829,18 @@ impl AgentManager {
     }
 
     /// The task was discarded while its worktree was being set up, so the discard couldn't
-    /// remove what setup made after it: remove it now. Returns why setup stopped.
-    async fn undo_discarded_setup(&self, repo: &Path, worktree: &Path, branch: &str, database: Option<environment::Database>) -> String {
+    /// remove what setup made after it: remove it now, with `branch` when it was made for the
+    /// task. Returns why setup stopped.
+    async fn undo_discarded_setup(&self, repo: &Path, worktree: &Path, branch: Option<&str>, database: Option<environment::Database>) -> String {
         if let Some(database) = database {
             let _ = self.host.drop_database(&database).await;
         }
-        let (repo, worktree, branch) = (repo.to_path_buf(), worktree.to_path_buf(), branch.to_string());
-        let _ = tokio::task::spawn_blocking(move || git::remove_worktree(&repo, &worktree, &branch)).await;
+        let (repo, worktree, branch) = (repo.to_path_buf(), worktree.to_path_buf(), branch.map(str::to_string));
+        let _ = tokio::task::spawn_blocking(move || match branch {
+            Some(branch) => git::remove_worktree(&repo, &worktree, &branch),
+            None => git::remove_worktree_folder(&repo, &worktree),
+        })
+        .await;
         "That agent no longer exists.".into()
     }
 
@@ -3046,6 +3084,9 @@ impl AgentManager {
         instructions.push_str(&environment_prompt(&env));
         if role != Role::Reviewer {
             instructions.push_str(CAREFUL_PROMPT);
+        }
+        if agent_now.existing_branch {
+            instructions.push_str(existing_branch::PROMPT);
         }
         instructions.push_str(&self.team_prompt(&agent_now));
         if let Some(tools) = &tools {

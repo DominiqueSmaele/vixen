@@ -122,6 +122,10 @@ type AgentState = {
     projectQuery: string;
     branches: Record<string, Branches | undefined>;
     baseChoice: string | null;
+    /** The next task works on the picked branch itself, not on a new one from it. */
+    onBaseChoice: boolean;
+    /** The pull request linked in the message that the next task doesn't work on. */
+    dismissedPullRequest: string | null;
     /** How much more an agent that reached its spending limit may spend, from the Settings page. */
     budgetStep: number;
     templates: Template[];
@@ -195,6 +199,8 @@ const agentState: AgentState = {
     /** Branches a new agent can start from, per project, and the one picked (null: the checked-out one). */
     branches: {},
     baseChoice: null,
+    onBaseChoice: false,
+    dismissedPullRequest: null,
     budgetStep: 5,
     templates: [],
     shown: {},
@@ -769,7 +775,8 @@ async function summarizeChat(agent: AgentView): Promise<void> {
 
 function statusLineHtml(agent: AgentView): string {
     if (agentState.removing.has(agent.id)) {
-        const what = agent.role === 'reviewer' ? 'Discarding the review…' : 'Discarding: stopping the agent and removing its worktree and branch…';
+        const what =
+            agent.role === 'reviewer' ? 'Discarding the review…' : `Discarding: stopping the agent and removing its worktree${agent.existing_branch ? '' : ' and branch'}…`;
         return `<div class="status-line"><span class="spinner"></span> ${what}</div>`;
     }
     const tools = (agentState.transcripts[agent.id] ?? []).filter((entry) => entry.kind === 'tool').length;
@@ -1036,7 +1043,7 @@ function askToUpdate(agent: AgentView): void {
     const clashes = Agents.baseClashes(agent);
     const text =
         `${agent.base_branch} has moved on since you started (${agent.behind} new ${agent.behind === 1 ? 'commit' : 'commits'}). ` +
-        `Bring this branch up to date: commit your work, run \`git rebase ${agent.base_branch}\`, resolve any conflicts keeping what both sides meant, and run the tests.` +
+        `Bring this branch up to date: commit your work, run \`git ${agent.existing_branch ? 'merge' : 'rebase'} ${agent.base_branch}\`, resolve any conflicts keeping what both sides meant, and run the tests.` +
         (clashes.length ? (agent.base_conflicts ? ` These files conflict: ${clashes.join(', ')}.` : ` It changed some of the files you did: ${clashes.join(', ')}.`) : '');
     call('send_to_agent', { id: agent.id, text }).catch(() => {});
 }
@@ -1672,11 +1679,49 @@ function projectMenuListHtml(project: Project | null): string {
     return sections.filter(Boolean).join('') || `<p class="dropdown-empty">No project or branch matches “${escapeHtml(query)}”.</p>`;
 }
 
+/** The pull request the new task's message links to, when it's one of the project's. */
+function linkedPullRequest(project: Project | null): Agents.PullRequestLink | null {
+    const text = $<HTMLTextAreaElement>('#new-agent-input')?.value ?? agentState.drafts[`new:${project?.id}`] ?? '';
+    return project ? Agents.pullRequestIn(text, agentState.branches[project.id]?.repositories ?? []) : null;
+}
+
+/** Redraw the composer's chips once the message links to another pull request than it did. */
+function showLinkedPullRequest(): void {
+    const slot = $('#chips-slot');
+    const project = newTaskProject();
+    const link = linkedPullRequest(project)?.url ?? '';
+    if (!slot || (slot.dataset.link ?? '') === link) return;
+    slot.dataset.link = link;
+    slot.innerHTML = composerChipsHtml(project);
+}
+
+/** What the next task works on, as the composer shows it. */
+function workOnShown(project: Project | null): ReturnType<typeof Agents.workOn> {
+    const stacked = !!Agents.stackChoiceShown(agentState.agents, project?.id ?? '', agentState.stackChoice);
+    return Agents.workOn(linkedPullRequest(project), agentState.dismissedPullRequest, agentState.baseChoice, agentState.onBaseChoice, stacked);
+}
+
+/** Whether the next task works on a branch that's there already: a linked pull request's, or the one picked. */
+function workOnChipHtml(project: Project | null): string {
+    if (Agents.stackChoiceShown(agentState.agents, project?.id ?? '', agentState.stackChoice)) return '';
+    const link = linkedPullRequest(project);
+    const on = workOnShown(project);
+    if (link && on.pullRequest) {
+        return `<button type="button" class="composer-chip" data-action="dismiss-pull-request" title="Start a new branch instead">${agentIcons.branch}<span class="composer-chip-label">On pull request #${link.number}</span>${agentIcons.cross}</button>`;
+    }
+    const base = agentState.baseChoice;
+    if (!base) return '';
+    return on.onBranch
+        ? `<button type="button" class="composer-chip" data-action="toggle-on-base" aria-pressed="true" title="Start a new branch instead">${agentIcons.branch}<span class="composer-chip-label">Works on ${escapeHtml(base)}</span>${agentIcons.cross}</button>`
+        : `<button type="button" class="composer-chip" data-action="toggle-on-base" aria-pressed="false" title="Work on ${escapeHtml(base)} itself instead">${agentIcons.branch}<span class="composer-chip-label">New branch</span></button>`;
+}
+
 /** What's switched on in the + menu, each with a way to switch it off. */
 function composerChipsHtml(project: Project | null): string {
     const after = Agents.followable(agentState.agents, project?.id ?? '').find((agent) => agent.id === agentState.afterChoice);
     const below = Agents.stackable(agentState.agents, project?.id ?? '').find((agent) => agent.id === agentState.stackChoice);
     return [
+        workOnChipHtml(project),
         below
             ? `<button type="button" class="composer-chip" data-action="unstack" title="Start from the project's branch instead">${agentIcons.branch}<span class="composer-chip-label">On ${escapeHtml(below.title)}</span>${agentIcons.cross}</button>`
             : '',
@@ -1776,6 +1821,7 @@ async function loadBranches(projectId: string | undefined): Promise<void> {
     agentState.branches[projectId] = known;
     if (agentState.baseChoice && ![...known.branches, ...(known.remote ?? [])].includes(agentState.baseChoice)) agentState.baseChoice = null;
     if (agentState.baseChoice === known.default) agentState.baseChoice = null;
+    if (!agentState.baseChoice) agentState.onBaseChoice = false;
     if (!selectedAgent() && newTaskProject()?.id === projectId) renderPickers();
 }
 
@@ -1857,7 +1903,7 @@ function renderNewTask(main: HTMLElement): void {
             <form class="composer composer-large" id="new-agent-composer" data-project="${escapeHtml(project?.id ?? '')}">
                 ${commandMenuHtml()}
                 ${attachmentsHtml(`new:${project?.id}`)}
-                <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a GitHub or Linear issue link…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
+                <textarea id="new-agent-input" rows="3" placeholder="Describe the task, or paste a link to an issue or pull request…" spellcheck="false">${escapeHtml(agentState.drafts[`new:${project?.id}`] ?? '')}</textarea>
                 <div class="composer-bar">
                     <div class="composer-options">
                         <button type="button" class="plus-button" data-action="composer-more" aria-haspopup="menu" title="Images, templates, teams and more">${agentIcons.plus}</button>
@@ -2753,6 +2799,7 @@ function showNewTask(projectId?: string | null): void {
     agentState.selectedAgentId = null;
     if (projectId && projectId !== agentState.newTaskProjectId) {
         agentState.baseChoice = null;
+        agentState.onBaseChoice = false;
         agentState.afterChoice = null;
         agentState.stackChoice = null;
     }
@@ -2900,6 +2947,7 @@ function newTaskOnBase(agent: AgentView): void {
     showNewTask(agent.project_id);
     agentState.stackChoice = null;
     agentState.baseChoice = agent.base_branch;
+    agentState.onBaseChoice = false;
     renderPickers();
 }
 
@@ -2939,6 +2987,8 @@ async function createAgent(projectId: string, prompt: string): Promise<void> {
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
     const baseBranch = agentState.baseChoice;
+    const on = workOnShown(agentState.projects.find((project) => project.id === projectId) ?? null);
+    if (on.pullRequest) toast('Getting the pull request’s branch…');
     // Only what the composer showed: a task that started working, say, is no longer a choice.
     const created = await call<AgentView>('create_agent', {
         projectId,
@@ -2951,9 +3001,12 @@ async function createAgent(projectId: string, prompt: string): Promise<void> {
         after: Agents.afterChoiceShown(agentState.agents, projectId, agentState.afterChoice),
         stackedOn: Agents.stackChoiceShown(agentState.agents, projectId, agentState.stackChoice),
         images,
+        ...on,
     });
     agentState.attachments[`new:${projectId}`] = [];
     agentState.baseChoice = null;
+    agentState.onBaseChoice = false;
+    agentState.dismissedPullRequest = null;
     agentState.afterChoice = null;
     agentState.stackChoice = null;
     agentState.leadChoice = false;
@@ -3229,6 +3282,7 @@ function runAgain(agent: AgentView): void {
     agentState.effortChoice = draft.effort;
     agentState.permissionChoice = draft.permission;
     agentState.baseChoice = draft.base;
+    agentState.onBaseChoice = false;
     agentState.afterChoice = null;
     agentState.stackChoice = null;
     agentState.leadChoice = draft.lead;
@@ -3346,7 +3400,7 @@ async function discardAgent(): Promise<void> {
         body:
             agent.role === 'reviewer'
                 ? '<p class="dialog-text">The reviewer stops and its review is deleted. The changes it reviewed stay.</p>'
-                : `<p class="dialog-text">Its worktree, the branch <code>${escapeHtml(agent.branch)}</code> and every change on it are deleted. This can't be undone.</p>${childNote(agent)}`,
+                : `<p class="dialog-text">${Agents.discardNote(agent)}</p>${childNote(agent)}`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Discard', value: 'discard', className: 'button-danger' },
@@ -3421,7 +3475,7 @@ async function deleteArchived(task: ArchivedTask | null): Promise<void> {
     if (!task || agentState.removing.has(task.id)) return;
     const result = await showDialog({
         title: 'Delete this task?',
-        body: `<p class="dialog-text">Its branch <code>${escapeHtml(task.branch)}</code>, every change on it and its conversation are deleted. This can't be undone.</p>`,
+        body: `<p class="dialog-text">${Agents.deleteNote(task)}</p>`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Delete', value: 'delete', className: 'button-danger' },
@@ -3523,6 +3577,14 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'start-right-away':
             agentState.afterChoice = null;
+            renderPickers();
+            break;
+        case 'toggle-on-base':
+            agentState.onBaseChoice = !agentState.onBaseChoice;
+            renderPickers();
+            break;
+        case 'dismiss-pull-request':
+            agentState.dismissedPullRequest = linkedPullRequest(newTaskProject())?.url ?? null;
             renderPickers();
             break;
         case 'unstack':
@@ -3704,6 +3766,7 @@ function bindAgentEvents(): void {
             const projectId = newTaskProject()?.id;
             const fallback = projectId ? agentState.branches[projectId]?.default : undefined;
             agentState.baseChoice = target.dataset.agentBase === fallback ? null : target.dataset.agentBase;
+            agentState.onBaseChoice = false;
             renderPickers();
             $<HTMLTextAreaElement>('#new-agent-input')?.focus();
             return;
@@ -3895,6 +3958,7 @@ function bindAgentEvents(): void {
         const target = event.target;
         if (!(target instanceof HTMLTextAreaElement) || target.closest('.terminal-panel')) return;
         autosize(target);
+        if (target.id === 'new-agent-input') showLinkedPullRequest();
         // A plan's own boxes keep their text with the plan, not as the message draft.
         const { planEdit, planFeedback } = target.dataset;
         if (planEdit !== undefined || planFeedback !== undefined) {

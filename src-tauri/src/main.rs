@@ -28,6 +28,7 @@ mod smtp;
 mod updates;
 mod webhooks;
 
+use agents::existing_branch::WorkOn;
 use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
 use config::{Config, Preferences};
 use mail::{MailDetail, MailStore, MailSummary};
@@ -662,8 +663,8 @@ fn agent_transcript(manager: State<Arc<AgentManager>>, id: String) -> Result<Vec
 #[tauri::command]
 // Tauri takes each argument from a field of the call's object: a struct would change every caller.
 #[allow(clippy::too_many_arguments)]
-fn create_agent(
-    manager: State<Arc<AgentManager>>,
+async fn create_agent(
+    manager: State<'_, Arc<AgentManager>>,
     project_id: String,
     prompt: String,
     choice: Option<ModelChoice>,
@@ -674,10 +675,17 @@ fn create_agent(
     after: Option<String>,
     stacked_on: Option<String>,
     images: Option<Vec<agents::Upload>>,
+    on_branch: Option<String>,
+    pull_request: Option<String>,
 ) -> Result<AgentView, String> {
     let after = after.filter(|id| !id.is_empty());
     let images = images.unwrap_or_default();
-    manager.create_picked(&project_id, &prompt, Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images })
+    let picks = Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, existing: None };
+    match (pull_request, on_branch) {
+        (Some(url), _) => manager.create_on(&project_id, &prompt, picks, WorkOn::PullRequest(url)).await,
+        (None, Some(branch)) => manager.create_on(&project_id, &prompt, picks, WorkOn::Branch(branch)).await,
+        (None, None) => manager.create_picked(&project_id, &prompt, picks),
+    }
 }
 
 /// Merge the task on its own once it's ready, with or without a reviewer's approval first.

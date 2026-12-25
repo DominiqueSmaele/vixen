@@ -13,6 +13,7 @@ mod cli_agents;
 mod cli_updates;
 mod commands;
 mod engine_replies;
+mod existing_branch;
 mod limits;
 mod outside_agents;
 mod races;
@@ -1900,6 +1901,7 @@ async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
         after: None,
         stacked_on: None,
         images: Vec::new(),
+        existing: None,
     };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
 
@@ -5650,6 +5652,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 worktree: test.root.join(id),
                 base_branch: "main".into(),
                 start_from: None,
+                existing_branch: false,
                 base_commit: "abc".into(),
                 session_id: Some("s".into()),
                 status,

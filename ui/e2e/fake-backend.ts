@@ -970,6 +970,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                 title: String(args.prompt),
                 status: args.after ? 'queued' : 'preparing',
                 stacked_on: below?.id ?? null,
+                existing_branch: !!(args.pullRequest || args.onBranch),
                 ...(below ? { base_branch: below.branch } : {}),
             });
             state.agents = [...state.agents, created];
@@ -1050,7 +1051,13 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             actionPrints(id, String(args.actionId), '■ Stopped.', { state: 'stopped', exit_code: null });
             return null;
         case 'project_branches':
-            return { default: 'origin/main', current: 'main', branches: ['main', 'develop'], remote: ['origin/release-2', 'origin/main', 'upstream/main'] } satisfies Branches;
+            return {
+                default: 'origin/main',
+                current: 'main',
+                branches: ['main', 'develop'],
+                remote: ['origin/release-2', 'origin/main', 'upstream/main'],
+                repositories: ['acme/shop'],
+            } satisfies Branches;
         case 'open_terminal':
             emit('terminal-output', { agent_id: id, data: '$ ' });
             return '';
