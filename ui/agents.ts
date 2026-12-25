@@ -3,12 +3,12 @@
 
 import type { DiffComment, Family } from './agents-logic.ts';
 import * as Agents from './agents-logic.ts';
+import { browserIsOpen, focusBrowser, focusedInBrowser, mountBrowser, setBrowserOpen } from './browser-pane.ts';
 import * as Comparisons from './comparisons-logic.ts';
 import { drawComparisons } from './comparisons.ts';
 import { hiddenLabel, type ShownDiff } from './diff-logic.ts';
 import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespaceAsked } from './diff.ts';
 import { look } from './look.ts';
-import { browserIsOpen, focusBrowser, focusedInBrowser, mountBrowser, setBrowserOpen } from './browser-pane.ts';
 import { closeFile, drawFile, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
 import { Archive } from './archive-logic.ts';
 import * as Hold from './hold-logic.ts';

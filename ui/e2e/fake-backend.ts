@@ -3,14 +3,14 @@
 // tests drive it from outside through `window.vixenFake`. Loaded before main.ts.
 
 import type { AgentFile } from '../rust/AgentFile.ts';
-import type { BrowserStatus } from '../rust/BrowserStatus.ts';
-import type { BrowserView } from '../rust/BrowserView.ts';
-import type { PickedElement } from '../rust/PickedElement.ts';
 import type { ClaudeAccount } from '../rust/ClaudeAccount.ts';
 import type { ClaudeSignIn } from '../rust/ClaudeSignIn.ts';
 import type { AgentView } from '../rust/AgentView.ts';
 import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
+import type { BrowserStatus } from '../rust/BrowserStatus.ts';
+import type { BrowserView } from '../rust/BrowserView.ts';
+import type { PickedElement } from '../rust/PickedElement.ts';
 import type { ClientStatus } from '../rust/ClientStatus.ts';
 import type { CliView } from '../rust/CliView.ts';
 import type { Entry } from '../rust/Entry.ts';
