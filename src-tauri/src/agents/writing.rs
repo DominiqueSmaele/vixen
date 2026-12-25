@@ -18,6 +18,8 @@ const SAMPLE_SUBJECTS: &str = "--max-count=20";
 const SAMPLE_SUBJECT_LIMIT: usize = 120;
 /// The most of a pull request template quoted, in characters.
 const TEMPLATE_LIMIT: usize = 8_000;
+/// A larger file isn't a template, whatever its name.
+const TEMPLATE_MAX_BYTES: usize = 512 * 1024;
 /// Where GitHub looks for pull request templates, in its order; empty is the repository's root.
 const TEMPLATE_FOLDERS: &[&str] = &[".github", "", "docs"];
 /// What GitHub calls a template, and the folder that holds several.
@@ -174,6 +176,9 @@ fn names_in(folder: &Path) -> Vec<String> {
 /// a link; None when it can't be read, is far too big or says nothing.
 fn read_template(root: &Path, path: &str) -> Option<String> {
     let Content::Text(bytes) = code_map::read_inside(root, root, path) else { return None };
+    if bytes.len() > TEMPLATE_MAX_BYTES {
+        return None;
+    }
     let text: String = String::from_utf8_lossy(&bytes).trim().chars().take(TEMPLATE_LIMIT).collect();
     (!text.is_empty()).then_some(text)
 }

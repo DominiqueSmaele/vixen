@@ -10,6 +10,11 @@ use crate::code_map::{self, Content};
 
 /// The most names looked up at once: more than any conversation shows at a time.
 const MAX_NAMES: usize = 500;
+/// The largest file shown beside the conversation, and so the largest edited there.
+pub(super) const MAX_SHOWN_BYTES: usize = 512 * 1024;
+
+/// Why a larger file isn't shown.
+const TOO_LARGE: &str = "This file is too large to show here.";
 
 /// One of the task's files as it is now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
@@ -107,7 +112,8 @@ pub(super) fn read(folder: &Path, path: String) -> AgentFile {
     };
     let (text, problem) = match content {
         Content::Unreadable => problem(&gone(&path)),
-        Content::TooBig => problem("This file is too large to show here."),
+        Content::TooBig => problem(TOO_LARGE),
+        Content::Text(bytes) if bytes.len() > MAX_SHOWN_BYTES => problem(TOO_LARGE),
         Content::Text(bytes) if bytes.contains(&0) => problem("This file isn't text."),
         Content::Text(bytes) => match String::from_utf8(bytes) {
             Ok(text) => (Some(text), None),
@@ -180,5 +186,15 @@ mod tests {
         assert_eq!(read(&test.repo, "routes/web.php".into()).text.as_deref(), Some("<?php\n"));
         let picture = read(&test.repo, "logo.png".into());
         assert_eq!((picture.text, picture.problem.as_deref()), (None, Some("This file isn't text.")));
+    }
+
+    #[test]
+    fn a_file_larger_than_is_shown_says_so_though_the_code_map_reads_it() {
+        let test = repo("files-large");
+        std::fs::write(test.repo.join("most.rs"), "x".repeat(MAX_SHOWN_BYTES)).unwrap();
+        std::fs::write(test.repo.join("large.rs"), "x".repeat(MAX_SHOWN_BYTES + 1)).unwrap();
+        assert_eq!(read(&test.repo, "most.rs".into()).problem, None);
+        let large = read(&test.repo, "large.rs".into());
+        assert_eq!((large.text, large.problem.as_deref()), (None, Some("This file is too large to show here.")));
     }
 }
