@@ -960,6 +960,51 @@ function stackChoiceShown(agents: AgentView[], projectId: string, choice: string
     return stackable(agents, projectId).some((agent) => agent.id === choice) ? choice : null;
 }
 
+/** What discarding a task deletes, as HTML: a branch that was there before the task stays. */
+export function discardNote(agent: Pick<AgentView, 'branch' | 'existing_branch'>): string {
+    const branch = `<code>${escapeHtml(agent.branch)}</code>`;
+    return agent.existing_branch
+        ? `Its worktree and changes that aren't committed are deleted. This can't be undone. The branch ${branch} stays, with its commits.`
+        : `Its worktree, the branch ${branch} and every change on it are deleted. This can't be undone.`;
+}
+
+/** What deleting an archived task deletes, as HTML. */
+export function deleteNote(task: Pick<AgentView, 'branch' | 'existing_branch'>): string {
+    const branch = `<code>${escapeHtml(task.branch)}</code>`;
+    return task.existing_branch
+        ? `Its conversation and changes that weren't committed are deleted. This can't be undone. The branch ${branch} stays, with its commits.`
+        : `Its branch ${branch}, every change on it and its conversation are deleted. This can't be undone.`;
+}
+
+/** A pull request on GitHub that a message links to. */
+export interface PullRequestLink {
+    url: string;
+    number: number;
+}
+
+/** The first pull request `text` links to in one of `repositories`, the project's own on GitHub. */
+export function pullRequestIn(text: string, repositories: string[]): PullRequestLink | null {
+    for (const [, repository, number] of text.matchAll(/https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/gi)) {
+        const known = repository.toLowerCase();
+        if (repositories.includes(known)) return { url: `https://github.com/${known}/pull/${number}`, number: Number(number) };
+    }
+    return null;
+}
+
+/** What the next task's work goes on, for `create_agent`: a pull request's branch, one picked, or neither for a new branch. */
+export function workOn(
+    link: PullRequestLink | null,
+    dismissed: string | null,
+    base: string | null,
+    onBase: boolean,
+    stacked: boolean,
+): { pullRequest: string | null; onBranch: string | null } {
+    // Building on another task gives it a branch of its own.
+    if (stacked) return { pullRequest: null, onBranch: null };
+    if (link && link.url !== dismissed) return { pullRequest: link.url, onBranch: null };
+    return { pullRequest: null, onBranch: onBase ? base : null };
+}
+
 /** The task picked to wait for, while the composer still shows it as a choice; else none. */
 function afterChoiceShown(agents: AgentView[], projectId: string, choice: string | null): string | null {
     return followable(agents, projectId).some((agent) => agent.id === choice) ? choice : null;

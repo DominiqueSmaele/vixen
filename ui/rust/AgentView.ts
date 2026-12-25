@@ -59,6 +59,11 @@ after: string | null, project_id: string, title: string, branch: string, worktre
  */
 start_from: string | null, 
 /**
+ * `branch` was there before the task, such as a pull request's: Vixen never deletes,
+ * renames or rebases it. False in agents saved before tasks could work on one.
+ */
+existing_branch: boolean, 
+/**
  * Empty until the worktree exists.
  */
 base_commit: string, session_id: string | null, status: AgentStatus, error: string | null, cost_usd: number, 

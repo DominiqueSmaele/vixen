@@ -597,8 +597,22 @@ pub fn uncommit(worktree: &Path, commit: &str, branch: &str) -> Option<String> {
     Some(format!("Its work is committed on {branch}, so nothing is lost."))
 }
 
-/// Replay the agent's branch onto `target` and fast-forward the main checkout to it.
-pub fn merge(repo: &Path, worktree: &Path, branch: &str, target: &str) -> Result<(), String> {
+/// Merge `base_branch` into the worktree's branch, for a branch whose commits others may have,
+/// which is never rebased. On a conflict nothing changes and the error names the files.
+/// Returns the commit of `base_branch` it took in.
+pub fn merge_base_in(worktree: &Path, base_branch: &str) -> Result<String, String> {
+    if let Err(error) = run(worktree, &["merge", "--no-edit", base_branch]) {
+        let conflicted = run(worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+        let _ = run(worktree, &["merge", "--abort"]);
+        let files: Vec<&str> = conflicted.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        return Err(if files.is_empty() { format!("It conflicts with {base_branch}.\n\n{error}") } else { format!("It conflicts with {base_branch} in {}.", files.join(", ")) });
+    }
+    Ok(run(worktree, &["rev-parse", base_branch])?.trim().to_string())
+}
+
+/// Replay the agent's branch onto `target` and fast-forward the main checkout to it. With
+/// `keep_commits`, for a branch others may have, it takes `target` in with a merge instead.
+pub fn merge(repo: &Path, worktree: &Path, branch: &str, target: &str, keep_commits: bool) -> Result<(), String> {
     check_worktree(worktree, branch)?;
     let checked_out = current_branch(repo)?;
     if checked_out != target {
@@ -607,7 +621,7 @@ pub fn merge(repo: &Path, worktree: &Path, branch: &str, target: &str) -> Result
 
     // A branch with merges of its own, such as a lead's of its workers, takes `target` in with a
     // merge: rebasing would flatten them, losing what only a merge changed.
-    if has_merges(worktree, target)? {
+    if keep_commits || has_merges(worktree, target)? {
         if let Err(error) = run(worktree, &["merge", "--no-edit", target]) {
             let _ = run(worktree, &["merge", "--abort"]);
             return Err(format!("The branch conflicts with '{target}'. Ask the agent to merge '{target}' into its branch and resolve it.\n\n{error}"));
@@ -731,6 +745,21 @@ pub fn add_worktree(repo: &Path, worktree: &Path, branch: &str) -> Result<String
     run(repo, &["worktree", "add", &worktree_arg, branch])?;
     drop(changing);
     Ok(run(worktree, &["rev-parse", "HEAD"])?.trim().to_string())
+}
+
+/// The folder of the worktree that has `branch` checked out, the main checkout included.
+pub fn checked_out_at(repo: &Path, branch: &str) -> Result<Option<PathBuf>, String> {
+    let list = run(repo, &["worktree", "list", "--porcelain"])?;
+    let wanted = format!("branch refs/heads/{branch}");
+    let mut folder = None;
+    for line in list.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            folder = Some(PathBuf::from(path));
+        } else if line == wanted {
+            return Ok(folder);
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the repository has a local branch of this name.
@@ -999,7 +1028,7 @@ pub mod tests {
         run(&test.repo, &["add", "."]).unwrap();
         run(&test.repo, &["commit", "--quiet", "-m", "Other"]).unwrap();
 
-        merge(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        merge(&test.repo, &worktree, "vixen/one", "main", false).unwrap();
 
         assert!(test.repo.join("feature.txt").exists());
         let log = run(&test.repo, &["log", "--format=%s"]).unwrap();
@@ -1034,7 +1063,7 @@ pub mod tests {
     fn merging_a_leads_branch_keeps_what_only_its_merges_changed() {
         let test = TestRepo::new("merge-lead-merges");
         let worktree = lead_with_a_merge(&test, Some("resolved in the merge\n"));
-        merge(&test.repo, &worktree, "vixen/lead", "main").unwrap();
+        merge(&test.repo, &worktree, "vixen/lead", "main", false).unwrap();
         for file in ["lead.txt", "worker.txt", "main.txt"] {
             assert!(test.repo.join(file).exists(), "{file}");
         }
@@ -1111,7 +1140,7 @@ pub mod tests {
         std::fs::write(test.repo.join("readme.md"), "main version\n").unwrap();
         run(&test.repo, &["commit", "--quiet", "-am", "Main edit"]).unwrap();
 
-        let error = merge(&test.repo, &worktree, "vixen/one", "main").unwrap_err();
+        let error = merge(&test.repo, &worktree, "vixen/one", "main", false).unwrap_err();
         assert!(error.contains("conflicts"), "{error}");
         assert_eq!(std::fs::read_to_string(test.repo.join("readme.md")).unwrap(), "main version\n");
         assert_eq!(std::fs::read_to_string(worktree.join("readme.md")).unwrap(), "agent version\n");
@@ -1124,7 +1153,7 @@ pub mod tests {
         create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
         run(&test.repo, &["checkout", "--quiet", "-b", "experiment"]).unwrap();
 
-        let error = merge(&test.repo, &worktree, "vixen/one", "main").unwrap_err();
+        let error = merge(&test.repo, &worktree, "vixen/one", "main", false).unwrap_err();
         assert!(error.contains("'experiment'"), "{error}");
     }
 

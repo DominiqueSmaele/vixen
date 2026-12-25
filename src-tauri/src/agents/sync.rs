@@ -157,11 +157,18 @@ impl AgentManager {
             }
             _ => {}
         }
-        let (worktree, branch, base) = (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone());
+        let (worktree, branch, base, existing) = (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.existing_branch);
         let outcome = tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
             // A worktree off its branch isn't a conflict to resolve: that's said as it is.
             git::check_worktree(&worktree, &branch)?;
-            Ok(git::rebase_onto(&worktree, &branch, &base))
+            if !existing {
+                return Ok(git::rebase_onto(&worktree, &branch, &base));
+            }
+            // Others may have its commits, so it isn't rebased; a merge could mix with work that isn't committed.
+            if git::has_uncommitted_changes(&worktree)? {
+                return Err(format!("This branch was there before the task, so {base} is merged into it. Commit its changes first, then update."));
+            }
+            Ok(git::merge_base_in(&worktree, &base))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -169,7 +176,11 @@ impl AgentManager {
             Ok(commit) => commit,
             Err(error) => return Err(format!("{error} Nothing was changed. Ask the agent to update and resolve the conflicts.")),
         };
-        let text = format!("Updated from {}: this work now sits on top of its latest commit.", agent.base_branch);
+        let text = if existing {
+            format!("Merged the latest {} into this branch.", agent.base_branch)
+        } else {
+            format!("Updated from {}: this work now sits on top of its latest commit.", agent.base_branch)
+        };
         let index = self.update(id, |saved| {
             saved.agent.base_commit = new_base;
             saved.agent.behind = 0;

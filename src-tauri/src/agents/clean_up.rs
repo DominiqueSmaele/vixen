@@ -212,6 +212,10 @@ fn work_at_risk(agent: &Agent, project: Option<&Project>, ask: bool) -> Option<S
     if !is_empty {
         return Some(format!("There are still files in {}.", agent.worktree.display()));
     }
+    // Its branch was there before it, and stays.
+    if agent.existing_branch {
+        return None;
+    }
     let Some(project) = project else { return Some("Vixen can't find its project, so it can't check its work.".into()) };
     // One built on another task has that task's branch as its base, also once its work is in the project's.
     let bases = [agent.base_branch.as_str(), project.base_branch.as_str()];

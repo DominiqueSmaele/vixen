@@ -161,6 +161,7 @@ impl AgentManager {
             worktree,
             base_branch: source.base_branch.clone(),
             start_from: source.start_from.clone(),
+            existing_branch: false,
             base_commit: String::new(),
             session_id,
             status: AgentStatus::Preparing,

@@ -55,8 +55,9 @@ fn parents(name: &str) -> impl Iterator<Item = &str> {
 
 /// Whether Vixen made `agent`'s branch. A task that only looked, or never got its worktree, just
 /// has the name set aside: a branch of that name is the user's, and is never deleted with it.
+/// Nor is one that was there before the task.
 pub(super) fn made_its_branch(agent: &Agent) -> bool {
-    agent.branch.starts_with(DEFAULT_PREFIX) || !agent.base_commit.is_empty() || agent.worktree.join(".git").exists()
+    !agent.existing_branch && (agent.branch.starts_with(DEFAULT_PREFIX) || !agent.base_commit.is_empty() || agent.worktree.join(".git").exists())
 }
 
 /// Whether `branch` was made for a task: one of `of_tasks`, or an older one whose task is gone.
@@ -92,9 +93,15 @@ impl Taken {
 
 impl AgentManager {
     /// The branches made for tasks of project `id`, archived ones too, whatever their prefix.
+    /// Not those that were there before their task: they stay the user's to pick.
     pub(super) fn task_branches(&self, id: &str) -> HashSet<String> {
         let agents = self.agents.lock().unwrap();
-        agents.values().map(|saved| &saved.agent).filter(|agent| agent.project_id == id && !agent.base_commit.is_empty()).map(|agent| agent.branch.clone()).collect()
+        agents
+            .values()
+            .map(|saved| &saved.agent)
+            .filter(|agent| agent.project_id == id && !agent.base_commit.is_empty() && !agent.existing_branch)
+            .map(|agent| agent.branch.clone())
+            .collect()
     }
 
     /// The prefix new branches get, and the names they can't have in `project`; those set aside
