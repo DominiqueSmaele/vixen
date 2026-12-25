@@ -195,6 +195,7 @@ impl AgentManager {
             writers: source.writers.iter().filter(|writer| writer.from < cut).cloned().collect(),
             note,
             interrupted: false,
+            continuing: None,
             limit_wait: None,
             // Its conversation is in the source's account.
             claude_account: source.claude_account.clone(),
@@ -205,6 +206,7 @@ impl AgentManager {
             merged: false,
             // The issue is the source's to close.
             closes: None,
+            reads_issue: super::tickets::Reading::default(),
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             // Built on the same task: it moves with the source when that task leaves.
@@ -225,7 +227,7 @@ impl AgentManager {
             super::write_atomically_or_log(&self.history_file(&fork_id), &json);
         }
 
-        let saved = Saved { agent, transcript, savings, claude_total, background: None };
+        let saved = Saved { agent, transcript, savings, claude_total, background: None, viewed: std::collections::BTreeMap::new() };
         self.persist(&saved);
         let created = self.view(&saved, false);
         self.agents.lock().unwrap().insert(fork_id.clone(), saved);
@@ -285,7 +287,7 @@ impl AgentManager {
     /// A copied entry's images, copied too, so they stay when the source is discarded.
     fn adopt_images(&self, entry: Entry, from: &str, to: &str) -> Entry {
         match entry {
-            Entry::User { text, images } => Entry::User { text, images: images.iter().map(|path| self.adopt_image(path, from, to)).collect() },
+            Entry::User { text, images, typed_by_user } => Entry::User { text, images: images.iter().map(|path| self.adopt_image(path, from, to)).collect(), typed_by_user },
             Entry::Tool { id, name, summary, input, output, is_error, image, compared } => {
                 Entry::Tool { id, name, summary, input, output, is_error, image: image.map(|path| self.adopt_image(&path, from, to)), compared }
             }
@@ -450,7 +452,7 @@ mod tests {
     use super::*;
 
     fn user(text: &str) -> Entry {
-        Entry::User { text: text.into(), images: Vec::new() }
+        Entry::User { text: text.into(), images: Vec::new(), typed_by_user: None }
     }
 
     fn reply(text: &str) -> Entry {

@@ -913,6 +913,32 @@ test('opening the usage card keeps the window’s content', async () => {
     expect(await page.visible('#usage-card')).toBe(false);
 });
 
+test('a limit clicked in the menu bar opens the usage card, or the history without one', async () => {
+    const page = await open();
+    await page.emit('navigate', 'usage');
+    await page.waitFor(`!document.querySelector('#usage-card').hidden`, 'the usage card');
+    await page.emit('navigate', 'usage');
+    expect(await page.visible('#usage-card'), 'a second click leaves it open').toBe(true);
+
+    // Signed out, there's no plan left to show, and nothing was spent.
+    const bare = await open({ usage: null, spending: { since: '2026-12-12', total_usd: 0, projects: [], providers: [], code_map: { tokens: 0, cost_usd: 0 } } });
+    await bare.emit('navigate', 'usage');
+    await bare.waitFor(`document.querySelector('#usage-history')`, 'the usage history');
+});
+
+test('the plan limits in the menu bar are found in Settings and switch off', async () => {
+    const page = await open();
+    await searchSettings(page, 'menu bar usage');
+    expect(await settingsFound(page)).toEqual(['Plan limits in the menu bar']);
+    await page.click('.settings-result');
+    await page.waitFor(`${litRow} === 'Plan limits in the menu bar'`, 'the row to light up');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="usage_in_menu_bar"]').getAttribute('aria-checked')`)).toBe('true');
+    await page.click('[data-toggle-pref="usage_in_menu_bar"]');
+    await page.waitFor(`document.querySelector('[data-toggle-pref="usage_in_menu_bar"]').getAttribute('aria-checked') === 'false'`, 'it to be off');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { usage_in_menu_bar: boolean } };
+    expect(saved.preferences.usage_in_menu_bar).toBe(false);
+});
+
 test('each button in the sidebar footer shows its view', async () => {
     const page = await open();
     for (const view of ['mail', 'webhooks', 'services', 'settings']) {
@@ -1085,6 +1111,140 @@ test('the shell hears the terminal’s size when the window changes while it sta
     const narrow = (await page.box('#terminal-panel .xterm-screen')).width;
     expect(Number(told.cols)).toBe(Math.round((Number(opened.cols) * narrow) / wide));
     expect(Number(told.rows)).toBeLessThan(Number(opened.rows));
+});
+
+/** Open the ready task's browser pane and wait for its page. */
+async function openBrowserPane(page: Page): Promise<void> {
+    await openTask(page, 'ready');
+    await page.click('[data-action="toggle-browser"]');
+    await page.waitFor(`document.querySelector('.browser-page img')?.naturalWidth > 0 && !document.querySelector('.browser-page').hidden`, 'the page’s picture');
+}
+
+/** The mouse and keys passed on to the page so far, in order. */
+const passedOn = `window.vixenFake.callsOf('use_browser_pane').flatMap((call) => call.args.inputs)`;
+
+test('the browser opens the task’s app beside the chat, and passes the mouse and keys on to it', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    expect(await page.visible('#side-panel'), 'it takes the panel’s place').toBe(false);
+    expect((await page.calls('open_browser_pane'))[0]).toMatchObject({ id: 'ready', url: null });
+    expect(await page.eval<string>(`document.querySelector('.browser-address').value`)).toBe('127.0.0.1:8001');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+
+    await page.click('.browser-page');
+    await page.press('h');
+    await page.press('a', { meta: true });
+    await page.type('é');
+    await page.waitFor(`${passedOn}.some((input) => input.kind === 'text')`, 'the text to reach the page');
+    const inputs = await page.eval<{ kind: string; action?: string; down?: boolean; text?: string; commands?: string[] }[]>(passedOn);
+    expect(inputs.filter((input) => input.kind === 'mouse' && input.action !== 'move').map((input) => input.action)).toEqual(['down', 'up']);
+    expect(inputs.filter((input) => input.down).map((input) => input.commands?.[0] ?? input.text)).toEqual(['h', 'selectAll']);
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`), 'nothing is typed in the message').toBe('');
+
+    await page.press('B', { meta: true, shift: true, code: 'KeyB' });
+    await page.waitFor(`!document.querySelector('.browser-panel') && document.querySelector('#side-panel')`, 'the panel to come back');
+});
+
+test('an address typed in the browser opens there, and one that fails says why and can be tried again', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.eval(`window.vixenFake.refuse('open_browser_pane', 'Nothing answers at /cart.', 1)`);
+    await page.eval(`document.querySelector('.browser-address').select()`);
+    await page.click('.browser-address');
+    await page.eval(`document.querySelector('.browser-address').select()`);
+    await page.type('/cart');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.browser-note')?.innerText.includes('Nothing answers at /cart.')`, 'the reason');
+    expect(await page.eval(`document.querySelector('.browser-address').value`), 'the address that failed, not the page before it').toBe('/cart');
+    await page.click('[data-pane="retry"]');
+    await page.waitFor(`document.querySelector('.browser-address').value === '127.0.0.1:8001/cart'`, 'the page');
+    expect((await page.calls('open_browser_pane')).map((call) => call.url)).toEqual([null, '/cart', '/cart']);
+    expect(await page.visible('.browser-note')).toBe(false);
+});
+
+test('a comment on an element of the page goes to the agent once, with a picture', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.click('[data-pane="pick"]');
+    const box = await page.box('.browser-page');
+    const at = { x: box.x + 60, y: box.y + 118, button: 'left', clickCount: 1 };
+    await page.mouse('mouseMoved', { ...at, button: 'none', clickCount: 0 });
+    await page.waitFor(`!document.querySelector('.browser-outline').hidden`, 'the element to be outlined');
+    expect(await page.text('.browser-outline')).toBe('button.pay');
+    await page.mouse('mousePressed', at);
+    await page.mouse('mouseReleased', at);
+    await page.waitFor(`document.activeElement?.dataset.part === 'comment'`, 'the comment box');
+    expect(await page.eval(`${passedOn}.some((input) => input.action === 'down' || input.action === 'up')`), 'the page isn’t clicked').toBe(false);
+    await page.type('Make it blue');
+    // The task being drawn again loses nothing.
+    await page.click('[data-agent-view="changes"]');
+    await page.click('[data-agent-view="chat"]');
+    expect(await page.eval<string>(`document.querySelector('[data-part="comment"]').value`)).toBe('Make it blue');
+    await page.click('[data-part="comment"]');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('[data-pane="send-comments"]')`, 'Send');
+    await page.eval(
+        `(() => { const send = document.querySelector('[data-pane="send-comments"]'); send.click(); document.querySelector('[data-pane="send-comments"]')?.click(); })()`,
+    );
+    await page.waitFor(`document.querySelector('.browser-comments').hidden`, 'the comment to be sent');
+    const sent = await page.calls('send_to_agent');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ id: 'ready', images: [{ media_type: 'image/jpeg' }] });
+    expect(String(sent[0]?.text)).toContain('1. Make it blue');
+});
+
+test('a dialog of the page waits for the user’s answer', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.eval(`window.vixenFake.page({ dialog: { kind: 'confirm', message: '<b>Delete it?</b>', text: '' } })`);
+    await page.waitFor(`document.querySelector('.browser-dialog')?.innerText.includes('<b>Delete it?</b>')`, 'the question, as text');
+    await page.click('[data-pane="dialog-cancel"]');
+    await page.waitFor(`document.querySelector('.browser-dialog').hidden`, 'the dialog to go');
+    expect(await page.calls('answer_page_dialog')).toMatchObject([{ id: 'ready', accept: false }]);
+});
+
+test('without Vixen’s browser the pane offers the download, then opens the app', async () => {
+    const page = await open({ noBrowser: true });
+    await openTask(page, 'ready');
+    await page.click('[data-action="toggle-browser"]');
+    await page.waitFor(`document.querySelector('[data-pane="download"]')`, 'the offer');
+    expect(await page.calls('open_browser_pane'), 'nothing is downloaded unasked').toEqual([]);
+    await page.click('[data-pane="download"]');
+    await page.waitFor(`document.querySelector('.browser-page img')?.naturalWidth > 0`, 'the app');
+});
+
+test('a page shown wider than the pane still gets clicks where they were made', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.click('[data-pane="size"]');
+    await page.clickText('.context-menu button', 'Desktop');
+    await page.waitFor(`window.vixenFake.callsOf('resize_browser_pane').at(-1)?.args.width === 1280`, 'the page to be laid out wider');
+    await page.waitFor(`document.querySelector('.browser-page img').naturalWidth === 2560`, 'its picture');
+    const box = await page.box('.browser-page');
+    const at = { x: box.x + box.width / 2, y: box.y + 50, button: 'left', clickCount: 1 };
+    await page.mouse('mousePressed', at);
+    await page.mouse('mouseReleased', at);
+    await page.waitFor(`${passedOn}.some((input) => input.action === 'up')`, 'the click');
+    const x = await page.eval<number>(`${passedOn}.find((input) => input.action === 'down').x`);
+    expect(Math.abs(x - 640)).toBeLessThan(2);
+});
+
+test('in the smallest window the browser leaves the chat room, and all its buttons and a comment fit', async () => {
+    const page = await open({}, { width: 940, height: 640, scheme: 'light' });
+    await openBrowserPane(page);
+    await page.click('[data-pane="pick"]');
+    const box = await page.box('.browser-page');
+    const at = { x: box.x + 60, y: box.y + 118, button: 'left', clickCount: 1 };
+    await page.mouse('mousePressed', at);
+    await page.mouse('mouseReleased', at);
+    await page.waitFor(`document.activeElement?.dataset.part === 'comment'`, 'the comment box');
+    expect(
+        await page.eval(
+            `[...document.querySelectorAll('.browser-host button, .browser-host .browser-address')].every((part) => { const box = part.getBoundingClientRect(); return !box.width || (box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight); })`,
+        ),
+    ).toBe(true);
+    expect((await page.box('.composer-dock')).width).toBeGreaterThan(280);
+    expect((await page.box('.browser-address')).width).toBeGreaterThan(80);
 });
 
 test('the terminal of a task that only reads waits for its worktree, then opens', async () => {
@@ -1428,6 +1588,57 @@ test('a schedule is made in Settings, switched off, run at once and removed', as
     await page.waitFor(`document.querySelector('#sch-name')?.value === 'Weekly tidy'`, 'the dialog to open on it');
     await page.clickText('#dialog button', 'Remove');
     await page.waitFor(`!document.querySelector('#settings-schedules')?.innerText.includes('Weekly tidy')`, 'the schedule to go');
+});
+
+test('a trigger is made in Settings with the fields its kind needs, switched off and removed', async () => {
+    const page = await open({}, { width: 1100, height: 900 });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="schedules"]');
+    expect(await page.text('.settings-nav-item.active')).toBe('Automations');
+    await page.click('[data-trigger-new]');
+    await page.waitFor(`!!document.querySelector('#trg-name')`, 'the trigger dialog');
+    expect([await page.visible('#trg-label-field'), await page.visible('#trg-sentry-field'), await page.visible('#trg-outsiders-field')]).toEqual([true, false, true]);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog button', 'Add Trigger');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Give the trigger a name')`, 'a toast to ask for a name');
+    // Seen as expected: the check after each test is for errors nobody expected.
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((shown) => shown.remove())`);
+    await page.eval(`document.querySelector('#trg-name').value = 'Production errors'`);
+
+    await page.pick('trg-when', 'github_review');
+    expect([await page.visible('#trg-label-field'), await page.eval(`document.querySelector('#trg-plan').checked`)], 'a review has no label, and nothing to plan').toEqual([
+        false,
+        false,
+    ]);
+    await page.pick('trg-when', 'sentry_error');
+    expect([await page.visible('#trg-label-field'), await page.visible('#trg-sentry-field'), await page.visible('#trg-outsiders-field')]).toEqual([false, true, false]);
+    expect(await page.eval(`document.querySelector('#trg-prompt').value`)).toBe('Find the cause of this error and fix it.');
+    await page.eval(`document.querySelector('#trg-sentry').value = 'acme/shop'`);
+    await page.clickText('#dialog button', 'Add Trigger');
+    await page.waitFor(`document.querySelector('#settings-triggers')?.innerText.includes('New Sentry errors in acme/shop · shop · nothing started yet')`, 'the trigger to show');
+    const [saved] = await page.calls('save_trigger');
+    expect(saved.trigger).toMatchObject({
+        id: '',
+        name: 'Production errors',
+        project_id: 'shop',
+        when: 'sentry_error',
+        sentry_project: 'acme/shop',
+        plan_first: true,
+        daily_limit: 5,
+        on: true,
+    });
+
+    // It looked on its own, and the row says what went wrong.
+    await page.eval(`window.__TAURI__.core.invoke('list_triggers').then(([trigger]) => { trigger.last_error = 'Sentry <b>refused</b>.'; })`);
+    await page.emit('triggers-changed', null);
+    await page.waitFor(`document.querySelector('#settings-triggers .error-text')?.innerText.includes('failed: Sentry <b>refused</b>.')`, 'why it failed, as text');
+
+    await page.click('[data-trigger-toggle="trigger-1"]');
+    await page.waitFor(`document.querySelector('#settings-triggers')?.innerText.includes('· off')`, 'the trigger to be off');
+    await page.click('[data-trigger-edit="trigger-1"]');
+    await page.waitFor(`document.querySelector('#trg-sentry')?.value === 'acme/shop'`, 'the dialog to open on it');
+    await page.clickText('#dialog button', 'Remove');
+    await page.waitFor(`!document.querySelector('#settings-triggers')?.innerText.includes('Production errors')`, 'the trigger to go');
 });
 
 test('a schedule whose project was removed is only saved once another project is picked', async () => {
@@ -2440,6 +2651,162 @@ test('a long file opened to comment on stays open as the changes are drawn again
     await redrawAfterEdit(page);
     expect(await page.eval<string>('document.activeElement.id')).toBe('comment-input');
     expect(await page.visible('#comment-input')).toBe(true);
+});
+
+/** A changed file whose `lines` were all added. */
+const addedFile = (path: string, ...lines: string[]) => ({
+    path,
+    old_path: null,
+    status: 'added',
+    binary: false,
+    additions: lines.length,
+    deletions: 0,
+    hunks: [{ header: `@@ -0,0 +1,${lines.length} @@`, lines: lines.map((text, index) => ({ kind: 'added', old_number: null, new_number: index + 1, text })) }],
+});
+
+/** Have the worktrees hold these changes. */
+const changeTo = (page: Page, ...files: ReturnType<typeof addedFile>[]) => page.eval(`window.vixenFake.diff(${JSON.stringify(files)})`);
+
+const viewedBox = (path: string) => `[data-viewed-path="${path}"]`;
+
+/** Each changed file, with + for an open one, and its tick if it's viewed. */
+const filesShown = (page: Page) =>
+    page.eval<string[]>(
+        `[...document.querySelectorAll('.diff-file')].map((file) => (file.open ? '+' : '-') + file.querySelector('summary').dataset.path + (file.querySelector('[data-viewed-path]').checked ? ' ✓' : ''))`,
+    );
+
+test('a viewed file folds and is counted, and opens again only once its own changes change', async () => {
+    const page = await open();
+    await changeTo(page, addedFile('cart.js', 'one'), addedFile('mail.js', 'two'), addedFile('pay.js', 'three'));
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.click(viewedBox('cart.js'));
+    await page.click(viewedBox('mail.js'));
+    expect(await filesShown(page)).toEqual(['-cart.js ✓', '-mail.js ✓', '+pay.js']);
+    expect(await page.text('.diff-viewed')).toBe('2 of 3 viewed');
+
+    await changeTo(page, addedFile('cart.js', 'one', 'more'), addedFile('mail.js', 'two'), addedFile('pay.js', 'three'));
+    await redrawAfterEdit(page);
+    expect(await filesShown(page)).toEqual(['+cart.js', '-mail.js ✓', '+pay.js']);
+    expect(await page.text('.diff-viewed')).toBe('1 of 3 viewed');
+
+    await page.click(viewedBox('mail.js'));
+    expect(await filesShown(page), 'unticking opens it').toEqual(['+cart.js', '+mail.js', '+pay.js']);
+    expect((await page.calls('set_file_viewed')).at(-1)).toEqual({ id: 'ready', path: 'mail.js', fingerprint: null });
+});
+
+test('viewed files are each task’s own, and stay over switching tasks and restarting Vixen', async () => {
+    const task = (id: string, title: string) => agent({ id, project_id: 'shop', title, base_commit: 'abc123', changed_files: ['server.js'] });
+    const agents = [task('first', 'Serve the confirmation page'), task('other', 'Tidy the server')];
+    const page = await open({ agents });
+    const showChanges = async (on: Page, id: string) => {
+        await openTask(on, id);
+        await on.click('[data-agent-view="changes"]');
+        await on.waitFor(`document.querySelector('.diff-file')`, 'the changes');
+    };
+    await showChanges(page, 'first');
+    await page.click(viewedBox('server.js'));
+    await showChanges(page, 'other');
+    expect(await filesShown(page)).toEqual(['+server.js']);
+    await showChanges(page, 'first');
+    expect(await filesShown(page)).toEqual(['-server.js ✓']);
+
+    const [saved] = await page.calls('set_file_viewed');
+    await page.close();
+    const again = await open({ agents, viewed: { first: { 'server.js': String(saved?.fingerprint) } } });
+    await showChanges(again, 'first');
+    expect(await filesShown(again)).toEqual(['-server.js ✓']);
+});
+
+test('a file ticked while its changes load again is marked as it was on screen, not as it became', async () => {
+    const page = await open();
+    await changeTo(page, addedFile('cart.js', 'seen'));
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-file')`, 'the changes');
+    const loads = (await page.calls('agent_diff')).length;
+    await page.eval(`window.vixenFake.hold('agent_diff')`);
+    await changeTo(page, addedFile('cart.js', 'not seen'));
+    await page.emit('agent-entry', {
+        agent_id: 'ready',
+        index: 4,
+        entry: { kind: 'tool', id: 't9', name: 'Edit', summary: 'cart.js', input: {}, output: 'Edited', is_error: false },
+    });
+    await page.waitFor(`window.vixenFake.callsOf('agent_diff').length > ${loads}`, 'the changes to load again');
+    await page.click(viewedBox('cart.js'));
+    expect(await filesShown(page)).toEqual(['-cart.js ✓']);
+    const [mark] = await page.calls('set_file_viewed');
+    expect(mark?.fingerprint).toContain('"seen"');
+
+    await page.eval(`window.vixenFake.release('agent_diff')`);
+    await page.waitFor(`document.querySelector('.diff-text')?.innerText === 'not seen'`, 'the new changes');
+    expect(await filesShown(page)).toEqual(['+cart.js']);
+});
+
+test('a mark made while an older answer is on its way isn’t undone by it', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.click(viewedBox('server.js'));
+    await page.click(viewedBox('server.js'));
+    await page.eval(`window.vixenFake.hold('set_file_viewed')`);
+    await page.click(viewedBox('server.js'));
+    await redrawAfterEdit(page);
+    expect(await filesShown(page), 'Rust still answers without the mark').toEqual(['-server.js ✓']);
+    await page.eval(`window.vixenFake.release('set_file_viewed')`);
+});
+
+test('a folded file keeps its unsent comments and says how many there are', async () => {
+    const page = await open();
+    await openCommentBox(page);
+    await page.type('Fine.');
+    await page.press('Enter');
+    expect(await page.visible('.diff-unsent'), 'the comment itself shows').toBe(false);
+    await page.click('[data-comment-side="old"]');
+    await page.type('Why remove this?');
+    await page.click(viewedBox('server.js'));
+    expect(await page.eval<boolean>(`document.querySelector('#comment-input').checkVisibility()`)).toBe(false);
+    expect(await page.text('.diff-unsent')).toBe('2 unsent comments');
+    expect(await page.text('.diff-send')).toBe('Send comment');
+
+    await page.click(viewedBox('server.js'));
+    expect(await page.text('.diff-comment')).toContain('Fine.');
+    expect(await page.eval<string>(`document.querySelector('#comment-input').value`)).toBe('Why remove this?');
+});
+
+test('⇧⌘E marks the files one after another, or the one with the keyboard, which keeps it', async () => {
+    const page = await open();
+    const long = Array.from({ length: 200 }, (_, index) => `line ${index}`);
+    await changeTo(page, addedFile('cart.js', 'one'), addedFile('long.js', ...long), addedFile('pay.js', 'three'));
+    await openTask(page, 'ready');
+    await page.press('E', { meta: true, shift: true });
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-file')`, 'the changes');
+    expect(await filesShown(page), 'nothing is marked from the conversation').toEqual(['+cart.js', '+long.js', '+pay.js']);
+    await page.press('E', { meta: true, shift: true });
+    expect(await filesShown(page)).toEqual(['-cart.js ✓', '+long.js', '+pay.js']);
+
+    await page.eval(`document.querySelector('#agent-body').scrollTop = 2000`);
+    await page.press('E', { meta: true, shift: true });
+    expect(await filesShown(page)).toEqual(['-cart.js ✓', '-long.js ✓', '+pay.js']);
+    expect(await page.visible(viewedBox('long.js'))).toBe(true);
+
+    await page.eval(`document.querySelector('${viewedBox('long.js')}').focus()`);
+    await page.press('E', { meta: true, shift: true });
+    expect(await filesShown(page)).toEqual(['-cart.js ✓', '+long.js', '+pay.js']);
+    expect(await page.eval<string>('document.activeElement.dataset.viewedPath')).toBe('long.js');
+});
+
+test('a file’s menu marks it as viewed', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.rightClick('.diff-file summary');
+    await page.clickText('.context-item', 'Mark as Viewed');
+    expect(await filesShown(page)).toEqual(['-server.js ✓']);
+    await page.rightClick('.diff-file summary');
+    await page.clickText('.context-item', 'Mark as Not Viewed');
+    expect(await filesShown(page)).toEqual(['+server.js']);
 });
 
 test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
@@ -4492,6 +4859,50 @@ test('clicking /model opens the model menu and leaves it open', async () => {
     expect(await page.visible('#model-slot .model-menu')).toBe(true);
 });
 
+test('tasks interrupted when Vixen closed are continued together from the sidebar', async () => {
+    const cut = ['One', 'Two', 'Three'].map((title) => agent({ id: title, project_id: 'shop', title, interrupted: true, base_commit: 'abc' }));
+    const held = agent({ id: 'held', project_id: 'shop', title: 'Aside', interrupted: true, on_hold: { at: new Date().toISOString(), until: null } });
+    const cantContinue = 'Couldn’t continue “Aside” (on hold).';
+    const page = await open({ agents: [...cut, held], transcripts: { One: [], Two: [], Three: [] }, cantContinue }, { width: 1000, height: 700 });
+    expect(await page.text('#continue-all')).toContain('3 tasks were interrupted');
+    expect(await page.clipped('#task-pane')).toEqual([]);
+
+    // Twice before the first is answered: asked once.
+    await page.eval(`window.vixenFake.hold('continue_all_agents')`);
+    await page.click('[data-action="continue-all"]');
+    await page.click('[data-action="continue-all"]');
+    expect(await page.calls('continue_all_agents')).toHaveLength(1);
+    await page.eval(`window.vixenFake.release('continue_all_agents')`);
+
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('“Aside” (on hold)')`, 'which couldn’t go on');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    expect(await page.visible('#continue-all')).toBe(false);
+    expect(await page.text('.task-card[data-agent="Two"] .card-status')).toContain('Waiting');
+
+    await page.click('.task-card[data-agent="Two"]');
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Continues when another agent finishes')`, 'what it waits for');
+    await page.click('[data-action="continue"]');
+    expect(await page.calls('continue_agent')).toEqual([{ id: 'Two' }]);
+});
+
+test('⌘K continues interrupted tasks together, and with only one its own button is enough', async () => {
+    const cut = (id: string) => agent({ id, project_id: 'shop', title: `Task ${id}`, interrupted: true });
+    const page = await open({ agents: [cut('a')], transcripts: { a: [], b: [] } });
+    expect(await page.visible('#continue-all')).toBe(false);
+    await page.press('k', { meta: true });
+    await page.type('continue all');
+    await page.waitFor(`document.querySelector('.palette-empty')`, 'nothing to offer');
+    await page.press('Escape');
+
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(cut('b'))})`);
+    await page.waitFor(`!document.querySelector('#continue-all').hidden`, 'the offer');
+    await page.press('k', { meta: true });
+    await page.type('continue all');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Continue all 2 interrupted tasks')`, 'the item');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('continue_all_agents').length === 1`, 'them to be continued');
+});
+
 test('a task the Claude limit stopped says when it goes on, and can go on now or not at all', async () => {
     const until = Math.floor(Date.now() / 1000) + 3600;
     const stopped = agent({ id: 'stopped', project_id: 'shop', title: 'Work all night', limit_wait: { until, whole_plan: true } });
@@ -5130,9 +5541,29 @@ const fullSettings = (phone: 'ntfy' | 'pushover', update: Scenario['update'] = {
             last_skipped: null,
         },
     ],
+    triggers: [
+        {
+            id: 'bugs',
+            name: 'Fix reported bugs',
+            project_id: 'shop',
+            prompt: 'zqx prompt',
+            when: 'github_issue',
+            label: 'zqx',
+            sentry_project: '',
+            outsiders: false,
+            plan_first: true,
+            daily_limit: 5,
+            on: true,
+            last_run: null,
+            last_error: 'zqx went wrong',
+            waiting: 0,
+            left_alone: 0,
+        },
+    ],
     settings: {
         search_services: [searchService('brave', 'Brave', 'zqxb'), searchService('tavily', 'Tavily')],
         linear_key_hint: 'zqxl',
+        sentry_token_hint: 'zqxs',
         phone: { ntfy: { hint: 'ntfy.sh/…zqx', error: '' }, pushover: { hint: '…zqx', error: 'zqx was refused.' } },
         relay: { host: 'smtp.zqx.com', port: 587, security: 'tls', username: 'zqx-user', from: 'zqx@example.com', last_to: 'zqx@example.com' },
         relay_password: true,
@@ -5595,4 +6026,88 @@ test('archiving the task closes the overlay and lists its side conversation as a
     await page.waitFor(`document.querySelector('#side-chat').hidden`, 'the overlay to close');
     await openTask(page, 'aside');
     expect(await page.text('.crumb-title')).toBe('Why two tables?');
+});
+
+/** What the open task's message box holds. */
+const messageTyped = (page: Page) => page.eval<string>(`document.querySelector('#agent-input').value`);
+
+const sentBefore: Entry[] = [
+    { kind: 'user', text: 'Build the cart.', typed_by_user: true },
+    { kind: 'user', text: 'Add coupons:\n- by code\n- by date', typed_by_user: true },
+    { kind: 'user', text: 'Also cover the empty cart.', typed_by_user: false },
+    { kind: 'user', text: '/review the coupons', typed_by_user: true },
+    { kind: 'user', text: '[GitHub] News on your pull request', typed_by_user: false },
+];
+
+test('↑ and ↓ in an empty message box step through what the user sent, and Enter sends the one shown', async () => {
+    const cart = agent({ id: 'cart', project_id: 'shop', title: 'Build the cart', base_commit: 'abc' });
+    const page = await open({ agents: [cart], transcripts: { cart: sentBefore } });
+    await openTask(page, 'cart');
+    await page.click('#agent-input');
+    const steps: string[] = [];
+    for (const key of ['ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowDown']) {
+        await page.press(key);
+        steps.push(await messageTyped(page));
+    }
+    const coupons = 'Add coupons:\n- by code\n- by date';
+    expect(steps).toEqual(['/review the coupons', coupons, 'Build the cart.', 'Build the cart.', coupons, '/review the coupons', '']);
+    expect(await page.visible('.command-menu'), 'a recalled command opens no menu').toBe(false);
+    expect(await page.calls('send_to_agent'), 'stepping sends nothing').toEqual([]);
+
+    await page.press('ArrowUp');
+    await page.press('ArrowUp');
+    // Drawn again with the worktree panel, the box keeps what it shows.
+    await page.click('[data-action="toggle-panel"]');
+    expect(await messageTyped(page)).toBe(coupons);
+    await page.click('#agent-input');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to be sent');
+    expect(await page.calls('send_to_agent')).toEqual([{ id: 'cart', text: coupons, images: [] }]);
+    expect(await messageTyped(page), 'the box empties').toBe('');
+    await page.click('[data-action="toggle-panel"]');
+    expect(await messageTyped(page), 'and stays empty').toBe('');
+});
+
+test('an edited or typed message keeps the arrows for the caret, and another task has its own messages', async () => {
+    const cart = agent({ id: 'cart', project_id: 'shop', title: 'Build the cart', base_commit: 'abc' });
+    const footer = agent({ id: 'footer', project_id: 'shop', title: 'Fix the footer', base_commit: 'abc' });
+    const page = await open({ agents: [cart, footer], transcripts: { cart: sentBefore, footer: [{ kind: 'user', text: 'Fix the footer.' }] } });
+    await openTask(page, 'cart');
+    await page.click('#agent-input');
+    await page.press('ArrowUp');
+    await page.press('ArrowUp');
+
+    // Left while a message is recalled: neither task keeps it.
+    await openTask(page, 'footer');
+    await page.waitFor(`document.querySelector('.crumb-title')?.textContent === 'Fix the footer'`, 'the other task');
+    expect(await messageTyped(page)).toBe('');
+    await page.click('#agent-input');
+    await page.press('ArrowUp');
+    expect(await messageTyped(page)).toBe('Fix the footer.');
+    await openTask(page, 'cart');
+    await page.waitFor(`document.querySelector('.crumb-title')?.textContent === 'Build the cart'`, 'the first task again');
+    expect(await messageTyped(page), 'no draft was made of it').toBe('');
+
+    await page.click('#agent-input');
+    await page.press('ArrowUp');
+    await page.press('ArrowUp');
+    await page.type('!');
+    const edited = 'Add coupons:\n- by code\n- by date!';
+    const caret = `document.querySelector('#agent-input').selectionStart`;
+    await page.press('ArrowUp');
+    expect(await messageTyped(page), 'the edited message stays').toBe(edited);
+    expect(await page.eval<number>(caret), 'and the caret moves up a line').toBeLessThan(edited.length);
+    await page.press('ArrowDown');
+    await page.press('ArrowDown');
+    expect(await messageTyped(page)).toBe(edited);
+
+    // Once edited it is a draft like any other.
+    await openTask(page, 'footer');
+    await page.waitFor(`document.querySelector('.crumb-title')?.textContent === 'Fix the footer'`, 'the other task');
+    await openTask(page, 'cart');
+    await page.waitFor(`document.querySelector('#agent-input')?.value === ${JSON.stringify(edited)}`, 'the draft to be kept');
+
+    await page.press('/', { meta: true });
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the list of shortcuts');
+    expect(await page.text('#dialog-body')).toContain('In an empty message box, ↑ and ↓ bring back what you sent.');
 });

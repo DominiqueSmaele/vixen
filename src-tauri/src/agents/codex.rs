@@ -20,7 +20,7 @@
 
 use super::cli::{self, CODEX, Launching, McpAccess, Protocol, Reply, Setup};
 use super::cli_updates::Lease;
-use super::stream::{Context, Event, Tokens, truncate};
+use super::stream::{Context, Event, Tokens, Usage, Window, truncate};
 use super::{AgentManager, Runtime};
 use crate::engine::{Input, Message};
 use serde_json::{Map, Value, json};
@@ -365,6 +365,7 @@ impl Codex {
                 self.count(&params["tokenUsage"]);
                 Reply::events(context(&params["tokenUsage"], self.setup.compact_at).into_iter().collect())
             }
+            "account/rateLimits/updated" => Reply::events(plan_usage(&params["rateLimits"]).into_iter().collect()),
             "error" if params["willRetry"] != true => {
                 self.told_error = true;
                 Reply::events(vec![Event::Notice { text: error_text(&params["error"]), is_error: true }])
@@ -592,6 +593,29 @@ fn tokens(usage: &Value) -> Tokens {
     }
 }
 
+/// How long a session's window lasts, in minutes: five hours, give or take.
+const SESSION_MINUTES: std::ops::RangeInclusive<i64> = 240..=360;
+/// How long a week's window lasts, in minutes, give or take.
+const WEEK_MINUTES: std::ops::RangeInclusive<i64> = 9_000..=11_000;
+/// The id Codex gives the whole plan's limits; other ids are one model's own quota.
+const WHOLE_PLAN: &str = "codex";
+
+/// The plan's session and weekly limits in a `rateLimits` report, told apart by how long they
+/// last: some plans have only one. None when it holds neither, as with an API key.
+fn plan_usage(limits: &Value) -> Option<Event> {
+    if limits["limitId"].as_str().is_some_and(|id| id != WHOLE_PLAN) {
+        return None;
+    }
+    let window = |minutes: std::ops::RangeInclusive<i64>| {
+        let found = [&limits["primary"], &limits["secondary"]].into_iter().find(|window| window["windowDurationMins"].as_i64().is_some_and(|length| minutes.contains(&length)))?;
+        let utilization = (found["usedPercent"].as_f64()? / 100.0).clamp(0.0, 1.0);
+        let status = if utilization >= 1.0 { "rejected" } else { "allowed" };
+        Some(Window { utilization, resets_at: found["resetsAt"].as_i64()?, status: status.into(), reported_at: None })
+    };
+    let usage = Usage { session: window(SESSION_MINUTES), weekly: window(WEEK_MINUTES) };
+    (usage.session.is_some() || usage.weekly.is_some()).then_some(Event::CodexUsage(usage))
+}
+
 /// How full the thread is after its latest request. Codex summarizes it at `compact_at`, or as
 /// it nears the model's window when that is smaller.
 fn context(usage: &Value, compact_at: u64) -> Option<Event> {
@@ -753,6 +777,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn the_plans_windows_are_told_apart_by_length_and_a_models_own_quota_is_left_out() {
+        let window = |percent: f64, minutes: Value, resets_at: Value| json!({ "usedPercent": percent, "windowDurationMins": minutes, "resetsAt": resets_at });
+        let read = |limits: Value| ready(setup()).read(&json!({ "method": "account/rateLimits/updated", "params": { "rateLimits": limits } })).events;
+        let known = |utilization: f64, resets_at: i64, status: &str| Some(Window { utilization, resets_at, status: status.into(), reported_at: None });
+
+        let both = json!({ "limitId": "codex", "primary": window(25.0, json!(300), json!(100)), "secondary": window(100.0, json!(10080), json!(900)) });
+        assert_eq!(read(both), [Event::CodexUsage(Usage { session: known(0.25, 100, "allowed"), weekly: known(1.0, 900, "rejected") })]);
+        // Some plans have only a week, which then comes first.
+        let week = json!({ "limitId": null, "primary": window(50.0, json!(10080), json!(900)), "secondary": null });
+        assert_eq!(read(week), [Event::CodexUsage(Usage { session: None, weekly: known(0.5, 900, "allowed") })]);
+
+        assert!(read(json!({ "limitId": "codex_other", "primary": window(90.0, json!(300), json!(100)) })).is_empty());
+        assert!(read(json!({ "primary": window(90.0, json!(43200), json!(100)), "secondary": window(90.0, json!(300), json!(null)) })).is_empty(), "a month, and no reset");
+        assert!(read(json!({ "primary": null, "secondary": null })).is_empty(), "an API key has no plan");
     }
 
     #[test]

@@ -3,10 +3,11 @@
 //! messages, uncaught errors, failed requests) until the agent reads it.
 
 use super::cdp::{Connection, Event};
+use super::pane::Pane;
 use super::snapshot;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -97,6 +98,8 @@ pub struct Page {
     activity: Arc<Mutex<Activity>>,
     changed: Arc<Notify>,
     last_used: Mutex<Instant>,
+    /// What the user sees of it, when it's the tab of a browser pane rather than an agent's.
+    pane: Arc<OnceLock<Arc<Pane>>>,
 }
 
 impl Page {
@@ -133,6 +136,7 @@ impl Page {
             })),
             changed: Arc::new(Notify::new()),
             last_used: Mutex::new(Instant::now()),
+            pane: Arc::new(OnceLock::new()),
         });
         page.watch(connection.listen(&session));
         if let Err(error) = page.set_up(user_agent).await {
@@ -153,8 +157,21 @@ impl Page {
         Ok(())
     }
 
-    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+    pub(super) async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.connection.call(Some(&self.session), method, params).await
+    }
+
+    /// Make this the tab of a browser pane: from now on the user sees it and answers its dialogs.
+    pub fn show(&self) -> Arc<Pane> {
+        self.pane.get_or_init(|| Pane::new(self.connection.clone(), self.session.clone(), self.target.clone())).clone()
+    }
+
+    pub(super) fn pane(&self) -> Option<Arc<Pane>> {
+        self.pane.get().cloned()
+    }
+
+    pub(super) fn target(&self) -> &str {
+        &self.target
     }
 
     pub fn is_closed(&self) -> bool {
@@ -165,7 +182,7 @@ impl Page {
         self.last_used.lock().unwrap().elapsed()
     }
 
-    fn touch(&self) {
+    pub(super) fn touch(&self) {
         *self.last_used.lock().unwrap() = Instant::now();
     }
 
@@ -175,13 +192,16 @@ impl Page {
         let _ = self.connection.call(None, "Target.disposeBrowserContext", json!({ "browserContextId": self.context })).await;
     }
 
-    /// Keep track of what the page does, and accept the dialogs it opens so it never hangs on one.
+    /// Keep track of what the page does, and accept the dialogs it opens so it never hangs on one,
+    /// unless the user is there to answer them.
     fn watch(&self, mut events: tokio::sync::mpsc::UnboundedReceiver<Event>) {
         let (activity, changed, target) = (self.activity.clone(), self.changed.clone(), self.target.clone());
-        let (connection, session) = (self.connection.clone(), self.session.clone());
+        let (connection, session, shown) = (self.connection.clone(), self.session.clone(), self.pane.clone());
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
-                if event.method == "Page.javascriptDialogOpening" {
+                if let Some(pane) = shown.get() {
+                    pane.note(&event);
+                } else if event.method == "Page.javascriptDialogOpening" {
                     let (connection, session) = (connection.clone(), session.clone());
                     tokio::spawn(async move {
                         let _ = connection.call(Some(&session), "Page.handleJavaScriptDialog", json!({ "accept": true })).await;
@@ -189,6 +209,10 @@ impl Page {
                 }
                 record(&mut activity.lock().unwrap(), &target, &event);
                 changed.notify_waiters();
+            }
+            // No more events: the tab closed, or the browser stopped.
+            if let Some(pane) = shown.get() {
+                pane.end();
             }
         });
     }
