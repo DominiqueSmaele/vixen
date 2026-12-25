@@ -24,6 +24,7 @@ pub mod comparison;
 pub mod diff;
 pub mod disk;
 pub mod environment;
+pub mod events;
 pub mod existing_branch;
 pub mod files;
 mod fork;
@@ -410,6 +411,10 @@ pub struct Agent {
     /// The line that closes the issue it started from, for its pull request's description.
     #[serde(default)]
     pub closes: Option<String>,
+    /// How much of an issue its first message links to it reads. Older tasks read all of it.
+    #[serde(default)]
+    #[ts(skip)]
+    pub reads_issue: tickets::Reading,
     /// How it fares with its project's check.
     #[serde(default)]
     pub check: check::CheckState,
@@ -496,6 +501,8 @@ pub struct Picks {
     pub images: Vec<Upload>,
     /// Work on this branch rather than on a new one. `create_on` makes it ready.
     pub existing: Option<existing_branch::Existing>,
+    /// How much of an issue the message links to the task reads.
+    pub reads_issue: tickets::Reading,
 }
 
 /// The branches a new agent can start from.
@@ -835,6 +842,8 @@ pub struct AgentOptions {
     pub auto_start_dev_servers: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
+    /// Sentry, for triggers that start tasks from its errors.
+    pub sentry: Option<events::Sentry>,
     /// Agents' apps report what they did on each request, and agents read it.
     pub runtime_context: bool,
     /// Look for newer coding CLIs in the background, and install them while nothing uses them.
@@ -879,6 +888,7 @@ impl Default for AgentOptions {
             tell_conflicts: true,
             auto_start_dev_servers: false,
             linear: None,
+            sentry: None,
             runtime_context: false,
             update_coding_tools: false,
             writing: writing::Writing::default(),
@@ -1412,7 +1422,7 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, existing } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, existing, reads_issue } = picks;
         // Built on another task: its branch, with its work so far committed, is where this one starts.
         let below = match stacked_on.filter(|id| !id.is_empty()) {
             Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
@@ -1536,6 +1546,7 @@ impl AgentManager {
             pull_request_watch: pull_request::Watch::default(),
             merged: false,
             closes: None,
+            reads_issue,
             check: check::CheckState::default(),
             merge_when_ready: auto_merge::MergeWhenReady::default(),
             stacked_on,
@@ -1664,11 +1675,12 @@ impl AgentManager {
     /// issue's title to name the task by. As it was, without a title, when there's no issue
     /// or it can't be read; the conversation says which.
     async fn read_ticket(self: &Arc<Self>, id: &str, prompt: String) -> (String, Option<String>) {
-        let Some(link) = tickets::find(&prompt) else { return (prompt, None) };
+        let reading = self.with_agent(id, |saved| saved.agent.reads_issue).unwrap_or_default();
+        let Some(link) = tickets::find(&prompt).filter(|_| reading != tickets::Reading::Nothing) else { return (prompt, None) };
         let slot = self.launch.clone();
         let Ok(launch) = tokio::task::spawn_blocking(move || slot.wait().clone()).await else { return (prompt, None) };
         let linear = self.options.lock().unwrap().linear.clone();
-        let (prompt, title, notice) = match tickets::read(&link, &launch, linear.as_ref()).await {
+        let (prompt, title, notice) = match tickets::read(&link, &launch, linear.as_ref(), reading).await {
             Ok(ticket) => {
                 let _ = self.update(id, |saved| saved.agent.closes = Some(ticket.closes.clone()));
                 let notice = Entry::Notice { text: format!("Read the issue “{}” for the agent.", ticket.title), is_error: false };

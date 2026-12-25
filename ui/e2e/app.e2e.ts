@@ -1430,6 +1430,57 @@ test('a schedule is made in Settings, switched off, run at once and removed', as
     await page.waitFor(`!document.querySelector('#settings-schedules')?.innerText.includes('Weekly tidy')`, 'the schedule to go');
 });
 
+test('a trigger is made in Settings with the fields its kind needs, switched off and removed', async () => {
+    const page = await open({}, { width: 1100, height: 900 });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="schedules"]');
+    expect(await page.text('.settings-nav-item.active')).toBe('Automations');
+    await page.click('[data-trigger-new]');
+    await page.waitFor(`!!document.querySelector('#trg-name')`, 'the trigger dialog');
+    expect([await page.visible('#trg-label-field'), await page.visible('#trg-sentry-field'), await page.visible('#trg-outsiders-field')]).toEqual([true, false, true]);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog button', 'Add Trigger');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Give the trigger a name')`, 'a toast to ask for a name');
+    // Seen as expected: the check after each test is for errors nobody expected.
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((shown) => shown.remove())`);
+    await page.eval(`document.querySelector('#trg-name').value = 'Production errors'`);
+
+    await page.pick('trg-when', 'github_review');
+    expect([await page.visible('#trg-label-field'), await page.eval(`document.querySelector('#trg-plan').checked`)], 'a review has no label, and nothing to plan').toEqual([
+        false,
+        false,
+    ]);
+    await page.pick('trg-when', 'sentry_error');
+    expect([await page.visible('#trg-label-field'), await page.visible('#trg-sentry-field'), await page.visible('#trg-outsiders-field')]).toEqual([false, true, false]);
+    expect(await page.eval(`document.querySelector('#trg-prompt').value`)).toBe('Find the cause of this error and fix it.');
+    await page.eval(`document.querySelector('#trg-sentry').value = 'acme/shop'`);
+    await page.clickText('#dialog button', 'Add Trigger');
+    await page.waitFor(`document.querySelector('#settings-triggers')?.innerText.includes('New Sentry errors in acme/shop · shop · nothing started yet')`, 'the trigger to show');
+    const [saved] = await page.calls('save_trigger');
+    expect(saved.trigger).toMatchObject({
+        id: '',
+        name: 'Production errors',
+        project_id: 'shop',
+        when: 'sentry_error',
+        sentry_project: 'acme/shop',
+        plan_first: true,
+        daily_limit: 5,
+        on: true,
+    });
+
+    // It looked on its own, and the row says what went wrong.
+    await page.eval(`window.__TAURI__.core.invoke('list_triggers').then(([trigger]) => { trigger.last_error = 'Sentry <b>refused</b>.'; })`);
+    await page.emit('triggers-changed', null);
+    await page.waitFor(`document.querySelector('#settings-triggers .error-text')?.innerText.includes('failed: Sentry <b>refused</b>.')`, 'why it failed, as text');
+
+    await page.click('[data-trigger-toggle="trigger-1"]');
+    await page.waitFor(`document.querySelector('#settings-triggers')?.innerText.includes('· off')`, 'the trigger to be off');
+    await page.click('[data-trigger-edit="trigger-1"]');
+    await page.waitFor(`document.querySelector('#trg-sentry')?.value === 'acme/shop'`, 'the dialog to open on it');
+    await page.clickText('#dialog button', 'Remove');
+    await page.waitFor(`!document.querySelector('#settings-triggers')?.innerText.includes('Production errors')`, 'the trigger to go');
+});
+
 test('a schedule whose project was removed is only saved once another project is picked', async () => {
     const orphan = {
         id: 'schedule-1',
@@ -5071,9 +5122,29 @@ const fullSettings = (phone: 'ntfy' | 'pushover', update: Scenario['update'] = {
             last_skipped: null,
         },
     ],
+    triggers: [
+        {
+            id: 'bugs',
+            name: 'Fix reported bugs',
+            project_id: 'shop',
+            prompt: 'zqx prompt',
+            when: 'github_issue',
+            label: 'zqx',
+            sentry_project: '',
+            outsiders: false,
+            plan_first: true,
+            daily_limit: 5,
+            on: true,
+            last_run: null,
+            last_error: 'zqx went wrong',
+            waiting: 0,
+            left_alone: 0,
+        },
+    ],
     settings: {
         search_services: [searchService('brave', 'Brave', 'zqxb'), searchService('tavily', 'Tavily')],
         linear_key_hint: 'zqxl',
+        sentry_token_hint: 'zqxs',
         phone: { ntfy: { hint: 'ntfy.sh/…zqx', error: '' }, pushover: { hint: '…zqx', error: 'zqx was refused.' } },
         relay: { host: 'smtp.zqx.com', port: 587, security: 'tls', username: 'zqx-user', from: 'zqx@example.com', last_to: 'zqx@example.com' },
         relay_password: true,

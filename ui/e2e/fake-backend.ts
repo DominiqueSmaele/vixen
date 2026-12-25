@@ -22,6 +22,8 @@ import type { Project } from '../rust/Project.ts';
 import type { Provider } from '../rust/Provider.ts';
 import type { ScheduleInput } from '../rust/ScheduleInput.ts';
 import type { ScheduleView } from '../rust/ScheduleView.ts';
+import type { TriggerInput } from '../rust/TriggerInput.ts';
+import type { TriggerView } from '../rust/TriggerView.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { CodingToolView } from '../rust/CodingToolView.ts';
@@ -95,6 +97,8 @@ export type Scenario = {
     updateFound?: string;
     /** Tasks that start on their own. */
     schedules?: ScheduleView[];
+    /** Tasks that start when something happens. */
+    triggers?: TriggerView[];
     /** No projects at all, not even shop. */
     noProjects?: boolean;
     /** Why the code map can't be drawn; drawn by default. */
@@ -455,7 +459,9 @@ function settingsView(): SettingsView {
         version: '0.0.0-test',
         templates: [],
         schedules: state.schedules,
+        triggers: state.triggers,
         linear_key_hint: '',
+        sentry_token_hint: '',
         phone: state.phone,
         browser: { version: null, downloading: null, error: null },
         mail_api: 'http://127.0.0.1:2580/api/mails',
@@ -506,6 +512,7 @@ const state = {
     /** Leftover folders deleted from Settings › Storage. */
     deletedFolders: [] as string[],
     schedules: scenario.schedules ?? [],
+    triggers: scenario.triggers ?? [],
     phone: { ntfy: { hint: '', error: '' }, pushover: { hint: '', error: '' } },
     /** How Vixen's entry stands in each coding agent outside Vixen. */
     codingAgents: [
@@ -1228,6 +1235,21 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'delete_schedule':
             state.schedules = state.schedules.filter((schedule) => schedule.id !== args.id);
             return state.schedules;
+        case 'list_triggers':
+            return state.triggers;
+        case 'save_trigger': {
+            const input = args.trigger as TriggerInput;
+            const id = input.id || `trigger-${state.triggers.length + 1}`;
+            const kept = state.triggers.find((trigger) => trigger.id === id);
+            const saved: TriggerView = { last_run: null, last_error: null, waiting: 0, left_alone: 0, ...kept, ...input, id };
+            state.triggers = [...state.triggers.filter((trigger) => trigger.id !== id), saved];
+            return state.triggers;
+        }
+        case 'delete_trigger':
+            state.triggers = state.triggers.filter((trigger) => trigger.id !== args.id);
+            return state.triggers;
+        case 'set_sentry_token':
+            return String(args.token).slice(-4);
         case 'run_schedule_now': {
             const schedule = state.schedules.find((candidate) => candidate.id === args.id);
             return agent({ id: 'scheduled', project_id: schedule?.project_id ?? 'shop', title: schedule?.name ?? 'Scheduled' });

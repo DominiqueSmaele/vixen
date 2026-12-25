@@ -25,6 +25,7 @@ mod services;
 mod settings;
 mod setup;
 mod smtp;
+mod triggers;
 mod updates;
 mod webhooks;
 
@@ -63,6 +64,8 @@ struct AppState {
     data_dir: PathBuf,
     /// Provider keys read from the Keychain, so it's asked once per key, not on every save.
     keys: Mutex<HashMap<String, Option<String>>>,
+    /// Has triggers look at once, rather than at their next time.
+    look_for_triggers: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -680,7 +683,7 @@ async fn create_agent(
 ) -> Result<AgentView, String> {
     let after = after.filter(|id| !id.is_empty());
     let images = images.unwrap_or_default();
-    let picks = Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, existing: None };
+    let picks = Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, existing: None, ..Picks::default() };
     match (pull_request, on_branch) {
         (Some(url), _) => manager.create_on(&project_id, &prompt, picks, WorkOn::PullRequest(url)).await,
         (None, Some(branch)) => manager.create_on(&project_id, &prompt, picks, WorkOn::Branch(branch)).await,
@@ -939,6 +942,41 @@ fn delete_schedule(app: AppHandle, state: State<AppState>, id: String) -> Vec<sc
     // Removed from the composer's dialog too: Settings shows it at once.
     let _ = app.emit("schedules-changed", ());
     schedule_views(&config)
+}
+
+fn trigger_views(config: &Config) -> Vec<triggers::TriggerView> {
+    config.triggers.iter().map(triggers::Trigger::view).collect()
+}
+
+/// The triggers, with what each last did.
+#[tauri::command]
+fn list_triggers(state: State<AppState>) -> Vec<triggers::TriggerView> {
+    trigger_views(&state.config.lock().unwrap())
+}
+
+/// Add or change a trigger, and look for it at once: what's there now starts nothing.
+#[tauri::command]
+fn save_trigger(state: State<AppState>, manager: State<Arc<AgentManager>>, trigger: triggers::TriggerInput) -> Result<Vec<triggers::TriggerView>, String> {
+    trigger.check_project(manager.projects_with_scratch().iter().any(|project| project.id == trigger.project_id))?;
+    let mut config = state.config.lock().unwrap();
+    let before = config.triggers.clone();
+    triggers::save(&mut config.triggers, trigger)?;
+    if let Err(error) = config.try_save() {
+        // As the user is told it isn't saved, it doesn't run either.
+        config.triggers = before;
+        return Err(error);
+    }
+    state.look_for_triggers.notify_one();
+    Ok(trigger_views(&config))
+}
+
+/// Remove a trigger. The tasks it started stay.
+#[tauri::command]
+fn delete_trigger(state: State<AppState>, id: String) -> Result<Vec<triggers::TriggerView>, String> {
+    let mut config = state.config.lock().unwrap();
+    config.triggers.retain(|trigger| trigger.picked.id != id);
+    config.try_save()?;
+    Ok(trigger_views(&config))
 }
 
 /// Start a schedule's task now, as if its time had come.
@@ -1289,8 +1327,12 @@ struct SettingsView {
     version: String,
     templates: Vec<config::Template>,
     schedules: Vec<schedules::ScheduleView>,
+    /// Tasks that start when something happens.
+    triggers: Vec<triggers::TriggerView>,
     /// The end of the saved Linear API key; empty when there's none.
     linear_key_hint: String,
+    /// The end of the saved Sentry token; empty when there's none.
+    sentry_token_hint: String,
     /// Where phone notifications go.
     phone: PhoneView,
     /// The browser agents use to try their app.
@@ -1342,9 +1384,9 @@ fn get_settings(
 ) -> Result<SettingsView, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     let roots = settings::application_roots(&home);
-    let (preferences, providers, templates, schedules) = {
+    let (preferences, providers, templates, schedules, triggers) = {
         let config = state.config.lock().unwrap();
-        (config.preferences.clone(), config.providers.clone(), config.templates.clone(), schedule_views(&config))
+        (config.preferences.clone(), config.providers.clone(), config.templates.clone(), schedule_views(&config), trigger_views(&config))
     };
     // Keep the chosen app in the list even if it was uninstalled since.
     let with_chosen = |mut apps: Vec<String>, chosen: &str| {
@@ -1370,6 +1412,8 @@ fn get_settings(
         preferences,
         templates,
         schedules,
+        triggers,
+        sentry_token_hint: state.key_of(config::SENTRY_ACCOUNT).map(|token| providers::key_hint(&token)).unwrap_or_default(),
         linear_key_hint: state.key_of(config::LINEAR_ACCOUNT).map(|key| providers::key_hint(&key)).unwrap_or_default(),
         phone: phone_view(&app),
         browser: browser.status(),
@@ -1487,16 +1531,30 @@ fn set_search_key(app: AppHandle, service: String, key: String) -> Result<Vec<Se
 /// Save the Linear API key in the Keychain; an empty key removes it. Returns the end of the saved key.
 #[tauri::command]
 fn set_linear_key(app: AppHandle, key: String) -> Result<String, String> {
+    set_service_key(&app, config::LINEAR_ACCOUNT, &key)
+}
+
+/// Save the Sentry token in the Keychain; an empty one removes it. Returns the end of the saved token.
+#[tauri::command]
+fn set_sentry_token(app: AppHandle, token: String) -> Result<String, String> {
+    let hint = set_service_key(&app, config::SENTRY_ACCOUNT, &token)?;
+    app.state::<AppState>().look_for_triggers.notify_one();
+    Ok(hint)
+}
+
+/// Keep `key` as the Keychain's `account` and have agents use it; an empty one removes it.
+/// Returns the end of the saved key.
+fn set_service_key(app: &AppHandle, account: &str, key: &str) -> Result<String, String> {
     let key = key.trim().to_string();
     if key.is_empty() {
-        secrets::delete(config::LINEAR_ACCOUNT);
+        secrets::delete(account);
     } else {
         providers::validate_key(&key)?;
-        secrets::set(config::LINEAR_ACCOUNT, &key)?;
+        secrets::set(account, &key)?;
     }
     let state = app.state::<AppState>();
-    state.keys.lock().unwrap().insert(config::LINEAR_ACCOUNT.to_string(), (!key.is_empty()).then(|| key.clone()));
-    apply_preferences(&app, &app.state::<Arc<AgentManager>>(), &preferences(&app));
+    state.keys.lock().unwrap().insert(account.to_string(), (!key.is_empty()).then(|| key.clone()));
+    apply_preferences(app, &app.state::<Arc<AgentManager>>(), &preferences(app));
     Ok(if key.is_empty() { String::new() } else { providers::key_hint(&key) })
 }
 
@@ -1945,7 +2003,7 @@ fn main() {
             app.manage(MailServer { status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }), task: Mutex::new(None) });
             let manager = ServiceManager::new(Arc::new(services::TauriEvents(app.handle().clone())), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
-            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()) });
+            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: Arc::default() });
             let announcer = app.handle().clone();
             let browser = browser::Browser::new(
                 data_dir.join("browser"),
@@ -1999,6 +2057,13 @@ fn main() {
                     let _ = told.emit("schedules-changed", ());
                 },
             );
+            let told = app.handle().clone();
+            // Not on a copy of the data: the Vixen in use starts these tasks already.
+            if custom_data_dir.is_none() {
+                triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
+                    let _ = told.emit("triggers-changed", ());
+                });
+            }
             let tidy = agents.clone();
             tauri::async_runtime::spawn(async move {
                 tidy.clear_leftover_folders().await;
@@ -2149,6 +2214,7 @@ fn main() {
             raise_budget,
             attachment_data,
             set_linear_key,
+            set_sentry_token,
             set_phone_address,
             test_phone,
             list_templates,
@@ -2159,6 +2225,9 @@ fn main() {
             save_schedule,
             delete_schedule,
             run_schedule_now,
+            list_triggers,
+            save_trigger,
+            delete_trigger,
             stop_agent,
             mark_agent_seen,
             mark_agent_unseen,

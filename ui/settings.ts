@@ -20,8 +20,11 @@ import type { SettingsView } from './rust/SettingsView.ts';
 import type { Template } from './rust/Template.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { ScheduleView } from './rust/ScheduleView.ts';
+import type { TriggerView } from './rust/TriggerView.ts';
 import { draftSchedule } from './schedules-logic.ts';
 import { bindScheduleDialog, editSchedule, inputOf, schedulesHtml } from './schedules.ts';
+import { draftTrigger } from './triggers-logic.ts';
+import { bindTriggerDialog, editTrigger, triggerInputOf, triggersHtml } from './triggers.ts';
 import type { TaskSize } from './rust/TaskSize.ts';
 import type { CleanUp } from './rust/CleanUp.ts';
 import type { CleanUpPreview } from './rust/CleanUpPreview.ts';
@@ -447,6 +450,15 @@ async function refreshSchedules(): Promise<void> {
     if (settingsState.view) takeSchedules(await invoke<ScheduleView[]>('list_schedules'));
 }
 
+/** Show the triggers as saved now. */
+function takeTriggers(triggers: TriggerView[]): void {
+    if (!settingsState.view) return;
+    settingsState.view.triggers = triggers;
+    const section = $('#settings-triggers');
+    if (section) section.outerHTML = triggersSectionHtml(triggers);
+    settingsRedrawn();
+}
+
 function agentsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
     const usable = view.providers.some((provider) => provider.id !== Settings.CLAUDE_CODE);
@@ -618,6 +630,11 @@ function schedulesSectionHtml(schedules: ScheduleView[]): string {
     return sectionHtml('Schedules', schedulesHtml(schedules, agentState.projects), 'settings-schedules');
 }
 
+/** Tasks that start when something happens, each with its switch, and one to add another. */
+function triggersSectionHtml(triggers: TriggerView[]): string {
+    return sectionHtml('Triggers', triggersHtml(triggers, agentState.projects), 'settings-triggers');
+}
+
 /** What agents work with besides their model: the web, a browser, other coding CLIs and services. */
 function toolsSectionHtml(view: SettingsView): string {
     return (
@@ -654,6 +671,18 @@ function toolsSectionHtml(view: SettingsView): string {
                      ${view.linear_key_hint ? '<button class="button button-ghost" type="button" data-remove-linear-key>Remove</button>' : ''}
                  </form>`,
                     { words: 'api key issues tickets' },
+                ) +
+                rowHtml(
+                    'Sentry',
+                    view.sentry_token_hint
+                        ? `Token ends in <span class="mono">${escapeHtml(view.sentry_token_hint)}</span>.`
+                        : 'A token with <code>event:read</code>, for triggers on new errors.',
+                    `<form class="inline-form" data-sentry-token-form>
+                     <input type="password" class="input input-key" name="key" placeholder="${view.sentry_token_hint ? 'Replace token' : 'Paste token'}" autocomplete="off" spellcheck="false">
+                     <button class="button" type="submit">Save</button>
+                     ${view.sentry_token_hint ? '<button class="button button-ghost" type="button" data-remove-sentry-token>Remove</button>' : ''}
+                 </form>`,
+                    { words: 'api key errors' },
                 ),
         )
     );
@@ -720,6 +749,12 @@ async function saveLinearKey(key: string): Promise<void> {
     loaded().linear_key_hint = await call<string>('set_linear_key', { key });
     renderSettings();
     if (key) toast('Key saved in the Keychain');
+}
+
+async function saveSentryToken(token: string): Promise<void> {
+    loaded().sentry_token_hint = await call<string>('set_sentry_token', { token });
+    renderSettings();
+    if (token) toast('Token saved in the Keychain');
 }
 
 async function saveSearchKey(service: string, key: string): Promise<void> {
@@ -1379,7 +1414,7 @@ function sectionContentHtml(view: SettingsView, section: string): string {
         case 'git':
             return gitSectionHtml(view);
         case 'schedules':
-            return schedulesSectionHtml(view.schedules ?? []);
+            return schedulesSectionHtml(view.schedules ?? []) + triggersSectionHtml(view.triggers ?? []);
         case 'providers':
             return providersSectionHtml(view);
         case 'tools':
@@ -1891,6 +1926,24 @@ function bindSettingsEvents() {
                     .catch(() => {});
             return;
         }
+        if (data.triggerNew !== undefined || data.triggerEdit) {
+            const shown = loaded().triggers.find((trigger) => trigger.id === data.triggerEdit);
+            const input = shown ? triggerInputOf(shown) : draftTrigger(agentState.projects[0]?.id ?? '');
+            void editTrigger(input, agentState.projects)
+                .then((triggers) => {
+                    if (triggers) takeTriggers(triggers);
+                })
+                .catch(() => {});
+            return;
+        }
+        if (data.triggerToggle) {
+            const shown = loaded().triggers.find((trigger) => trigger.id === data.triggerToggle);
+            if (shown)
+                void call<TriggerView[]>('save_trigger', { trigger: { ...triggerInputOf(shown), on: !shown.on } })
+                    .then(takeTriggers)
+                    .catch(() => {});
+            return;
+        }
         if (data.scheduleRun) {
             // One task per press: a second press while it starts does nothing.
             const id = data.scheduleRun;
@@ -1938,6 +1991,7 @@ function bindSettingsEvents() {
         if (data.removePhone) return savePhoneAddress(data.removePhone, '', '').catch(() => {});
         if (data.testPhone !== undefined) return testPhone();
         if (data.removeLinearKey !== undefined) return saveLinearKey('').catch(() => {});
+        if (data.removeSentryToken !== undefined) return saveSentryToken('').catch(() => {});
         if (data.removeProvider) return removeProvider(data.removeProvider).catch(() => {});
         if (data.openUrl) return call('open_url', { url: data.openUrl }).catch(() => {});
         if (data.browser === 'install' || data.browser === 'remove') {
@@ -1984,6 +2038,7 @@ function bindSettingsEvents() {
         if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
         if (form.dataset.phoneForm && field('address').trim()) savePhoneAddress(form.dataset.phoneForm, field('address'), field('token')).catch(() => {});
         if (form.dataset.linearKeyForm !== undefined && key) saveLinearKey(key).catch(() => {});
+        if (form.dataset.sentryTokenForm !== undefined && key) saveSentryToken(key).catch(() => {});
         if (form.dataset.modelForm) addCustomModel(form.dataset.modelForm, field('model'));
     });
 
@@ -2118,7 +2173,15 @@ async function initSettings(): Promise<void> {
     });
     await listen('schedules-changed', () => void refreshSchedules().catch(() => {}));
     await listen<CodingToolView[]>('coding-tools-changed', ({ payload }) => takeCodingTools(payload));
+    await listen('triggers-changed', () => {
+        // Not open yet: it's read afresh then.
+        if (settingsState.view)
+            void invoke<TriggerView[]>('list_triggers')
+                .then(takeTriggers)
+                .catch(() => {});
+    });
     bindScheduleDialog();
+    bindTriggerDialog();
     settingsState.view = await invoke<SettingsView>('get_settings');
     applyLook(loaded().preferences);
     renderSettings();
