@@ -13,6 +13,7 @@ mod clean_up;
 mod cli_agents;
 mod cli_updates;
 mod commands;
+mod edit_file;
 mod engine_replies;
 mod hold;
 mod limits;

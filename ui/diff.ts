@@ -40,7 +40,7 @@ function sign(line: Line): string {
 function stackedHtml(line: Line, { beside, under }: LineExtras): string {
     const below = under?.(line) ?? '';
     return `
-        <tr class="diff-line ${line.kind}">
+        <tr class="diff-line ${line.kind}" data-line="${line.new_number ?? ''}">
             <td class="diff-number">${beside?.(line) ?? ''}${line.old_number ?? ''}</td>
             <td class="diff-number">${line.new_number ?? ''}</td>
             <td class="diff-sign">${sign(line)}</td>
@@ -57,7 +57,7 @@ function pairHtml({ left, right }: Diff.Pair, { beside, under }: LineExtras): st
             : '<td class="diff-none" colspan="3"></td>';
     const below = [old, right].map((line) => (line ? (under?.(line) ?? '') : ''));
     return `
-        <tr class="diff-line">
+        <tr class="diff-line" data-line="${right?.new_number ?? ''}">
             ${side(left, left?.old_number, old ? (beside?.(old) ?? '') : '')}
             ${side(right, right?.new_number, right ? (beside?.(right) ?? '') : '')}
         </tr>${below.some(Boolean) ? `<tr class="diff-comments">${below.map((html) => `<td colspan="3">${html}</td>`).join('')}</tr>` : ''}`;

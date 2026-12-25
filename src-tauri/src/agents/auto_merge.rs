@@ -207,6 +207,27 @@ impl AgentManager {
             return;
         }
 
+        // The check passed before the user's last edit, if at all: it looks at the files again, and
+        // moves merging on when it passes.
+        if agent.check.edited
+            && let Some(command) = self.check_command(id)
+        {
+            let Some(_finishing) = self.start_finishing(id) else { return };
+            let starts = |saved: &mut super::Saved| {
+                let starts = saved.agent.status == AgentStatus::Idle && saved.agent.limit_wait.is_none() && saved.agent.merge_when_ready.on;
+                if starts {
+                    saved.agent.status = AgentStatus::Working;
+                }
+                starts
+            };
+            if self.change(id, false, starts).unwrap_or(false) {
+                self.check_after_turn(id, command);
+                self.emit_agent(id);
+                self.host.attention_changed();
+            }
+            return;
+        }
+
         if wish.review && wish.approved.as_ref() != Some(&files) {
             let looking = wish
                 .reviewer
@@ -240,9 +261,11 @@ impl AgentManager {
             return;
         }
         // From here on nothing starts the task, and it's looked at again: a message may have
-        // started a turn while the fingerprint was taken.
+        // started a turn, or the user edited a file, while the fingerprint was taken. Such an edit
+        // asks for this step again itself, or does so once the user switches merging back on.
         let Some(_finishing) = self.start_finishing(id) else { return };
-        let still = self.agent(id).is_ok_and(|now| now.status == AgentStatus::Idle && now.limit_wait.is_none() && now.merge_when_ready.on);
+        let unchecked = |now: &Agent| now.check.edited && self.check_command(id).is_some();
+        let still = self.agent(id).is_ok_and(|now| now.status == AgentStatus::Idle && now.limit_wait.is_none() && now.merge_when_ready.on && !unchecked(&now));
         let worktree = agent.worktree.clone();
         let now = tokio::task::spawn_blocking(move || git::fingerprint(&worktree).ok()).await.ok().flatten();
         if !still || now.as_ref() != Some(&files) || self.leaves_step(id) {

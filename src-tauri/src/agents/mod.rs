@@ -23,6 +23,7 @@ mod commit;
 pub mod comparison;
 pub mod diff;
 pub mod disk;
+pub mod edit_file;
 pub mod environment;
 pub mod existing_branch;
 pub mod files;
@@ -528,6 +529,9 @@ const PUSHING: &str = "Vixen is pushing this task's branch. Try again in a momen
 const UPDATING: &str = "Vixen is updating this task from its base branch. Try again in a moment.";
 /// ... while Vixen puts a task's files back as they were before one of the user's messages.
 const RESTORING: &str = "Vixen is putting this task's files back as they were. Try again in a moment.";
+/// ... while Vixen saves the user's edit of one of a task's files. Over in an instant, and an agent
+/// may work meanwhile, so messages don't wait for it.
+const EDITING: &str = "Vixen is saving your edit. Try again in a moment.";
 /// ... while Vixen archives a task.
 const ARCHIVING: &str = "Vixen is archiving this task.";
 /// ... while Vixen throws a task's work away.
@@ -741,9 +745,9 @@ pub struct AgentManager {
     /// Tasks whose branch Vixen is changing because their stack changed: nothing starts them meanwhile.
     settling: Mutex<std::collections::HashSet<String>>,
     /// Tasks whose worktree Vixen is changing with git (merging, committing, pushing, updating,
-    /// restoring, archiving or discarding), with what a message to one hears meanwhile. One
-    /// such step at a time each, and nothing starts the agent meanwhile, so what's merged is
-    /// what was checked.
+    /// restoring, archiving or discarding) or saves the user's edit in, with what a message to
+    /// one hears meanwhile. One such step at a time each, and but for an edit nothing starts the
+    /// agent meanwhile, so what's merged is what was checked.
     finishing: Mutex<HashMap<String, GitWork>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Each project's map of its code, which agents look things up in.
@@ -1758,7 +1762,7 @@ impl AgentManager {
         }
         // Being merged, committed or otherwise changed with git: a turn now would have its
         // half-written files merged with the rest, or change them under git.
-        if let Some(doing) = self.finishing.lock().unwrap().get(id).map(|work| work.doing) {
+        if let Some(doing) = self.finishing.lock().unwrap().get(id).map(|work| work.doing).filter(|doing| *doing != EDITING) {
             return Err(doing.into());
         }
         // Refused before a check is stopped for it: that check still ends the turn.

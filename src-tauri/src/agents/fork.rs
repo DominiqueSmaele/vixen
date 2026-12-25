@@ -133,6 +133,12 @@ impl AgentManager {
             _ => String::new(),
         };
         let told = if note.is_some() { " The agent gets a summary of that conversation with your next message." } else { "" };
+        // It starts from the files as they are, so with the user's own edits its agent hasn't heard of.
+        let edits = source.note.as_deref().filter(|_| entry.is_none()).and_then(super::edit_file::edits_in);
+        let note = match (note, edits) {
+            (Some(note), Some(edits)) => Some(format!("{note}\n\n{edits}")),
+            (note, edits) => note.or_else(|| edits.map(String::from)),
+        };
         transcript.push(Entry::Notice { text: format!("Forked from “{title}”{since}. The original task stays as it was.{told}"), is_error: false });
 
         // Every field is spelled out, so a field added to `Agent` later can't slip into forks

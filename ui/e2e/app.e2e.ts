@@ -3274,6 +3274,7 @@ test('⌘K finds what was said or done inside conversations and opens the task r
     const found = await page.eval<string[]>(`[...document.querySelectorAll('.palette-item')].map((item) => item.innerText.replace(/\\s+/g, ' '))`);
     expect(found).toEqual([
         'Add a confirmation page after signing up Edit: server.js',
+        'Add a confirmation page after signing up Agent: I added a **confirmation page** at `/confirm` and linked it from the signup mail. The route is in `server.js`.',
         'Explain how checkout works Agent: Checkout totals the cart in `cart.js` and charges in `server.js`.',
     ]);
     await page.press('Enter');
@@ -4205,7 +4206,10 @@ test('each message and reply has a Copy button that copies it and shows a check 
     expect((await page.box(reply)).width, 'an icon, not a word').toBeLessThanOrEqual(24);
     expect(await page.eval<string>(`document.querySelector('${reply}').getAttribute('aria-label')`)).toBe('Copy Reply');
     await page.click(reply);
-    await page.waitFor(`window.copied === 'I added a **confirmation page** at \`/confirm\` and linked it from the signup mail.'`, 'the reply as Markdown');
+    await page.waitFor(
+        `window.copied === 'I added a **confirmation page** at \`/confirm\` and linked it from the signup mail. The route is in \`server.js\`.'`,
+        'the reply as Markdown',
+    );
     expect(await page.eval<boolean>(`document.querySelector('${reply}').classList.contains('copied')`), 'a check mark says it copied').toBe(true);
     expect(await page.text('#toasts'), 'without a toast as well').toBe('');
 
@@ -4658,6 +4662,241 @@ test('a slow file never shows in place of the one opened after it, nor in anothe
     expect(await page.text('#file-panel')).not.toContain('express');
     await openTask(page, 'two');
     expect(await page.visible('#file-panel'), 'it stays with its own task').toBe(false);
+});
+
+const EDITOR = '#file-panel .file-edit-text';
+
+/** Open `path`, which a reply names, and edit it, with the caret put at the start. */
+async function editNamed(page: Page, path: string): Promise<void> {
+    await page.waitFor(`document.querySelector('[data-open-file="${path}"]')`, 'the link');
+    await page.click(`[data-open-file="${path}"]`);
+    await page.waitFor(`document.querySelector('[data-file-action="edit"]')`, 'the Edit button');
+    await page.click('[data-file-action="edit"]');
+    await page.waitFor(`document.activeElement?.matches('${EDITOR}')`, 'the editor');
+    await page.eval(`document.querySelector('${EDITOR}').setSelectionRange(0, 0)`);
+}
+
+const typed = (page: Page) => page.eval<string>(`document.querySelector('${EDITOR}').value`);
+
+test('a file is edited beside the conversation, saved with ⌘S, and Escape asks before it loses an edit', async () => {
+    const { task, entries } = naming('edit', 'See `server.js`.');
+    const page = await open({ agents: [task], transcripts: { edit: entries } }, { width: 1240, height: 800 });
+    await page.eval(`window.vixenFake.file('server.js', 'if (a) {\\r\\n  go();\\r\\n}\\r\\n')`);
+    await openTask(page, 'edit');
+    await editNamed(page, 'server.js');
+    expect(await typed(page)).toBe('if (a) {\n  go();\n}\n');
+    expect(await page.text('.file-edit-numbers')).toBe('1\n2\n3\n4');
+    expect(await page.eval(`document.querySelector('[data-edit="save"]').disabled`), 'nothing to save yet').toBe(true);
+
+    await page.press('Tab');
+    await page.type('// <b>mine</b> ');
+    expect(await typed(page)).toBe('  // <b>mine</b> if (a) {\n  go();\n}\n');
+    expect(await page.text('.file-edit-state')).toBe('Unsaved');
+    expect(await page.clipped('#file-panel')).toEqual([]);
+    const diffs = (await page.calls('agent_diff')).length;
+    await page.press('s', { meta: true });
+    await page.waitFor(`document.querySelector('.file-edit-state').textContent === ''`, 'it to be saved');
+    expect(await page.calls('save_agent_file')).toEqual([
+        { id: 'edit', path: 'server.js', text: '  // <b>mine</b> if (a) {\n  go();\n}\n', expected: 'if (a) {\r\n  go();\r\n}\r\n' },
+    ]);
+    await page.waitFor(`window.vixenFake.callsOf('agent_diff').length > ${diffs}`, 'the changes to load again');
+    expect(await page.eval(`document.querySelector('.file-changed').hidden`), 'its own save is no change to warn of').toBe(true);
+
+    // Escape: kept, then let go.
+    await page.type('more ');
+    await page.press('Escape');
+    await page.clickText('#dialog-actions button', 'Keep editing');
+    expect(await typed(page)).toContain('more ');
+    expect(await page.eval(`document.activeElement?.matches('${EDITOR}')`), 'the keyboard is back in the editor').toBe(true);
+    await page.press('Escape');
+    await page.clickText('#dialog-actions button', 'Discard');
+    await page.click('[data-file-tab="file"]');
+    await page.waitFor(`document.querySelector('#file-panel .file-body')?.innerText.includes('<b>mine</b>')`, 'the saved file, its text shown as text');
+    expect(await page.text('#file-panel')).not.toContain('more ');
+    // Nothing typed: Escape just closes the editor.
+    await page.click('[data-file-action="edit"]');
+    await page.waitFor(`document.activeElement?.matches('${EDITOR}')`, 'the editor');
+    await page.press('Escape');
+    await page.waitFor(`!document.querySelector('${EDITOR}')`, 'the file again');
+    expect(await page.visible('#dialog')).toBe(false);
+});
+
+test('a file among the changes is edited at the change on screen', async () => {
+    const { task, entries } = naming('place', 'Done.');
+    const page = await open({ agents: [task], transcripts: { place: entries } }, { width: 1240, height: 800 });
+    const line = (number: number, kind: string) => ({ kind, old_number: kind === 'added' ? null : number, new_number: number, text: `// line ${number}` });
+    const file = {
+        path: 'src/cart.js',
+        old_path: null,
+        status: 'modified',
+        binary: false,
+        additions: 1,
+        deletions: 0,
+        hunks: [{ header: '@@ -149,2 +149,3 @@', lines: [line(149, 'context'), line(150, 'added'), line(151, 'context')] }],
+    };
+    await page.eval(`window.vixenFake.diff(${JSON.stringify([file, { ...file, path: 'gone.js', status: 'deleted' }])})`);
+    await openTask(page, 'place');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelectorAll('.diff-file').length === 2`, 'the changes');
+    expect(await page.eval(`[...document.querySelectorAll('[data-edit-file]')].map((button) => button.dataset.editFile)`), 'a deleted file has nothing to edit').toEqual([
+        'src/cart.js',
+    ]);
+    await page.click('[data-edit-file="src/cart.js"]');
+    await page.waitFor(`document.activeElement?.matches('${EDITOR}')`, 'the editor');
+    expect(await page.eval(`document.querySelector('.diff-file').open`), 'the file stays unfolded').toBe(true);
+    const at = await page.eval<{ line: number; top: number; height: number }>(`(() => {
+        const area = document.querySelector('${EDITOR}');
+        const line = area.value.slice(0, area.selectionStart).split('\\n').length;
+        return { line, top: (line - 1) * parseFloat(getComputedStyle(area).lineHeight) - area.scrollTop, height: area.clientHeight };
+    })()`);
+    expect(at.line).toBe(150);
+    expect(at.top > 0 && at.top < at.height, 'on screen').toBe(true);
+    await page.waitFor(`document.querySelector('.file-edit-numbers').scrollTop === document.querySelector('${EDITOR}').scrollTop`, 'the numbers beside it');
+    expect(await page.overflowsSideways()).toBe(false);
+});
+
+test('a save over the agent’s newer version is refused, keeps what was typed, and offers both ways on', async () => {
+    const { task, entries } = naming('clash', 'See `server.js`.');
+    const page = await open({ agents: [task], transcripts: { clash: entries } }, { width: 1240, height: 800 });
+    await page.eval(
+        `window.copied = null; navigator.clipboard.writeText = (text) => { window.copied = text; return Promise.resolve(); }; window.vixenFake.file('server.js', 'old')`,
+    );
+    await openTask(page, 'clash');
+    await editNamed(page, 'server.js');
+    await page.type('mine ');
+    await page.eval(`window.vixenFake.file('server.js', 'the agent’s')`);
+    await page.click('[data-edit="save"]');
+    await page.waitFor(`document.querySelector('.file-changed-text')?.innerText.includes('changed since you opened it')`, 'why it wasn’t saved');
+    expect(await typed(page)).toBe('mine old');
+    expect(await page.eval(`window.__TAURI__.core.invoke('read_agent_file', { id: 'clash', path: 'server.js' }).then((file) => file.text)`)).toBe('the agent’s');
+    // Again, it's refused again.
+    await page.press('s', { meta: true });
+    await page.waitFor(`window.vixenFake.callsOf('save_agent_file').length === 2 && document.querySelector('.file-edit-state').textContent === 'Unsaved'`, 'the second try');
+
+    await page.click('[data-edit="copy"]');
+    await page.waitFor(`window.copied === 'mine old'`, 'the text to be copied');
+    await page.click('[data-edit="load"]');
+    await page.clickText('#dialog-actions button', 'Load');
+    await page.waitFor(`document.querySelector('${EDITOR}').value === 'the agent’s'`, 'the newer version');
+    expect(await page.eval(`document.querySelector('.file-changed').hidden`)).toBe(true);
+
+    // Deleted meanwhile: nothing to load, and nothing made again.
+    await page.type('x');
+    await page.eval(`window.vixenFake.file('server.js', null)`);
+    await page.press('s', { meta: true });
+    await page.waitFor(`document.querySelector('.file-changed-text')?.innerText.includes('Copy your text to keep it')`, 'that it’s gone');
+    expect(await page.visible('[data-edit="load"]')).toBe(false);
+    expect(await page.eval(`window.__TAURI__.core.invoke('read_agent_file', { id: 'clash', path: 'server.js' }).then((file) => file.text)`)).toBeNull();
+});
+
+test('what’s typed in a file and the caret stay while the agent works, and in another task and back', async () => {
+    const one = naming('typing', 'See `src/cart.js` and `server.js`.');
+    const two = naming('other', 'See `server.js`.');
+    const page = await open({ agents: [one.task, two.task], transcripts: { typing: one.entries, other: two.entries } }, { width: 1240, height: 800 });
+    await openTask(page, 'typing');
+    await editNamed(page, 'src/cart.js');
+    await page.eval(`{ const area = document.querySelector('${EDITOR}'); area.setSelectionRange(1200, 1200); area.scrollTop = 1700; }`);
+    await page.type('typed');
+    const place = () =>
+        page.eval<unknown[]>(
+            `(() => { const area = document.querySelector('${EDITOR}'); return [area.value.slice(1195, 1210), area.selectionStart, area.scrollTop, document.activeElement === area]; })()`,
+        );
+    const before = await place();
+    expect(before).toEqual([expect.stringContaining('typed'), 1205, 1700, true]);
+
+    // The agent works on the same file, and its turn ends.
+    const reads = (await page.calls('read_agent_file')).length;
+    await page.emit('agent-changed', { ...one.task, status: 'working', running: true });
+    await page.eval(`window.vixenFake.file('src/cart.js', 'the agent’s')`);
+    await page.emit('agent-entry', { agent_id: 'typing', index: 2, entry: { kind: 'assistant', text: 'Changed it.' } });
+    await page.emit('agent-changed', one.task);
+    await page.waitFor(`window.vixenFake.callsOf('read_agent_file').length > ${reads} && !document.querySelector('.file-changed').hidden`, 'the editor to say it changed');
+    expect(await place()).toEqual(before);
+    // The whole task drawn again.
+    await page.eval(`document.querySelector('[data-agent-view="changes"]').click()`);
+    await page.waitFor(`document.querySelector('.diff')`, 'the changes');
+    expect(await place()).toEqual(before);
+
+    // Another file in the same panel, and this one again.
+    await page.eval(`document.querySelector('[data-agent-view="chat"]').click()`);
+    await page.waitFor(`document.querySelector('[data-open-file="server.js"]')`, 'the links');
+    await page.eval(`document.querySelector('${EDITOR}').scrollTop = 1600`);
+    await page.click('[data-open-file="server.js"]');
+    await page.waitFor(`document.querySelector('#file-panel .file-name')?.innerText === 'server.js'`, 'the other file');
+    await page.click('[data-open-file="src/cart.js"]');
+    await page.waitFor(`document.querySelector('${EDITOR}')`, 'the editor again');
+    expect((await place()).slice(0, 3)).toEqual([before[0], before[1], 1600]);
+
+    await openTask(page, 'other');
+    expect(await page.visible(EDITOR)).toBe(false);
+    await page.waitFor(`document.querySelector('.file-link')`, 'its link');
+    await page.click('.file-link');
+    await page.waitFor(`document.querySelector('#file-panel .file-name')?.innerText === 'server.js'`, 'a file of its own');
+    await openTask(page, 'typing');
+    await page.waitFor(`document.querySelector('${EDITOR}')`, 'the editor again');
+    expect((await place()).slice(0, 3)).toEqual([before[0], before[1], 1600]);
+});
+
+test('a save that fails or is slow keeps what was typed, and ⌘S twice saves the last text', async () => {
+    const { task, entries } = naming('slow', 'See `server.js`.');
+    const page = await open({ agents: [task], transcripts: { slow: entries } }, { width: 1240, height: 800 });
+    await page.eval(`window.vixenFake.file('server.js', 'old')`);
+    await openTask(page, 'slow');
+    await editNamed(page, 'server.js');
+    await page.type('a');
+    await page.eval(`window.vixenFake.refuse('save_agent_file', 'Vixen is committing this task\\'s work. Try again in a moment.', 1)`);
+    await page.press('s', { meta: true });
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('committing')`, 'why it wasn’t saved');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    expect(await typed(page)).toBe('aold');
+    expect(await page.text('.file-edit-state')).toBe('Unsaved');
+
+    await page.eval(`window.vixenFake.hold('save_agent_file')`);
+    await page.press('s', { meta: true });
+    await page.type('b');
+    await page.press('s', { meta: true });
+    expect((await page.calls('save_agent_file')).length, 'one at a time').toBe(2);
+    await page.eval(`window.vixenFake.release('save_agent_file')`);
+    await page.waitFor(`document.querySelector('.file-edit-state').textContent === ''`, 'both to be saved');
+    expect((await page.calls('save_agent_file')).slice(1)).toEqual([
+        { id: 'slow', path: 'server.js', text: 'aold', expected: 'old' },
+        { id: 'slow', path: 'server.js', text: 'abold', expected: 'aold' },
+    ]);
+});
+
+test('an unsaved edit is asked about before a merge, and offered when the task goes away', async () => {
+    const { task, entries } = naming('leave', 'See `server.js`.');
+    const page = await open({ agents: [task], transcripts: { leave: entries } }, { width: 1240, height: 800 });
+    await page.eval(
+        `window.copied = null; navigator.clipboard.writeText = (text) => { window.copied = text; return Promise.resolve(); }; window.vixenFake.file('server.js', 'old')`,
+    );
+    await openTask(page, 'leave');
+    await editNamed(page, 'server.js');
+    await page.type('mine ');
+    // The worktree panel takes the file's place; the edit waits with the file.
+    await page.click('[data-action="toggle-panel"]');
+    await page.click('.panel-split > [data-action="pull-request"]');
+    await page.waitFor(`document.querySelector('#dialog-title')?.innerText === 'Go on without your unsaved edit?'`, 'the question');
+    expect(await page.text('#dialog-body')).toContain('server.js');
+    await page.clickText('#dialog-actions button', 'Cancel');
+    expect(await page.calls('open_pull_request')).toEqual([]);
+    await page.click('[data-open-file="server.js"]');
+    await page.waitFor(`document.querySelector('${EDITOR}')?.value === 'mine old'`, 'the edit again');
+
+    await page.emit('agent-removed', { id: 'leave' });
+    await page.waitFor(`document.querySelector('#dialog-title')?.innerText === 'Your edit wasn’t saved'`, 'the offer');
+    await page.clickText('#dialog-actions button', 'Copy my text');
+    await page.waitFor(`window.copied === 'mine old'`, 'the text to be copied');
+});
+
+test('a task that only reads the project has no Edit button', async () => {
+    const { task, entries } = naming('reads', 'See `server.js`.');
+    const page = await open({ agents: [{ ...task, looking: true, base_commit: '' }], transcripts: { reads: entries } }, { width: 1240, height: 800 });
+    await openTask(page, 'reads');
+    await page.waitFor(`document.querySelector('.file-link')`, 'the link');
+    await page.click('.file-link');
+    await page.waitFor(`document.querySelector('#file-panel')?.innerText.includes('express')`, 'the file');
+    expect(await page.visible('[data-file-action="edit"]')).toBe(false);
 });
 
 test('an open file and a terminal on the side take turns, and share the window with one at the bottom', async () => {

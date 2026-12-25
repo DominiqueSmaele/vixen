@@ -99,7 +99,7 @@ fn list(folder: &Path) -> Vec<String> {
 }
 
 /// A file that went since is an answer too: the agent may delete one while it shows.
-fn read(folder: &Path, path: String) -> AgentFile {
+pub(super) fn read(folder: &Path, path: String) -> AgentFile {
     let problem = |problem: &str| (None, Some(problem.to_string()));
     let content = match folder.canonicalize() {
         Ok(root) if existing(&root, Path::new(&path)).is_some() => code_map::read_inside(folder, &root, &path),

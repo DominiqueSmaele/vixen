@@ -16,6 +16,7 @@ mod project_env;
 mod providers;
 mod pty;
 mod real_path;
+mod replace_file;
 mod reports;
 mod runtime_context;
 mod schedules;
@@ -1222,6 +1223,12 @@ async fn read_agent_file(manager: State<'_, Arc<AgentManager>>, id: String, path
     manager.read_file(&id, path).await
 }
 
+/// Save the user's edit of one of a task's files, if it still holds what the editor opened with.
+#[tauri::command]
+async fn save_agent_file(manager: State<'_, Arc<AgentManager>>, id: String, path: String, text: String, expected: String) -> Result<agents::edit_file::FileSave, String> {
+    manager.save_file(&id, path, text, expected).await
+}
+
 /// Open one of a task's files in the chosen editor.
 #[tauri::command]
 fn open_agent_file(app: AppHandle, manager: State<Arc<AgentManager>>, id: String, path: String) -> Result<(), String> {
@@ -2217,6 +2224,7 @@ fn main() {
             delete_leftover_folder,
             find_agent_files,
             read_agent_file,
+            save_agent_file,
             open_agent_file,
             open_agent_in,
             get_settings,

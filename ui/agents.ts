@@ -8,7 +8,9 @@ import { drawComparisons } from './comparisons.ts';
 import { hiddenLabel, type ShownDiff } from './diff-logic.ts';
 import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespaceAsked } from './diff.ts';
 import { look } from './look.ts';
-import { closeFile, drawFile, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
+import { canEdit } from './edit-file-logic.ts';
+import { rememberScroll, withoutUnsaved, worktreeGone } from './edit-file.ts';
+import { closeFile, drawFile, editButtonHtml, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
 import { Archive } from './archive-logic.ts';
 import * as Hold from './hold-logic.ts';
 import { closeFind, openFind, refreshFind } from './find.ts';
@@ -539,6 +541,7 @@ function archivedCard(task: ArchivedTask): string {
 function renderAgentMain(): void {
     renderSide();
     const place = commentBoxPlace();
+    rememberScroll();
     const main = need('#agent-main');
     const agent = selectedAgent();
 
@@ -2676,6 +2679,7 @@ function fileDiffHtml(shown: ShownDiff, comments: DiffComment[], sideBySide: boo
                 ${hidden ? `<span class="diff-tip" title="${escapeHtml(hiddenLabel(hidden))}">${hidden} hidden</span>` : ''}
                 <span class="additions">+${file.additions}</span>
                 <span class="deletions">−${file.deletions}</span>
+                ${editButtonHtml(file)}
             </summary>
             ${table}
         </details>`;
@@ -3272,7 +3276,7 @@ function finishing<A extends unknown[]>(action: (...args: A) => Promise<void>): 
         await once(finishKey(id), async () => {
             ran = true;
             try {
-                await action(...args);
+                await withoutUnsaved(id, () => action(...args));
             } finally {
                 finishingLabels.delete(id);
             }
@@ -3436,7 +3440,7 @@ async function forkAgent(agent: AgentView, entry: number | null): Promise<void> 
 async function restoreFiles(agent: AgentView, entry: number): Promise<void> {
     const result = await showDialog({
         title: 'Restore the files?',
-        body: `<p class="dialog-text">The files and the branch go back to how they were before this message. Everything the agent changed since is undone, commits too. Files git ignores, like installed dependencies, stay as they are.</p><p class="dialog-text dialog-note">The conversation stays, and the agent hears about it with your next message.</p>`,
+        body: `<p class="dialog-text">The files and the branch go back to how they were before this message. Everything you and the agent changed since is undone, commits too. Files git ignores, like installed dependencies, stay as they are.</p><p class="dialog-text dialog-note">The conversation stays, and the agent hears about it with your next message.</p>`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Restore files', value: 'restore', className: 'button-danger' },
@@ -3489,6 +3493,11 @@ function childNote(agent: AgentView): string {
 }
 
 async function discardAgent(): Promise<void> {
+    const agent = selectedAgent();
+    if (agent) await withoutUnsaved(agent.id, discardAgentNow);
+}
+
+async function discardAgentNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || agentState.removing.has(agent.id)) return;
     const result = await showDialog({
@@ -3818,7 +3827,13 @@ function bindAgentEvents(): void {
         { passive: true },
     );
 
-    installFiles(main, { agentId: () => selectedAgent()?.id ?? null, diffs: diffsShown, redraw: renderAgentMain });
+    installFiles(main, {
+        agentId: () => selectedAgent()?.id ?? null,
+        diffs: diffsShown,
+        redraw: renderAgentMain,
+        canEdit: () => canEdit(selectedAgent()),
+        changed: () => void loadDiff(),
+    });
     main.addEventListener('click', (event) => {
         const parent = closest(event, '.crumb-link[data-agent], [data-open-agent]');
         if (parent) {
@@ -4361,6 +4376,7 @@ async function listenToAgents(): Promise<void> {
         }
         if (shown) renderAgentMain();
         renderTaskList();
+        void worktreeGone(payload.id);
     });
 
     await listen<AgentRemoved>('agent-removed', ({ payload }) => {
@@ -4375,6 +4391,7 @@ async function listenToAgents(): Promise<void> {
             renderAgentMain();
         }
         renderTaskList();
+        void worktreeGone(payload.id);
     });
 }
 
@@ -4630,7 +4647,9 @@ ContextMenu.register('.diff-file summary[data-path]', (summary) => {
     const path = summary.dataset.path ?? '';
     const file = summary.parentElement;
     if (!(file instanceof HTMLDetailsElement)) return [];
+    const edit = summary.querySelector<HTMLElement>('[data-edit-file]');
     return [
+        { label: 'Edit File', hidden: !edit, run: () => edit?.click() },
         { label: 'Copy Path', run: () => copyText(path) },
         { label: 'Copy Full Path', hidden: !agent, run: () => copyText(`${agent?.worktree ?? ''}/${path}`) },
         ContextMenu.SEPARATOR,
