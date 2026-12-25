@@ -197,7 +197,9 @@ function contextMeter(context: Context | null | undefined): ContextMeter | null 
     if (!context.limit) return { label: used, used: `${used} tokens in this chat`, percent: null, high: false };
     // Rounded down, so it says 100% only once it's full.
     const percent = Math.min(100, Math.floor((context.used / context.limit) * 100));
-    return { label: `${percent}%`, used: `${used} of ${formatTokens(context.limit)} tokens`, percent, high: percent >= CONTEXT_HIGH };
+    // The tokens too, or 399,900 of 400,000 would read as full beside 99%.
+    const held = percent < 100 && context.used >= 1000 ? formatTokens(Math.floor(context.used / 1000) * 1000) : used;
+    return { label: `${percent}%`, used: `${held} of ${formatTokens(context.limit)} tokens`, percent, high: percent >= CONTEXT_HIGH };
 }
 
 /** What summarizing the chat now waits for; empty when it can be done, null when it can't be asked for at all. */
@@ -238,6 +240,7 @@ function statusInfo(agent: AgentView): StatusInfo {
             return { label: 'Failed', tone: 'error' };
         default:
             if (agent.limit_wait) return { label: 'Waiting for the Claude limit', tone: 'idle' };
+            if (agent.waits_to_continue) return { label: 'Waiting to continue', tone: 'idle' };
             return agent.unseen ? { label: 'Ready for review', tone: 'ready' } : { label: 'Idle', tone: 'idle' };
     }
 }
@@ -450,7 +453,7 @@ function blockOf(entries: Entry[], index: number): { position: number; group: nu
  * names the step, so its time can be counted from when it began: a thought keeps its key
  * from before its first word to its end.
  */
-export type Activity = { key: string; kind: 'thinking' | 'writing' | 'tool' | 'waiting'; verb: string; detail: string };
+export type Activity = { key: string; kind: 'thinking' | 'writing' | 'tool' | 'waiting' | 'summarizing'; verb: string; detail: string };
 
 /** How long the part of a tool call an activity line quotes may be. */
 const ACTIVITY_DETAIL = 60;
@@ -489,9 +492,10 @@ function truncate(text: string, limit: number): string {
 }
 
 /** What a running agent is doing, judged from its conversation; null when it isn't running. */
-function activity(entries: Entry[], status: AgentView['status']): Activity | null {
+function activity(entries: Entry[], status: AgentView['status'], summarizing = false): Activity | null {
     if (status === 'needs_you') return { key: 'waiting', kind: 'waiting', verb: 'Waiting for your approval above', detail: '' };
     if (status !== 'working') return null;
+    if (summarizing) return { key: 'summarizing', kind: 'summarizing', verb: 'Summarizing the chat to make room', detail: '' };
     // The newest call without an answer, among the calls since the last message.
     for (let index = entries.length - 1; index >= 0; index--) {
         // A transcript may have a gap where an entry hasn't come yet.
@@ -606,17 +610,8 @@ function commentsMessage(comments: DiffComment[]): string {
     return `Comments on your changes:\n\n${items.join('\n')}\n\nWork on each of them, then say what you changed.`;
 }
 
-/** A pull request in the side panel: its number, and whether it was merged or closed. */
-function pullRequestLabel(agent: Pick<AgentView, 'pull_request'> & { pull_request_watch?: AgentView['pull_request_watch'] }): string {
-    const number = (agent.pull_request ?? '').match(/\/pull\/(\d+)/)?.[1];
-    const label = number ? `#${number}` : 'Open';
-    const states: Record<string, string> = { MERGED: 'Merged', CLOSED: 'Closed' };
-    const state = states[agent.pull_request_watch?.state ?? ''];
-    return state ? `${label} · ${state}` : label;
-}
-
 /** What the status line says of a task whose pull request GitHub merged or closed, which it offers to archive. Null while it's open. */
-function pullRequestEnding(agent: Pick<AgentView, 'pull_request' | 'archived'> & { pull_request_watch?: AgentView['pull_request_watch'] }): string | null {
+function pullRequestEnding(agent: Pick<AgentView, 'pull_request' | 'archived'> & { pull_request_watch?: Pick<AgentView['pull_request_watch'], 'state'> }): string | null {
     if (!agent.pull_request || agent.archived) return null;
     const endings: Record<string, string> = { MERGED: 'Its pull request was merged.', CLOSED: 'Its pull request was closed without being merged.' };
     return endings[agent.pull_request_watch?.state ?? ''] ?? null;
@@ -859,8 +854,8 @@ function sectionFamilies(agents: AgentView[]): Sections {
         else if (family.agent.status === 'queued') sections.queued.push(family);
         else if (members.some((agent) => agent.status === 'needs_you' || (agent.status === 'failed' && agent.unseen))) sections.attention.push(family);
         else if (members.some((agent) => agent.status === 'working' || agent.status === 'preparing')) sections.working.push(family);
-        // Stopped at the Claude limit: it waits to go on, as a queued one does to start.
-        else if (members.some((agent) => agent.limit_wait)) sections.queued.push(family);
+        // Stopped at the Claude limit, or interrupted and without room yet: it waits to go on, as a queued one does to start.
+        else if (members.some((agent) => agent.limit_wait || agent.waits_to_continue)) sections.queued.push(family);
         else if (members.some((agent) => agent.unseen)) sections.ready.push(family);
         else sections.settled.push(family);
     }
@@ -1228,7 +1223,6 @@ export {
     writingCommentOn,
     commentsMessage,
     lineSpot,
-    pullRequestLabel,
     pullRequestEnding,
     budgetState,
     insertTemplate,
@@ -1329,7 +1323,10 @@ export interface FinishStep {
  * What clicking the row that finishes a task does: the usual next step for where its work goes.
  * The row's menu has the others. `scratch` is a task without a project, which has nowhere to push to.
  */
-export function finishStep(agent: Pick<AgentView, 'role' | 'pull_request'> & { pull_request_watch?: AgentView['pull_request_watch'] }, scratch: boolean): FinishStep {
+export function finishStep(
+    agent: Pick<AgentView, 'role' | 'pull_request'> & { pull_request_watch?: Pick<AgentView['pull_request_watch'], 'state'> },
+    scratch: boolean,
+): FinishStep {
     if (agent.role === 'worker') return { action: 'merge', label: 'Commit & merge' };
     if (scratch) return { action: 'commit', label: 'Commit' };
     if (!agent.pull_request) return { action: 'pull-request', label: 'Commit, push & PR' };

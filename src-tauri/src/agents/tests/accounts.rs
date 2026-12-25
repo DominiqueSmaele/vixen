@@ -321,6 +321,98 @@ async fn usage_is_kept_for_each_account_and_across_restarts() {
     assert_eq!((used(&reopened), reopened.agent(&id).unwrap().claude_account), (vec![None, Some(0.4)], Some(work)));
 }
 
+fn session(utilization: f64, resets_at: i64) -> Usage {
+    Usage { session: Some(stream::Window { utilization, resets_at, status: "allowed".into(), reported_at: None }), weekly: None }
+}
+
+/// What an account's session was last reported as.
+fn used(usage: Option<&Usage>) -> Option<f64> {
+    usage?.session.as_ref().map(|window| window.utilization)
+}
+
+#[tokio::test]
+async fn reports_at_the_same_time_end_with_one_usage_known_saved_and_announced() {
+    let fixture = Fixture::new("usage-at-once");
+    let work = account(&fixture, "Work");
+    let later = claude_limits::now() + 3600;
+    std::thread::scope(|scope| {
+        for report in 0..8 {
+            let (manager, work) = (&fixture.manager, &work);
+            scope.spawn(move || {
+                for account in [None, Some(work.as_str())] {
+                    manager.take_account_usage(account, session(f64::from(report) / 10.0, later));
+                }
+            });
+        }
+    });
+    let known = fixture.manager.claude_accounts();
+    let last = |name: &str| fixture.host.events.lock().unwrap().iter().rfind(|(event, _)| event == name).unwrap().1.clone();
+    assert_eq!(last("usage-changed"), json!(known[0].usage));
+    assert_eq!(last("claude-accounts-changed")[1], json!(known[1]));
+    let reopened = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    assert_eq!(reopened.claude_accounts(), known);
+}
+
+#[tokio::test]
+async fn a_late_report_on_a_window_that_is_over_changes_no_account() {
+    let fixture = Fixture::new("usage-late");
+    let work = account(&fixture, "Work");
+    let now = claude_limits::now();
+    for account in [None, Some(work.as_str())] {
+        fixture.manager.take_account_usage(account, session(0.1, now + 3600));
+        fixture.manager.take_account_usage(account, session(1.0, now - 1));
+        assert_eq!(used(fixture.manager.usage_of(account).as_ref()), Some(0.1));
+    }
+}
+
+#[tokio::test]
+async fn an_account_found_signed_out_keeps_no_usage() {
+    let fixture = Fixture::new("usage-signed-out");
+    set_up_default(&fixture);
+    let work = account(&fixture, "Work");
+    let later = claude_limits::now() + 3600;
+    for account in [None, Some(work.as_str())] {
+        fixture.manager.take_account_usage(account, session(0.4, later));
+    }
+    fixture.manager.claude_sign_ins().await.unwrap();
+    assert!(fixture.manager.claude_accounts().iter().all(|account| account.usage.is_some()), "signed in, it stays");
+
+    unset(&fixture, "", "signed-in");
+    unset(&fixture, &work, "signed-in");
+    fixture.manager.claude_sign_ins().await.unwrap();
+    assert!(fixture.manager.claude_accounts().iter().all(|account| account.usage.is_none()));
+    let reopened = Fixture::manager(&fixture.test, Arc::new(RecordingHost::default()));
+    assert!(reopened.claude_accounts().iter().all(|account| account.usage.is_none()), "after a restart too");
+}
+
+#[tokio::test]
+async fn a_report_while_the_sign_in_is_asked_outlives_the_answer() {
+    let fixture = Fixture::new("usage-meanwhile");
+    let work = account(&fixture, "Work");
+    let later = claude_limits::now() + 3600;
+    for account in [None, Some(work.as_str())] {
+        fixture.manager.take_account_usage(account, session(0.4, later));
+        let asked = fixture.manager.usage_of(account);
+        fixture.manager.take_account_usage(account, session(0.5, later));
+        fixture.manager.forget_usage(account, asked.as_ref());
+        assert_eq!(used(fixture.manager.usage_of(account).as_ref()), Some(0.5));
+    }
+}
+
+#[tokio::test]
+async fn a_removed_account_is_gone_from_the_list_and_a_last_report_does_not_bring_it_back() {
+    let fixture = Fixture::new("usage-removed");
+    let work = account(&fixture, "Work");
+    let later = claude_limits::now() + 3600;
+    fixture.manager.take_account_usage(Some(&work), session(0.4, later));
+    // The fake Claude Code can't sign out; it's signed out already.
+    unset(&fixture, &work, "signed-in");
+    fixture.manager.remove_claude_account(&work).await.unwrap();
+    fixture.manager.take_account_usage(Some(&work), session(0.5, later));
+    let names: Vec<String> = fixture.manager.claude_accounts().into_iter().map(|account| account.name).collect();
+    assert_eq!(names, ["Default"]);
+}
+
 #[tokio::test]
 async fn an_account_in_use_stays_and_removing_one_keeps_its_conversations() {
     let fixture = Fixture::new("accounts-remove");

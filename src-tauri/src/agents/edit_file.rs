@@ -145,9 +145,13 @@ fn with_edit(note: Option<String>, path: &str) -> String {
     parts.join("\n\n")
 }
 
-/// What `note` says about the user's edits, for a fork that starts from the files with them in.
-pub(super) fn edits_in(note: &str) -> Option<&str> {
-    note.split("\n\n").find(|part| part.starts_with(EDITED))
+/// A fork's `note`, with what the note of its `source` says about the user's edits.
+pub(super) fn with_edits_of(note: Option<String>, source: Option<&str>) -> Option<String> {
+    let edits = source.and_then(|note| note.split("\n\n").find(|part| part.starts_with(EDITED)));
+    match (note, edits) {
+        (Some(note), Some(edits)) => Some(format!("{note}\n\n{edits}")),
+        (note, edits) => note.or_else(|| edits.map(String::from)),
+    }
 }
 
 /// `AgentManager::save_file`, once nothing else of Vixen's changes `folder`. `meanwhile` runs
@@ -529,7 +533,10 @@ mod tests {
         assert_eq!(with_edit(Some(one.clone()), "a.txt"), one);
         let two = with_edit(Some(format!("[Vixen] Restored.\n\n{one}")), "b.txt");
         assert_eq!(two, format!("[Vixen] Restored.\n\n{EDITED}`b.txt`, `a.txt`{LOOK_AGAIN}"));
-        assert_eq!(edits_in(&two), Some(&two["[Vixen] Restored.\n\n".len()..]));
-        assert_eq!(edits_in("[Vixen] Restored."), None);
+        let edits = &two["[Vixen] Restored.\n\n".len()..];
+        assert_eq!(with_edits_of(None, Some(&two)).as_deref(), Some(edits));
+        assert_eq!(with_edits_of(Some("A summary.".into()), Some(&two)), Some(format!("A summary.\n\n{edits}")));
+        assert_eq!(with_edits_of(Some("A summary.".into()), Some("[Vixen] Restored.")).as_deref(), Some("A summary."));
+        assert_eq!(with_edits_of(None, None), None);
     }
 }

@@ -10,6 +10,7 @@ mod instance;
 mod mail;
 mod mail_check;
 mod mail_relay;
+mod missing_page;
 mod phone;
 mod process;
 mod project_env;
@@ -26,11 +27,14 @@ mod services;
 mod settings;
 mod setup;
 mod smtp;
+mod triggers;
 mod updates;
+mod usage_menu;
 mod webhooks;
 
 use agents::existing_branch::WorkOn;
 use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
+use browser::pane::{BrowserStep, BrowserView, PageInput, PickedElement};
 use config::{Config, Preferences};
 use mail::{MailDetail, MailStore, MailSummary};
 use providers::Provider;
@@ -64,6 +68,8 @@ struct AppState {
     data_dir: PathBuf,
     /// Provider keys read from the Keychain, so it's asked once per key, not on every save.
     keys: Mutex<HashMap<String, Option<String>>>,
+    /// Has triggers look at once, rather than at their next time.
+    look_for_triggers: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -563,6 +569,7 @@ struct TauriHost {
 impl agents::Host for TauriHost {
     fn emit(&self, event: &str, payload: Value) {
         let _ = self.app.emit(event, payload);
+        usage_menu::heard(&self.app, event);
     }
 
     fn notify(&self, alert: config::Alert, title: &str, body: &str) {
@@ -681,7 +688,7 @@ async fn create_agent(
 ) -> Result<AgentView, String> {
     let after = after.filter(|id| !id.is_empty());
     let images = images.unwrap_or_default();
-    let picks = Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, existing: None };
+    let picks = Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, existing: None, ..Picks::default() };
     match (pull_request, on_branch) {
         (Some(url), _) => manager.create_on(&project_id, &prompt, picks, WorkOn::PullRequest(url)).await,
         (None, Some(branch)) => manager.create_on(&project_id, &prompt, picks, WorkOn::Branch(branch)).await,
@@ -777,6 +784,76 @@ async fn preview_agent(manager: State<'_, Arc<AgentManager>>, id: String) -> Res
     Ok(url)
 }
 
+/// Whether the browser is downloaded, for the pane to offer it.
+#[tauri::command]
+fn browser_status(browser: State<Arc<browser::Browser>>) -> browser::BrowserStatus {
+    browser.status()
+}
+
+/// Open a task's browser pane at an address, or on its app.
+#[tauri::command]
+async fn open_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, url: Option<String>, width: u32, height: u32) -> Result<(), String> {
+    hub.open_pane(&id, url.as_deref(), width, height).await
+}
+
+/// What a task's browser pane shows, once it's newer than what the window has.
+#[tauri::command]
+async fn look_at_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, seen: u64, frame: u64) -> Result<BrowserView, String> {
+    hub.pane(&id)?.look(seen, frame).await
+}
+
+#[tauri::command]
+async fn resize_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, width: u32, height: u32) -> Result<(), String> {
+    hub.pane(&id)?.resize(width, height).await
+}
+
+/// Go back, forward, reload or stop in a task's browser pane.
+#[tauri::command]
+async fn step_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, step: BrowserStep) -> Result<(), String> {
+    hub.pane(&id)?.step(step).await
+}
+
+/// Pass the user's mouse and keys on to the page in a task's browser pane.
+#[tauri::command]
+async fn use_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, inputs: Vec<PageInput>) -> Result<(), String> {
+    hub.pane(&id)?.play(&inputs).await
+}
+
+/// Put what's selected on the page in a task's browser pane on the clipboard; with `cut`, it's
+/// deleted there too. False when nothing is selected.
+#[tauri::command]
+async fn copy_from_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, cut: bool) -> Result<bool, String> {
+    let page = hub.pane(&id)?;
+    let text = page.selected().await?;
+    if text.is_empty() {
+        return Ok(false);
+    }
+    write_clipboard(&text).await?;
+    if cut {
+        page.delete_selected().await?;
+    }
+    Ok(true)
+}
+
+/// Answer the dialog the page in a task's browser pane waits on.
+#[tauri::command]
+async fn answer_page_dialog(hub: State<'_, Arc<hub::Hub>>, id: String, accept: bool, text: String) -> Result<(), String> {
+    hub.pane(&id)?.answer_dialog(accept, &text).await
+}
+
+/// The element at a place on the page in a task's browser pane, to comment on.
+#[tauri::command]
+async fn inspect_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, x: f64, y: f64) -> Result<Option<PickedElement>, String> {
+    hub.inspect_pane(&id, x, y).await
+}
+
+/// Close a task's browser pane for good, forgetting its cookies.
+#[tauri::command]
+async fn close_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String) -> Result<(), String> {
+    hub.close_pane(&id).await;
+    Ok(())
+}
+
 /// The user stopped the agent's app; auto-start leaves it stopped.
 #[tauri::command]
 fn stop_agent_dev_server(manager: State<Arc<AgentManager>>, id: String) {
@@ -813,7 +890,20 @@ fn action_output(manager: State<Arc<AgentManager>>, id: String, action_id: Strin
 #[tauri::command]
 async fn agent_opened(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.inner().auto_start_dev_server(&id);
+    manager.pull_request_opened(&id);
     Ok(())
+}
+
+/// Read a task's pull request on GitHub again. The task's "agent-changed" event brings what it says.
+#[tauri::command]
+async fn refresh_pull_request(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.refresh_pull_request(&id).await
+}
+
+/// Have the agent resolve its pull request's conflicts, or fix its failed checks, and push that.
+#[tauri::command]
+async fn fix_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, problem: agents::pull_request_status::Problem) -> Result<(), String> {
+    manager.inner().fix_pull_request(&id, problem)
 }
 
 #[tauri::command]
@@ -884,6 +974,15 @@ fn continue_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), S
     manager.continue_agent(&id)
 }
 
+/// Continue every task that was interrupted when Vixen closed, as room allows. Returns a
+/// sentence to show about those that couldn't go on.
+#[tauri::command]
+async fn continue_all_agents(manager: State<'_, Arc<AgentManager>>) -> Result<Option<String>, String> {
+    let manager = manager.inner().clone();
+    // It takes snapshots with git and starts agents, which waits.
+    tokio::task::spawn_blocking(move || manager.continue_all()).await.map_err(|e| format!("Vixen couldn't continue the tasks: {e}"))
+}
+
 /// Leave a task the Claude limit stopped as it is, rather than have it go on after the reset.
 #[tauri::command]
 fn cancel_limit_wait(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
@@ -940,6 +1039,41 @@ fn delete_schedule(app: AppHandle, state: State<AppState>, id: String) -> Vec<sc
     // Removed from the composer's dialog too: Settings shows it at once.
     let _ = app.emit("schedules-changed", ());
     schedule_views(&config)
+}
+
+fn trigger_views(config: &Config) -> Vec<triggers::TriggerView> {
+    config.triggers.iter().map(triggers::Trigger::view).collect()
+}
+
+/// The triggers, with what each last did.
+#[tauri::command]
+fn list_triggers(state: State<AppState>) -> Vec<triggers::TriggerView> {
+    trigger_views(&state.config.lock().unwrap())
+}
+
+/// Add or change a trigger, and look for it at once: what's there now starts nothing.
+#[tauri::command]
+fn save_trigger(state: State<AppState>, manager: State<Arc<AgentManager>>, trigger: triggers::TriggerInput) -> Result<Vec<triggers::TriggerView>, String> {
+    trigger.check_project(manager.projects_with_scratch().iter().any(|project| project.id == trigger.project_id))?;
+    let mut config = state.config.lock().unwrap();
+    let before = config.triggers.clone();
+    triggers::save(&mut config.triggers, trigger)?;
+    if let Err(error) = config.try_save() {
+        // As the user is told it isn't saved, it doesn't run either.
+        config.triggers = before;
+        return Err(error);
+    }
+    state.look_for_triggers.notify_one();
+    Ok(trigger_views(&config))
+}
+
+/// Remove a trigger. The tasks it started stay.
+#[tauri::command]
+fn delete_trigger(state: State<AppState>, id: String) -> Result<Vec<triggers::TriggerView>, String> {
+    let mut config = state.config.lock().unwrap();
+    config.triggers.retain(|trigger| trigger.picked.id != id);
+    config.try_save()?;
+    Ok(trigger_views(&config))
 }
 
 /// Start a schedule's task now, as if its time had come.
@@ -1123,6 +1257,12 @@ async fn agent_diff(manager: State<'_, Arc<AgentManager>>, id: String) -> Result
     manager.diff(&id).await
 }
 
+/// Mark a file of a task's changes as viewed, as they were on screen, or take the mark away.
+#[tauri::command]
+fn set_file_viewed(manager: State<Arc<AgentManager>>, id: String, path: String, fingerprint: Option<String>) -> Result<(), String> {
+    manager.set_file_viewed(&id, path, fingerprint)
+}
+
 /// Merge the agent's work, only while its files are still those the user reviewed.
 #[tauri::command]
 async fn merge_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String, reviewed: String) -> Result<String, String> {
@@ -1131,7 +1271,7 @@ async fn merge_agent(manager: State<'_, Arc<AgentManager>>, id: String, message:
 
 #[tauri::command]
 async fn open_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
-    manager.open_pull_request(&id, &message).await
+    manager.open_pull_request(&id, &message).await.inspect(|_| manager.pull_request_pushed(&id))
 }
 
 /// Commit the agent's work on its branch; an empty message is written from the changes.
@@ -1143,7 +1283,7 @@ async fn commit_agent(manager: State<'_, Arc<AgentManager>>, id: String, message
 /// Commit the agent's work and push its branch; an empty message is written from the changes.
 #[tauri::command]
 async fn push_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String) -> Result<String, String> {
-    manager.push(&id, &message).await
+    manager.push(&id, &message).await.inspect(|_| manager.pull_request_pushed(&id))
 }
 
 /// A commit message a model writes for the agent's work, to show before it's used.
@@ -1257,6 +1397,24 @@ fn read_clipboard() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Put text on the clipboard. The web view only may just after a click or key, not once an answer came.
+async fn write_clipboard(text: &str) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let failed = |e: std::io::Error| format!("Couldn't copy: {e}");
+    let mut child = tokio::process::Command::new("/usr/bin/pbcopy")
+        // Without it, pbcopy takes the text for Mac Roman when Vixen was opened from Finder.
+        .env("LC_CTYPE", "UTF-8")
+        .stdin(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(failed)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).await.map_err(failed)?;
+    }
+    let status = child.wait().await.map_err(failed)?;
+    if status.success() { Ok(()) } else { Err("The clipboard didn't take the text. Try again.".into()) }
+}
+
 // ---- Settings ---------------------------------------------------------------
 
 #[derive(Serialize, ts_rs::TS)]
@@ -1296,8 +1454,12 @@ struct SettingsView {
     version: String,
     templates: Vec<config::Template>,
     schedules: Vec<schedules::ScheduleView>,
+    /// Tasks that start when something happens.
+    triggers: Vec<triggers::TriggerView>,
     /// The end of the saved Linear API key; empty when there's none.
     linear_key_hint: String,
+    /// The end of the saved Sentry token; empty when there's none.
+    sentry_token_hint: String,
     /// Where phone notifications go.
     phone: PhoneView,
     /// The browser agents use to try their app.
@@ -1349,9 +1511,9 @@ fn get_settings(
 ) -> Result<SettingsView, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     let roots = settings::application_roots(&home);
-    let (preferences, providers, templates, schedules) = {
+    let (preferences, providers, templates, schedules, triggers) = {
         let config = state.config.lock().unwrap();
-        (config.preferences.clone(), config.providers.clone(), config.templates.clone(), schedule_views(&config))
+        (config.preferences.clone(), config.providers.clone(), config.templates.clone(), schedule_views(&config), trigger_views(&config))
     };
     // Keep the chosen app in the list even if it was uninstalled since.
     let with_chosen = |mut apps: Vec<String>, chosen: &str| {
@@ -1377,6 +1539,8 @@ fn get_settings(
         preferences,
         templates,
         schedules,
+        triggers,
+        sentry_token_hint: state.key_of(config::SENTRY_ACCOUNT).map(|token| providers::key_hint(&token)).unwrap_or_default(),
         linear_key_hint: state.key_of(config::LINEAR_ACCOUNT).map(|key| providers::key_hint(&key)).unwrap_or_default(),
         phone: phone_view(&app),
         browser: browser.status(),
@@ -1494,16 +1658,30 @@ fn set_search_key(app: AppHandle, service: String, key: String) -> Result<Vec<Se
 /// Save the Linear API key in the Keychain; an empty key removes it. Returns the end of the saved key.
 #[tauri::command]
 fn set_linear_key(app: AppHandle, key: String) -> Result<String, String> {
+    set_service_key(&app, config::LINEAR_ACCOUNT, &key)
+}
+
+/// Save the Sentry token in the Keychain; an empty one removes it. Returns the end of the saved token.
+#[tauri::command]
+fn set_sentry_token(app: AppHandle, token: String) -> Result<String, String> {
+    let hint = set_service_key(&app, config::SENTRY_ACCOUNT, &token)?;
+    app.state::<AppState>().look_for_triggers.notify_one();
+    Ok(hint)
+}
+
+/// Keep `key` as the Keychain's `account` and have agents use it; an empty one removes it.
+/// Returns the end of the saved key.
+fn set_service_key(app: &AppHandle, account: &str, key: &str) -> Result<String, String> {
     let key = key.trim().to_string();
     if key.is_empty() {
-        secrets::delete(config::LINEAR_ACCOUNT);
+        secrets::delete(account);
     } else {
         providers::validate_key(&key)?;
-        secrets::set(config::LINEAR_ACCOUNT, &key)?;
+        secrets::set(account, &key)?;
     }
     let state = app.state::<AppState>();
-    state.keys.lock().unwrap().insert(config::LINEAR_ACCOUNT.to_string(), (!key.is_empty()).then(|| key.clone()));
-    apply_preferences(&app, &app.state::<Arc<AgentManager>>(), &preferences(&app));
+    state.keys.lock().unwrap().insert(account.to_string(), (!key.is_empty()).then(|| key.clone()));
+    apply_preferences(app, &app.state::<Arc<AgentManager>>(), &preferences(app));
     Ok(if key.is_empty() { String::new() } else { providers::key_hint(&key) })
 }
 
@@ -1519,6 +1697,7 @@ fn apply_preferences(app: &AppHandle, manager: &AgentManager, preferences: &Pref
             _ => None,
         });
     }
+    usage_menu::refresh(app);
 }
 
 // ---- AI providers -------------------------------------------------------------
@@ -1870,9 +2049,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 show_main_window(app);
                 let _ = app.emit("navigate", event.id.as_ref());
             }
+            id if usage_menu::is_line(id) => {
+                show_main_window(app);
+                let _ = app.emit("navigate", "usage");
+            }
             _ => show_main_window(app),
         })
         .build(app)?;
+    usage_menu::start(app, menu);
 
     Ok(())
 }
@@ -1952,7 +2136,7 @@ fn main() {
             app.manage(MailServer { status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }), task: Mutex::new(None) });
             let manager = ServiceManager::new(Arc::new(services::TauriEvents(app.handle().clone())), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
-            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()) });
+            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: Arc::default() });
             let announcer = app.handle().clone();
             let browser = browser::Browser::new(
                 data_dir.join("browser"),
@@ -2006,6 +2190,13 @@ fn main() {
                     let _ = told.emit("schedules-changed", ());
                 },
             );
+            let told = app.handle().clone();
+            // Not on a copy of the data: the Vixen in use starts these tasks already.
+            if custom_data_dir.is_none() {
+                triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
+                    let _ = told.emit("triggers-changed", ());
+                });
+            }
             let tidy = agents.clone();
             tauri::async_runtime::spawn(async move {
                 tidy.clear_leftover_folders().await;
@@ -2041,6 +2232,7 @@ fn main() {
             app.manage(hub);
             app.manage(agents);
 
+            missing_page::explain_if_missing(app.handle());
             build_tray(app.handle())?;
             update_badge(app.handle());
 
@@ -2145,6 +2337,7 @@ fn main() {
             ask_side,
             keep_side,
             continue_agent,
+            continue_all_agents,
             cancel_limit_wait,
             continue_on_account,
             claude_accounts,
@@ -2156,6 +2349,7 @@ fn main() {
             raise_budget,
             attachment_data,
             set_linear_key,
+            set_sentry_token,
             set_phone_address,
             test_phone,
             list_templates,
@@ -2166,6 +2360,9 @@ fn main() {
             save_schedule,
             delete_schedule,
             run_schedule_now,
+            list_triggers,
+            save_trigger,
+            delete_trigger,
             stop_agent,
             mark_agent_seen,
             mark_agent_unseen,
@@ -2201,13 +2398,26 @@ fn main() {
             resize_terminal,
             close_terminal,
             open_pull_request,
+            refresh_pull_request,
+            fix_pull_request,
             open_project_in,
             read_clipboard,
             set_agent_permission_mode,
             set_search_key,
             install_browser,
             remove_browser,
+            browser_status,
+            open_browser_pane,
+            look_at_browser_pane,
+            resize_browser_pane,
+            step_browser_pane,
+            use_browser_pane,
+            copy_from_browser_pane,
+            answer_page_dialog,
+            inspect_browser_pane,
+            close_browser_pane,
             agent_diff,
+            set_file_viewed,
             merge_agent,
             commit_agent,
             push_agent,

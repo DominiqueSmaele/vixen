@@ -8,8 +8,8 @@
 //! discarded or archived, the next round may start.
 
 use super::{
-    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, Saved, Sender, Serialize, Stamp, Tokens, Transcript, cli, git,
-    handoff, hold, json, new_id, review,
+    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, RunState, Saved, Sender, Serialize, Stamp, Tokens, Transcript,
+    cli, git, handoff, hold, json, new_id, review,
 };
 
 /// How much of a worker's final message a report quotes.
@@ -180,6 +180,7 @@ impl AgentManager {
             stacked_on: None,
             images: Vec::new(),
             existing: None,
+            reads_issue: super::tickets::Reading::default(),
         };
         let role = if reviewer { Role::Reviewer } else { Role::Worker };
         self.create_agent(&lead.project_id, task, picks, Some(&lead), role, true)
@@ -313,6 +314,7 @@ impl AgentManager {
             writers: Vec::new(),
             note: None,
             interrupted: false,
+            continuing: None,
             limit_wait: None,
             claude_account: author.claude_account.clone(),
             account_move: None,
@@ -322,6 +324,7 @@ impl AgentManager {
             pull_request_watch: super::pull_request::Watch::default(),
             merged: false,
             closes: None,
+            reads_issue: super::tickets::Reading::default(),
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             stacked_on: None,
@@ -331,9 +334,9 @@ impl AgentManager {
         };
         let id = agent.id.clone();
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new() });
-        let saved = Saved { agent, transcript, savings: super::savings::Savings::default(), claude_total: None, background: None };
-        let created = self.view(&saved, false);
+        transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new(), typed_by_user: Some(false) });
+        let saved = Saved { agent, transcript, savings: super::savings::Savings::default(), claude_total: None, background: None, viewed: std::collections::BTreeMap::new() };
+        let created = self.view(&saved, RunState::default());
         {
             // Checked and added under one lock, so two quick requests can't both start a reviewer.
             let mut agents = self.agents.lock().unwrap();
@@ -466,6 +469,7 @@ impl AgentManager {
     /// After an agent's turn: tell its lead if the lead is free to hear it, and tell the agent
     /// itself what its own agents finished while it was busy.
     pub(super) fn report_after_turn(&self, id: &str) {
+        self.fix_over(id);
         let Ok(agent) = self.agent(id) else { return };
         if let Some(parent) = agent.parent_id.as_deref().filter(|_| agent.unreported) {
             self.report_to(parent);

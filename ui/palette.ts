@@ -2,8 +2,21 @@
 // picking one Claude Code worked in or typing its path.
 
 import { call, escapeHtml, invoke, need, setView } from './app.ts';
-import { addProjectAt, agentState, createProjectAt, holdFromPalette, holdPaletteItems, newProject, selectAgent, showEntry, showNewTask } from './agents.ts';
+import {
+    addProjectAt,
+    agentState,
+    continueAll,
+    createProjectAt,
+    holdFromPalette,
+    holdPaletteItems,
+    interruptedCount,
+    newProject,
+    selectAgent,
+    showEntry,
+    showNewTask,
+} from './agents.ts';
 import { projectTitle } from './agents-logic.ts';
+import { continueItems } from './continue-logic.ts';
 import { type Item, Palette, type Target } from './palette-logic.ts';
 import type { ConversationHit } from './rust/ConversationHit.ts';
 import type { Folder } from './rust/Folder.ts';
@@ -61,6 +74,7 @@ function computeItems(): Item[] {
             openTaskActions(),
             paletteSettings(paletteState.query),
             holdPaletteItems(),
+            continueItems(interruptedCount()),
         );
     }
     return Palette.addItems(paletteState.found ?? [], paletteState.query, paletteState.folders);
@@ -209,6 +223,7 @@ async function choose(target: Target): Promise<void> {
             }
             leave();
             if (target.action === 'new-task') showNewTask();
+            else if (target.action === 'continue-all') await continueAll();
             else if (target.action === 'new-project') await newProject();
             else if (target.action === 'setup') void openSetup();
             else if (target.action === 'shortcuts') showShortcuts();

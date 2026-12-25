@@ -805,6 +805,14 @@ impl Engine {
     /// Replace the conversation with a summary the model writes of it. Until the summary is
     /// there nothing changes, so stopping or failing leaves the conversation whole.
     async fn compact(&mut self, instructions: &str) -> Result<(), String> {
+        // Stopped halfway, the turn's end says it's over.
+        (self.emit)(Event::Compacting(true));
+        let done = self.summarize(instructions).await;
+        (self.emit)(Event::Compacting(false));
+        done
+    }
+
+    async fn summarize(&mut self, instructions: &str) -> Result<(), String> {
         let wishes = if instructions.is_empty() { String::new() } else { format!("\n\nThe user asks of this summary: {instructions}") };
         let request = vec![Item::User { text: format!("{SUMMARY_REQUEST}{wishes}\n\n<session>\n{}\n</session>", condense(&self.history)) }];
         let reply = self.client.send(SUMMARY_SYSTEM, &request, &[], false, None).await.map_err(|failure| match failure {
