@@ -1009,6 +1009,34 @@ test('a new task builds only on a task of its project that changed something and
     expect(logic.afterChoiceShown(tasks, 'shop', 'worker'), 'a worker is never waited for').toBeNull();
 });
 
+test('a pull request linked in the message counts only when it is one of the project’s', () => {
+    const own = ['acme/shop'];
+    const link = { url: 'https://github.com/acme/shop/pull/12', number: 12 };
+    expect(logic.pullRequestIn('Finish https://github.com/Acme/Shop/pull/12/files, please', own)).toEqual(link);
+    expect(logic.pullRequestIn('As in https://github.com/other/lib/pull/3, but for https://github.com/acme/shop/pull/12.', own)).toEqual(link);
+    for (const text of ['', 'https://github.com/other/lib/pull/3', 'https://github.com/acme/shop/issues/12', 'acme/shop#12']) {
+        expect(logic.pullRequestIn(text, own), text).toBeNull();
+    }
+});
+
+test('a task works on a linked pull request, else on the picked branch when asked, and never when it builds on a task', () => {
+    const link = { url: 'https://github.com/acme/shop/pull/12', number: 12 };
+    expect(logic.workOn(link, null, 'develop', true, false)).toEqual({ pullRequest: link.url, onBranch: null });
+    expect(logic.workOn(link, link.url, 'develop', true, false), 'switched off for this one').toEqual({ pullRequest: null, onBranch: 'develop' });
+    expect(logic.workOn(null, null, 'develop', false, false), 'a new branch by default').toEqual({ pullRequest: null, onBranch: null });
+    expect(logic.workOn(link, null, 'develop', true, true)).toEqual({ pullRequest: null, onBranch: null });
+});
+
+test('discarding and deleting say whether the branch goes too, and escape its name', () => {
+    const made = { branch: 'vixen/<b>', existing_branch: false };
+    const existing = { branch: 'feature/<b>', existing_branch: true };
+    for (const note of [logic.discardNote, logic.deleteNote]) {
+        expect(note(made)).toContain('vixen/&lt;b&gt;');
+        expect(note(made)).not.toContain('stays');
+        expect(note(existing)).toContain('<code>feature/&lt;b&gt;</code> stays, with its commits');
+    }
+});
+
 test('the Commit row says what a task that merges on its own waits for', () => {
     const wish = { on: true, review: false, rounds: 0, reviewer: null };
     expect(logic.mergeWhenReadyLabel(agent())).toBeNull();
@@ -1153,33 +1181,5 @@ test('the finish row does the usual next step: a pull request, a push to an open
     expect(logic.finishStep(agent({ role: 'worker' }), false)).toEqual({ action: 'merge', label: 'Commit & merge' });
     for (const state of ['MERGED', 'CLOSED']) {
         expect(logic.finishStep({ ...own, pull_request: url, pull_request_watch: { state, seen: [] } }, false).action, `never pushes to a ${state} pull request`).toBe('commit');
-    }
-});
-
-test('a pull request linked in the message counts only when it is one of the project’s', () => {
-    const own = ['acme/shop'];
-    const link = { url: 'https://github.com/acme/shop/pull/12', number: 12 };
-    expect(logic.pullRequestIn('Finish https://github.com/Acme/Shop/pull/12/files, please', own)).toEqual(link);
-    expect(logic.pullRequestIn('As in https://github.com/other/lib/pull/3, but for https://github.com/acme/shop/pull/12.', own)).toEqual(link);
-    for (const text of ['', 'https://github.com/other/lib/pull/3', 'https://github.com/acme/shop/issues/12', 'acme/shop#12']) {
-        expect(logic.pullRequestIn(text, own), text).toBeNull();
-    }
-});
-
-test('a task works on a linked pull request, else on the picked branch when asked, and never when it builds on a task', () => {
-    const link = { url: 'https://github.com/acme/shop/pull/12', number: 12 };
-    expect(logic.workOn(link, null, 'develop', true, false)).toEqual({ pullRequest: link.url, onBranch: null });
-    expect(logic.workOn(link, link.url, 'develop', true, false), 'switched off for this one').toEqual({ pullRequest: null, onBranch: 'develop' });
-    expect(logic.workOn(null, null, 'develop', false, false), 'a new branch by default').toEqual({ pullRequest: null, onBranch: null });
-    expect(logic.workOn(link, null, 'develop', true, true)).toEqual({ pullRequest: null, onBranch: null });
-});
-
-test('discarding and deleting say whether the branch goes too, and escape its name', () => {
-    const made = { branch: 'vixen/<b>', existing_branch: false };
-    const existing = { branch: 'feature/<b>', existing_branch: true };
-    for (const note of [logic.discardNote, logic.deleteNote]) {
-        expect(note(made)).toContain('vixen/&lt;b&gt;');
-        expect(note(made)).not.toContain('stays');
-        expect(note(existing)).toContain('<code>feature/&lt;b&gt;</code> stays, with its commits');
     }
 });

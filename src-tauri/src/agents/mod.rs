@@ -1430,11 +1430,11 @@ impl AgentManager {
         }
         let stacked_on = below.map(|below| below.id);
         let title = title_from(prompt);
-        let (new_branch, worktree) = self.free_branch(&project, &git::slugify(&title), None)?;
-        let existing_branch = existing.is_some();
-        let (branch, pull_request) = existing.map_or((new_branch, None), |existing| (existing.branch, existing.pull_request));
+        let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None)?;
         let starts_now = after.is_none() && self.may_start(choice.as_ref());
         let now = Stamp::now();
+        let existing_branch = existing.is_some();
+        let (branch, pull_request) = existing.map_or((branch, None), |existing| (existing.branch, existing.pull_request));
 
         let agent = Agent {
             id: new_id(),
@@ -1500,20 +1500,19 @@ impl AgentManager {
         };
         let id = agent.id.clone();
         let images = self.store_images(&id, &images)?;
+        // Held until the task is added: another may have taken the branch since it was made ready.
+        let mut agents = self.agents.lock().unwrap();
+        if existing_branch && let Err(taken) = existing_branch::check_free(&agents, project_id, &agent.branch, None) {
+            self.forget_images(&id);
+            return Err(taken);
+        }
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images });
         let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None };
+        self.persist(&saved);
         let created = self.view(&saved, false);
-        {
-            let mut agents = self.agents.lock().unwrap();
-            // Again, in one step with adding it: another task may have taken the branch meanwhile.
-            if existing_branch && let Err(taken) = existing_branch::check_free(&agents, project_id, &saved.agent.branch, None) {
-                self.forget_images(&id);
-                return Err(taken);
-            }
-            self.persist(&saved);
-            agents.insert(id.clone(), saved);
-        }
+        agents.insert(id.clone(), saved);
+        drop(agents);
         self.host.emit("agent-changed", json!(created));
         if starts_now {
             self.launch(&id, project, prompt.to_string());
