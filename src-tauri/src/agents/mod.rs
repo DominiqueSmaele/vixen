@@ -3819,9 +3819,9 @@ impl AgentManager {
                     saved.agent.status = AgentStatus::NeedsYou;
                     saved.agent.unseen = true;
                     notification = Some(if tool_name == engine::plan::EXIT_PLAN {
-                        (Alert::NeedsYou, format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
+                        (Alert::PlanReady, format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
                     } else {
-                        (Alert::NeedsYou, format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
+                        (Alert::NeedsPermission, format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
                     });
                 }
                 Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
@@ -3843,7 +3843,7 @@ impl AgentManager {
                         // Its lead hears once it's really done.
                         saved.agent.unreported = false;
                         let body = if wait.spending { "Stopped at the spending limit." } else { "Stopped at the Claude limit. It goes on once that resets." };
-                        notification = Some((Alert::NeedsYou, saved.agent.title.clone(), body.to_string()));
+                        notification = Some((Alert::Stopped, saved.agent.title.clone(), body.to_string()));
                         return Some((index, settled, before != saved.agent.status));
                     }
                     if check.is_some() {
@@ -3854,8 +3854,7 @@ impl AgentManager {
                     saved.agent.unseen = true;
                     saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
                     let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
-                    // Done, unless it stopped on an error or still waits for an answer.
-                    let alert = if *is_error || saved.agent.status == AgentStatus::NeedsYou { Alert::NeedsYou } else { Alert::Finished };
+                    let alert = Alert::for_ended_turn(*is_error, saved.agent.status == AgentStatus::NeedsYou);
                     notification = Some((alert, saved.agent.title.clone(), body.to_string()));
                 }
                 Event::Compacted => saved.savings.start_over(),
@@ -3989,7 +3988,7 @@ impl AgentManager {
             self.emit_agent(id);
             self.host.attention_changed();
             if let Ok(Some(title)) = self.with_agent(id, |saved| saved.agent.side_of.is_none().then(|| saved.agent.title.clone())) {
-                self.host.notify(Alert::NeedsYou, &title, "The agent failed.");
+                self.host.notify(Alert::Stopped, &title, "The agent failed.");
             }
             self.review_failed(id);
             self.report_after_turn(id);

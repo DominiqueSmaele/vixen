@@ -241,7 +241,7 @@ impl AgentManager {
             saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
             saved.agent.unseen = true;
             saved.agent.unreported = saved.agent.reports;
-            let alert = if failed || saved.agent.status == AgentStatus::NeedsYou { Alert::NeedsYou } else { Alert::Finished };
+            let alert = Alert::for_ended_turn(failed, saved.agent.status == AgentStatus::NeedsYou);
             (index, saved.agent.title.clone(), alert)
         });
         let Ok((index, title, alert)) = done else { return };

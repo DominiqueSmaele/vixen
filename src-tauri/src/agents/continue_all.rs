@@ -191,7 +191,7 @@ impl AgentManager {
                 // One that failed to start says so itself.
                 if gave_back {
                     let _ = manager.note(&id, format!("Couldn't continue this task. {why}"), true);
-                    manager.host.notify(Alert::NeedsYou, &title, "It couldn't continue.");
+                    manager.host.notify(Alert::Stopped, &title, "It couldn't continue.");
                 }
                 manager.start_queued();
             });

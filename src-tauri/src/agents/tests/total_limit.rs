@@ -103,7 +103,7 @@ async fn claude_code_stops_once_its_call_is_answered_and_its_turn_costs_what_it_
     fixture.wait_until(|| has_spent(&fixture, 1.5)).await;
     assert_eq!(fixture.agent(&id).agent.cost_usd, 1.5);
     assert_eq!(given(&fixture).matches("\"interrupt\"").count(), 1);
-    assert!(fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Stopped at the spending limit."));
+    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::Stopped, "Stopped at the spending limit.".into())));
 
     // It's not done, so nothing takes it for that, and one message has it go on.
     fixture.manager.go_on_over_limit();

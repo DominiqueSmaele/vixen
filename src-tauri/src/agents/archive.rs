@@ -522,7 +522,7 @@ impl AgentManager {
                 if let Err(error) = restored {
                     manager.back_to_archive(id, &error);
                     if let Ok(title) = manager.with_agent(id, |saved| saved.agent.title.clone()) {
-                        manager.host.notify(crate::config::Alert::NeedsYou, &title, "The task couldn't be restored.");
+                        manager.host.notify(crate::config::Alert::Stopped, &title, "The task couldn't be restored.");
                     }
                     lead_failed = lead.as_ref() == Some(id);
                 }

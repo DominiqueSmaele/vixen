@@ -33,7 +33,7 @@ fn told(fixture: &Fixture, id: &str) -> Vec<String> {
 
 /// How often the user was told a snooze ended.
 fn snoozes_told(fixture: &Fixture) -> usize {
-    fixture.host.alerts.lock().unwrap().iter().filter(|(alert, body)| *alert == Alert::NeedsYou && body == "Its snooze is over.").count()
+    fixture.host.alerts.lock().unwrap().iter().filter(|(alert, body)| *alert == Alert::SnoozeOver && body == "Its snooze is over.").count()
 }
 
 fn dev_command(fixture: &Fixture, command: &str) {

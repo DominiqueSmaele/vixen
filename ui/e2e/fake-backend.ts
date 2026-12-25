@@ -461,6 +461,12 @@ const preferences: Preferences = {
     branch_prefix: 'vixen/',
     dictation: true,
     dictation_language: '',
+    mac_events: { finished: true, needs_permission: true, plan_ready: true, stopped: true },
+    phone_events: { finished: true, needs_permission: true, plan_ready: true, stopped: true },
+    quiet_hours: false,
+    quiet_from: '22:00',
+    quiet_to: '08:00',
+    phone_away_after: '5',
 };
 
 function settingsView(): SettingsView {

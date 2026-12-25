@@ -1531,10 +1531,54 @@ test('notifications reach a phone through ntfy once its topic is saved, and a te
     await page.type('vixen-y8R');
     await page.press('Enter');
     await page.waitFor(`document.querySelector('#phone-row')?.innerText.includes('Sends to ntfy.sh/…y8R.')`, 'a new topic to clear the old error');
+    await page.waitFor(`!document.querySelector('.toast')`, 'the toast over the last rows to go');
 
     await page.click('[data-dropdown="phone_when"]');
     await page.click('.dropdown.open [data-pref="phone_when"][data-value="always"]');
     await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.phone_when === 'always')`, 'always to be saved');
+    expect(await page.clipped('#view-settings')).toEqual([]);
+});
+
+test('each event is picked for the Mac and the phone apart, and being away for the phone takes as long as picked', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="notifications"]');
+    expect(await page.eval(`document.querySelectorAll('[data-events="mac_events"]:checked').length`), 'all on until switched off').toBe(4);
+    expect(await page.visible('[data-events="phone_events"]'), 'no phone yet').toBe(false);
+    await page.click('[data-dropdown="phone"]');
+    await page.click('.dropdown.open [data-pref="phone"][data-value="ntfy"]');
+    await page.waitFor(`document.querySelectorAll('[data-events="phone_events"]:checked').length === 4`, 'the phone’s events');
+
+    await page.click('[data-events="phone_events"][data-event="finished"]');
+    const saved = `window.vixenFake.callsOf('save_preferences').at(-1).args.preferences`;
+    await page.waitFor(`${saved}.phone_events.finished === false`, 'the phone to stay quiet about finished tasks');
+    expect(await page.eval(`${saved}.mac_events.finished`), 'the Mac still tells').toBe(true);
+    expect(await page.eval(`document.activeElement.dataset.events + ' ' + document.activeElement.dataset.event`), 'the keyboard stays where it was').toBe('phone_events finished');
+
+    await page.click('[data-dropdown="phone_away_after"]');
+    await page.click('.dropdown.open [data-pref="phone_away_after"][data-value="15"]');
+    await page.waitFor(`${saved}.phone_away_after === '15'`, 'the time to be saved');
+    expect(await page.text('#settings-content')).toContain('Away means this Mac went unused for 15 minutes.');
+    await page.click('[data-dropdown="phone_when"]');
+    await page.click('.dropdown.open [data-pref="phone_when"][data-value="always"]');
+    await page.waitFor(`!document.querySelector('[data-dropdown="phone_away_after"]')`, 'no time to pick when it always hears');
+    expect(await page.clipped('#view-settings')).toEqual([]);
+});
+
+test('quiet hours show their times once on, and the settings search finds them', async () => {
+    const page = await open();
+    await searchSettings(page, 'do not disturb');
+    expect((await settingsFound(page)).join(' ')).toContain('Quiet hours');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('[data-toggle-pref="quiet_hours"]')`, 'the row');
+    expect(await page.visible('[data-dropdown="quiet_from"]')).toBe(false);
+    await page.click('[data-toggle-pref="quiet_hours"]');
+    await page.waitFor(`document.querySelector('.quiet-times')?.closest('.settings-row').innerText.includes('Ends the next day.')`, 'from 22:00 to 08:00');
+    await page.click('[data-dropdown="quiet_to"]');
+    await page.click('.dropdown.open [data-pref="quiet_to"][data-value="23:30"]');
+    const saved = `window.vixenFake.callsOf('save_preferences').at(-1).args.preferences`;
+    await page.waitFor(`${saved}.quiet_hours && ${saved}.quiet_from === '22:00' && ${saved}.quiet_to === '23:30'`, 'the times to be saved');
+    expect(await page.text('#settings-content')).not.toContain('Ends the next day.');
     expect(await page.clipped('#view-settings')).toEqual([]);
 });
 
@@ -6062,6 +6106,7 @@ const fullSettings = (phone: 'ntfy' | 'pushover', update: Scenario['update'] = {
         writing_instructions: 'zqx writing',
         branch_prefix: 'zqx/',
         code_font: 'zqx Mono',
+        quiet_hours: true,
     },
     keeps: { old: 'Its work isn’t merged.' },
     update,

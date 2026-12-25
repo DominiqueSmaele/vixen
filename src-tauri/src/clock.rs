@@ -65,6 +65,11 @@ pub fn today() -> String {
     TimeZone::system().to_datetime(Timestamp::now()).date().to_string()
 }
 
+/// The time of day where Vixen runs.
+pub fn time_of_day() -> jiff::civil::Time {
+    TimeZone::system().to_datetime(Timestamp::now()).time()
+}
+
 /// When tomorrow starts where Vixen runs, in Unix seconds.
 pub fn next_midnight() -> i64 {
     let now = Timestamp::now();

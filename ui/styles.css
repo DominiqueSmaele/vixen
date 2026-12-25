@@ -2394,6 +2394,18 @@ h1 {
     gap: 6px;
 }
 
+.event-devices {
+    gap: 18px;
+}
+
+.quiet-times {
+    color: var(--muted);
+}
+
+.quiet-times .dropdown-button {
+    min-width: 88px;
+}
+
 .status-text {
     display: inline-flex;
     align-items: center;
