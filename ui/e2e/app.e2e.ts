@@ -1627,6 +1627,7 @@ test('a trigger is made in Settings with the fields its kind needs, switched off
     await page.waitFor(`!!document.querySelector('#trg-name')`, 'the trigger dialog');
     expect([await page.visible('#trg-label-field'), await page.visible('#trg-sentry-field'), await page.visible('#trg-outsiders-field')]).toEqual([true, false, true]);
     expect(await page.clipped('#dialog')).toEqual([]);
+    expect(await page.eval<boolean>(CHECKBOXES_IN_ACCENT), 'checkboxes in Vixen’s purple').toBe(true);
     await page.clickText('#dialog button', 'Add Trigger');
     await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Give the trigger a name')`, 'a toast to ask for a name');
     // Seen as expected: the check after each test is for errors nobody expected.
@@ -3669,6 +3670,7 @@ test('a new Vixen opens on setup, finds the projects Claude Code worked in and a
 
     await page.click('[data-setup-action="find-projects"]');
     await page.waitFor(`document.querySelectorAll('.setup-found').length === 7`, 'the found projects');
+    expect(await page.eval<boolean>(CHECKBOXES_IN_ACCENT), 'checkboxes in Vixen’s purple').toBe(true);
     expect(await page.text('.setup-found:first-child')).toContain('github.com/me/blog');
     expect(await page.text('.setup-found:nth-child(2)')).toContain('~/code/api');
     expect(await page.text('[data-setup-action="add-found"]'), 'the five most recent are ticked').toBe('Add 5 projects');
@@ -4619,6 +4621,16 @@ test('a screenshot in the conversation is loaded once and still shows when its g
     expect(await page.calls('attachment_data'), 'loaded once').toHaveLength(1);
 });
 
+/** Whether every checkbox on the page is drawn in Vixen's accent colour, and there is one. */
+const CHECKBOXES_IN_ACCENT = `(() => {
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.color = 'var(--accent)';
+    const accent = getComputedStyle(probe).color;
+    probe.remove();
+    const boxes = [...document.querySelectorAll('input[type="checkbox"]')];
+    return boxes.length > 0 && boxes.every((box) => getComputedStyle(box).accentColor === accent);
+})()`;
+
 /** A screenshot the agent kept as one side of `page`, saved at `image`. */
 function kept(id: string, side: 'before' | 'after', page: string, image: string): Entry {
     return { kind: 'tool', id, name: 'browser_screenshot', summary: `${page}, ${side}`, input: {}, output: 'Taken', is_error: false, image, compared: { side, page } };
@@ -4663,9 +4675,14 @@ test('before and after pictures lie under a slider, each named only while it sho
     ] as const) {
         await page.press(key);
         expect(await named(), `only ${shown} shows, and is named`).toEqual([shown]);
-        const handle = await page.box('.compare-handle');
-        expect(handle.x, 'the handle stays whole on the left').toBeGreaterThanOrEqual(before.x);
-        expect(handle.x + handle.width, 'and on the right').toBeLessThanOrEqual(before.x + before.width);
+        const [handle, line, body] = [await page.box('.compare-handle'), await page.box('.compare-line'), await page.box('#agent-body')];
+        expect(handle.x + handle.width / 2, 'the handle stays on its line').toBeCloseTo(line.x + line.width / 2, 1);
+        expect(handle.x, 'whole on the left').toBeGreaterThanOrEqual(body.x);
+        expect(handle.x + handle.width, 'and on the right').toBeLessThanOrEqual(body.x + body.width);
+        expect(
+            await page.eval<boolean>(`document.querySelector('#agent-body').scrollWidth <= document.querySelector('#agent-body').clientWidth`),
+            'nothing to scroll to sideways',
+        ).toBe(true);
     }
     // Pressing on the pictures brings the line to the pointer, and dragging takes it along.
     const y = Math.max(before.y, 0) + 150;
