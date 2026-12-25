@@ -1326,6 +1326,102 @@ test('in the smallest window the browser leaves the chat room, and all its butto
     expect((await page.box('.browser-address')).width).toBeGreaterThan(80);
 });
 
+/** Drag the line of `name` by `x` and `y`, in a few steps as a hand would. `during` runs before the mouse is let go. */
+async function dragLine(page: Page, name: string, x: number, y: number, during: () => Promise<void> = async () => {}): Promise<void> {
+    const visible = `[...document.querySelectorAll('[data-resize="${name}"]')].find((line) => line.getClientRects().length && !line.closest('[aria-hidden="true"]'))`;
+    const line = await page.eval<{ x: number; y: number }>(
+        `(() => { const box = ${visible}.getBoundingClientRect(); return { x: box.x + (box.width ? box.width / 2 : 1), y: box.y + (box.height ? box.height / 2 : 1) }; })()`,
+    );
+    const at = (part: number) => ({ x: line.x + x * part, y: line.y + y * part, button: 'left', clickCount: 1, buttons: 1 });
+    await page.mouse('mousePressed', at(0));
+    for (const part of [0.1, 0.5, 1]) await page.mouse('mouseMoved', at(part));
+    await during();
+    await page.mouse('mouseReleased', { ...at(1), buttons: 0 });
+}
+
+test('dragging the line beside the browser makes it bigger, and the page and the next visit follow', async () => {
+    const page = await open({}, { width: 1500, height: 800 });
+    await openBrowserPane(page);
+    const width = async () => (await page.box('#browser-panel')).width;
+    const before = await width();
+    await dragLine(page, 'browser', -150, 0, async () => {
+        // The conversation being drawn again mustn't end the drag.
+        await page.eval(`document.querySelector('[data-agent-view="changes"]').click()`);
+        expect(await width()).toBeCloseTo(before + 150, 0);
+    });
+    expect(await width()).toBeCloseTo(before + 150, 0);
+    const stage = await page.eval<number>(`document.querySelector('.browser-host [data-part="stage"]').clientWidth`);
+    await page.waitFor(`window.vixenFake.callsOf('resize_browser_pane').at(-1)?.args.width === ${stage}`, 'the page to be laid out wider');
+    await page.mouse('mouseMoved', { x: 700, y: 400, button: 'none', clickCount: 0 });
+    expect(await width(), 'let go').toBeCloseTo(before + 150, 0);
+
+    await page.click('[data-action="toggle-browser"]');
+    await page.click('[data-action="toggle-browser"]');
+    await page.waitFor(`document.querySelector('#browser-panel')`, 'the browser again');
+    expect(await width(), 'as it was left').toBeCloseTo(before + 150, 0);
+    expect(await page.eval(`localStorage.getItem('vixen.size--browser-width')`)).toBe(String(Math.round(before + 150)));
+
+    await dragLine(page, 'browser', -1000, 0);
+    expect((await page.box('.agent-column')).width, 'the chat keeps room').toBeCloseTo(320, 0);
+    await page.resize(940, 640);
+    expect((await page.box('.agent-column')).width, 'in a smaller window too').toBeGreaterThan(280);
+    await page.resize(1500, 800);
+
+    await page.rightClick('[data-resize="browser"]');
+    await page.clickText('.context-menu button', 'Reset Size');
+    expect(await width()).toBeCloseTo(before, 0);
+    expect(await page.eval(`localStorage.getItem('vixen.size--browser-width')`)).toBeNull();
+});
+
+test('the sidebar, the terminal, the lists and the drawers can be resized too', async () => {
+    const page = await open({}, { width: 1500, height: 800 });
+    const grows = async (name: string, pane: string, x: number, y: number) => {
+        const before = await page.box(pane);
+        await dragLine(page, name, x, y);
+        const after = await page.box(pane);
+        expect(after.width - before.width, `${name}, width`).toBeCloseTo(y ? 0 : 60, 0);
+        expect(after.height - before.height, `${name}, height`).toBeCloseTo(y ? 60 : 0, 0);
+    };
+    await grows('sidebar', '#task-pane', 60, 0);
+    await dragLine(page, 'sidebar', -400, 0);
+    expect((await page.box('#task-pane')).width).toBe(220);
+    expect(await page.clipped('.sidebar-footer'), 'its buttons still fit').toEqual([]);
+
+    await openTask(page, 'ready');
+    await page.click('[data-action="toggle-panel"]');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.querySelector('#terminal-panel .xterm')`, 'the terminal');
+    await grows('terminal', '#terminal-panel', -60, 0);
+    await page.eval(`document.querySelector('.agent-split').classList.add('terminal-below')`);
+    await grows('terminal', '#terminal-panel', 0, -60);
+
+    await page.click('.nav-item[data-view="mail"]');
+    await grows('list', '.view.active .mail-list-pane', 60, 0);
+    const list = (await page.box('.view.active .mail-list-pane')).width;
+    await page.click('.nav-item[data-view="webhooks"]');
+    expect((await page.box('.view.active .mail-list-pane')).width, 'both lists alike').toBe(list);
+
+    await page.click('.nav-item[data-view="services"]');
+    await page.eval(`(() => { const drawer = document.querySelector('#log-drawer'); drawer.classList.add('open'); drawer.setAttribute('aria-hidden', 'false'); })()`);
+    await page.waitFor(`document.querySelector('#log-drawer').getAnimations().length === 0`, 'the drawer to slide in');
+    await grows('drawer', '#log-drawer', -60, 0);
+});
+
+test('the arrow keys resize a pane, and a double-click gives it its own size back', async () => {
+    const page = await open();
+    await page.eval(`document.querySelector('[data-resize="sidebar"]').focus()`);
+    await page.press('ArrowRight');
+    expect((await page.box('#task-pane')).width).toBe(288);
+    expect(await page.eval(`document.activeElement.getAttribute('aria-valuenow')`)).toBe('288');
+    const line = await page.box('[data-resize="sidebar"]');
+    for (const clickCount of [1, 2]) {
+        const at = { x: line.x + 1, y: line.y + 300, button: 'left', clickCount };
+        await page.mouse('mousePressed', { ...at, buttons: 1 });
+        await page.mouse('mouseReleased', at);
+    }
+    expect((await page.box('#task-pane')).width).toBe(272);
+});
+
 test('the terminal of a task that only reads waits for its worktree, then opens', async () => {
     const page = await open();
     await openTask(page, 'looking');

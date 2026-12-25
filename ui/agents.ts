@@ -652,10 +652,10 @@ function renderAgentMain(): void {
                 </div>
                 ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line"></div>${composerHtml(agent)}</div>` : ''}
             </div>
-            ${file ? '<aside class="file-panel" id="file-panel"></aside>' : ''}
-            ${browser ? '<aside class="browser-panel" id="browser-panel"></aside>' : ''}
+            ${file ? '<div class="resize-handle" data-resize="file" role="separator" tabindex="0" aria-label="Resize the file" title="Drag to resize, double-click to reset"></div><aside class="file-panel" id="file-panel"></aside>' : ''}
+            ${browser ? '<div class="resize-handle" data-resize="browser" role="separator" tabindex="0" aria-label="Resize the browser" title="Drag to resize, double-click to reset"></div><aside class="browser-panel" id="browser-panel"></aside>' : ''}
             </div>
-            ${terminal ? `<aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
+            ${terminal ? `<div class="resize-handle" data-resize="terminal" role="separator" tabindex="0" aria-label="Resize the terminal" title="Drag to resize, double-click to reset"></div><aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
         </div>`;
     renderFinishBar();
     renderTerminalPanel(agent);
