@@ -10,6 +10,7 @@ mod instance;
 mod mail;
 mod mail_check;
 mod mail_relay;
+mod missing_page;
 mod phone;
 mod process;
 mod project_env;
@@ -2034,6 +2035,7 @@ fn main() {
             app.manage(hub);
             app.manage(agents);
 
+            missing_page::explain_if_missing(app.handle());
             build_tray(app.handle())?;
             update_badge(app.handle());
 

@@ -40,6 +40,13 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
 
 Debug builds (`cargo tauri dev`, `npm run test:app`) keep their data in `~/Library/Application Support/be.vulpo.vixen.dev`, apart from the installed Vixen's `be.vulpo.vixen`.
 
+**Don't run `target/debug/vixen` after a plain `cargo build`**: it has no UI inside and opens a window without its page on the user's screen. To try the real app next to the Vixen in use, build it with its UI and give it its own data folder and port:
+
+```sh
+cd src-tauri && cargo tauri build --debug --no-bundle
+VIXEN_DATA_DIR=$(mktemp -d) VIXEN_HUB_PORT=26999 ./target/debug/vixen
+```
+
 ## Layout
 
 | Path | What's there |
