@@ -3,7 +3,7 @@
 //! file's path, rare words counting most (BM25). The best come back as code, the next as a list.
 
 use super::languages::{Kind, Symbol};
-use super::links::{Callables, is_test_file};
+use super::links::{Callables, in_tests, is_test_file};
 use super::lookup::{self, Shown};
 use super::{Content, IndexedFile, Snapshot, read_inside};
 use std::collections::HashMap;
@@ -330,7 +330,7 @@ fn ranked<'a>(candidates: Vec<Candidate<'a>>, terms: &[String]) -> Vec<Candidate
             }
             // Many of the question's words beat a lot of one.
             score *= 0.3 + 0.7 * covered / whole.max(f64::MIN_POSITIVE);
-            let test = is_test_file(&one.file.path) || lookup::outer(&one.file.symbols, one.symbol).any(lookup::is_tests);
+            let test = is_test_file(&one.file.path) || in_tests(&one.file.symbols, one.symbol);
             (score > 0.0).then_some((if test && !about_tests { score * TEST } else { score }, one))
         })
         .collect();

@@ -23,7 +23,7 @@ pub const DEFS: &[Def] = &[
     },
     Def {
         name: "code_symbols",
-        description: "Get the code of types, functions, methods or constants by name, from Vixen's code map: each with its file and numbered lines, ready to edit, and with what uses it, which tests do, and what it calls. Ask for several names at once instead of searching for each and then printing its lines. Type::method finds a method of one type; part of a name lists what is named like it.",
+        description: "Get the code of types, functions, methods or constants by name, from Vixen's code map: each with its file and numbered lines, ready to edit, and with what uses it, which tests do, and what it calls. Ask for several names at once instead of searching for each and then printing its lines. Type::method finds a method of one type; part of a name lists what is named like it. A test with a title, as in test('pays back', …), is found by that title.",
         schema: || {
             json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "The name, part of it, or Type::name. Several go between commas, such as Cart, Cart::total, checkout."},

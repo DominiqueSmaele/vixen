@@ -1,7 +1,8 @@
 //! The languages the code map reads, and what it takes from one file: its definitions
-//! (functions, types, methods, constants, with their lines, how they're declared and the first
-//! line of their doc comment), what it imports, and what the file says it is for. Each language
-//! is a tree-sitter grammar and two queries on it, one for definitions and one for imports.
+//! (functions, types, methods, constants and tests with a title, with their lines, how they're
+//! declared and the first line of their doc comment), what it imports, and what the file says it
+//! is for. Each language is a tree-sitter grammar and two queries on it, one for definitions and
+//! one for imports.
 
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -96,6 +97,16 @@ impl Lang {
         }
     }
 
+    /// The part of its definitions query that finds tests with a title. Elsewhere a test is a
+    /// function like any other.
+    fn tests(self) -> &'static str {
+        match self {
+            Self::TypeScript | Self::Tsx | Self::JavaScript => SCRIPT_TESTS,
+            Self::Php => PHP_TESTS,
+            Self::Rust | Self::Python | Self::Go => "",
+        }
+    }
+
     /// The language's two queries, compiled the first time they're needed.
     fn queries(self) -> &'static Queries {
         static COMPILED: [OnceLock<Queries>; 7] = [const { OnceLock::new() }; 7];
@@ -103,6 +114,7 @@ impl Lang {
         COMPILED[slot].get_or_init(|| {
             let grammar = self.grammar();
             let (definitions, imports) = self.sources();
+            let definitions = &format!("{definitions}{}", self.tests());
             // The queries are fixed text, checked by the tests for every language.
             Queries {
                 definitions: Query::new(&grammar, definitions).expect("the definitions query fits its grammar"),
@@ -140,10 +152,13 @@ pub enum Kind {
     Constant,
     Macro,
     Impl,
+    /// A test that has a title instead of a name, as in `test('pays back', () => …)`. What
+    /// groups them, `describe('refunds', …)`, is a module.
+    Test,
 }
 
 /// Every kind, for the tools' schemas.
-pub const KINDS: [&str; 12] = ["function", "method", "class", "struct", "enum", "interface", "trait", "type", "module", "constant", "macro", "impl"];
+pub const KINDS: [&str; 13] = ["function", "method", "class", "struct", "enum", "interface", "trait", "type", "module", "constant", "macro", "impl", "test"];
 
 impl Kind {
     /// The kind a query capture or a tool's input names.
@@ -161,6 +176,7 @@ impl Kind {
             "constant" => Self::Constant,
             "macro" => Self::Macro,
             "impl" => Self::Impl,
+            "test" => Self::Test,
             _ => return None,
         })
     }
@@ -180,6 +196,7 @@ impl Kind {
             Self::Constant => "constant",
             Self::Macro => "macro",
             Self::Impl => "impl",
+            Self::Test => "test",
         }
     }
 
@@ -193,8 +210,9 @@ impl Kind {
         matches!(self, Self::Class | Self::Struct | Self::Enum | Self::Interface | Self::Trait | Self::Impl)
     }
 
-    fn is_function(self) -> bool {
-        matches!(self, Self::Function | Self::Method)
+    /// Whatever is defined in it is its own business.
+    fn hides_whats_inside(self) -> bool {
+        matches!(self, Self::Function | Self::Method | Self::Test)
     }
 }
 
@@ -298,7 +316,7 @@ pub fn is_field_at(tree: &Tree, source: &str, start: usize, end: usize) -> bool 
     }
     let kind = tree.root_node().descendant_for_byte_range(start, end).map(|node| node.kind()).unwrap_or_default();
     matches!(kind, "field_identifier" | "shorthand_field_identifier")
-        || called_on(&source[..start]).is_some_and(|owner| !matches!(owner, "this" | "self" | "cls") && !owner.starts_with(char::is_uppercase))
+        || called_on(tree, source, start).is_some_and(|owner| !matches!(owner, "this" | "self" | "cls") && !owner.starts_with(char::is_uppercase))
 }
 
 /// Whether what ends at `end` is called: its arguments follow.
@@ -310,8 +328,11 @@ fn is_called_at(source: &str, end: usize) -> bool {
 /// Whether the name from `start` to `end` is part of an import.
 pub fn is_import_at(tree: &Tree, start: usize, end: usize) -> bool {
     let node = tree.root_node().descendant_for_byte_range(start, end);
-    std::iter::successors(node, Node::parent)
-        .any(|node| matches!(node.kind(), "use_declaration" | "import_statement" | "import_from_statement" | "import_declaration" | "namespace_use_declaration"))
+    std::iter::successors(node, Node::parent).any(is_import)
+}
+
+fn is_import(node: Node) -> bool {
+    matches!(node.kind(), "use_declaration" | "import_statement" | "import_from_statement" | "import_declaration" | "namespace_use_declaration")
 }
 
 /// The calls on lines `first` to `last` (counting from 1), in order: the name called, and the
@@ -327,7 +348,7 @@ pub fn calls<'a>(tree: &Tree, source: &'a str, first: u32, last: u32) -> Vec<(Op
         let outside = node.end_position().row < first || node.start_position().row > last;
         let (start, end) = (node.start_byte(), node.end_byte());
         if !outside && node.child_count() == 0 && start < end && is_name_at(tree, start, end) && start_position_in(&node, first, last) && is_called_at(source, end) {
-            found.push((called_on(&source[..start]), &source[start..end]));
+            found.push((called_on(tree, source, start), &source[start..end]));
         }
         if !outside && cursor.goto_first_child() {
             continue;
@@ -344,9 +365,56 @@ fn start_position_in(node: &Node, first: usize, last: usize) -> bool {
     (first..=last).contains(&node.start_position().row)
 }
 
-/// What the name after `before` is called on; see `calls`.
-pub fn called_on(before: &str) -> Option<&str> {
-    let before = before.trim_end();
+/// The names a file's imports bring in.
+pub struct Imported<'a> {
+    names: HashSet<&'a str>,
+    /// One brings in all there is, as Rust's `use super::*` does.
+    all: bool,
+}
+
+impl<'a> Imported<'a> {
+    pub fn of(tree: &Tree, source: &'a str) -> Self {
+        let mut imported = Self { names: HashSet::new(), all: false };
+        let mut cursor = tree.walk();
+        // How deep the import around the current node is; 0 outside one.
+        let mut inside = 0usize;
+        loop {
+            let node = cursor.node();
+            let import = inside > 0 || is_import(node);
+            if import && node.child_count() == 0 {
+                let text = &source[node.byte_range()];
+                // `import * as api` brings in one name.
+                imported.all |= text == "*" && node.parent().is_none_or(|parent| parent.kind() != "namespace_import");
+                imported.names.insert(text);
+            }
+            if cursor.goto_first_child() {
+                inside += usize::from(import);
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return imported;
+                }
+                inside = inside.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Whether `name` can be one of them. A script without any import gets its names some other
+    /// way: with `require`, or from the scripts loaded before it.
+    pub fn has(&self, lang: Lang, name: &str) -> bool {
+        self.all || self.names.contains(name) || (lang == Lang::JavaScript && self.names.is_empty())
+    }
+}
+
+/// What the name at `at` is called on; see `calls`.
+pub fn called_on<'a>(tree: &Tree, source: &'a str, at: usize) -> Option<&'a str> {
+    let before = source[..at].trim_end();
+    // The full stop of a comment above it is no dot in front of it.
+    let last = before.len().checked_sub(1)?;
+    if tree.root_node().descendant_for_byte_range(last, before.len()).is_some_and(|node| node.kind().contains("comment")) {
+        return None;
+    }
     let owner = ["::", "?->", "->", "?.", "."].iter().find_map(|dot| before.strip_suffix(dot))?;
     let start = owner.char_indices().rev().take_while(|(_, character)| character.is_alphanumeric() || *character == '_').last().map_or(owner.len(), |(at, _)| at);
     Some(&owner[start..])
@@ -380,7 +448,12 @@ fn definitions(lang: Lang, root: Node, source: &str, deadline: Instant) -> Optio
             }
         }
         if let (Some(node), Some(name), Some(kind)) = (node, name, kind) {
+            // A title is a string: without its quotes, and only the first line of a long one.
+            let name = if is_call(node) { unquoted(&name).lines().next().unwrap_or_default() } else { &name };
             let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            if name.is_empty() {
+                return;
+            }
             found.push(Found { node, name, name_row, kind, pattern: found_match.pattern_index });
         }
     });
@@ -404,8 +477,8 @@ fn definitions(lang: Lang, root: Node, source: &str, deadline: Instant) -> Optio
             open.pop();
         }
         let parent = open.last().map(|&(index, ..)| index);
-        // What's defined inside a function is its own business, not part of the file's outline.
-        if parent.is_some_and(|index| symbols[index].kind.is_function()) {
+        // What's defined inside a function or a test isn't part of the file's outline.
+        if parent.is_some_and(|index| symbols[index].kind.hides_whats_inside()) {
             continue;
         }
         let kind = match (item.kind, parent) {
@@ -414,12 +487,12 @@ fn definitions(lang: Lang, root: Node, source: &str, deadline: Instant) -> Optio
         };
         open.push((symbols.len(), item.node.id(), end));
         symbols.push(Symbol {
+            signature: if is_call(item.node) { titled(item.node, &item.name, source) } else { signature(item.node, source) },
             name: item.name,
             kind,
             start: line_number(item.node.start_position().row),
             name_line: line_number(item.name_row),
             end: line_number(item.node.end_position().row),
-            signature: signature(item.node, source),
             doc: doc(lang, item.node, source),
             parent: parent.and_then(|index| u32::try_from(index).ok()),
         });
@@ -521,6 +594,24 @@ fn line_number(row: usize) -> u32 {
     u32::try_from(row + 1).unwrap_or(u32::MAX)
 }
 
+/// Whether a definition is a call, as tests with a title and their groups are.
+fn is_call(node: Node) -> bool {
+    node.kind().ends_with("call_expression")
+}
+
+/// The text of a string in code, without its quotes.
+fn unquoted(text: &str) -> &str {
+    ['\'', '"', '`'].iter().find_map(|quote| text.strip_prefix(*quote)?.strip_suffix(*quote)).unwrap_or(text)
+}
+
+/// How a test or a group of them is declared: `test.skip('pays back')`, without the table of
+/// an `each`, which can be long.
+fn titled(call: Node, title: &str, source: &str) -> String {
+    let called = call.child_by_field_name("function").map(|function| &source[function.byte_range()]).unwrap_or_default();
+    let called = called.split(|character: char| character.is_whitespace() || "(`".contains(character)).next().unwrap_or_default();
+    shorten(&format!("{called}('{title}')"), MAX_SIGNATURE)
+}
+
 /// How a definition is declared: its text up to its body, else its first line, on one line.
 fn signature(node: Node, source: &str) -> String {
     // PHP attributes and TypeScript decorators are part of a class's node; the declaration follows them.
@@ -545,7 +636,8 @@ fn signature(node: Node, source: &str) -> String {
 }
 
 /// Nodes that wrap a definition without being one: its doc comment is above them.
-const WRAPPERS: &[&str] = &["export_statement", "lexical_declaration", "variable_declaration", "type_declaration", "const_declaration", "decorated_definition"];
+const WRAPPERS: &[&str] =
+    &["expression_statement", "export_statement", "lexical_declaration", "variable_declaration", "type_declaration", "const_declaration", "decorated_definition"];
 
 /// The first line of the comment just above a definition (past its attributes and
 /// decorators), or of a Python docstring.
@@ -732,6 +824,27 @@ const TYPESCRIPT_DEFINITIONS: &str = r"
 (program (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @name) @constant)))
 ";
 
+/// `test('…', () => …)` and its kin: `it.skip`, `test.each(rows)('…', …)`, `describe`.
+const SCRIPT_TESTS: &str = r#"
+(call_expression
+  function: [
+    (identifier) @call
+    (member_expression object: (identifier) @call property: (property_identifier) @variant)
+    (call_expression function: (member_expression object: (identifier) @call))
+  ]
+  arguments: (arguments . [(string) (template_string)] @name [(arrow_function) (function_expression)])
+  (#any-of? @call "test" "it") (#not-eq? @variant "describe")) @test
+(call_expression
+  function: [
+    (identifier) @call
+    (member_expression object: (identifier) @call)
+    (call_expression function: (member_expression object: (identifier) @call))
+    (member_expression object: (identifier) property: (property_identifier) @call)
+  ]
+  arguments: (arguments . [(string) (template_string)] @name [(arrow_function) (function_expression)])
+  (#any-of? @call "describe" "suite")) @module
+"#;
+
 const SCRIPT_IMPORTS: &str = r#"
 (import_statement source: (string (string_fragment) @import))
 (export_statement source: (string (string_fragment) @import))
@@ -749,6 +862,16 @@ const PHP_DEFINITIONS: &str = r"
 (method_declaration name: (name) @name) @method
 (const_declaration (const_element (name) @name)) @constant
 ";
+
+/// Pest's `it('…', function () { … })`, `test` and `describe`.
+const PHP_TESTS: &str = r#"
+(function_call_expression function: (name) @call
+  arguments: (arguments . (argument [(string) (encapsed_string)] @name) (argument [(anonymous_function) (arrow_function)]))
+  (#any-of? @call "test" "it")) @test
+(function_call_expression function: (name) @call
+  arguments: (arguments . (argument [(string) (encapsed_string)] @name) (argument [(anonymous_function) (arrow_function)]))
+  (#eq? @call "describe")) @module
+"#;
 
 const PHP_IMPORTS: &str = r"
 (namespace_use_declaration) @import
