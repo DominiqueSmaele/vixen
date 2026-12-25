@@ -9,4 +9,8 @@ export type AgentDiff = { files: Array<FileDiff>,
  * The files shown (`git::fingerprint`), which merging gets back: it merges only these.
  * Empty when there's no worktree yet.
  */
-fingerprint: string, };
+fingerprint: string, 
+/**
+ * The files marked as viewed: by path, the fingerprint of the changes the user saw.
+ */
+viewed: { [key in string]: string }, };

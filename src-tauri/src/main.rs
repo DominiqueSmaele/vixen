@@ -1122,6 +1122,12 @@ async fn agent_diff(manager: State<'_, Arc<AgentManager>>, id: String) -> Result
     manager.diff(&id).await
 }
 
+/// Mark a file of a task's changes as viewed, as they were on screen, or take the mark away.
+#[tauri::command]
+fn set_file_viewed(manager: State<Arc<AgentManager>>, id: String, path: String, fingerprint: Option<String>) -> Result<(), String> {
+    manager.set_file_viewed(&id, path, fingerprint)
+}
+
 /// Merge the agent's work, only while its files are still those the user reviewed.
 #[tauri::command]
 async fn merge_agent(manager: State<'_, Arc<AgentManager>>, id: String, message: String, reviewed: String) -> Result<String, String> {
@@ -2201,6 +2207,7 @@ fn main() {
             install_browser,
             remove_browser,
             agent_diff,
+            set_file_viewed,
             merge_agent,
             commit_agent,
             push_agent,

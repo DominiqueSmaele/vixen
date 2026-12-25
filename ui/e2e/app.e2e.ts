@@ -2442,6 +2442,162 @@ test('a long file opened to comment on stays open as the changes are drawn again
     expect(await page.visible('#comment-input')).toBe(true);
 });
 
+/** A changed file whose `lines` were all added. */
+const addedFile = (path: string, ...lines: string[]) => ({
+    path,
+    old_path: null,
+    status: 'added',
+    binary: false,
+    additions: lines.length,
+    deletions: 0,
+    hunks: [{ header: `@@ -0,0 +1,${lines.length} @@`, lines: lines.map((text, index) => ({ kind: 'added', old_number: null, new_number: index + 1, text })) }],
+});
+
+/** Have the worktrees hold these changes. */
+const changeTo = (page: Page, ...files: ReturnType<typeof addedFile>[]) => page.eval(`window.vixenFake.diff(${JSON.stringify(files)})`);
+
+const viewedBox = (path: string) => `[data-viewed-path="${path}"]`;
+
+/** Each changed file, with + for an open one, and its tick if it's viewed. */
+const filesShown = (page: Page) =>
+    page.eval<string[]>(
+        `[...document.querySelectorAll('.diff-file')].map((file) => (file.open ? '+' : '-') + file.querySelector('summary').dataset.path + (file.querySelector('[data-viewed-path]').checked ? ' ✓' : ''))`,
+    );
+
+test('a viewed file folds and is counted, and opens again only once its own changes change', async () => {
+    const page = await open();
+    await changeTo(page, addedFile('cart.js', 'one'), addedFile('mail.js', 'two'), addedFile('pay.js', 'three'));
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.click(viewedBox('cart.js'));
+    await page.click(viewedBox('mail.js'));
+    expect(await filesShown(page)).toEqual(['-cart.js ✓', '-mail.js ✓', '+pay.js']);
+    expect(await page.text('.diff-viewed')).toBe('2 of 3 viewed');
+
+    await changeTo(page, addedFile('cart.js', 'one', 'more'), addedFile('mail.js', 'two'), addedFile('pay.js', 'three'));
+    await redrawAfterEdit(page);
+    expect(await filesShown(page)).toEqual(['+cart.js', '-mail.js ✓', '+pay.js']);
+    expect(await page.text('.diff-viewed')).toBe('1 of 3 viewed');
+
+    await page.click(viewedBox('mail.js'));
+    expect(await filesShown(page), 'unticking opens it').toEqual(['+cart.js', '+mail.js', '+pay.js']);
+    expect((await page.calls('set_file_viewed')).at(-1)).toEqual({ id: 'ready', path: 'mail.js', fingerprint: null });
+});
+
+test('viewed files are each task’s own, and stay over switching tasks and restarting Vixen', async () => {
+    const task = (id: string, title: string) => agent({ id, project_id: 'shop', title, base_commit: 'abc123', changed_files: ['server.js'] });
+    const agents = [task('first', 'Serve the confirmation page'), task('other', 'Tidy the server')];
+    const page = await open({ agents });
+    const showChanges = async (on: Page, id: string) => {
+        await openTask(on, id);
+        await on.click('[data-agent-view="changes"]');
+        await on.waitFor(`document.querySelector('.diff-file')`, 'the changes');
+    };
+    await showChanges(page, 'first');
+    await page.click(viewedBox('server.js'));
+    await showChanges(page, 'other');
+    expect(await filesShown(page)).toEqual(['+server.js']);
+    await showChanges(page, 'first');
+    expect(await filesShown(page)).toEqual(['-server.js ✓']);
+
+    const [saved] = await page.calls('set_file_viewed');
+    await page.close();
+    const again = await open({ agents, viewed: { first: { 'server.js': String(saved?.fingerprint) } } });
+    await showChanges(again, 'first');
+    expect(await filesShown(again)).toEqual(['-server.js ✓']);
+});
+
+test('a file ticked while its changes load again is marked as it was on screen, not as it became', async () => {
+    const page = await open();
+    await changeTo(page, addedFile('cart.js', 'seen'));
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-file')`, 'the changes');
+    const loads = (await page.calls('agent_diff')).length;
+    await page.eval(`window.vixenFake.hold('agent_diff')`);
+    await changeTo(page, addedFile('cart.js', 'not seen'));
+    await page.emit('agent-entry', {
+        agent_id: 'ready',
+        index: 4,
+        entry: { kind: 'tool', id: 't9', name: 'Edit', summary: 'cart.js', input: {}, output: 'Edited', is_error: false },
+    });
+    await page.waitFor(`window.vixenFake.callsOf('agent_diff').length > ${loads}`, 'the changes to load again');
+    await page.click(viewedBox('cart.js'));
+    expect(await filesShown(page)).toEqual(['-cart.js ✓']);
+    const [mark] = await page.calls('set_file_viewed');
+    expect(mark?.fingerprint).toContain('"seen"');
+
+    await page.eval(`window.vixenFake.release('agent_diff')`);
+    await page.waitFor(`document.querySelector('.diff-text')?.innerText === 'not seen'`, 'the new changes');
+    expect(await filesShown(page)).toEqual(['+cart.js']);
+});
+
+test('a mark made while an older answer is on its way isn’t undone by it', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.click(viewedBox('server.js'));
+    await page.click(viewedBox('server.js'));
+    await page.eval(`window.vixenFake.hold('set_file_viewed')`);
+    await page.click(viewedBox('server.js'));
+    await redrawAfterEdit(page);
+    expect(await filesShown(page), 'Rust still answers without the mark').toEqual(['-server.js ✓']);
+    await page.eval(`window.vixenFake.release('set_file_viewed')`);
+});
+
+test('a folded file keeps its unsent comments and says how many there are', async () => {
+    const page = await open();
+    await openCommentBox(page);
+    await page.type('Fine.');
+    await page.press('Enter');
+    expect(await page.visible('.diff-unsent'), 'the comment itself shows').toBe(false);
+    await page.click('[data-comment-side="old"]');
+    await page.type('Why remove this?');
+    await page.click(viewedBox('server.js'));
+    expect(await page.eval<boolean>(`document.querySelector('#comment-input').checkVisibility()`)).toBe(false);
+    expect(await page.text('.diff-unsent')).toBe('2 unsent comments');
+    expect(await page.text('.diff-send')).toBe('Send comment');
+
+    await page.click(viewedBox('server.js'));
+    expect(await page.text('.diff-comment')).toContain('Fine.');
+    expect(await page.eval<string>(`document.querySelector('#comment-input').value`)).toBe('Why remove this?');
+});
+
+test('⇧⌘E marks the files one after another, or the one with the keyboard, which keeps it', async () => {
+    const page = await open();
+    const long = Array.from({ length: 200 }, (_, index) => `line ${index}`);
+    await changeTo(page, addedFile('cart.js', 'one'), addedFile('long.js', ...long), addedFile('pay.js', 'three'));
+    await openTask(page, 'ready');
+    await page.press('E', { meta: true, shift: true });
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-file')`, 'the changes');
+    expect(await filesShown(page), 'nothing is marked from the conversation').toEqual(['+cart.js', '+long.js', '+pay.js']);
+    await page.press('E', { meta: true, shift: true });
+    expect(await filesShown(page)).toEqual(['-cart.js ✓', '+long.js', '+pay.js']);
+
+    await page.eval(`document.querySelector('#agent-body').scrollTop = 2000`);
+    await page.press('E', { meta: true, shift: true });
+    expect(await filesShown(page)).toEqual(['-cart.js ✓', '-long.js ✓', '+pay.js']);
+    expect(await page.visible(viewedBox('long.js'))).toBe(true);
+
+    await page.eval(`document.querySelector('${viewedBox('long.js')}').focus()`);
+    await page.press('E', { meta: true, shift: true });
+    expect(await filesShown(page)).toEqual(['-cart.js ✓', '+long.js', '+pay.js']);
+    expect(await page.eval<string>('document.activeElement.dataset.viewedPath')).toBe('long.js');
+});
+
+test('a file’s menu marks it as viewed', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.rightClick('.diff-file summary');
+    await page.clickText('.context-item', 'Mark as Viewed');
+    expect(await filesShown(page)).toEqual(['-server.js ✓']);
+    await page.rightClick('.diff-file summary');
+    await page.clickText('.context-item', 'Mark as Not Viewed');
+    expect(await filesShown(page)).toEqual(['+server.js']);
+});
+
 test('a pasted wide screenshot shows in the composer at its own shape, without a frame around it', async () => {
     const page = await open();
     await page.eval(`(async () => {

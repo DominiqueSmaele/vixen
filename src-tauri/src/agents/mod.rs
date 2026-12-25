@@ -54,6 +54,7 @@ pub mod terminal;
 pub mod test_runner;
 pub mod tickets;
 mod title;
+mod viewed;
 pub mod writing;
 
 use crate::clock::Stamp;
@@ -588,6 +589,10 @@ struct Saved {
     /// answered once. None for other agents, and in those saved before there were any.
     #[serde(default)]
     background: Option<String>,
+    /// The files the user marked as viewed: by path, the fingerprint of the changes they saw
+    /// (`diff::FileDiff::fingerprint`). Empty in agents saved before files could be marked.
+    #[serde(default)]
+    viewed: BTreeMap<String, String>,
 }
 
 /// An agent's app, running for a preview.
@@ -1553,7 +1558,7 @@ impl AgentManager {
         }
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images });
-        let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None, background: None };
+        let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None, background: None, viewed: BTreeMap::new() };
         self.persist(&saved);
         let created = self.view(&saved, false);
         agents.insert(id.clone(), saved);
@@ -2115,12 +2120,12 @@ impl AgentManager {
 
     /// The agent's changes, and the fingerprint of the files they show, which `merge_reviewed` takes.
     pub async fn diff(&self, id: &str) -> Result<diff::AgentDiff, String> {
-        let (worktree, base) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone()))?;
+        let (worktree, base, viewed) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone(), saved.viewed.clone()))?;
         if base.is_empty() {
-            return Ok(diff::AgentDiff { files: Vec::new(), fingerprint: String::new() });
+            return Ok(diff::AgentDiff { files: Vec::new(), fingerprint: String::new(), viewed });
         }
         let (raw, fingerprint) = tokio::task::spawn_blocking(move || git::diff(&worktree, &base)).await.map_err(|e| e.to_string())??;
-        Ok(diff::AgentDiff { files: diff::parse(&raw), fingerprint })
+        Ok(diff::AgentDiff { files: diff::parse(&raw), fingerprint, viewed })
     }
 
     /// Commit everything with `message`, or one written for it when it's empty, put it on top
