@@ -24,6 +24,7 @@ pub mod comparison;
 mod continue_all;
 pub mod diff;
 pub mod disk;
+pub mod edit_file;
 pub mod environment;
 pub mod events;
 pub mod existing_branch;
@@ -549,6 +550,9 @@ const PUSHING: &str = "Vixen is pushing this task's branch. Try again in a momen
 const UPDATING: &str = "Vixen is updating this task from its base branch. Try again in a moment.";
 /// ... while Vixen puts a task's files back as they were before one of the user's messages.
 const RESTORING: &str = "Vixen is putting this task's files back as they were. Try again in a moment.";
+/// ... while Vixen saves the user's edit of one of a task's files. Over in an instant, and an agent
+/// may work meanwhile, so messages don't wait for it.
+const EDITING: &str = "Vixen is saving your edit. Try again in a moment.";
 /// ... while Vixen archives a task.
 const ARCHIVING: &str = "Vixen is archiving this task.";
 /// ... while Vixen throws a task's work away.
@@ -796,9 +800,10 @@ pub struct AgentManager {
     /// Looked at while `agents` is held, so never held while that's wanted.
     settling: Mutex<std::collections::HashSet<String>>,
     /// Tasks whose worktree Vixen is changing with git (merging, committing, pushing, updating,
-    /// restoring, archiving or discarding), with what a message to one hears meanwhile. One
-    /// such step at a time each, and nothing starts the agent meanwhile, so what's merged is
-    /// what was checked. Looked at while `agents` is held, so never held while that's wanted.
+    /// restoring, archiving or discarding) or saves the user's edit in, with what a message to
+    /// one hears meanwhile. One such step at a time each, and but for an edit nothing starts the
+    /// agent meanwhile, so what's merged is what was checked. Looked at while `agents`
+    /// is held, so never held while that's wanted.
     finishing: Mutex<HashMap<String, GitWork>>,
     /// When Vixen last looked at each task's pull request. Never held while another lock is taken.
     pull_request_looks: Mutex<pull_request_status::Looks>,
@@ -1806,7 +1811,7 @@ impl AgentManager {
         }
         // Being merged, committed or otherwise changed with git: a turn now would have its
         // half-written files merged with the rest, or change them under git.
-        if let Some(doing) = self.finishing.lock().unwrap().get(id).map(|work| work.doing) {
+        if let Some(doing) = self.git_work_on(id) {
             return Err(doing.into());
         }
         // Refused before a check is stopped for it: that check still ends the turn.
@@ -1850,8 +1855,8 @@ impl AgentManager {
             if self.is_settling(id) {
                 return Err(stack::SETTLING);
             }
-            if let Some(work) = self.finishing.lock().unwrap().get(id) {
-                return Err(work.doing);
+            if let Some(doing) = self.git_work_on(id) {
+                return Err(doing);
             }
             // Claimed for a move since the look above: only that may have it go on now.
             if sender != Sender::Moved && saved.agent.account_move.is_some() {
@@ -2251,6 +2256,12 @@ impl AgentManager {
             return Err(stack::SETTLING.into());
         }
         Ok(guard)
+    }
+
+    /// What a message to task `id` hears while Vixen changes its worktree with git. Saving the
+    /// user's edit isn't such a step: an agent may work meanwhile.
+    fn git_work_on(&self, id: &str) -> Option<&'static str> {
+        self.finishing.lock().unwrap().get(id).map(|work| work.doing).filter(|doing| *doing != EDITING)
     }
 
     fn mark_git_work(&self, id: &str, doing: &'static str) -> Result<Finishing<'_>, String> {

@@ -3910,6 +3910,97 @@ svg.provider-icon.plain {
     font-size: calc(12px * var(--text-scale));
 }
 
+.file-edit {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    outline: none;
+}
+
+.file-edit .file-head {
+    gap: 8px;
+    padding-right: 8px;
+}
+
+.file-edit .file-head .button {
+    height: 24px;
+    padding: 0 10px;
+}
+
+.file-edit-state {
+    flex-shrink: 0;
+    color: var(--muted);
+}
+
+.file-changed {
+    display: flex;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--amber-soft);
+    color: var(--amber);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.file-changed[hidden] {
+    display: none;
+}
+
+.file-changed-text {
+    flex: 1 1 200px;
+}
+
+.file-changed-actions {
+    display: flex;
+    gap: 6px;
+}
+
+.file-changed-actions [hidden] {
+    display: none;
+}
+
+/* The numbers and the text have the same lines, so they scroll as one. */
+.file-edit-body {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    font-family: var(--mono);
+    font-size: calc(11.5px * var(--code-scale));
+    line-height: calc(18px * var(--code-scale));
+}
+
+.file-edit-numbers {
+    flex-shrink: 0;
+    min-width: 40px;
+    margin: 0;
+    /* Room below for the text's sideways scrollbar. */
+    padding: 8px 8px 28px;
+    overflow: hidden;
+    color: var(--faint);
+    font: inherit;
+    text-align: right;
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+.file-edit-text {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    padding: 8px 12px 8px 4px;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    white-space: pre;
+    resize: none;
+}
+
 .file-line-named .diff-number {
     box-shadow: inset 3px 0 0 var(--accent);
     color: var(--text);
@@ -6124,6 +6215,12 @@ button.panel-row:hover {
     font-size: calc(12px * var(--text-scale));
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.diff-edit {
+    height: 22px;
+    margin: -2px -4px -2px 0;
+    padding: 0 8px;
 }
 
 .diff-table {

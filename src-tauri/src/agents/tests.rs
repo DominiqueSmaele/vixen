@@ -15,6 +15,7 @@ mod cli_agents;
 mod cli_updates;
 mod commands;
 mod continue_all;
+mod edit_file;
 mod engine_replies;
 mod hold;
 mod limits;

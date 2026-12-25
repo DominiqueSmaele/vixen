@@ -4,6 +4,8 @@
 import { $, call, copyText, escapeHtml } from './app.ts';
 import { hiddenLabel } from './diff-logic.ts';
 import { diffTableHtml, drawsSideBySide, shownDiff } from './diff.ts';
+import { canEditChanged, type SeenLine, startLine } from './edit-file-logic.ts';
+import { closeUntouched, editorOf, fileWasRead, goToLine, installEditor, openEditor, placeEditor, rememberScroll } from './edit-file.ts';
 import * as Files from './files-logic.ts';
 import type { AgentFile } from './rust/AgentFile.ts';
 import type { FileDiff } from './rust/FileDiff.ts';
@@ -20,14 +22,24 @@ type OpenFile = {
 };
 
 const icons = {
+    pencil: '<svg viewBox="0 0 24 24"><path d="m4 20 1-4L16 5l3 3L8 19z"/></svg>',
     editor: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4"/></svg>',
     copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>',
     cross: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
 };
 
-let open: OpenFile | null = null;
+/** The file open beside each task's conversation, by task. */
+const openFiles = new Map<string, OpenFile>();
+/** The task shown, as `installFiles` was told. */
+let shownTask = (): string | null => null;
+/** The file open beside the task shown. */
+const openFile = (): OpenFile | null => openFiles.get(shownTask() ?? '') ?? null;
 /** The newest read, so an older answer that comes later is dropped. */
 let reading = 0;
+/** Whether the open task's files can be edited, as `installFiles` was told. */
+let mayEdit = (): boolean => false;
+/** The newest file asked for to edit, so one that loads slowly doesn't open over it. */
+let opening = 0;
 
 /** What the panel was last drawn with, to draw it again when it gets wider or narrower. */
 let drawn: { diffs: FileDiff[] | null; sideBySide: boolean } = { diffs: null, sideBySide: false };
@@ -43,12 +55,13 @@ const asked = new Map<string, Set<string>>();
 
 /** Whether a file of task `id` shows beside its conversation. */
 export function fileIsOpen(id: string): boolean {
-    return open?.agentId === id;
+    return openFiles.has(id);
 }
 
 export function closeFile(): void {
-    open = null;
+    openFiles.delete(shownTask() ?? '');
     reading++;
+    closeUntouched();
 }
 
 /** The task may have made files since: ask again about names that weren't one. */
@@ -109,7 +122,7 @@ function textHtml(shown: OpenFile, diff: FileDiff | null): string {
     if (!lines.length) return '<div class="file-note">This file is empty.</div>';
     const rows = lines.map(
         (line) =>
-            `<tr class="diff-line ${line.added ? 'added' : ''} ${line.number === shown.line ? 'file-line-named' : ''}"><td class="diff-number">${line.number}</td><td class="diff-text">${escapeHtml(line.text)}</td></tr>`,
+            `<tr class="diff-line ${line.added ? 'added' : ''} ${line.number === shown.line ? 'file-line-named' : ''}" data-line="${line.number}"><td class="diff-number">${line.number}</td><td class="diff-text">${escapeHtml(line.text)}</td></tr>`,
     );
     return `<table class="diff-table">${rows.join('')}</table>`;
 }
@@ -117,8 +130,17 @@ function textHtml(shown: OpenFile, diff: FileDiff | null): string {
 /** Draw the open file in its panel, keeping the place read to unless `jump` goes to the line named. */
 export function drawFile(diffs: FileDiff[] | null, { jump = false }: { jump?: boolean } = {}): void {
     const panel = $('#file-panel');
+    const open = openFile();
     if (!panel || !open) return;
-    const diff = diffs?.find((file) => file.path === open?.path) ?? null;
+    rememberScroll();
+    const editor = editorOf(open.agentId, open.path);
+    if (editor) {
+        panelWidth.disconnect();
+        delete panel.dataset.shown;
+        placeEditor(panel, editor);
+        return;
+    }
+    const diff = diffs?.find((file) => file.path === open.path) ?? null;
     const tab = diff ? (open.tab ?? (open.line ? 'file' : 'changes')) : 'file';
     // Out of sight it has no width: it's drawn again if it needs to once it shows.
     drawn = { diffs, sideBySide: panel.clientWidth ? drawsSideBySide(panel.clientWidth) : drawn.sideBySide };
@@ -133,6 +155,7 @@ export function drawFile(diffs: FileDiff[] | null, { jump = false }: { jump?: bo
         <header class="file-head">
             <span class="file-path" title="${escapeHtml(open.path)}"><span class="file-folder">${escapeHtml(open.path.slice(0, cut))}</span><span class="file-name">${escapeHtml(open.path.slice(cut))}</span></span>
             ${diff ? `<span class="additions">+${diff.additions}</span><span class="deletions">−${diff.deletions}</span>` : ''}
+            ${mayEdit() && typeof open.file?.text === 'string' ? `<button type="button" class="icon-button" data-file-action="edit" title="Edit">${icons.pencil}</button>` : ''}
             <button type="button" class="icon-button" data-file-action="editor" title="Open in Editor">${icons.editor}</button>
             <button type="button" class="icon-button" data-file-action="copy" title="Copy Path">${icons.copy}</button>
             <button type="button" class="icon-button" data-file-action="close" title="Close the file">${icons.cross}</button>
@@ -146,6 +169,7 @@ export function drawFile(diffs: FileDiff[] | null, { jump = false }: { jump?: bo
 
 /** Read the open file again, as the agent may have changed it, and draw it with `diffs()`. */
 export async function readFile(diffs: () => FileDiff[] | null, { jump = false }: { jump?: boolean } = {}): Promise<void> {
+    const open = openFile();
     if (!open) return;
     const { agentId: id, path } = open;
     const request = ++reading;
@@ -153,9 +177,15 @@ export async function readFile(diffs: () => FileDiff[] | null, { jump = false }:
         (file) => ({ file, error: null }),
         (error: unknown) => ({ file: null, error: error instanceof Error ? error.message : String(error) }),
     );
-    if (request !== reading || !open) return;
+    if (request !== reading || openFiles.get(id) !== open) return;
     Object.assign(open, result);
+    if (result.file) fileWasRead(result.file, id);
     drawFile(diffs(), { jump });
+}
+
+/** The button on a file among the changes that opens it to edit; nothing for one that can't be. */
+export function editButtonHtml(file: FileDiff): string {
+    return mayEdit() && canEditChanged(file) ? `<button type="button" class="button button-ghost diff-edit" data-edit-file="${escapeHtml(file.path)}">Edit file</button>` : '';
 }
 
 type Hooks = {
@@ -163,28 +193,90 @@ type Hooks = {
     diffs: () => FileDiff[] | null;
     /** Draw the task again, with or without the panel. */
     redraw: () => void;
+    /** Whether the task shown has files the user can edit. */
+    canEdit: () => boolean;
+    /** The user changed a file: load the changes again. */
+    changed: () => void;
 };
 
+/** The lines of code on screen in `rows`, which scroll in `view`. */
+function linesSeen(rows: ParentNode, view: Element | null): SeenLine[] {
+    const box = view?.getBoundingClientRect();
+    return [...rows.querySelectorAll<HTMLElement>('tr[data-line]')].flatMap((row) => {
+        const { top, bottom } = row.getBoundingClientRect();
+        const number = Number(row.dataset.line);
+        if (!number || !box || bottom <= box.top || top >= box.bottom) return [];
+        return [{ number, changed: row.classList.contains('added') || !!row.querySelector('.added') }];
+    });
+}
+
 /** Open files named in `main`'s conversation on a click or Enter, and run the panel's buttons. */
-export function installFiles(main: HTMLElement, { agentId, diffs, redraw }: Hooks): void {
+export function installFiles(main: HTMLElement, { agentId, diffs, redraw, canEdit, changed }: Hooks): void {
+    shownTask = agentId;
+    mayEdit = canEdit;
+    installEditor({
+        saved: () => {
+            // A read under way may still have the text from before.
+            reading++;
+            changed();
+        },
+        closed: () => {
+            drawFile(diffs());
+            $('[data-file-action="edit"]')?.focus();
+            void readFile(diffs);
+        },
+    });
+    /** Edit the file at `path`, at the first change on screen in `rows`. */
+    const edit = async (path: string, rows: ParentNode | null, view: Element | null): Promise<void> => {
+        const id = agentId();
+        if (!id || !canEdit()) return;
+        const line = startLine(rows ? linesSeen(rows, view) : [], diffs()?.find((file) => file.path === path) ?? null);
+        const request = ++opening;
+        const kept = editorOf(id, path);
+        const file = kept ? null : await call<AgentFile>('read_agent_file', { id, path });
+        if (request !== opening || agentId() !== id) return;
+        // A read from before this one would look like a change to the file.
+        reading++;
+        const isNew = !fileIsOpen(id);
+        const before = openFile();
+        const same = before?.path === path ? before : null;
+        if (!same) closeUntouched();
+        openFiles.set(id, { agentId: id, path, line: null, tab: same?.tab ?? null, file: file ?? same?.file ?? null, error: null });
+        const editor = kept ?? (typeof file?.text === 'string' ? openEditor(id, path, file.text) : null);
+        if (isNew) redraw();
+        else drawFile(diffs());
+        // What was typed stays where it was; only a new editor goes to the line.
+        if (editor && !kept) goToLine(editor, line);
+        else editor?.area.focus({ preventScroll: true });
+        // Kept since it was hidden, its file may have changed.
+        if (kept) void readFile(diffs);
+    };
     const show = (link: HTMLElement): void => {
         const id = agentId();
         const path = link.dataset.openFile;
         if (!id || !path) return;
         const isNew = !fileIsOpen(id);
-        open = { agentId: id, path, line: Number(link.dataset.openLine) || null, tab: null, file: null, error: null };
+        closeUntouched();
+        openFiles.set(id, { agentId: id, path, line: Number(link.dataset.openLine) || null, tab: null, file: null, error: null });
         if (isNew) redraw();
         else drawFile(diffs());
         void readFile(diffs, { jump: true });
     };
     main.addEventListener('click', (event) => {
-        const target = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-open-file], [data-file-tab], [data-file-action]') : null;
+        const target = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-open-file], [data-file-tab], [data-file-action], [data-edit-file]') : null;
         if (!target) return;
         // Selecting a name to copy it doesn't open it.
         if (target.dataset.openFile) {
             if (!getSelection()?.toString()) show(target);
             return;
         }
+        if (target.dataset.editFile) {
+            // It's on the line that folds the file.
+            event.preventDefault();
+            edit(target.dataset.editFile, target.closest('.diff-file'), $('#agent-body')).catch(() => {});
+            return;
+        }
+        const open = openFile();
         if (!open) return;
         if (target.dataset.fileTab) {
             open.tab = target.dataset.fileTab === 'changes' ? 'changes' : 'file';
@@ -193,6 +285,11 @@ export function installFiles(main: HTMLElement, { agentId, diffs, redraw }: Hook
             return;
         }
         switch (target.dataset.fileAction) {
+            case 'edit': {
+                const body = $('.file-body');
+                edit(open.path, body, body).catch(() => {});
+                break;
+            }
             case 'editor':
                 call('open_agent_file', { id: open.agentId, path: open.path }).catch(() => {});
                 break;

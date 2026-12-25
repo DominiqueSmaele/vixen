@@ -3,6 +3,7 @@
 // tests drive it from outside through `window.vixenFake`. Loaded before main.ts.
 
 import type { AgentFile } from '../rust/AgentFile.ts';
+import type { FileSave } from '../rust/FileSave.ts';
 import type { ClaudeAccount } from '../rust/ClaudeAccount.ts';
 import type { ClaudeSignIn } from '../rust/ClaudeSignIn.ts';
 import type { AgentView } from '../rust/AgentView.ts';
@@ -162,7 +163,7 @@ const transcripts: Record<string, Entry[]> = {
     ready: [
         { kind: 'user', text: 'Add a confirmation page after signing up.' },
         { kind: 'tool', id: 't1', name: 'Edit', summary: 'server.js', input: { file_path: 'server.js' }, output: 'Edited', is_error: false },
-        { kind: 'assistant', text: 'I added a **confirmation page** at `/confirm` and linked it from the signup mail.' },
+        { kind: 'assistant', text: 'I added a **confirmation page** at `/confirm` and linked it from the signup mail. The route is in `server.js`.' },
         { kind: 'turn_ended', is_error: false, cost_usd: 0.42, tokens: { input: 1200, cache_read: 40000, cache_write: 9000, output: 800 }, duration_ms: 42000 },
     ],
     looking: [
@@ -1188,6 +1189,14 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             const path = String(args.path);
             const text = state.files[path] ?? null;
             return { path, text, problem: text === null ? `“${path}” isn't in this task's files any more.` : null } satisfies AgentFile;
+        }
+        case 'save_agent_file': {
+            const path = String(args.path);
+            const text = state.files[path] ?? null;
+            const problem = text === null ? `“${path}” isn't in this task's files any more.` : null;
+            if (text !== args.expected) return { saved: false, file: { path, text, problem } } satisfies FileSave;
+            state.files[path] = String(args.text);
+            return { saved: true, file: { path, text: state.files[path], problem: null } } satisfies FileSave;
         }
         case 'agent_diff':
             return { files: state.diff, fingerprint: 'reviewed-files', viewed: { ...state.viewed[id] } } satisfies AgentDiff;

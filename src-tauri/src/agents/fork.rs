@@ -193,7 +193,8 @@ impl AgentManager {
             // The source's ratings: counted there, and not again here.
             ratings: Vec::new(),
             writers: source.writers.iter().filter(|writer| writer.from < cut).cloned().collect(),
-            note,
+            // One from the files as they are has the user's own edits in them, which its agent hasn't heard of.
+            note: if entry.is_none() { super::edit_file::with_edits_of(note, source.note.as_deref()) } else { note },
             interrupted: false,
             continuing: None,
             limit_wait: None,
