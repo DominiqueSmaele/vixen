@@ -184,6 +184,7 @@ impl AgentManager {
             pull_request_watch: super::pull_request::Watch::default(),
             merged: false,
             closes: None,
+            reads_issue: super::tickets::Reading::default(),
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             stacked_on: None,

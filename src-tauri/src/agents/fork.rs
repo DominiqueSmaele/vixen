@@ -205,6 +205,7 @@ impl AgentManager {
             merged: false,
             // The issue is the source's to close.
             closes: None,
+            reads_issue: super::tickets::Reading::default(),
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             // Built on the same task: it moves with the source when that task leaves.
