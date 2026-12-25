@@ -115,7 +115,7 @@ pub(super) fn settle_after_closing(saved: &mut Saved) {
 
 impl AgentManager {
     /// Whether the agent is in the archive.
-    pub(super) fn is_archived(&self, id: &str) -> bool {
+    pub(crate) fn is_archived(&self, id: &str) -> bool {
         self.with_agent(id, |saved| saved.agent.archived.is_some()).unwrap_or(false)
     }
 

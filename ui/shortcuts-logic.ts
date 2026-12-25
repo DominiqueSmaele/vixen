@@ -8,6 +8,7 @@ export type Action =
     | 'new-task'
     | 'palette'
     | 'terminal'
+    | 'browser'
     | 'agents'
     | 'mail'
     | 'services'
@@ -49,6 +50,7 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'stop', keys: '⌘.', label: 'Stop the agent' },
     { action: 'plan-mode', keys: '⇧Tab', label: 'Plan first, or not (in the message box)' },
     { action: 'terminal', keys: '⌘J', label: 'Show or hide the terminal' },
+    { action: 'browser', keys: '⇧⌘B', label: 'Show or hide the browser' },
     { action: 'agents', keys: '⌘1', label: 'Tasks' },
     { action: 'mail', keys: '⌘2', label: 'Mail' },
     { action: 'services', keys: '⌘3', label: 'Services' },

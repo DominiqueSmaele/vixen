@@ -1113,6 +1113,140 @@ test('the shell hears the terminal’s size when the window changes while it sta
     expect(Number(told.rows)).toBeLessThan(Number(opened.rows));
 });
 
+/** Open the ready task's browser pane and wait for its page. */
+async function openBrowserPane(page: Page): Promise<void> {
+    await openTask(page, 'ready');
+    await page.click('[data-action="toggle-browser"]');
+    await page.waitFor(`document.querySelector('.browser-page img')?.naturalWidth > 0 && !document.querySelector('.browser-page').hidden`, 'the page’s picture');
+}
+
+/** The mouse and keys passed on to the page so far, in order. */
+const passedOn = `window.vixenFake.callsOf('use_browser_pane').flatMap((call) => call.args.inputs)`;
+
+test('the browser opens the task’s app beside the chat, and passes the mouse and keys on to it', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    expect(await page.visible('#side-panel'), 'it takes the panel’s place').toBe(false);
+    expect((await page.calls('open_browser_pane'))[0]).toMatchObject({ id: 'ready', url: null });
+    expect(await page.eval<string>(`document.querySelector('.browser-address').value`)).toBe('127.0.0.1:8001');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+
+    await page.click('.browser-page');
+    await page.press('h');
+    await page.press('a', { meta: true });
+    await page.type('é');
+    await page.waitFor(`${passedOn}.some((input) => input.kind === 'text')`, 'the text to reach the page');
+    const inputs = await page.eval<{ kind: string; action?: string; down?: boolean; text?: string; commands?: string[] }[]>(passedOn);
+    expect(inputs.filter((input) => input.kind === 'mouse' && input.action !== 'move').map((input) => input.action)).toEqual(['down', 'up']);
+    expect(inputs.filter((input) => input.down).map((input) => input.commands?.[0] ?? input.text)).toEqual(['h', 'selectAll']);
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`), 'nothing is typed in the message').toBe('');
+
+    await page.press('B', { meta: true, shift: true, code: 'KeyB' });
+    await page.waitFor(`!document.querySelector('.browser-panel') && document.querySelector('#side-panel')`, 'the panel to come back');
+});
+
+test('an address typed in the browser opens there, and one that fails says why and can be tried again', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.eval(`window.vixenFake.refuse('open_browser_pane', 'Nothing answers at /cart.', 1)`);
+    await page.eval(`document.querySelector('.browser-address').select()`);
+    await page.click('.browser-address');
+    await page.eval(`document.querySelector('.browser-address').select()`);
+    await page.type('/cart');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.browser-note')?.innerText.includes('Nothing answers at /cart.')`, 'the reason');
+    expect(await page.eval(`document.querySelector('.browser-address').value`), 'the address that failed, not the page before it').toBe('/cart');
+    await page.click('[data-pane="retry"]');
+    await page.waitFor(`document.querySelector('.browser-address').value === '127.0.0.1:8001/cart'`, 'the page');
+    expect((await page.calls('open_browser_pane')).map((call) => call.url)).toEqual([null, '/cart', '/cart']);
+    expect(await page.visible('.browser-note')).toBe(false);
+});
+
+test('a comment on an element of the page goes to the agent once, with a picture', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.click('[data-pane="pick"]');
+    const box = await page.box('.browser-page');
+    const at = { x: box.x + 60, y: box.y + 118, button: 'left', clickCount: 1 };
+    await page.mouse('mouseMoved', { ...at, button: 'none', clickCount: 0 });
+    await page.waitFor(`!document.querySelector('.browser-outline').hidden`, 'the element to be outlined');
+    expect(await page.text('.browser-outline')).toBe('button.pay');
+    await page.mouse('mousePressed', at);
+    await page.mouse('mouseReleased', at);
+    await page.waitFor(`document.activeElement?.dataset.part === 'comment'`, 'the comment box');
+    expect(await page.eval(`${passedOn}.some((input) => input.action === 'down' || input.action === 'up')`), 'the page isn’t clicked').toBe(false);
+    await page.type('Make it blue');
+    // The task being drawn again loses nothing.
+    await page.click('[data-agent-view="changes"]');
+    await page.click('[data-agent-view="chat"]');
+    expect(await page.eval<string>(`document.querySelector('[data-part="comment"]').value`)).toBe('Make it blue');
+    await page.click('[data-part="comment"]');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('[data-pane="send-comments"]')`, 'Send');
+    await page.eval(
+        `(() => { const send = document.querySelector('[data-pane="send-comments"]'); send.click(); document.querySelector('[data-pane="send-comments"]')?.click(); })()`,
+    );
+    await page.waitFor(`document.querySelector('.browser-comments').hidden`, 'the comment to be sent');
+    const sent = await page.calls('send_to_agent');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ id: 'ready', images: [{ media_type: 'image/jpeg' }] });
+    expect(String(sent[0]?.text)).toContain('1. Make it blue');
+});
+
+test('a dialog of the page waits for the user’s answer', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.eval(`window.vixenFake.page({ dialog: { kind: 'confirm', message: '<b>Delete it?</b>', text: '' } })`);
+    await page.waitFor(`document.querySelector('.browser-dialog')?.innerText.includes('<b>Delete it?</b>')`, 'the question, as text');
+    await page.click('[data-pane="dialog-cancel"]');
+    await page.waitFor(`document.querySelector('.browser-dialog').hidden`, 'the dialog to go');
+    expect(await page.calls('answer_page_dialog')).toMatchObject([{ id: 'ready', accept: false }]);
+});
+
+test('without Vixen’s browser the pane offers the download, then opens the app', async () => {
+    const page = await open({ noBrowser: true });
+    await openTask(page, 'ready');
+    await page.click('[data-action="toggle-browser"]');
+    await page.waitFor(`document.querySelector('[data-pane="download"]')`, 'the offer');
+    expect(await page.calls('open_browser_pane'), 'nothing is downloaded unasked').toEqual([]);
+    await page.click('[data-pane="download"]');
+    await page.waitFor(`document.querySelector('.browser-page img')?.naturalWidth > 0`, 'the app');
+});
+
+test('a page shown wider than the pane still gets clicks where they were made', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.click('[data-pane="size"]');
+    await page.clickText('.context-menu button', 'Desktop');
+    await page.waitFor(`window.vixenFake.callsOf('resize_browser_pane').at(-1)?.args.width === 1280`, 'the page to be laid out wider');
+    await page.waitFor(`document.querySelector('.browser-page img').naturalWidth === 2560`, 'its picture');
+    const box = await page.box('.browser-page');
+    const at = { x: box.x + box.width / 2, y: box.y + 50, button: 'left', clickCount: 1 };
+    await page.mouse('mousePressed', at);
+    await page.mouse('mouseReleased', at);
+    await page.waitFor(`${passedOn}.some((input) => input.action === 'up')`, 'the click');
+    const x = await page.eval<number>(`${passedOn}.find((input) => input.action === 'down').x`);
+    expect(Math.abs(x - 640)).toBeLessThan(2);
+});
+
+test('in the smallest window the browser leaves the chat room, and all its buttons and a comment fit', async () => {
+    const page = await open({}, { width: 940, height: 640, scheme: 'light' });
+    await openBrowserPane(page);
+    await page.click('[data-pane="pick"]');
+    const box = await page.box('.browser-page');
+    const at = { x: box.x + 60, y: box.y + 118, button: 'left', clickCount: 1 };
+    await page.mouse('mousePressed', at);
+    await page.mouse('mouseReleased', at);
+    await page.waitFor(`document.activeElement?.dataset.part === 'comment'`, 'the comment box');
+    expect(
+        await page.eval(
+            `[...document.querySelectorAll('.browser-host button, .browser-host .browser-address')].every((part) => { const box = part.getBoundingClientRect(); return !box.width || (box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight); })`,
+        ),
+    ).toBe(true);
+    expect((await page.box('.composer-dock')).width).toBeGreaterThan(280);
+    expect((await page.box('.browser-address')).width).toBeGreaterThan(80);
+});
+
 test('the terminal of a task that only reads waits for its worktree, then opens', async () => {
     const page = await open();
     await openTask(page, 'looking');

@@ -2564,12 +2564,15 @@ svg.provider-icon.plain {
     width: min(640px, 70vw);
     border-left: 1px solid var(--border);
     background: var(--surface);
-    box-shadow: var(--shadow-lg);
     transform: translateX(102%);
-    transition: transform 0.3s var(--ease);
+    transition:
+        transform 0.3s var(--ease),
+        box-shadow 0.3s var(--ease);
 }
 
+/* Closed, its shadow would fall over the window's right edge. */
 .drawer.open {
+    box-shadow: var(--shadow-lg);
     transform: none;
 }
 
@@ -3919,6 +3922,194 @@ svg.provider-icon.plain {
 
 .markdown .file-link:hover {
     text-decoration: underline;
+}
+
+/* The browser pane: a picture of the page, with what's typed and clicked passed on to it. */
+.browser-panel {
+    display: flex;
+    flex-shrink: 0;
+    width: clamp(380px, 54%, 1320px);
+    min-height: 0;
+    border-left: 1px solid var(--border);
+    background: var(--surface);
+}
+
+.browser-host {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.browser-head {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 2px;
+    height: 38px;
+    padding: 0 6px;
+    border-bottom: 1px solid var(--border);
+}
+
+.browser-host.loading .browser-head {
+    border-bottom-color: var(--accent);
+}
+
+.browser-address {
+    flex: 1;
+    min-width: 0;
+    height: 26px;
+    margin: 0 4px;
+    background: var(--surface-2);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.browser-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--surface-2);
+}
+
+.browser-page {
+    position: relative;
+    margin: 0 auto;
+    overflow: hidden;
+    cursor: default;
+}
+
+.browser-page.picking {
+    cursor: crosshair;
+}
+
+.browser-page img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    user-select: none;
+}
+
+/* Takes the keys, out of sight: the caret that shows is the page's own. */
+.browser-keys {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    outline: none;
+    opacity: 0;
+    pointer-events: none;
+    resize: none;
+}
+
+.browser-outline {
+    position: absolute;
+    box-sizing: border-box;
+    border: 2px solid var(--accent);
+    border-radius: 3px;
+    background: var(--accent-soft);
+    pointer-events: none;
+}
+
+.browser-outline span {
+    position: absolute;
+    bottom: 100%;
+    left: -2px;
+    max-width: 320px;
+    padding: 1px 6px;
+    overflow: hidden;
+    border-radius: 3px 3px 0 0;
+    background: var(--accent);
+    color: white;
+    font-family: var(--mono);
+    font-size: calc(11px * var(--text-scale));
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.browser-outline.at-top span {
+    top: 0;
+    bottom: auto;
+    border-radius: 0 0 3px 0;
+}
+
+.browser-note {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 24px;
+    color: var(--muted);
+    font-size: calc(12.5px * var(--text-scale));
+    text-align: center;
+}
+
+.browser-problem {
+    max-width: 420px;
+    max-height: 60%;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.browser-dialog {
+    position: absolute;
+    top: 16px;
+    left: 50%;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: min(340px, calc(100% - 32px));
+    padding: 16px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: var(--shadow-lg);
+    font-size: calc(13px * var(--text-scale));
+    transform: translateX(-50%);
+}
+
+.browser-dialog-text {
+    max-height: 240px;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.browser-dialog-buttons {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+.browser-note[hidden],
+.browser-dialog[hidden],
+.browser-page[hidden],
+.browser-comments[hidden] {
+    display: none;
+}
+
+.browser-comments {
+    display: flex;
+    flex-shrink: 0;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 45%;
+    padding: 10px 12px;
+    overflow: auto;
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+}
+
+.browser-comments .diff-comment-editor {
+    max-width: none;
 }
 
 .terminal-below > .terminal-panel {
