@@ -68,6 +68,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         linear: key_of(config::LINEAR_ACCOUNT).map(|key| crate::agents::tickets::Linear { key, url: crate::agents::tickets::LINEAR_API.into() }),
         sentry: key_of(config::SENTRY_ACCOUNT).map(|token| crate::agents::events::Sentry { token, url: crate::agents::events::SENTRY.into() }),
         budget_usd: preferences.agent_budget.parse().ok().filter(|limit: &f64| *limit > 0.0),
+        total: crate::agents::spending::Limits { day: preferences.daily_limit.parse().ok(), week: preferences.weekly_limit.parse().ok() },
         compact_at: preferences.compact_at.parse().unwrap_or(crate::agents::DEFAULT_COMPACT_AT),
         endpoints,
         search: (!preferences.web_search.is_empty())
@@ -353,7 +354,7 @@ mod tests {
     #[test]
     fn finishing_and_needing_you_each_play_their_own_sound() {
         let preferences = Preferences { sound: "Hero".into(), needs_you_sound: "Submarine".into(), ..Preferences::default() };
-        let needs_you = notification(false, &preferences, Alert::NeedsYou, "Agent needs you", "Allow Bash?", Path::new(VIXENS));
+        let needs_you = notification(false, &preferences, Alert::NeedsPermission, "Agent needs you", "Allow Bash?", Path::new(VIXENS));
         assert!(needs_you.banner.unwrap().1[3].contains("sound name \"Submarine\""));
         let finished = notification(true, &preferences, Alert::Finished, "Agent done", "", Path::new(VIXENS));
         assert_eq!(finished.sound, [now("/System/Library/Sounds/Hero.aiff")]);
@@ -373,7 +374,7 @@ mod tests {
     #[test]
     fn ding_ding_rings_macos_glass_twice_close_together() {
         let preferences = Preferences::default();
-        let sent = notification(false, &preferences, Alert::NeedsYou, "Agent needs you", "Allow Bash?", Path::new(VIXENS));
+        let sent = notification(false, &preferences, Alert::NeedsPermission, "Agent needs you", "Allow Bash?", Path::new(VIXENS));
         assert!(!sent.banner.unwrap().1[3].contains("sound name"), "the banner can't ring twice, so Vixen does");
         assert_eq!(sent.sound, [now(GLASS), Play { after: DING_DING_GAP, file: GLASS.into() }]);
         assert!(DING_DING_GAP < Duration::from_millis(300), "the second starts while the first rings");

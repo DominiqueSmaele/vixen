@@ -262,12 +262,17 @@ impl AgentManager {
     /// said once in its conversation, as Vixen's engine says it of a provider without prices.
     fn say_limit_cant_apply(&self, id: &str) {
         let Ok(choice) = self.with_agent(id, |saved| saved.agent.choice.clone()) else { return };
-        if self.allowance(id).is_none() {
+        let (name, total) = {
+            let options = self.options_of(id);
+            (options.runtime(choice.as_ref()).name(), options.total)
+        };
+        let text = if self.allowance(id).is_some() {
+            format!("{name} doesn't say what its turns cost, so this agent's spending limit can't stop it. Agents on Claude Code, Anthropic or OpenRouter keep to their limit.")
+        } else if total != super::spending::Limits::default() {
+            format!("{name} doesn't say what its turns cost, so they don't count towards your daily or weekly limit.")
+        } else {
             return;
-        }
-        let name = self.options_of(id).runtime(choice.as_ref()).name();
-        let text =
-            format!("{name} doesn't say what its turns cost, so this agent's spending limit can't stop it. Agents on Claude Code, Anthropic or OpenRouter keep to their limit.");
+        };
         let said = self.update(id, |saved| {
             let told = saved.transcript.entries.iter().any(|entry| matches!(entry, Entry::Notice { text: said, .. } if *said == text));
             (!told).then(|| saved.transcript.push(Entry::Notice { text, is_error: false }))

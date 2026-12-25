@@ -412,7 +412,7 @@ impl AgentManager {
                 if wish.blocked.as_ref() != Some(&why) {
                     let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.blocked = Some(why.clone()));
                     self.say(id, &why, false);
-                    self.host.notify(Alert::NeedsYou, &agent.title, &why);
+                    self.host.notify(Alert::Stopped, &agent.title, &why);
                 }
                 return false;
             }
@@ -496,7 +496,7 @@ impl AgentManager {
             self.emit_entry(id, index);
         }
         if let Ok(title) = self.with_agent(id, |saved| saved.agent.title.clone()) {
-            self.host.notify(Alert::NeedsYou, &title, why);
+            self.host.notify(Alert::Stopped, &title, why);
         }
         self.needs_a_look(id);
         self.emit_agent(id);

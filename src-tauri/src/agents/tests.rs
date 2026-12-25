@@ -29,6 +29,7 @@ mod races;
 mod redo;
 mod side;
 mod title;
+mod total_limit;
 mod viewed;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
@@ -183,7 +184,17 @@ while IFS= read -r line; do
       end_turn 1
       ;;
     *interrupt*)
+      total=$((total + ${working:-0}))
+      working=
       report error_during_execution true
+      ;;
+    *please-work-hard*)
+      # A request that says it used $2 of tokens and makes a call, which is answered; the next
+      # request goes on until it's stopped. In all it cost $1.50.
+      working=150
+      echo '{"type":"assistant","message":{"id":"m'$$'-'$replies'","model":"claude-opus-5-5","usage":{"input_tokens":0,"output_tokens":100000},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}'
+      while [ -f "$FAKE_CLAUDE_LOG.hold-call" ]; do sleep 0.05; done
+      echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"made.txt"}]},"parent_tool_use_id":null}'
       ;;
     *'"please-hang'*)
       # Writing its reply until the test stops it. Only when the message starts with it, not when
@@ -2142,7 +2153,7 @@ async fn waits_for_permission_and_continues_after_allowing() {
     assert_eq!(fixture.manager.attention_count(), 1);
     // The notification follows the status change.
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Allow Bash?")).await;
-    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsYou, "Allow Bash?".into())), "it plays the sound for needing you");
+    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsPermission, "Allow Bash?".into())), "it plays the sound for needing you");
     assert!(fixture.manager.merge(&id, "Too early").await.unwrap_err().contains("still working"));
 
     let before = fixture.host.events.lock().unwrap().len();
@@ -2871,7 +2882,7 @@ async fn a_failed_check_goes_back_to_the_agent_until_it_has_failed_as_often_as_t
     with_check(&fixture, "echo '1 failing: cart adds items'; exit 1", 2);
     let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "The check still fails.")).await;
-    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsYou, "The check still fails.".into())), "a failing check needs you");
+    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::Stopped, "The check still fails.".into())), "a failing check needs you");
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     let transcript = fixture.manager.transcript(&id).unwrap();
     assert_eq!(checks(&transcript).len(), 2, "{transcript:?}");
@@ -3672,6 +3683,7 @@ async fn a_pull_request_that_needs_a_persons_approval_says_so_once_and_merges_on
     fixture.manager.check_pull_requests().await;
     let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
     assert_eq!(said.matches("GitHub needs someone to approve the pull request").count(), 1, "said once: {said}");
+    assert!(fixture.host.alerts.lock().unwrap().iter().any(|(alert, why)| *alert == Alert::Stopped && why.contains("approve the pull request")), "a merge that waits for someone");
     assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"));
 
     std::fs::write(root.join("pr.json"), pr("APPROVED").to_string()).unwrap();
@@ -5777,6 +5789,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             savings: super::savings::Savings::default(),
             claude_total: None,
             background: None,
+            held_back: crate::agents::total_limit::HeldBack::default(),
             viewed: BTreeMap::new(),
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
@@ -8089,7 +8102,9 @@ async fn a_long_code_file_read_whole_comes_back_as_its_outline_and_any_part_of_i
     let printed = ask(&token, "Bash", json!({"command": "cat big.rs"})).await;
     assert!(printed.contains("One more line") && printed.contains("Those lines have step_0, step_1,"), "the output is all there, with a hint");
     let ranges = ask(&token, "Bash", json!({"command": "sed -n 1,190p big.rs; sed -n 200,390p big.rs"})).await;
-    assert!(ranges.len() > 12_000 && !ranges.contains("[Vixen:"), "nor does it nag about lines asked for precisely: {}", ranges.len());
+    assert!(ranges.contains("[Vixen: this printed 381 lines of big.rs"), "lines printed in pieces count together");
+    let few = ask(&token, "Bash", json!({"command": "sed -n 1,190p big.rs; sed -n 1,190p big.rs"})).await;
+    assert!(few.len() > 12_000 && !few.contains("[Vixen:"), "nor does it nag about lines asked for precisely: {}", few.len());
     assert!(!ask(&token, "Bash", json!({"command": "cat hidden.rs"})).await.contains("[Vixen:"));
     assert!(!ask(&token, "Bash", json!({"command": "head -5 big.rs"})).await.contains("[Vixen:"), "a few lines are fine");
 
@@ -9014,6 +9029,7 @@ async fn claude_code_plans_first_and_carries_out_the_approved_plan_in_the_mode_p
     let (request_id, plan) = pending_plan(&fixture, &id).expect("the plan waits for the user");
     assert_eq!(plan, "1. Add shout().");
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(title, _)| title.ends_with("has a plan"))).await;
+    assert_eq!(fixture.host.alerts.lock().unwrap().last().unwrap().0, Alert::PlanReady, "told apart from asking for permission");
     assert_eq!(fixture.manager.attention_count(), 1);
 
     assert!(fixture.manager.approve_plan(&id, &request_id, "plan", None).unwrap_err().contains("can't stay in Plan"));

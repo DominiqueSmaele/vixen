@@ -59,6 +59,7 @@ import { ContextMenu } from './context-menu.ts';
 import * as Look from './look-logic.ts';
 import { applyLook } from './look.ts';
 import * as Settings from './settings-logic.ts';
+import * as Limits from './spending-limit-logic.ts';
 import { checkResult } from './updates-logic.ts';
 import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
 import { claudeAccountsHtml, refreshSignIns } from './claude-accounts.ts';
@@ -86,6 +87,8 @@ type SettingsState = {
     cleanUpPreview: CleanUpPreview | null;
     /** What macOS can dictate in; empty until it has said. */
     dictationLanguages: DictationLanguage[];
+    /** The spending limit the user types an amount of their own for. */
+    customLimit: Limits.LimitKey | null;
 };
 
 /** A choice in a dropdown or segmented control. */
@@ -121,6 +124,7 @@ const settingsState: SettingsState = {
     /** What Vixen deletes by itself, and which old tasks it keeps; null while it never does. */
     cleanUpPreview: null,
     dictationLanguages: [],
+    customLimit: null,
 };
 
 const MAX_MODEL_GROUPS = 150;
@@ -241,6 +245,18 @@ function dropdownHtml(key: string, value: string, options: Option[]): string {
                     : ''
             }
         </div>`;
+}
+
+/** A spending limit for all agents: a menu of amounts, or a field for the user's own once they pick Custom. */
+function limitHtml(key: Limits.LimitKey, value: string): string {
+    if (settingsState.customLimit !== key || drawingWhole) return dropdownHtml(key, value, Limits.limitOptions(key, value));
+    const label = key === 'daily_limit' ? 'Daily limit' : 'Weekly limit';
+    return `
+        <form class="inline-form" data-limit-form="${key}">
+            <input type="text" class="input input-port" id="custom-limit" name="amount" inputmode="decimal" aria-label="${label} in dollars" value="${escapeHtml(value)}" placeholder="$25" autocomplete="off" spellcheck="false">
+            <button class="button" type="submit">Save</button>
+            <button class="link-button" type="button" data-cancel-limit>Cancel</button>
+        </form>`;
 }
 
 /** What a row can have besides its text and control. */
@@ -559,6 +575,12 @@ function agentsSectionHtml(view: SettingsView): string {
                     dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
                     { words: 'budget cost money price' },
                 ) +
+                rowHtml('Daily limit', 'Stops all agents until midnight, then they go on by themselves.', limitHtml('daily_limit', preferences.daily_limit ?? ''), {
+                    words: 'spending budget cost money price total all agents day',
+                }) +
+                rowHtml('Weekly limit', 'Last 7 days. Claude plans count at API prices, Codex and Gemini not at all.', limitHtml('weekly_limit', preferences.weekly_limit ?? ''), {
+                    words: 'spending budget cost money price total all agents week',
+                }) +
                 rowHtml(
                     'Summarize long chats at',
                     'Smaller models do so sooner. Gemini decides itself.',
@@ -814,14 +836,52 @@ function soundControlHtml(view: SettingsView, key: SoundPreference): string {
 
 function notificationsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
-    return sectionHtml(
+    const general = sectionHtml(
         'Notifications',
-        rowHtml('Banners', 'Notify when an agent needs you or finishes.', toggleHtml('banners', preferences.banners), { words: 'alerts' }) +
+        rowHtml('Banners', 'Off plays only the sound.', toggleHtml('banners', preferences.banners), { words: 'alerts notify' }) +
             rowHtml('Sound when done', 'A task finished, or a mail was caught.', soundControlHtml(view, 'sound'), { words: 'audio chime alert' }) +
             rowHtml('Sound when it needs you', 'A task asks for permission, has a plan, or failed.', soundControlHtml(view, 'needs_you_sound'), { words: 'audio chime alert' }) +
             rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)) +
-            phoneRowsHtml(view),
+            quietHoursRowsHtml(preferences),
     );
+    const events = sectionHtml(
+        'Notify about',
+        Settings.notifyEvents.map((row) => eventRowHtml(preferences, row)).join(''),
+        '',
+        'The end of a snooze notifies you whatever you pick.',
+    );
+    return general + events + sectionHtml('Phone', phoneRowsHtml(view));
+}
+
+/** The switch for quiet hours, and once it's on, from when to when. */
+function quietHoursRowsHtml(preferences: Preferences): string {
+    const { quiet_hours: on, quiet_from: from, quiet_to: to } = preferences;
+    const row = rowHtml('Quiet hours', 'No banners, sounds or phone notifications.', toggleHtml('quiet_hours', on), {
+        words: 'do not disturb dnd night sleep silence mute focus time',
+    });
+    if (!on) return row;
+    return (
+        row +
+        rowHtml(
+            'Quiet from',
+            Settings.quietTimesHelp(from, to),
+            `<div class="control-group quiet-times">
+                 ${dropdownHtml('quiet_from', from, Settings.quietTimes)}
+                 <span>to</span>
+                 ${dropdownHtml('quiet_to', to, Settings.quietTimes)}
+             </div>`,
+            { words: 'quiet hours start end until' },
+        )
+    );
+}
+
+/** One thing tasks notify about, with a checkbox for each device that can. */
+function eventRowHtml(preferences: Preferences, { event, label, help, words }: (typeof Settings.notifyEvents)[number]): string {
+    const boxes = Settings.notifyDevices(preferences.phone).map(
+        (device) =>
+            `<label class="checkbox"><input type="checkbox" data-events="${device.key}" data-event="${event}" ${preferences[device.key][event] ? 'checked' : ''}> ${device.label}</label>`,
+    );
+    return rowHtml(label, help, `<div class="control-group event-devices">${boxes.join('')}</div>`, { words });
 }
 
 /** A test notification is on its way to the phone. */
@@ -857,13 +917,16 @@ function phoneRowsHtml(view: SettingsView): string {
     );
     const when = rowHtml(
         'When',
-        'Away means this Mac went unused for five minutes.',
+        escapeHtml(Settings.phoneAwayHelp(view.preferences.phone_away_after)),
         `<div class="control-group">
              ${saved ? `<button class="button button-ghost" type="button" data-test-phone ${phoneTesting ? 'disabled' : ''}>Send Test</button>` : ''}
              ${dropdownHtml('phone_when', view.preferences.phone_when, Settings.phoneWhen)}
          </div>`,
     );
-    return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ') + address + when;
+    const away = view.preferences.phone_when
+        ? ''
+        : rowHtml('Away after', '', dropdownHtml('phone_away_after', view.preferences.phone_away_after, Settings.phoneAwayAfter), { words: 'idle unused minutes phone' });
+    return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ') + address + when + away;
 }
 
 async function savePhoneAddress(service: string, address: string, token: string): Promise<void> {
@@ -1512,14 +1575,16 @@ function renderSettings() {
     // Keep the caret in a field that survives the redraw (such as the model search).
     const focused = document.activeElement instanceof HTMLElement && root.contains(document.activeElement) ? document.activeElement : null;
     const search = focused?.dataset.modelSearch;
-    const { size, step } = focused?.dataset ?? {};
+    const { size, step, events, event } = focused?.dataset ?? {};
     const focusKey = search
         ? `[data-model-search="${CSS.escape(search)}"]`
         : focused?.id === 'code-font'
           ? '#code-font'
           : size && step
             ? `[data-size="${CSS.escape(size)}"][data-step="${CSS.escape(step)}"]`
-            : null;
+            : events && event
+              ? `[data-events="${CSS.escape(events)}"][data-event="${CSS.escape(event)}"]`
+              : null;
     const caret = focused instanceof HTMLInputElement ? focused.selectionStart : null;
 
     // The search field stays as it is, with its caret; only what's around it is drawn again.
@@ -1546,7 +1611,7 @@ function renderSettings() {
     if (focusKey) {
         const field = root.querySelector<HTMLElement>(focusKey);
         field?.focus();
-        if (field instanceof HTMLInputElement) field.setSelectionRange(caret, caret);
+        if (field instanceof HTMLInputElement && field.type !== 'checkbox') field.setSelectionRange(caret, caret);
     }
     settingsRedrawn();
 }
@@ -1688,6 +1753,18 @@ async function saveBranchPrefix(typed: string): Promise<void> {
     loaded().preferences = Settings.withPreference(loaded().preferences, 'branch_prefix', prefix);
     renderSettings();
     toast('Saved. Tasks you have keep their branches.');
+}
+
+/** Save a spending limit of the user's own. What isn't an amount stays in the field, to correct. */
+function saveLimit(key: Limits.LimitKey, typed: string): void {
+    const amount = Limits.parseAmount(typed);
+    if (amount === null) {
+        toast(Limits.AMOUNT_PROBLEM, 'error');
+        return;
+    }
+    settingsState.customLimit = null;
+    if (loaded().preferences[key] === amount) renderSettings();
+    else void savePreference(key, amount);
 }
 
 async function applySmtpPort(): Promise<void> {
@@ -1921,8 +1998,17 @@ function bindSettingsEvents() {
         if (data.addProvider) return addProvider(data.addProvider).catch(() => {});
         if (data.pref) {
             settingsState.openMenu = null;
-            if (data.pref === 'delete_archived_after') void pickDeleteArchivedAfter(data.value ?? '');
+            if (Limits.isLimitKey(data.pref) && data.value === Limits.CUSTOM) {
+                settingsState.customLimit = data.pref;
+                renderSettings();
+                $<HTMLInputElement>('#custom-limit')?.select();
+            } else if (data.pref === 'delete_archived_after') void pickDeleteArchivedAfter(data.value ?? '');
             else void savePreference(data.pref, data.value ?? '');
+            return;
+        }
+        if (data.cancelLimit !== undefined) {
+            settingsState.customLimit = null;
+            renderSettings();
             return;
         }
         if (Look.isSizeKey(data.size)) {
@@ -2056,6 +2142,7 @@ function bindSettingsEvents() {
         const key = field('key').trim();
         if (form.id === 'smtp-port-form') applySmtpPort().catch(() => {});
         if (form.id === 'branch-prefix-form') saveBranchPrefix(field('prefix')).catch(() => {});
+        if (Limits.isLimitKey(form.dataset.limitForm)) saveLimit(form.dataset.limitForm, field('amount'));
         if (form.id === 'relay-form') saveRelay(form).catch(() => {});
         if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, field('key')).catch(() => {});
         if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
@@ -2091,6 +2178,10 @@ function bindSettingsEvents() {
                 return;
             }
             changeProvider(provider.id, field === 'name' ? { name: value } : { base_url: value });
+            return;
+        }
+        if (target.dataset.events) {
+            void savePreferences(Settings.withEvent(loaded().preferences, target.dataset.events, target.dataset.event, target.checked));
             return;
         }
         if (target.dataset.modelId) {

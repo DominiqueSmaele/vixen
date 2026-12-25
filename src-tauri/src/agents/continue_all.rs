@@ -12,7 +12,8 @@
 //! - A task on hold, archived or over its spending limit doesn't go on. One that can't doesn't
 //!   stop the others, and the user hears of all of them in one message.
 //! - A task that waits for the Claude limit isn't interrupted: it keeps waiting. An interrupted
-//!   one on a plan that's used up waits for the reset, as queued tasks do.
+//!   one on a plan that's used up waits for the reset, as queued tasks do, and so does one while
+//!   the daily or weekly spending limit is reached.
 //! - Side conversations are left out: they're no tasks, and are continued where they're asked.
 
 use std::collections::HashMap;
@@ -143,6 +144,9 @@ impl AgentManager {
 
     /// Pick the oldest task that waits to go on, if there's room, and take that room for it.
     fn claim_turn(&self) -> Option<(String, String)> {
+        if self.total_reached().is_some() {
+            return None;
+        }
         let max_agents = self.options.lock().unwrap().max_agents;
         let mut agents = self.agents.lock().unwrap();
         if !queue::room(&agents, max_agents) {
@@ -187,7 +191,7 @@ impl AgentManager {
                 // One that failed to start says so itself.
                 if gave_back {
                     let _ = manager.note(&id, format!("Couldn't continue this task. {why}"), true);
-                    manager.host.notify(Alert::NeedsYou, &title, "It couldn't continue.");
+                    manager.host.notify(Alert::Stopped, &title, "It couldn't continue.");
                 }
                 manager.start_queued();
             });

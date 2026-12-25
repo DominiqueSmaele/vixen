@@ -57,11 +57,14 @@ import type { ProjectEnv } from './rust/ProjectEnv.ts';
 import type { ProjectSettings } from './rust/ProjectSettings.ts';
 import type { ProjectSettingsView } from './rust/ProjectSettingsView.ts';
 import type { Provider } from './rust/Provider.ts';
+import type { Spending } from './rust/Spending.ts';
 import type { Template } from './rust/Template.ts';
 import type { ChoiceGroup } from './settings-logic.ts';
 import * as Settings from './settings-logic.ts';
 import { focusSettingsSearch } from './settings-search.ts';
 import * as ProjectDefaults from './project-defaults-logic.ts';
+import { openSettingsSection } from './settings.ts';
+import { limitLine } from './spending-limit-logic.ts';
 import { providerIcon } from './provider-icons.ts';
 import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
@@ -405,6 +408,7 @@ function cardStatus(agent: AgentView): string {
     if (agent.status === 'queued') return `<span class="card-status">${agentIcons.clock} ${agent.after ? 'Waiting' : 'Queued'}</span>`;
     if (agent.status === 'working') return '<span class="card-status busy"><span class="spinner"></span> Working</span>';
     if (agent.waits_to_continue) return `<span class="card-status" title="Continues once there’s room">${agentIcons.clock} Waiting</span>`;
+    if (agent.limit_wait?.spending) return `<span class="card-status" title="Held by the spending limit">${agentIcons.clock} Waiting</span>`;
     if (agent.limit_wait) return `<span class="card-status" title="${escapeHtml(Agents.limitWaitLabel(agent.limit_wait))}">${agentIcons.clock} Waiting</span>`;
     if (agent.unseen) return `<span class="card-status ready">${agentIcons.checkCircle} Done</span>`;
     return `<span class="card-status">${escapeHtml(relativeTime(agent.updated_at))}</span>`;
@@ -660,10 +664,10 @@ function renderAgentMain(): void {
                 </div>
                 ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line"></div>${composerHtml(agent)}</div>` : ''}
             </div>
-            ${file ? '<aside class="file-panel" id="file-panel"></aside>' : ''}
-            ${browser ? '<aside class="browser-panel" id="browser-panel"></aside>' : ''}
+            ${file ? '<div class="resize-handle" data-resize="file" role="separator" tabindex="0" aria-label="Resize the file" title="Drag to resize, double-click to reset"></div><aside class="file-panel" id="file-panel"></aside>' : ''}
+            ${browser ? '<div class="resize-handle" data-resize="browser" role="separator" tabindex="0" aria-label="Resize the browser" title="Drag to resize, double-click to reset"></div><aside class="browser-panel" id="browser-panel"></aside>' : ''}
             </div>
-            ${terminal ? `<aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
+            ${terminal ? `<div class="resize-handle" data-resize="terminal" role="separator" tabindex="0" aria-label="Resize the terminal" title="Drag to resize, double-click to reset"></div><aside class="terminal-panel" id="terminal-panel"></aside>` : ''}
         </div>`;
     renderFinishBar();
     renderTerminalPanel(agent);
@@ -918,6 +922,15 @@ function statusLineHtml(agent: AgentView): string {
     if (hold)
         return `<div class="status-line">${agentIcons.pause} ${escapeHtml(Hold.holdLine(hold))}<button class="link-button" data-action="bring-back">Bring back</button></div>`;
     const tools = (agentState.transcripts[agent.id] ?? []).filter((entry) => entry.kind === 'tool').length;
+    // What to do with a task that's finished on GitHub comes first.
+    const elsewhere = movingTo(agent.id) || (agent.status === 'idle' && !agent.limit_wait && Agents.pullRequestEnding(agent));
+    const limit = elsewhere ? null : limitLine(agent, state.spending?.reached);
+    if (limit) {
+        const anyway = '<button class="link-button" data-action="go-on-over-limit" title="No limit until midnight">Go on today</button>';
+        const change = '<button class="link-button" data-action="change-limit">Change limit</button>';
+        const cancel = agent.limit_wait?.spending ? '<button class="link-button" data-action="cancel-limit-wait" title="Leave it stopped">Cancel</button>' : '';
+        return `<div class="status-line wraps ${limit.offer ? 'attention' : ''}">${agentIcons.coin} ${escapeHtml(limit.text)}${limit.offer ? anyway + change : ''}${cancel}</div>`;
+    }
     switch (agent.status) {
         case 'preparing':
             return '<div class="status-line"><span class="spinner"></span> Setting up the worktree…</div>';
@@ -4064,6 +4077,12 @@ function handleAction(action: string, agent: AgentView | null): void {
             if (agent && button) void openAccountMenu(button, agent, () => agentState.agents).catch(() => {});
             break;
         }
+        case 'go-on-over-limit':
+            call('go_on_over_limit').catch(() => {});
+            break;
+        case 'change-limit':
+            openSettingsSection('agents');
+            break;
         case 'cancel-limit-wait':
             if (agent) call('cancel_limit_wait', { id: agent.id }).catch(() => {});
             break;
@@ -4636,6 +4655,11 @@ function bindAgentEvents(): void {
 }
 
 async function listenToAgents(): Promise<void> {
+    // Whether a spending limit holds the task that shows may have changed.
+    await listen<Spending>('spending-changed', ({ payload }) => {
+        state.spending = payload;
+        renderStatusLine();
+    });
     await listen<AgentView>('agent-changed', ({ payload }) => {
         if (sideChanged(payload)) {
             renderTaskList();
@@ -4779,12 +4803,14 @@ async function initAgents(): Promise<void> {
     bindAgentEvents();
     window.addEventListener('vixen:claude-accounts-changed', renderAgentsAll);
     await listenToAgents();
-    const [projects, agents, templates, archived] = await Promise.all([
+    const [projects, agents, templates, archived, spending] = await Promise.all([
         invoke<Project[]>('list_projects'),
         invoke<AgentView[]>('list_agents'),
         invoke<Template[]>('list_templates'),
         invoke<ArchivedTask[]>('list_archived'),
+        invoke<Spending>('spending').catch(() => null),
     ]);
+    state.spending ??= spending;
     agentState.projects = projects;
     agentState.archived = archived;
     agentState.templates = templates;

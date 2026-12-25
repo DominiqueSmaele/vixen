@@ -12,8 +12,10 @@ use std::time::Duration;
 pub const SERVICES: &[&str] = &["", "ntfy", "pushover"];
 /// When to send: empty is only while the user is away from the Mac.
 pub const WHEN: &[&str] = &["", "always"];
-/// How long the Mac goes unused before the user counts as away.
-const AWAY_SECS: u64 = 5 * 60;
+/// After how many minutes without use of the Mac the user can count as away.
+pub const AWAY_AFTER: &[&str] = &["1", "2", "5", "10", "15", "30"];
+/// The minutes when a setting can't be read, as Settings offers by default.
+const AWAY_AFTER_DEFAULT: u64 = 5;
 /// Where ntfy's topics are when only a topic's name is given.
 const NTFY: &str = "https://ntfy.sh";
 const PUSHOVER: &str = "https://api.pushover.net/1/messages.json";
@@ -214,11 +216,21 @@ fn idle_seconds(ioreg: &str) -> Option<u64> {
     Some(nanos / 1_000_000_000)
 }
 
-/// Whether the user is away from the Mac: it has gone unused a while. A Mac that can't tell
-/// counts as away, so a notification isn't lost.
-pub fn is_away() -> bool {
+/// How long the Mac goes unused before the user counts as away, from the setting's minutes.
+pub fn away_after(minutes: &str) -> Duration {
+    Duration::from_mins(minutes.parse().unwrap_or(AWAY_AFTER_DEFAULT))
+}
+
+/// Whether the user is away from the Mac: it has gone unused for `after`.
+pub fn is_away(after: Duration) -> bool {
     let output = Command::new("/usr/sbin/ioreg").args(["-c", "IOHIDSystem", "-d", "4"]).output();
-    output.ok().and_then(|output| idle_seconds(&String::from_utf8_lossy(&output.stdout))).is_none_or(|idle| idle >= AWAY_SECS)
+    counts_as_away(output.ok().and_then(|output| idle_seconds(&String::from_utf8_lossy(&output.stdout))), after)
+}
+
+/// Whether a Mac unused for `idle` seconds says the user is away. One that can't tell does, so
+/// a notification isn't lost.
+fn counts_as_away(idle: Option<u64>, after: Duration) -> bool {
+    idle.is_none_or(|idle| idle >= after.as_secs())
 }
 
 #[cfg(test)]
@@ -315,6 +327,18 @@ mod tests {
         let ioreg = "+-o IOHIDSystem  <class IOHIDSystem>\n    |   \"HIDIdleTime\" = 312000000000\n    |   \"HIDOther\" = 1\n";
         assert_eq!(idle_seconds(ioreg), Some(312));
         assert_eq!(idle_seconds("nothing here"), None);
+    }
+
+    #[test]
+    fn the_user_is_away_once_the_mac_went_unused_for_the_minutes_they_picked() {
+        for minutes in AWAY_AFTER {
+            let after = away_after(minutes);
+            let seconds = minutes.parse::<u64>().unwrap() * 60;
+            assert!(!counts_as_away(Some(seconds - 1), after), "{minutes}");
+            assert!(counts_as_away(Some(seconds), after), "{minutes}");
+            assert!(counts_as_away(None, after), "a Mac that can't tell");
+        }
+        assert_eq!(away_after("soon"), Duration::from_mins(5));
     }
 
     /// A one-request HTTP server that answers `status` and hands back what it was sent.

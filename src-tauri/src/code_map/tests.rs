@@ -837,8 +837,8 @@ async fn a_file_whose_name_on_disk_differs_from_gits_in_case_or_accents_is_still
 async fn an_empty_file_says_so_and_one_too_big_is_left_out_of_every_lookup() {
     let test = project("sizes");
     std::fs::write(test.repo.join("src/empty.rs"), "").unwrap();
-    let big = format!("pub fn checkout_twice() {{ checkout(); }}\n{}", "// padding padding padding padding padding padding padding\n".repeat(10_000));
-    std::fs::write(test.repo.join("src/big.rs"), big).unwrap();
+    let padded = |times| format!("pub fn checkout_twice() {{ checkout(); }}\n{}", "// padding padding padding padding padding padding padding\n".repeat(times));
+    std::fs::write(test.repo.join("src/big.rs"), padded(40_000)).unwrap();
     let maps = CodeMaps::new(test.root.join("maps"));
     let snapshot = maps.snapshot("shop", &test.repo).await.unwrap();
     assert_eq!(snapshot.fresh, 3, "the big file isn't read");
@@ -847,7 +847,16 @@ async fn an_empty_file_says_so_and_one_too_big_is_left_out_of_every_lookup() {
     assert_eq!(lookup::outline(&snapshot, "src/big.rs").unwrap(), "src/big.rs (Rust, 0 lines)\nThe code map leaves out files this big. Read the part you need.\n");
     let uses = lookup::references(&snapshot, "checkout", "").unwrap();
     assert!(uses.starts_with("“checkout” isn't used in code"), "the big file's use isn't read: {uses}");
+    assert!(lookup::symbols(&snapshot, "checkout_twice", None).unwrap().ends_with("in text. It may be in a file too big for the code map: src/big.rs."), "says where else to look");
     assert_eq!(maps.snapshot("shop", &test.repo).await.unwrap().fresh, 0, "and it isn't counted as read again");
+
+    // Over half a megabyte, as a long file of tests can be.
+    std::fs::write(test.repo.join("src/big.rs"), padded(10_000)).unwrap();
+    let snapshot = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert!(lookup::symbols(&snapshot, "checkout_twice", None).unwrap().starts_with("src/big.rs:1 "), "a long file someone wrote is read");
+    std::fs::write(test.repo.join("src/bundle.js"), "function squeezed(){return 1}".repeat(20_000)).unwrap();
+    let snapshot = maps.snapshot("shop", &test.repo).await.unwrap();
+    assert!(lookup::symbols(&snapshot, "squeezed", None).unwrap().ends_with("too big for the code map: src/bundle.js."), "a bundle of that size isn't");
 }
 
 #[tokio::test]

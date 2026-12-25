@@ -69,7 +69,8 @@ enum Heard {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Utterance {
     text: String,
-    /// When its first word starts and its last one ends, in seconds; 0 while macOS doesn't say.
+    /// When its first word starts and its last one ends, in seconds. Only true once it's
+    /// `complete`: before that macOS makes them up, as a hundredth of a second for each word.
     starts_at: f64,
     ends_at: f64,
     /// A pause ended it: what comes next may leave its words out.
@@ -308,6 +309,8 @@ impl Desk {
 struct Transcript {
     /// What was said before the last pause macOS started over after.
     kept: String,
+    /// The last complete utterance, while what came after it seems to say its words again.
+    repeated: Option<Utterance>,
     latest: Utterance,
 }
 
@@ -316,15 +319,24 @@ impl Transcript {
     fn hear(&mut self, utterance: Utterance) -> String {
         if utterance.text.trim().is_empty() {
             // Recognition can end on an empty result, which takes nothing back.
-            self.latest.complete |= utterance.complete;
-        } else {
-            let latest = &self.latest;
-            let comes_later = latest.ends_at > 0.0 && utterance.starts_at >= latest.ends_at;
-            let starts_over = latest.complete && !letters(&utterance.text).starts_with(&letters(&latest.text));
-            if !latest.text.is_empty() && (comes_later || starts_over) {
-                self.kept = joined(&self.kept, &latest.text);
+            if utterance.complete && !self.latest.complete {
+                self.latest = Utterance { text: std::mem::take(&mut self.latest.text), complete: true, ..Utterance::default() };
             }
-            self.latest = utterance;
+        } else {
+            let latest = std::mem::replace(&mut self.latest, utterance);
+            if latest.complete {
+                if letters(&self.latest.text).starts_with(&letters(&latest.text)) {
+                    self.repeated = Some(latest);
+                } else {
+                    self.kept = joined(&self.kept, &latest.text);
+                    self.repeated = None;
+                }
+            }
+            // Whether the same words were really said twice shows once both have their true times.
+            let comes_later = |before: &mut Utterance| self.latest.complete && before.ends_at > 0.0 && self.latest.starts_at >= before.ends_at;
+            if let Some(before) = self.repeated.take_if(comes_later) {
+                self.kept = joined(&self.kept, &before.text);
+            }
         }
         joined(&self.kept, &self.latest.text)
     }
@@ -726,8 +738,22 @@ mod tests {
         japanese.hear(utterance("直して。", 0.0, 0.0, true));
         assert_eq!(japanese.hear(utterance("次", 0.0, 0.0, false)), "直して。次");
         let mut timed = Transcript::default();
-        timed.hear(utterance("Yes", 0.5, 0.9, false));
-        assert_eq!(timed.hear(utterance("Yes", 4.0, 4.3, false)), "Yes Yes", "the times tell the same word said twice apart");
+        timed.hear(utterance("Yes", 0.5, 0.9, true));
+        timed.hear(utterance("Yes", 0.0, 0.011, false));
+        assert_eq!(timed.hear(utterance("Yes", 4.0, 4.3, true)), "Yes Yes", "the times tell the same word said twice apart");
+        assert_eq!(timed.hear(utterance("Go", 0.0, 0.011, false)), "Yes Yes Go");
+    }
+
+    /// What macOS 15 gave for a sentence said a second after the microphone opened.
+    #[test]
+    fn a_sentence_is_not_doubled_when_its_true_times_come() {
+        let mut transcript = Transcript::default();
+        transcript.hear(utterance("Add", 0.0, 0.011, false));
+        transcript.hear(utterance("Add all except larger for for later", 0.0, 0.077, false));
+        assert_eq!(transcript.hear(utterance("Add all except larger for later", 0.96, 2.76, true)), "Add all except larger for later");
+        assert_eq!(transcript.hear(utterance("", 0.0, 0.0, false)), "Add all except larger for later");
+        assert_eq!(transcript.hear(utterance("Then", 0.0, 0.011, false)), "Add all except larger for later Then");
+        assert_eq!(transcript.hear(utterance("Then stop", 10.44, 11.28, true)), "Add all except larger for later Then stop");
     }
 
     #[test]

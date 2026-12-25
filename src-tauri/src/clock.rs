@@ -65,6 +65,19 @@ pub fn today() -> String {
     TimeZone::system().to_datetime(Timestamp::now()).date().to_string()
 }
 
+/// The time of day where Vixen runs.
+pub fn time_of_day() -> jiff::civil::Time {
+    TimeZone::system().to_datetime(Timestamp::now()).time()
+}
+
+/// When tomorrow starts where Vixen runs, in Unix seconds.
+pub fn next_midnight() -> i64 {
+    let now = Timestamp::now();
+    let zone = TimeZone::system();
+    let midnight = zone.to_datetime(now).date().tomorrow().ok().and_then(|day| zone.to_timestamp(day.at(0, 0, 0, 0)).ok());
+    midnight.unwrap_or(now).as_second()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +107,14 @@ mod tests {
         let zone = &text[text.len() - 6..];
         assert!(zone.starts_with('+') || zone.starts_with('-'), "{text}");
         assert_eq!(today().len(), 10);
+    }
+
+    #[test]
+    fn the_next_midnight_is_when_tomorrow_starts_here() {
+        let midnight = next_midnight();
+        let away = midnight - Stamp::now().millis() / 1000;
+        assert!((0..=25 * 60 * 60).contains(&away), "{away}");
+        let text = Stamp::from_millis(midnight * 1000).unwrap().to_string();
+        assert!(text.contains("T00:00:00"), "{text}");
     }
 }
