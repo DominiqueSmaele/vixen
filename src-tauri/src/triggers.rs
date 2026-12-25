@@ -1,0 +1,715 @@
+//! Tasks that start when something happens: a GitHub or Linear issue gets a label, someone asks
+//! for a review, or Sentry sees a new error. Vixen looks every few minutes, so it needs no public
+//! address, and what happened while it was closed starts its task when it's back.
+//!
+//! What always holds:
+//! - An issue, review request or error starts at most one task per trigger. It's saved as started
+//!   before its task is, so neither a restart nor a second look starts another. A review asked for
+//!   again after it was given is a new request.
+//! - What was there already when a trigger was made, switched on or pointed elsewhere starts
+//!   nothing: the first look that succeeds only notes it.
+//! - A look or a start that fails loses nothing: the next look tries again.
+//! - A trigger that was switched off, changed or removed while Vixen looked starts nothing. `round`
+//!   tells: it goes up with each such change, and everything a look does checks it under the lock.
+//! - A trigger starts at most `daily_limit` tasks a day. The rest wait for the next day.
+//! - What people outside a GitHub project wrote starts no task, and Vixen gives it to no agent,
+//!   unless the user allows it. An agent can still read it itself, as with `gh`.
+
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
+use crate::clock::{Stamp, today};
+use crate::config::Config;
+
+/// How often Vixen looks for something new.
+const INTERVAL: std::time::Duration = std::time::Duration::from_mins(2);
+/// The most tasks a day a trigger can be set to start.
+const MAX_DAILY: u32 = 100;
+/// How many started items are remembered beyond those a look still finds.
+const REMEMBERED: usize = 1_000;
+
+/// What starts a trigger's tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum When {
+    /// An open issue of the project's GitHub repository has the label.
+    GithubIssue,
+    /// The user is asked to review a pull request of the project's GitHub repository.
+    GithubReview,
+    /// An open Linear issue has the label.
+    LinearIssue,
+    /// Sentry sees an error for the first time.
+    SentryError,
+}
+
+/// What the user picked for a trigger; an empty id makes a new one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct TriggerInput {
+    pub id: String,
+    pub name: String,
+    pub project_id: String,
+    pub prompt: String,
+    pub when: When,
+    /// The label an issue needs; unused for reviews and errors.
+    #[serde(default)]
+    pub label: String,
+    /// The Sentry project, as `organization/project`; unused for the others.
+    #[serde(default)]
+    pub sentry_project: String,
+    /// Also start for what people outside the GitHub project wrote.
+    #[serde(default)]
+    pub outsiders: bool,
+    /// The task plans first, and changes nothing until the user approves the plan.
+    #[serde(default)]
+    pub plan_first: bool,
+    /// The most tasks it starts in a day.
+    pub daily_limit: u32,
+    pub on: bool,
+}
+
+/// A trigger as it's saved: what the user picked, and how far it got.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Trigger {
+    #[serde(flatten)]
+    pub picked: TriggerInput,
+    /// When it was made, switched on or pointed elsewhere last. Older errors start nothing.
+    pub since: Stamp,
+    /// Goes up when it's switched on or pointed elsewhere, so a look from before does nothing.
+    #[serde(default)]
+    pub round: u64,
+    /// What was there already has been noted, so what's new from now on starts tasks.
+    #[serde(default)]
+    armed: bool,
+    /// What it started a task for, or was there before it.
+    #[serde(default)]
+    seen: Vec<String>,
+    /// The day `started_today` counts, as `2026-12-15`.
+    #[serde(default)]
+    day: String,
+    #[serde(default)]
+    started_today: u32,
+    #[serde(default)]
+    last_run: Option<Stamp>,
+    /// Why the last look or start failed.
+    #[serde(default)]
+    last_error: Option<String>,
+    /// How many wait for the next day.
+    #[serde(default)]
+    waiting: u32,
+    /// How many were left alone because someone outside the project wrote them.
+    #[serde(default)]
+    left_alone: u32,
+}
+
+/// A trigger as the screen shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct TriggerView {
+    #[serde(flatten)]
+    picked: TriggerInput,
+    /// When it last started a task.
+    last_run: Option<Stamp>,
+    last_error: Option<String>,
+    waiting: u32,
+    left_alone: u32,
+}
+
+/// One thing a look found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// The same at every look.
+    pub id: String,
+    /// Where it is, for the agent.
+    pub url: String,
+}
+
+/// What a look found, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    pub items: Vec<Item>,
+    /// How many were left out because someone outside the project wrote them.
+    pub left_alone: u32,
+}
+
+/// Where triggers look and start their tasks: the agents, or a fake in tests.
+pub trait Watcher: Send + Sync {
+    /// Everything that matches the trigger now, started before or not.
+    fn look(&self, trigger: &Trigger) -> impl Future<Output = Result<Found, String>> + Send;
+    /// What the agent reads about `item` after the trigger's prompt.
+    fn describe(&self, trigger: &Trigger, item: &Item) -> impl Future<Output = String> + Send;
+    /// Start a task on the trigger's prompt and `about`.
+    fn start(&self, trigger: &Trigger, about: &str) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// The triggers that read back, leaving out any that don't, such as one a newer Vixen saved.
+pub fn readable<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Trigger>, D::Error> {
+    let saved = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(saved.into_iter().filter_map(|trigger| serde_json::from_value(trigger).ok()).collect())
+}
+
+/// Whether `text` is an organization and a project as Sentry names them in addresses.
+fn is_sentry_project(text: &str) -> bool {
+    let slug = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    text.split_once('/').is_some_and(|(organization, project)| slug(organization) && slug(project))
+}
+
+impl TriggerInput {
+    /// A trigger needs a project that's still there to run, but one whose project was removed
+    /// can still be switched off.
+    pub fn check_project(&self, exists: bool) -> Result<(), String> {
+        if self.on && !exists {
+            return Err("Pick a project for the trigger.".into());
+        }
+        Ok(())
+    }
+
+    /// As it's saved: trimmed, and without what its kind doesn't use.
+    fn tidy(mut self) -> Self {
+        for text in [&mut self.name, &mut self.prompt, &mut self.label, &mut self.sentry_project] {
+            *text = text.trim().to_string();
+        }
+        if !matches!(self.when, When::GithubIssue | When::LinearIssue) {
+            self.label.clear();
+        }
+        if self.when != When::SentryError {
+            self.sentry_project.clear();
+        }
+        if !matches!(self.when, When::GithubIssue | When::GithubReview) {
+            self.outsiders = false;
+        }
+        self
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.name.is_empty() || self.name.chars().count() > 60 {
+            return Err("Give the trigger a name of up to 60 characters.".into());
+        }
+        if self.prompt.is_empty() || self.prompt.chars().count() > 20_000 {
+            return Err("A trigger needs a prompt, of up to 20,000 characters.".into());
+        }
+        let needs_label = matches!(self.when, When::GithubIssue | When::LinearIssue);
+        // GitHub reads a comma as several labels.
+        if needs_label && (self.label.is_empty() || self.label.chars().count() > 100 || self.label.contains(',')) {
+            return Err("Write the one label an issue needs, such as agent.".into());
+        }
+        if self.when == When::SentryError && !is_sentry_project(&self.sentry_project) {
+            return Err("Write the Sentry project as organization/project, such as acme/shop.".into());
+        }
+        if !(1..=MAX_DAILY).contains(&self.daily_limit) {
+            return Err(format!("Pick between 1 and {MAX_DAILY} tasks a day."));
+        }
+        Ok(())
+    }
+
+    /// Whether both look for the same things in the same place.
+    fn looks_like(&self, other: &Self) -> bool {
+        let place = |input: &Self| (input.when, input.project_id.clone(), input.label.to_lowercase(), input.sentry_project.clone(), input.outsiders);
+        place(self) == place(other)
+    }
+}
+
+impl Trigger {
+    pub fn view(&self) -> TriggerView {
+        TriggerView { picked: self.picked.clone(), last_run: self.last_run, last_error: self.last_error.clone(), waiting: self.waiting, left_alone: self.left_alone }
+    }
+
+    /// The first message of a task it starts, with what it reads about the item.
+    pub fn message(&self, about: &str) -> String {
+        format!("{}\n\n{about}", self.picked.prompt)
+    }
+}
+
+/// Add or change a trigger. One that's switched on or looks elsewhere begins anew, so what's
+/// there already starts nothing.
+pub fn save(triggers: &mut Vec<Trigger>, input: TriggerInput) -> Result<(), String> {
+    let mut input = input.tidy();
+    input.validate()?;
+    if input.id.is_empty() {
+        input.id = new_id();
+        triggers.push(begun(input, 1, None));
+    } else {
+        let kept = triggers.iter_mut().find(|trigger| trigger.picked.id == input.id).ok_or("That trigger is gone. Close this and make it again.")?;
+        if (input.on && !kept.picked.on) || !input.looks_like(&kept.picked) {
+            *kept = begun(input, kept.round + 1, Some(kept));
+        } else {
+            kept.picked = input;
+        }
+    }
+    triggers.sort_by_key(|trigger| trigger.picked.name.to_lowercase());
+    Ok(())
+}
+
+/// A trigger that has yet to look. The tasks `before` it was changed still count for today.
+fn begun(picked: TriggerInput, round: u64, before: Option<&Trigger>) -> Trigger {
+    Trigger {
+        picked,
+        since: Stamp::now(),
+        round,
+        armed: false,
+        seen: Vec::new(),
+        day: before.map(|before| before.day.clone()).unwrap_or_default(),
+        started_today: before.map_or(0, |before| before.started_today),
+        last_run: before.and_then(|before| before.last_run),
+        last_error: None,
+        waiting: 0,
+        left_alone: 0,
+    }
+}
+
+/// The saved trigger `looked` was copied from, if it's still on and looks for the same.
+fn current<'a>(config: &'a mut Config, looked: &Trigger) -> Option<&'a mut Trigger> {
+    config.triggers.iter_mut().find(|trigger| trigger.picked.id == looked.picked.id && trigger.round == looked.round && trigger.picked.on)
+}
+
+/// Take in what a look found, and give what's new. The first look only notes what's there.
+fn observe(config: &Mutex<Config>, looked: &Trigger, found: &Found) -> Vec<Item> {
+    let mut config = config.lock().unwrap();
+    let Some(trigger) = current(&mut config, looked) else { return Vec::new() };
+    let is_there = |id: &String| found.items.iter().any(|item| item.id == *id);
+    let before = (trigger.armed, trigger.seen.len());
+    if !trigger.armed {
+        trigger.armed = true;
+        trigger.seen = found.items.iter().map(|item| item.id.clone()).collect();
+    } else if trigger.picked.when == When::GithubReview {
+        // Reviewed, so asking again is a new request.
+        trigger.seen.retain(is_there);
+    } else if trigger.seen.len() > REMEMBERED {
+        let mut spare = trigger.seen.len() - REMEMBERED;
+        trigger.seen.retain(|id| {
+            let forget = spare > 0 && !is_there(id);
+            spare -= usize::from(forget);
+            !forget
+        });
+    }
+    let fresh = found.items.iter().filter(|item| !trigger.seen.contains(&item.id)).cloned().collect();
+    if before != (trigger.armed, trigger.seen.len()) {
+        config.save();
+    }
+    fresh
+}
+
+/// How claiming an item went.
+enum Claim {
+    /// It's this look's to start, for the trigger as it's saved now.
+    Taken(Box<Trigger>),
+    /// The day's tasks are used up.
+    Full,
+    /// The trigger was switched off, changed or removed, or the item was started already.
+    Gone,
+    /// It couldn't be saved, so starting it could start it twice.
+    Unsaved(String),
+}
+
+/// Mark `item` as started, before its task is.
+fn claim(config: &Mutex<Config>, looked: &Trigger, item: &Item, today: &str) -> Claim {
+    let mut config = config.lock().unwrap();
+    let Some(trigger) = current(&mut config, looked).filter(|trigger| !trigger.seen.contains(&item.id)) else { return Claim::Gone };
+    if trigger.day != today {
+        trigger.day = today.to_string();
+        trigger.started_today = 0;
+    }
+    if trigger.started_today >= trigger.picked.daily_limit {
+        return Claim::Full;
+    }
+    trigger.started_today += 1;
+    trigger.seen.push(item.id.clone());
+    let taken = trigger.clone();
+    if let Err(error) = config.try_save() {
+        give_back(&mut config, looked, item);
+        return Claim::Unsaved(error);
+    }
+    Claim::Taken(Box::new(taken))
+}
+
+/// An item whose task didn't start is new again.
+fn give_back(config: &mut Config, looked: &Trigger, item: &Item) {
+    if let Some(trigger) = config.triggers.iter_mut().find(|trigger| trigger.picked.id == looked.picked.id && trigger.round == looked.round) {
+        trigger.seen.retain(|id| *id != item.id);
+        trigger.started_today = trigger.started_today.saturating_sub(1);
+    }
+}
+
+/// Look once for one trigger, and start tasks for what's new. True when its row changed.
+async fn look_for(config: &Mutex<Config>, looked: &Trigger, watcher: &impl Watcher) -> bool {
+    let (mut error, mut waiting, mut started) = (None, 0, false);
+    let mut left_alone = looked.left_alone;
+    match watcher.look(looked).await {
+        Err(why) => (error, waiting) = (Some(why), looked.waiting),
+        Ok(found) => {
+            left_alone = found.left_alone;
+            let fresh = observe(config, looked, &found);
+            for (index, item) in fresh.iter().enumerate() {
+                let day = today();
+                // Read first: once it's claimed, nothing slow comes between that and the start.
+                let about = watcher.describe(looked, item).await;
+                let trigger = match claim(config, looked, item, &day) {
+                    Claim::Taken(trigger) => trigger,
+                    Claim::Gone => break,
+                    Claim::Full => {
+                        waiting = u32::try_from(fresh.len() - index).unwrap_or(u32::MAX);
+                        break;
+                    }
+                    Claim::Unsaved(why) => {
+                        error = Some(why);
+                        break;
+                    }
+                };
+                let result = watcher.start(&trigger, &about).await;
+                let mut config = config.lock().unwrap();
+                match result {
+                    Ok(()) => {
+                        started = true;
+                        if let Some(trigger) = config.triggers.iter_mut().find(|trigger| trigger.picked.id == looked.picked.id) {
+                            trigger.last_run = Some(Stamp::now());
+                        }
+                    }
+                    Err(why) => {
+                        give_back(&mut config, looked, item);
+                        error = Some(why);
+                    }
+                }
+                config.save();
+                if error.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    let mut config = config.lock().unwrap();
+    let Some(trigger) = current(&mut config, looked) else { return started };
+    if (&trigger.last_error, trigger.waiting, trigger.left_alone) == (&error, waiting, left_alone) {
+        return started;
+    }
+    (trigger.last_error, trigger.waiting, trigger.left_alone) = (error, waiting, left_alone);
+    config.save();
+    true
+}
+
+/// Look once for every trigger that's on, one after another. True when any row changed.
+async fn look_for_all(config: &Mutex<Config>, watcher: &impl Watcher) -> bool {
+    let on: Vec<Trigger> = config.lock().unwrap().triggers.iter().filter(|trigger| trigger.picked.on).cloned().collect();
+    let mut changed = false;
+    for trigger in on {
+        changed |= look_for(config, &trigger, watcher).await;
+    }
+    changed
+}
+
+/// Look every `INTERVAL` for as long as Vixen runs, and at once when `wake` says a trigger was
+/// saved. Calls `changed` when the screen has something new to show.
+pub fn watch(config: Arc<Mutex<Config>>, watcher: impl Watcher + 'static, wake: Arc<Notify>, changed: impl Fn() + Send + 'static) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            if look_for_all(&config, &watcher).await {
+                changed();
+            }
+            let _ = tokio::time::timeout(INTERVAL, wake.notified()).await;
+        }
+    });
+}
+
+fn new_id() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or_default();
+    format!("trigger-{nanos:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What there is to find, and the tasks started for it.
+    #[derive(Default)]
+    struct Fake {
+        there: Mutex<Vec<String>>,
+        started: Mutex<Vec<String>>,
+        look_fails: Mutex<Option<String>>,
+        start_fails: Mutex<Option<String>>,
+        /// Done while a look is under way, as when the user edits the trigger meanwhile.
+        meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Fake {
+        fn has(&self, ids: &[&str]) {
+            *self.there.lock().unwrap() = ids.iter().map(ToString::to_string).collect();
+        }
+
+        fn started(&self) -> Vec<String> {
+            std::mem::take(&mut *self.started.lock().unwrap())
+        }
+    }
+
+    impl Watcher for Fake {
+        async fn look(&self, _: &Trigger) -> Result<Found, String> {
+            tokio::task::yield_now().await;
+            if let Some(error) = self.look_fails.lock().unwrap().clone() {
+                return Err(error);
+            }
+            Ok(Found { items: self.there.lock().unwrap().iter().map(|id| Item { id: id.clone(), url: format!("u/{id}") }).collect(), left_alone: 0 })
+        }
+
+        async fn describe(&self, _: &Trigger, item: &Item) -> String {
+            tokio::task::yield_now().await;
+            if let Some(change) = self.meanwhile.lock().unwrap().take() {
+                change();
+            }
+            item.url.clone()
+        }
+
+        async fn start(&self, trigger: &Trigger, about: &str) -> Result<(), String> {
+            tokio::task::yield_now().await;
+            if let Some(error) = self.start_fails.lock().unwrap().clone() {
+                return Err(error);
+            }
+            self.started.lock().unwrap().push(trigger.message(about));
+            Ok(())
+        }
+    }
+
+    fn input(when: When) -> TriggerInput {
+        TriggerInput {
+            id: String::new(),
+            name: "Fix bugs".into(),
+            project_id: "shop".into(),
+            prompt: "Fix it.".into(),
+            when,
+            label: "agent".into(),
+            sentry_project: "acme/shop".into(),
+            outsiders: false,
+            plan_first: true,
+            daily_limit: 5,
+            on: true,
+        }
+    }
+
+    /// A saved config with one trigger, in a folder of its own.
+    fn config(name: &str, picked: TriggerInput) -> (Arc<Mutex<Config>>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vixen-triggers-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut config = Config::load(&path);
+        save(&mut config.triggers, picked).unwrap();
+        config.save();
+        (Arc::new(Mutex::new(config)), path)
+    }
+
+    /// The saved trigger, with `change` made by the user.
+    fn edit(config: &Mutex<Config>, change: impl FnOnce(&mut TriggerInput)) {
+        let mut config = config.lock().unwrap();
+        let mut input = config.triggers[0].picked.clone();
+        change(&mut input);
+        save(&mut config.triggers, input).unwrap();
+    }
+
+    fn row(config: &Mutex<Config>) -> TriggerView {
+        config.lock().unwrap().triggers[0].view()
+    }
+
+    #[tokio::test]
+    async fn only_what_comes_after_the_first_look_starts_a_task_and_only_once_also_after_a_restart() {
+        let (config, path) = config("once", input(When::GithubIssue));
+        let fake = Fake::default();
+        fake.has(&["1", "2"]);
+        look_for_all(&config, &fake).await;
+        assert_eq!(fake.started(), Vec::<String>::new(), "what was there already starts nothing");
+
+        fake.has(&["1", "2", "3"]);
+        assert!(look_for_all(&config, &fake).await);
+        assert_eq!(fake.started(), ["Fix it.\n\nu/3"]);
+        assert!(row(&config).last_run.is_some());
+        assert!(!look_for_all(&config, &fake).await, "nothing new to show");
+
+        let restarted = Mutex::new(Config::load(&path));
+        fake.has(&["1", "2", "3", "4"]);
+        look_for_all(&restarted, &fake).await;
+        assert_eq!(fake.started(), ["Fix it.\n\nu/4"], "what came while Vixen was closed starts, and nothing twice");
+
+        // Its label taken off and put back.
+        fake.has(&[]);
+        look_for_all(&restarted, &fake).await;
+        fake.has(&["4"]);
+        look_for_all(&restarted, &fake).await;
+        assert_eq!(fake.started(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn two_looks_at_once_start_one_task() {
+        let (config, _) = config("two-looks", input(When::GithubIssue));
+        let fake = Fake::default();
+        look_for_all(&config, &fake).await;
+        fake.has(&["1"]);
+        tokio::join!(look_for_all(&config, &fake), look_for_all(&config, &fake));
+        assert_eq!(fake.started().len(), 1);
+
+        // Both found it new before either claimed it.
+        fake.has(&["1", "2"]);
+        let looked = config.lock().unwrap().triggers[0].clone();
+        let item = Item { id: "2".into(), url: "u/2".into() };
+        assert!(matches!(claim(&config, &looked, &item, "2026-12-25"), Claim::Taken(_)));
+        assert!(matches!(claim(&config, &looked, &item, "2026-12-25"), Claim::Gone));
+    }
+
+    #[tokio::test]
+    async fn a_failed_look_or_start_is_said_and_tried_again() {
+        let (config, _) = config("fails", input(When::LinearIssue));
+        let fake = Fake::default();
+        *fake.look_fails.lock().unwrap() = Some("No network.".into());
+        fake.has(&["1"]);
+        assert!(look_for_all(&config, &fake).await);
+        assert_eq!(row(&config).last_error.as_deref(), Some("No network."));
+        *fake.look_fails.lock().unwrap() = None;
+        look_for_all(&config, &fake).await;
+        assert_eq!((fake.started().len(), row(&config).last_error), (0, None), "a look that failed didn't count as the first");
+
+        fake.has(&["1", "2", "3"]);
+        *fake.start_fails.lock().unwrap() = Some("The project is gone.".into());
+        look_for_all(&config, &fake).await;
+        assert_eq!(row(&config).last_error.as_deref(), Some("The project is gone."));
+        assert_eq!(config.lock().unwrap().triggers[0].started_today, 0, "what didn't start doesn't count");
+        *fake.start_fails.lock().unwrap() = None;
+        look_for_all(&config, &fake).await;
+        assert_eq!(fake.started(), ["Fix it.\n\nu/2", "Fix it.\n\nu/3"]);
+        assert_eq!(row(&config).last_error, None);
+    }
+
+    #[tokio::test]
+    async fn nothing_starts_when_it_cant_be_saved_as_started() {
+        let (config, path) = config("unsaved", input(When::GithubIssue));
+        let fake = Fake::default();
+        look_for_all(&config, &fake).await;
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path.parent().unwrap(), "a file in the folder's place").unwrap();
+        fake.has(&["1"]);
+        look_for_all(&config, &fake).await;
+        assert_eq!(fake.started(), Vec::<String>::new());
+        assert!(row(&config).last_error.is_some());
+
+        std::fs::remove_file(path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        look_for_all(&config, &fake).await;
+        assert_eq!(fake.started().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_trigger_switched_off_changed_or_removed_during_a_look_starts_nothing() {
+        type Change = fn(&Mutex<Config>);
+        let changes: [(&str, Change); 3] = [
+            ("off", |config| edit(config, |input| input.on = false)),
+            ("changed", |config| edit(config, |input| input.label = "other".into())),
+            ("removed", |config| config.lock().unwrap().triggers.clear()),
+        ];
+        for (name, change) in changes {
+            let (config, _) = config(&format!("meanwhile-{name}"), input(When::GithubIssue));
+            let fake = Fake::default();
+            look_for_all(&config, &fake).await;
+            fake.has(&["1", "2"]);
+            let edited = config.clone();
+            *fake.meanwhile.lock().unwrap() = Some(Box::new(move || change(&edited)));
+            look_for_all(&config, &fake).await;
+            assert_eq!(fake.started(), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn switched_on_again_or_pointed_elsewhere_it_begins_anew_and_a_new_prompt_doesnt() {
+        let (config, _) = config("anew", input(When::GithubIssue));
+        let fake = Fake::default();
+        look_for_all(&config, &fake).await;
+
+        edit(&config, |input| input.on = false);
+        fake.has(&["1"]);
+        look_for_all(&config, &fake).await;
+        edit(&config, |input| input.on = true);
+        look_for_all(&config, &fake).await;
+        assert_eq!(fake.started(), Vec::<String>::new(), "what came while it was off is left alone");
+
+        edit(&config, |input| input.label = "bug".into());
+        fake.has(&["1", "7"]);
+        look_for_all(&config, &fake).await;
+        assert_eq!(fake.started(), Vec::<String>::new(), "so is what already had the other label");
+
+        edit(&config, |input| input.prompt = "Look into it.".into());
+        fake.has(&["1", "7", "8"]);
+        look_for_all(&config, &fake).await;
+        assert_eq!(fake.started(), ["Look into it.\n\nu/8"]);
+    }
+
+    #[tokio::test]
+    async fn a_day_has_a_most_and_the_rest_wait_for_the_next() {
+        let (config, _) = config("daily", TriggerInput { daily_limit: 2, ..input(When::SentryError) });
+        let fake = Fake::default();
+        look_for_all(&config, &fake).await;
+        fake.has(&["1", "2", "3", "4"]);
+        look_for_all(&config, &fake).await;
+        assert_eq!((fake.started().len(), row(&config).waiting), (2, 2));
+        look_for_all(&config, &fake).await;
+        assert_eq!(fake.started().len(), 0);
+        // Switching it off and on doesn't give it more.
+        edit(&config, |input| input.on = false);
+        edit(&config, |input| input.on = true);
+        assert_eq!(config.lock().unwrap().triggers[0].started_today, 2);
+
+        look_for_all(&config, &fake).await;
+        fake.has(&["1", "2", "3", "4", "5"]);
+        config.lock().unwrap().triggers[0].day = "2020-01-01".into();
+        look_for_all(&config, &fake).await;
+        assert_eq!((fake.started(), row(&config).waiting), (vec!["Fix it.\n\nu/5".to_string()], 0));
+    }
+
+    #[tokio::test]
+    async fn a_review_asked_for_again_starts_another_task() {
+        let (config, _) = config("review", input(When::GithubReview));
+        let fake = Fake::default();
+        look_for_all(&config, &fake).await;
+        for there in [&["7"][..], &["7"], &[], &["7"]] {
+            fake.has(there);
+            look_for_all(&config, &fake).await;
+        }
+        assert_eq!(fake.started().len(), 2);
+    }
+
+    #[test]
+    fn remembers_enough_and_never_forgets_what_is_still_there() {
+        let (config, _) = config("remember", input(When::GithubIssue));
+        let ids: Vec<String> = (0..REMEMBERED + 5).map(|id| id.to_string()).collect();
+        {
+            let mut config = config.lock().unwrap();
+            config.triggers[0].armed = true;
+            config.triggers[0].seen = ids;
+        }
+        let looked = config.lock().unwrap().triggers[0].clone();
+        let found = Found { items: vec![Item { id: "0".into(), url: String::new() }], left_alone: 0 };
+        assert!(observe(&config, &looked, &found).is_empty());
+        let config = config.lock().unwrap();
+        let seen = &config.triggers[0].seen;
+        assert!(seen.len() == REMEMBERED && seen[0] == "0" && seen[1] == "6", "{:?}", &seen[..3]);
+    }
+
+    #[test]
+    fn refuses_what_cant_work_and_drops_what_its_kind_doesnt_use() {
+        let refused = |change: fn(&mut TriggerInput), when: When| {
+            let mut picked = input(when);
+            change(&mut picked);
+            save(&mut Vec::new(), picked).unwrap_err()
+        };
+        assert!(refused(|input| input.name = " ".into(), When::GithubIssue).contains("name"));
+        assert!(refused(|input| input.prompt.clear(), When::GithubIssue).contains("prompt"));
+        assert!(refused(|input| input.label = "a,b".into(), When::GithubIssue).contains("label"));
+        assert!(refused(|input| input.label.clear(), When::LinearIssue).contains("label"));
+        for bad in ["shop", "acme/", "acme/shop/../x", "acme/shop?x=1"] {
+            let picked = TriggerInput { sentry_project: bad.into(), ..input(When::SentryError) };
+            assert!(save(&mut Vec::new(), picked).unwrap_err().contains("organization/project"), "{bad}");
+        }
+        assert!(refused(|input| input.daily_limit = 0, When::SentryError).contains("between 1 and 100"));
+        assert!(refused(|input| input.id = "gone".into(), When::GithubIssue).contains("is gone"));
+
+        let mut saved = Vec::new();
+        save(&mut saved, TriggerInput { outsiders: true, ..input(When::SentryError) }).unwrap();
+        assert_eq!((saved[0].picked.label.as_str(), saved[0].picked.outsiders), ("", false));
+        assert!(input(When::GithubIssue).check_project(false).is_err());
+        assert!(TriggerInput { on: false, ..input(When::GithubIssue) }.check_project(false).is_ok());
+    }
+}

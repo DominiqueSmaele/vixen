@@ -71,6 +71,10 @@ test('⇧⌘F finds in the conversation and ⇧⌘P pins the task, apart from �
     expect(actionFor(press('f'))).toBe('find-task');
 });
 
+test('⇧⌘E marks a file as viewed', () => {
+    expect(actionFor(press('E', { shiftKey: true }))).toBe('view-file');
+});
+
 test('keys without ⌘, or with Control, or with other modifiers are left alone', () => {
     expect(actionFor(press('n', { metaKey: false }))).toBe(null);
     expect(actionFor(press('n', { ctrlKey: true }))).toBe(null);

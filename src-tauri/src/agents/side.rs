@@ -185,6 +185,7 @@ impl AgentManager {
             pull_request_watch: super::pull_request::Watch::default(),
             merged: false,
             closes: None,
+            reads_issue: super::tickets::Reading::default(),
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             stacked_on: None,
@@ -193,7 +194,14 @@ impl AgentManager {
             updated_at: now,
         };
         let side = agent.id.clone();
-        let mut saved = Saved { agent, transcript: Transcript::default(), savings: super::savings::Savings::default(), claude_total: None, background: None };
+        let mut saved = Saved {
+            agent,
+            transcript: Transcript::default(),
+            savings: super::savings::Savings::default(),
+            claude_total: None,
+            background: None,
+            viewed: std::collections::BTreeMap::new(),
+        };
         // Looked at and added under one lock: two questions at once open one conversation, and
         // a task leaving meanwhile either refuses this or finds it when it lets go of its sides.
         let mut agents = self.agents.lock().unwrap();
@@ -440,7 +448,7 @@ mod tests {
     use serde_json::json;
 
     fn user(text: &str) -> Entry {
-        Entry::User { text: text.into(), images: Vec::new() }
+        Entry::User { text: text.into(), images: Vec::new(), typed_by_user: None }
     }
 
     fn tool(output: Option<&str>) -> Entry {

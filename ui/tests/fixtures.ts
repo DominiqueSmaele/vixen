@@ -121,7 +121,7 @@ export function codingTool(fields: Partial<CodingToolView> = {}): CodingToolView
 }
 
 export function fileDiff(fields: Partial<FileDiff> = {}): FileDiff {
-    return { path: 'file.txt', old_path: null, status: 'modified', binary: false, additions: 0, deletions: 0, hunks: [], ...fields };
+    return { path: 'file.txt', old_path: null, status: 'modified', binary: false, additions: 0, deletions: 0, hunks: [], fingerprint: '', ...fields };
 }
 
 export function tool(name: string, image?: string): Entry {

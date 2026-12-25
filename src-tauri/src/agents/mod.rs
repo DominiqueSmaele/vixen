@@ -25,6 +25,7 @@ mod continue_all;
 pub mod diff;
 pub mod disk;
 pub mod environment;
+pub mod events;
 pub mod existing_branch;
 pub mod files;
 mod fork;
@@ -35,6 +36,7 @@ mod hold;
 mod limits;
 mod mcp_file;
 mod plan;
+mod plan_usage;
 mod projects;
 pub mod pull_request;
 mod queue;
@@ -55,6 +57,7 @@ pub mod terminal;
 pub mod test_runner;
 pub mod tickets;
 mod title;
+mod viewed;
 pub mod writing;
 
 use crate::clock::Stamp;
@@ -79,7 +82,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use stream::{Context, Entry, Event, Tokens, Transcript, Usage};
+use stream::{Context, Entry, Event, Tokens, Transcript};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -416,6 +419,10 @@ pub struct Agent {
     /// The line that closes the issue it started from, for its pull request's description.
     #[serde(default)]
     pub closes: Option<String>,
+    /// How much of an issue its first message links to it reads. Older tasks read all of it.
+    #[serde(default)]
+    #[ts(skip)]
+    pub reads_issue: tickets::Reading,
     /// How it fares with its project's check.
     #[serde(default)]
     pub check: check::CheckState,
@@ -504,6 +511,8 @@ pub struct Picks {
     pub images: Vec<Upload>,
     /// Work on this branch rather than on a new one. `create_on` makes it ready.
     pub existing: Option<existing_branch::Existing>,
+    /// How much of an issue the message links to the task reads.
+    pub reads_issue: tickets::Reading,
 }
 
 /// The branches a new agent can start from.
@@ -596,6 +605,10 @@ struct Saved {
     /// answered once. None for other agents, and in those saved before there were any.
     #[serde(default)]
     background: Option<String>,
+    /// The files the user marked as viewed: by path, the fingerprint of the changes they saw
+    /// (`diff::FileDiff::fingerprint`). Empty in agents saved before files could be marked.
+    #[serde(default)]
+    viewed: BTreeMap<String, String>,
 }
 
 /// An agent's app, running for a preview.
@@ -715,7 +728,9 @@ pub struct AgentManager {
     plans: Mutex<HashMap<String, (String, tokio::sync::oneshot::Sender<Input>)>>,
     options: Mutex<AgentOptions>,
     /// The Claude plan's session and weekly usage, as last reported by any agent.
-    usage: Mutex<Option<Usage>>,
+    usage: plan_usage::PlanUsage,
+    /// The Codex plan's, as `usage`.
+    codex_usage: plan_usage::PlanUsage,
     /// The extra Claude accounts, and until when each account is at its limit.
     accounts: accounts::Accounts,
     /// What each agent's Claude Code last said about the plan's limits. Never held while
@@ -849,6 +864,8 @@ pub struct AgentOptions {
     pub auto_start_dev_servers: bool,
     /// Linear, to read issues a task links to.
     pub linear: Option<tickets::Linear>,
+    /// Sentry, for triggers that start tasks from its errors.
+    pub sentry: Option<events::Sentry>,
     /// Agents' apps report what they did on each request, and agents read it.
     pub runtime_context: bool,
     /// Look for newer coding CLIs in the background, and install them while nothing uses them.
@@ -893,6 +910,7 @@ impl Default for AgentOptions {
             tell_conflicts: true,
             auto_start_dev_servers: false,
             linear: None,
+            sentry: None,
             runtime_context: false,
             update_coding_tools: false,
             writing: writing::Writing::default(),
@@ -1023,7 +1041,8 @@ impl AgentManager {
         stop_leftover_processes(&data_dir);
         mcp_file::remove_leftovers(&data_dir);
 
-        let usage = crate::config::read_or_set_aside(&data_dir_usage(&data_dir));
+        let usage = plan_usage::PlanUsage::load(data_dir.join(plan_usage::CLAUDE_FILE));
+        let codex_usage = plan_usage::PlanUsage::load(data_dir.join(plan_usage::CODEX_FILE));
         let ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
         let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let accounts = accounts::Accounts::load(&data_dir);
@@ -1049,7 +1068,8 @@ impl AgentManager {
             options: Mutex::new(AgentOptions::default()),
             accounts,
             limits: Mutex::default(),
-            usage: Mutex::new(usage),
+            usage,
+            codex_usage,
             spending: Mutex::new(ledger),
             spending_file: Mutex::new(()),
             dev: Mutex::new(HashMap::new()),
@@ -1097,31 +1117,6 @@ impl AgentManager {
         }
         // A higher limit makes room for waiting tasks.
         self.start_queued();
-    }
-
-    /// The Claude plan's usage, as last reported. None until an agent has run on Claude Code's sign-in.
-    pub fn usage(&self) -> Option<Usage> {
-        self.usage.lock().unwrap().clone()
-    }
-
-    /// Take a usage report: a window it leaves out keeps its last known value.
-    fn take_usage(&self, report: Usage) {
-        let usage = {
-            let mut current = self.usage.lock().unwrap();
-            let merged = Usage {
-                session: report.session.or_else(|| current.as_ref().and_then(|usage| usage.session.clone())),
-                weekly: report.weekly.or_else(|| current.as_ref().and_then(|usage| usage.weekly.clone())),
-            };
-            if current.as_ref() == Some(&merged) {
-                return;
-            }
-            *current = Some(merged.clone());
-            merged
-        };
-        if let Ok(json) = serde_json::to_string(&usage) {
-            write_atomically_or_log(&data_dir_usage(&self.data_dir), &json);
-        }
-        self.host.emit("usage-changed", json!(usage));
     }
 
     /// The last seven days' spending, by project and by provider.
@@ -1427,7 +1422,7 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, existing } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, existing, reads_issue } = picks;
         // Built on another task: its branch, with its work so far committed, is where this one starts.
         let below = match stacked_on.filter(|id| !id.is_empty()) {
             Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
@@ -1552,6 +1547,7 @@ impl AgentManager {
             pull_request_watch: pull_request::Watch::default(),
             merged: false,
             closes: None,
+            reads_issue,
             check: check::CheckState::default(),
             merge_when_ready: auto_merge::MergeWhenReady::default(),
             stacked_on,
@@ -1568,8 +1564,8 @@ impl AgentManager {
             return Err(taken);
         }
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: prompt.to_string(), images });
-        let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None, background: None };
+        transcript.push(Entry::User { text: prompt.to_string(), images, typed_by_user: Some(parent.is_none()) });
+        let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None, background: None, viewed: BTreeMap::new() };
         self.persist(&saved);
         let created = self.view(&saved, false);
         agents.insert(id.clone(), saved);
@@ -1680,11 +1676,12 @@ impl AgentManager {
     /// issue's title to name the task by. As it was, without a title, when there's no issue
     /// or it can't be read; the conversation says which.
     async fn read_ticket(self: &Arc<Self>, id: &str, prompt: String) -> (String, Option<String>) {
-        let Some(link) = tickets::find(&prompt) else { return (prompt, None) };
+        let reading = self.with_agent(id, |saved| saved.agent.reads_issue).unwrap_or_default();
+        let Some(link) = tickets::find(&prompt).filter(|_| reading != tickets::Reading::Nothing) else { return (prompt, None) };
         let slot = self.launch.clone();
         let Ok(launch) = tokio::task::spawn_blocking(move || slot.wait().clone()).await else { return (prompt, None) };
         let linear = self.options.lock().unwrap().linear.clone();
-        let (prompt, title, notice) = match tickets::read(&link, &launch, linear.as_ref()).await {
+        let (prompt, title, notice) = match tickets::read(&link, &launch, linear.as_ref(), reading).await {
             Ok(ticket) => {
                 let _ = self.update(id, |saved| saved.agent.closes = Some(ticket.closes.clone()));
                 let notice = Entry::Notice { text: format!("Read the issue “{}” for the agent.", ticket.title), is_error: false };
@@ -1745,6 +1742,7 @@ impl AgentManager {
     /// Send a message with new images (`uploads`) and ones the conversation has already (`kept`).
     fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], kept: &[PathBuf], sender: Sender) -> Result<(), String> {
         let by_user = matches!(sender, Sender::User | Sender::Redo { .. });
+        let typed_by_user = sender == Sender::User && !text.trim().is_empty();
         let text = match text.trim() {
             "" if uploads.is_empty() => return Ok(()),
             "" => "Look at the attached image.",
@@ -1859,7 +1857,7 @@ impl AgentManager {
             if by_user {
                 saved.agent.check.failures = 0;
             }
-            Ok((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone()))
+            Ok((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone(), typed_by_user: Some(typed_by_user) }), saved.agent.last_message.clone()))
         })?;
         let (index, after) = started?;
         self.keep_checkpoint(id, index, snapshot, after);
@@ -2142,12 +2140,12 @@ impl AgentManager {
 
     /// The agent's changes, and the fingerprint of the files they show, which `merge_reviewed` takes.
     pub async fn diff(&self, id: &str) -> Result<diff::AgentDiff, String> {
-        let (worktree, base) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone()))?;
+        let (worktree, base, viewed) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.base_commit.clone(), saved.viewed.clone()))?;
         if base.is_empty() {
-            return Ok(diff::AgentDiff { files: Vec::new(), fingerprint: String::new() });
+            return Ok(diff::AgentDiff { files: Vec::new(), fingerprint: String::new(), viewed });
         }
         let (raw, fingerprint) = tokio::task::spawn_blocking(move || git::diff(&worktree, &base)).await.map_err(|e| e.to_string())??;
-        Ok(diff::AgentDiff { files: diff::parse(&raw), fingerprint })
+        Ok(diff::AgentDiff { files: diff::parse(&raw), fingerprint, viewed })
     }
 
     /// Commit everything with `message`, or one written for it when it's empty, put it on top
@@ -3506,6 +3504,10 @@ impl AgentManager {
             self.take_usage(usage);
             return;
         }
+        if let Event::CodexUsage(usage) = event {
+            self.take_codex_usage(usage);
+            return;
+        }
         // What an agent still says while it's stopped for the archive, or for being on hold, is left out.
         if self.is_archived(id) || self.is_on_hold(id) {
             return;
@@ -3650,7 +3652,14 @@ impl AgentManager {
                 }
                 Event::Compacted => saved.savings.start_over(),
                 Event::Message { id } => saved.agent.last_message = Some(id.clone()),
-                Event::Usage(_) | Event::PlanLimit(_) | Event::LimitReached | Event::Context(_) | Event::Requested | Event::Notice { .. } | Event::RunningTotal { .. } => {}
+                Event::Usage(_)
+                | Event::CodexUsage(_)
+                | Event::PlanLimit(_)
+                | Event::LimitReached
+                | Event::Context(_)
+                | Event::Requested
+                | Event::Notice { .. }
+                | Event::RunningTotal { .. } => {}
                 Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
                     // What a process Vixen just stopped still said doesn't set the agent working.
                     if saved.agent.status == AgentStatus::Idle && self.running.lock().unwrap().contains_key(id) {
@@ -4329,10 +4338,6 @@ pub(super) fn is_task_file(path: &Path) -> bool {
 
 /// Where the projects are kept in the data folder.
 const PROJECTS_FILE: &str = "projects.json";
-
-fn data_dir_usage(data_dir: &Path) -> PathBuf {
-    data_dir.join("usage.json")
-}
 
 fn system_prompt(worktree: &Path, branch: &str, base: &str, instructions: &str) -> String {
     let mut prompt = format!(

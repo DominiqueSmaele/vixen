@@ -40,6 +40,13 @@ Run commands from the repo root. Cargo commands run in `src-tauri/`.
 
 Debug builds (`cargo tauri dev`, `npm run test:app`) keep their data in `~/Library/Application Support/be.vulpo.vixen.dev`, apart from the installed Vixen's `be.vulpo.vixen`.
 
+**Don't run `target/debug/vixen` after a plain `cargo build`**: it has no UI inside and opens a window without its page on the user's screen. To try the real app next to the Vixen in use, build it with its UI and give it its own data folder and port:
+
+```sh
+cd src-tauri && cargo tauri build --debug --no-bundle
+VIXEN_DATA_DIR=$(mktemp -d) VIXEN_HUB_PORT=26999 ./target/debug/vixen
+```
+
 ## Layout
 
 | Path | What's there |
@@ -51,6 +58,7 @@ Debug builds (`cargo tauri dev`, `npm run test:app`) keep their data in `~/Libra
 | `src-tauri/src/browser/` | The headless Chrome agents try their app in: download, the pipe to it, tabs, page outlines |
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
 | `src-tauri/src/code_map/` | The code map agents look things up in (`code_*` tools in `hub/code.rs`): tree-sitter grammars and queries per language, saved per project; `lookup.rs` answers by name, `links.rs` finds uses, tests and calls, `search.rs` answers questions, `printed.rs` tells which lines a shell command prints |
+| `src-tauri/src/schedules.rs`, `triggers.rs` | Tasks that start on their own: at a time, or when something happens (`agents/events.rs` looks on GitHub, Linear and Sentry) |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
 | `src-tauri/src/services.rs` | Homebrew services |
 | `src-tauri/src/updates.rs` | Vixen updating itself from `updates/latest.json`, which `scripts/release.sh` writes |

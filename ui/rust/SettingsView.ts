@@ -12,6 +12,7 @@ import type { ScheduleView } from "./ScheduleView.ts";
 import type { SearchService } from "./SearchService.ts";
 import type { SoundOption } from "./SoundOption.ts";
 import type { Template } from "./Template.ts";
+import type { TriggerView } from "./TriggerView.ts";
 
 export type SettingsView = { preferences: Preferences, open_at_login: boolean, editors: Array<string>, terminals: Array<string>, sounds: Array<SoundOption>, providers: Array<Provider>, provider_kinds: Array<Kind>, 
 /**
@@ -27,9 +28,17 @@ clis: Array<CliView>,
  */
 coding_tools: Array<CodingToolView>, worktree_root: string, data_dir: string, version: string, templates: Array<Template>, schedules: Array<ScheduleView>, 
 /**
+ * Tasks that start when something happens.
+ */
+triggers: Array<TriggerView>, 
+/**
  * The end of the saved Linear API key; empty when there's none.
  */
 linear_key_hint: string, 
+/**
+ * The end of the saved Sentry token; empty when there's none.
+ */
+sentry_token_hint: string, 
 /**
  * Where phone notifications go.
  */

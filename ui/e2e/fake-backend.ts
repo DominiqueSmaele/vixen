@@ -22,6 +22,8 @@ import type { Project } from '../rust/Project.ts';
 import type { Provider } from '../rust/Provider.ts';
 import type { ScheduleInput } from '../rust/ScheduleInput.ts';
 import type { ScheduleView } from '../rust/ScheduleView.ts';
+import type { TriggerInput } from '../rust/TriggerInput.ts';
+import type { TriggerView } from '../rust/TriggerView.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { CodingToolView } from '../rust/CodingToolView.ts';
@@ -48,6 +50,8 @@ export type Scenario = {
     /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
     keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
+    /** The files marked as viewed before Vixen opened: by task, their fingerprints by path. */
+    viewed?: Record<string, Record<string, string>>;
     usage?: Usage | null;
     /** Claude accounts besides the default one. */
     accounts?: ClaudeAccount[];
@@ -97,6 +101,8 @@ export type Scenario = {
     updateFound?: string;
     /** Tasks that start on their own. */
     schedules?: ScheduleView[];
+    /** Tasks that start when something happens. */
+    triggers?: TriggerView[];
     /** No projects at all, not even shop. */
     noProjects?: boolean;
     /** Why the code map can't be drawn; drawn by default. */
@@ -404,6 +410,7 @@ const preferences: Preferences = {
     subagent_model: '',
     reviewer: null,
     clear_leftover_folders: true,
+    usage_in_menu_bar: true,
     code_map: true,
     pull_base_branch: true,
     split_requests: true,
@@ -457,7 +464,9 @@ function settingsView(): SettingsView {
         version: '0.0.0-test',
         templates: [],
         schedules: state.schedules,
+        triggers: state.triggers,
         linear_key_hint: '',
+        sentry_token_hint: '',
         phone: state.phone,
         browser: { version: null, downloading: null, error: null },
         mail_api: 'http://127.0.0.1:2580/api/mails',
@@ -483,13 +492,18 @@ const codingTools: CodingToolView[] = [
 ];
 
 const scenario: Scenario = (window as unknown as { vixenScenario?: Scenario }).vixenScenario ?? {};
+/** Changes as Rust sends them: each file's fingerprint follows from its contents. */
+const withFingerprints = (files: FileDiff[]): FileDiff[] => files.map((file) => ({ ...file, fingerprint: JSON.stringify({ ...file, fingerprint: '' }) }));
+
 const state = {
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
     transcripts: scenario.transcripts ?? transcripts,
     files: { ...files },
     /** The changes of every task's worktree. */
-    diff,
+    diff: withFingerprints(diff),
+    /** The files marked as viewed, by task. */
+    viewed: { ...scenario.viewed } as Record<string, Record<string, string>>,
     usage:
         scenario.usage === undefined
             ? { session: { utilization: 0.12, resets_at: now + 2580, status: 'allowed' }, weekly: { utilization: 0.4, resets_at: now + 4 * 86400, status: 'allowed' } }
@@ -508,6 +522,7 @@ const state = {
     /** Leftover folders deleted from Settings › Storage. */
     deletedFolders: [] as string[],
     schedules: scenario.schedules ?? [],
+    triggers: scenario.triggers ?? [],
     phone: { ntfy: { hint: '', error: '' }, pushover: { hint: '', error: '' } },
     /** How Vixen's entry stands in each coding agent outside Vixen. */
     codingAgents: [
@@ -1113,7 +1128,12 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             return { path, text, problem: text === null ? `“${path}” isn't in this task's files any more.` : null } satisfies AgentFile;
         }
         case 'agent_diff':
-            return { files: state.diff, fingerprint: 'reviewed-files' } satisfies AgentDiff;
+            return { files: state.diff, fingerprint: 'reviewed-files', viewed: { ...state.viewed[id] } } satisfies AgentDiff;
+        case 'set_file_viewed': {
+            const { [String(args.path)]: _, ...others } = state.viewed[id] ?? {};
+            state.viewed[id] = typeof args.fingerprint === 'string' ? { ...others, [String(args.path)]: args.fingerprint } : others;
+            return null;
+        }
         case 'agent_dev_server':
             return { running: false, url: null, command: null, logs: [] };
         case 'action_runs':
@@ -1240,6 +1260,21 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
         case 'delete_schedule':
             state.schedules = state.schedules.filter((schedule) => schedule.id !== args.id);
             return state.schedules;
+        case 'list_triggers':
+            return state.triggers;
+        case 'save_trigger': {
+            const input = args.trigger as TriggerInput;
+            const id = input.id || `trigger-${state.triggers.length + 1}`;
+            const kept = state.triggers.find((trigger) => trigger.id === id);
+            const saved: TriggerView = { last_run: null, last_error: null, waiting: 0, left_alone: 0, ...kept, ...input, id };
+            state.triggers = [...state.triggers.filter((trigger) => trigger.id !== id), saved];
+            return state.triggers;
+        }
+        case 'delete_trigger':
+            state.triggers = state.triggers.filter((trigger) => trigger.id !== args.id);
+            return state.triggers;
+        case 'set_sentry_token':
+            return String(args.token).slice(-4);
         case 'run_schedule_now': {
             const schedule = state.schedules.find((candidate) => candidate.id === args.id);
             return agent({ id: 'scheduled', project_id: schedule?.project_id ?? 'shop', title: schedule?.name ?? 'Scheduled' });
@@ -1296,7 +1331,7 @@ if (!page.__TAURI__) {
         actionPrints,
         /** Change what the worktrees hold, as an agent's edits do. */
         diff: (files: FileDiff[]) => {
-            state.diff = files;
+            state.diff = withFingerprints(files);
         },
         /** Write a file in the worktrees, as an agent does; null deletes it. */
         file: (path: string, text: string | null) => {
