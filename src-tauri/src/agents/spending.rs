@@ -17,6 +17,8 @@ const WEEK_DAYS: i64 = 7;
 const KEEP_TASKS: usize = 2000;
 /// Tasks the history lists, the costliest first.
 const TOP_TASKS: usize = 10;
+/// Amounts this close are the same.
+const SAME_USD: f64 = 1e-9;
 
 /// What was spent on one day, in one project, on one provider and model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +97,59 @@ pub struct Ledger {
     /// Empty in ledgers saved before replies could be rated.
     #[serde(default)]
     pub ratings: Vec<Rated>,
+    /// By agent, what `days` has of a turn whose end wasn't told yet, so the end counts only the
+    /// rest. Empty in ledgers saved when only ended turns were counted.
+    #[serde(default)]
+    pub open: HashMap<String, Open>,
+    /// The daily and weekly limits the user went on over, each for one day.
+    #[serde(default)]
+    pub lifted: Vec<Lifted>,
+}
+
+/// What was counted of an agent's turn while it ran.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Open {
+    /// Of the turn that runs now.
+    #[serde(default)]
+    counted: f64,
+    /// It's worked out from tokens, so the turn's end may say it was less.
+    #[serde(default)]
+    estimate: bool,
+    /// Of turns that stopped without telling their cost, as when Vixen closed. The next total
+    /// Claude Code reports may have it in it.
+    #[serde(default)]
+    left: f64,
+}
+
+/// The stretch a spending limit is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Period {
+    Day,
+    /// Today and the six days before it, as the usage card adds up.
+    Week,
+}
+
+/// A limit the user went on over: that amount no longer holds anything on that day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lifted {
+    pub day: String,
+    pub period: Period,
+    pub limit_usd: f64,
+}
+
+/// What all agents together may spend, in US dollars; None is no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Limits {
+    pub day: Option<f64>,
+    pub week: Option<f64>,
+}
+
+/// A daily or weekly limit that's used up.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ts_rs::TS)]
+pub struct Reached {
+    pub period: Period,
+    pub limit_usd: f64,
 }
 
 /// What the code map saved over some days: tokens agents didn't have to read, and about what they'd have cost.
@@ -144,6 +199,10 @@ pub struct Spending {
     pub projects: Vec<Share>,
     pub providers: Vec<Share>,
     pub code_map: CodeMapSaved,
+    /// The daily or weekly limit that holds agents now, if one does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reached: Option<Reached>,
 }
 
 /// What one day cost.
@@ -211,6 +270,17 @@ fn shares<'a>(counted: &[&'a Spent], key: impl Fn(&'a Spent) -> String) -> Vec<S
     }
     shares.sort_by(|a, b| b.cost_usd.total_cmp(&a.cost_usd).then_with(|| a.id.cmp(&b.id)));
     shares
+}
+
+impl Reached {
+    /// Why nothing starts, and what the user can do.
+    pub fn why(&self) -> String {
+        let period = match self.period {
+            Period::Day => "daily",
+            Period::Week => "weekly",
+        };
+        format!("Your agents reached the {period} limit of ${:.2}. Go on today anyway, or raise it in Settings, under Agents.", self.limit_usd)
+    }
 }
 
 impl Ledger {
@@ -351,6 +421,105 @@ impl Ledger {
             projects: shares(&counted, |spent| spent.project_id.clone()),
             providers: shares(&counted, |spent| spent.provider.clone()),
             code_map: self.saved(today, WEEK_DAYS),
+            reached: None,
+        }
+    }
+
+    /// Count part of what the turn agent `id` is in costs, as soon as it's known. `estimate` when
+    /// its end may say it was less.
+    pub fn charge(&mut self, today: &str, id: &str, cost: &Turn, estimate: bool) {
+        if cost.cost_usd <= 0.0 || !cost.cost_usd.is_finite() {
+            return;
+        }
+        let open = self.open.entry(id.into()).or_default();
+        open.counted += cost.cost_usd;
+        open.estimate = estimate;
+        self.add(today, cost);
+    }
+
+    /// Agent `id`'s turn ended, and cost `cost` in all: count what wasn't yet.
+    pub fn settle(&mut self, today: &str, id: &str, cost: &Turn) {
+        // An error that says nothing of the cost: what was counted stands, until a total has it.
+        if cost.cost_usd <= 0.0 || !cost.cost_usd.is_finite() {
+            self.run_ended(id);
+            return;
+        }
+        let open = self.open.remove(id).unwrap_or_default();
+        let mut rest = cost.cost_usd - open.counted;
+        // More than this turn's requests told: Claude Code restored what an earlier one spent, which
+        // counts already. Without a restored total there's next to nothing here.
+        if rest > 0.0 {
+            rest -= rest.min(open.left);
+        }
+        if rest > 0.0 {
+            self.add(today, &Turn { cost_usd: rest, ..*cost });
+        } else if open.estimate {
+            self.take_back(today, &Turn { cost_usd: -rest, ..*cost });
+        }
+    }
+
+    /// Agent `id`'s process ended: what was counted of a turn it didn't finish stays spent.
+    pub fn run_ended(&mut self, id: &str) {
+        if let Some(open) = self.open.get_mut(id) {
+            open.left += std::mem::take(&mut open.counted);
+        }
+    }
+
+    /// Vixen opened again: no turn runs. `exists` tells the agents there still are.
+    pub fn settle_after_closing(&mut self, exists: impl Fn(&str) -> bool) {
+        self.open.retain(|id, _| exists(id));
+        for open in self.open.values_mut() {
+            open.left += std::mem::take(&mut open.counted);
+        }
+    }
+
+    /// Take back what was estimated too high, from the latest days it was counted on.
+    fn take_back(&mut self, today: &str, cost: &Turn) {
+        let mut much = cost.cost_usd;
+        for spent in self.days.iter_mut().rev() {
+            let same = spent.project_id == cost.project_id && spent.provider == cost.provider && spent.model == cost.model && spent.task_id == cost.task_id;
+            if much > 0.0 && same && spent.day.as_str() <= today {
+                let less = much.min(spent.cost_usd);
+                spent.cost_usd -= less;
+                much -= less;
+            }
+        }
+        self.days.retain(|spent| spent.cost_usd > 0.0);
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == cost.task_id) {
+            task.cost_usd = (task.cost_usd - cost.cost_usd).max(0.0);
+        }
+    }
+
+    /// Each limit that holds today, with what's left of it.
+    fn left_of(&self, today: &str, limits: Limits) -> Vec<(Reached, f64)> {
+        // The week first: it holds longer.
+        let set = [(Period::Week, WEEK_DAYS, limits.week), (Period::Day, 1, limits.day)];
+        set.into_iter()
+            .filter_map(|(period, days, limit)| Some((period, days, limit?)))
+            .filter(|(period, _, limit)| !self.lifted.iter().any(|lifted| lifted.day == today && lifted.period == *period && lifted.limit_usd.total_cmp(limit).is_eq()))
+            .map(|(period, days, limit_usd)| {
+                let spent: f64 = self.counted(today, days).1.iter().map(|spent| spent.cost_usd).sum();
+                (Reached { period, limit_usd }, limit_usd - spent)
+            })
+            .collect()
+    }
+
+    /// The limit that's used up and that the user didn't go on over today, if there is one.
+    pub fn reached(&self, today: &str, limits: Limits) -> Option<Reached> {
+        // Dollars added up one by one end a hair below the whole.
+        self.left_of(today, limits).into_iter().find(|(_, left)| *left < SAME_USD).map(|(reached, _)| reached)
+    }
+
+    /// What may still be spent today; None without a limit.
+    pub fn left(&self, today: &str, limits: Limits) -> Option<f64> {
+        self.left_of(today, limits).into_iter().map(|(_, left)| left).min_by(f64::total_cmp)
+    }
+
+    /// Go on over every limit that's used up now, for the rest of today.
+    pub fn lift(&mut self, today: &str, limits: Limits) {
+        self.lifted.retain(|lifted| lifted.day == today);
+        while let Some(Reached { period, limit_usd }) = self.reached(today, limits) {
+            self.lifted.push(Lifted { day: today.into(), period, limit_usd });
         }
     }
 
@@ -580,5 +749,113 @@ mod tests {
         worse.add_saved("2026-12-18", "shop", -5_000, -0.01);
         assert_eq!(worse.week("2026-12-18").code_map, CodeMapSaved::default());
         assert!(serde_json::from_str::<Ledger>(r#"{"days":[]}"#).unwrap().code_map.is_empty(), "a ledger saved before reads back with nothing saved");
+    }
+
+    const TODAY: &str = "2026-12-18";
+
+    fn turn(cost_usd: f64) -> Turn<'static> {
+        Turn { project_id: "shop", provider: "claude_code", model: "", task_id: "task", title: "Task", cost_usd }
+    }
+
+    fn total(ledger: &Ledger) -> f64 {
+        (ledger.week(TODAY).total_usd * 1e6).round() / 1e6
+    }
+
+    #[test]
+    fn a_turn_counts_once_whether_its_requests_told_too_little_or_too_much() {
+        let mut ledger = Ledger::default();
+        ledger.charge(TODAY, "a", &turn(1.0), true);
+        ledger.charge(TODAY, "a", &turn(0.5), true);
+        assert_eq!(total(&ledger), 1.5, "while it runs");
+        ledger.settle(TODAY, "a", &turn(2.0));
+        assert_eq!(total(&ledger), 2.0);
+        ledger.charge(TODAY, "a", &turn(3.0), true);
+        ledger.settle(TODAY, "a", &turn(1.0));
+        assert_eq!(total(&ledger), 3.0, "an estimate comes down");
+        assert_eq!(ledger.history(TODAY, 7).tasks[0].cost_usd, 3.0, "on its task too");
+
+        // What a provider told of a request that was stopped stays, though the turn leaves it out.
+        ledger.charge(TODAY, "b", &turn(1.0), false);
+        ledger.settle(TODAY, "b", &turn(0.4));
+        assert_eq!(total(&ledger), 4.0);
+        ledger.settle(TODAY, "c", &turn(1.0));
+        assert_eq!(total(&ledger), 5.0, "one that told nothing while it ran");
+    }
+
+    #[test]
+    fn a_turn_vixen_closed_on_counts_once_whether_or_not_the_next_total_has_it() {
+        for next in [3.0, 1.0] {
+            let mut ledger = Ledger::default();
+            ledger.charge(TODAY, "a", &turn(2.0), true);
+            let mut ledger: Ledger = serde_json::from_str(&serde_json::to_string(&ledger).unwrap()).unwrap();
+            ledger.settle_after_closing(|_| true);
+            assert_eq!(total(&ledger), 2.0, "still spent");
+            ledger.charge(TODAY, "a", &turn(1.0), true);
+            ledger.settle(TODAY, "a", &turn(next));
+            assert_eq!(total(&ledger), 3.0, "{next}");
+        }
+        // An error that says it cost nothing takes nothing back.
+        let mut ledger = Ledger::default();
+        ledger.charge(TODAY, "a", &turn(2.0), true);
+        ledger.settle(TODAY, "a", &turn(0.0));
+        assert_eq!(total(&ledger), 2.0);
+        ledger.settle_after_closing(|_| false);
+        assert_eq!((total(&ledger), ledger.open.len()), (2.0, 0), "its agent is gone, what it spent isn't");
+    }
+
+    #[test]
+    fn a_turn_over_midnight_counts_on_the_days_it_was_spent() {
+        let mut ledger = Ledger::default();
+        ledger.charge("2026-12-17", "a", &turn(2.0), true);
+        ledger.settle(TODAY, "a", &turn(3.0));
+        assert_eq!(ledger.history(TODAY, 1).total_usd, 1.0);
+        ledger.charge("2026-12-17", "b", &turn(2.0), true);
+        ledger.settle(TODAY, "b", &turn(0.5));
+        assert_eq!(total(&ledger), 3.5, "in all it's what they cost");
+    }
+
+    #[test]
+    fn limits_count_a_local_day_and_the_seven_days_of_the_usage_card() {
+        let mut ledger = Ledger::default();
+        for day in ["2026-12-11", "2026-12-12", "2026-12-18"] {
+            ledger.add(day, &turn(10.0));
+        }
+        let reached = |day, week| ledger.reached(TODAY, Limits { day, week }).map(|reached| (reached.period, reached.limit_usd));
+        assert_eq!(reached(None, None), None);
+        assert_eq!(reached(Some(10.0), None), Some((Period::Day, 10.0)), "at the limit is reached");
+        assert_eq!(reached(Some(10.01), Some(20.01)), None);
+        assert_eq!(reached(Some(10.0), Some(20.0)), Some((Period::Week, 20.0)), "the week holds longer");
+        let week = Limits { day: None, week: Some(20.0) };
+        assert_eq!(ledger.reached("2026-12-19", week), None, "the oldest day left the week");
+        assert_eq!(ledger.left(TODAY, Limits { day: Some(15.0), week: Some(22.0) }), Some(2.0), "the tighter one");
+
+        let mut cents = Ledger::default();
+        (0..10).for_each(|_| cents.add(TODAY, &turn(0.1)));
+        assert!(cents.reached(TODAY, Limits { day: Some(1.0), week: None }).is_some(), "added up in tenths too");
+    }
+
+    #[test]
+    fn going_on_anyway_is_for_that_limit_that_amount_and_that_day() {
+        let mut ledger = Ledger::default();
+        ledger.add(TODAY, &turn(20.0));
+        let day = |limit| Limits { day: Some(limit), week: None };
+        ledger.lift(TODAY, day(10.0));
+        let read: Ledger = serde_json::from_str(&serde_json::to_string(&ledger).unwrap()).unwrap();
+        assert_eq!(read, ledger, "also after a restart");
+        assert_eq!(ledger.reached(TODAY, day(10.0)), None);
+        assert!(ledger.reached(TODAY, day(15.0)).is_some(), "another amount");
+        assert!(ledger.reached(TODAY, Limits { day: Some(10.0), week: Some(20.0) }).is_some(), "another limit");
+        ledger.add("2026-12-19", &turn(10.0));
+        assert!(ledger.reached("2026-12-19", day(10.0)).is_some(), "another day");
+        ledger.lift(TODAY, day(100.0));
+        assert_eq!(ledger.lifted.len(), 1, "nothing to go on over");
+    }
+
+    #[test]
+    fn a_ledger_from_before_there_were_limits_reads_back_with_nothing_open() {
+        let old = r#"{"days":[{"day":"2026-12-17","project_id":"shop","provider":"claude_code","model":"","task_id":"t","cost_usd":0.25}],"tasks":[],"code_map":[],"ratings":[]}"#;
+        let ledger: Ledger = serde_json::from_str(old).unwrap();
+        assert!(ledger.open.is_empty() && ledger.lifted.is_empty());
+        assert_eq!(total(&ledger), 0.25);
     }
 }

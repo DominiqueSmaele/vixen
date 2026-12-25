@@ -251,6 +251,18 @@ pub const MAX_AGENTS: &[&str] = &["", "1", "2", "3", "4", "5", "6", "8", "10"];
 pub const DELETE_ARCHIVED_AFTER: &[&str] = &["", "7", "14", "30", "60", "90"];
 /// What one agent may spend, in US dollars, before it stops and asks. Empty is no limit.
 pub const BUDGETS: &[&str] = &["", "1", "5", "20", "50"];
+/// The highest daily or weekly spending limit, in US dollars.
+const MAX_AMOUNT: f64 = 1_000_000.0;
+
+/// Whether `value` is a daily or weekly spending limit: empty for none, or dollars with at most
+/// two decimals, such as `25` or `7.50`.
+fn is_amount(value: &str) -> bool {
+    let (dollars, cents) = value.split_once('.').unwrap_or((value, "0"));
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let plain = digits(dollars) && digits(cents) && cents.len() <= 2;
+    value.is_empty() || (plain && value.parse().is_ok_and(|amount: f64| amount > 0.0 && amount <= MAX_AMOUNT))
+}
+
 /// How many tokens a chat may hold before it is summarized; a smaller model does so sooner.
 pub const COMPACT_AT: &[&str] = &["100000", "150000", "200000", "300000", "400000", "600000", "800000"];
 /// Which model a Task subagent runs on: picked by the agent for each, or the agent's own.
@@ -357,7 +369,7 @@ pub enum Alert {
     NeedsPermission,
     /// A task has a plan to approve.
     PlanReady,
-    /// A task failed or stopped before it was done: on an error, at the Claude limit, or because
+    /// A task failed or stopped before it was done: on an error, at a Claude or spending limit, or because
     /// its check, its merge or bringing it back didn't work out.
     Stopped,
     /// A task's snooze ended.
@@ -416,6 +428,13 @@ pub struct Preferences {
     /// What one agent may spend before it stops: one of `BUDGETS`.
     #[serde(default)]
     pub agent_budget: String,
+    /// What all agents together may spend in a day, in US dollars: a preset or the user's own
+    /// amount (`is_amount`). Empty, as in settings from before there was one, is no limit.
+    #[serde(default)]
+    pub daily_limit: String,
+    /// The same for the last seven days.
+    #[serde(default)]
+    pub weekly_limit: String,
     /// How many tokens a chat may hold before it is summarized: one of `COMPACT_AT`. Settings
     /// from before it could be picked get the default.
     #[serde(default = "default_compact_at")]
@@ -579,6 +598,8 @@ impl Default for Preferences {
             instructions: String::new(),
             max_agents: String::new(),
             agent_budget: String::new(),
+            daily_limit: String::new(),
+            weekly_limit: String::new(),
             compact_at: default_compact_at(),
             watch_pull_requests: true,
             archive_merged: true,
@@ -675,6 +696,9 @@ impl Preferences {
         check(&self.max_agents, MAX_AGENTS, "number of agents")?;
         check(&self.delete_archived_after, DELETE_ARCHIVED_AFTER, "age for deleting archived tasks")?;
         check(&self.agent_budget, BUDGETS, "spending limit")?;
+        if !is_amount(&self.daily_limit) || !is_amount(&self.weekly_limit) {
+            return Err("Choose a limit from $0.01 to $1,000,000, such as 25 or 7.50.".into());
+        }
         check(&self.compact_at, COMPACT_AT, "chat length")?;
         check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
         check(&self.editor, EDITORS, "editor")?;
@@ -744,6 +768,8 @@ impl Preferences {
         keep_offered(&mut self.max_agents, &listed(MAX_AGENTS), defaults.max_agents);
         keep_offered(&mut self.delete_archived_after, &listed(DELETE_ARCHIVED_AFTER), defaults.delete_archived_after);
         keep_offered(&mut self.agent_budget, &listed(BUDGETS), defaults.agent_budget);
+        keep_offered(&mut self.daily_limit, &is_amount, defaults.daily_limit);
+        keep_offered(&mut self.weekly_limit, &is_amount, defaults.weekly_limit);
         keep_offered(&mut self.compact_at, &listed(COMPACT_AT), defaults.compact_at);
         keep_offered(&mut self.subagent_model, &listed(SUBAGENT_MODELS), defaults.subagent_model);
         keep_offered(&mut self.editor, &listed(EDITORS), defaults.editor);
@@ -956,6 +982,32 @@ mod tests {
         assert!(preferences.update_coding_tools, "and the coding tools kept up to date");
         assert_eq!((preferences.phone.as_str(), preferences.phone_when.as_str()), ("", ""), "and nothing sent to a phone");
         assert_eq!(preferences.sound, "Glass");
+    }
+
+    #[test]
+    fn a_limit_for_all_agents_is_off_until_its_picked_and_only_takes_an_amount() {
+        let old: Preferences = serde_json::from_str(r#"{"agent_budget": "20"}"#).unwrap();
+        assert_eq!((old.agent_budget.as_str(), old.daily_limit.as_str(), old.weekly_limit.as_str()), ("20", "", ""));
+        assert_eq!(crate::settings::agent_options(&old, &[], |_| None).total, crate::agents::spending::Limits::default());
+
+        for amount in ["", "20", "7.50", "0.01", "1000000"] {
+            let saved = Preferences { daily_limit: amount.into(), weekly_limit: amount.into(), ..Preferences::default() };
+            assert_eq!(saved.validate(&[]), Ok(()), "{amount}");
+            assert!(!saved.clone().repair(&[]), "{amount}");
+        }
+        for amount in ["0", "0.00", "-5", "NaN", "inf", "infinity", "1e3", "+5", " 5", "5.", ".5", "1.234", "1000000.01", "ten"] {
+            for daily in [true, false] {
+                let (day, week) = if daily { (amount, "50") } else { ("50", amount) };
+                let mut saved = Preferences { daily_limit: day.into(), weekly_limit: week.into(), ..Preferences::default() };
+                assert!(saved.validate(&[]).unwrap_err().contains("from $0.01"), "{amount}");
+                assert!(saved.repair(&[]), "{amount}");
+                assert_eq!((saved.daily_limit.as_str(), saved.weekly_limit.as_str()), if daily { ("", "50") } else { ("50", "") });
+                assert_eq!(saved.validate(&[]), Ok(()));
+            }
+        }
+        let set = Preferences { daily_limit: "7.50".into(), weekly_limit: "100".into(), ..Preferences::default() };
+        let total = crate::settings::agent_options(&set, &[], |_| None).total;
+        assert_eq!(total, crate::agents::spending::Limits { day: Some(7.5), week: Some(100.0) });
     }
 
     #[test]

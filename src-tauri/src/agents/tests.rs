@@ -28,6 +28,7 @@ mod races;
 mod redo;
 mod side;
 mod title;
+mod total_limit;
 mod viewed;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
@@ -182,7 +183,17 @@ while IFS= read -r line; do
       end_turn 1
       ;;
     *interrupt*)
+      total=$((total + ${working:-0}))
+      working=
       report error_during_execution true
+      ;;
+    *please-work-hard*)
+      # A request that says it used $2 of tokens and makes a call, which is answered; the next
+      # request goes on until it's stopped. In all it cost $1.50.
+      working=150
+      echo '{"type":"assistant","message":{"id":"m'$$'-'$replies'","model":"claude-opus-5-5","usage":{"input_tokens":0,"output_tokens":100000},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}'
+      while [ -f "$FAKE_CLAUDE_LOG.hold-call" ]; do sleep 0.05; done
+      echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"made.txt"}]},"parent_tool_use_id":null}'
       ;;
     *'"please-hang'*)
       # Writing its reply until the test stops it. Only when the message starts with it, not when
@@ -5777,6 +5788,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             savings: super::savings::Savings::default(),
             claude_total: None,
             background: None,
+            held_back: crate::agents::total_limit::HeldBack::default(),
             viewed: BTreeMap::new(),
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
@@ -8089,7 +8101,9 @@ async fn a_long_code_file_read_whole_comes_back_as_its_outline_and_any_part_of_i
     let printed = ask(&token, "Bash", json!({"command": "cat big.rs"})).await;
     assert!(printed.contains("One more line") && printed.contains("Those lines have step_0, step_1,"), "the output is all there, with a hint");
     let ranges = ask(&token, "Bash", json!({"command": "sed -n 1,190p big.rs; sed -n 200,390p big.rs"})).await;
-    assert!(ranges.len() > 12_000 && !ranges.contains("[Vixen:"), "nor does it nag about lines asked for precisely: {}", ranges.len());
+    assert!(ranges.contains("[Vixen: this printed 381 lines of big.rs"), "lines printed in pieces count together");
+    let few = ask(&token, "Bash", json!({"command": "sed -n 1,190p big.rs; sed -n 1,190p big.rs"})).await;
+    assert!(few.len() > 12_000 && !few.contains("[Vixen:"), "nor does it nag about lines asked for precisely: {}", few.len());
     assert!(!ask(&token, "Bash", json!({"command": "cat hidden.rs"})).await.contains("[Vixen:"));
     assert!(!ask(&token, "Bash", json!({"command": "head -5 big.rs"})).await.contains("[Vixen:"), "a few lines are fine");
 

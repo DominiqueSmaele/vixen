@@ -31,7 +31,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The largest file the map reads: bigger ones are data or generated, not code to find one's way in.
-pub const MAX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// A file over this size is often a bundle made for a browser rather than code someone wrote…
+const MAYBE_BUNDLED_BYTES: usize = 512 * 1024;
+/// …which its lines tell: a bundle's hold more than this many bytes on average.
+const WRITTEN_LINE_BYTES: usize = 200;
 /// The most files one map holds; a project with more is mapped up to there, in path order.
 const MAX_FILES: usize = 40_000;
 /// Raised whenever what the map takes from a file changes, so maps saved before are read again.
@@ -481,6 +485,7 @@ fn read_file(folder: &Path, root: &Path, file: &Listed, reading: &Reading) -> Re
     let lang = file.lang;
     let (content, stamp) = read_stamped(folder, root, &file.path);
     let outcome = match content {
+        Content::Text(bytes) if is_bundled(&bytes) => Outcome::TooBig(too_big(lang)),
         Content::Text(bytes) => {
             // Known by the content read, not by the index's key: that names other content when
             // the file changed since git listed it, or when git converts it on checkout (line
@@ -498,10 +503,21 @@ fn read_file(folder: &Path, root: &Path, file: &Listed, reading: &Reading) -> Re
                 }
             }
         }
-        Content::TooBig => Outcome::TooBig(FileSymbols { lang, lines: 0, too_big: true, about: None, symbols: Vec::new(), imports: Vec::new() }),
+        Content::TooBig => Outcome::TooBig(too_big(lang)),
         Content::Unreadable => Outcome::Gone,
     };
     ReadFile { path: file.path.clone(), outcome, stamp }
+}
+
+/// What the map knows of a file it leaves out for its size.
+fn too_big(lang: Lang) -> FileSymbols {
+    FileSymbols { lang, lines: 0, too_big: true, about: None, symbols: Vec::new(), imports: Vec::new() }
+}
+
+/// Whether a file is a large bundle with its code squeezed onto a few lines: thousands of
+/// definitions nobody looks for by name.
+fn is_bundled(bytes: &[u8]) -> bool {
+    bytes.len() > MAYBE_BUNDLED_BYTES && bytes.len() / bytes.split(|&byte| byte == b'\n').count() > WRITTEN_LINE_BYTES
 }
 
 /// Read file `path` of `folder` (whose real path is `root`), if it is a regular file inside it

@@ -1,10 +1,15 @@
 //! What each Claude Code turn cost. Claude Code reports a running total with every turn: of the
 //! process so far, and of the conversation's earlier processes when it restored their spend.
 //! Only the increase since the total before is the turn's own.
+//!
+//! That comes when the turn ends. For the daily and weekly limits, `Meter` works out what the
+//! turn's requests cost while it runs, from the tokens they report.
 
 use super::stream::Entry;
 use super::{AgentManager, Saved};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 /// Totals this close are the same: a total saved and read back can differ in its last digit.
 const SAME_USD: f64 = 1e-6;
@@ -111,6 +116,64 @@ impl ProcessTotal {
     }
 }
 
+/// What the requests of a running turn cost so far, its subagents' too.
+#[derive(Default)]
+pub(super) struct Meter {
+    /// Each request's model, usage and what was counted for it, by its message's id.
+    requests: HashMap<String, (String, Map<String, Value>, f64)>,
+    /// The message being received, by the call of the subagent it's for; empty for the agent's own.
+    receiving: HashMap<String, String>,
+}
+
+impl Meter {
+    /// What a line of Claude Code's output adds, in dollars. Its requests tell their usage more
+    /// than once, first without all of the reply.
+    pub(super) fn read(&mut self, line: &str) -> f64 {
+        // Most lines are pieces of text.
+        if !line.contains(r#""usage""#) && !line.contains(r#""result""#) {
+            return 0.0;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else { return 0.0 };
+        if value["type"] == "result" {
+            *self = Self::default();
+            return 0.0;
+        }
+        let by = value["parent_tool_use_id"].as_str().unwrap_or_default().to_string();
+        let event = &value["event"];
+        let (message, usage) = match (value["type"].as_str(), event["type"].as_str()) {
+            (Some("assistant"), _) => (&value["message"], &value["message"]["usage"]),
+            (Some("stream_event"), Some("message_start")) => (&event["message"], &event["message"]["usage"]),
+            (Some("stream_event"), Some("message_delta")) => (&Value::Null, &event["usage"]),
+            _ => return 0.0,
+        };
+        let id = match message["id"].as_str() {
+            Some(id) => {
+                self.receiving.insert(by, id.to_string());
+                id.to_string()
+            }
+            None => match self.receiving.get(&by) {
+                Some(id) => id.clone(),
+                None => return 0.0,
+            },
+        };
+        let (model, known, counted) = self.requests.entry(id).or_default();
+        if let Some(said) = message["model"].as_str() {
+            *model = said.to_string();
+        }
+        for (key, now) in usage.as_object().into_iter().flatten() {
+            // A later report may leave out, or repeat from before, what an earlier one said.
+            let less = now.is_null() || now.as_u64().zip(known.get(key).and_then(Value::as_u64)).is_some_and(|(now, before)| now < before);
+            if !less {
+                known.insert(key.clone(), now.clone());
+            }
+        }
+        let cost = crate::engine::prices::claude_request(model, &Value::Object(known.clone())).unwrap_or(0.0);
+        let more = (cost - *counted).max(0.0);
+        *counted += more;
+        more
+    }
+}
+
 impl AgentManager {
     /// What the turn that ended with the running total `total` cost. The total is saved together
     /// with that cost, when the turn's end is recorded, so a crash can't save one without the other.
@@ -129,6 +192,7 @@ impl AgentManager {
 mod tests {
     use super::super::stream::Tokens;
     use super::*;
+    use serde_json::json;
 
     /// The costs a process counts for the totals it reports.
     fn costs(process: &mut ProcessTotal, saved: &mut SessionTotal, totals: &[f64]) -> Vec<f64> {
@@ -197,6 +261,22 @@ mod tests {
         assert_eq!(costs(&mut old, &mut saved, &[1.5]), [0.5], "measured from its own total");
         assert_eq!(costs(&mut new, &mut saved, &[4.0]), [1.0]);
         assert_eq!((saved.last, saved.process), (4.0, 2));
+    }
+
+    #[test]
+    fn a_running_turns_requests_count_once_each_with_its_subagents_and_the_whole_reply() {
+        let mut meter = Meter::default();
+        let mut read = |line: Value| (meter.read(&line.to_string()) * 1e6).round();
+        let start = json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "message_start", "message": { "id": "m1", "model": "claude-opus-5-5", "usage": { "input_tokens": 1000, "output_tokens": 1 } } } });
+        assert_eq!(read(start), 4020.0, "$4 a million in, $20 out");
+        let said = |id: &str, by: Value, out: u64| json!({ "type": "assistant", "parent_tool_use_id": by, "message": { "id": id, "model": "claude-opus-5-5", "usage": { "input_tokens": 1000, "output_tokens": out } } });
+        assert_eq!(read(said("m1", Value::Null, 1)), 0.0, "the same request again");
+        assert_eq!(read(said("s1", json!("t1"), 100)), 6000.0, "a subagent's");
+        let delta = json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "message_delta", "usage": { "input_tokens": 0, "output_tokens": 201 } } });
+        assert_eq!(read(delta), 4000.0, "the rest of the reply, on the agent's own request");
+        let unknown = json!({ "type": "assistant", "message": { "id": "x", "model": "<synthetic>", "usage": { "input_tokens": 9 } } });
+        assert_eq!(read(unknown), 0.0);
+        assert_eq!(read(json!({ "type": "result", "usage": { "input_tokens": 9000 } })), 0.0, "the turn's end repeats them all");
     }
 
     #[test]

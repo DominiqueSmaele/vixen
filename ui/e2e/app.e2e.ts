@@ -972,6 +972,52 @@ test('the plan limits in the menu bar are found in Settings and switch off', asy
     expect(saved.preferences.usage_in_menu_bar).toBe(false);
 });
 
+test('a limit for all agents is found in Settings, takes an amount of your own, and refuses what isn’t one', async () => {
+    const page = await open();
+    await searchSettings(page, 'daily spending');
+    expect(await settingsFound(page)).toContain('Daily limit');
+    await page.eval(`document.querySelector('#settings-search').value = ''`);
+    await searchSettings(page, 'weekly budget');
+    expect(await settingsFound(page)).toEqual(['Weekly limit']);
+    await page.eval(`document.querySelector('#settings-search').value = ''`);
+    await searchSettings(page, 'daily limit');
+    await page.click('.settings-result');
+    await page.click('[data-dropdown="daily_limit"]');
+    await page.click('[data-pref="daily_limit"][data-value="custom"]');
+    await page.waitFor(`document.activeElement?.id === 'custom-limit'`, 'the field to type in');
+    await page.type('0');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Use an amount')`, 'what to type instead');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    expect(await page.calls('save_preferences'), 'not an amount').toEqual([]);
+    await page.eval(`document.querySelector('#custom-limit').select()`);
+    await page.type('$7,5');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('[data-dropdown="daily_limit"]')?.innerText.trim() === '$7.50'`, 'the amount to show');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { daily_limit: string; weekly_limit: string } };
+    expect(saved.preferences).toMatchObject({ daily_limit: '7.50', weekly_limit: '' });
+    expect(await page.clipped('#view-settings')).toEqual([]);
+});
+
+test('tasks held by the limit for all agents say why, with a way to go on or change it', async () => {
+    const spending = { since: '2026-12-12', total_usd: 20, projects: [], providers: [], code_map: { tokens: 0, cost_usd: 0 }, reached: { period: 'day' as const, limit_usd: 20 } };
+    const stopped = agent({ id: 'stopped', project_id: 'shop', title: 'Work all night', limit_wait: { until: 0, whole_plan: false, spending: true } });
+    const next = agent({ id: 'next', project_id: 'shop', title: 'Next task', status: 'queued' });
+    const page = await open({ agents: [stopped, next], transcripts: { stopped: [], next: [] }, spending }, { width: 1000, height: 700 });
+    for (const id of ['stopped', 'next']) {
+        await page.click(`.task-card[data-agent="${id}"]`);
+        await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('The daily limit of $20 is reached.')`, `why ${id} waits`);
+        expect(await page.clipped('#agent-main')).toEqual([]);
+    }
+    await page.click('[data-action="go-on-over-limit"]');
+    expect(await page.calls('go_on_over_limit')).toHaveLength(1);
+    await page.emit('spending-changed', { ...spending, reached: undefined });
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Starts when another agent finishes')`, 'the limit to be out of the way');
+    await page.emit('spending-changed', spending);
+    await page.click('[data-action="change-limit"]');
+    await page.waitFor(`document.querySelector('#view-settings.active [data-dropdown="daily_limit"]')`, 'the setting');
+});
+
 test('each button in the sidebar footer shows its view', async () => {
     const page = await open();
     for (const view of ['mail', 'webhooks', 'services', 'settings']) {
@@ -1278,6 +1324,102 @@ test('in the smallest window the browser leaves the chat room, and all its butto
     ).toBe(true);
     expect((await page.box('.composer-dock')).width).toBeGreaterThan(280);
     expect((await page.box('.browser-address')).width).toBeGreaterThan(80);
+});
+
+/** Drag the line of `name` by `x` and `y`, in a few steps as a hand would. `during` runs before the mouse is let go. */
+async function dragLine(page: Page, name: string, x: number, y: number, during: () => Promise<void> = async () => {}): Promise<void> {
+    const visible = `[...document.querySelectorAll('[data-resize="${name}"]')].find((line) => line.getClientRects().length && !line.closest('[aria-hidden="true"]'))`;
+    const line = await page.eval<{ x: number; y: number }>(
+        `(() => { const box = ${visible}.getBoundingClientRect(); return { x: box.x + (box.width ? box.width / 2 : 1), y: box.y + (box.height ? box.height / 2 : 1) }; })()`,
+    );
+    const at = (part: number) => ({ x: line.x + x * part, y: line.y + y * part, button: 'left', clickCount: 1, buttons: 1 });
+    await page.mouse('mousePressed', at(0));
+    for (const part of [0.1, 0.5, 1]) await page.mouse('mouseMoved', at(part));
+    await during();
+    await page.mouse('mouseReleased', { ...at(1), buttons: 0 });
+}
+
+test('dragging the line beside the browser makes it bigger, and the page and the next visit follow', async () => {
+    const page = await open({}, { width: 1500, height: 800 });
+    await openBrowserPane(page);
+    const width = async () => (await page.box('#browser-panel')).width;
+    const before = await width();
+    await dragLine(page, 'browser', -150, 0, async () => {
+        // The conversation being drawn again mustn't end the drag.
+        await page.eval(`document.querySelector('[data-agent-view="changes"]').click()`);
+        expect(await width()).toBeCloseTo(before + 150, 0);
+    });
+    expect(await width()).toBeCloseTo(before + 150, 0);
+    const stage = await page.eval<number>(`document.querySelector('.browser-host [data-part="stage"]').clientWidth`);
+    await page.waitFor(`window.vixenFake.callsOf('resize_browser_pane').at(-1)?.args.width === ${stage}`, 'the page to be laid out wider');
+    await page.mouse('mouseMoved', { x: 700, y: 400, button: 'none', clickCount: 0 });
+    expect(await width(), 'let go').toBeCloseTo(before + 150, 0);
+
+    await page.click('[data-action="toggle-browser"]');
+    await page.click('[data-action="toggle-browser"]');
+    await page.waitFor(`document.querySelector('#browser-panel')`, 'the browser again');
+    expect(await width(), 'as it was left').toBeCloseTo(before + 150, 0);
+    expect(await page.eval(`localStorage.getItem('vixen.size--browser-width')`)).toBe(String(Math.round(before + 150)));
+
+    await dragLine(page, 'browser', -1000, 0);
+    expect((await page.box('.agent-column')).width, 'the chat keeps room').toBeCloseTo(320, 0);
+    await page.resize(940, 640);
+    expect((await page.box('.agent-column')).width, 'in a smaller window too').toBeGreaterThan(280);
+    await page.resize(1500, 800);
+
+    await page.rightClick('[data-resize="browser"]');
+    await page.clickText('.context-menu button', 'Reset Size');
+    expect(await width()).toBeCloseTo(before, 0);
+    expect(await page.eval(`localStorage.getItem('vixen.size--browser-width')`)).toBeNull();
+});
+
+test('the sidebar, the terminal, the lists and the drawers can be resized too', async () => {
+    const page = await open({}, { width: 1500, height: 800 });
+    const grows = async (name: string, pane: string, x: number, y: number) => {
+        const before = await page.box(pane);
+        await dragLine(page, name, x, y);
+        const after = await page.box(pane);
+        expect(after.width - before.width, `${name}, width`).toBeCloseTo(y ? 0 : 60, 0);
+        expect(after.height - before.height, `${name}, height`).toBeCloseTo(y ? 60 : 0, 0);
+    };
+    await grows('sidebar', '#task-pane', 60, 0);
+    await dragLine(page, 'sidebar', -400, 0);
+    expect((await page.box('#task-pane')).width).toBe(220);
+    expect(await page.clipped('.sidebar-footer'), 'its buttons still fit').toEqual([]);
+
+    await openTask(page, 'ready');
+    await page.click('[data-action="toggle-panel"]');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.querySelector('#terminal-panel .xterm')`, 'the terminal');
+    await grows('terminal', '#terminal-panel', -60, 0);
+    await page.eval(`document.querySelector('.agent-split').classList.add('terminal-below')`);
+    await grows('terminal', '#terminal-panel', 0, -60);
+
+    await page.click('.nav-item[data-view="mail"]');
+    await grows('list', '.view.active .mail-list-pane', 60, 0);
+    const list = (await page.box('.view.active .mail-list-pane')).width;
+    await page.click('.nav-item[data-view="webhooks"]');
+    expect((await page.box('.view.active .mail-list-pane')).width, 'both lists alike').toBe(list);
+
+    await page.click('.nav-item[data-view="services"]');
+    await page.eval(`(() => { const drawer = document.querySelector('#log-drawer'); drawer.classList.add('open'); drawer.setAttribute('aria-hidden', 'false'); })()`);
+    await page.waitFor(`document.querySelector('#log-drawer').getAnimations().length === 0`, 'the drawer to slide in');
+    await grows('drawer', '#log-drawer', -60, 0);
+});
+
+test('the arrow keys resize a pane, and a double-click gives it its own size back', async () => {
+    const page = await open();
+    await page.eval(`document.querySelector('[data-resize="sidebar"]').focus()`);
+    await page.press('ArrowRight');
+    expect((await page.box('#task-pane')).width).toBe(288);
+    expect(await page.eval(`document.activeElement.getAttribute('aria-valuenow')`)).toBe('288');
+    const line = await page.box('[data-resize="sidebar"]');
+    for (const clickCount of [1, 2]) {
+        const at = { x: line.x + 1, y: line.y + 300, button: 'left', clickCount };
+        await page.mouse('mousePressed', { ...at, buttons: 1 });
+        await page.mouse('mouseReleased', at);
+    }
+    expect((await page.box('#task-pane')).width).toBe(272);
 });
 
 test('the terminal of a task that only reads waits for its worktree, then opens', async () => {
@@ -4719,8 +4861,8 @@ test('before and after pictures lie under a slider, each named only while it sho
     expect(await named()).toEqual(['Before', 'After']);
     await page.click('.compare-range');
     for (const [key, shown] of [
-        ['Home', 'After'],
-        ['End', 'Before'],
+        ['Home', 'Before'],
+        ['End', 'After'],
     ] as const) {
         await page.press(key);
         expect(await named(), `only ${shown} shows, and is named`).toEqual([shown]);

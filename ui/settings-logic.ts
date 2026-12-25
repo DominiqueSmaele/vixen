@@ -216,7 +216,7 @@ const notifyEvents: { event: keyof Events; label: string; help: string; words: s
     { event: 'finished', label: 'Finished', help: 'Its turn ended, or it was merged.', words: 'done ready review notify' },
     { event: 'needs_permission', label: 'Needs permission', help: 'An agent asks before it goes on.', words: 'allow approve ask notify' },
     { event: 'plan_ready', label: 'Plan ready', help: 'A plan waits for your approval.', words: 'approve notify' },
-    { event: 'stopped', label: 'Failed or stopped', help: 'Also at a Claude limit, or when a check or merge fails.', words: 'error stuck notify' },
+    { event: 'stopped', label: 'Failed or stopped', help: 'Also at a limit, or when a check or merge fails.', words: 'error stuck notify' },
 ];
 
 /** The preferences that hold a device's events. */
