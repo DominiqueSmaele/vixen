@@ -414,6 +414,9 @@ pub struct Preferences {
     /// Delete folders under the worktree root that no task owns, when nothing in them would be lost.
     #[serde(default = "yes")]
     pub clear_leftover_folders: bool,
+    /// Show the Claude and Codex plans' limits at the top of the menu bar menu. On in older settings too.
+    #[serde(default = "yes")]
+    pub usage_in_menu_bar: bool,
     /// Agents look up the project's code in Vixen's code map instead of reading whole files.
     #[serde(default = "yes")]
     pub code_map: bool,
@@ -533,6 +536,7 @@ impl Default for Preferences {
             subagent_model: String::new(),
             reviewer: None,
             clear_leftover_folders: true,
+            usage_in_menu_bar: true,
             code_map: true,
             pull_base_branch: true,
             split_requests: true,
@@ -866,6 +870,7 @@ mod tests {
         assert!(preferences.continue_after_limit, "and tasks going on after the Claude limit");
         assert_eq!(preferences.subagent_model, "", "and subagents on the model their agent picks");
         assert!(preferences.clear_leftover_folders, "and leftover folders cleared");
+        assert!(preferences.usage_in_menu_bar, "and the plan limits in the menu bar");
         assert!(preferences.code_map, "and the code map on");
         assert!(preferences.pull_base_branch, "and the base branch pulled before a task starts");
         assert!(preferences.split_requests, "and big requests split into tasks");

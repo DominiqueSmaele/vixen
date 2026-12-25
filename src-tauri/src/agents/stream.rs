@@ -65,6 +65,8 @@ pub enum Event {
     },
     /// How much of the Claude plan's session and weekly limits is used.
     Usage(Usage),
+    /// The same of the Codex plan.
+    CodexUsage(Usage),
     /// Whether the Claude plan still lets this agent work: the limit it's at, or None when
     /// it's under them all.
     PlanLimit(Option<PlanLimit>),
@@ -149,6 +151,10 @@ pub struct Window {
     pub resets_at: i64,
     /// "allowed", "`allowed_warning`" or "rejected".
     pub status: String,
+    /// When Vixen heard it, in Unix seconds. Unknown in what older versions saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reported_at: Option<i64>,
 }
 
 /// The plan usage Claude Code reports with every turn.
@@ -191,6 +197,7 @@ fn window(value: &Value) -> Option<Window> {
         utilization: value["utilization"].as_f64()?.clamp(0.0, 1.0),
         resets_at: value["resetsAt"].as_i64().or_else(|| value["resets_at"].as_i64())?,
         status: value["status"].as_str().unwrap_or("allowed").to_string(),
+        reported_at: None,
     })
 }
 
@@ -524,6 +531,7 @@ impl Transcript {
             event,
             Event::Init { .. }
                 | Event::Usage(_)
+                | Event::CodexUsage(_)
                 | Event::PlanLimit(_)
                 | Event::LimitReached
                 | Event::Context(_)
@@ -537,6 +545,7 @@ impl Transcript {
         match event {
             Event::Init { .. }
             | Event::Usage(_)
+            | Event::CodexUsage(_)
             | Event::PlanLimit(_)
             | Event::LimitReached
             | Event::Context(_)
@@ -799,8 +808,8 @@ mod tests {
             parse_line(line),
             vec![
                 Event::Usage(Usage {
-                    session: Some(Window { utilization: 0.27, resets_at: 1_797_339_600, status: "allowed".into() }),
-                    weekly: Some(Window { utilization: 0.15, resets_at: 1_797_814_800, status: "allowed_warning".into() }),
+                    session: Some(Window { utilization: 0.27, resets_at: 1_797_339_600, status: "allowed".into(), reported_at: None }),
+                    weekly: Some(Window { utilization: 0.15, resets_at: 1_797_814_800, status: "allowed_warning".into(), reported_at: None }),
                 }),
                 Event::PlanLimit(None),
             ]

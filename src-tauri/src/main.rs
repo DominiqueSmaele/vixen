@@ -27,6 +27,7 @@ mod settings;
 mod setup;
 mod smtp;
 mod updates;
+mod usage_menu;
 mod webhooks;
 
 use agents::existing_branch::WorkOn;
@@ -563,6 +564,7 @@ struct TauriHost {
 impl agents::Host for TauriHost {
     fn emit(&self, event: &str, payload: Value) {
         let _ = self.app.emit(event, payload);
+        usage_menu::heard(&self.app, event);
     }
 
     fn notify(&self, alert: config::Alert, title: &str, body: &str) {
@@ -1519,6 +1521,7 @@ fn apply_preferences(app: &AppHandle, manager: &AgentManager, preferences: &Pref
             _ => None,
         });
     }
+    usage_menu::refresh(app);
 }
 
 // ---- AI providers -------------------------------------------------------------
@@ -1870,9 +1873,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 show_main_window(app);
                 let _ = app.emit("navigate", event.id.as_ref());
             }
+            id if usage_menu::is_line(id) => {
+                show_main_window(app);
+                let _ = app.emit("navigate", "usage");
+            }
             _ => show_main_window(app),
         })
         .build(app)?;
+    usage_menu::start(app, menu);
 
     Ok(())
 }

@@ -2,6 +2,7 @@
 //! fake `claude` that speaks the same stream-json protocol, or a mock provider API for the engine.
 
 use super::git::tests::TestRepo;
+use super::stream::Usage;
 use super::*;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -2026,7 +2027,7 @@ async fn keeps_the_plan_usage_agents_report_and_remembers_it() {
     assert!(fixture.host.events.lock().unwrap().iter().any(|(event, _)| event == "usage-changed"));
 
     // A weekly-only report keeps the session window it doesn't mention.
-    fixture.manager.take_usage(Usage { session: None, weekly: Some(stream::Window { utilization: 0.1, resets_at: 1, status: "allowed".into() }) });
+    fixture.manager.take_usage(Usage { session: None, weekly: Some(stream::Window { utilization: 0.1, resets_at: 1, status: "allowed".into(), reported_at: None }) });
     let usage = fixture.manager.usage().unwrap();
     assert_eq!((usage.session.unwrap().utilization, usage.weekly.unwrap().utilization), (0.4, 0.1));
 

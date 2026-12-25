@@ -353,6 +353,9 @@ function generalSectionHtml(view: SettingsView): string {
                     { words: 'shell console panel' },
                 ) +
                 rowHtml('Open at login', 'Start Vixen in the menu bar.', toggleHtml('open_at_login', view.open_at_login), { words: 'startup launch boot autostart' }) +
+                rowHtml('Plan limits in the menu bar', 'Claude and Codex, as last reported.', toggleHtml('usage_in_menu_bar', view.preferences.usage_in_menu_bar ?? true), {
+                    words: 'usage plan session weekly percent tray',
+                }) +
                 rowHtml('Keyboard shortcuts', 'See them all, and change any.', '<button class="button" type="button" data-show-shortcuts>Change</button>', {
                     words: 'keybinding keybindings key bindings hotkey hotkeys',
                 }) +

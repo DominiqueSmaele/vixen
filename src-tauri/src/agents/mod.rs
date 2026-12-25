@@ -34,6 +34,7 @@ mod hold;
 mod limits;
 mod mcp_file;
 mod plan;
+mod plan_usage;
 mod projects;
 pub mod pull_request;
 mod queue;
@@ -79,7 +80,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use stream::{Context, Entry, Event, Tokens, Transcript, Usage};
+use stream::{Context, Entry, Event, Tokens, Transcript};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -708,7 +709,9 @@ pub struct AgentManager {
     plans: Mutex<HashMap<String, (String, tokio::sync::oneshot::Sender<Input>)>>,
     options: Mutex<AgentOptions>,
     /// The Claude plan's session and weekly usage, as last reported by any agent.
-    usage: Mutex<Option<Usage>>,
+    usage: plan_usage::PlanUsage,
+    /// The Codex plan's, as `usage`.
+    codex_usage: plan_usage::PlanUsage,
     /// The extra Claude accounts, and until when each account is at its limit.
     accounts: accounts::Accounts,
     /// What each agent's Claude Code last said about the plan's limits. Never held while
@@ -1014,7 +1017,8 @@ impl AgentManager {
         stop_leftover_processes(&data_dir);
         mcp_file::remove_leftovers(&data_dir);
 
-        let usage = crate::config::read_or_set_aside(&data_dir_usage(&data_dir));
+        let usage = plan_usage::PlanUsage::load(data_dir.join(plan_usage::CLAUDE_FILE));
+        let codex_usage = plan_usage::PlanUsage::load(data_dir.join(plan_usage::CODEX_FILE));
         let ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
         let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let accounts = accounts::Accounts::load(&data_dir);
@@ -1040,7 +1044,8 @@ impl AgentManager {
             options: Mutex::new(AgentOptions::default()),
             accounts,
             limits: Mutex::default(),
-            usage: Mutex::new(usage),
+            usage,
+            codex_usage,
             spending: Mutex::new(ledger),
             spending_file: Mutex::new(()),
             dev: Mutex::new(HashMap::new()),
@@ -1087,31 +1092,6 @@ impl AgentManager {
         }
         // A higher limit makes room for waiting tasks.
         self.start_queued();
-    }
-
-    /// The Claude plan's usage, as last reported. None until an agent has run on Claude Code's sign-in.
-    pub fn usage(&self) -> Option<Usage> {
-        self.usage.lock().unwrap().clone()
-    }
-
-    /// Take a usage report: a window it leaves out keeps its last known value.
-    fn take_usage(&self, report: Usage) {
-        let usage = {
-            let mut current = self.usage.lock().unwrap();
-            let merged = Usage {
-                session: report.session.or_else(|| current.as_ref().and_then(|usage| usage.session.clone())),
-                weekly: report.weekly.or_else(|| current.as_ref().and_then(|usage| usage.weekly.clone())),
-            };
-            if current.as_ref() == Some(&merged) {
-                return;
-            }
-            *current = Some(merged.clone());
-            merged
-        };
-        if let Ok(json) = serde_json::to_string(&usage) {
-            write_atomically_or_log(&data_dir_usage(&self.data_dir), &json);
-        }
-        self.host.emit("usage-changed", json!(usage));
     }
 
     /// The last seven days' spending, by project and by provider.
@@ -3485,6 +3465,10 @@ impl AgentManager {
             self.take_usage(usage);
             return;
         }
+        if let Event::CodexUsage(usage) = event {
+            self.take_codex_usage(usage);
+            return;
+        }
         // What an agent still says while it's stopped for the archive, or for being on hold, is left out.
         if self.is_archived(id) || self.is_on_hold(id) {
             return;
@@ -3629,7 +3613,14 @@ impl AgentManager {
                 }
                 Event::Compacted => saved.savings.start_over(),
                 Event::Message { id } => saved.agent.last_message = Some(id.clone()),
-                Event::Usage(_) | Event::PlanLimit(_) | Event::LimitReached | Event::Context(_) | Event::Requested | Event::Notice { .. } | Event::RunningTotal { .. } => {}
+                Event::Usage(_)
+                | Event::CodexUsage(_)
+                | Event::PlanLimit(_)
+                | Event::LimitReached
+                | Event::Context(_)
+                | Event::Requested
+                | Event::Notice { .. }
+                | Event::RunningTotal { .. } => {}
                 Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
                     // What a process Vixen just stopped still said doesn't set the agent working.
                     if saved.agent.status == AgentStatus::Idle && self.running.lock().unwrap().contains_key(id) {
@@ -4307,10 +4298,6 @@ pub(super) fn is_task_file(path: &Path) -> bool {
 
 /// Where the projects are kept in the data folder.
 const PROJECTS_FILE: &str = "projects.json";
-
-fn data_dir_usage(data_dir: &Path) -> PathBuf {
-    data_dir.join("usage.json")
-}
 
 fn system_prompt(worktree: &Path, branch: &str, base: &str, instructions: &str) -> String {
     let mut prompt = format!(
