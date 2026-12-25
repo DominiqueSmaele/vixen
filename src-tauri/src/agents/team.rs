@@ -314,6 +314,7 @@ impl AgentManager {
             writers: Vec::new(),
             note: None,
             interrupted: false,
+            continuing: None,
             limit_wait: None,
             claude_account: author.claude_account.clone(),
             account_move: None,

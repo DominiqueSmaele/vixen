@@ -10,6 +10,7 @@ import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespace
 import { look } from './look.ts';
 import { closeFile, drawFile, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
 import { Archive } from './archive-logic.ts';
+import { continuable } from './continue-logic.ts';
 import * as Hold from './hold-logic.ts';
 import { closeFind, openFind, refreshFind } from './find.ts';
 import * as Title from './title-logic.ts';
@@ -381,6 +382,7 @@ function cardStatus(agent: AgentView): string {
     if (agent.status === 'preparing') return '<span class="card-status busy"><span class="spinner"></span> Setting up</span>';
     if (agent.status === 'queued') return `<span class="card-status">${agentIcons.clock} ${agent.after ? 'Waiting' : 'Queued'}</span>`;
     if (agent.status === 'working') return '<span class="card-status busy"><span class="spinner"></span> Working</span>';
+    if (agent.waits_to_continue) return `<span class="card-status" title="Continues once there’s room">${agentIcons.clock} Waiting</span>`;
     if (agent.limit_wait) return `<span class="card-status" title="${escapeHtml(Agents.limitWaitLabel(agent.limit_wait))}">${agentIcons.clock} Waiting</span>`;
     if (agent.unseen) return `<span class="card-status ready">${agentIcons.checkCircle} Done</span>`;
     return `<span class="card-status">${escapeHtml(relativeTime(agent.updated_at))}</span>`;
@@ -434,7 +436,37 @@ function familyHtml(family: Family): string {
     return taskCard(family.agent) + (family.children.length ? `<div class="task-children">${family.children.map(childCard).join('')}</div>` : '');
 }
 
+/** How many interrupted tasks Continue all is offered for; 0 when it isn't. */
+function interruptedCount(): number {
+    return continuable(
+        agentState.agents.filter((agent) => !agentState.removing.has(agent.id)),
+        withSideSpending,
+    );
+}
+
+/** The offer to continue every task Vixen closed on, above the list. */
+function renderContinueAll(): void {
+    const count = interruptedCount();
+    const bar = need('#continue-all');
+    bar.hidden = count === 0;
+    const html = count
+        ? `<span class="continue-all-text">${count} tasks were interrupted</span><button type="button" class="link-button" data-action="continue-all" title="Vixen closed while they worked">Continue all</button>`
+        : '';
+    // Only when it changed, so the button keeps the keyboard's focus.
+    if (bar.dataset.count !== String(count)) bar.innerHTML = html;
+    bar.dataset.count = String(count);
+}
+
+/** Continue every interrupted task, and say which couldn't. */
+function continueAll(): Promise<void> {
+    return once('continue-all', async () => {
+        const refused = await call<string | null>('continue_all_agents');
+        if (refused) toast(refused, 'error');
+    });
+}
+
 function renderTaskList(): void {
+    renderContinueAll();
     const list = need('#task-list');
     const groups = need('#task-groups');
     groups.innerHTML = '';
@@ -819,6 +851,11 @@ async function summarizeChat(agent: AgentView): Promise<void> {
     await once(`send:${agent.id}`, () => call('send_to_agent', { id: agent.id, text: '/compact', images: [] }));
 }
 
+/** Whether the Claude limit is what a waiting task waits for. */
+function limitHolds(agent: AgentView): boolean {
+    return Agents.heldByLimitUntil(agent, agentState.agents, Settings.parseChoice(agentState.defaultModel).provider, undefined, claudeAccounts()) !== null;
+}
+
 function statusLineHtml(agent: AgentView): string {
     if (agentState.removing.has(agent.id)) {
         const what =
@@ -835,14 +872,13 @@ function statusLineHtml(agent: AgentView): string {
         case 'queued': {
             const first = agent.after ? agentState.agents.find((candidate) => candidate.id === agent.after) : null;
             const archivedFirst = agent.after ? agentState.archived.find((candidate) => candidate.id === agent.after) : null;
-            const limited = Agents.heldByLimitUntil(agent, agentState.agents, Settings.parseChoice(agentState.defaultModel).provider, undefined, claudeAccounts()) !== null;
             const why = agent.after
                 ? first
                     ? `Starts once “${escapeHtml(first.title)}” is merged`
                     : archivedFirst
                       ? `Waits for “${escapeHtml(archivedFirst.title)}”, which is archived`
                       : 'The task it waited for was discarded'
-                : limited
+                : limitHolds(agent)
                   ? 'Starts once the Claude limit resets'
                   : 'Starts when another agent finishes';
             return `<div class="status-line">${agentIcons.clock} ${why}<button class="link-button" data-action="start-now">Start now</button></div>`;
@@ -871,6 +907,10 @@ function statusLineHtml(agent: AgentView): string {
             const ending = Agents.pullRequestEnding(agent);
             if (ending) {
                 return `<div class="status-line">${agentIcons.pullRequest} ${escapeHtml(ending)}<button class="link-button" data-action="archive">Archive</button></div>`;
+            }
+            if (agent.waits_to_continue) {
+                const why = limitHolds(agent) ? 'Continues once the Claude limit resets' : 'Continues when another agent finishes';
+                return `<div class="status-line">${agentIcons.clock} ${why}<button class="link-button" data-action="continue">Continue now</button></div>`;
             }
             return agent.interrupted
                 ? `<div class="status-line">${agentIcons.clock} Vixen closed while this agent was working.<button class="link-button" data-action="continue">Continue</button></div>`
@@ -3811,6 +3851,9 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'continue':
             if (agent) call('continue_agent', { id: agent.id }).catch(() => {});
             break;
+        case 'continue-all':
+            continueAll().catch(() => {});
+            break;
         case 'other-account': {
             const button = $('#status-line [data-action="other-account"]');
             if (agent && button) void openAccountMenu(button, agent, () => agentState.agents).catch(() => {});
@@ -4786,12 +4829,14 @@ export {
     elementFrom,
     loadTranscript,
     markdownOf,
+    continueAll,
     createProjectAt,
     newProject,
     agentState,
     holdFromPalette,
     holdPaletteItems,
     initAgents,
+    interruptedCount,
     renderSidePanel,
     selectAgent,
     selectedAgent as openAgent,

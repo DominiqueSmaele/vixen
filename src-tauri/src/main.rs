@@ -889,6 +889,15 @@ fn continue_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), S
     manager.continue_agent(&id)
 }
 
+/// Continue every task that was interrupted when Vixen closed, as room allows. Returns a
+/// sentence to show about those that couldn't go on.
+#[tauri::command]
+async fn continue_all_agents(manager: State<'_, Arc<AgentManager>>) -> Result<Option<String>, String> {
+    let manager = manager.inner().clone();
+    // It takes snapshots with git and starts agents, which waits.
+    tokio::task::spawn_blocking(move || manager.continue_all()).await.map_err(|e| format!("Vixen couldn't continue the tasks: {e}"))
+}
+
 /// Leave a task the Claude limit stopped as it is, rather than have it go on after the reset.
 #[tauri::command]
 fn cancel_limit_wait(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
@@ -2219,6 +2228,7 @@ fn main() {
             ask_side,
             keep_side,
             continue_agent,
+            continue_all_agents,
             cancel_limit_wait,
             continue_on_account,
             claude_accounts,

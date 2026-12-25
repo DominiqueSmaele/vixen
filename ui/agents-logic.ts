@@ -238,6 +238,7 @@ function statusInfo(agent: AgentView): StatusInfo {
             return { label: 'Failed', tone: 'error' };
         default:
             if (agent.limit_wait) return { label: 'Waiting for the Claude limit', tone: 'idle' };
+            if (agent.waits_to_continue) return { label: 'Waiting to continue', tone: 'idle' };
             return agent.unseen ? { label: 'Ready for review', tone: 'ready' } : { label: 'Idle', tone: 'idle' };
     }
 }
@@ -859,8 +860,8 @@ function sectionFamilies(agents: AgentView[]): Sections {
         else if (family.agent.status === 'queued') sections.queued.push(family);
         else if (members.some((agent) => agent.status === 'needs_you' || (agent.status === 'failed' && agent.unseen))) sections.attention.push(family);
         else if (members.some((agent) => agent.status === 'working' || agent.status === 'preparing')) sections.working.push(family);
-        // Stopped at the Claude limit: it waits to go on, as a queued one does to start.
-        else if (members.some((agent) => agent.limit_wait)) sections.queued.push(family);
+        // Stopped at the Claude limit, or interrupted and without room yet: it waits to go on, as a queued one does to start.
+        else if (members.some((agent) => agent.limit_wait || agent.waits_to_continue)) sections.queued.push(family);
         else if (members.some((agent) => agent.unseen)) sections.ready.push(family);
         else sections.settled.push(family);
     }

@@ -63,6 +63,8 @@ export type Scenario = {
     spending?: Spending;
     /** Commands that fail from the start, with the message Rust gives. */
     refuses?: Record<string, string>;
+    /** What Continue all says about tasks that couldn't go on. */
+    cantContinue?: string;
     /** The caught mail's HTML, instead of the welcome mail's. */
     mailHtml?: string;
     /** MySQL holds the databases shop and blog, and PostgreSQL runs too, holding analytics. */
@@ -706,6 +708,16 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
             state.agents = state.agents.map((candidate) => (candidate.id === id ? changed : candidate));
             emit('agent-changed', changed);
             return null;
+        }
+        case 'continue_all_agents': {
+            // Room for one: the others wait for their turn.
+            let room = 1;
+            for (const task of state.agents.filter((candidate) => candidate.interrupted && !candidate.on_hold)) {
+                const changed: AgentView = room-- > 0 ? { ...task, interrupted: false, status: 'working' } : { ...task, waits_to_continue: true };
+                state.agents = state.agents.map((candidate) => (candidate.id === task.id ? changed : candidate));
+                emit('agent-changed', changed);
+            }
+            return scenario.cantContinue ?? null;
         }
         case 'hold_agent':
         case 'bring_back_agent': {

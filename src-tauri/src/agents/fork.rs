@@ -195,6 +195,7 @@ impl AgentManager {
             writers: source.writers.iter().filter(|writer| writer.from < cut).cloned().collect(),
             note,
             interrupted: false,
+            continuing: None,
             limit_wait: None,
             // Its conversation is in the source's account.
             claude_account: source.claude_account.clone(),
