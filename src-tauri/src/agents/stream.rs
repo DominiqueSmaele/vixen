@@ -72,6 +72,9 @@ pub enum Event {
     LimitReached,
     /// How full the conversation is now.
     Context(Context),
+    /// Whether the conversation is being summarized right now, which takes up to minutes. False
+    /// also when that failed; `Compacted` alone ends it as well.
+    Compacting(bool),
     /// The conversation was summarized to make room, and goes on from the summary.
     Compacted,
     /// A line for the user from Vixen's engine, such as a provider's error.
@@ -216,6 +219,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             requested.into_iter().chain(partial_message(&value["event"])).collect()
         }
         Some("system") if value["subtype"] == "compact_boundary" => vec![Event::Compacted],
+        Some("system") if value["subtype"] == "status" => compacting(&value).into_iter().collect(),
         Some("control_response") => context_answer(&value["response"]["response"]).into_iter().collect(),
         Some("assistant") => message_id(&value)
             .into_iter()
@@ -288,6 +292,15 @@ fn partial_message(event: &Value) -> Option<Event> {
 fn context_after(usage: &Value) -> Option<Event> {
     let tokens = Tokens::from_anthropic(usage);
     (tokens.prompt() > 0).then(|| Event::Context(Context { used: tokens.prompt() + tokens.output, limit: None }))
+}
+
+/// Whether a status line of Claude Code says it starts or stops summarizing the conversation. Its
+/// other statuses, such as `requesting`, say nothing about that: the summary is a request too.
+fn compacting(status: &Value) -> Option<Event> {
+    if status["status"] == "compacting" {
+        return Some(Event::Compacting(true));
+    }
+    status["compact_result"].is_string().then_some(Event::Compacting(false))
 }
 
 /// Claude Code's answer to `context_request`. Its answers to other requests, and a version that
@@ -523,6 +536,7 @@ impl Transcript {
                 | Event::PlanLimit(_)
                 | Event::LimitReached
                 | Event::Context(_)
+                | Event::Compacting(_)
                 | Event::TextRestart
                 | Event::Requested
                 | Event::ThinkingDelta(_)
@@ -536,6 +550,7 @@ impl Transcript {
             | Event::PlanLimit(_)
             | Event::LimitReached
             | Event::Context(_)
+            | Event::Compacting(_)
             | Event::Requested
             | Event::RunningTotal { .. }
             | Event::Message { .. } => None,
@@ -1023,6 +1038,16 @@ mod tests {
         assert!(parse_line(r#"{"type":"control_response","response":{"subtype":"success","request_id":"int-1"}}"#).is_empty(), "another request's answer");
         let boundary = r#"{"type":"system","subtype":"compact_boundary","session_id":"s","compact_metadata":{"trigger":"auto","pre_tokens":967100}}"#;
         assert_eq!(parse_line(boundary), [Event::Compacted]);
+    }
+
+    #[test]
+    fn claude_code_says_while_it_summarizes_the_conversation() {
+        // Recorded from Claude Code 2.1.358.
+        let status = |rest: &str| parse_line(&format!(r#"{{"type":"system","subtype":"status",{rest},"session_id":"s"}}"#));
+        assert_eq!(status(r#""status":"compacting""#), [Event::Compacting(true)]);
+        assert_eq!(status(r#""status":null,"compact_result":"failed","compact_error":"Not enough messages to compact.""#), [Event::Compacting(false)]);
+        assert!(status(r#""status":"requesting""#).is_empty(), "a request says nothing about it");
+        assert!(status(r#""status":null"#).is_empty());
     }
 
     #[test]

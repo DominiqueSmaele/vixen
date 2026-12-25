@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::checkpoint::excerpt;
-use super::{Agent, AgentManager, AgentStatus, AgentView, Entry, Role, Runtime, Saved, Transcript, git, new_id};
+use super::{Agent, AgentManager, AgentStatus, AgentView, Entry, Role, RunState, Runtime, Saved, Transcript, git, new_id};
 use crate::clock::Stamp;
 use crate::engine::{self, Item};
 
@@ -227,7 +227,7 @@ impl AgentManager {
 
         let saved = Saved { agent, transcript, savings, claude_total, background: None };
         self.persist(&saved);
-        let created = self.view(&saved, false);
+        let created = self.view(&saved, RunState::default());
         self.agents.lock().unwrap().insert(fork_id.clone(), saved);
         self.host.emit("agent-changed", json!(created));
 

@@ -20,6 +20,10 @@ import type { Watch } from "./Watch.ts";
 
 export type AgentView = { pending_permissions: number, running: boolean, 
 /**
+ * Its conversation is being summarized right now, which it goes on after.
+ */
+summarizing: boolean, 
+/**
  * Its app is running for a preview.
  */
 dev_server: boolean, 

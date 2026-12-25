@@ -197,7 +197,9 @@ function contextMeter(context: Context | null | undefined): ContextMeter | null 
     if (!context.limit) return { label: used, used: `${used} tokens in this chat`, percent: null, high: false };
     // Rounded down, so it says 100% only once it's full.
     const percent = Math.min(100, Math.floor((context.used / context.limit) * 100));
-    return { label: `${percent}%`, used: `${used} of ${formatTokens(context.limit)} tokens`, percent, high: percent >= CONTEXT_HIGH };
+    // The tokens too, or 399,900 of 400,000 would read as full beside 99%.
+    const held = percent < 100 && context.used >= 1000 ? formatTokens(Math.floor(context.used / 1000) * 1000) : used;
+    return { label: `${percent}%`, used: `${held} of ${formatTokens(context.limit)} tokens`, percent, high: percent >= CONTEXT_HIGH };
 }
 
 /** What summarizing the chat now waits for; empty when it can be done, null when it can't be asked for at all. */
@@ -450,7 +452,7 @@ function blockOf(entries: Entry[], index: number): { position: number; group: nu
  * names the step, so its time can be counted from when it began: a thought keeps its key
  * from before its first word to its end.
  */
-export type Activity = { key: string; kind: 'thinking' | 'writing' | 'tool' | 'waiting'; verb: string; detail: string };
+export type Activity = { key: string; kind: 'thinking' | 'writing' | 'tool' | 'waiting' | 'summarizing'; verb: string; detail: string };
 
 /** How long the part of a tool call an activity line quotes may be. */
 const ACTIVITY_DETAIL = 60;
@@ -489,9 +491,10 @@ function truncate(text: string, limit: number): string {
 }
 
 /** What a running agent is doing, judged from its conversation; null when it isn't running. */
-function activity(entries: Entry[], status: AgentView['status']): Activity | null {
+function activity(entries: Entry[], status: AgentView['status'], summarizing = false): Activity | null {
     if (status === 'needs_you') return { key: 'waiting', kind: 'waiting', verb: 'Waiting for your approval above', detail: '' };
     if (status !== 'working') return null;
+    if (summarizing) return { key: 'summarizing', kind: 'summarizing', verb: 'Summarizing the chat to make room', detail: '' };
     // The newest call without an answer, among the calls since the last message.
     for (let index = entries.length - 1; index >= 0; index--) {
         // A transcript may have a gap where an entry hasn't come yet.

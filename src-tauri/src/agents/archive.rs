@@ -10,7 +10,7 @@
 //! A task whose restore failed counts as archived from then on: the user wanted it back, so
 //! clean-up (`clean_up.rs`) mustn't delete it for having been archived long ago.
 
-use super::{Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, HashMap, Project, Role, Saved, Stamp, git, json, worktree_left};
+use super::{Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, HashMap, Project, Role, RunState, Saved, Stamp, git, json, worktree_left};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -468,8 +468,8 @@ impl AgentManager {
         self.restore_worktrees_soon(waiting, Some(id.to_string()), project.id);
         self.start_queued();
         self.host.attention_changed();
-        let running = self.running.lock().unwrap().contains_key(id);
-        self.with_agent(id, |saved| self.view(saved, running))
+        let live = RunState::of(self.running.lock().unwrap().get(id));
+        self.with_agent(id, |saved| self.view(saved, live))
     }
 
     /// Take one agent out of the archive. With `waits`, it isn't there yet: it's being restored

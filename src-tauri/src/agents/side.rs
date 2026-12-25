@@ -22,7 +22,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::{Agent, AgentManager, AgentStatus, AgentView, Decision, Entry, Input, Role, Runtime, Saved, Transcript, Value, git, new_id, title_from};
+use super::{Agent, AgentManager, AgentStatus, AgentView, Decision, Entry, Input, Role, RunState, Runtime, Saved, Transcript, Value, git, new_id, title_from};
 use crate::clock::Stamp;
 use crate::engine;
 
@@ -248,8 +248,8 @@ impl AgentManager {
     }
 
     fn view_of(&self, id: &str) -> Result<AgentView, String> {
-        let running = self.running.lock().unwrap().contains_key(id);
-        self.with_agent(id, |saved| self.view(saved, running))
+        let live = RunState::of(self.running.lock().unwrap().get(id));
+        self.with_agent(id, |saved| self.view(saved, live))
     }
 
     /// The folder a side conversation reads: its task's worktree, or the project's own while the
