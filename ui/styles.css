@@ -4094,7 +4094,7 @@ svg.provider-icon.plain {
 /* Images in the conversation open large on a click: see ui/image-preview.ts. */
 .message-image,
 .tool-image,
-.compare-pair img,
+.compare-single img,
 .composer-image img {
     cursor: zoom-in;
 }
@@ -5441,7 +5441,7 @@ button.panel-row:hover {
     margin: 0;
 }
 
-/* Before and after: a page's two pictures next to each other, or on top of each other with a slider. */
+/* Before and after: a page's two pictures on top of each other with a slider. */
 
 .comparisons {
     display: flex;
@@ -5450,14 +5450,6 @@ button.panel-row:hover {
     max-width: 1328px;
     margin: 0 auto;
     padding: 12px 24px 32px;
-}
-
-.compare-modes {
-    align-self: flex-end;
-}
-
-.compare-modes + .compare {
-    margin-top: -12px;
 }
 
 .compare-head {
@@ -5514,36 +5506,15 @@ button.panel-row:hover {
     max-width: 360px;
 }
 
-/* Under each other where two wouldn't be wide enough to read. */
-.compare-pair {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
-    align-items: start;
-    gap: 16px;
-}
-
-.compare-picture {
-    position: relative;
-}
-
 .compare-picture img {
     display: block;
     width: 100%;
 }
 
-.compare-pair .compare-picture {
+.compare-single .compare-picture {
     overflow: hidden;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
-}
-
-/* What changed, framed just outside it. Clicks go through to the picture. */
-.compare-mark {
-    position: absolute;
-    border-radius: 2px;
-    outline: 2px solid #f59e0b;
-    outline-offset: 2px;
-    pointer-events: none;
 }
 
 .compare-stage .compare-tag {
@@ -5577,10 +5548,12 @@ button.panel-row:hover {
     user-select: none;
 }
 
-/* Both start at the top left, at the same width: a page that grew longer still lines up. */
+/* Both start at the top left, at the same width: a page that grew longer still lines up.
+   Isolated, so the after picture covers the before one with its name. */
 .compare-stage > figure {
     position: relative;
     grid-area: 1 / 1;
+    isolation: isolate;
 }
 
 /* As tall as the taller picture, so a shorter after doesn't show the before under it. */
@@ -5589,36 +5562,50 @@ button.panel-row:hover {
     clip-path: inset(0 0 0 var(--split));
 }
 
+/* White with a dark edge, so it stands out on any picture. */
 .compare-line {
     position: absolute;
     top: 0;
     bottom: 0;
     left: var(--split);
-    width: 2px;
-    margin-left: -1px;
+    width: 4px;
+    margin-left: -2px;
+    background: #ffffff;
+    box-shadow:
+        0 0 0 1px rgb(0 0 0 / 35%),
+        0 0 12px rgb(0 0 0 / 35%);
+    pointer-events: none;
+}
+
+/* As wide as the pictures, so the handle can stop at their edges instead of being cut off. */
+.compare-rail {
+    position: absolute;
+    inset: 0;
     padding: 8px 0;
-    background: var(--accent);
     pointer-events: none;
 }
 
 .compare-handle {
     position: sticky;
-    top: calc(50% - 16px);
+    top: calc(50% - 22px);
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
-    margin-left: -15px;
+    width: 44px;
+    height: 44px;
+    margin-left: clamp(4px, calc(var(--split) - 22px), calc(100% - 48px));
+    border: 3px solid #ffffff;
     border-radius: 50%;
-    background: var(--accent);
-    box-shadow: var(--shadow-md);
+    background: #5b47e0;
+    box-shadow:
+        0 0 0 1px rgb(0 0 0 / 35%),
+        0 4px 14px rgb(0 0 0 / 40%);
     color: #ffffff;
 }
 
 .compare-handle svg {
-    width: 18px;
-    height: 18px;
+    width: 24px;
+    height: 24px;
     fill: none;
     stroke: currentColor;
     stroke-width: 2;

@@ -614,7 +614,7 @@ function renderComparisons(): void {
             </div>`;
         return;
     }
-    drawComparisons(body, agent.id, list, renderComparisons);
+    drawComparisons(body, agent.id, list);
     loadImages(body);
 }
 
